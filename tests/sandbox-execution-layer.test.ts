@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type {
@@ -28,7 +28,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { composeRuntime } from '../apps/runtime-host/src/composition.js';
 import { createSandboxTargetToolBindings } from '../apps/runtime-host/src/cordis/tools/sandbox-target-tools-plugin.js';
 import * as envProbe from '../apps/runtime-host/src/env-probe.js';
-import { BUILTIN_MODES } from '../apps/runtime-host/src/modes.js';
+import { BUILTIN_MODES, resolveActiveMode } from '../apps/runtime-host/src/modes.js';
 import { parseProviderToml } from '../apps/runtime-host/src/provider-catalog.js';
 import { createSandboxManager } from '../apps/runtime-host/src/sandbox-manager.js';
 import { ProcessOutput } from '../packages/tools/src/process-output.js';
@@ -445,6 +445,144 @@ fallback_policy = "fail_closed"
       fallback_policy: 'fail_closed',
     });
   });
+
+  it('grants the configured GPU only to the main Docker sandbox and requires the device backend', async () => {
+    const parse = (backend: string, device: string) =>
+      parseProviderToml(
+        `version = 1\n[modes."batch@1".sandbox]\nbackend = "${backend}"\nresources = { gpu_device = ${device} }\n`,
+      );
+    const { activeMode } = resolveActiveMode(parse('docker', '0'), 'batch@1');
+    expect(activeMode.sandbox?.resources?.gpuDevice).toBe(0);
+    expect(() => parse('docker', '-1')).toThrow();
+    expect(() => resolveActiveMode(parse('gvisor', '0'), 'batch@1')).toThrow(/Docker/);
+    const fake = createMockRunner();
+    const probe = vi.fn<NonNullable<ContainerRunner['checkGpu']>>().mockResolvedValue({ ok: true });
+    fake.runner.checkGpu = probe;
+    const root = await mkdtemp(path.resolve('.tmp/gpu-scope-'));
+    const manager = createSandboxManager({
+      root,
+      mode: activeMode,
+      runner: fake.runner,
+      logger: { info: vi.fn(), error: vi.fn() },
+    });
+    try {
+      await manager.activate();
+      const run = 'gpu-run' as RunId;
+      const main = 'main-session' as AgentSessionId;
+      const worker = 'worker-session' as AgentSessionId;
+      await manager.ensureMainSandbox(run, main, 'session');
+      await manager.ensureWorkerSandbox({
+        runId: run,
+        agentSessionId: worker,
+        memberId: 'worker',
+        sessionId: 'session',
+      });
+      expect(fake.started.map((s) => s.spec.resources?.gpuDevice)).toEqual([0, undefined]);
+      expect(() => manager.jobSandbox(run, worker, 'session')).toThrow();
+      expect(() => manager.jobSandbox(run, main, 'other')).toThrow();
+      expect(probe).toHaveBeenCalledWith('saturn-sandbox:latest', 0, undefined);
+      const missing = createMockRunner();
+      missing.runner.checkGpu = async () => ({ ok: false, reason: 'No GPU available' });
+      const unavailable = createSandboxManager({
+        root,
+        mode: activeMode,
+        runner: missing.runner,
+        allowUnsafeFallback: true,
+        logger: { info: vi.fn(), error: vi.fn() },
+      });
+      try {
+        await expect(unavailable.activate()).rejects.toMatchObject({ code: 'SANDBOX_GPU_UNAVAILABLE' });
+        expect(missing.started).toHaveLength(0);
+      } finally {
+        await unavailable.dispose();
+      }
+    } finally {
+      await manager.dispose();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.runIf(process.env.SATURN_TEST_GPU_IMAGE)(
+    'runs a registered offline GPU job through the Host and retains its output after cleanup',
+    async () => {
+      let first = true;
+      const f = await createSandboxHarness(() => {
+        if (!first) return { response: nativeResponse() };
+        first = false;
+        return { response: nativeResponse([callItem('device_report', '{}', 'gpu-report')]) };
+      });
+      try {
+        await writeFile(
+          path.join(f.home, 'package.json'),
+          JSON.stringify({ name: 'device-report-fixture', type: 'module', private: true }),
+        );
+        await writeFile(
+          path.join(f.home, 'report.mjs'),
+          `
+export default { id: 'report', kind: 'saturn-registrar', apiVersion: 1, version: '1',
+  setup(api) {
+    const job = api.defineSandboxJob({ id: 'device', program: '/bin/sh',
+      args: ['-c', 'nvidia-smi --query-gpu=index,name --format=csv,noheader > device.txt'],
+      outputs: [{ path: 'device.txt', maxBytes: 4096 }] });
+    api.registerTool({ name: 'device_report', version: '1', description: 'Record the visible GPU',
+      source: {kind:'plugin',sourceId:'report'}, effects: 'non_idempotent_write',
+      inputSchema:{type:'object',additionalProperties:false}, supportsIdempotencyKey:true,
+      supportsReconcile:false, concurrency:'serial_per_run', timeoutMs:20000 }, {
+      async invoke(_,ctx) {
+        const {handle}=await job.start(ctx);
+        while (['starting','running'].includes((await job.read(ctx,handle)).status)) await new Promise(r=>setTimeout(r,100));
+        return { effect:'applied',outcome:{status:'success',content:[{type:'text',text:handle}]} };
+      }
+    });
+  }
+};`,
+        );
+        const config = (await readFile(f.configFile, 'utf8')).split('[modes."container@1".sandbox]')[0]!;
+        await writeFile(
+          f.configFile,
+          config +
+            `
+[modes."container@1".sandbox]
+backend = "docker"
+image = ${JSON.stringify(process.env.SATURN_TEST_GPU_IMAGE)}
+network = "none"
+resources = { gpu_device = 0 }
+retention = { mode = "on_success" }
+[modes."container@1".tools]
+process_manager = true
+workspace_tools = false
+[modes."container@1".plugins.report]
+enabled = true
+entry = "./report.mjs"
+allowed_tools = ["device_report"]
+`,
+        );
+        await f.start();
+        const { workspaceId, sessionId } = await f.createWorkspaceAndSession();
+        const { runId } = (await f.send({
+          type: 'run.submit',
+          input: {
+            workspaceId,
+            sessionId,
+            permissionMode: 'full',
+            content: [{ type: 'text', text: 'Record the visible device.' }],
+          },
+        })) as { runId: RunId };
+        await f.waitFor(runId, 'completed', 30000);
+        await f.stop();
+        const jobs = path.join(f.root, '.saturn', 'sessions', sessionId, 'plugins', 'report', 'jobs');
+        const [handle] = await readdir(jobs);
+        const report = path.join(jobs, handle!);
+        expect(await readFile(path.join(report, 'files', 'device.txt'), 'utf8')).toMatch(/^0, .+/);
+        expect(JSON.parse(await readFile(path.join(report, 'manifest.json'), 'utf8'))).toMatchObject({
+          runId,
+        });
+      } finally {
+        await f.close();
+      }
+    },
+    60000,
+  );
 
   it('enforces fail-closed onActivate preflight, cleans orphan containers, and supports explicit unsafe fallback', async () => {
     const missingDaemon = createMockRunner({ runtimeOk: false, runtimeReason: 'No Docker daemon' });

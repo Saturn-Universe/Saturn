@@ -140,6 +140,11 @@ export interface SandboxMainSyncResult {
 
 export interface SandboxManager {
   readonly executionBackend: ExecutionBackend;
+  jobSandbox(
+    runId: RunId,
+    agentSessionId: AgentSessionId,
+    sessionId: string,
+  ): { session: ContainerSandboxSession; runner: ContainerRunner };
   activate(signal?: AbortSignal): Promise<void>;
   ensureMainSandbox(runId: RunId, agentSessionId: AgentSessionId, sessionId?: string): Promise<void>;
   syncMainWorkspaceSubpaths(
@@ -468,6 +473,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
 
   const resolvedImage = backend === 'host' ? undefined : (sandboxConfig.image ?? DEFAULT_IMAGES[backend]);
   const containerBackend: ContainerBackendKind | undefined = backend === 'host' ? undefined : backend;
+  const { gpuDevice, ...sharedResourceLimits } = sandboxConfig.resources ?? {};
   const softLimitBytes =
     sandboxConfig.resources?.diskSoftLimitMb !== undefined
       ? sandboxConfig.resources.diskSoftLimitMb * 1024 * 1024
@@ -482,6 +488,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     readonly effectiveNetwork: SandboxNetworkMode;
     readonly readonlyMounts: readonly SandboxReadonlyMount[];
     readonly logKvmUnavailable: boolean;
+    readonly role: SandboxMetaRecord['role'];
   }): Promise<{ readonly containerId: string; readonly containerName: string; readonly kvmActive: boolean }> {
     const safeRun = sanitizeSandboxSegment(params.runId);
     const safeMember = sanitizeSandboxSegment(params.memberId);
@@ -521,7 +528,9 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       ...(params.readonlyMounts.length ? { readonlyMounts: params.readonlyMounts } : {}),
       ...(kvmActive ? { kvm: true } : {}),
       ...(sandboxConfig.tmpfsSizeMb !== undefined ? { tmpfsSizeMb: sandboxConfig.tmpfsSizeMb } : {}),
-      ...(sandboxConfig.resources ? { resources: sandboxConfig.resources } : {}),
+      ...(sandboxConfig.resources
+        ? { resources: params.role === 'main' ? sandboxConfig.resources : sharedResourceLimits }
+        : {}),
       ...(posixUser ? { user: posixUser } : {}),
       workspaceHash,
       runId: params.runId,
@@ -582,6 +591,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           effectiveNetwork: prevSession.network,
           readonlyMounts: prevSession.readonlyMounts,
           logKvmUnavailable: false,
+          role: record.entry.meta.role,
         });
         const nowIso = new Date().toISOString();
         const recoveredSession: ContainerSandboxSession = {
@@ -703,7 +713,9 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     code: 'SANDBOX_UNAVAILABLE' | 'SANDBOX_IMAGE_MISSING',
     message: string,
   ): void {
-    const canFallback = allowUnsafeFallback || sandboxConfig.fallbackPolicy === 'allow_host_fallback';
+    const canFallback =
+      sandboxConfig.resources?.gpuDevice === undefined &&
+      (allowUnsafeFallback || sandboxConfig.fallbackPolicy === 'allow_host_fallback');
     if (!canFallback) {
       state = 'unavailable';
       statusReason = message;
@@ -971,6 +983,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           effectiveNetwork,
           readonlyMounts,
           logKvmUnavailable: true,
+          role: params.role,
         });
 
         const nowIso = new Date().toISOString();
@@ -1357,6 +1370,21 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
 
   return {
     executionBackend,
+    jobSandbox(runId, agentSessionId, sessionId) {
+      const entry = resolveTargetOwner(runId, agentSessionId);
+      if (
+        entry.meta.sessionId !== sessionId ||
+        entry.meta.role !== 'main' ||
+        entry.session.network !== 'none' ||
+        isTargetServicesEnabled() ||
+        entry.session.readonly
+      )
+        throw new RuntimeError(
+          'SANDBOX_UNAVAILABLE',
+          'A sandbox job requires a writable offline main sandbox with target services disabled',
+        );
+      return { session: entry.session, runner };
+    },
 
     async activate(signal) {
       if (backend === 'host' || scope === 'none') {
@@ -1398,6 +1426,15 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         return;
       }
 
+      if (gpuDevice !== undefined) {
+        const check = await runner.checkGpu?.(resolvedImage, gpuDevice, signal);
+        signal?.throwIfAborted();
+        if (!check?.ok) {
+          state = 'unavailable';
+          statusReason = `Docker GPU ${gpuDevice} preflight failed: ${check?.reason ?? 'Runner does not support GPU selection'}`;
+          throw new RuntimeError('SANDBOX_GPU_UNAVAILABLE', statusReason);
+        }
+      }
       state = 'ready';
       fallbackActive = false;
       statusReason = undefined;
@@ -1696,7 +1733,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           allowedCapabilities: allowedCaps,
           seedMounts,
           ...(sandboxConfig.tmpfsSizeMb !== undefined ? { tmpfsSizeMb: sandboxConfig.tmpfsSizeMb } : {}),
-          ...(sandboxConfig.resources ? { resources: sandboxConfig.resources } : {}),
+          ...(sandboxConfig.resources ? { resources: sharedResourceLimits } : {}),
           ...(posixUser ? { user: posixUser } : {}),
           workspaceHash,
           runId: input.runId,

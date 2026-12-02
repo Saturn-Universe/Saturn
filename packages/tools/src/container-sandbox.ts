@@ -124,6 +124,7 @@ export interface ContainerLogsResult {
 export interface ContainerRunner {
   checkRuntime(backend: ContainerBackendKind): Promise<{ readonly ok: boolean; readonly reason?: string }>;
   hasImage(image: string): Promise<boolean>;
+  checkGpu?(image: string, device: number, signal?: AbortSignal): Promise<{ ok: boolean; reason?: string }>;
   listManagedContainers(labels: Readonly<Record<string, string>>): Promise<readonly ManagedContainerInfo[]>;
   startContainer(spec: ContainerStartSpec): Promise<{ readonly containerId: string }>;
   execInContainer(options: ContainerExecStreamOptions): Promise<ContainerExecStreamResult>;
@@ -608,6 +609,12 @@ export function buildTargetDockerRunArgs(spec: TargetContainerStartSpec): string
 }
 
 export function buildDockerRunArgs(spec: ContainerStartSpec): string[] {
+  const gpu = spec.resources?.gpuDevice;
+  if (gpu !== undefined && (spec.backend !== 'docker' || !Number.isSafeInteger(gpu) || gpu < 0))
+    throw new RuntimeError(
+      'SANDBOX_CONFIG_INVALID',
+      'GPU selection requires Docker and a nonnegative device index',
+    );
   assertValidImageName(spec.image);
   if (!spec.workDirHost || spec.workDirHost.includes('\0')) {
     throw new RuntimeError('SANDBOX_CONFIG_INVALID', 'Invalid sandbox host work directory');
@@ -677,6 +684,7 @@ export function buildDockerRunArgs(spec: ContainerStartSpec): string[] {
     args.push('-v', `${mount.hostPath}:${mount.containerPath}:ro`);
   }
 
+  if (gpu !== undefined) args.push('--gpus', `device=${gpu}`);
   args.push('-w', workDirContainer);
   args.push('-e', 'HOME=/tmp', '-e', 'TERM=xterm-256color', '-e', 'SATURN_SANDBOX=1');
   args.push(spec.image, '/bin/sh', '-c', 'trap "exit 0" TERM INT; while :; do sleep 3600; done');
@@ -872,6 +880,40 @@ export function createDockerContainerRunner(dockerBinary = 'docker'): ContainerR
       return { ok: true };
     },
 
+    async checkGpu(image, device, signal) {
+      assertValidImageName(image);
+      const name = `saturn-gpu-probe-${randomUUID()}`;
+      const probe = await runSimpleCli(
+        dockerBinary,
+        [
+          'run',
+          '--rm',
+          '--pull=never',
+          '--name',
+          name,
+          '--network=none',
+          '--cap-drop=ALL',
+          '--security-opt=no-new-privileges',
+          '--gpus',
+          `device=${device}`,
+          '--entrypoint',
+          'nvidia-smi',
+          image,
+          '--query-gpu=uuid',
+          '--format=csv,noheader',
+        ],
+        10_000,
+        signal,
+      );
+      if (!probe.error && probe.exitCode === 0 && /^GPU-[a-f0-9-]+$/iu.test(probe.stdout.trim()))
+        return { ok: true };
+      // A timeout can terminate the client while the probe is still running.
+      if (probe.error || probe.exitCode === null) await runSimpleCli(dockerBinary, ['rm', '-f', name]);
+      return {
+        ok: false,
+        reason: probe.stderr.trim() || probe.error?.message || 'Expected exactly one visible NVIDIA GPU',
+      };
+    },
     async hasImage(image) {
       const inspect = await runSimpleCli(dockerBinary, ['image', 'inspect', image], 10_000);
       return !inspect.error && inspect.exitCode === 0;
