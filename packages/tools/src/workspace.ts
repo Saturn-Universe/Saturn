@@ -955,7 +955,16 @@ export function createWorkspaceTools(
       async (input, context, [cwd]) => {
         const target = targetFor(context);
         const ctx = executionContext(context.workingDirectory, target);
-        return withWorkspaceWrite(ctx.effectiveRoot, context, [cwd!], async () => {
+        // A Host worker that omits cwd still runs in the workspace directory, but it is scoped to its
+        // assigned subpath: queue on that subpath instead of the whole workspace. Otherwise one long
+        // command (sleep, docker run, a build) holds the workspace-wide queue and every other worker's
+        // write_file/edit_file times out, ends outcome_unknown and pauses its turn. An explicit cwd
+        // keeps the previous, path-based queueing.
+        const lockTargets =
+          input.cwd === undefined && context.workspaceWriteDirectory
+            ? [context.workspaceWriteDirectory]
+            : [cwd!];
+        return withWorkspaceWrite(ctx.effectiveRoot, context, lockTargets, async () => {
           if ((await shellResources(input, context.workingDirectory, target))[0] !== cwd)
             return failure('APPROVAL_SCOPE_CHANGED', 'Resolved shell cwd has changed');
           const invocation = ctx.backend.shellInvocation(input.command, target);
