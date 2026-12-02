@@ -1,6 +1,10 @@
 <div align="center">
 
-<img src="docs/assets/saturn.png" width="128" height="128" alt="">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-pixel-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/saturn-pixel-light.svg">
+  <img src="docs/assets/saturn-pixel-light.svg" width="128" height="128" alt="">
+</picture>
 
 <h1>Saturn</h1>
 
