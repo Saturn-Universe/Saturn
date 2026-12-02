@@ -69,6 +69,7 @@ import { interactiveToolPolicies, isInteractiveToolPolicy } from './cordis/tools
 import { createToolResultReader } from './tool-result.js';
 import { createRunCheckpoint } from './run-checkpoint.js';
 import { resolvePluginSessionPaths } from './session-paths.js';
+import { defineSandboxJob } from './sandbox-job.js';
 import { answerSideQuestion } from './side-question.js';
 import { startHostContext } from './cordis/host-context.js';
 import { loadModePlugins } from './cordis/plugin-loader.js';
@@ -264,6 +265,7 @@ async function assembleRuntime(
         subpaths: readonly string[],
       ) => Promise<import('./sandbox-manager.js').SandboxMainSyncResult>)
     | undefined;
+  const jobExports = new Map<RunId, Map<string, () => Promise<void>>>();
   const workerLifecycleListeners = new Set<
     (event: import('@saturn-universe/plugin-sdk').WorkerLifecycleEvent) => void | Promise<void>
   >();
@@ -330,6 +332,29 @@ async function assembleRuntime(
       redactValue(value) {
         return redactExportValue(value, secrets) as JsonValue;
       },
+      ...(toolLayers.processManager
+        ? {
+            defineSandboxJob: (pluginId, definition) =>
+              defineSandboxJob(pluginId, definition, {
+                root,
+                processes: shared.processManager,
+                artifacts: store.artifactStore,
+                onStart(runId, handle, collect) {
+                  const pending = jobExports.get(runId) ?? new Map();
+                  pending.set(handle, collect);
+                  jobExports.set(runId, pending);
+                },
+                onPublished(runId, handle) {
+                  jobExports.get(runId)?.delete(handle);
+                },
+                sandbox(context) {
+                  if (!saturnSandbox)
+                    throw new RuntimeError('SANDBOX_UNAVAILABLE', 'Sandbox service is unavailable');
+                  return saturnSandbox.jobSandbox(context.runId, context.agentSessionId, context.sessionId);
+                },
+              }),
+          }
+        : {}),
       resolveSessionPaths(pluginId, sessionId) {
         return resolvePluginSessionPaths(root, sessionId, pluginId);
       },
@@ -836,7 +861,21 @@ async function assembleRuntime(
           'Managed process cleanup requires inspection',
         );
     }
-    await saturnSandbox?.teardownRun(runId as RunId, terminalStatus);
+    const pending = jobExports.get(runId as RunId);
+    jobExports.delete(runId as RunId);
+    let sandboxStatus = terminalStatus;
+    if (pending && terminalStatus === 'completed') {
+      for (const [handle, collect] of pending) {
+        try {
+          await collect();
+        } catch (error) {
+          // Preserve the work directory under on_success retention for diagnosis/recovery.
+          sandboxStatus = 'failed';
+          reportDiagnostic(logger, error, randomUUID(), 'JOB_EXPORT_FAILED', { runId, handle });
+        }
+      }
+    }
+    await saturnSandbox?.teardownRun(runId as RunId, sandboxStatus);
   }
   function track(work: Promise<void>, runId: string) {
     const tracked = work

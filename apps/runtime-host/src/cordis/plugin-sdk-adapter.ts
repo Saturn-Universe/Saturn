@@ -191,6 +191,20 @@ export function adaptSaturnPlugin<Config>(
           if (saturnPluginHost[name])
             Object.defineProperty(registrar, name, { value: saturnPluginHost[name] });
         }
+        if (saturnPluginHost.defineSandboxJob) {
+          const define = saturnPluginHost.defineSandboxJob;
+          const jobs = new Set<string>();
+          Object.defineProperty(registrar, 'defineSandboxJob', {
+            value: (definition: Parameters<typeof define>[1]) => {
+              requireSetup();
+              if (jobs.has(definition.id))
+                throw new RuntimeError('INVALID_PLUGIN_JOB', 'Duplicate sandbox job ID');
+              const job = define(id, definition);
+              jobs.add(definition.id);
+              return job;
+            },
+          });
+        }
         if (saturnPluginHost.resolveSessionPaths) {
           const resolvePaths = saturnPluginHost.resolveSessionPaths;
           Object.defineProperty(registrar, 'resolveSessionPaths', {
