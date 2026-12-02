@@ -8,7 +8,7 @@
 
 <p><strong>中文</strong> · <a href="README.en.md">English</a></p>
 
-<p><strong>Saturn 是可通过 Mode 扩展的本地多智能体运行时。</strong></p>
+<p><strong>一切安全框架皆Mode</strong></p>
 
 <p>
   内置多智能体编排能力，基于 <a href="https://github.com/cordiverse/cordis">Cordis</a> 插件系统，将提示词、工具集、沙箱与看板自由组装为可插拔的 Mode。
