@@ -1,0 +1,5 @@
+# Synthetic export and provider test fixtures from the initial public commit.
+efcd2d49150961c4f68d1e8e515dca403448a8c0:apps/cli/src/export.test.ts:generic-api-key:42
+efcd2d49150961c4f68d1e8e515dca403448a8c0:apps/cli/src/export.test.ts:generic-api-key:73
+efcd2d49150961c4f68d1e8e515dca403448a8c0:tests/cli-single-agent.test.ts:generic-api-key:59
+efcd2d49150961c4f68d1e8e515dca403448a8c0:tests/provider-host-integration.test.ts:generic-api-key:524
