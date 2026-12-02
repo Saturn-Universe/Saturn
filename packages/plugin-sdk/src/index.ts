@@ -1,6 +1,7 @@
 import semver from 'semver';
 import type {
   AgentSessionId,
+  ArtifactRef,
   ContextProvider,
   ContextProviderInput,
   JsonValue,
@@ -60,11 +61,55 @@ export interface PluginSessionPaths {
   readonly pluginDataDir: string;
 }
 
+/** An image-owned offline program. Paths in outputs are relative to its private working directory. */
+export interface SandboxJobDefinition {
+  readonly id: string;
+  readonly program: string;
+  readonly args?: readonly string[];
+  readonly timeoutMs?: number;
+  readonly outputs: readonly { readonly path: string; readonly maxBytes: number }[];
+}
+
+export interface SandboxJobState {
+  readonly status: 'starting' | 'running' | 'exited' | 'unknown';
+  readonly exitCode: number | null;
+  readonly terminationConfirmed: boolean;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly truncated: boolean;
+  readonly stdoutOffset: number;
+  readonly stderrOffset: number;
+  readonly stopReason?: string;
+  readonly nextStdoutOffset: number;
+  readonly nextStderrOffset: number;
+  readonly startError?: string;
+}
+
+export interface SandboxJob {
+  start(context: ToolContext): Promise<{ handle: string; state: SandboxJobState }>;
+  read(
+    context: ToolContext,
+    handle: string,
+    offsets?: { stdoutOffset?: number; stderrOffset?: number },
+  ): Promise<SandboxJobState>;
+  stop(context: ToolContext, handle: string): Promise<SandboxJobState>;
+  publish(
+    context: ToolContext,
+    handle: string,
+  ): Promise<{
+    directory: string;
+    manifest: ArtifactRef;
+    files: readonly { path: string; byteLength: number; sha256: string }[];
+  }>;
+}
+
 export interface SaturnPluginRegistrarV1 {
   readonly pluginId: string;
   readonly pluginVersion: string;
   readonly workspaceRoot: string;
   readonly logger: LoggerPort;
+  /** Bind a fixed program during setup. The Host scopes its handles to this plugin and agent. */
+  defineSandboxJob?(definition: SandboxJobDefinition): SandboxJob;
   /** Host-scoped credential redaction for diagnostics and exports. */
   registerSecret?(value: string): void;
   redactValue?(value: JsonValue): JsonValue;

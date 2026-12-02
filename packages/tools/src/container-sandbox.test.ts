@@ -84,6 +84,7 @@ describe('ContainerSandboxBackend & security guards', () => {
       memberId: 'main',
     });
 
+    expect(dockerArgs).not.toContain('--gpus');
     expect(dockerArgs).toContain('--cap-drop=ALL');
     expect(dockerArgs).toContain('--security-opt=no-new-privileges');
     expect(dockerArgs).toContain('--cap-add=SYS_PTRACE');

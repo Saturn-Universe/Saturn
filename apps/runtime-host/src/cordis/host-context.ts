@@ -37,6 +37,10 @@ type PluginHostServices = Pick<
   | 'syncWorkspaceSubpaths'
   | 'onWorkerLifecycle'
 > & {
+  defineSandboxJob?: (
+    pluginId: string,
+    ...args: Parameters<NonNullable<SaturnPluginRegistrarV1['defineSandboxJob']>>
+  ) => ReturnType<NonNullable<SaturnPluginRegistrarV1['defineSandboxJob']>>;
   resolveSessionPaths?: (pluginId: string, sessionId: string) => PluginSessionPaths;
   reportPluginStatus?: (
     pluginId: string,

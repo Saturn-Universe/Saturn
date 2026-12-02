@@ -189,6 +189,7 @@ function mergeSandbox(
     raw?.resources || base?.resources
       ? {
           ...(base?.resources ?? {}),
+          ...(raw?.resources?.gpu_device !== undefined ? { gpuDevice: raw.resources.gpu_device } : {}),
           ...(raw?.resources?.cpus !== undefined ? { cpus: raw.resources.cpus } : {}),
           ...(raw?.resources?.memory_mb !== undefined ? { memoryMb: raw.resources.memory_mb } : {}),
           ...(raw?.resources?.pids_limit !== undefined ? { pidsLimit: raw.resources.pids_limit } : {}),
@@ -197,6 +198,8 @@ function mergeSandbox(
             : {}),
         }
       : undefined;
+  if (resources?.gpuDevice !== undefined && (backend !== 'docker' || scope === 'none'))
+    throw new RuntimeError('SANDBOX_CONFIG_INVALID', 'gpu_device requires an active Docker sandbox');
   const ttlHours = raw?.retention?.ttl_hours ?? base?.retention?.ttlHours;
   const retention =
     raw?.retention || base?.retention
