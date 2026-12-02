@@ -55,6 +55,8 @@ jobs:
           packages/core/src/core.test.ts
           packages/protocol/src/skills.test.ts
           packages/tools/src/container-sandbox.test.ts
+          apps/runtime-host/src/sandbox-job.test.ts
+          tests/sandbox-execution-layer.test.ts
           packages/tools/test/process-manager.test.ts
           packages/tools/test/workspace.test.ts
           tests/storage-artifacts.test.ts

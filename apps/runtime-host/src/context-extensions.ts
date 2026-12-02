@@ -138,6 +138,7 @@ const sandboxReadonlyMountSchema = z.strictObject({
 });
 
 const sandboxResourcesSchema = z.strictObject({
+  gpu_device: z.number().int().nonnegative().optional(),
   cpus: z.number().positive().max(128).optional(),
   memory_mb: z
     .number()

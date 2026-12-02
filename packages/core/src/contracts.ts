@@ -171,6 +171,8 @@ export interface SandboxReadonlyMount {
 }
 
 export interface SandboxResourceLimits {
+  /** Index of the GPU exposed to the main Docker sandbox. */
+  readonly gpuDevice?: number;
   readonly cpus?: number;
   readonly memoryMb?: number;
   readonly pidsLimit?: number;

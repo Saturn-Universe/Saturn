@@ -151,6 +151,7 @@ host_path = "/opt/shared-rules"
 container_path = "/readonly/rules" # container_path MUST start with /readonly/
 
 [modes."code-audit@1".sandbox.resources]
+# gpu_device = 0                  # Optional single NVIDIA device for the main Docker container
 cpus = 2
 memory_mb = 2048
 pids_limit = 256
@@ -305,6 +306,32 @@ Valid `SaturnPluginScopeV1` shapes:
 - `{ kind: 'agentSession', agentSessionId }`
 
 ---
+
+### Offline jobs and durable outputs
+
+A trusted registrar plugin can bind an executable shipped in its image during setup.
+Enable `tools.process_manager` and use a writable main sandbox with `network = "none"`
+and target services disabled. Each launch gets a private working directory beneath
+`/workspace`. The fixed program can read inputs from existing read-only mounts
+under `/readonly/`. Write each declared output relative to the job's working directory.
+
+```js
+// Inside setup(api), then use these methods in the plugin's registered tool handlers.
+const report = api.defineSandboxJob({
+  id: 'dataset-report',
+  program: '/opt/report/bin/summarize',
+  args: ['/readonly/dataset'],
+  timeoutMs: 30 * 60 * 1000,
+  outputs: [{ path: 'summary.json', maxBytes: 1_048_576 }],
+});
+```
+
+- Call `report.start(context)` to obtain a handle and process state. Replaying the same tool execution key recovers its reservation. Scope includes the workspace, Run, agent, plugin and fixed declaration.
+- Use `report.read(context, handle, offsets)` for incremental stdout/stderr and `report.stop(context, handle)` for cancellation. An unknown supervisor status requires reconciliation before retrying.
+- Once the process exits successfully, `await report.publish(context, handle)` returns the output directory, a manifest artifact reference, and a SHA-256 and byte count for each file. The Host also collects completed jobs during successful Run teardown. Failed, cancelled, oversized or incomplete output sets receive no publication receipt.
+- Files live under the session's `plugins/<plugin>/jobs/<handle>/files/`. Publication stages the whole set and commits it with a directory rename. Replaying publication checks the saved bytes. The files survive sandbox retention cleanup. A Host restart can recover saved process handles and receipts; in-flight work still depends on its original container.
+
+To select a GPU, set `sandbox.resources.gpu_device` to a nonnegative device index and use the Docker backend. At Mode activation a disposable offline container checks that `nvidia-smi` sees one GPU using the selected device and image. The main container requests that same device. Configure the NVIDIA container runtime and provide the driver utility in the image or via the driver mount. Worker and target containers receive CPU resources only. For a hardware smoke test, set `SATURN_TEST_GPU_IMAGE` to an existing local image with a POSIX shell and NVIDIA utilities, then run the sandbox execution layer integration suite.
 
 ## 4. Official External Mode Bundles
 
