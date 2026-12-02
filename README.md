@@ -1,10 +1,8 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-logo-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/saturn-logo-light.png">
-  <img alt="Saturn" src="docs/assets/saturn-logo-light.png" width="220">
-</picture>
+<img src="docs/assets/saturn.png" width="128" height="128" alt="">
+
+<h1>Saturn</h1>
 
 <p><strong>中文</strong> · <a href="README.en.md">English</a></p>
 
