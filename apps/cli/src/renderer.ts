@@ -1,5 +1,6 @@
 import type {
   HostStatusSnapshot,
+  SessionHistoryMessage,
   RunProgressApproval,
   RunQueryResult,
   TeamQueryResult,
@@ -40,6 +41,9 @@ export type ToolBlock =
   | { readonly kind: 'web_fetch'; readonly url: string };
 
 export interface RenderProgressEvent {
+  readonly actor?: NonNullable<SessionHistoryMessage['actor']>;
+  readonly deliveryStatus?: string;
+  readonly undelivered?: readonly { memberId: string; agentSessionId: string; commandId: string }[];
   readonly id?: string;
   readonly position: string;
   readonly type: string;

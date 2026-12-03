@@ -1,10 +1,16 @@
 import { isIP } from 'node:net';
 import { CliError } from './cli-diagnostics.js';
-import { decodeCommand } from '@saturn-universe/protocol';
+import { decodeCommand, gatewayWriteTypes } from '@saturn-universe/protocol';
 import type { HostCommandInput } from '@saturn-universe/protocol';
 
 // Freeze the public v1 fields independently of changes to the local IPC schema.
 const fields = {
+  'run.submit': ['input'],
+  'agent.message': ['runId', 'agentSessionId', 'content'],
+  'agent.followup': ['runId', 'agentSessionId', 'content'],
+  'run.steer': ['runId', 'agentSessionId', 'memberId', 'content'],
+  'session.create': ['workspaceId', 'title'],
+  'session.btw': ['sessionId', 'agentSessionId', 'question'],
   'workspace.query': [],
   'host.status': [],
   'session.list': ['workspaceId', 'limit'],
@@ -30,15 +36,27 @@ export class GatewayError extends CliError {
   }
 }
 
-export function decodeRemoteCommand(body: string) {
+export const remoteWrites = new Set<HostCommandInput['type']>(gatewayWriteTypes);
+export function decodeRemoteCommand(body: string, role?: 'observer' | 'collaborator' | 'lead') {
   let envelope: ReturnType<typeof decodeCommand>;
   try {
-    envelope = decodeCommand(body);
+    const value = JSON.parse(body);
+    if (value?.command?.type === 'run.submit') {
+      const { type, sessionId, content, ...other } = value.command;
+      if (Object.keys(other).length || typeof content !== 'string' || !content.trim()) throw new Error();
+      // The authenticated gateway substitutes its published workspace before IPC.
+      value.command = {
+        type,
+        input: { workspaceId: 'published', sessionId, content: [{ type: 'text', text: content }] },
+      };
+    }
+    envelope = decodeCommand(JSON.stringify(value));
   } catch {
     throw new GatewayError(400, 'INVALID_COMMAND');
   }
   const type = envelope.command.type;
   if (!Object.hasOwn(fields, type)) throw new GatewayError(403, 'REMOTE_READ_ONLY');
+  if (role === 'observer' && remoteWrites.has(type)) throw new GatewayError(403, 'REMOTE_FORBIDDEN');
   const allowed: readonly string[] = fields[type as keyof typeof fields];
   if (Object.keys(envelope.command).some((key) => key !== 'type' && !allowed.includes(key)))
     throw new GatewayError(400, 'INVALID_COMMAND');

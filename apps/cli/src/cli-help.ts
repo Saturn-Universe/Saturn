@@ -14,8 +14,12 @@ type HelpTopic = {
 );
 
 const topics: Readonly<Record<string, HelpTopic>> = {
+  steer: {
+    summary: '远程定向纠偏',
+    options: 'saturn --remote ALIAS steer --run RUN_ID [--member MEMBER_ID] [--token-stdin] "内容"',
+  },
   serve: {
-    summary: '发布当前工作区的只读网关',
+    summary: '发布当前工作区的协作网关',
     options: '[--bind HOST:PORT] [--tls-cert FILE --tls-key FILE] [--host-identity UID|SID] [--unsafe-http]',
   },
   access: {
@@ -125,7 +129,7 @@ export const help = [
   '  saturn                 打开工作台',
   '  saturn provider add    连接 AI 服务',
   '  saturn --session ID    打开已有对话',
-  '  saturn --remote ALIAS   以只读方式打开远程工作台',
+  '  saturn --remote ALIAS   按成员角色打开远程工作台',
   '  saturn --version, -v   显示版本',
   '',
   ...Object.entries(topics).map(([name, { summary }]) => '  saturn ' + name.padEnd(16) + summary),
