@@ -220,7 +220,7 @@ it(
                     return { effect: 'none', outcome: { status: 'success', content: [] } };
                   },
                 },
-                ['4'],
+                [ctx.saturnTools.defaultVersion({ ...defaultCapabilities, tools: true })],
               );
             },
           },

@@ -124,6 +124,7 @@ export function receiveCommands(
   writer: ReplyWriter,
   handle: (request: ReturnType<typeof decodeCommand>, connection: AbortSignal) => Promise<ProtocolReply>,
   failure: (requestId: string, error: unknown) => ProtocolReply,
+  decode = decodeCommand,
 ): void {
   const reader = new IpcFrameReader(maxFrameBytes);
   const connection = new AbortController();
@@ -142,7 +143,7 @@ export function receiveCommands(
       }
       let request: ReturnType<typeof decodeCommand>;
       try {
-        request = decodeCommand(frame);
+        request = decode(frame);
       } catch (error) {
         writer.write(failure('unknown', error));
         continue;

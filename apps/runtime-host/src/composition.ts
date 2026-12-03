@@ -561,6 +561,15 @@ async function assembleRuntime(
   }
   async function verifyRunVersions(runId: RunId) {
     const { config, route } = await environment.load(runId);
+    const state = await store.stateReader.run(runId);
+    const remoteRun =
+      config.remoteInitiated ||
+      state.deliveries?.some((d) => 'memberId' in d.actor && d.status !== 'undelivered');
+    if (remoteRun && !resolveModeSelector(config.modeRef, availableModes)?.remoteWrite)
+      throw new RuntimeError(
+        'PLUGIN_VERSION_UNAVAILABLE',
+        'Remote access to the configured Mode is disabled',
+      );
     await verifyConfigVersions(config);
     const [owned, turns] = await Promise.all([
       store.stateReader.ownedAgentSessions(runId),
@@ -581,6 +590,8 @@ async function assembleRuntime(
         ['completed', 'failed', 'interrupted', 'stopped'].includes(member.status)
       )
         continue;
+      if (remoteRun && !resolveModeSelector(config.modeRef, availableModes)?.remoteWrite)
+        throw new RuntimeError('PLUGIN_VERSION_UNAVAILABLE', 'Remote access to the worker Mode is disabled');
       await (await workerRuntime(runId, agentSessionId, config.modeRef)).verify(config);
     }
     for (const turn of turns) {
@@ -596,7 +607,24 @@ async function assembleRuntime(
       }
     }
   }
+  async function allowsRemoteInput(runId: RunId, agentSessionId: AgentSessionId) {
+    const main = await environment.load(runId);
+    const target = await environment.load(runId, agentSessionId);
+    const team = await store.stateReader.team?.(runId);
+    const active =
+      team?.members.filter((m) => !['completed', 'failed', 'interrupted', 'stopped'].includes(m.status)) ??
+      [];
+    const others = await Promise.all(
+      active
+        .filter((m) => m.agentSessionId !== agentSessionId && m.agentSessionId !== main.route.agentSessionId)
+        .map((m) => environment.load(runId, m.agentSessionId)),
+    );
+    return [main, target, ...others].every(
+      (env) => resolveModeSelector(env.config.modeRef, availableModes)?.remoteWrite === true,
+    );
+  }
   const agent = createAgentLoop({
+    allowsRemoteInput,
     logger,
     environment,
     state: store.stateReader,
@@ -758,7 +786,7 @@ async function assembleRuntime(
       throw new RuntimeError('PLUGIN_VERSION_UNAVAILABLE', `Worker Mode ${selector} is unavailable`);
     return ref && ref !== activeMode.ref ? workers.acquire(ref, runId, agentSessionId) : worker;
   }
-  function freezeWorker(
+  async function freezeWorker(
     runId: RunId,
     parent: RunConfig,
     team: TeamConfig,
@@ -775,6 +803,14 @@ async function assembleRuntime(
       ancestor = team.members.find(({ id }) => id === ancestorParent);
     }
     const ref = selector ? resolveModeSelector(selector, availableModes)?.ref : parent.modeRef;
+    if (
+      (parent.remoteInitiated ||
+        (await store.stateReader.run(runId)).deliveries?.some(
+          (d) => 'memberId' in d.actor && d.status !== 'undelivered',
+        )) &&
+      (!ref || !resolveModeSelector(ref, availableModes)?.remoteWrite)
+    )
+      throw new RuntimeError('MODE_READ_ONLY', 'This worker Mode does not accept remote tasks');
     if (!ref) throw new RuntimeError('INVALID_TEAM_CONFIG', `Unknown worker Mode: ${selector}`);
     return workerRuntime(runId, agentSessionId, ref).then((runtime) =>
       runtime.freeze(parent, team, agentSessionId, depth),
@@ -1059,10 +1095,12 @@ async function assembleRuntime(
         ...(boardUrl ? { boardUrl } : {}),
         activeMode: {
           ref: activeMode.ref,
+          ...(activeMode.remoteWrite ? { remoteWrite: true } : {}),
           displayName: activeMode.displayName,
           description: activeMode.description,
         },
-        availableModes: availableModes.map(({ ref, displayName, description }) => ({
+        availableModes: availableModes.map(({ ref, displayName, description, remoteWrite }) => ({
+          ...(remoteWrite ? { remoteWrite } : {}),
           ref,
           displayName,
           description,
@@ -1130,11 +1168,17 @@ async function assembleRuntime(
   return runtime;
 
   async function handle(request: HostProtocolRequest, requestSignal?: AbortSignal): Promise<JsonValue> {
-    const { command, commandId } = request;
+    const { command, actor } = request;
+    const commandId = actor
+      ? (('member:' + hash([actor.memberId, request.commandId])) as typeof request.commandId)
+      : request.commandId;
+    if (actor && command.type === 'session.create' && !activeMode.remoteWrite)
+      throw new RuntimeError('MODE_READ_ONLY', 'Mode is read-only');
     switch (command.type) {
       case 'session.mode.select':
         throw new RuntimeError('UNSUPPORTED', 'Session Mode selection belongs to the Host');
       case 'run.submit': {
+        if (actor && !activeMode.remoteWrite) throw new RuntimeError('MODE_READ_ONLY', 'Mode is read-only');
         return lifecycle.withAdmission<HostCommandResults['run.submit']>(async () => {
           const identity = { version: 2 as const, hash: hash({ version: 2, command }) };
           const previous = await store.receipt(commandId);
@@ -1365,20 +1409,157 @@ async function assembleRuntime(
                 content: input.content,
                 config: previousMain
                   ? prepareAgentConfig(withContext, 'main', previousMain.payload.membership.agentSessionId)
-                  : withContext,
+                  : { ...withContext, ...(actor ? { remoteInitiated: true as const } : {}) },
                 ...(input.workingDirectoryUri ? { workingDirectoryUri: input.workingDirectoryUri } : {}),
               },
             },
             previous ? undefined : identity,
             prepareAgentConfig,
+            request.actor,
           )) as Pick<HostCommandResults['run.submit'], 'runId' | 'turnId'>;
           if (!previous) schedule(result.runId);
           return { runId: result.runId, turnId: result.turnId };
         });
       }
-      case 'run.steer':
-        await loop.steer(commandId, command);
-        return { runId: command.runId, accepted: true } satisfies HostCommandResults['run.steer'];
+      case 'agent.followup': {
+        const thread = await environment.load(command.runId, command.agentSessionId);
+        if (thread.membership?.role !== 'worker')
+          throw new RuntimeError('INVALID_TARGET', 'Select a worker thread');
+        if (actor && !(await allowsRemoteInput(command.runId, command.agentSessionId)))
+          throw new RuntimeError('MODE_READ_ONLY', 'Mode is read-only');
+        const state = await store.stateReader.run(command.runId);
+        const team = await store.stateReader.team?.(command.runId);
+        const member = team?.members.find((m) => m.agentSessionId === command.agentSessionId);
+        if (
+          !isTerminalRunStatus(state.status) &&
+          member &&
+          !['completed', 'failed', 'interrupted', 'stopped'].includes(member.status)
+        )
+          throw new RuntimeError('INVALID_TARGET', 'The selected worker thread is still active');
+        const surface = await store.surfaceReader.read(command.agentSessionId);
+        const history = surface.items
+          .filter(
+            (item) => item.active && item.message.runId === command.runId && item.message.role !== 'tool',
+          )
+          .map(({ message, actor }) => ({
+            role: message.role,
+            ...(actor ? { speaker: actor.name } : {}),
+            content: 'content' in message ? message.content : [],
+          }));
+        return handle(
+          {
+            ...request,
+            command: {
+              type: 'run.submit',
+              input: {
+                workspaceId: thread.route.workspaceId,
+                sessionId: thread.route.sessionId,
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      sourceRunId: command.runId,
+                      sourceThread: command.agentSessionId,
+                      history,
+                    }),
+                  },
+                  { type: 'text', text: command.content },
+                ],
+              },
+            },
+          },
+          requestSignal,
+        );
+      }
+      case 'agent.message':
+      case 'run.steer': {
+        if (command.type === 'run.steer' && !actor && !command.memberId && !command.agentSessionId) {
+          await loop.steer(commandId, command);
+          return { runId: command.runId, accepted: true };
+        }
+        const { runId } = command;
+        const main = await environment.load(runId);
+        const team = await store.stateReader.team?.(runId);
+        const requestedMember = command.type === 'run.steer' ? command.memberId : undefined;
+        const member = requestedMember
+          ? team?.members.find((m) => m.id === requestedMember)
+          : team?.members.find((m) => m.agentSessionId === command.agentSessionId);
+        const target = member?.agentSessionId ?? command.agentSessionId ?? main.route.agentSessionId;
+        const identity = {
+          type: command.type,
+          runId,
+          agentSessionId: requestedMember && requestedMember !== 'main' && !member ? requestedMember : target,
+          content: command.content,
+        };
+        const previous = await journal.receipt(commandId, identity);
+        if (requestedMember && requestedMember !== 'main' && !member)
+          throw new RuntimeError('INVALID_TARGET', 'Member is not in this run');
+        if (requestedMember && command.agentSessionId)
+          throw new RuntimeError('INVALID_TARGET', 'Ambiguous target');
+        if (command.type === 'agent.message' && target === main.route.agentSessionId)
+          throw new RuntimeError('INVALID_TARGET', 'Select a worker thread');
+        if (!previous) {
+          if (target !== main.route.agentSessionId && !member)
+            throw new RuntimeError('INVALID_TARGET', 'Target is not a member of this run');
+          if (actor && !(await allowsRemoteInput(runId, target)))
+            throw new RuntimeError('MODE_READ_ONLY', 'Mode is read-only');
+          const { workspaceId, sessionId } = main.route;
+          await journal.append(
+            commandId,
+            [
+              journal.event(
+                'run.delivery.accepted',
+                { kind: 'run', runId, workspaceId, sessionId },
+                {
+                  key: commandId,
+                  commandId: request.commandId,
+                  agentSessionId: target,
+                  memberId: member?.id ?? 'main',
+                  kind: command.type === 'run.steer' ? 'steer' : 'message',
+                  content: command.content,
+                },
+              ),
+            ],
+            undefined,
+            identity,
+            actor ?? { kind: 'user', id: 'local' },
+          );
+        }
+        const state = await store.stateReader.run(runId);
+        if (
+          state.deliveries?.some((d) => d.key === commandId && d.status === 'accepted') &&
+          (!actor || (await allowsRemoteInput(runId, target)))
+        ) {
+          if (command.type === 'run.steer')
+            (await workerRuntime(runId, target)).agent.interruptForDelivery(target);
+          void loop.wakeTeam(runId);
+          if (state.status === 'paused' && !state.pluginBlock) {
+            try {
+              await loop.resume(runId, ('wake:' + commandId) as typeof commandId);
+              schedule(runId);
+            } catch (error) {
+              if (
+                !(error instanceof RuntimeError && ['RUN_BLOCKED', 'INVALID_TRANSITION'].includes(error.code))
+              )
+                throw error;
+            }
+          }
+        }
+        const receipt = (await store.stateReader.run(runId)).deliveries?.find(
+          (item) => item.key === commandId,
+        );
+        if (!receipt) throw new RuntimeError('IDEMPOTENCY_CONFLICT', 'Command ID belongs to another command');
+        if (!actor && command.type === 'run.steer' && !command.memberId) return { runId, accepted: true };
+        return {
+          runId,
+          commandId: request.commandId,
+          accepted: true,
+          memberId: receipt.memberId,
+          agentSessionId: receipt.agentSessionId,
+          position: receipt.position,
+          status: receipt.status,
+        };
+      }
       case 'run.cancel': {
         return withRun<HostCommandResults['run.cancel']>(command.runId, async () => {
           const { work } = await loop.requestCancel(command.runId, commandId, command.reason);
@@ -1678,7 +1859,7 @@ async function assembleRuntime(
         return result as unknown as JsonValue;
       }
       default:
-        return admission.handle(commandId, command);
+        return admission.handle(commandId, command, undefined, undefined, request.actor);
     }
   }
 }

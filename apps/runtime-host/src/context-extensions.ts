@@ -205,6 +205,7 @@ const modeTeamSchema = z.strictObject({
 const modeLimitsSchema = z.strictObject(configuredRunBudgetShape());
 
 const modeDefinitionShape = {
+  remote_write: z.boolean().optional(),
   display_name: z.string().trim().min(1).max(200).optional(),
   description: z.string().trim().min(1).max(1000).optional(),
   instructions: instructionsText.optional(),

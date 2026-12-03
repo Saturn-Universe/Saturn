@@ -96,10 +96,12 @@ export interface RuntimeJournal {
     events: readonly EventIntent[] | ((nextStepOrdinal: number) => readonly EventIntent[]),
     turnId?: TurnId,
     command?: unknown,
+    actor?: import('./contracts.js').EventMetadata['actor'],
   ): Promise<CommitReceipt>;
 }
 
 export interface ExecutionEnvironment {
+  readonly actor?: import('./contracts.js').MemberActor;
   readonly route: AgentExecutionScope;
   readonly config: RunConfig;
   readonly workingDirectory: string;

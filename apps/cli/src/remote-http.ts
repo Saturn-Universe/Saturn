@@ -94,9 +94,29 @@ export class RemoteHostTransport implements HostTransport {
       throw new CliError('INVALID_REPLY');
     return info;
   }
-  exchange(request: Parameters<HostTransport['exchange']>[0], timeout: number, signal?: AbortSignal) {
-    const body = JSON.stringify(request);
+  async exchange(request: Parameters<HostTransport['exchange']>[0], timeout: number, signal?: AbortSignal) {
+    let publicCommand: unknown = request.command;
+    if (request.command.type === 'run.submit') {
+      const { workspaceId: _workspace, sessionId, content, ...other } = request.command.input;
+      if (Object.keys(other).length || content.length !== 1 || content[0]?.type !== 'text')
+        throw new CliError('INVALID_COMMAND');
+      publicCommand = { type: 'run.submit', sessionId, content: content[0].text };
+    }
+    const body = JSON.stringify({ ...request, command: publicCommand });
     decodeRemoteCommand(body);
-    return remoteRequest(this.origin, '/v1/commands', this.#token, body, timeout, signal);
+    const send = () => remoteRequest(this.origin, '/v1/commands', this.#token, body, timeout, signal);
+    try {
+      return await send();
+    } catch (error) {
+      if (
+        signal?.aborted ||
+        !['agent.message', 'run.steer', 'session.create', 'run.submit', 'agent.followup'].includes(
+          request.command.type,
+        ) ||
+        !(error instanceof CliError && ['HOST_TIMEOUT', 'HOST_DISCONNECTED'].includes(error.code))
+      )
+        throw error;
+      return send();
+    }
   }
 }

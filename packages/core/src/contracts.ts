@@ -229,6 +229,7 @@ export interface ModeTeamConfig {
 export type ModeLimitsConfig = Partial<RuntimeLimits>;
 
 export interface ModeDefinition {
+  readonly remoteWrite?: boolean;
   readonly ref: string;
   readonly displayName: string;
   readonly description: string;
@@ -245,12 +246,14 @@ export interface ModeDefinition {
 }
 
 export interface ModeSummary {
+  readonly remoteWrite?: boolean;
   readonly ref: string;
   readonly displayName: string;
   readonly description: string;
 }
 
 export interface RunConfig {
+  readonly remoteInitiated?: true;
   readonly modeRef: string;
   readonly team?: TeamConfig;
   readonly teamMaxDepth?: number;
@@ -706,6 +709,8 @@ export type RunTransition =
 export type RunEventType =
   | 'run.created'
   | 'run.agent.attached'
+  | 'run.delivery.accepted'
+  | 'run.delivery.closed'
   | 'run.team.planned'
   | 'run.team.member.stop_requested'
   | 'run.team.message.sent'
@@ -725,8 +730,17 @@ export type ScopeFor<K> = K extends WorkspaceEventType
       : K extends 'agent_session.created' | 'agent_session.archived' | 'surface.compacted'
         ? AgentSessionEventScope
         : AgentExecutionScope;
+export type GatewayMember = {
+  readonly memberId: string;
+  readonly deviceId: string;
+  readonly name: string;
+  readonly role: 'observer' | 'collaborator' | 'lead';
+};
+export type MemberActor = GatewayMember & { readonly kind: 'user'; readonly id: string };
 export interface EventMetadata {
-  readonly actor: { readonly kind: 'user' | 'runtime' | 'agent' | 'recovery'; readonly id: string };
+  readonly actor:
+    | MemberActor
+    | { readonly kind: 'user' | 'runtime' | 'agent' | 'recovery'; readonly id: string };
   readonly correlationId: string;
   readonly causationId: EventId | null;
   readonly commandId: CommandId;
@@ -772,6 +786,11 @@ export interface EventDataMap {
     readonly submissionIdentityVersion?: 2;
   };
   'run.agent.attached': { readonly membership: RunAgent };
+  'run.delivery.accepted': Pick<
+    Delivery,
+    'key' | 'commandId' | 'agentSessionId' | 'memberId' | 'kind' | 'content'
+  >;
+  'run.delivery.closed': { readonly key: string };
   'run.team.planned': {
     readonly plannerAgentSessionId: AgentSessionId;
     readonly decision: 'single' | 'team';
@@ -866,6 +885,7 @@ export interface EventDataMap {
   'step.interrupted': { readonly stepId: StepId; readonly reason: string };
   'message.user.added': {
     readonly message: UserMessage;
+    readonly deliveryKey?: string;
     readonly steering?: true;
     readonly steeringSource?: 'main';
   };
@@ -1015,6 +1035,7 @@ export interface EventCodecRegistry {
 }
 
 export interface SurfaceItem {
+  readonly actor?: MemberActor;
   readonly message: Message;
   readonly sourceEventId: EventId;
   readonly orderSeq: number;
@@ -1576,6 +1597,7 @@ export interface ToolDefinition {
   readonly abortGraceMs?: number;
 }
 export interface ToolContext {
+  readonly actor?: EventMetadata['actor'];
   readonly workspaceId: WorkspaceId;
   readonly sessionId: SessionId;
   readonly runId: RunId;
@@ -1928,7 +1950,21 @@ export interface RunLoop {
   cancel(runId: RunId, commandId: CommandId, reason: string): Promise<void>;
   resume(runId: RunId, commandId: CommandId): Promise<void>;
 }
+export type Delivery = {
+  readonly key: string;
+  readonly commandId: string;
+  readonly agentSessionId: AgentSessionId;
+  readonly memberId: string;
+  readonly kind: 'message' | 'steer';
+  readonly content: string;
+  readonly actor: EventMetadata['actor'];
+  readonly status: 'accepted' | 'delivered' | 'undelivered';
+  readonly closedAt?: EventPosition;
+  readonly position: EventPosition;
+};
+
 export interface RunState {
+  readonly deliveries?: readonly Delivery[];
   readonly runId: RunId;
   readonly status: RunStatus;
   readonly pauseReason?: PauseReason;
@@ -2060,6 +2096,7 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
   readonly config?: Partial<
     Omit<
       RunConfig,
+      | 'remoteInitiated'
       | 'providerBinding'
       | 'contextExtensions'
       | 'toolSnapshot'
@@ -2085,9 +2122,22 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
 };
 export type HostCommand =
   | Exclude<RuntimeCommand, { readonly type: 'run.submit' | 'tool.approval.resolve' }>
+  | {
+      readonly type: 'agent.message';
+      readonly runId: RunId;
+      readonly agentSessionId: AgentSessionId;
+      readonly content: string;
+    }
+  | {
+      readonly type: 'agent.followup';
+      readonly runId: RunId;
+      readonly agentSessionId: AgentSessionId;
+      readonly content: string;
+    }
   | { readonly type: 'session.mode.select'; readonly sessionId: SessionId; readonly modeRef: string }
   | {
       readonly type: 'run.steer';
+      readonly memberId?: string;
       readonly runId: RunId;
       readonly content: string;
       readonly agentSessionId?: AgentSessionId;
@@ -2150,6 +2200,7 @@ export type HostCommand =
       readonly interactive?: boolean;
     };
 export type HostProtocolRequest = Omit<ProtocolRequest, 'command'> & {
+  readonly actor?: MemberActor;
   readonly command: HostCommand;
 };
 
@@ -2183,6 +2234,7 @@ export interface SessionListItem {
 }
 
 export type SessionHistoryMessage = {
+  readonly actor?: MemberActor;
   readonly id: string;
   readonly runId: string;
   readonly position: string;

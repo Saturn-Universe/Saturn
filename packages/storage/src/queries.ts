@@ -349,6 +349,35 @@ export function createProjectionReaders(
       const run = found(state.runs[id]);
       const agentSessionId = related ?? state.indexes.mainMembershipByRun[id];
       const member = found(state.memberships[`${id}:${agentSessionId}`]);
+      const items = state.surfaces[member.agentSessionId]?.items ?? [];
+      let actor: ExecutionEnvironment['actor'];
+      for (let i = items.length - 1; i >= 0; i--) {
+        const item = items[i]!;
+        if (item.message.runId === id && item.message.role === 'user') {
+          actor = item.actor;
+          break;
+        }
+      }
+      if (!actor && member.config.remoteInitiated) {
+        // A scheduler-authored task or reminder inherits the last human input on this thread.
+        const human = db
+          .prepare(
+            "SELECT actor_json FROM events_decoded WHERE run_id=? AND agent_session_id=? AND event_type='message.user.added' AND json_extract(actor_json,'$.kind')='user' ORDER BY position DESC LIMIT 1",
+          )
+          .get(id, member.agentSessionId) as { actor_json: string } | undefined;
+        if (human) {
+          const identity = JSON.parse(
+            human.actor_json,
+          ) as import('@saturn-universe/core').EventMetadata['actor'];
+          if ('memberId' in identity) actor = identity;
+        } else {
+          const main = state.indexes.mainMembershipByRun[id];
+          if (main)
+            actor = state.surfaces[main]?.items.find(
+              (item) => item.message.runId === id && item.message.role === 'user',
+            )?.actor;
+        }
+      }
       return {
         route: {
           kind: 'agent_session',
@@ -360,6 +389,7 @@ export function createProjectionReaders(
         },
         config: member.config,
         membership: member,
+        ...(actor ? { actor } : {}),
         workingDirectory: member.branchWorkingDirectoryUri ?? run.workingDirectoryUri,
       };
     },
@@ -651,7 +681,7 @@ const visibleHistory = `(
 )`;
 
 function historyMessage(
-  row: { payload_json: string; run_id: string },
+  row: { payload_json: string; run_id: string; actor_json: string },
   position: string,
   offset: number,
   state: ProjectionState,
@@ -676,6 +706,7 @@ function historyMessage(
     response?: ModelResponse;
     reasoningSummary?: string;
   };
+  const actor = JSON.parse(row.actor_json) as import('@saturn-universe/core').EventMetadata['actor'];
   const callId = message?.result?.toolCallId;
   const call = callId ? state.calls[callId] : undefined;
   const text = !message
@@ -739,6 +770,7 @@ function historyMessage(
   }
 
   return {
+    ...(message?.role === 'user' && 'memberId' in actor ? { actor } : {}),
     id: message?.id ?? (response?.requestId ?? requestId)!,
     runId: message?.runId ?? row.run_id,
     role: message?.role ?? 'thinking',
@@ -790,11 +822,11 @@ export function readSessionHistory(
   if (command.type === 'session.history.message') {
     const row = db
       .prepare(
-        `SELECT payload_json, run_id FROM events_decoded e WHERE e.position=? AND e.session_id=? AND e.agent_session_id=? AND ${visible}`,
+        `SELECT payload_json, run_id, actor_json FROM events_decoded e WHERE e.position=? AND e.session_id=? AND e.agent_session_id=? AND ${visible}`,
       )
       .get(eventPositionCodec.toDatabase(command.position), sessionId, agent ?? null, generation, generation);
     return historyMessage(
-      found(row) as { payload_json: string; run_id: string },
+      found(row) as { payload_json: string; run_id: string; actor_json: string },
       command.position,
       command.offset,
       state,
@@ -808,7 +840,7 @@ export function readSessionHistory(
   const rows = agent
     ? db
         .prepare(
-          `SELECT e.position,e.payload_json,e.run_id FROM events_decoded e WHERE e.agent_session_id=? AND e.session_id=?
+          `SELECT e.position,e.payload_json,e.run_id,e.actor_json FROM events_decoded e WHERE e.agent_session_id=? AND e.session_id=?
        AND e.position ${command.before ? '<' : '<='} ? AND ${visible}
        ORDER BY e.position DESC LIMIT ?`,
         )
@@ -817,7 +849,7 @@ export function readSessionHistory(
     : [];
   const { entries: messages, nextPosition: nextBefore } = collectSessionPage(rows, command.limit, (row) => {
     return historyMessage(
-      row as { payload_json: string; run_id: string },
+      row as { payload_json: string; run_id: string; actor_json: string },
       eventPositionCodec.fromDatabase(row.position as bigint),
       0,
       state,

@@ -417,6 +417,47 @@ function applyEvent(s: ProjectionState, e: RuntimeEvent, hash: Hash): void {
       r = { ...rest, ...(e.payload.block ? { pluginBlock: e.payload.block } : {}) };
       break;
     }
+    case 'run.delivery.accepted': {
+      const { key, agentSessionId, memberId } = e.payload;
+      const member = s.teams[e.scope.runId]?.members.find((m) => m.agentSessionId === agentSessionId);
+      const main = s.indexes.mainMembershipByRun[e.scope.runId] === agentSessionId;
+      if (
+        !r ||
+        isTerminalRunStatus(r.status) ||
+        r.status === 'cancelling' ||
+        (!main &&
+          (!member ||
+            member.id !== memberId ||
+            member.stopRequest ||
+            ['completed', 'failed', 'interrupted', 'stopped'].includes(member.status)))
+      )
+        throw new RuntimeError('TARGET_ENDED', 'Target has ended');
+      if ((main && memberId !== 'main') || r.deliveries?.some((d) => d.key === key))
+        invalid('invalid delivery target or duplicate receipt');
+      r = {
+        ...r,
+        deliveries: [
+          ...(r.deliveries ?? []),
+          {
+            ...e.payload,
+            position: e.position,
+            actor: e.metadata.actor,
+            status: 'accepted',
+          },
+        ],
+      };
+      break;
+    }
+    case 'run.delivery.closed':
+      if (!r?.deliveries?.some((d) => d.key === e.payload.key && d.status === 'accepted'))
+        invalid('missing pending delivery');
+      r = {
+        ...r,
+        deliveries: r.deliveries.map((d) =>
+          d.key === e.payload.key ? { ...d, status: 'undelivered', closedAt: e.position } : d,
+        ),
+      };
+      break;
     case 'run.team.planned':
       planTeam(s, e, r);
       break;
@@ -473,6 +514,28 @@ function applyEvent(s: ProjectionState, e: RuntimeEvent, hash: Hash): void {
       const exhaustive: never = e;
       throw new Error(`unsupported event ${String(exhaustive)}`);
     }
+  }
+  if (
+    r?.deliveries &&
+    (isTerminalRunEventType(e.type) ||
+      e.type === 'turn.completed' ||
+      e.type === 'turn.failed' ||
+      e.type === 'turn.interrupted' ||
+      e.type === 'agent_session.archived')
+  ) {
+    const wholeRun = isTerminalRunEventType(e.type);
+    const target = e.scope.kind === 'agent_session' ? e.scope.agentSessionId : undefined;
+    const main = s.indexes.mainMembershipByRun[r.runId];
+    // The coordinator can accept another turn while the run remains open.
+    if (wholeRun || target !== main)
+      r = {
+        ...r,
+        deliveries: r.deliveries.map((d) =>
+          d.status === 'accepted' && (wholeRun || d.agentSessionId === target)
+            ? { ...d, status: 'undelivered', closedAt: e.position }
+            : d,
+        ),
+      };
   }
   if (scope.kind === 'agent_session')
     s.surfaces[scope.agentSessionId] = reduceSurface(s.surfaces[scope.agentSessionId]!, e, hash);
@@ -973,7 +1036,7 @@ function reduceTurnEvent(
       if (
         t.runId !== m.runId ||
         t.agentSessionId !== m.agentSessionId ||
-        (e.payload.steering
+        (e.payload.steering || e.payload.deliveryKey
           ? t.status !== 'running' ||
             r?.status !== 'running' ||
             s.indexes.activeModelByAgentSession[m.agentSessionId] !== undefined ||
@@ -981,6 +1044,20 @@ function reduceTurnEvent(
           : t.inputMessageId !== m.id)
       )
         invalid('input does not match turn');
+      if (e.payload.deliveryKey) {
+        const next = r?.deliveries?.find(
+          (d) => d.agentSessionId === m.agentSessionId && d.status === 'accepted',
+        );
+        if (
+          !r ||
+          !next ||
+          next.key !== e.payload.deliveryKey ||
+          canonicalJson(next.actor) !== canonicalJson(e.metadata.actor) ||
+          canonicalJson(m.content) !== canonicalJson([{ type: 'text', text: next.content }])
+        )
+          invalid('delivery must consume the oldest pending message for this agent');
+        r = { ...r, deliveries: r.deliveries!.map((d) => (d === next ? { ...d, status: 'delivered' } : d)) };
+      }
       break;
     }
   }

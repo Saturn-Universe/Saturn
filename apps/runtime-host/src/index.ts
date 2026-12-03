@@ -2,13 +2,13 @@
 import { createRequire } from 'node:module';
 import { grantGatewayAccess } from './gateway-ipc.js';
 import { createServer } from 'node:net';
-import { mkdir, realpath, chmod, lstat, unlink } from 'node:fs/promises';
+import { mkdir, realpath, lstat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { RuntimeError, sameWorkspaceRootUri } from '@saturn-universe/core';
 import { openSqliteStore } from '@saturn-universe/storage';
-import { resolveHostEndpoint } from '@saturn-universe/protocol';
+import { decodeCommand, decodeGatewayCommand, resolveHostEndpoint } from '@saturn-universe/protocol';
 import type { HostStatusSnapshot, ProtocolReply } from '@saturn-universe/protocol';
 import { acquireOwnership } from './ownership.js';
 import { composeRuntime } from './composition.js';
@@ -71,54 +71,66 @@ async function main(): Promise<void> {
     const writers = new Map<import('node:net').Socket, ReplyWriter>();
     let closing = false;
     let accepting = false;
-    const server = createServer((socket) => {
-      if (!accepting) {
-        // The Windows ACL helper opens a handle during startup. No command is accepted yet.
+    const servers: ReturnType<typeof createServer>[] = [];
+    async function listen(address: string, gateway: boolean) {
+      const server = createServer((socket) => {
+        if (!accepting) {
+          // The Windows ACL helper opens a handle during startup. No command is accepted yet.
+          socket.on('error', () => {});
+          socket.setTimeout(5000, () => socket.destroy());
+          socket.resume();
+          return;
+        }
+        if (closing) {
+          socket.end();
+          return;
+        }
+        sockets.add(socket);
+        const writer = new ReplyWriter(socket);
+        writers.set(socket, writer);
         socket.on('error', () => {});
-        socket.setTimeout(5000, () => socket.destroy());
-        socket.resume();
-        return;
-      }
-      if (closing) {
-        socket.end();
-        return;
-      }
-      sockets.add(socket);
-      const writer = new ReplyWriter(socket);
-      writers.set(socket, writer);
-      socket.on('error', () => {});
-      socket.on('close', () => {
-        sockets.delete(socket);
-        writers.delete(socket);
-      });
-      receiveCommands(socket, writer, commands.submit, failure);
-    });
-    if (process.platform !== 'win32') {
-      const stale = await lstat(endpoint).catch(() => undefined);
-      if (stale) {
-        if (!stale.isSocket())
-          throw new RuntimeError('IPC_PATH_EXISTS', 'IPC endpoint is not a stale socket');
-        await unlink(endpoint).catch(() => {
-          throw new RuntimeError('IPC_PATH_EXISTS', 'Stale IPC socket could not be removed');
+        socket.on('close', () => {
+          sockets.delete(socket);
+          writers.delete(socket);
         });
+        receiveCommands(
+          socket,
+          writer,
+          commands.submit,
+          failure,
+          gateway ? decodeGatewayCommand : decodeCommand,
+        );
+      });
+      if (process.platform !== 'win32') {
+        const stale = await lstat(address).catch(() => undefined);
+        if (stale) {
+          if (!stale.isSocket())
+            throw new RuntimeError('IPC_PATH_EXISTS', 'IPC endpoint is not a stale socket');
+          await unlink(address).catch(() => {
+            throw new RuntimeError('IPC_PATH_EXISTS', 'Stale IPC socket could not be removed');
+          });
+        }
       }
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        // Bind with owner-only permissions even if the caller uses a permissive umask.
+        const previous = process.platform === 'win32' ? undefined : process.umask(0o177);
+        try {
+          server.listen(address, () => resolve());
+        } finally {
+          if (previous !== undefined) process.umask(previous);
+        }
+      });
+      servers.push(server);
+      await grantGatewayAccess(address, gateway ? args.gatewayIdentity : undefined);
     }
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      // Bind with owner-only permissions even if the caller uses a permissive umask.
-      const previous = process.platform === 'win32' ? undefined : process.umask(0o177);
-      try {
-        server.listen(endpoint, () => resolve());
-      } finally {
-        if (previous !== undefined) process.umask(previous);
-      }
-    });
     try {
-      if (args.gatewayIdentity) await grantGatewayAccess(endpoint, args.gatewayIdentity);
-      else if (process.platform !== 'win32') await chmod(endpoint, 0o600);
+      await listen(endpoint, false);
+      await listen(resolveHostEndpoint(root, { gateway: true }).endpoint, true);
       accepting = true;
     } catch (error) {
-      server.close();
+      for (const server of servers) server.close();
+      for (const socket of sockets) socket.destroy();
       throw error;
     }
     // Composition awaits external module imports and Cordis startup before IPC opens.
@@ -139,7 +151,7 @@ async function main(): Promise<void> {
       if (closing) return;
       closing = true;
       unsubscribeCursor();
-      server.close();
+      for (const server of servers) server.close();
       await commands.close();
       await Promise.all([...writers.values()].map((writer) => writer.drain()));
       for (const socket of sockets) socket.end();

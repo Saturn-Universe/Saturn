@@ -6,7 +6,7 @@ import { accessDirectory } from './access-paths.js';
 import { AccessStore } from './access-store.js';
 import { CliError, UsageError } from './cli-diagnostics.js';
 import { atomicWriteText } from './config-file.js';
-import { localHostTransport, workspaceRoot } from './client.js';
+import { workspaceRoot } from './client.js';
 import { gatewayHostTransport } from './gateway-host.js';
 import { listenGateway } from './gateway.js';
 import { ensureHost } from './host-launcher.js';
@@ -154,9 +154,7 @@ export async function serveCli(args: string[], workspace: string) {
       : undefined;
   if (!tls && !values['unsafe-http'] && !isLoopback((match[1] ?? match[2])!))
     throw new UsageError('非回环监听需要 TLS 证书或显式 --unsafe-http。');
-  const host = values['host-identity']
-    ? gatewayHostTransport(root, values['host-identity'])
-    : localHostTransport(root);
+  const host = gatewayHostTransport(root, values['host-identity']);
   const status = values['host-identity']
     ? await sendHostCommand(host, { type: 'host.status' })
     : (await ensureHost(root, { detach: true })).status;

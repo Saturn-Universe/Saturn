@@ -3,6 +3,7 @@ import {
   approvalIdentity,
   approvalSummary,
   runResultIdentity,
+  memberActorSchema,
   runStopDetailsSchema,
   toolApprovalIdentitiesAreUnique,
 } from './wire-shapes.js';
@@ -49,6 +50,18 @@ const toolDetails = z
 
 const runQueryResult = z.object({
   ...runResultIdentity,
+  deliveries: z
+    .array(
+      z.object({
+        agentSessionId: z.string(),
+        memberId: z.string(),
+        commandId: z.string(),
+        status: z.enum(['accepted', 'delivered', 'undelivered']),
+        actor: z.union([memberActorSchema, z.object({ kind: z.string(), id: z.string() })]),
+      }),
+    )
+    .readonly()
+    .optional(),
   ...runStopDetailsSchema.shape,
   startedAt: z
     .string()

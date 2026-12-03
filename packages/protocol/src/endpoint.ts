@@ -62,6 +62,7 @@ export function isUnsupportedUnixSocketFs(targetPath: string, mountsContent?: st
 export interface HostEndpointOptions {
   readonly platform?: string;
   readonly tmpdir?: string;
+  readonly gateway?: boolean;
   readonly mountsContent?: string;
 }
 
@@ -70,11 +71,16 @@ export function resolveHostEndpoint(
   options: HostEndpointOptions = {},
 ): { readonly key: string; readonly endpoint: string } {
   const platform = options.platform ?? process.platform;
-  const key = workspaceHashKey(root, platform);
+  const workspaceKey = workspaceHashKey(root, platform);
+  const key = options.gateway
+    ? createHash('sha256')
+        .update('gateway:' + workspaceKey)
+        .digest('hex')
+    : workspaceKey;
   if (platform === 'win32') {
     return { key, endpoint: `\\\\.\\pipe\\saturn-${key}` };
   }
-  const defaultEndpoint = path.posix.join(root, '.saturn', 'runtime.sock');
+  const defaultEndpoint = path.posix.join(root, '.saturn', options.gateway ? 'gateway.sock' : 'runtime.sock');
   const needsFallback =
     Buffer.byteLength(defaultEndpoint) > MAX_UNIX_SOCKET_PATH_BYTES ||
     (platform === 'linux' && isUnsupportedUnixSocketFs(root, options.mountsContent));
