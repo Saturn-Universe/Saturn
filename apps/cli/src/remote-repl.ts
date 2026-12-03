@@ -35,6 +35,7 @@ export function formatDelivery(receipt: Awaited<ReturnType<typeof remoteSteer>>)
 export async function runRemoteRepl(transport: RemoteHostTransport, initialSession?: string) {
   const { info, status, boardUrl } = await connectRemoteHost(transport);
   const writable = info.member.role !== 'observer';
+  const can = (type: string) => info.capabilities.includes(type);
   const guidance = writable ? '远程协作 · 输入 /help 查看可用命令。' : readOnly;
   const hints = [
     ...(writable && info.capabilities.includes('run.steer')
@@ -49,6 +50,14 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
     ...(writable && info.capabilities.includes('session.btw')
       ? [{ command: '/btw', takesArgs: true, summary: '私下询问当前代理' }]
       : []),
+    ...(can('tool.approval.resolve')
+      ? [
+          { command: '/approve', takesArgs: true, summary: '批准指定审批 ID' },
+          { command: '/deny', takesArgs: true, summary: '拒绝指定审批 ID' },
+        ]
+      : []),
+    ...(can('run.cancel') ? [{ command: '/cancel', takesArgs: true, summary: '取消当前或指定运行' }] : []),
+    ...(can('run.resume') ? [{ command: '/resume', takesArgs: true, summary: '恢复当前或指定运行' }] : []),
     { command: '/sessions', summary: '列出会话' },
     { command: '/open', takesArgs: true, summary: '打开会话 ID' },
     { command: '/agents', summary: '列出会话中的代理' },
@@ -98,6 +107,29 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
   let selection: Promise<void> | undefined;
   let targetReady = true;
   const agents = new Map<string, string>();
+  const approvalCalls = new Map<string, string>();
+  const reportedApprovals = new Set<string>();
+  let observedRunId: string | undefined;
+  let observedStatus: string | undefined;
+  function showStatus(id: string, status: string) {
+    if (id === observedRunId && status === observedStatus) return;
+    observedRunId = id;
+    observedStatus = status;
+    print('运行状态 · ' + status);
+    tui?.updateTelemetry({ statusHint: '运行状态 · ' + status });
+  }
+  function pending(approvalId: string, toolCallId: string, toolName: string) {
+    approvalCalls.set(approvalId, toolCallId);
+    if (reportedApprovals.has(approvalId)) return;
+    reportedApprovals.add(approvalId);
+    print('待审批 · ' + toolName + ' · ' + approvalId);
+  }
+  function decided(approvalId: string, approved: boolean, decidedBy: string) {
+    const key = 'resolved:' + approvalId;
+    if (reportedApprovals.has(key)) return;
+    reportedApprovals.add(key);
+    print((approved ? '已批准' : '已拒绝') + ' · ' + decidedBy + ' · ' + approvalId);
+  }
   async function stop() {
     observer?.abort();
     await observing;
@@ -122,7 +154,19 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
           return;
         }
         if (frame.result.cursor) cursors.set(id, frame.result.cursor);
+        if (frame.result.status) showStatus(id, frame.result.status);
+        for (const approval of frame.result.pendingApprovals ?? [])
+          pending(approval.approvalId, approval.toolCallId, approval.toolName);
         for (const event of frame.result.events ?? []) {
+          if (
+            event.type === 'tool.approval.resolved' &&
+            typeof event.approvalId === 'string' &&
+            typeof event.approved === 'boolean' &&
+            typeof event.decidedBy === 'string'
+          ) {
+            decided(event.approvalId, event.approved, event.decidedBy);
+            continue;
+          }
           for (const item of event.undelivered ?? []) {
             if (!agentId || agentId === item.agentSessionId)
               print(['未送达', item.memberId, item.agentSessionId, item.commandId].join(' · '));
@@ -194,6 +238,9 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
       : session.member?.agentSessionId;
     targetReady = true;
     agents.clear();
+    approvalCalls.clear();
+    reportedApprovals.clear();
+    observedRunId = undefined;
     for (const [key, value] of nextAgents) agents.set(key, value);
     tui?.clearEntries();
     tui?.updateTelemetry({
@@ -232,6 +279,12 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
     if (runId) {
       const run = await sendHostCommand(transport, { type: 'run.query', runId });
       if (generation !== view) return;
+      showStatus(runId, run.status);
+      for (const { call, approval } of run.tools ?? []) {
+        if (approval?.status === 'pending') pending(approval.request.approvalId, call.id, call.toolName);
+        else if (approval?.decision?.approved !== undefined && approval.decision.decidedBy)
+          decided(approval.request.approvalId, approval.decision.approved, approval.decision.decidedBy);
+      }
       for (const receipt of (run.deliveries ?? [])
         .filter((d) => !agentId || d.agentSessionId === agentId)
         .slice(-20)) {
@@ -284,6 +337,40 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
       try {
         if (cmd === '/exit' || cmd === '/quit') break;
         await selection;
+        if (cmd === '/approve' || cmd === '/deny') {
+          if (!can('tool.approval.resolve')) throw new CliError('REMOTE_FORBIDDEN');
+          const toolCallId = arg && approvalCalls.get(arg);
+          if (!toolCallId || extra.length) throw new CliError('INVALID_TARGET');
+          const approved = cmd === '/approve';
+          const result = await sendHostCommand(transport, {
+            type: 'tool.approval.resolve',
+            decision: {
+              approvalId: arg,
+              toolCallId,
+              approved,
+              reason: approved ? 'Approved from remote TUI' : 'Denied from remote TUI',
+            },
+          });
+          if (result.outcome === 'already_processed')
+            print('审批已处理 · ' + result.decidedBy + ' · ' + (result.approved ? '已批准' : '已拒绝'));
+          else decided(arg, result.approved!, result.decidedBy!);
+          continue;
+        }
+        if (cmd === '/cancel' || cmd === '/resume') {
+          const type = cmd === '/cancel' ? 'run.cancel' : 'run.resume';
+          if (!can(type)) throw new CliError('REMOTE_FORBIDDEN');
+          const id = arg ?? runId;
+          if (!id || extra.length) throw new CliError('INVALID_TARGET');
+          if (type === 'run.cancel') {
+            await sendHostCommand(transport, { type, runId: id, reason: 'Cancelled from remote TUI' });
+            print('已请求取消 · ' + id);
+          } else {
+            const result = await sendHostCommand(transport, { type, runId: id });
+            print('已请求恢复 · ' + result.runId);
+            await follow(result.runId, cursors.get(result.runId) ?? '0');
+          }
+          continue;
+        }
         if (
           !targetReady &&
           (cmd === '/steer' || cmd === '/btw' || cmd === '/followup' || !cmd?.startsWith('/'))

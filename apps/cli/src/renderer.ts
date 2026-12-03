@@ -41,6 +41,8 @@ export type ToolBlock =
   | { readonly kind: 'web_fetch'; readonly url: string };
 
 export interface RenderProgressEvent {
+  readonly approvalId?: string;
+  readonly decidedBy?: string;
   readonly actor?: NonNullable<SessionHistoryMessage['actor']>;
   readonly deliveryStatus?: string;
   readonly undelivered?: readonly { memberId: string; agentSessionId: string; commandId: string }[];

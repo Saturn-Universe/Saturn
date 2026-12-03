@@ -77,6 +77,26 @@ it('logs in from an unrelated directory, blocks TUI writes locally and leaves th
     if (process.platform === 'win32') expect(JSON.parse(profile)).toHaveProperty('protectedToken');
     await cli(['access', 'revoke', '--device', devices[0].deviceId]);
     await expect(cli(['--remote', 'lab'], '/exit\n', true)).rejects.toThrow('DEVICE_UNAUTHORIZED');
+    await cli(['access', 'grant', '--member', 'reviewer', '--session', result.sessionId]);
+    await cli(['access', 'revoke-scope', '--member', 'reviewer', '--session', result.sessionId]);
+    const audit = JSON.parse(await cli(['access', 'audit', '--limit', '10', '--member', 'reviewer']));
+    expect(audit.map((entry: { action: string }) => entry.action)).toEqual([
+      'scope.revoke-scope',
+      'scope.grant',
+      'authenticate',
+      'device.revoke',
+      'invite.exchange',
+      'invite.create',
+    ]);
+    expect(audit[2]).toMatchObject({
+      deviceId: devices[0].deviceId,
+      memberId: devices[0].memberId,
+      target: 'info',
+      result: 'UNAUTHORIZED',
+      occurredAt: expect.any(String),
+      commandId: null,
+    });
+    expect(JSON.stringify(audit)).not.toContain(invite);
     expect(JSON.parse(await cli(['status', '--json'])).ok).toBe(true);
   } finally {
     server.kill();

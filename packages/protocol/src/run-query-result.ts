@@ -32,7 +32,12 @@ const toolDetails = z
           .object({ ...approvalSummary, toolCallId: approvalIdentity.toolCallId })
           .partial({ resources: true, reason: true, toolCallId: true }),
         decision: z
-          .object({ ...approvalIdentity, decidedAt: z.string() })
+          .object({
+            ...approvalIdentity,
+            decidedAt: z.string(),
+            approved: z.boolean().optional(),
+            decidedBy: z.string().optional(),
+          })
           .partial({ approvalId: true, toolCallId: true })
           .optional(),
       })

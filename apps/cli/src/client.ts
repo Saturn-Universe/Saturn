@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
   decodeCommand,
+  decodeCommandInput,
   decodeReply,
   encodeIpcFrame,
   IpcFrameReader,
@@ -45,9 +46,8 @@ export async function request(
   signal?.throwIfAborted();
   let decoded: ReturnType<typeof decodeCommand>;
   try {
-    decoded = decodeCommand(
-      JSON.stringify({ protocolVersion: 1, requestId: randomUUID(), commandId, command }),
-    );
+    const decode = typeof target === 'string' ? decodeCommand : decodeCommandInput;
+    decoded = decode(JSON.stringify({ protocolVersion: 1, requestId: randomUUID(), commandId, command }));
   } catch {
     throw new CliError('INVALID_COMMAND');
   }

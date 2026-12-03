@@ -13,6 +13,8 @@ import type {
   StreamRef,
   RuntimeEvent,
   RunId,
+  ApprovalId,
+  AgentSessionId,
   SessionDetails,
   SessionId,
   SessionHistoryMessage,
@@ -61,7 +63,13 @@ export interface SqliteStore extends RuntimeCommit, EventReader, JournalReader {
   sessionHistory(
     command: Extract<HostCommand, { type: 'session.history' | 'session.history.message' }>,
   ): Promise<SessionHistoryPage | SessionHistoryMessage>;
-  sessionList(command: Extract<HostCommand, { type: 'session.list' }>): Promise<readonly SessionListItem[]>;
+  sessionList(
+    command: Extract<HostCommand, { type: 'session.list' }>,
+    sessionIds?: readonly string[],
+  ): Promise<readonly SessionListItem[]>;
+  runSessionId(runId: RunId): Promise<SessionId | undefined>;
+  agentSessionOwner(agentSessionId: AgentSessionId): Promise<WorkerResult<'agentSessionOwner'>>;
+  approvalResolution(runId: RunId, approvalId: ApprovalId): Promise<WorkerResult<'approvalResolution'>>;
   sessionExport(
     command: Extract<HostCommand, { type: 'session.export' }>,
   ): Promise<ReturnType<typeof readSessionExport>>;
@@ -232,7 +240,10 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
     sessionModeState: (id) => call('sessionModeState', id),
     sessionUsage: (id) => call('sessionUsage', id),
     sessionHistory: (command) => call('sessionHistory', command),
-    sessionList: (command) => call('sessionList', command),
+    sessionList: (command, sessionIds) => call('sessionList', command, sessionIds),
+    runSessionId: (runId) => call('runSessionId', runId),
+    agentSessionOwner: (id) => call('agentSessionOwner', id),
+    approvalResolution: (runId, approvalId) => call('approvalResolution', runId, approvalId),
     sessionExport: (command) => call('sessionExport', command),
     workspaceRoots: () => call('workspaceRoots'),
     recoverableRuns: () => call('recoverableRuns'),

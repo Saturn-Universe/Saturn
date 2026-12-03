@@ -110,9 +110,14 @@ export class RemoteHostTransport implements HostTransport {
     } catch (error) {
       if (
         signal?.aborted ||
-        !['agent.message', 'run.steer', 'session.create', 'run.submit', 'agent.followup'].includes(
-          request.command.type,
-        ) ||
+        ![
+          'agent.message',
+          'run.steer',
+          'session.create',
+          'run.submit',
+          'agent.followup',
+          'tool.approval.resolve',
+        ].includes(request.command.type) ||
         !(error instanceof CliError && ['HOST_TIMEOUT', 'HOST_DISCONNECTED'].includes(error.code))
       )
         throw error;

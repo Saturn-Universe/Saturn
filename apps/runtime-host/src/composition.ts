@@ -607,9 +607,9 @@ async function assembleRuntime(
       }
     }
   }
-  async function allowsRemoteInput(runId: RunId, agentSessionId: AgentSessionId) {
+  async function allowsRemoteInput(runId: RunId, agentSessionId?: AgentSessionId) {
     const main = await environment.load(runId);
-    const target = await environment.load(runId, agentSessionId);
+    const target = agentSessionId ? await environment.load(runId, agentSessionId) : main;
     const team = await store.stateReader.team?.(runId);
     const active =
       team?.members.filter((m) => !['completed', 'failed', 'interrupted', 'stopped'].includes(m.status)) ??
@@ -1562,6 +1562,8 @@ async function assembleRuntime(
       }
       case 'run.cancel': {
         return withRun<HostCommandResults['run.cancel']>(command.runId, async () => {
+          if (actor && !(await allowsRemoteInput(command.runId)))
+            throw new RuntimeError('MODE_READ_ONLY', 'Mode is read-only');
           const { work } = await loop.requestCancel(command.runId, commandId, command.reason);
           clearTimeout(deadlines.get(command.runId));
           deadlines.delete(command.runId);
@@ -1575,6 +1577,8 @@ async function assembleRuntime(
       }
       case 'run.resume': {
         return withRun<HostCommandResults['run.resume']>(command.runId, async () => {
+          if (actor && (!activeMode.remoteWrite || !(await allowsRemoteInput(command.runId))))
+            throw new RuntimeError('MODE_READ_ONLY', 'Mode is read-only');
           const previous = await store.receipt(commandId);
           const identity = { version: 2 as const, hash: hash({ version: 2, command }) };
           const created = previous?.events.find((event) => event.type === 'run.created');
@@ -1615,7 +1619,7 @@ async function assembleRuntime(
                   workspaceId: route.workspaceId,
                   sessionId: route.sessionId,
                   workingDirectoryUri: workingDirectory,
-                  config: { ...original, checkpoint },
+                  config: { ...original, checkpoint, ...(actor ? { remoteInitiated: true as const } : {}) },
                   content: originalInput.content,
                 },
               },
@@ -1629,6 +1633,7 @@ async function assembleRuntime(
                         : undefined,
                     )
                   : config,
+              actor,
             )) as Pick<HostCommandResults['run.submit'], 'runId'>;
             schedule(result.runId);
             return { runId: result.runId, cursor: await store.head() };
@@ -1657,7 +1662,41 @@ async function assembleRuntime(
       case 'tool.approval.resolve': {
         const call = await store.toolReader.read(command.decision.toolCallId);
         return withRun(call.runId, async () => {
-          await executor.resolveApproval(command.decision, commandId, command.resume);
+          const { decidedAt, decidedBy } = command.decision;
+          if (actor) {
+            if (!(await allowsRemoteInput(call.runId, call.agentSessionId)))
+              throw new RuntimeError('MODE_READ_ONLY', 'Mode is read-only');
+            const outcome = await executor.resolveApproval(
+              command.decision,
+              commandId,
+              command.resume,
+              false,
+              actor,
+            );
+            if (outcome === 'resolved' && command.resume !== false)
+              await maybeResume(call.runId, `approval:${command.decision.approvalId}:resume`);
+            const event = await store.approvalResolution(call.runId, command.decision.approvalId);
+            const processor = event.metadata.actor;
+            return {
+              approvalId: command.decision.approvalId,
+              cursor: event.position,
+              outcome,
+              approved: event.payload.decision.approved,
+              decidedBy: event.payload.decision.decidedBy,
+              decidedAt: event.payload.decision.decidedAt,
+              ...('memberId' in processor ? { decidedByMemberId: processor.memberId } : {}),
+            } satisfies HostCommandResults['tool.approval.resolve'];
+          }
+          if (!decidedAt || !decidedBy)
+            throw new RuntimeError(
+              'INVALID_COMMAND',
+              'Local approval requires a decision identity and timestamp',
+            );
+          await executor.resolveApproval(
+            { ...command.decision, decidedAt, decidedBy },
+            commandId,
+            command.resume,
+          );
           if (command.resume !== false)
             await maybeResume(call.runId, `approval:${command.decision.approvalId}:resume`);
           return {
@@ -1721,7 +1760,10 @@ async function assembleRuntime(
         );
       }
       case 'session.list':
-        return (await store.sessionList(command)) as unknown as JsonValue;
+        return (await store.sessionList(
+          command,
+          actor ? request.memberScope?.sessionIds : undefined,
+        )) as unknown as JsonValue;
       case 'session.export': {
         const { toolCredentials, ...page } = await store.sessionExport(command);
         const exportSecrets = [...shared.secrets, ...toolCredentials];
