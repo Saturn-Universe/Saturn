@@ -19,6 +19,82 @@ import { modelFixture, nativeResponse, textItem } from './fixtures/responses-fix
 const runCli = promisify(execFile);
 
 it(
+  'records the field behind unsupported_capability in the host diagnostics file',
+  { timeout: 15000 },
+  async () => {
+    const cwd = await mkdtemp(path.resolve('.tmp/model-capability-diagnostics-'));
+    const fixture = await modelFixture(() => ({ response: nativeResponse() }));
+    const { startHost, hostCommand, until } = await import(
+      pathToFileURL(path.resolve('tests/fixtures/host-process-fixture.mjs')).href
+    );
+    const configPath = path.join(cwd, 'config.toml');
+    const capabilities = fixture.profile.models.fixed!;
+    const model = { providerId: 'fixture', modelId: 'fixed', profileRef: 'fixture@1' };
+    await writeFile(
+      configPath,
+      formatProviderCatalog(
+        parseProviderCatalog({
+          version: 1,
+          default_profile: 'fixture',
+          profiles: {
+            fixture: {
+              provider_id: model.providerId,
+              revision: '1',
+              codec_version: 1,
+              base_url: fixture.baseURL,
+              model_id: model.modelId,
+              credential_ref: 'env:DIAGNOSTICS_FIXTURE_KEY',
+              capabilities: {
+                ...capabilities,
+                responses: { ...capabilities.responses, assistantPhase: 'not_emitted' },
+              },
+            },
+          },
+        }),
+      ),
+    );
+    const env = {
+      ...fixtureProcessEnvironment(),
+      SATURN_HOME: cwd,
+      DIAGNOSTICS_FIXTURE_KEY: 'synthetic-capability-key',
+    };
+    const host = startHost(cwd, configPath, env, new Set());
+    const send = (command: object) => hostCommand(cwd, command);
+    try {
+      await host.ready;
+      const { workspaceId } = await send({ type: 'workspace.create', rootUri: pathToFileURL(cwd).href });
+      const { sessionId } = await send({ type: 'session.create', workspaceId, title: 'Capability fixture' });
+      const { runId } = await send({
+        type: 'run.submit',
+        input: { workspaceId, sessionId, content: [{ type: 'text', text: 'Start' }], config: {} },
+      });
+      const log = path.join(cwd, '.saturn/host-diagnostics.jsonl');
+      const diagnostic = await until(
+        async () =>
+          (await readFile(log, 'utf8'))
+            .trim()
+            .split(/\r?\n/)
+            .filter(Boolean)
+            .map((line) => JSON.parse(line))
+            .find((row) => row.runId === runId && row.code === 'unsupported_capability'),
+        Boolean,
+        5000,
+      );
+      expect(diagnostic).toMatchObject({
+        msg: 'Model attempt failed',
+        reason: expect.stringContaining('assistantPhase'),
+      });
+      await send({ type: 'host.shutdown' });
+      expect(await host.exited).toBe(0);
+    } finally {
+      if (host.child.exitCode === null && host.child.signalCode === null) host.child.kill();
+      await host.exited;
+      await fixture.close();
+    }
+  },
+);
+
+it(
   'preserves the retry sequence, exact usage, and legacy estimated events through SQLite replay',
   { timeout: 35000 },
   async () => {

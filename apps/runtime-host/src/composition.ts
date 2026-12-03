@@ -48,6 +48,7 @@ import {
   createToolExecutor,
   dataReviewToolSet,
   isContainedPath,
+  spawnTeamToolName,
 } from '@saturn-universe/tools';
 import type { ContainerRunner, ProcessManager } from '@saturn-universe/tools';
 import {
@@ -474,8 +475,8 @@ async function assembleRuntime(
   };
   const hooks = (config: RunConfig, env: ExecutionEnvironment) =>
     hookRegistry.forBindings(config.pluginBindings?.hooks ?? [], executionTarget(env));
-  function freezeContributions(config: RunConfig, target: ContributionTarget) {
-    const { toolSnapshot, pluginBindings } = tools.freeze(config, target);
+  function freezeContributions(config: RunConfig, target: ContributionTarget, legacyTeamTools: boolean) {
+    const { toolSnapshot, pluginBindings } = tools.freeze(config, target, legacyTeamTools);
     const bindings: RunPluginContributionBindings = {
       tools: pluginBindings.tools,
       contextProviders: saturnContext.listBindings(target),
@@ -483,7 +484,11 @@ async function assembleRuntime(
     };
     return { bindings, ...(toolSnapshot ? { toolSnapshot } : {}) };
   }
-  function freezeDerived(config: RunConfig, primary: RunPluginContributionBindings) {
+  function freezeDerived(
+    config: RunConfig,
+    primary: RunPluginContributionBindings,
+    legacyTeamTools: boolean,
+  ) {
     // Retain the admission-time alternatives for Agent sessions attached after this Run starts.
     const sessionIds = [
       ...new Set([
@@ -493,9 +498,9 @@ async function assembleRuntime(
       ]),
     ].sort();
     return (['worker', 'search'] as const).flatMap((role) => {
-      const base = freezeContributions(config, { role });
+      const base = freezeContributions(config, { role }, legacyTeamTools);
       const variants = sessionIds.flatMap((agentSessionId) => {
-        const view = freezeContributions(config, { role, agentSessionId });
+        const view = freezeContributions(config, { role, agentSessionId }, legacyTeamTools);
         return canonicalJson(view.bindings) === canonicalJson(base.bindings)
           ? []
           : [{ role, agentSessionId, ...view }];
@@ -658,6 +663,10 @@ async function assembleRuntime(
       let config = parent;
       const capabilities = resolveFrozenModel(parent).capabilities;
       if (parent.modeRef !== activeMode.ref) {
+        const parentSpawn = (parent.pluginBindings?.tools ?? parent.toolSnapshot?.definitions)?.find(
+          ({ name }) => name === spawnTeamToolName,
+        );
+        const legacyTeamTools = parentSpawn !== undefined && ['1', '2', '3'].includes(parentSpawn.version);
         const {
           contextExtensions: _context,
           pluginBindings,
@@ -698,6 +707,15 @@ async function assembleRuntime(
             : {}),
           toolSetVersion: tools.defaultVersion(capabilities),
           teamMaxDepth: Math.min(parent.teamMaxDepth ?? 1, activeMode.team?.maxDepth ?? 1),
+          ...(!legacyTeamTools
+            ? {
+                teamDefaultConcurrency: activeMode.team?.defaultConcurrency ?? defaultTeamConcurrency,
+                teamMaxConcurrency:
+                  activeMode.team?.maxConcurrency ??
+                  activeMode.team?.defaultConcurrency ??
+                  defaultTeamConcurrency,
+              }
+            : {}),
           ...(activeMode.team?.workerSoftCheckpointMs !== undefined
             ? { workerSoftCheckpointMs: activeMode.team.workerSoftCheckpointMs }
             : {}),
@@ -709,7 +727,7 @@ async function assembleRuntime(
           ...(defaults.compaction ? { compaction: defaults.compaction } : {}),
           ...(await freezeContextExtensions(root, activeMode, catalog?.skills)),
         };
-        const { bindings } = freezeContributions(config, { role: 'worker', agentSessionId });
+        const { bindings } = freezeContributions(config, { role: 'worker', agentSessionId }, legacyTeamTools);
         config = {
           ...config,
           pluginBindings: {
@@ -1341,9 +1359,16 @@ async function assembleRuntime(
               ? { teamMaxActiveDepth1: activeMode.team.maxActiveDepth1 }
               : {}),
             teamDefaultConcurrency: activeMode.team?.defaultConcurrency ?? defaultTeamConcurrency,
-            ...(activeMode.team?.maxConcurrency !== undefined
-              ? { teamMaxConcurrency: activeMode.team.maxConcurrency }
-              : {}),
+            ...(previous
+              ? activeMode.team?.maxConcurrency !== undefined
+                ? { teamMaxConcurrency: activeMode.team.maxConcurrency }
+                : {}
+              : {
+                  teamMaxConcurrency:
+                    activeMode.team?.maxConcurrency ??
+                    activeMode.team?.defaultConcurrency ??
+                    defaultTeamConcurrency,
+                }),
             model,
             ...(effectivePermissionMode
               ? { policyVersion: interactiveToolPolicies[effectivePermissionMode] }
@@ -1377,11 +1402,13 @@ async function assembleRuntime(
             agentSessionId: AgentSessionId,
           ): RunConfig => {
             const effectiveRole = role === 'main' ? primaryRole(config) : role;
-            const { bindings, toolSnapshot } = freezeContributions(config, {
-              role: effectiveRole,
-              agentSessionId,
-            });
-            const derived = role === 'worker' ? [] : freezeDerived(config, bindings);
+            const legacyTeamTools = previous !== null;
+            const { bindings, toolSnapshot } = freezeContributions(
+              config,
+              { role: effectiveRole, agentSessionId },
+              legacyTeamTools,
+            );
+            const derived = role === 'worker' ? [] : freezeDerived(config, bindings, legacyTeamTools);
             return {
               ...(role === 'worker' ? resolveWorkerReasoning(config, resolvedModel.capabilities) : config),
               ...(toolSnapshot ? { toolSnapshot } : {}),

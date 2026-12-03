@@ -116,19 +116,20 @@ it.each([false, true])('keeps one prompt when history arrives before rekeying: %
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
   const tui = createOrbitalTui({ hints: [], initialModel: model() });
   const prompt = { kind: 'user' as const, text: 'Original prompt', key: 'message:original' };
-  const steering = { kind: 'user' as const, text: 'Later steering', key: 'message:follow-up' };
+  const steering = { kind: 'user' as const, text: '[steer] Later steering', key: 'message:follow-up' };
   try {
     tui.enter();
     tui.setEntry({ kind: prompt.kind, text: prompt.text }, 'input:run');
     tui.setEntry(steering, steering.key);
-    if (historyFirst) tui.prependHistory([prompt]);
+    if (historyFirst) tui.prependHistory([prompt, steering]);
     tui.rekeyEntry('input:run', prompt.key);
     tui.prependHistory([prompt, steering]);
+    tui.setEntry(steering, steering.key);
     tui.renderNow();
 
     const frame = stripAnsi(String(output.mock.calls.at(-1)?.[0]));
     expect(frame.match(/Original prompt/g)).toHaveLength(1);
-    expect(frame.match(/Later steering/g)).toHaveLength(1);
+    expect(frame.match(/\[steer\] Later steering/g)).toHaveLength(1);
     expect(frame.indexOf(prompt.text)).toBeLessThan(frame.indexOf(steering.text));
   } finally {
     tui.leave();

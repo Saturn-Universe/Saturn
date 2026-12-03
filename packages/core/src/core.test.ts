@@ -112,11 +112,11 @@ it('allows omitted tool cleanup grace and whole milliseconds from zero to five s
 describe('team configuration', () => {
   const member = (id: string, parent = 'main') => ({ id, parent, task: `Task for ${id}` });
 
-  it('accepts unordered rooted trees with the configured size and depth limits', () => {
+  it('accepts large unordered rooted trees within the depth limit', () => {
     const members = [
       member('leaf', 'parent'),
       member('parent'),
-      ...Array.from({ length: 13 }, (_, index) => member(`worker-${index}`)),
+      ...Array.from({ length: 256 }, (_, index) => member(`worker-${index}`)),
     ];
     const team = { members };
     expect(() => validateTeamConfig(team)).not.toThrow();
@@ -127,7 +127,7 @@ describe('team configuration', () => {
     expect(resolveEffectiveTeamConcurrency(2, limits)).toBe(2);
     expect(resolveEffectiveTeamConcurrency(8, limits)).toBe(5);
     expect(teamConcurrency({ ...team, concurrency: 2 })).toBe(2);
-    expect(() => validateTeamConfig({ members: [...members, member('overflow')] })).toThrow(/16 members/);
+    expect(() => validateTeamConfig({ members, concurrency: 64 })).not.toThrow();
   });
 
   it.each([
@@ -140,7 +140,7 @@ describe('team configuration', () => {
     { members: [{ ...member('empty'), task: '  ' }] },
     { members: [], concurrency: 0 },
     { members: [], concurrency: 1.5 },
-    { members: [], concurrency: 17 },
+    { members: [], concurrency: Number.MAX_SAFE_INTEGER + 1 },
   ])('rejects invalid roots, ancestry, member fields and concurrency (%j)', (team) => {
     expect(() => validateTeamConfig(team)).toThrow(expect.objectContaining({ code: 'INVALID_TEAM_CONFIG' }));
   });
@@ -151,7 +151,7 @@ describe('planner configuration', () => {
     expect(plannerMemberId).toBe('planner');
     expect(() => validatePlannerConfig({ mode: 'auto' })).not.toThrow();
     expect(() =>
-      validatePlannerConfig({ mode: 'force_team', maxMembers: 15, concurrency: 16 }),
+      validatePlannerConfig({ mode: 'force_team', maxMembers: 300, concurrency: 64 }),
     ).not.toThrow();
   });
 
@@ -160,10 +160,8 @@ describe('planner configuration', () => {
     {},
     { mode: 'manual' },
     { mode: 'auto', maxMembers: 0 },
-    { mode: 'auto', maxMembers: 16 },
     { mode: 'auto', maxMembers: 1.5 },
     { mode: 'auto', concurrency: 0 },
-    { mode: 'auto', concurrency: 17 },
     { mode: 'auto', concurrency: '2' },
   ])('rejects invalid planner config (%j)', (planner) => {
     expect(() => validatePlannerConfig(planner)).toThrow(

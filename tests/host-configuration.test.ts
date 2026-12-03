@@ -124,7 +124,7 @@ it.each([
   ['name = "../escape"', /bundle\.name/],
   ['version = "1.0"', /bundle\.version/],
   ['min_saturn_version = "latest"', /bundle\.min_saturn_version/],
-  ['min_saturn_version = "0.1.2-dev.99"', /Upgrade Saturn to 0\.1\.2-dev\.99/],
+  ['min_saturn_version = "999.0.0"', /Upgrade Saturn to 999\.0\.0/],
   ['unexpected = true', /bundle.*unexpected/],
 ])('rejects invalid Bundle metadata %s', async (metadata, message) => {
   const { load } = await modeBundleFixture(`[bundle]\n${metadata}\n[modes."fixture@1"]`);
@@ -372,6 +372,23 @@ it('validates task selection independently and places it before the Host default
       );
     }
   }
+});
+
+it('resolves large team and container limits from a Mode', () => {
+  const config = parseProviderToml(`version = 1
+[modes."large@1".team]
+max_concurrency = 64
+max_active_depth1 = 64
+[modes."large@1".sandbox]
+backend = "docker"
+scope = "per_run_and_worker"
+max_targets_per_run = 32
+max_concurrent_containers = 128
+`);
+  expect(resolveActiveMode(config, 'large').activeMode).toMatchObject({
+    team: { maxConcurrency: 64, maxActiveDepth1: 64 },
+    sandbox: { maxTargetsPerRun: 32, maxConcurrentContainers: 128 },
+  });
 });
 
 it('ignores missing default configuration and refuses a missing explicit TOML file', async () => {

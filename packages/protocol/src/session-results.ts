@@ -108,6 +108,7 @@ export function parseSessionSummaryResult(value: unknown, requestedId: string): 
 const resultPosition = z.custom<string>(isEventPosition);
 const historyMessage = z.object({
   actor: memberActorSchema.optional(),
+  steering: z.literal(true).optional(),
   id: z.string(),
   runId: z.string(),
   position: resultPosition,

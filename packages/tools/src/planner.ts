@@ -14,11 +14,11 @@ interface PlannerToolInput {
   readonly members?: readonly { readonly id: string; readonly parent: string; readonly task: string }[];
 }
 
-export function createPlannerTool(): ToolBinding {
+export function createPlannerTool({ legacyLimits = false } = {}): ToolBinding {
   return {
     definition: {
       name: plannerToolName,
-      version: '1',
+      version: legacyLimits ? '1' : '2',
       description:
         'Record the execution plan deciding between single-agent execution or a multi-agent team. Inspect relevant workspace files first when workspace tools are available, and include structured evidence (observed files/symbols/findings), execution_steps, and verification_criteria.',
       inputSchema: {
@@ -42,10 +42,10 @@ export function createPlannerTool(): ToolBinding {
             maxItems: 10,
             items: { type: 'string', minLength: 1, maxLength: 1000 },
           },
-          concurrency: { type: 'integer', minimum: 1, maximum: 16 },
+          concurrency: { type: 'integer', minimum: 1, ...(legacyLimits ? { maximum: 16 } : {}) },
           members: {
             type: 'array',
-            maxItems: 15,
+            ...(legacyLimits ? { maxItems: 15 } : {}),
             items: {
               type: 'object',
               properties: {
