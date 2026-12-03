@@ -69,8 +69,10 @@ it('serves a read lane while a mutation is blocked and bounds queued work', asyn
 });
 
 it('serves context and history reads while progress is awaiting storage', async () => {
-  const { promise: gate, resolve: release } = Promise.withResolvers<void>();
-  const { promise: stoppedAtProgress, resolve: started } = Promise.withResolvers<void>();
+  let release!: () => void;
+  let started!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const stoppedAtProgress = new Promise<void>((resolve) => (started = resolve));
   const dispatch = createCommandDispatch({
     async execute({ command }) {
       if (command.type === 'run.progress') {
