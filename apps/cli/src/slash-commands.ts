@@ -10,6 +10,7 @@ import {
   parseTeamConfig,
   resolveModeSelector,
 } from '@saturn-universe/protocol';
+import { updateCommand } from './update-notifier.js';
 import type {
   DiscoveredSkillSummary,
   HostProfileSummary,
@@ -75,6 +76,7 @@ const profileHint: SlashCommandHint = {
 export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesArgs?: boolean })[] = [
   { command: '/btw', summary: '旁白问答（不写入历史）', takesArgs: true },
   { command: '/steer', summary: '转向当前运行（Ctrl+Enter / Alt+Enter）', takesArgs: true },
+  { command: '/update', summary: '查看升级指引或忽略当前版本', takesArgs: true },
   {
     command: '/team',
     summary: 'Launch an Agent Team (or inspect team board)',
@@ -408,6 +410,7 @@ export interface ReplHooks {
   getNavigationSignal?(): AbortSignal | undefined;
   renderBanner?(): string;
   clearScreen?(): void;
+  showUpdateResult?(text: string): void;
 }
 
 export function tokenizeCommandLine(line: string): string[] {
@@ -1599,6 +1602,15 @@ export async function handleSlashCommand(
       }
 
       throw new Error('Usage: /mcp [list|status|trust|untrust|show <name>|auth <name> [--header NAME]]');
+    }
+
+    case '/update': {
+      if (args.length && (args.length !== 1 || args[0] !== 'dismiss'))
+        throw new Error('Usage: /update [dismiss]');
+      const text = await updateCommand(args[0] === 'dismiss');
+      if (hooks.showUpdateResult) hooks.showUpdateResult(text);
+      else hooks.writeLine(text);
+      return 'continue';
     }
 
     case '/config': {

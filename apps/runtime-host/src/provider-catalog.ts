@@ -134,6 +134,7 @@ const provider = z
 
 const catalogSchema = z.strictObject({
   version: z.literal(1),
+  check_updates: z.boolean().optional(),
   default_profile: id.optional(),
   profiles: z.record(id, profile).optional(),
   providers: configurationTable(providerIdSchema, provider).optional(),
@@ -174,6 +175,7 @@ export interface ProviderCatalog {
   readonly defaultProfile?: string;
   readonly providers?: Readonly<Record<string, z.output<typeof provider>>>;
   readonly taskProfiles: Readonly<Record<string, string>>;
+  readonly checkUpdates?: boolean;
   readonly runDefaults?: z.output<typeof runDefaults>;
   readonly workspaceTools?: boolean;
   readonly webSearch?: WebSearchConfig;
@@ -263,6 +265,7 @@ export function parseProviderCatalog(value: unknown): ProviderCatalog {
     ...(data.default_profile ? { defaultProfile: data.default_profile } : {}),
     ...(data.providers ? { providers: data.providers } : {}),
     taskProfiles: data.task_profiles ?? {},
+    ...(data.check_updates === undefined ? {} : { checkUpdates: data.check_updates }),
     ...(data.run_defaults ? { runDefaults: data.run_defaults } : {}),
     ...(data.workspace_tools === undefined ? {} : { workspaceTools: data.workspace_tools }),
     ...(data.web_search ? { webSearch: data.web_search } : {}),
@@ -392,6 +395,7 @@ export function formatProviderCatalog(catalog: ProviderCatalog): string {
     ...(catalog.providers ? { providers: catalog.providers } : {}),
     ...(!catalog.providers || Object.keys(profiles).length ? { profiles } : {}),
     task_profiles: catalog.taskProfiles,
+    ...(catalog.checkUpdates === undefined ? {} : { check_updates: catalog.checkUpdates }),
     ...(catalog.runDefaults ? { run_defaults: catalog.runDefaults } : {}),
     ...(catalog.workspaceTools === undefined ? {} : { workspace_tools: catalog.workspaceTools }),
     ...(catalog.webSearch ? { web_search: catalog.webSearch } : {}),
