@@ -93,6 +93,7 @@ export interface OrbitalSatellite {
   readonly task?: string | undefined;
   readonly parentMemberId?: string | undefined;
   readonly depth?: number | undefined;
+  readonly lastSteered?: { readonly by: string; readonly at: number };
 }
 
 const TERMINAL_SATELLITE_STATUSES = new Set(['completed', 'failed', 'interrupted', 'cancelled']);
@@ -195,6 +196,20 @@ export interface OrbitalViewModel extends SlashCommandContext {
   readonly warning?: string | undefined;
   readonly permissionMode?: PermissionMode;
   readonly workspaceTools: boolean;
+  readonly collaboration?:
+    | {
+        readonly kind: 'host';
+        readonly address: string;
+        readonly members: readonly { readonly name: string; readonly role: string }[];
+      }
+    | {
+        readonly kind: 'remote';
+        readonly member: string;
+        readonly role: string;
+        readonly scope: string;
+        readonly pendingApprovals?: number;
+      }
+    | undefined;
   readonly sandbox?: HostSandboxStatus | undefined;
   readonly sessionId?: string | undefined;
   readonly teamMember?: string | undefined;
@@ -682,7 +697,7 @@ function renderSidebarLines(
         : p.red(`${sb.backend} (${sb.state})`);
     lines.push(`  ${p.dim('沙箱状态')} ${stateLabel}`);
   }
-  if (model.boardUrl) {
+  if (model.boardUrl && !model.collaboration) {
     lines.push(`  ${p.dim('Board:')} ${p.cyan(terminalText(model.boardUrl))}`);
   }
   if (model.latestRunStatus && !model.activeRun) {
@@ -705,6 +720,24 @@ function renderSidebarLines(
     sats.findIndex(({ id }) => id === model.focusedSatelliteId),
   );
   const satReserve = Math.max(3, sats.length + 1);
+  if (model.collaboration && lines.length < height - 2) {
+    const collaboration = model.collaboration;
+    const rows = [` ${p.gold('COLLABORATION')}`];
+    if (collaboration.kind === 'remote') {
+      rows.push(`  ${p.cyan(terminalText(collaboration.member))} · ${collaboration.role}`);
+      rows.push(`  ${p.dim('授权范围')} ${collaboration.scope}`);
+      if (collaboration.role === 'lead')
+        rows.push(`  ${p.dim('待审批')} ${collaboration.pendingApprovals ?? 0}`);
+    } else {
+      rows.push(`  ${p.green('在线')} ${terminalText(collaboration.address)}`);
+      const { members } = collaboration;
+      for (const member of members.slice(0, 3)) rows.push(`  ${terminalText(member.name)} · ${member.role}`);
+      if (members.length > 3) rows.push(`  ${p.dim('+' + (members.length - 3) + ' 人')}`);
+    }
+    if (model.boardUrl) rows.splice(2, 0, `  ${p.dim('Board:')} ${p.cyan(terminalText(model.boardUrl))}`);
+    lines.push(...rows.slice(0, Math.max(0, height - lines.length - 2)));
+    if (lines.length < height - 2) lines.push('');
+  }
   const todos = model.todos;
   const doneCount = todos.filter((item) => item.status === 'completed').length;
 
@@ -757,9 +790,14 @@ function renderSidebarLines(
       const isActiveView = sat.id === viewedMember;
       const isRoot = sat.role === 'main';
       const { glyph, label } = states[index]!;
-      const status = isRoot
+      const baseStatus = isRoot
         ? rootStatus
         : truncateDisplay(terminalText(label).replace(/\s+/g, ' '), inner - 8);
+      const steer =
+        model.collaboration?.kind === 'host' && sat.lastSteered && now - sat.lastSteered.at < 300_000
+          ? ' @' + truncateDisplay(terminalText(sat.lastSteered.by).replace(/\s+/g, ' '), 10)
+          : '';
+      const status = truncateDisplay(baseStatus + steer, inner - 8);
       const statusWidth = stringDisplayWidth(status);
       const indent = sat.id === model.pendingSatellite || (isFocusedItem && !p.colored) ? '▸' : ' ';
       const prefix = `${indent}${branch ? p.dim(branch.trimEnd()) + ' ' : ''}${isRoot ? p.gold('◎') : glyph} `;
