@@ -12,7 +12,7 @@ import { sendHostCommand } from './host-command.js';
 import { buildHostSpawnEnv, ensureHost, resolveHostEntry, shouldEnableEnvProxy } from './host-launcher.js';
 import { renderModelFailure } from './renderer.js';
 import { runConfigCommand } from './config-cli.js';
-import { startRepl } from './repl.js';
+import { startRepl, startRemoteRepl } from './repl.js';
 import type { CliOutput, CliResult } from './results.js';
 import { inspectUserConfig } from './user-config.js';
 import { SATURN_CLI_VERSION } from './version.js';
@@ -41,10 +41,19 @@ async function main(): Promise<void> {
   }
 
   const head = argv[0];
-  const help = requestedHelp(stripWorkspaceFlag(argv).rest);
+  const remoteArgs = stripWorkspaceFlag(argv);
+  const help = requestedHelp(remoteArgs.rest);
   if (help !== undefined) {
     output({ ok: true, result: { help } });
     return;
+  }
+  const group = remoteArgs.rest[0];
+  if (group === 'serve' || group === 'access') {
+    const { serveCli, accessCli } = await import('./access-cli.js');
+    return (group === 'serve' ? serveCli : accessCli)(
+      remoteArgs.rest.slice(1),
+      remoteArgs.workspace ?? process.cwd(),
+    );
   }
   if (head === 'auth') throw new AuthError('设置 AI 服务请运行 saturn provider add。', 'USAGE');
   if (head === 'run' || head === 'session') return runFlagFirst(argv);
@@ -81,7 +90,7 @@ function hasPositionalHostRoot(args: readonly string[]): boolean {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === '--allow-unsafe-sandbox-fallback') continue;
-    if (['--config', '--profile', '--task-profile', '--mode'].includes(arg)) i++;
+    if (['--config', '--profile', '--task-profile', '--mode', '--gateway-identity'].includes(arg)) i++;
     else if (!arg.startsWith('-')) return true;
   }
   return false;
@@ -231,6 +240,8 @@ async function runFlagFirst(args: string[]): Promise<void> {
       allowPositionals: true,
       strict: true,
       options: {
+        remote: { type: 'string' },
+        'token-stdin': { type: 'boolean' },
         workspace: { type: 'string', short: 'C' },
         profile: { type: 'string' },
         'task-profile': { type: 'string' },
@@ -246,6 +257,19 @@ async function runFlagFirst(args: string[]): Promise<void> {
   }
   if (parsed.positionals.length) throw new CliError('USAGE');
   const values = parsed.values;
+  if (values.remote !== undefined || values['token-stdin']) {
+    if (
+      typeof values.remote !== 'string' ||
+      !values.remote ||
+      Object.keys(values).some((key) => !['remote', 'session', 'token-stdin'].includes(key))
+    )
+      throw new CliError('USAGE');
+    const { openRemote } = await import('./access-cli.js');
+    return startRemoteRepl(
+      await openRemote(values.remote, !!values['token-stdin']),
+      typeof values.session === 'string' ? values.session : undefined,
+    );
+  }
   const modeRef = typeof values.mode === 'string' ? values.mode : undefined;
   const skillRefs = Array.isArray(values.skill) ? (values.skill as string[]) : undefined;
   if (

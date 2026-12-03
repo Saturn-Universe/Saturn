@@ -116,6 +116,10 @@ pnpm link:cli
 
 用 `saturn --version` 确认版本，用 `saturn doctor` 检查环境和配置。通过 Git 安装扩展包时还需要安装 Git。
 
+## 远程只读协作
+
+在服务器工作区运行 `saturn serve`，队员登录后使用 `saturn --remote ALIAS` 查看会话、代理和运行进度。邀请码、设备撤销和分账户部署见[远程接入指南](docs/remote-access.md)。
+
 ## 配置说明
 
 执行 `saturn provider add` 或 `saturn config init` 后，核心配置保存在 `~/.saturn/config.toml`：

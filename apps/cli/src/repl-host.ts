@@ -1,3 +1,4 @@
+import { isLoopback } from './remote-policy.js';
 import type { HostStatusSnapshot, ModeSummary } from '@saturn-universe/protocol';
 import { sendHostCommand } from './host-command.js';
 import { ensureHost, restartHost } from './host-launcher.js';
@@ -71,4 +72,26 @@ export function createReplHostConnection(state: ReplHostState, initialOptions: H
       return accept(host);
     },
   };
+}
+
+// Remote connections own neither the Host process nor its repository.
+export async function connectRemoteHost(transport: import('./remote-http.js').RemoteHostTransport) {
+  const info = await transport.info();
+  const status = await sendHostCommand(transport, { type: 'host.status' });
+  let boardUrl: string | undefined;
+  if (status.boardUrl) {
+    try {
+      const url = new URL(status.boardUrl);
+      if (
+        ['https:', 'http:'].includes(url.protocol) &&
+        !isLoopback(url.hostname) &&
+        !url.username &&
+        !url.password
+      )
+        boardUrl = url.href;
+    } catch {
+      /* A Mode may publish a local path instead of a URL. */
+    }
+  }
+  return { info, status, boardUrl };
 }

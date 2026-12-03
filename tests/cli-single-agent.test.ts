@@ -1,3 +1,11 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { attach as remoteAttach } from '../apps/cli/src/attach.js';
+import { AccessStore } from '../apps/cli/src/access-store.js';
+import { localHostTransport } from '../apps/cli/src/client.js';
+import { listenGateway } from '../apps/cli/src/gateway.js';
+import { sendHostCommand } from '../apps/cli/src/host-command.js';
+import { RemoteHostTransport, remoteRequest } from '../apps/cli/src/remote-http.js';
 import { expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, realpath, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
@@ -19,7 +27,7 @@ import {
   textItem,
 } from './fixtures/responses-fixtures.js';
 
-const { invokeCli, followCli } = await import(
+const { invokeCli, followCli, fixtureEntrypoint } = await import(
   pathToFileURL(path.resolve('tests/fixtures/cli-process-fixture.mjs')).href
 );
 const { startHost, until, facts, hostCommand } = await import(
@@ -1395,5 +1403,120 @@ it('resolves bare PATH commands for run_process, exposes PATH without leaking se
     }
   } finally {
     await fErrors.close();
+  }
+}, 45000);
+
+it('replays the same run for two remote devices across gateway restart and immediate revocation', async () => {
+  const f = await setup(() => ({ response: nativeResponse([textItem('Remote history marker')]) }));
+  const vault = await mkdtemp(path.resolve('.tmp/remote-access-'));
+  const filename = path.join(vault, 'access.sqlite');
+  let store = new AccessStore(filename);
+  const start = (port: number) =>
+    listenGateway({ credentials: store, host: localHostTransport(f.root), workspaceName: 'test', port });
+  let server = await start(0);
+  const port = (server.address() as import('node:net').AddressInfo).port;
+  const origin = 'http://127.0.0.1:' + port;
+  const close = () =>
+    new Promise<void>((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
+      server.closeAllConnections();
+    });
+  try {
+    const { runId, sessionId } = await submit(f, 'Show a progress event.');
+    await attach(f, runId, 'completed');
+    async function login() {
+      const invite = store.invite('Ada', 'lead', 60000);
+      return JSON.parse(await remoteRequest(origin, '/v1/access/exchange', invite, '{}')) as {
+        token: string;
+        deviceId: string;
+      };
+    }
+    const [a, b] = await Promise.all([login(), login()]);
+    const first = new RemoteHostTransport(origin, a.token),
+      second = new RemoteHostTransport(origin, b.token);
+    expect((await first.info()).member).toEqual((await second.info()).member);
+    expect(await sendHostCommand(first, { type: 'run.query', runId })).toEqual(
+      await sendHostCommand(second, { type: 'run.query', runId }),
+    );
+    expect(
+      (await sendHostCommand(second, { type: 'session.history', sessionId, limit: 20 })).messages
+        .map((m) => m.text)
+        .join(' '),
+    ).toContain('Remote history marker');
+    const viewer = spawn(
+      process.execPath,
+      [...fixtureEntrypoint('cli', f.env), '--remote', origin, '--session', sessionId, '--token-stdin'],
+      { cwd: vault, env: f.env, windowsHide: true },
+    );
+    let view = '';
+    viewer.stdout.on('data', (chunk) => {
+      view += chunk;
+    });
+    viewer.stderr.resume();
+    viewer.stdin.end(b.token + '\n');
+    expect((await once(viewer, 'close'))[0]).toBe(0);
+    expect(view).toContain('Remote history marker');
+    for (const command of [
+      { type: 'host.shutdown' },
+      { type: 'host.status', actor: 'owner' },
+      { type: 'session.query', sessionId, config: {} },
+    ]) {
+      const response = await fetch(origin + '/v1/commands', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + a.token, 'content-type': 'application/json' },
+        body: JSON.stringify({ command, requestId: 'req', commandId: 'c', protocolVersion: 1 }),
+      });
+      expect([400, 403]).toContain(response.status);
+    }
+    const options = {
+      runId,
+      commandId: randomUUID(),
+      values: { limit: '1', 'poll-ms': '30', 'timeout-ms': '15000', reconnect: true },
+    };
+    const expected: string[] = [];
+    await remoteAttach(
+      second,
+      options,
+      (frame) => {
+        if (frame.ok) expected.push(...(frame.result.events ?? []).map((e) => e.position));
+      },
+      new AbortController().signal,
+    );
+    expect(expected.length).toBeGreaterThan(1);
+    const replay: string[] = [];
+    let stopped: Promise<void> | undefined;
+    let restarting: Promise<void> | undefined;
+    const result = await remoteAttach(
+      first,
+      options,
+      (frame) => {
+        if (frame.ok) {
+          replay.push(...(frame.result.events ?? []).map((e) => e.position));
+          if (replay.length && !stopped) stopped = close();
+        } else if (stopped && !restarting) {
+          restarting = stopped.then(async () => {
+            store.close();
+            store = new AccessStore(filename);
+            server = await start(port);
+          });
+        }
+      },
+      new AbortController().signal,
+    );
+    expect(restarting).toBeDefined();
+    await restarting;
+    expect(result.status).toBe('completed');
+    expect(replay).toEqual(expected);
+    store.revoke(a.deviceId);
+    await expect(first.info()).rejects.toMatchObject({ code: 'DEVICE_UNAUTHORIZED' });
+    expect((await second.info()).member.name).toBe('Ada');
+    expect((await f.cli('status')).exitCode).toBe(0);
+  } finally {
+    try {
+      if (server.listening) await close();
+    } finally {
+      store.close();
+      await f.close();
+    }
   }
 }, 45000);
