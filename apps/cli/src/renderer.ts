@@ -618,7 +618,7 @@ export function renderProgressEvent(event: RenderProgressEvent): string | undefi
     case 'step.failed':
       if (event.type === 'step.failed' && event.error?.code === 'steered') return;
       return event.error
-        ? `${red(`[Error${actor}]`)} ${formatDiagnosticReference(event.error)}`
+        ? `${red(`[Error${actor}]`)} ${formatDiagnosticReference(event.error)}${event.error.message ? ` · ${event.error.message}` : ''}`
         : `${red(`[Error${actor}]`)} failed`;
     case 'model.failed':
       if (event.error?.code === 'steered') return;
@@ -1113,7 +1113,7 @@ export function renderConversationEvent(event: RenderProgressEvent): Conversatio
               ? `达到${label}上限 · ${limit.used}/${limit.max}${limit.required === undefined ? '' : ` · 预计需要 ${limit.required}`}`
               : event.error?.code === 'LIMIT'
                 ? '已耗尽运行额度'
-                : `运行失败 · ${event.error?.code ?? 'UNKNOWN'}`;
+                : `运行失败 · ${event.error?.code ?? 'UNKNOWN'}${event.error?.message ? ` · ${event.error.message}` : ''}`;
       const unknown =
         limit?.triggeredByUnknownUsage && limit.unknownUsageTokens !== undefined
           ? ` · 未知用量预估占用 ${formatTokenExact(limit.unknownUsageTokens)} token，触发本次上限`
@@ -1227,7 +1227,11 @@ export function renderRunDetails(details: Partial<RunQueryResult>): string {
   if (details.pluginBlock)
     lines.push(red(`  Blocked: ${details.pluginBlock.code} ${details.pluginBlock.message}`));
   if (details.error) {
-    lines.push(red(`  Error: ${formatDiagnosticReference(details.error)}`));
+    lines.push(
+      red(
+        `  Error: ${formatDiagnosticReference(details.error)}${details.error.message ? ` · ${details.error.message}` : ''}`,
+      ),
+    );
   }
   for (const turn of details.turns ?? []) {
     lines.push(`  Turn ${turn.id}: ${turn.status}`);

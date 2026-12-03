@@ -20,6 +20,7 @@ import type {
   RunTransition,
 } from './contracts.js';
 import { MAX_EVENT_POSITION } from './constants.js';
+import { isTerminalRunStatus } from './contracts.js';
 import { RuntimeError } from './diagnostics.js';
 const maxPositionLength = MAX_EVENT_POSITION.toString().length;
 
@@ -71,7 +72,7 @@ export function transitionRun(status: RunStatus, event: RunTransition): RunStatu
       if (status === 'running') return 'completed';
       break;
     case 'run.failed':
-      if (status === 'running' || status === 'paused') return 'failed';
+      if (!isTerminalRunStatus(status)) return 'failed';
       break;
     case 'run.cancelled':
       if (status === 'cancelling') return 'cancelled';

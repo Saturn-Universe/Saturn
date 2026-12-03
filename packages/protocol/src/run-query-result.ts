@@ -72,7 +72,7 @@ const runQueryResult = z.object({
     .string()
     .refine((value) => Number.isFinite(Date.parse(value)))
     .optional(),
-  error: z.object({ code: z.string(), diagnosticId: z.string() }).optional(),
+  error: z.object({ code: z.string(), diagnosticId: z.string(), message: z.string().optional() }).optional(),
   turns: z
     .array(z.object({ id: z.string(), status: z.string() }))
     .readonly()
