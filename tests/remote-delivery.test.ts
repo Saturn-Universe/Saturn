@@ -42,7 +42,11 @@ it('delivers in commit order across devices and a Host crash, with exact targets
         version: 1,
         default_profile: 'main',
         workspace_tools: false,
-        modes: { 'default@1': { team: { default_preset: 'docs' } }, 'audit@1': { remote_write: false } },
+        modes: {
+          'default@1': { team: { default_preset: 'docs' } },
+          'audit@1': { remote_write: false },
+          'repair@1': { remote_write: true, team: { max_depth: 2, default_preset: 'parallel-docs' } },
+        },
         profiles: {
           main: {
             provider_id: 'main-provider',
@@ -55,6 +59,13 @@ it('delivers in commit order across devices and a Host crash, with exact targets
           },
         },
         team_presets: {
+          'parallel-docs': {
+            concurrency: 2,
+            members: [
+              { id: 'reviewer', parent: 'main', task: 'Review spelling' },
+              { id: 'copy', parent: 'reviewer', task: 'EDIT_DOCUMENTATION' },
+            ],
+          },
           docs: { concurrency: 1, members: [{ id: 'editor', parent: 'main', task: 'EDIT_DOCUMENTATION' }] },
         },
       }),
@@ -282,6 +293,47 @@ it('delivers in commit order across devices and a Host crash, with exact targets
     await expect
       .poll(async () => (await sendHostCommand(b.client, pending, pendingKey)).status)
       .toBe('undelivered');
+    const repair = await sendHostCommand(a.client, create);
+    await hostCommand(root, {
+      type: 'session.mode.select',
+      sessionId: repair.sessionId,
+      modeRef: 'repair@1',
+    });
+    const parallel = await sendHostCommand(a.client, {
+      type: 'run.submit',
+      input: {
+        workspaceId,
+        sessionId: repair.sessionId,
+        content: [{ type: 'text', text: 'Review a documentation fix' }],
+      },
+    });
+    const findReviewer = async () => {
+      const team = await sendHostCommand(b.client, { type: 'team.query', runId: parallel.runId });
+      return team.members.find((m) => m.id === 'reviewer');
+    };
+    const reviewer = await findReviewer();
+    expect(['waiting', 'queued']).toContain(reviewer?.status);
+    const waitingMessage = {
+      type: 'agent.message' as const,
+      runId: parallel.runId,
+      agentSessionId: reviewer!.agentSessionId,
+      content: 'Review the heading before the copy is ready',
+    };
+    const waitingKey = { commandId: randomUUID() };
+    await sendHostCommand(b.client, waitingMessage, waitingKey);
+    await expect
+      .poll(async () => (await sendHostCommand(b.client, waitingMessage, waitingKey)).status, {
+        timeout: 10000,
+      })
+      .toBe('delivered');
+    block = false;
+    release();
+    await expect
+      .poll(
+        async () => (await sendHostCommand(a.client, { type: 'run.query', runId: parallel.runId })).status,
+        { timeout: 15000 },
+      )
+      .toBe('completed');
     const locked = await sendHostCommand(a.client, create);
     await hostCommand(root, { type: 'session.mode.select', sessionId: locked.sessionId, modeRef: 'audit@1' });
     await expect(
