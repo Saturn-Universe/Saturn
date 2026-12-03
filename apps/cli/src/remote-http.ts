@@ -1,4 +1,4 @@
-import { maxReplyBodyBytes } from '@saturn-universe/protocol';
+import { maxReplyBodyBytes, type MemberScope } from '@saturn-universe/protocol';
 import { CliError } from './cli-diagnostics.js';
 import type { HostTransport } from './client.js';
 import { decodeRemoteCommand, remoteOrigin } from './remote-policy.js';
@@ -12,6 +12,7 @@ export interface GatewayInfo {
   serviceVersion: string;
   hostVersion: string;
   member: Member;
+  scope?: MemberScope;
   workspace: { workspaceId: string; name: string; mode: string };
   capabilities: string[];
 }
@@ -76,8 +77,10 @@ export class RemoteHostTransport implements HostTransport {
     if (typeof token !== 'string' || !/^[\w-]{43}$/.test(token)) throw new CliError('INVALID_CREDENTIAL');
     this.#token = token;
   }
-  async info(): Promise<GatewayInfo> {
-    const info = JSON.parse(await remoteRequest(this.origin, '/v1/info', this.#token)) as GatewayInfo;
+  async info(signal?: AbortSignal): Promise<GatewayInfo> {
+    const info = JSON.parse(
+      await remoteRequest(this.origin, '/v1/info', this.#token, undefined, 30_000, signal),
+    ) as GatewayInfo;
     if (
       typeof info?.workspace?.workspaceId !== 'string' ||
       !info.workspace.workspaceId ||
@@ -89,7 +92,15 @@ export class RemoteHostTransport implements HostTransport {
       typeof info.serviceVersion !== 'string' ||
       typeof info.workspace.mode !== 'string' ||
       !Array.isArray(info.capabilities) ||
-      !info.capabilities.every((item) => typeof item === 'string')
+      !info.capabilities.every((item) => typeof item === 'string') ||
+      (info.scope !== undefined &&
+        (!info.scope ||
+          typeof info.scope !== 'object' ||
+          [info.scope.sessionIds, info.scope.agentTargets].some(
+            (items) =>
+              items !== undefined &&
+              (!Array.isArray(items) || items.some((item) => typeof item !== 'string')),
+          )))
     )
       throw new CliError('INVALID_REPLY');
     return info;
