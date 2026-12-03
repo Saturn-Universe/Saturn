@@ -22,6 +22,7 @@ export const BUILTIN_MODES: readonly ModeDefinition[] = [
     displayName: '通用开发模式',
     description: '通用编程与工程任务模式（标准系统提示词与工具层）',
     builtin: true,
+    remoteWrite: true,
     tools: {
       workspaceTools: true,
       builtinAgentTools: true,
@@ -298,6 +299,7 @@ function configureMode(ref: string, raw: RawModeDefinition, builtin?: Registered
   const compaction = raw.compaction ? readModeCompaction(raw.compaction) : base?.compaction;
   const definition: ModeDefinition = {
     ref,
+    remoteWrite: raw.remote_write ?? base?.remoteWrite ?? false,
     displayName: raw.display_name ?? base?.displayName ?? ref,
     description:
       raw.description ??

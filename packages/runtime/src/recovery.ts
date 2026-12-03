@@ -100,7 +100,8 @@ export async function recoverRuntime(
     const calls = (await Promise.all(turns.map((turn) => d.tools.pending(turn.id)))).flat();
     if (
       signal.aborted ||
-      (await d.state.resumePreference?.(runId)) === 'deferred' ||
+      ((await d.state.resumePreference?.(runId)) === 'deferred' &&
+        !current.deliveries?.some((d) => d.status === 'accepted')) ||
       calls.some(
         (call) =>
           call.status === 'outcome_unknown' ||

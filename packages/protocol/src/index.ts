@@ -17,7 +17,7 @@ import type {
   TeamConfig,
 } from '@saturn-universe/core';
 import { encodeIpcFrame, maxFrameBytes } from './ipc-framing.js';
-import { eventPositionSchema as position } from './wire-shapes.js';
+import { memberActorSchema, eventPositionSchema as position } from './wire-shapes.js';
 import type { Assert, Equal, Wire } from './wire-shapes.js';
 
 export { encodeIpcFrame, IpcFrameReader, maxFrameBytes, maxReplyBodyBytes } from './ipc-framing.js';
@@ -367,10 +367,23 @@ const commandSchema = z.discriminatedUnion('type', [
   }),
   z.strictObject({ type: z.literal('run.cancel'), runId: brandedId<'run'>(), reason: z.string() }),
   z.strictObject({
+    type: z.literal('agent.message'),
+    runId: brandedId<'run'>(),
+    agentSessionId: brandedId<'agent-session'>(),
+    content: z.string().refine((s) => s.trim().length > 0),
+  }),
+  z.strictObject({
+    type: z.literal('agent.followup'),
+    runId: brandedId<'run'>(),
+    agentSessionId: brandedId<'agent-session'>(),
+    content: z.string().refine((s) => s.trim().length > 0),
+  }),
+  z.strictObject({
     type: z.literal('run.steer'),
+    memberId: id.optional(),
     runId: brandedId<'run'>(),
     agentSessionId: brandedId<'agent-session'>().optional(),
-    content: z.string().trim().min(1),
+    content: z.string().refine((s) => s.trim().length > 0),
   }),
   z.strictObject({ type: z.literal('run.resume'), runId: brandedId<'run'>() }),
   z.strictObject({
@@ -394,6 +407,9 @@ const requestSchema = z.strictObject({
   requestId: id,
   commandId: brandedId<'command'>(),
   command: commandSchema,
+});
+const gatewayRequestSchema = requestSchema.extend({
+  actor: memberActorSchema.optional(),
 });
 export function parseTeamConfig(value: unknown): TeamConfig {
   const decoded = team.safeParse(value);
@@ -437,6 +453,50 @@ export function parsePlannerConfig(value: unknown): PlannerConfig {
 }
 
 export function decodeCommand(text: string): HostProtocolRequest {
+  return parseCommand(text, false);
+}
+const gatewayReads = new Set<HostCommandInput['type']>([
+  'session.list',
+  'session.query',
+  'session.history',
+  'session.history.message',
+  'session.usage',
+  'run.query',
+  'run.progress',
+  'run.timeline',
+  'team.query',
+  'team.inbox',
+  'surface.query',
+  'context.query',
+]);
+export const gatewayWriteTypes = [
+  'session.create',
+  'run.submit',
+  'agent.message',
+  'agent.followup',
+  'run.steer',
+  'session.btw',
+] as const;
+const gatewayWrites = new Set<HostCommandInput['type']>(gatewayWriteTypes);
+export function decodeGatewayCommand(text: string): HostProtocolRequest {
+  const request = parseCommand(text, true);
+  const type = request.command.type;
+  if (type === 'host.status' || type === 'workspace.query') return request;
+  if (!request.actor) throw new RuntimeError('GATEWAY_IDENTITY_REQUIRED', 'Missing authenticated member');
+  if (gatewayReads.has(type)) return request;
+  if (!gatewayWrites.has(type) || request.actor.role === 'observer')
+    throw new RuntimeError('REMOTE_FORBIDDEN', 'Gateway command is forbidden');
+  if (
+    request.command.type === 'run.submit' &&
+    (Object.keys(request.command.input).some(
+      (key) => !['workspaceId', 'sessionId', 'content'].includes(key),
+    ) ||
+      request.command.input.content.some((part) => part.type !== 'text'))
+  )
+    throw new RuntimeError('INVALID_COMMAND', 'Remote submission has unsupported fields');
+  return request;
+}
+function parseCommand(text: string, gateway: boolean): HostProtocolRequest {
   if (new TextEncoder().encode(text).byteLength > maxFrameBytes)
     throw new RuntimeError('INVALID_COMMAND', 'frame exceeds 8 MiB');
   let value: unknown;
@@ -445,7 +505,7 @@ export function decodeCommand(text: string): HostProtocolRequest {
   } catch {
     throw new RuntimeError('INVALID_COMMAND', 'invalid JSON');
   }
-  const decoded = requestSchema.safeParse(value);
+  const decoded = (gateway ? gatewayRequestSchema : requestSchema).safeParse(value);
   if (!decoded.success) throw new RuntimeError('INVALID_COMMAND', 'invalid protocol version or command');
   // JSON cannot contain undefined; Zod optional output types include it explicitly.
   // ProtocolSchemaMatchesCore checks equality of the normalized wire shapes.
@@ -470,7 +530,7 @@ export function decodeReply(text: string): ProtocolReply {
   return decoded.data;
 }
 export type ProtocolSchemaMatchesCore = [
-  Assert<Equal<Wire<z.output<typeof requestSchema>>, Wire<HostProtocolRequest>>>,
+  Assert<Equal<Wire<z.output<typeof requestSchema>>, Wire<Omit<HostProtocolRequest, 'actor'>>>>,
   Assert<Equal<Wire<z.output<typeof replySchema>>, Wire<ProtocolReply>>>,
 ];
 export * from './provider-credentials.js';
