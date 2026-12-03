@@ -343,6 +343,40 @@ it('enforces event scope contracts on submissions and stored events', async () =
   }
 });
 
+it('explains commit size and identity validation failures', () => {
+  const intent = event(
+    'workspace.archived',
+    { kind: 'workspace', workspaceId: 'workspace' as WorkspaceId },
+    {
+      reason: 'archived',
+    },
+  );
+  const request = {
+    commandId: 'validation',
+    commandHash: hash(intent),
+    correlationId: 'validation',
+    actor: { kind: 'runtime', id: 'audit' },
+    hostEpoch: 1,
+    expected: [],
+    events: [intent],
+  };
+  const { commandId: _commandId, ...missingId } = request;
+  for (const [invalid, message] of [
+    [{ ...request, events: [] }, /empty event batch/],
+    [{ ...request, events: Array.from({ length: 1001 }, () => intent) }, /event count 1001 exceeds 1000/],
+    [
+      { ...request, correlationId: '界'.repeat(3 * 1024 * 1024) },
+      /serialized batch size \d+ bytes exceeds 8 MiB/,
+    ],
+    [{ ...request, commandHash: 'bad-hash' }, /invalid commandHash/],
+    [missingId, /missing commandId/],
+  ] as const) {
+    expect(() => decodeCommit(invalid)).toThrowError(
+      expect.objectContaining({ code: 'INVALID_COMMAND', message: expect.stringMatching(message) }),
+    );
+  }
+});
+
 it('accepts undefined optional Usage fields and rejects prototype names and inherited required properties', async () => {
   const f = await fixture();
   const stepId = 'usage-step' as StepId;
