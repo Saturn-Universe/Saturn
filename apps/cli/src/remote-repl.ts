@@ -10,7 +10,7 @@ import { renderProgressEvent } from './renderer.js';
 import { createOrbitalTui } from './tui.js';
 import { stripAnsi } from './terminal-text.js';
 
-const readOnly = '远程只读 · 可以查看会话、代理和运行进度。';
+const readOnly = '远程只读 · 可以查看会话、代理和运行进度。输入 /help 查看命令。';
 const clean = (value: string) => stripAnsi(value).replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
 
 export function remoteSteer(

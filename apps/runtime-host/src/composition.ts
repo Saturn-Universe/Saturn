@@ -1100,7 +1100,7 @@ async function assembleRuntime(
           description: activeMode.description,
         },
         availableModes: availableModes.map(({ ref, displayName, description, remoteWrite }) => ({
-          ...(remoteWrite !== undefined ? { remoteWrite } : {}),
+          ...(remoteWrite ? { remoteWrite } : {}),
           ref,
           displayName,
           description,
