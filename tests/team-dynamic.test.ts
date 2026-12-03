@@ -347,13 +347,13 @@ it.each(['run.started', 'run.team.planned'] as const)(
         ),
       { diagnostics },
     );
-    const commit = f.store.commit;
+    const append = f.store.appendJournal;
     const message = 'Injected driver failure with synthetic-v01-team-key';
     const code = eventType === 'run.started' ? 'DRIVER_FAILED' : 'INVALID_COMMAND';
-    f.store.commit = (request) =>
+    f.store.appendJournal = (request) =>
       request.events.some(({ type }) => type === eventType)
         ? Promise.reject(code === 'DRIVER_FAILED' ? new Error(message) : new RuntimeError(code, message))
-        : commit(request);
+        : append(request);
     try {
       const { runId } = (await f.send({
         type: 'run.submit',
