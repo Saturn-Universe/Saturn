@@ -25,7 +25,12 @@ export interface Database {
   exec(sql: string): void;
   pragma(sql: string): unknown;
   readonly inTransaction: boolean;
-  transaction<T>(fn: () => T): { (): T; immediate(): T };
+  transaction<Args extends unknown[], T>(
+    fn: (...args: Args) => T,
+  ): {
+    (...args: Args): T;
+    immediate(...args: Args): T;
+  };
   backup(destination: string): Promise<unknown>;
   close(): void;
 }

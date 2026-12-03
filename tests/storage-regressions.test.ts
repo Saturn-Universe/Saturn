@@ -18,6 +18,7 @@ import type {
   EventPosition,
   EventScope,
   RunId,
+  RunProgressPage,
   SessionId,
   TurnId,
   WorkspaceId,
@@ -63,6 +64,7 @@ import { once } from 'node:events';
 import { runtimeHarness } from './fixtures/runtime-fixtures.js';
 import { toolHarness } from './fixtures/tool-fixtures.js';
 import { resumeTeamAdmission, spawnTeam } from '../packages/runtime/src/team-admission.js';
+import { createLiveText, runProgress } from '../apps/runtime-host/src/progress.js';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
@@ -353,6 +355,24 @@ it('rebuilds a historical team whose worker attachment contains the complete ros
   const agentId = 'legacy-worker' as AgentId;
   const agentSessionId = 'legacy-worker-session' as AgentSessionId;
   const team = { members: [{ id: 'legacy', parent: 'main', task: 'Replay the historical attachment' }] };
+  const live = createLiveText();
+  const progress = async () =>
+    (await runProgress(
+      f.store,
+      {
+        type: 'run.progress',
+        runId,
+        after: await f.store.head(),
+        limit: 100,
+      },
+      live,
+    )) as unknown as RunProgressPage;
+  const { inputMessageId } = await f.store.stateReader.turn(f.task.turnId);
+  live.update(
+    { ...f.route, agentId, agentSessionId, turnId: f.task.turnId, inputMessageId },
+    { phase: 'thinking' },
+  );
+  expect((await progress()).liveAgents?.legacy).toBeUndefined();
   await command(f.store, [
     event('run.team.planned', f.runScope, {
       plannerAgentSessionId: f.route.agentSessionId,
@@ -399,9 +419,43 @@ it('rebuilds a historical team whose worker attachment contains the complete ros
       },
     }),
   ]);
+  expect((await progress()).liveAgents?.legacy).toMatchObject({ agentSessionId, phase: 'thinking' });
   await f.store.rebuild();
   expect((await f.store.stateReader.team!(runId))?.members.map(({ id }) => id)).toEqual(['main', 'legacy']);
   expect((await f.store.environmentReader.load(runId, agentSessionId)).config.team).toEqual(team);
+});
+
+it('looks up distinct off-page tool calls in one progress request', async () => {
+  const f = await toolHarness({
+    calls: [
+      { name: 'counter', args: '{"delta":1}' },
+      { name: 'counter', args: '{"delta":2}' },
+    ],
+  });
+  try {
+    const after = await f.store.head();
+    await f.executor.executeBatch(f.input);
+    const ids = f.toolCalls.map(({ id }) => id);
+    const readMany = vi.spyOn(f.store.toolReader, 'readMany');
+    const read = vi.spyOn(f.store.toolReader, 'read');
+    const page = (await runProgress(f.store, {
+      type: 'run.progress',
+      runId: f.task.runId,
+      after,
+      limit: 100,
+      interactive: true,
+    })) as unknown as RunProgressPage;
+    expect(readMany).toHaveBeenCalledTimes(1);
+    expect(new Set(readMany.mock.calls[0]?.[0])).toEqual(new Set(ids));
+    expect(read).not.toHaveBeenCalled();
+    expect(page.events.filter(({ type }) => type === 'tool.call.settled')).toEqual(
+      expect.arrayContaining(
+        ids.map((id) => expect.objectContaining({ toolCallId: id, toolName: 'counter' })),
+      ),
+    );
+  } finally {
+    await f.close();
+  }
 });
 
 it('replays and resumes a partially committed team admission without duplicating workers', async () => {
@@ -693,7 +747,8 @@ it.each([
     if (failure === 'checkpoint-shape') db.exec("UPDATE checkpoints SET snapshot_json='[]'");
     if (failure === 'packed-checkpoint')
       db.prepare('UPDATE checkpoints SET snapshot_json=?').run(JSON.stringify('zstd1:AAAA'));
-    if (failure === 'checkpoint-bytes') db.exec("UPDATE checkpoints SET snapshot_json=' ' || snapshot_json");
+    if (failure === 'checkpoint-bytes')
+      db.exec("UPDATE checkpoints SET snapshot_json=CAST(x'00' || substr(snapshot_json,2) AS BLOB)");
   } finally {
     db.close();
   }
@@ -811,7 +866,8 @@ it('keeps checkpoint scheduling unchanged when a large checkpoint rolls back at 
 
     db.exec('DROP TRIGGER fixture_checkpoint_rollback');
     await createSession('retry');
-    expect(checkpoint.get()!.position).toBe(await f.store.head());
+    const head = await f.store.head();
+    await vi.waitFor(() => expect(checkpoint.get()!.position).toBe(head));
   } finally {
     db.close();
   }
@@ -1099,7 +1155,7 @@ describe('Scoped storage access and crash replay', () => {
         f.runtime.journal.event('turn.started', route, { turnId: f.task.turnId, startedAt: f.clock.now() }),
       ];
       const receipt = await f.runtime.journal.append('small-start', events);
-      expect(db.prepare('SELECT snapshot_json FROM checkpoints').get().snapshot_json).toBe(checkpoint);
+      expect(db.prepare('SELECT snapshot_json FROM checkpoints').get().snapshot_json).toEqual(checkpoint);
       const expected = projectBatch(before.state, receipt.events, hash);
       expect(expected.workspaces[route.workspaceId]).toBe(before.state.workspaces[route.workspaceId]);
       expect(before.state.runStates[route.runId]!.status).toBe('created');
