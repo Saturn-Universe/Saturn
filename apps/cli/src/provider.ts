@@ -4,6 +4,7 @@ import { enrichPrices, modelAlias } from './provider-pricing.js';
 import { chooseFromPages, chooseManyFromPages, type ChoiceItem } from './choice-menu.js';
 import { formatTokenCompact } from './usage.js';
 import { parseArgs } from 'node:util';
+import { isIP } from 'node:net';
 import {
   geminiModelPath,
   normalizeProviderBaseUrl,
@@ -19,8 +20,10 @@ import {
 import {
   chooseDefault,
   configuredEndpoint,
+  layeredProviderNames,
   listProviderLogins,
   removeProviderLogin,
+  renameProviderLogin,
   saveProviderLogin,
 } from './auth-config.js';
 import { AuthError } from './cli-diagnostics.js';
@@ -57,6 +60,7 @@ function parseProviderArgs(args: string[]) {
   try {
     if (['help', '--help', '-h'].includes(action) && !rest.length) return { action: 'help' } as const;
     if (action === 'list' && !rest.length) return { action } as const;
+    if (action === 'rename' && rest.length === 2) return { action, old: rest[0], next: rest[1] } as const;
     if ((action === 'test' || action === 'use') && rest.length <= 1)
       return { action, profile: rest[0] } as const;
     if (action === 'remove') {
@@ -74,6 +78,7 @@ function parseProviderArgs(args: string[]) {
         allowPositionals: true,
         options: {
           provider: { type: 'string' },
+          name: { type: 'string' },
           'base-url': { type: 'string' },
           'credential-ref': { type: 'string' },
           'api-key-stdin': { type: 'boolean' },
@@ -96,7 +101,7 @@ function parseProviderArgs(args: string[]) {
     // parseArgs errors can quote arguments, including a mistyped credential flag.
   }
   throw new AuthError(
-    ['add', 'use', 'test', 'remove', 'list'].includes(action)
+    ['add', 'use', 'test', 'remove', 'list', 'rename'].includes(action)
       ? `参数无法识别。运行 saturn provider ${action} --help 查看用法。`
       : '参数无法识别。运行 saturn provider --help 查看用法。',
     'USAGE',
@@ -193,8 +198,14 @@ export async function runProviderCommand(args: string[], options: ProviderOption
       case 'remove':
         await removeProviderLogin(providerId(command.id), command.keep, env);
         return result({ provider: command.id }, command.keep ? '已移除密钥。' : '已删除服务。');
+      case 'rename': {
+        const old = providerId(command.old);
+        const provider = providerId(command.next);
+        await renameProviderLogin(old, provider, env);
+        return result({ old, provider }, `已将服务 ${old} 重命名为 ${provider}。`);
+      }
       case 'add': {
-        const wizard = tty && !options.prompt && Object.keys(command.values).length === 0;
+        const wizard = tty && !options.prompt && Object.keys(command.values).every((key) => key === 'name');
         if (wizard) {
           prompt?.close();
           providerWizard.start();
@@ -375,14 +386,7 @@ async function login(
       ]!.id;
   }
   const custom = requestedId === 'custom';
-  if ((prompt || wizard) && custom) {
-    const used = new Set((await listProviderLogins(env, root)).map((p) => p.id));
-    let n = 1;
-    while (used.has('custom-' + n)) n++;
-    requestedId = 'custom-' + n;
-  }
-  const id = providerId(requestedId);
-  const preset = providerPresets.find((item) => item.id === id);
+  const preset = providerPresets.find((item) => item.id === requestedId);
   const defaultUrl = preset?.defaultBaseUrl;
   const explicitProtocol =
     flags.protocol !== undefined
@@ -406,11 +410,52 @@ async function login(
     (wizard ? await providerWizard.endpoint(explicitProtocol) : await prompt?.question('EndPoint: '));
   const baseUrl = rawUrl && normalizeProviderBaseUrl(rawUrl);
   if (!baseUrl) throw new AuthError('EndPoint 需要完整的 HTTP 或 HTTPS URL。', 'USAGE');
+  let expectedExisting: boolean | undefined;
+  if (flags.name !== undefined) requestedId = flags.name;
+  else if (custom && (wizard || prompt)) {
+    const used = await layeredProviderNames(env);
+    const host = new URL(baseUrl).hostname.replace(/^\[|\]$/g, '');
+    let n = 1;
+    while (used.has(`custom-${n}`)) n++;
+    const domain =
+      host.includes('.') && !isIP(host) && !host.endsWith('.localhost') && !host.endsWith('.local')
+        ? host.replaceAll('.', '-').replace(/-+$/, '')
+        : undefined;
+    const suggestion = domain && providerIdSchema.safeParse(domain).success ? domain : `custom-${n}`;
+    for (;;) {
+      const name =
+        (wizard
+          ? await providerWizard.providerName(suggestion, (value) =>
+              providerIdSchema.safeParse(value).success ? undefined : 'Enter a valid provider name.',
+            )
+          : await prompt!.question(`Enter provider name [${suggestion}]: `)
+        ).trim() || suggestion;
+      if (!providerIdSchema.safeParse(name).success) {
+        line('请输入有效的服务名称。');
+        continue;
+      }
+      expectedExisting = used.has(name);
+      if (
+        !expectedExisting ||
+        (wizard
+          ? await providerWizard.overwriteProvider(name)
+          : (await prompt!.question(`更新现有服务 ${name}？输入 y 确认：`)).trim().toLowerCase() === 'y')
+      ) {
+        requestedId = name;
+        break;
+      }
+    }
+  }
+  const id = providerId(requestedId);
   if (flags['api-key-stdin'] && (flags['api-key'] !== undefined || process.stdin.isTTY))
     throw new AuthError('请通过管道提供密钥。', 'USAGE');
   const openCodeModelsUrl = baseUrl === defaultUrl ? preset?.openCodeModelsUrl : undefined;
   const defaultReference =
-    openCodeModelsUrl && preset && !flags['api-key-stdin'] && flags['api-key'] === undefined
+    openCodeModelsUrl &&
+    preset &&
+    flags.name === undefined &&
+    !flags['api-key-stdin'] &&
+    flags['api-key'] === undefined
       ? preset.defaultEnvKey
       : undefined;
   const presetKey =
@@ -535,6 +580,7 @@ async function login(
       ...(reference ? { credentialRef: reference } : {}),
       models,
       discovered,
+      ...(expectedExisting === undefined ? {} : { expectedExisting }),
       ...(defaultModel === undefined ? {} : { defaultModel }),
     },
     env,

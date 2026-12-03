@@ -74,6 +74,27 @@ export const providerWizard = {
       }),
     );
   },
+  providerName(suggestion: string, validate: (value: string) => string | undefined) {
+    return answer(
+      text({
+        message: 'Enter provider name',
+        defaultValue: suggestion,
+        placeholder: suggestion,
+        validate: (value) => validate(value?.trim() || suggestion),
+      }),
+    );
+  },
+  overwriteProvider(name: string) {
+    return answer(
+      select({
+        message: `${name} already exists`,
+        options: [
+          { value: false, label: 'Enter a different name' },
+          { value: true, label: 'Update existing provider' },
+        ],
+      }),
+    );
+  },
   apiKey() {
     return answer(
       password({
