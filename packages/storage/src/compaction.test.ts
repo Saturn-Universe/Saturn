@@ -130,7 +130,7 @@ describe('storage & projection compaction regression', () => {
     const backgroundDigest = hash(backgroundMessages);
     const epochId = hash({ agentSessionId, turnId, configDigest });
 
-    let store = await openSqliteStore({ filename, instanceId: 'compact-1', checkpointInterval: 10 });
+    let store = await openSqliteStore({ filename, instanceId: 'compact-1', checkpointInterval: 1 });
     try {
       let wsSeq = 0;
       let sessSeq = 0;
@@ -642,6 +642,7 @@ describe('storage & projection compaction regression', () => {
           snapshotBeforeClose.generation,
           snapshotBeforeClose.state.through,
         );
+        expect(parsedSnapshot.through).toBe(snapshotBeforeClose.state.through);
 
         // Verify settled models, surface.requests, and continuations carry zero heavy O(N^2) fields
         expect(Object.keys(parsedSnapshot.surfaces[agentSessionId]!.requests)).toHaveLength(0);
