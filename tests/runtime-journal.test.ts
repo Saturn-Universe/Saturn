@@ -1,21 +1,217 @@
 import { expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import path from 'node:path';
 import { transitionRun } from '@saturn-universe/core';
-import type {
-  CommandId,
-  StepId,
-  MessageId,
-  RunId,
-  EventIntent,
-  EventPosition,
-  EventId,
-  SessionId,
-} from '@saturn-universe/core';
+import type { CommandId, StepId, MessageId, RunId, EventIntent, SessionId } from '@saturn-universe/core';
 import { toolHarness } from './fixtures/tool-fixtures.js';
 import { runtimeHarness } from './fixtures/runtime-fixtures.js';
-import { nativeResponse } from './fixtures/responses-fixtures.js';
 import { createRuntimeJournal } from '@saturn-universe/runtime';
 import { config, hash } from './fixtures/event-fixtures.js';
+
+const Database = createRequire(import.meta.url)('better-sqlite3');
+
+async function startRun(f: Awaited<ReturnType<typeof runtimeHarness>>) {
+  const { route } = await f.environment.load(f.task.runId);
+  const scope = {
+    kind: 'run' as const,
+    workspaceId: route.workspaceId,
+    sessionId: route.sessionId,
+    runId: route.runId,
+  };
+  const journal = f.runtime.journal;
+  await journal.append('start', [
+    journal.event('run.started', scope, { startedAt: f.clock.now() }),
+    journal.event('turn.started', route, { turnId: f.task.turnId, startedAt: f.clock.now() }),
+  ]);
+  return { route, scope };
+}
+
+it('submits overlapping appends in one request each and allocates same-Turn ordinals once', async () => {
+  const f = await runtimeHarness();
+  try {
+    const { route } = await startRun(f);
+    const requests: string[] = [];
+    const journal = createRuntimeJournal({
+      ...f.runtime.deps,
+      receipt: async () => {
+        throw new Error('unexpected separate receipt request');
+      },
+      reader: {
+        snapshot: async () => {
+          throw new Error('unexpected separate snapshot request');
+        },
+        async appendJournal(request) {
+          requests.push(request.commandId);
+          return f.store.appendJournal(request);
+        },
+      },
+    });
+    const append = (key: string) =>
+      journal.append(
+        key,
+        [
+          journal.event('step.started', route, {
+            step: {
+              id: randomUUID() as StepId,
+              turnId: f.task.turnId,
+              ordinal: 0,
+              kind: 'runtime',
+              status: 'running',
+            },
+          }),
+        ],
+        f.task.turnId,
+      );
+    const pending = [append('first'), append('second'), append('first')] as const;
+    expect(requests).toEqual(['first', 'second', 'first']);
+    const [first, second, duplicate] = await Promise.all(pending);
+    expect(first.events).toMatchObject([{ payload: { step: { ordinal: 1 } } }]);
+    expect(second.events).toMatchObject([{ payload: { step: { ordinal: 2 } } }]);
+    expect(duplicate).toEqual({ ...first, deduplicated: true });
+    expect(await f.store.nextStepOrdinal(f.task.turnId)).toBe(3);
+  } finally {
+    await f.close();
+  }
+});
+
+it.each(['pause', 'cancel'] as const)(
+  'guards Agent step writes interleaved with Run %s',
+  async (transition) => {
+    const f = await runtimeHarness();
+    try {
+      const { route, scope } = await startRun(f);
+      const journal = f.runtime.journal;
+      const step = (ordinal: number) =>
+        journal.event('step.started', route, {
+          step: {
+            id: randomUUID() as StepId,
+            turnId: f.task.turnId,
+            ordinal,
+            kind: 'runtime',
+            status: 'running',
+          },
+        });
+      const before = await f.store.streamHeads([
+        { kind: 'run', id: route.runId },
+        { kind: 'agent_session', id: route.agentSessionId },
+      ]);
+      const stop = journal.append('stop', [
+        transition === 'pause'
+          ? journal.event('run.paused', scope, { reason: 'recovery_review', blockedTurnId: f.task.turnId })
+          : journal.event('run.cancel_requested', scope, { reason: 'test' }),
+      ]);
+      const write = journal.append('racing-agent', [step(0)], f.task.turnId);
+      await expect(write).rejects.toMatchObject({ code: 'INVALID_TRANSITION' });
+      await stop;
+      await expect(
+        f.store.commit({
+          commandId: 'stale-agent' as CommandId,
+          commandHash: hash('stale-agent'),
+          correlationId: 'stale-agent',
+          actor: { kind: 'runtime', id: 'test' },
+          hostEpoch: f.store.epoch,
+          events: [step(1)],
+          expected: before,
+        }),
+      ).rejects.toMatchObject({ code: 'VERSION_CONFLICT' });
+      expect(await f.store.nextStepOrdinal(f.task.turnId)).toBe(1);
+      expect(await f.store.receipt('racing-agent')).toBeNull();
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it('keeps the cause index transactional and retries without scanning decoded history', async () => {
+  const f = await runtimeHarness();
+  const db = new Database(path.join(f.root, 'runtime.sqlite'));
+  try {
+    const { route, scope } = await startRun(f);
+    const journal = f.runtime.journal;
+    const history = db
+      .prepare("SELECT position,payload_json FROM events WHERE event_type='run.created'")
+      .get();
+    const update = db.prepare('UPDATE events SET payload_json=? WHERE position=?');
+    const through = await f.store.head();
+    db.exec(`CREATE TRIGGER fail_projection BEFORE UPDATE ON runs
+      BEGIN SELECT RAISE(ABORT,'injected projection failure'); END`);
+    const failed = journal.event('run.cancel_requested', scope, { reason: 'test' });
+    await expect(journal.append('failed', [failed])).rejects.toMatchObject({ code: 'PROJECTION_FAILED' });
+    expect(db.prepare('SELECT 1 FROM causal_facts WHERE position>?').get(BigInt(through))).toBeUndefined();
+    db.exec('DROP TRIGGER fail_projection; DROP TRIGGER events_no_update');
+    update.run(JSON.stringify('sha256:' + '0'.repeat(64)), history.position);
+    try {
+      const cancel = await journal.append('replacement', [
+        journal.event('run.cancel_requested', scope, { reason: 'retry' }),
+      ]);
+      const usage = (await f.store.stateReader.run(f.task.runId)).chargedUsage;
+      const interrupted = await journal.append('interrupt', [
+        journal.event('turn.interrupted', route, {
+          turnId: f.task.turnId,
+          reason: 'cancelled',
+          usage,
+          unresolvedCallIds: [],
+        }),
+      ]);
+      expect(interrupted.events[0]!.metadata.causationId).toBe(cancel.events[0]!.id);
+    } finally {
+      update.run(history.payload_json, history.position);
+      db.exec(`CREATE TRIGGER events_no_update BEFORE UPDATE ON events
+        BEGIN SELECT RAISE(ABORT, 'events are append-only'); END`);
+    }
+  } finally {
+    db.close();
+    await f.close();
+  }
+});
+
+it('backfills causes from a pre-index database and repairs them during rebuild', async () => {
+  const f = await runtimeHarness();
+  try {
+    const { route, scope } = await startRun(f);
+    const queued = (await f.store.readForRuns([f.task.runId], [])).find(
+      ({ type }) => type === 'turn.queued',
+    )!;
+    await f.store.close();
+    const db = new Database(path.join(f.root, 'runtime.sqlite'));
+    try {
+      db.exec('DROP TABLE causal_facts; DELETE FROM schema_migrations WHERE version=7');
+    } finally {
+      db.close();
+    }
+    await f.reopen();
+    const turnStarted = (await f.store.receipt('start'))!.events[1]!;
+    expect(turnStarted.metadata.causationId).toBe(queued.id);
+    const journal = f.runtime.journal;
+    const pausedTurn = await journal.append('pause-turn', [
+      journal.event('turn.paused', route, {
+        turnId: f.task.turnId,
+        reason: 'approval',
+      }),
+    ]);
+    const check = new Database(path.join(f.root, 'runtime.sqlite'));
+    try {
+      expect(
+        check.prepare('SELECT turn_id FROM causal_facts WHERE position=?').get(BigInt(turnStarted.position)),
+      ).toEqual({ turn_id: f.task.turnId });
+      check.exec('DELETE FROM causal_facts');
+    } finally {
+      check.close();
+    }
+    await f.store.rebuild();
+    await f.reopen();
+    const pause = await f.runtime.journal.append('pause-run', [
+      f.runtime.journal.event('run.paused', scope, {
+        reason: 'approval',
+        blockedTurnId: f.task.turnId,
+      }),
+    ]);
+    expect(pause.events[0]!.metadata.causationId).toBe(pausedTurn.events[0]!.id);
+  } finally {
+    await f.close();
+  }
+});
 
 it('reports illegal Run transitions with the stable INVALID_TRANSITION runtime error', () => {
   expect(() => transitionRun('completed', 'run.started')).toThrowError(
@@ -100,12 +296,12 @@ it('deduplicates default append identity across regenerated Step IDs, ordinals a
     const append = (kind: 'runtime' | 'tool' = 'runtime') =>
       f.journal.append(
         'audit-stable-step',
-        (ordinal) => [
+        [
           f.journal.event('step.started', f.route, {
             step: {
               id: randomUUID() as StepId,
               turnId: f.task.turnId,
-              ordinal,
+              ordinal: 0,
               kind,
               status: 'running',
             },
@@ -269,127 +465,6 @@ it('associates failed model and Step facts with the Turn before assigning its te
   }
 });
 
-it('preserves separate Step facts within the same Turn', async () => {
-  const f = await runtimeHarness({ model: () => ({ response: nativeResponse() }) });
-  try {
-    const { route } = await f.environment.load(f.task.runId);
-    const steps = [randomUUID(), randomUUID()] as StepId[];
-    const start = await f.runtime.journal.append('audit-start', [
-      f.runtime.journal.event(
-        'run.started',
-        { kind: 'run', workspaceId: route.workspaceId, sessionId: route.sessionId, runId: route.runId },
-        { startedAt: f.clock.now() },
-      ),
-      f.runtime.journal.event('turn.started', route, { turnId: f.task.turnId, startedAt: f.clock.now() }),
-    ]);
-    expect(start.events).toHaveLength(2);
-    for (const id of steps)
-      await f.runtime.journal.append(
-        `step:${id}`,
-        (ordinal) => [
-          f.runtime.journal.event('step.started', route, {
-            step: { id, turnId: f.task.turnId, ordinal, kind: 'runtime', status: 'running' },
-          }),
-        ],
-        f.task.turnId,
-      );
-    const { CausationIndex } = await import('../packages/runtime/src/journal.js');
-    const index = new CausationIndex();
-    for (const event of await f.store.readForRuns([f.task.runId], [])) index.add(event);
-    expect(
-      [...index.facts.values()].filter((fact) => fact.type === 'step.started').map((fact) => fact.stepId),
-    ).toEqual(steps);
-  } finally {
-    await f.close();
-  }
-});
-
-it('performs 1000 real SQLite appends with one full Run read and detects external tail commits', async () => {
-  const f = await runtimeHarness({ config: { ...config, limits: { ...config.limits, maxSteps: 2000 } } });
-  let fullReads = 0,
-    nonEmptyTails = 0;
-  const reader = {
-    ...f.store,
-    async readJournalAppendSnapshot(...args: Parameters<typeof f.store.readJournalAppendSnapshot>) {
-      const snapshot = await f.store.readJournalAppendSnapshot(...args);
-      fullReads += args[1].filter(({ after }) => after === undefined).length;
-      nonEmptyTails += snapshot.tails.filter(
-        ({ events }, index) => args[1][index]?.after && events.length,
-      ).length;
-      return snapshot;
-    },
-  };
-  const journal = createRuntimeJournal({ ...f.runtime.deps, reader });
-  try {
-    const { route } = await f.environment.load(f.task.runId);
-    await journal.append('start', [
-      journal.event(
-        'run.started',
-        { kind: 'run', workspaceId: route.workspaceId, sessionId: route.sessionId, runId: route.runId },
-        { startedAt: f.clock.now() },
-      ),
-      journal.event('turn.started', route, { turnId: f.task.turnId, startedAt: f.clock.now() }),
-    ]);
-    for (let index = 0; index < 1000; index++)
-      await journal.append(
-        `step:${index}`,
-        (ordinal) => [
-          journal.event('step.started', route, {
-            step: {
-              id: randomUUID() as StepId,
-              turnId: f.task.turnId,
-              ordinal,
-              kind: 'runtime',
-              status: 'running',
-            },
-          }),
-        ],
-        f.task.turnId,
-      );
-    expect(fullReads).toBe(1);
-    expect(nonEmptyTails).toBe(0);
-    expect(await f.store.nextStepOrdinal(f.task.turnId)).toBe(1001);
-    await f.runtime.journal.append(
-      'external',
-      (ordinal) => [
-        f.runtime.journal.event('step.started', route, {
-          step: {
-            id: randomUUID() as StepId,
-            turnId: f.task.turnId,
-            ordinal,
-            kind: 'runtime',
-            status: 'running',
-          },
-        }),
-      ],
-      f.task.turnId,
-    );
-    await journal.append(
-      'after-external',
-      (ordinal) => [
-        journal.event('step.started', route, {
-          step: {
-            id: randomUUID() as StepId,
-            turnId: f.task.turnId,
-            ordinal,
-            kind: 'runtime',
-            status: 'running',
-          },
-        }),
-      ],
-      f.task.turnId,
-    );
-    expect(fullReads).toBe(1);
-    expect(nonEmptyTails).toBe(1);
-    const before = (await f.store.snapshot()).state;
-    expect((await f.store.rebuild()).digest).toBe(hash(before));
-    await f.runtime.loop.cancel(f.task.runId, randomUUID() as CommandId, 'test complete');
-    expect((await f.store.stateReader.run(f.task.runId)).status).toBe('cancelled');
-  } finally {
-    await f.close();
-  }
-}, 60000);
-
 it('finds an external Turn failure on a reused agent stream before a run-only append', async () => {
   const f = await runtimeHarness();
   try {
@@ -423,7 +498,7 @@ it('finds an external Turn failure on a reused agent stream before a run-only ap
   }
 });
 
-it('uses the warmed causal indexes for two runs in one batch', async () => {
+it('uses persisted causes for two runs in one batch', async () => {
   const f = await runtimeHarness();
   try {
     const { workspaceId } = (await f.environment.load(f.task.runId)).route;
@@ -447,21 +522,7 @@ it('uses the warmed causal indexes for two runs in one batch', async () => {
           (await f.store.readForRuns([runId], [])).find(({ type }) => type === 'turn.queued')!.id,
       ),
     );
-    const separateRunReads: RunId[] = [];
-    const snapshots: Awaited<ReturnType<typeof f.store.readJournalAppendSnapshot>>[] = [];
-    const reader = {
-      ...f.store,
-      async readJournalAppendSnapshot(...args: Parameters<typeof f.store.readJournalAppendSnapshot>) {
-        const snapshot = await f.store.readJournalAppendSnapshot(...args);
-        snapshots.push(snapshot);
-        return snapshot;
-      },
-      async readForRuns(runIds: readonly RunId[], ids: readonly EventId[], after?: EventPosition) {
-        separateRunReads.push(...runIds);
-        return f.store.readForRuns(runIds, ids, after);
-      },
-    };
-    const journal = createRuntimeJournal({ ...f.runtime.deps, reader });
+    const journal = f.runtime.journal;
     await journal.append(
       'start-both-runs',
       routes.map(({ workspaceId, sessionId, runId }) =>
@@ -472,7 +533,6 @@ it('uses the warmed causal indexes for two runs in one batch', async () => {
         ),
       ),
     );
-    separateRunReads.length = 0;
     const receipt = await journal.append(
       'start-both-turns',
       routes.map((route, index) =>
@@ -480,158 +540,6 @@ it('uses the warmed causal indexes for two runs in one batch', async () => {
       ),
     );
     expect(receipt.events.map(({ metadata }) => metadata.causationId)).toEqual(expectedCauses);
-    expect(separateRunReads).toEqual([]);
-    expect(snapshots).toHaveLength(2);
-    expect(snapshots[1]?.expected).toHaveLength(4);
-    expect(snapshots[1]?.tails).toEqual(tasks.map(({ runId }) => ({ runId, events: [] })));
-  } finally {
-    await f.close();
-  }
-});
-
-it.each(['ordinal read', 'append snapshot'] as const)(
-  'reports a version conflict after the %s and reloads on retry',
-  async (phase) => {
-    const f = await runtimeHarness();
-    try {
-      const { route } = await f.environment.load(f.task.runId);
-      const appendStep = (journal: typeof f.runtime.journal, command: string, stepId: StepId) =>
-        journal.append(
-          command,
-          (ordinal) => [
-            journal.event('step.started', route, {
-              step: { id: stepId, turnId: f.task.turnId, ordinal, kind: 'runtime', status: 'running' },
-            }),
-          ],
-          f.task.turnId,
-        );
-      let changeStream = false;
-      async function appendCompetingStep(at: typeof phase) {
-        if (!changeStream || phase !== at) return;
-        changeStream = false;
-        await appendStep(f.runtime.journal, 'race-step', randomUUID() as StepId);
-      }
-      const reader = {
-        ...f.store,
-        async nextStepOrdinal(...args: Parameters<typeof f.store.nextStepOrdinal>) {
-          const ordinal = await f.store.nextStepOrdinal(...args);
-          await appendCompetingStep('ordinal read');
-          return ordinal;
-        },
-        async readJournalAppendSnapshot(...args: Parameters<typeof f.store.readJournalAppendSnapshot>) {
-          const snapshot = await f.store.readJournalAppendSnapshot(...args);
-          await appendCompetingStep('append snapshot');
-          return snapshot;
-        },
-      };
-      const journal = createRuntimeJournal({ ...f.runtime.deps, reader });
-      await journal.append('start', [
-        journal.event(
-          'run.started',
-          { kind: 'run', workspaceId: route.workspaceId, sessionId: route.sessionId, runId: route.runId },
-          { startedAt: f.clock.now() },
-        ),
-        journal.event('turn.started', route, { turnId: f.task.turnId, startedAt: f.clock.now() }),
-      ]);
-      const stepId = randomUUID() as StepId;
-      changeStream = true;
-      await expect(appendStep(journal, 'retry-step', stepId)).rejects.toMatchObject({
-        code: 'VERSION_CONFLICT',
-      });
-      expect(await f.store.receipt('retry-step')).toBeNull();
-      const retry = await appendStep(journal, 'retry-step', stepId);
-      expect(retry.events).toMatchObject([
-        { type: 'step.started', payload: { step: { id: stepId, ordinal: 2 } } },
-      ]);
-    } finally {
-      await f.close();
-    }
-  },
-);
-
-it('deduplicates an identical append committed before the losing journal reads its snapshot', async () => {
-  const f = await runtimeHarness();
-  try {
-    const { route } = await f.environment.load(f.task.runId);
-    await f.runtime.journal.append('start', [
-      f.runtime.journal.event(
-        'run.started',
-        { kind: 'run', workspaceId: route.workspaceId, sessionId: route.sessionId, runId: route.runId },
-        { startedAt: f.clock.now() },
-      ),
-      f.runtime.journal.event('turn.started', route, { turnId: f.task.turnId, startedAt: f.clock.now() }),
-    ]);
-    const stepId = randomUUID() as StepId;
-    const append = (journal: typeof f.runtime.journal) =>
-      journal.append(
-        'contended-step',
-        (ordinal) => [
-          journal.event('step.started', route, {
-            step: { id: stepId, ordinal, turnId: f.task.turnId, kind: 'runtime', status: 'running' },
-          }),
-        ],
-        f.task.turnId,
-      );
-    const reader = {
-      ...f.store,
-      async readJournalAppendSnapshot(...args: Parameters<typeof f.store.readJournalAppendSnapshot>) {
-        await append(f.runtime.journal);
-        return f.store.readJournalAppendSnapshot(...args);
-      },
-    };
-    const receipt = await append(createRuntimeJournal({ ...f.runtime.deps, reader }));
-    expect(receipt.deduplicated).toBe(true);
-    expect(receipt.events).toMatchObject([
-      { type: 'step.started', payload: { step: { id: stepId, ordinal: 1 } } },
-    ]);
-    expect(await f.store.nextStepOrdinal(f.task.turnId)).toBe(2);
-  } finally {
-    await f.close();
-  }
-});
-
-it('releases the journal cache at a durable terminal boundary without invoking the Provider', async () => {
-  const f = await runtimeHarness();
-  let fullReads = 0;
-  const reader = {
-    ...f.store,
-    async readJournalAppendSnapshot(...args: Parameters<typeof f.store.readJournalAppendSnapshot>) {
-      fullReads += args[1].filter(({ after }) => after === undefined).length;
-      return f.store.readJournalAppendSnapshot(...args);
-    },
-  };
-  const journal = createRuntimeJournal({ ...f.runtime.deps, reader });
-  try {
-    const { route } = await f.environment.load(f.task.runId);
-    const scope = {
-      kind: 'run' as const,
-      workspaceId: route.workspaceId,
-      sessionId: route.sessionId,
-      runId: route.runId,
-    };
-    const usage = (await f.store.stateReader.run(f.task.runId)).chargedUsage;
-    await journal.append('audit-cancel', [
-      journal.event('run.cancel_requested', scope, { reason: 'audit' }),
-      journal.event('turn.interrupted', route, {
-        turnId: f.task.turnId,
-        reason: 'cancelled',
-        usage,
-        unresolvedCallIds: [],
-      }),
-      journal.event('run.cancelled', scope, { reason: 'audit', unresolvedCallIds: [] }),
-    ]);
-    expect(fullReads).toBe(1);
-    const through = await f.store.head();
-    expect((await f.store.stateReader.run(f.task.runId)).status).toBe('cancelled');
-    // A rejected post-terminal append still loads causal facts before projection validation.
-    await expect(
-      journal.append('audit-invalid-start', [
-        journal.event('run.started', scope, { startedAt: f.clock.now() }),
-      ]),
-    ).rejects.toThrow();
-    expect(fullReads).toBe(2);
-    expect(await f.store.head()).toBe(through);
-    expect(f.fixture.requests).toHaveLength(0);
   } finally {
     await f.close();
   }

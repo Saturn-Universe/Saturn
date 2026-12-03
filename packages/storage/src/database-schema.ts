@@ -6,6 +6,7 @@ import { canonicalDigest } from './integrity.js';
 import { migrateProjectionPayloads, projectionPayloadMigration } from './projection-payload.js';
 import { migration } from './migration.js';
 import { teamProjectionMigration } from './team-migration.js';
+import { causalIndexMigration } from './journal-causality.js';
 
 // Version 3 keeps JSON objects readable alongside packed values. Rewrite rows and
 // restore the append-only guard in the same transaction as the ledger update.
@@ -57,6 +58,7 @@ const schemaLedger = (
     [4, eventPayloadMigration],
     [5, projectionPayloadMigration],
     [6, deleteRetiredCheckpoints],
+    [7, causalIndexMigration],
   ] as const
 ).map(([version, sql]) => ({
   version,
@@ -65,7 +67,7 @@ const schemaLedger = (
 }));
 
 // The caller holds a write transaction through schema initialization and lease acquisition.
-export function initializeDatabaseSchema(database: Database) {
+export function initializeDatabaseSchema(database: Database, populateCausalIndex: () => void) {
   let appliedCount = 0;
   const initialized = Boolean(
     database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_migrations'").get(),
@@ -92,6 +94,7 @@ export function initializeDatabaseSchema(database: Database) {
     database.exec(sql);
     if (version === 4) migrateEventPayloads(database);
     if (version === 5) migrateProjectionPayloads(database);
+    if (version === 7 && initialized) populateCausalIndex();
   }
   const record = database.prepare(
     'INSERT INTO schema_migrations (version,checksum,applied_at) VALUES(?,?,?)',

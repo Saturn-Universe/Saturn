@@ -6,6 +6,7 @@ import { coreProjectionName, coreProjectionVersion, initialProjection } from '@s
 import type { ProjectionChanges, ProjectionState } from '@saturn-universe/projections';
 import type { Database } from './driver.js';
 import { writeProjectionRows } from './persist.js';
+import { createProjectionPayloadWriter } from './projection-payload.js';
 
 const globalScope = 'global';
 const projectionVersions = JSON.stringify({ [coreProjectionName]: coreProjectionVersion });
@@ -51,8 +52,9 @@ export function persistProjection(
   state: ProjectionState,
   generation: number,
   changes?: ProjectionChanges,
+  payloads = createProjectionPayloadWriter(db),
 ): void {
-  writeProjectionRows(db, state, generation, changes);
+  writeProjectionRows(db, state, generation, payloads, changes);
   db.prepare('UPDATE projection_generations SET through_position=?,digest=NULL WHERE generation=?').run(
     BigInt(state.through),
     generation,

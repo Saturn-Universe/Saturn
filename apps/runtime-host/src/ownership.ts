@@ -7,7 +7,7 @@ export async function acquireOwnership(
   key: string,
   dataDir: string,
   options: { startupTimeoutMs?: number; releaseTimeoutMs?: number } = {},
-): Promise<{ lost: Promise<void>; release(): Promise<void> }> {
+): Promise<{ lost: Promise<void>; isHeld(): boolean; release(): Promise<void> }> {
   const child = startOwner(key, dataDir);
   const exited = new Promise<void>((resolve) => {
     child.once('close', () => resolve());
@@ -27,6 +27,7 @@ export async function acquireOwnership(
   let release: Promise<void> | undefined;
   return {
     lost: exited,
+    isHeld: () => !release && child.exitCode === null && child.signalCode === null,
     release() {
       release ??= releaseOwner(child, exited, options.releaseTimeoutMs ?? 5000);
       return release;

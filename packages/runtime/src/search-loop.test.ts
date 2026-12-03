@@ -315,8 +315,7 @@ function createSearchHarness(options: {
       async receipt() {
         return null;
       },
-      async append(key: string, build: readonly EventIntent[] | ((n: number) => readonly EventIntent[])) {
-        const events = typeof build === 'function' ? build(1) : build;
+      async append(key: string, events: readonly EventIntent[]) {
         committed.push({ key, events });
         for (const event of events) {
           if (event.type === 'run.agent.attached') {

@@ -29,6 +29,7 @@ export class ProcessOutput {
   private newlines = 0;
   private lastByte: number | undefined;
   private file?: FileHandle;
+  private spillTail = Promise.resolve();
   private spillPath: string | undefined;
   private spillBytes = 0;
   private spillLimitExceeded = false;
@@ -53,9 +54,9 @@ export class ProcessOutput {
           this.head.subarray(0, Math.min(before, headBytes)),
           this.tail.subarray(0, Math.max(0, before - headBytes)),
         ]);
-        pending = this.spill(chunk, prefix);
+        pending = this.enqueueSpill(chunk, prefix);
       } else {
-        pending = this.spill(chunk);
+        pending = this.enqueueSpill(chunk);
       }
     }
     for (let index = chunk.indexOf(10); index !== -1; index = chunk.indexOf(10, index + 1)) this.newlines++;
@@ -83,7 +84,13 @@ export class ProcessOutput {
     return pending;
   }
 
+  private enqueueSpill(chunk: Buffer, prefix?: Buffer): Promise<void> {
+    this.spillTail = this.spillTail.then(() => this.spill(chunk, prefix));
+    return this.spillTail;
+  }
+
   private async spill(chunk: Buffer, prefix?: Buffer): Promise<void> {
+    if (this.spillError || this.spillLimitExceeded) return;
     try {
       if (prefix) {
         let directory = await realpath(this.root);
@@ -117,6 +124,7 @@ export class ProcessOutput {
   }
 
   async finish() {
+    await this.spillTail;
     try {
       await this.file?.close();
     } catch (error) {
