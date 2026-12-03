@@ -38,7 +38,8 @@ export function planTeam(
 ): void {
   const runId = e.scope.runId;
   const current = s.teams[runId];
-  if (run?.status !== 'running' || !e.payload.reason.trim()) invalid('invalid team plan');
+  if (run?.status !== 'running' || current?.pendingAdmission || !e.payload.reason.trim())
+    invalid('invalid team plan');
   const plannerMembership = s.memberships[`${runId}:${e.payload.plannerAgentSessionId}`];
   const mainAgentSessionId = s.indexes.mainMembershipByRun[runId];
   const mainMembership = mainAgentSessionId ? s.memberships[`${runId}:${mainAgentSessionId}`] : undefined;
@@ -103,6 +104,7 @@ export function planTeam(
   if (e.payload.decision === 'team') {
     const team = e.payload.team;
     if (!team || team.members.length < 1) invalid('team decision requires at least one worker');
+    const pending = e.payload.staged ? { pendingAdmission: { planId: e.id, team } } : {};
     if (isWorkerSubSpawner && spawnerMember) {
       const depth = plannerMembership.config.agentDepth ?? 1;
       const maxDepth = plannerMembership.config.teamMaxDepth ?? 1;
@@ -140,6 +142,7 @@ export function planTeam(
         ],
         inbox: current!.inbox,
         plan,
+        ...pending,
       };
       return;
     }
@@ -157,10 +160,11 @@ export function planTeam(
       ],
       inbox: current?.inbox ?? [],
       plan,
+      ...pending,
     };
     return;
   }
-  if (e.payload.team !== undefined) invalid('single decision must not include team');
+  if (e.payload.team !== undefined || e.payload.staged) invalid('single decision must not include team');
   s.teams[runId] = {
     runId,
     concurrency: 1,
@@ -171,10 +175,61 @@ export function planTeam(
   };
 }
 
-export function attachTeamMember(s: ProjectionState, m: RunAgent): void {
+export function attachTeamMember(
+  s: ProjectionState,
+  { membership: m, sharedWorkerConfigFrom }: RuntimeEvent<'run.agent.attached'>['payload'],
+): RunAgent | undefined {
+  const current = s.teams[m.runId];
+  const pending = current?.pendingAdmission;
+  if (current && pending && m.teamMemberId !== undefined) {
+    const worker = pending.team.members.find(({ id }) => id === m.teamMemberId);
+    if (
+      !worker ||
+      m.role !== 'worker' ||
+      m.searchBranchId !== undefined ||
+      m.config.team ||
+      current.members.some(({ id }) => id === worker.id) ||
+      s.agentSessions[m.agentSessionId]!.owner.scope !== 'run'
+    )
+      invalid('invalid staged team worker membership');
+    const config = m.config;
+    let shared = {};
+    if (sharedWorkerConfigFrom !== undefined) {
+      const source = s.memberships[`${m.runId}:${sharedWorkerConfigFrom}`];
+      if (
+        !source ||
+        !pending.team.members.some(({ id }) => id === source.teamMemberId) ||
+        config.toolSnapshot ||
+        config.pluginBindings ||
+        config.contextExtensions
+      )
+        invalid('invalid staged worker configuration reference');
+      const { toolSnapshot, pluginBindings, contextExtensions } = source.config;
+      shared = {
+        ...(toolSnapshot ? { toolSnapshot } : {}),
+        ...(pluginBindings ? { pluginBindings } : {}),
+        ...(contextExtensions ? { contextExtensions } : {}),
+      };
+    }
+    const { pendingAdmission: _, ...admitted } = current;
+    const members: TeamMemberState[] = [
+      ...current.members,
+      { id: worker.id, parent: worker.parent, agentSessionId: m.agentSessionId, status: 'waiting' },
+    ];
+    s.teams[m.runId] =
+      members.length === current.tasks.length + 1 ? { ...admitted, members } : { ...current, members };
+    return {
+      ...m,
+      config: {
+        ...config,
+        ...shared,
+        team: { members: [worker], ...(worker.parent !== teamRootId ? { rootId: worker.parent } : {}) },
+      },
+    };
+  }
+  if (sharedWorkerConfigFrom !== undefined) invalid('worker configuration reference requires a staged team');
   if (m.searchBranchId !== undefined) return;
   const config = m.config.team;
-  const current = s.teams[m.runId];
   if (m.role === 'main' && config) {
     validateTeamConfig(config);
     if (m.teamMemberId !== teamRootId || current) invalid('invalid team root');
@@ -434,8 +489,9 @@ export function projectTeamMessage(s: ProjectionState, e: MessageEvent, run: Run
 }
 
 export function finishTeam(team: TeamState): TeamState {
+  const { pendingAdmission: _, ...finished } = team;
   return {
-    ...team,
+    ...finished,
     members: team.members.map((member) =>
       member.status === 'waiting' ? { ...member, status: 'interrupted' } : member,
     ),

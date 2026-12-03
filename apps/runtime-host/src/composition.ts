@@ -33,6 +33,7 @@ import type {
   TeamConfig,
   TeamMemberConfig,
   RunPluginContributionBindings,
+  RuntimeFailure,
 } from '@saturn-universe/core';
 import { PROJECT_MCP_CONFIG_FILENAME, resolveCredentialMap } from '@saturn-universe/protocol';
 import type {
@@ -931,20 +932,127 @@ async function assembleRuntime(
     }
     await saturnSandbox?.teardownRun(runId as RunId, sandboxStatus);
   }
-  function track(work: Promise<void>, runId: string) {
-    const tracked = work
-      .catch((error) => {
-        const diagnosticId = randomUUID();
-        failures.push({
+  async function failDrivenRun(
+    runId: RunId,
+    failure: RuntimeFailure & { diagnosticId: string },
+  ): Promise<void> {
+    const state = await store.stateReader.run(runId);
+    if (isTerminalRunStatus(state.status)) return;
+    const { route: mainRoute } = await store.environmentReader.load(runId);
+    const { workspaceId, sessionId } = mainRoute;
+    const scope = { kind: 'run' as const, workspaceId, sessionId, runId };
+    // The terminal batch requires all live turns to be settled and all owned streams archived.
+    for (const turnId of state.activeTurnIds) {
+      const { agentSessionId } = await store.stateReader.turn(turnId);
+      const { route } = await store.environmentReader.load(runId, agentSessionId);
+      try {
+        const pending = await store.stateReader.pendingTools(turnId);
+        const assistants = new Set(pending.map(({ call }) => call.assistantMessageId));
+        for (const assistantMessageId of assistants) {
+          const runtime = await workerRuntime(runId, agentSessionId);
+          await runtime.executor.executeBatch({
+            ...route,
+            turnId,
+            assistantMessageId,
+            signal: AbortSignal.abort(),
+          });
+        }
+      } catch (error) {
+        reportDiagnostic(logger, error, failure.diagnosticId, 'DRIVER_FAILURE_TOOL_CLEANUP_FAILED', {
           runId,
-          code: error instanceof RuntimeError ? error.code : 'DRIVER_FAILED',
-          diagnosticId,
+          turnId,
         });
+      }
+      const current = await store.stateReader.run(runId);
+      if (isTerminalRunStatus(current.status)) return;
+      if (!current.activeTurnIds.includes(turnId)) continue;
+      const attempts = await store.stateReader.modelAttempts(turnId);
+      const steps = await store.stateReader.steps(turnId);
+      await journal.append(`run:${runId}:driver-failure:turn:${turnId}:${current.throughPosition}`, [
+        ...attempts
+          .filter(({ status }) => status === 'requested')
+          .map(({ request, stepId }) =>
+            journal.event('model.failed', route, {
+              requestId: request.id,
+              stepId,
+              error: {
+                code: 'response_not_committed',
+                message: failure.message,
+                retryable: false,
+                outcomeUnknown: true,
+              },
+            }),
+          ),
+        ...steps
+          .filter(({ status }) => status === 'running')
+          .map(({ id }) => journal.event('step.failed', route, { stepId: id, error: failure })),
+        journal.event('turn.failed', route, { turnId, error: failure, usage: current.chargedUsage }),
+      ]);
+    }
+    const latest = await store.stateReader.run(runId);
+    if (isTerminalRunStatus(latest.status)) return;
+    const owned = await store.stateReader.ownedAgentSessions(runId);
+    await journal.append(`run:${runId}:driver-failure:${latest.throughPosition}`, [
+      journal.event('run.failed', scope, { error: failure, usage: latest.chargedUsage }),
+      ...owned
+        .filter(({ status }) => status === 'open')
+        .map(({ id, agentId }) =>
+          journal.event(
+            'agent_session.archived',
+            { ...mainRoute, agentSessionId: id, agentId },
+            { reason: 'run_ended' },
+          ),
+        ),
+    ]);
+  }
+  function track(work: Promise<void>, runId: RunId, done?: () => void) {
+    const tracked = work
+      .catch(async (error: unknown) => {
+        const diagnosticId = randomUUID();
+        const code = error instanceof RuntimeError ? error.code : 'DRIVER_FAILED';
+        failures.push({ runId, code, diagnosticId });
         if (failures.length > 100) failures.shift();
         reportDiagnostic(logger, error, diagnosticId, 'DRIVER_FAILED', { runId });
+        clearTimeout(deadlines.get(runId));
+        deadlines.delete(runId);
+        const reason = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+        const message = String(redactExportValue(reason, shared.secrets))
+          .replace(/[\x00-\x1f\x7f]/g, ' ')
+          .trim()
+          .slice(0, 1024);
+        const failure = {
+          code,
+          message: message || 'The run driver stopped unexpectedly.',
+          retryable: false,
+          diagnosticId,
+        };
+        for (let attempt = 0; ; attempt++) {
+          try {
+            await failDrivenRun(runId, failure);
+            break;
+          } catch (failureError) {
+            if (
+              attempt < 2 &&
+              failureError instanceof RuntimeError &&
+              ['INVALID_TRANSITION', 'VERSION_CONFLICT', 'PROJECTION_FAILED'].includes(failureError.code)
+            )
+              continue;
+            reportDiagnostic(logger, failureError, diagnosticId, 'DRIVER_FAILURE_PERSIST_FAILED', { runId });
+            break;
+          }
+        }
+        await cleanupRunProcesses(runId, 'failed').catch((cleanupError) =>
+          reportDiagnostic(logger, cleanupError, diagnosticId, 'DRIVER_FAILURE_PROCESS_CLEANUP_FAILED', {
+            runId,
+          }),
+        );
       })
-      .finally(() => tasks.delete(tracked));
+      .finally(() => {
+        tasks.delete(tracked);
+        done?.();
+      });
     tasks.add(tracked);
+    return tracked;
   }
   function schedule(runId: RunId, prepare?: PrepareRun): Promise<void> | undefined {
     if (closing) return;
@@ -965,55 +1073,49 @@ async function assembleRuntime(
       }
       await prepare?.(signal);
     };
-    const work = loop
-      .drive(runId, stop.signal, prepareRun)
-      .catch(async (error) => {
-        await cleanupRunProcesses(runId, 'failed').catch(() => {});
-        throw error;
-      })
-      .then(async () => {
-        const state = await store.stateReader.run(runId);
-        if (isTerminalRunStatus(state.status)) await cleanupRunProcesses(runId, state.status);
-        clearTimeout(deadlines.get(runId));
-        deadlines.delete(runId);
-        if (!closing && state.status === 'paused' && !state.pluginBlock) {
-          const blockedDeadlines = await Promise.all(
-            state.blockedTurnIds.map(async (turnId) => {
-              const result = await store.stateReader.turnResult(turnId);
-              if (result?.status === 'paused' && result.reason === 'approval') return;
-              return (await store.stateReader.turn(turnId)).deadlineAt;
-            }),
+    let canRerun = false;
+    const drive = loop.drive(runId, stop.signal, prepareRun).then(async () => {
+      const state = await store.stateReader.run(runId);
+      if (isTerminalRunStatus(state.status)) await cleanupRunProcesses(runId, state.status);
+      clearTimeout(deadlines.get(runId));
+      deadlines.delete(runId);
+      if (!closing && state.status === 'paused' && !state.pluginBlock) {
+        const blockedDeadlines = await Promise.all(
+          state.blockedTurnIds.map(async (turnId) => {
+            const result = await store.stateReader.turnResult(turnId);
+            if (result?.status === 'paused' && result.reason === 'approval') return;
+            return (await store.stateReader.turn(turnId)).deadlineAt;
+          }),
+        );
+        const nextDeadline = [state.deadlineAt, ...blockedDeadlines].reduce<string | undefined>(
+          (min, value) => earlierDeadline(min, value),
+          undefined,
+        );
+        if (!closing && nextDeadline)
+          deadlines.set(
+            runId,
+            setTimeout(
+              () => {
+                deadlines.delete(runId);
+                schedule(runId);
+              },
+              Math.min(2147483647, Math.max(0, Date.parse(nextDeadline) - Date.parse(clock.now()))),
+            ),
           );
-          const nextDeadline = [state.deadlineAt, ...blockedDeadlines].reduce<string | undefined>(
-            (min, value) => earlierDeadline(min, value),
-            undefined,
-          );
-          if (!closing && nextDeadline)
-            deadlines.set(
-              runId,
-              setTimeout(
-                () => {
-                  deadlines.delete(runId);
-                  schedule(runId);
-                },
-                Math.min(2147483647, Math.max(0, Date.parse(nextDeadline) - Date.parse(clock.now()))),
-              ),
-            );
-        }
-      })
-      .finally(async () => {
+      }
+      canRerun = ['running', 'paused'].includes(state.status) && !state.pluginBlock;
+    });
+    entry.work = track(drive, runId, () => {
+      try {
         if (scheduled.get(runId) !== entry) return;
         scheduled.delete(runId);
-        if (closing) return;
-        const state = await store.stateReader.run(runId);
-        if (entry.rerun && ['running', 'paused'].includes(state.status) && !state.pluginBlock)
-          schedule(runId, entry.prepareRerun);
-      })
-      .finally(releaseRun);
-    entry.work = work;
+        if (!closing && entry.rerun && canRerun) schedule(runId, entry.prepareRerun);
+      } finally {
+        releaseRun();
+      }
+    });
     scheduled.set(runId, entry);
-    track(work, runId);
-    return work;
+    return entry.work;
   }
   async function maybeResume(runId: RunId, key: string) {
     if (closing) return;
@@ -1596,8 +1698,9 @@ async function assembleRuntime(
           deadlines.delete(command.runId);
           const done = lifecycle.trackRun(command.runId);
           track(
-            work.then(() => cleanupRunProcesses(command.runId, 'cancelled')).finally(done),
+            work.then(() => cleanupRunProcesses(command.runId, 'cancelled')),
             command.runId,
+            done,
           );
           return { runId: command.runId, cursor: await store.head() };
         });

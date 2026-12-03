@@ -216,7 +216,9 @@ describe('owner and execution state', () => {
     expect(transitionRun('paused', 'run.cancel_requested')).toBe('cancelling');
     expect(transitionRun('cancelling', 'run.cancelled')).toBe('cancelled');
     expect(transitionRun('running', 'run.completed')).toBe('completed');
+    expect(transitionRun('created', 'run.failed')).toBe('failed');
     expect(transitionRun('paused', 'run.failed')).toBe('failed');
+    expect(transitionRun('cancelling', 'run.failed')).toBe('failed');
     expect(() => transitionRun('cancelling', 'run.completed')).toThrow();
     expect(() => transitionRun('completed', 'run.started')).toThrow();
   });

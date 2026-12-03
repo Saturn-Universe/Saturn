@@ -130,7 +130,7 @@ export interface RunDetails extends RunState {
   readonly steps: readonly Step[];
   readonly turnResults: Readonly<Record<string, TurnTerminal>>;
   readonly tools: readonly (ProjectionState['calls'][string] & { readonly memberId?: string })[];
-  readonly error?: { readonly code: string; readonly diagnosticId: string };
+  readonly error?: { readonly code: string; readonly diagnosticId: string; readonly message?: string };
 }
 // The worker serializes only the requested view. Indexed lists select keys, then reuse
 // already validated projection facts; Context is assembled within the same dispatch.
@@ -409,6 +409,9 @@ export function createProjectionReaders(
               )
               .get(id)
           : undefined;
+      const failure = failed
+        ? (JSON.parse(String(failed.payload_json)) as EventDataMap['run.failed']).error
+        : undefined;
       return {
         ...runState,
         ...(started ? { startedAt: String(started.occurred_at) } : {}),
@@ -419,11 +422,12 @@ export function createProjectionReaders(
             .all(generation, turn.id)
             .map((row) => found(state.steps[String(row.step_id)])),
         ),
-        ...(failed
+        ...(failed && failure
           ? {
               error: {
-                code: JSON.parse(String(failed.payload_json)).error.code,
-                diagnosticId: String(failed.event_id),
+                code: failure.code,
+                diagnosticId: failure.diagnosticId ?? String(failed.event_id),
+                ...(failure.diagnosticId ? { message: failure.message } : {}),
               },
             }
           : {}),
