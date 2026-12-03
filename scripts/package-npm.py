@@ -26,13 +26,14 @@ def create_package(output: Path, version: str | None, force: bool) -> None:
     shutil.copy2(ROOT / "README.md", output / "README.md")
     shutil.copy2(ROOT / "LICENSE", output / "LICENSE")
 
+    package_version = version or cli_manifest["version"]
     dependencies = {
-        name: (version or "0.1.0") if value == "workspace:*" else value
+        name: package_version if value == "workspace:*" else value
         for name, value in cli_manifest.get("dependencies", {}).items()
     }
     manifest = {
         "name": cli_manifest["name"],
-        "version": version or "0.1.0",
+        "version": package_version,
         "description": cli_manifest["description"],
         "license": cli_manifest["license"],
         "type": "module",
