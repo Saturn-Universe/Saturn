@@ -2,6 +2,7 @@
 import { createRequire } from 'node:module';
 import { grantGatewayAccess } from './gateway-ipc.js';
 import { createServer } from 'node:net';
+import { lstatSync, unlinkSync } from 'node:fs';
 import { mkdir, realpath, lstat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -39,6 +40,19 @@ async function main(): Promise<void> {
   const ownership = await acquireOwnership(key, dataDir);
   const diagnostics = openHostDiagnostics(dataDir);
   const startupLogger = createHostLogger([], diagnostics.destination);
+  const ownedSockets = new Map<string, { dev: bigint; ino: bigint }>();
+  function cleanupSockets() {
+    for (const [address, identity] of ownedSockets) {
+      if (!ownership.isHeld()) break;
+      try {
+        const stat = lstatSync(address, { bigint: true });
+        if (stat.isSocket() && stat.dev === identity.dev && stat.ino === identity.ino) unlinkSync(address);
+      } catch {
+        // An absent or inaccessible path does not change the original exit status.
+      }
+    }
+  }
+  const stopCrashDiagnostics = installCrashDiagnostics(startupLogger, cleanupSockets);
   let store: Awaited<ReturnType<typeof openSqliteStore>> | undefined;
   let closeRuntime: (() => Promise<void>) | undefined;
   try {
@@ -80,17 +94,25 @@ async function main(): Promise<void> {
     let closing = false;
     let accepting = false;
     const servers: ReturnType<typeof createServer>[] = [];
+    function stopListening() {
+      for (const server of servers) {
+        // Closing a Unix listener can unlink its pathname. An owner that just
+        // acquired the lock may already have bound that pathname again.
+        if (process.platform === 'win32' || ownership.isHeld()) server.close();
+        else server.unref();
+      }
+    }
     async function listen(address: string, gateway: boolean) {
       const server = createServer((socket) => {
+        if (closing) {
+          socket.end();
+          return;
+        }
         if (!accepting) {
           // The Windows ACL helper opens a handle during startup. No command is accepted yet.
           socket.on('error', () => {});
           socket.setTimeout(5000, () => socket.destroy());
           socket.resume();
-          return;
-        }
-        if (closing) {
-          socket.end();
           return;
         }
         sockets.add(socket);
@@ -109,6 +131,9 @@ async function main(): Promise<void> {
           gateway ? decodeGatewayCommand : decodeCommand,
         );
       });
+      server.on('error', (error) => {
+        startupLogger.error(errorFields(error, { endpoint: address }), 'Host IPC server error');
+      });
       if (process.platform !== 'win32') {
         const stale = await lstat(address).catch(() => undefined);
         if (stale) {
@@ -124,12 +149,23 @@ async function main(): Promise<void> {
         // Bind with owner-only permissions even if the caller uses a permissive umask.
         const previous = process.platform === 'win32' ? undefined : process.umask(0o177);
         try {
-          server.listen(address, () => resolve());
+          server.listen(address, () => {
+            server.off('error', reject);
+            servers.push(server);
+            try {
+              if (process.platform !== 'win32') {
+                const { dev, ino } = lstatSync(address, { bigint: true });
+                ownedSockets.set(address, { dev, ino });
+              }
+              resolve();
+            } catch (error) {
+              reject(error);
+            }
+          });
         } finally {
           if (previous !== undefined) process.umask(previous);
         }
       });
-      servers.push(server);
       await grantGatewayAccess(address, gateway ? args.gatewayIdentity : undefined);
     }
     try {
@@ -137,7 +173,7 @@ async function main(): Promise<void> {
       await listen(resolveHostEndpoint(root, { gateway: true }).endpoint, true);
       accepting = true;
     } catch (error) {
-      for (const server of servers) server.close();
+      stopListening();
       for (const socket of sockets) socket.destroy();
       throw error;
     }
@@ -159,12 +195,13 @@ async function main(): Promise<void> {
       if (closing) return;
       closing = true;
       unsubscribeCursor();
-      for (const server of servers) server.close();
+      stopListening();
       await commands.close();
       await Promise.all([...writers.values()].map((writer) => writer.drain()));
       for (const socket of sockets) socket.end();
       await runtime.close();
       await store!.close();
+      stopCrashDiagnostics();
       diagnostics.close();
       await ownership.release();
     }
@@ -172,14 +209,62 @@ async function main(): Promise<void> {
     process.once('SIGTERM', () => void shutdown());
   } catch (error) {
     try {
-      await closeRuntime?.();
+      try {
+        await closeRuntime?.();
+      } finally {
+        await store?.close();
+      }
     } finally {
-      await store?.close();
+      cleanupSockets();
+      stopCrashDiagnostics();
+      diagnostics.close();
       await ownership.release();
     }
-    diagnostics.close();
     throw error;
   }
+}
+
+function errorFields(error: unknown, fields: Record<string, string>) {
+  const exception = error instanceof Error ? (error as NodeJS.ErrnoException) : undefined;
+  return {
+    ...fields,
+    code: exception?.code ?? exception?.name ?? 'ERR_UNHANDLED_REJECTION',
+    stack: exception?.stack ?? new Error('Unhandled rejection with a non-Error reason').stack ?? '',
+  };
+}
+
+function installCrashDiagnostics(logger: ReturnType<typeof createHostLogger>, cleanup: () => void) {
+  const nodeOptions = `${process.env.NODE_OPTIONS ?? ''} ${process.execArgv.join(' ')}`;
+  const mode = [...nodeOptions.matchAll(/--unhandled[-_]rejections[=\s]+(?:["'])?([\w-]+)/g)].at(-1)?.[1];
+  let escalatedRejection: unknown;
+  const monitor = (error: Error, origin: string) => {
+    if (error !== escalatedRejection) logger.error(errorFields(error, { origin }), 'Uncaught Host exception');
+    escalatedRejection = undefined;
+  };
+  const rejection = (reason: unknown) => {
+    logger.error(errorFields(reason, { origin: 'unhandledRejection' }), 'Unhandled Host rejection');
+    if (process.listenerCount('unhandledRejection') > 1) return;
+    if (mode === 'warn-with-error-code') {
+      process.emitWarning('Unhandled Host rejection', { code: 'ERR_UNHANDLED_REJECTION' });
+      process.exitCode = 1;
+    } else if (mode === undefined || mode === 'throw') {
+      escalatedRejection =
+        reason instanceof Error
+          ? reason
+          : Object.assign(new Error('Unhandled rejection with a non-Error reason'), {
+              code: 'ERR_UNHANDLED_REJECTION',
+            });
+      throw escalatedRejection;
+    }
+  };
+  process.on('uncaughtExceptionMonitor', monitor);
+  process.on('unhandledRejection', rejection);
+  process.once('exit', cleanup);
+  return () => {
+    process.off('uncaughtExceptionMonitor', monitor);
+    process.off('unhandledRejection', rejection);
+    process.off('exit', cleanup);
+  };
 }
 function failure(requestId: string, error: unknown): ProtocolReply {
   return {

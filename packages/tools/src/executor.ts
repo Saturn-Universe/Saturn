@@ -870,9 +870,9 @@ async function startToolAttempt(
   try {
     const receipt = await d.journal.append(
       `attempt:${attemptId}:start`,
-      (ordinal) => [
+      [
         d.journal.event('step.started', env.route, {
-          step: { id: stepId, turnId: input.turnId, ordinal, kind: 'tool', status: 'running' },
+          step: { id: stepId, turnId: input.turnId, ordinal: 0, kind: 'tool', status: 'running' },
         }),
         d.journal.event('tool.call.started', env.route, { attempt }),
       ],

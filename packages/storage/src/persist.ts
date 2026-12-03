@@ -1,4 +1,4 @@
-import { storeProjectionPayload } from './projection-payload.js';
+import type { ProjectionPayloadWriter } from './projection-payload.js';
 import type { ProjectionState, ProjectionChanges, ProjectionCollection } from '@saturn-universe/projections';
 import { coreProjectionName, coreProjectionVersion } from '@saturn-universe/projections';
 import type { Database, SqlValue, Statement } from './driver.js';
@@ -8,13 +8,14 @@ export function writeProjectionRows(
   db: Database,
   s: ProjectionState,
   generation: number,
+  payloads: ProjectionPayloadWriter,
   changes?: ProjectionChanges,
 ): void {
   const collections: { [Name in ProjectionCollection]: Record<string, ProjectionState[Name][string]> } = s;
   const rows = <Name extends ProjectionCollection>(name: Name): ProjectionState[Name][string][] => {
     const values = collections[name];
     return changes
-      ? [...changes[name]].flatMap((key) => (values[key] === undefined ? [] : [values[key]!]))
+      ? Array.from(changes[name], (key) => values[key]).filter((value) => value !== undefined)
       : Object.values(values);
   };
   let statements = projectionWrites.get(db);
@@ -24,10 +25,22 @@ export function writeProjectionRows(
   }
   const put = (table: string, columns: Record<string, SqlValue>) =>
     upsert(db, statements, table, { generation, ...columns });
-  const packedJson = (value: unknown) => {
-    const text = json(value);
-    return text === null ? null : storeProjectionPayload(db, text);
+  const statement = (sql: string) => {
+    let query = statements.get(sql);
+    if (!query) {
+      query = db.prepare(sql);
+      statements.set(sql, query);
+    }
+    return query;
   };
+  const insert = (table: string, columns: Record<string, SqlValue>) => {
+    const names = Object.keys(columns);
+    statement(
+      `INSERT INTO ${table}(generation,${names.join(',')}) VALUES(?,${names.map(() => '?').join(',')})`,
+    ).run(generation, ...Object.values(columns));
+  };
+  const packedJson = (value: unknown) =>
+    value === null || value === undefined ? null : payloads.store(value);
   for (const w of rows('workspaces'))
     put('workspaces', { workspace_id: w.id, root_uri: w.rootUri, status: w.status, created_at: w.createdAt });
   for (const a of rows('agents'))
@@ -133,11 +146,9 @@ export function writeProjectionRows(
   const messages = changes
     ? [...changes.messages.values()]
     : Object.values(s.surfaces).flatMap((surface) => surface.items);
-  const resultIds = new Map(
-    messages.flatMap((item) =>
-      item.message.role === 'tool' ? [[item.message.result.toolCallId, item.message.id] as const] : [],
-    ),
-  );
+  const resultIds = new Map<string, string>();
+  for (const { message } of messages)
+    if (message.role === 'tool') resultIds.set(message.result.toolCallId, message.id);
   for (const item of messages.sort((a, b) => Number(a.active) - Number(b.active))) {
     const m = item.message;
     put('session_messages', {
@@ -151,32 +162,41 @@ export function writeProjectionRows(
       order_part: item.orderPart,
       active: Number(item.active),
       superseded_by: item.supersededBy ?? null,
-      message_json: storeProjectionPayload(db, JSON.stringify(m)),
+      message_json: payloads.store(m),
     });
   }
   for (const c of rows('calls')) {
-    put('tool_calls', {
-      tool_call_id: c.call.id,
-      agent_session_id: c.agentSessionId,
-      run_id: c.runId,
-      turn_id: c.turnId,
-      assistant_message_id: c.call.assistantMessageId,
-      provider_call_id: c.call.providerCallId,
-      call_index: c.call.callIndex,
-      execution_key: c.executionKey,
-      policy_version: c.policyVersion,
-      status: c.status,
-      call_json: storeProjectionPayload(db, JSON.stringify(c.call)),
-      definition_json: packedJson(c.definition),
-      result_message_id:
-        resultIds.get(c.call.id) ??
-        (c.status === 'settled'
-          ? (db
-              .prepare('SELECT result_message_id FROM tool_calls WHERE generation=? AND tool_call_id=?')
-              .get(generation, c.call.id)?.result_message_id ?? null)
-          : null),
-      result_json: packedJson(c.result),
-    });
+    const resultMessageId = resultIds.get(c.call.id) ?? null;
+    const result = packedJson(c.result);
+    const updated =
+      changes &&
+      statement(`UPDATE tool_calls SET status=?,
+      result_message_id=CASE WHEN ?='settled' THEN COALESCE(?,result_message_id) END,
+      result_json=? WHERE generation=? AND tool_call_id=?`).run(
+        c.status,
+        c.status,
+        resultMessageId,
+        result,
+        generation,
+        c.call.id,
+      ).changes;
+    if (!updated)
+      insert('tool_calls', {
+        tool_call_id: c.call.id,
+        agent_session_id: c.agentSessionId,
+        run_id: c.runId,
+        turn_id: c.turnId,
+        assistant_message_id: c.call.assistantMessageId,
+        provider_call_id: c.call.providerCallId,
+        call_index: c.call.callIndex,
+        execution_key: c.executionKey,
+        policy_version: c.policyVersion,
+        status: c.status,
+        call_json: payloads.store(c.call),
+        definition_json: packedJson(c.definition),
+        result_message_id: resultMessageId,
+        result_json: result,
+      });
     for (const a of c.attempts) {
       if (changes && !changes.attempts.has(a.id)) continue;
       const fact = s.attempts[a.id]!;
@@ -204,24 +224,36 @@ export function writeProjectionRows(
       decision_json: json(a.decision),
       expires_at: a.request.expiresAt,
     });
-  for (const m of rows('models'))
-    put('model_requests', {
-      request_id: m.request.id,
-      requested_event_id: m.requestedEventId,
+  for (const m of rows('models')) {
+    const mutable = {
       responded_event_id: m.respondedEventId ?? null,
-      agent_session_id: m.request.agentSessionId,
-      run_id: m.request.runId,
-      turn_id: m.request.turnId,
-      step_id: m.stepId,
       status: m.status,
-      request_json: storeProjectionPayload(db, JSON.stringify(m.request)),
       response_json: packedJson(m.response),
       assistant_message_id: m.assistantMessageId ?? null,
       failure_json: json(m.failure),
       charged_usage_json: json(m.chargedUsage),
       reserved_tokens: m.status === 'requested' ? m.request.budget.reservedTotalTokens : 0,
       retry_at: m.retryAt ?? null,
+    };
+    if (
+      changes &&
+      statement(`UPDATE model_requests SET ${Object.keys(mutable)
+        .map((column) => `${column}=?`)
+        .join(',')}
+      WHERE generation=? AND request_id=?`).run(...Object.values(mutable), generation, m.request.id).changes
+    )
+      continue;
+    insert('model_requests', {
+      request_id: m.request.id,
+      requested_event_id: m.requestedEventId,
+      agent_session_id: m.request.agentSessionId,
+      run_id: m.request.runId,
+      turn_id: m.request.turnId,
+      step_id: m.stepId,
+      request_json: payloads.store(m.request),
+      ...mutable,
     });
+  }
   for (const scope_key of changes ? changes.streams : Object.keys(s.streams)) {
     const last_stream_seq = s.streams[scope_key]!;
     put('projection_checkpoints', {

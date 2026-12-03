@@ -1161,9 +1161,9 @@ describe('Durable model and tool execution', () => {
       };
       await f.runtime.journal.append(
         'before-crash',
-        (ordinal) => [
+        [
           f.runtime.journal.event('step.started', route, {
-            step: { id: stepId, turnId: input.turnId, ordinal, kind: 'model', status: 'running' },
+            step: { id: stepId, turnId: input.turnId, ordinal: 0, kind: 'model', status: 'running' },
           }),
           f.runtime.journal.event('model.requested', route, { stepId, request: slimModelRequest(request) }),
         ],
