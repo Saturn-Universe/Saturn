@@ -5,10 +5,11 @@ import { CliError } from './cli-diagnostics.js';
 import { attach } from './attach.js';
 import { sendHostCommand } from './host-command.js';
 import { connectRemoteHost } from './repl-host.js';
-import type { RemoteHostTransport } from './remote-http.js';
+import type { GatewayInfo, RemoteHostTransport } from './remote-http.js';
 import { renderProgressEvent } from './renderer.js';
 import { createOrbitalTui } from './tui.js';
 import { stripAnsi } from './terminal-text.js';
+import { cachedUpdateNotice, updateCommand, watchUpdateNotice } from './update-notifier.js';
 
 const readOnly = '远程只读 · 可以查看会话、代理和运行进度。输入 /help 查看命令。';
 const clean = (value: string) => stripAnsi(value).replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
@@ -37,6 +38,21 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
   const writable = info.member.role !== 'observer';
   const can = (type: string) => info.capabilities.includes(type);
   const guidance = writable ? '远程协作 · 输入 /help 查看可用命令。' : readOnly;
+  const profile = status.profiles?.find(
+    ({ name }) => name === (status.selectedProfile ?? status.defaultProfile),
+  );
+  const modelId = profile?.modelId ?? status.modelId;
+  let memberInfo = info;
+  const collaboration = (info: GatewayInfo, pendingApprovals = 0) => ({
+    kind: 'remote' as const,
+    member: info.member.name,
+    role: info.member.role,
+    scope: [
+      info.scope?.sessionIds === undefined ? '全部会话' : `${info.scope.sessionIds.length} 个会话`,
+      info.scope?.agentTargets === undefined ? '全部卫星' : `${info.scope.agentTargets.length} 个卫星`,
+    ].join(' · '),
+    ...(info.member.role === 'lead' ? { pendingApprovals } : {}),
+  });
   const hints = [
     ...(writable && info.capabilities.includes('run.steer')
       ? [
@@ -65,6 +81,7 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
     { command: '/follow', takesArgs: true, summary: '从上次游标继续观察运行' },
     ...(boardUrl ? [{ command: '/board', summary: '显示远程看板地址' }] : []),
     { command: '/exit', summary: '断开连接' },
+    { command: '/update', takesArgs: true, summary: '查看升级指引或忽略当前版本' },
   ];
   const tui =
     process.stdin.isTTY && process.stdout.isTTY
@@ -73,8 +90,11 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
           initialModel: {
             workdir: info.workspace.name + (writable ? ' · 远程协作' : ' · 远程只读'),
             hostPhase: 'attached',
-            profileLabel: info.member.name,
-            credReady: true,
+            profileLabel: modelId ?? profile?.name ?? '—',
+            modelId,
+            reasoningEffort: profile?.reasoningEffort ?? status.reasoningEffort,
+            credReady: profile?.ready ?? Boolean(modelId),
+            collaboration: collaboration(info),
             workspaceTools: false,
             skillRefs: [],
             runCount: 0,
@@ -109,6 +129,9 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
   const agents = new Map<string, string>();
   const approvalCalls = new Map<string, string>();
   const reportedApprovals = new Set<string>();
+  function syncCollaboration() {
+    tui?.updateTelemetry({ collaboration: collaboration(memberInfo, approvalCalls.size) });
+  }
   let observedRunId: string | undefined;
   let observedStatus: string | undefined;
   function showStatus(id: string, status: string) {
@@ -120,11 +143,14 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
   }
   function pending(approvalId: string, toolCallId: string, toolName: string) {
     approvalCalls.set(approvalId, toolCallId);
+    syncCollaboration();
     if (reportedApprovals.has(approvalId)) return;
     reportedApprovals.add(approvalId);
     print('待审批 · ' + toolName + ' · ' + approvalId);
   }
   function decided(approvalId: string, approved: boolean, decidedBy: string) {
+    approvalCalls.delete(approvalId);
+    syncCollaboration();
     const key = 'resolved:' + approvalId;
     if (reportedApprovals.has(key)) return;
     reportedApprovals.add(key);
@@ -155,8 +181,13 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
         }
         if (frame.result.cursor) cursors.set(id, frame.result.cursor);
         if (frame.result.status) showStatus(id, frame.result.status);
-        for (const approval of frame.result.pendingApprovals ?? [])
-          pending(approval.approvalId, approval.toolCallId, approval.toolName);
+        if (frame.result.pendingApprovals !== undefined) {
+          const active = new Set(frame.result.pendingApprovals.map(({ approvalId }) => approvalId));
+          for (const id of approvalCalls.keys()) if (!active.has(id)) approvalCalls.delete(id);
+          for (const approval of frame.result.pendingApprovals)
+            pending(approval.approvalId, approval.toolCallId, approval.toolName);
+          syncCollaboration();
+        }
         for (const event of frame.result.events ?? []) {
           if (
             event.type === 'tool.approval.resolved' &&
@@ -239,6 +270,7 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
     targetReady = true;
     agents.clear();
     approvalCalls.clear();
+    syncCollaboration();
     reportedApprovals.clear();
     observedRunId = undefined;
     for (const [key, value] of nextAgents) agents.set(key, value);
@@ -320,6 +352,31 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
   }
   const report = (e: Error) => print(e.message);
   tui?.enter();
+  const stopUpdateNotice = tui
+    ? watchUpdateNotice((updateNotice) => tui.updateTelemetry({ updateNotice }))
+    : undefined;
+  const presenceStop = new AbortController();
+  let presencePending = false;
+  const presenceTimer = tui
+    ? setInterval(() => {
+        if (presencePending) return;
+        presencePending = true;
+        void transport
+          .info(presenceStop.signal)
+          .then((current) => {
+            if (presenceStop.signal.aborted) return;
+            memberInfo = current;
+            syncCollaboration();
+          })
+          .catch(() => {
+            /* An idle presence refresh can retry on the next tick. */
+          })
+          .finally(() => {
+            presencePending = false;
+          });
+      }, 20_000)
+    : undefined;
+  presenceTimer?.unref();
   tui?.onOlderHistory(() => void history?.load());
   tui?.onSelectSatellite?.((member) => {
     if (sessionId) selection = open(sessionId, member).catch(report);
@@ -336,6 +393,13 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
       const [cmd, arg, ...extra] = line.trim().split(/\s+/);
       try {
         if (cmd === '/exit' || cmd === '/quit') break;
+        if (cmd === '/update') {
+          if (extra.length || (arg && arg !== 'dismiss')) throw new CliError('INVALID_COMMAND');
+          const statusHint = await updateCommand(arg === 'dismiss');
+          if (tui) tui.updateTelemetry({ statusHint, updateNotice: cachedUpdateNotice() });
+          else print(statusHint);
+          continue;
+        }
         await selection;
         if (cmd === '/approve' || cmd === '/deny') {
           if (!can('tool.approval.resolve')) throw new CliError('REMOTE_FORBIDDEN');
@@ -472,6 +536,9 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
       }
     }
   } finally {
+    clearInterval(presenceTimer);
+    presenceStop.abort();
+    stopUpdateNotice?.();
     view++;
     history?.close();
     await stop();

@@ -416,14 +416,34 @@ it('scrolls the first and last feed rows without scrolling the dock', () => {
     output.mockClear();
     wheel(1);
     expect(output).toHaveBeenCalledTimes(1);
-    expect(output.mock.calls.at(-1)?.[0]).toContain('↑ 3');
+    expect(output.mock.calls.at(-1)?.[0]).toContain('↓ 回到最新 (3行)');
     wheel(6);
     expect(output).toHaveBeenCalledTimes(2);
-    expect(output.mock.calls.at(-1)?.[0]).toContain('↑ 6');
+    expect(output.mock.calls.at(-1)?.[0]).toContain('↓ 回到最新 (6行)');
     wheel(7);
     wheel(8);
     wheel(10);
     expect(output).toHaveBeenCalledTimes(2);
+    tui.setEntry({ kind: 'assistant', text: 'newest draft', streaming: true }, 'draft');
+    tui.renderNow();
+    expect(output.mock.calls.at(-1)?.[0]).toContain('↓ 有新输出 · 回到最新');
+    process.stdin.emit('data', '\x1b[<0;39;6M');
+    expect(output.mock.calls.at(-1)?.[0]).not.toContain('回到最新');
+    process.stdin.emit('data', '\x1b[1;5H');
+    expect(output.mock.calls.at(-1)?.[0]).toContain('回到最新');
+    process.stdin.emit('data', '\x1b[1;3F');
+    expect(output.mock.calls.at(-1)?.[0]).not.toContain('回到最新');
+    wheel(1);
+    process.stdin.emit('data', '\x1b[27u');
+    expect(output.mock.calls.at(-1)?.[0]).not.toContain('回到最新');
+    wheel(1);
+    process.stdin.emit('data', '\x1b[F');
+    expect(output.mock.calls.at(-1)?.[0]).not.toContain('回到最新');
+    for (const prompt of ['next message', '/steer change direction']) {
+      wheel(1);
+      process.stdin.emit('data', prompt + '\r');
+      expect(output.mock.calls.at(-1)?.[0]).not.toContain('回到最新');
+    }
   } finally {
     tui.leave();
     output.mockRestore();
@@ -434,6 +454,33 @@ it('scrolls the first and last feed rows without scrolling the dock', () => {
     if (rows) Object.defineProperty(process.stdout, 'rows', rows);
     else Reflect.deleteProperty(process.stdout, 'rows');
   }
+});
+
+it('places remote collaboration ahead of TODO without replacing the current model', () => {
+  const frame = renderOrbitalFrame(
+    model({
+      showSidebar: true,
+      modelId: 'fixture-model',
+      collaboration: {
+        kind: 'remote',
+        member: 'Bob',
+        role: 'lead',
+        scope: '1 个会话 · 2 个卫星',
+        pendingApprovals: 3,
+      },
+      todos: [{ id: 'x', content: 'Check the timeline', status: 'completed' }],
+    }),
+    120,
+    26,
+  );
+  const screen = frame.lines.join('\n');
+  expect(screen).toContain('fixture-model');
+  expect(screen).toContain('Bob · lead');
+  expect(screen).toMatch(/待审批.*3/);
+  expect(screen.indexOf('COLLABORATION')).toBeLessThan(screen.indexOf('TODO'));
+  expect(renderOrbitalFrame(model({ showSidebar: true }), 120, 26).lines.join('\n')).not.toContain(
+    'COLLABORATION',
+  );
 });
 
 it('renders assistant Markdown and folds 50 ordinary tool results while keeping user input literal', () => {

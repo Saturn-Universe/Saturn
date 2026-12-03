@@ -28,6 +28,7 @@ interface LoginConfig {
   readonly models: readonly string[];
   readonly defaultModel?: string;
   readonly discovered: readonly DiscoveredModel[];
+  readonly expectedExisting?: boolean;
 }
 
 interface ConfiguredProfile {
@@ -205,6 +206,11 @@ export async function saveProviderLogin(input: LoginConfig, env: NodeJS.ProcessE
   await withUserConfigLock({ env, timeoutError: authConfigBusy }, async () => {
     const config = await readConfig(env);
     const providers = table(config.providers);
+    if (
+      input.expectedExisting !== undefined &&
+      Object.hasOwn(providers, input.providerId) !== input.expectedExisting
+    )
+      throw new AuthError('The provider changed while setup was open. Run provider add again.');
     const previous = table(own(providers, input.providerId));
     const priorOverrides = table(previous.model_overrides);
     const priorModels =
@@ -300,6 +306,38 @@ export async function saveProviderLogin(input: LoginConfig, env: NodeJS.ProcessE
     }
     if (input.credentialRef) await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
     else await commitAuthUpdate(env, credentialKey, input.apiKey, config);
+  });
+}
+
+export async function layeredProviderNames(env: NodeJS.ProcessEnv): Promise<ReadonlySet<string>> {
+  return new Set(Object.keys(table((await readConfig(env)).providers)));
+}
+
+export async function renameProviderLogin(
+  oldId: string,
+  newId: string,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  await withUserConfigLock({ env, timeoutError: authConfigBusy }, async () => {
+    const config = await readConfig(env);
+    const providers = table(config.providers);
+    if (!Object.hasOwn(providers, oldId)) throw new AuthError('找不到要重命名的服务。');
+    if (oldId === newId) return;
+    if (configuredProfiles(config).some(({ providerId }) => providerId === newId))
+      throw new AuthError('服务名称已存在。');
+    const previous = providers[oldId]!;
+    delete providers[oldId];
+    config.providers = { ...providers, [newId]: previous };
+    const prefix = `${oldId}/`;
+    const rename = (ref: TomlTable[string]) =>
+      typeof ref === 'string' && ref.trim().startsWith(prefix)
+        ? `${newId}/${ref.trim().slice(prefix.length)}`
+        : ref;
+    if (config.default_profile !== undefined) config.default_profile = rename(config.default_profile);
+    const tasks = table(config.task_profiles);
+    for (const [name, ref] of Object.entries(tasks)) tasks[name] = rename(ref);
+    validateProfileBindings(config, configuredProfiles(config));
+    await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
   });
 }
 

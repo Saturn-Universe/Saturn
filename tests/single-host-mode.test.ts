@@ -1699,6 +1699,51 @@ summary_timeout_ms = 12000
   }
 });
 
+it('resumes an exhausted coordinator on the same Run and keeps the completed worker', async () => {
+  let mainCalls = 0;
+  const f = await createModeHarness((body) => {
+    const input = JSON.stringify(body.input);
+    if (input.includes('WORKER_TRANSPORT_FIXTURE') && !input.includes('COORDINATOR_TRANSPORT_FIXTURE'))
+      return { response: nativeResponse([textItem('worker output retained')]) };
+    if (++mainCalls <= 2) return { disconnect: true };
+    return { response: nativeResponse([textItem('coordinator recovered')]) };
+  });
+  try {
+    await f.start();
+    const target = await f.createWorkspaceAndSession();
+    const { runId, turnId } = (await f.send({
+      type: 'run.submit',
+      input: {
+        ...target,
+        content: [{ type: 'text', text: 'COORDINATOR_TRANSPORT_FIXTURE' }],
+        config: {
+          team: { members: [{ id: 'one', parent: 'main', task: 'WORKER_TRANSPORT_FIXTURE' }] },
+          retry: { modelMaxAttemptsPerCall: 2, transportBaseDelayMs: 1, transportMaxDelayMs: 2 },
+        },
+      },
+    })) as { runId: RunId; turnId: import('@saturn-universe/core').TurnId };
+    await f.waitFor(runId, 'paused');
+    expect(await f.store.stateReader.run(runId)).toMatchObject({ pauseReason: 'recovery_review' });
+    const before = await f.store.stateReader.team!(runId);
+    expect(before?.members).toContainEqual(expect.objectContaining({ id: 'one', status: 'completed' }));
+    await f.store.rebuild();
+    await f.send({ type: 'run.resume', runId });
+    await f.waitFor(runId, 'completed');
+    const after = await f.store.stateReader.team!(runId);
+    expect(after?.members.find(({ id }) => id === 'one')).toEqual(
+      before?.members.find(({ id }) => id === 'one'),
+    );
+    const attempts = await f.store.stateReader.modelAttempts(turnId);
+    expect(attempts.map(({ status, request }) => [status, request.attempt])).toEqual([
+      ['failed', 1],
+      ['failed', 2],
+      ['responded', 1],
+    ]);
+  } finally {
+    await f.close();
+  }
+});
+
 it('uses the frozen Mode retry attempt cap for model failures', async () => {
   let attempts = 0;
   const f = await createModeHarness(

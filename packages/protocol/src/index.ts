@@ -216,6 +216,8 @@ const config = z.strictObject({
       toolMaxAttemptsPerCall: positive,
       baseDelayMs: positive,
       maxDelayMs: positive,
+      transportBaseDelayMs: positive.optional(),
+      transportMaxDelayMs: positive.optional(),
     })
     .partial()
     .refine(

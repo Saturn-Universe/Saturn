@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { createOpenAI } from '@ai-sdk/openai';
 import { generateText, streamText, jsonSchema, stepCountIs, Output } from 'ai';
+import { Agent, EnvHttpProxyAgent } from 'undici';
 import {
   canonicalJson,
   defaultModelTotalTimeoutMs,
@@ -32,7 +33,11 @@ export { digest, responsesCodec, responsesCodecV2, responsesCodecs } from './cod
 export interface CredentialVault {
   resolve(ref: string): Promise<string>;
 }
-function validProviderRoute({ baseURL, protocol }: Pick<ProviderProfile, 'baseURL' | 'protocol'>): boolean {
+function validProviderRoute({
+  baseURL,
+  protocol,
+  connectTimeoutMs,
+}: Pick<ProviderProfile, 'baseURL' | 'protocol' | 'connectTimeoutMs'>): boolean {
   try {
     const endpoint = new URL(baseURL);
     return (
@@ -42,6 +47,7 @@ function validProviderRoute({ baseURL, protocol }: Pick<ProviderProfile, 'baseUR
       !endpoint.password &&
       !endpoint.search &&
       !endpoint.hash &&
+      (connectTimeoutMs === undefined || (Number.isSafeInteger(connectTimeoutMs) && connectTimeoutMs > 0)) &&
       !endpoint.pathname.endsWith('/responses')
     );
   } catch {
@@ -64,6 +70,7 @@ export class ProviderRegistry {
           !validProviderRoute({
             protocol: route.protocol ?? profile.protocol,
             baseURL: route.baseURL ?? profile.baseURL,
+            ...(route.connectTimeoutMs !== undefined ? { connectTimeoutMs: route.connectTimeoutMs } : {}),
           }),
       ) ||
       !profile.apiKeyRef ||
@@ -123,6 +130,7 @@ export class ProviderRegistry {
           ...registered,
           baseURL: route.baseURL ?? registered.baseURL,
           protocol: route.protocol ?? registered.protocol,
+          ...(route.connectTimeoutMs !== undefined ? { connectTimeoutMs: route.connectTimeoutMs } : {}),
         }
       : registered;
     const endpointFingerprint = digest(profile.baseURL.replace(/\/$/, ''));
@@ -152,10 +160,28 @@ export class ProviderRegistry {
 export function createModelGateway(
   registry: ProviderRegistry,
   credentials: CredentialVault,
-  transport: typeof fetch = (input, init) => fetch(input, init),
+  transport?: typeof fetch,
 ): ModelGateway & {
   execute(request: ModelRequest, options: ModelInvocationOptions): Promise<ModelResponse>;
 } {
+  const dispatchers = new Map<number, Agent | EnvHttpProxyAgent>();
+  const fetchFor = (connectTimeoutMs = 30_000): typeof fetch => {
+    if (transport) return transport;
+    let dispatcher = dispatchers.get(connectTimeoutMs);
+    if (!dispatcher) {
+      const proxyEnabled =
+        process.env.NODE_USE_ENV_PROXY === '1' || process.execArgv.includes('--use-env-proxy');
+      dispatcher = proxyEnabled
+        ? new EnvHttpProxyAgent({
+            connectTimeout: connectTimeoutMs,
+            requestTls: { timeout: connectTimeoutMs },
+            proxyTls: { timeout: connectTimeoutMs },
+          })
+        : new Agent({ connectTimeout: connectTimeoutMs });
+      dispatchers.set(connectTimeoutMs, dispatcher);
+    }
+    return (input, init) => fetch(input, { ...init, dispatcher } as RequestInit);
+  };
   async function prepare(
     request: ModelRequest,
     options: ModelInvocationOptions,
@@ -166,6 +192,7 @@ export function createModelGateway(
     const { signal } = timeouts;
     signal.throwIfAborted();
     const { profile, binding, capabilities } = registry.resolve(request.model);
+    const transport = fetchFor(profile.connectTimeoutMs);
     validateRequest(request, binding, capabilities, profile.protocol);
     const { apiKey, headers, secrets } = await withAbort(signal, resolveAuthentication(profile, credentials));
     if (profile.protocol !== 'openai-responses')

@@ -16,10 +16,24 @@ import { startRepl, startRemoteRepl } from './repl.js';
 import type { CliOutput, CliResult } from './results.js';
 import { inspectUserConfig } from './user-config.js';
 import { SATURN_CLI_VERSION } from './version.js';
+import { printUpdateNotice, scheduleUpdateCheck } from './update-notifier.js';
 
 const argv = process.argv.slice(2);
 if (argv[0] === '--json' && argv.length > 1) argv.push(argv.shift()!);
 const json = argv.includes('--json');
+const showUpdate =
+  !json &&
+  !process.env.CI &&
+  Boolean(process.stderr.isTTY) &&
+  (argv.length === 0 ||
+    (argv.length === 1 && ['--version', '-v'].includes(argv[0]!)) ||
+    argv.includes('doctor'));
+if (
+  !json &&
+  !process.env.CI &&
+  (showUpdate || (process.stdin.isTTY && process.stdout.isTTY && argv[0] !== 'host'))
+)
+  scheduleUpdateCheck();
 
 async function executeProvider(args: string[], root?: string): Promise<void> {
   const { runProviderCommand } = await import('./provider.js');
@@ -454,21 +468,28 @@ function errorValue(error: CliError) {
   return { code: error.code, diagnosticId: error.diagnosticId, retryable: error.retryable };
 }
 
-main().catch((error) => {
-  const safe = error instanceof CliError ? error : new CliError('INVALID_COMMAND');
-  if (json) output({ ok: false, error: errorValue(safe) });
-  else if (error instanceof AuthError || error instanceof UsageError)
-    process.stderr.write(error.detail + '\n');
-  else if (safe.code === 'USAGE') {
-    let target: string[] = [];
-    try {
-      target = helpTarget(stripWorkspaceFlag(argv).rest);
-    } catch {
-      // An invalid workspace argument can prevent command lookup.
-    }
-    process.stderr.write(`参数无法识别。运行 saturn ${[...target, '--help'].join(' ')} 查看用法。\n`);
-  } else if (safe.code === 'HOST_UNAVAILABLE')
-    process.stderr.write('当前工作区尚未连接。运行 saturn 打开工作台后重试。\n');
-  else output({ ok: false, error: errorValue(safe) });
-  process.exitCode = exitCode(safe.code);
-});
+main()
+  .then(async () => {
+    if (showUpdate && !process.exitCode)
+      await printUpdateNotice().catch(() => {
+        /* Cache failures are silent. */
+      });
+  })
+  .catch((error) => {
+    const safe = error instanceof CliError ? error : new CliError('INVALID_COMMAND');
+    if (json) output({ ok: false, error: errorValue(safe) });
+    else if (error instanceof AuthError || error instanceof UsageError)
+      process.stderr.write(error.detail + '\n');
+    else if (safe.code === 'USAGE') {
+      let target: string[] = [];
+      try {
+        target = helpTarget(stripWorkspaceFlag(argv).rest);
+      } catch {
+        // An invalid workspace argument can prevent command lookup.
+      }
+      process.stderr.write(`参数无法识别。运行 saturn ${[...target, '--help'].join(' ')} 查看用法。\n`);
+    } else if (safe.code === 'HOST_UNAVAILABLE')
+      process.stderr.write('当前工作区尚未连接。运行 saturn 打开工作台后重试。\n');
+    else output({ ok: false, error: errorValue(safe) });
+    process.exitCode = exitCode(safe.code);
+  });
