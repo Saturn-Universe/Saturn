@@ -236,7 +236,7 @@ afterEach(() => {
 });
 
 it.each([1, 2] as const)(
-  'streams safe activity, reasoning summaries, and text with Responses codec v%s',
+  'streams activity, both reasoning delta types, and text with tolerant Responses codec v%s',
   async (codecVersion) => {
     const f = await streamingFixture({ codecVersion });
     const reasoning = {
@@ -254,15 +254,14 @@ it.each([1, 2] as const)(
         type: 'response.reasoning_text.delta',
         output_index: 0,
         item_id: 'rs_1',
-        delta: 'PRIVATE_STREAM_CONTENT',
+        delta: 'Checking ',
       }),
     );
     await vi.advanceTimersByTimeAsync(65);
-    f.send(summary('Checking the evidence'));
+    f.send(summary('the evidence'));
     await vi.advanceTimersByTimeAsync(65);
     expect(f.events).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ type: 'reasoning_summary_delta', text: 'Checking the evidence' }),
         expect.objectContaining({ type: 'activity', stage: 'heartbeat' }),
         expect.objectContaining({ type: 'activity', stage: 'response.output_item.added' }),
         {
@@ -273,7 +272,10 @@ it.each([1, 2] as const)(
         },
       ]),
     );
-    expect(JSON.stringify(f.events)).not.toContain('PRIVATE_STREAM_CONTENT');
+    expect(f.events.filter((event) => event.type === 'reasoning_summary_delta')).toEqual([
+      { type: 'reasoning_summary_delta', requestId: 'request', text: 'Checking ' },
+      { type: 'reasoning_summary_delta', requestId: 'request', text: 'the evidence' },
+    ]);
     const completedReasoning = {
       ...reasoning,
       summary: [{ type: 'summary_text', text: 'Checking the evidence' }],

@@ -11,7 +11,7 @@ import type {
   ModelFailureDetails,
   Usage,
 } from '@saturn-universe/core';
-import { GatewayError } from './errors.js';
+import { GatewayError, unsupportedCapability } from './errors.js';
 import { providerFailure, transportFailure } from './provider-errors.js';
 import {
   hasEncryptedReasoning,
@@ -118,7 +118,7 @@ export function createWireBridge(
     const cacheKey = request.agentSessionId;
     if (cacheKey) body.prompt_cache_key = cacheKey;
     if (request.temperature !== undefined && body.temperature !== request.temperature)
-      throw new GatewayError('unsupported_capability');
+      throw unsupportedCapability('The Responses adapter did not preserve temperature.');
     if (
       canonicalJson(body.tools ?? []) !==
       canonicalJson(
@@ -362,22 +362,21 @@ function decodeResponse(
         strict ||
         (isResponsesOutputItem(value) && (value.type !== 'reasoning' || hasEncryptedReasoning(value))),
     );
-  const replayable = retained.map(({ value }) => value);
   const omittedReasoning =
     !strict && raw.output.some((value) => value.type === 'reasoning' && !hasEncryptedReasoning(value));
   const removedPaths: string[] = [];
-  const outputItems = responsesCodecs
-    .get(binding.codecId, binding.codecVersion)
-    .decodeOutput(replayable, binding);
+  const codec = responsesCodecs.get(binding.codecId, binding.codecVersion);
+  const strictOutputItems = strict ? codec.decodeOutput(raw.output, binding) : undefined;
   const output = retained.map(({ value, index }) => {
-    if (binding.codecVersion !== 2) return value;
-    const normalized = normalizeReasoning(value);
+    if (strict && binding.codecVersion === 1) return value;
+    const normalized = normalizeReasoning(value, strict);
     removedPaths.push(...normalized.removed.map((key) => `output[${index}].${key}`));
     return normalized.value;
   });
+  const outputItems = strictOutputItems ?? codec.decodeOutput(output, binding);
   if (
     raw.status === 'completed' &&
-    replayable.some(
+    output.some(
       (item) =>
         (item.type === 'message' || item.type === 'function_call') &&
         item.status !== null &&
@@ -386,12 +385,13 @@ function decodeResponse(
     )
   )
     throw new GatewayError('native_capture_incomplete');
-  const reasoningSummary = omittedReasoning
-    ? raw.output
-        .flatMap((value) => (value.type === 'reasoning' ? reasoningSummaryParts(value) : []))
-        .join('\n')
-        .slice(0, maxModelReasoningSummaryLength)
-    : undefined;
+  const reasoningSummary =
+    omittedReasoning || removedPaths.length > 0
+      ? raw.output
+          .flatMap((value) => (value.type === 'reasoning' ? reasoningSummaryParts(value, !strict) : []))
+          .join('\n')
+          .slice(0, maxModelReasoningSummaryLength)
+      : undefined;
   return {
     ...raw,
     output,
@@ -477,7 +477,11 @@ function captureSse(
       event.type === 'response.created'
     )
       activity(event.type, data);
-    if (event.type === 'response.reasoning_summary_text.delta' && event.delta !== undefined)
+    if (
+      event.delta !== undefined &&
+      (event.type === 'response.reasoning_summary_text.delta' ||
+        (!strict && event.type === 'response.reasoning_text.delta'))
+    )
       onProgress?.({ type: 'reasoning_summary_delta', requestId, text: event.delta });
     if (strict && binding.codecVersion === 2) {
       if (event.item?.type === 'reasoning' && typeof event.output_index === 'number')

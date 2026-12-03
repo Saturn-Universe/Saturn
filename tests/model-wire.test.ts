@@ -342,42 +342,157 @@ it.each([1, 2] as const)('rejects blank ciphertext in codec v%s over HTTP and SS
   }
 });
 
-it('normalizes nullable private reasoning fields in v2 over HTTP and SSE', async () => {
-  const reasoning = { ...reasoningItem(), content: null, reasoning_text: null };
-  const response = nativeResponse([reasoning, textItem()]);
-  for (const sse of [false, true]) {
-    const f = await modelFixture(() => (sse ? { sse, text: sseResponse(response) } : { response }));
+it.each([[null], [[]]] as const)(
+  'normalizes empty private reasoning fields (%j) in v2 over HTTP and SSE',
+  async (content) => {
+    const reasoning = { ...reasoningItem(), content, reasoning_text: null };
+    const response = nativeResponse([reasoning, textItem()]);
+    for (const sse of [false, true]) {
+      const f = await modelFixture(() => (sse ? { sse, text: sseResponse(response) } : { response }));
+      try {
+        f.registry.register({ ...f.profile, revision: '2', codecVersion: 2 });
+        const model = { ...f.request.model, profileRef: 'fixture@2' };
+        const { binding } = await f.gateway.describe(model);
+        const request = sealRequest({
+          ...f.request,
+          model,
+          binding,
+          responses: { ...f.request.responses, binding },
+        });
+        const result = sse ? (await stream({ ...f, request })).at(-1) : undefined;
+        if (sse) expect(result).toMatchObject({ type: 'finished' });
+        const accepted =
+          sse && result?.type === 'finished'
+            ? result.response
+            : await f.gateway.execute(request, invocation());
+        expect(accepted.continuation.outputItems[0]!.value).toEqual(reasoningItem());
+        expect(accepted.continuation.providerMetadata.normalization).toMatchObject({
+          removedPaths: ['output[0].content', 'output[0].reasoning_text'],
+        });
+        expect(f.requests).toHaveLength(1);
+        for (const invalid of [
+          { content: false },
+          { content: {} },
+          { reasoning_text: [] },
+          { reasoning_text: 12 },
+        ])
+          expect(() =>
+            responsesCodecs.get('saturn-responses', 2).decodeOutput([{ ...reasoning, ...invalid }], binding),
+          ).toThrow('invalid_output');
+      } finally {
+        await f.close();
+      }
+    }
+  },
+);
+
+it.each([
+  [null, null, ''],
+  [[], null, ''],
+  [[], 'Direct reasoning', 'Direct reasoning'],
+  [[{ type: 'reasoning_text', text: 'Content reasoning' }], null, 'Content reasoning'],
+  [{ type: 'reasoning_text', text: 'Standalone reasoning part' }, null, 'Standalone reasoning part'],
+] as const)(
+  'handles codec v1 tolerant reasoning content %j and reasoning_text %j',
+  async (content, reasoningText, summary) => {
+    const message = textItem();
+    const response = nativeResponse([
+      { ...reasoningItem(), content, reasoning_text: reasoningText },
+      message,
+    ]);
+    const f = await modelFixture((_, index) =>
+      index === 0 ? { response } : { sse: true, text: sseResponse(response) },
+    );
     try {
-      f.registry.register({ ...f.profile, revision: '2', codecVersion: 2 });
-      const model = { ...f.request.model, profileRef: 'fixture@2' };
+      f.registry.register({
+        ...f.profile,
+        revision: 'tolerant',
+        models: {
+          fixed: {
+            ...streamingCapabilities,
+            responses: { ...streamingCapabilities.responses, encryptedReasoning: 'not_emitted' },
+          },
+        },
+      });
+      const model = { ...f.request.model, profileRef: 'fixture@tolerant' };
       const { binding } = await f.gateway.describe(model);
+      expect(binding.codecVersion).toBe(1);
       const request = sealRequest({
         ...f.request,
         model,
         binding,
         responses: { ...f.request.responses, binding },
       });
-      const result = sse ? (await stream({ ...f, request })).at(-1) : undefined;
-      if (sse) expect(result).toMatchObject({ type: 'finished' });
-      const accepted =
-        sse && result?.type === 'finished' ? result.response : await f.gateway.execute(request, invocation());
-      expect(accepted.continuation.outputItems[0]!.value).toEqual(reasoningItem());
-      expect(accepted.continuation.providerMetadata.normalization).toMatchObject({
-        removedPaths: ['output[0].content', 'output[0].reasoning_text'],
-      });
-      expect(f.requests).toHaveLength(1);
-      for (const invalid of [
-        { content: false },
-        { content: {} },
-        { reasoning_text: [] },
-        { reasoning_text: 12 },
-      ])
-        expect(() =>
-          responsesCodecs.get('saturn-responses', 2).decodeOutput([{ ...reasoning, ...invalid }], binding),
-        ).toThrow('invalid_output');
+      const json = await f.gateway.execute(request, invocation());
+      const terminal = (await stream({ ...f, request })).at(-1);
+      expect(terminal?.type).toBe('finished');
+      if (terminal?.type !== 'finished') throw new Error('Missing terminal response');
+      for (const result of [json, terminal.response]) {
+        expect(result.continuation.outputItems.map((item) => item.value)).toEqual([reasoningItem(), message]);
+        expect(result.continuation.outputDigest).toBe(digest([reasoningItem(), message]));
+        expect(responsesCodec.replayItem(result.continuation.outputItems[0]!).input).toEqual(reasoningItem());
+        expect(modelReasoningSummary(result)).toBe(summary);
+      }
     } finally {
       await f.close();
     }
+  },
+);
+
+it('forwards tolerant reasoning_text.delta before the terminal response', async () => {
+  const response = nativeResponse([{ ...reasoningItem(), reasoning_text: 'Thinking ahead' }, textItem()]);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    release();
+  }, 2000);
+  async function* chunks() {
+    yield frame({ type: 'response.reasoning_text.delta', output_index: 0, delta: 'Thinking ahead' });
+    await gate;
+    yield frame({ type: 'response.completed', response });
+  }
+  const f = await modelFixture(() => ({ sse: true, chunks: chunks() }));
+  try {
+    f.registry.register({
+      ...f.profile,
+      revision: 'tolerant',
+      models: {
+        fixed: {
+          ...streamingCapabilities,
+          responses: { ...streamingCapabilities.responses, encryptedReasoning: 'not_emitted' },
+        },
+      },
+    });
+    const model = { ...f.request.model, profileRef: 'fixture@tolerant' };
+    const { binding } = await f.gateway.describe(model);
+    const request = sealRequest({
+      ...f.request,
+      model,
+      binding,
+      responses: { ...f.request.responses, binding },
+    });
+    const deltas = [];
+    let terminal: ModelStreamEvent | undefined;
+    for await (const event of f.gateway.stream(request, invocation())) {
+      if (event.type === 'reasoning_summary_delta') {
+        expect(timedOut).toBe(false);
+        deltas.push(event);
+        release();
+      }
+      terminal = event;
+    }
+    expect(deltas).toEqual([
+      { type: 'reasoning_summary_delta', requestId: request.id, text: 'Thinking ahead' },
+    ]);
+    expect(terminal).toMatchObject({ type: 'finished' });
+  } finally {
+    clearTimeout(timer);
+    release();
+    await f.close();
   }
 });
 
