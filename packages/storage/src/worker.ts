@@ -1,5 +1,5 @@
 import { storeEventPayload } from './event-payload.js';
-import { indexProjectionPayloads } from './projection-payload.js';
+import { createProjectionPayloadWriter } from './projection-payload.js';
 import { parentPort, workerData } from 'node:worker_threads';
 import { existsSync } from 'node:fs';
 import { copyFile, mkdtemp, mkdir, rename, rm } from 'node:fs/promises';
@@ -439,6 +439,7 @@ const causalIndex = new CausalIndex(journalStatement);
 function commit(input: CommitRequest | JournalAppendRequest): CommitReceipt {
   let next = state;
   let nextCheckpoint = checkpoint;
+  const payloads = createProjectionPayloadWriter(db);
   const result = db
     .transaction(() => {
       const previous = journalStatement('SELECT command_hash FROM command_receipts WHERE command_id=?').get(
@@ -545,6 +546,7 @@ function commit(input: CommitRequest | JournalAppendRequest): CommitReceipt {
           payload: intent.payload,
         } as RuntimeEvent;
         insertEvent(event);
+        payloads.index(position, event.type, event.payload);
         causalIndex.record(event, causal?.facts[index]);
         events.push(event);
         eventIds.add(event.id);
@@ -552,7 +554,7 @@ function commit(input: CommitRequest | JournalAppendRequest): CommitReceipt {
       try {
         const projected = projectBatchWithChanges(state, events, canonicalDigest);
         next = projected.state;
-        persistProjection(db, next, generation, projected.changes);
+        persistProjection(db, next, generation, projected.changes, payloads);
         const shouldCheckpoint =
           BigInt(next.through) - BigInt(checkpoint.position) >= BigInt(options.checkpointInterval) &&
           (options.explicitCheckpointInterval ||
@@ -593,6 +595,7 @@ function commit(input: CommitRequest | JournalAppendRequest): CommitReceipt {
   // The projection and its checkpoint schedule are published only after SQLite commits.
   state = next;
   checkpoint = nextCheckpoint;
+  payloads.publish();
   return result;
 }
 function insertEvent(e: RuntimeEvent): void {
@@ -624,7 +627,6 @@ function insertEvent(e: RuntimeEvent): void {
     JSON.stringify(e.metadata.actor),
     storeEventPayload(db, JSON.stringify(e.payload)),
   );
-  indexProjectionPayloads(db, BigInt(e.position), e.type, e.payload);
 }
 function eventFromRow(row: Row): RuntimeEvent {
   if (row.envelope_version !== 1n || row.event_version !== 1n)

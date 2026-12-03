@@ -74,13 +74,14 @@ export function reduceSurface(state: SurfaceState, event: SurfaceEvent, hash?: H
         const calls = event.payload.message.toolCalls;
         const ids = new Set<ToolCallId>();
         const providerIds = new Set<string>();
+        const earlierCalls = new Set(groups.flatMap((group) => group.callIds));
         for (const [index, call] of calls.entries()) {
           if (
             call.callIndex !== index ||
             call.assistantMessageId !== event.payload.message.id ||
             ids.has(call.id) ||
             providerIds.has(call.providerCallId) ||
-            groups.some((group) => group.callIds.includes(call.id))
+            earlierCalls.has(call.id)
           ) {
             throw new RuntimeError('INVALID_TRANSITION', 'invalid assistant tool calls');
           }
@@ -196,13 +197,13 @@ export function reduceSurface(state: SurfaceState, event: SurfaceEvent, hash?: H
       )
         throw new RuntimeError('INVALID_TRANSITION', 'tool result route mismatch');
       const index = group.callIds.indexOf(callId);
-      const settled = [...group.settledCallIds, callId];
+      const settled = new Set([...group.settledCallIds, callId]);
       groups = groups.map((value, i) =>
         i === groupIndex
           ? {
               ...value,
-              settledCallIds: group.callIds.filter((id) => settled.includes(id)),
-              complete: settled.length === group.callIds.length,
+              settledCallIds: group.callIds.filter((id) => settled.has(id)),
+              complete: settled.size === group.callIds.length,
             }
           : value,
       );
@@ -256,17 +257,14 @@ export function reduceSurface(state: SurfaceState, event: SurfaceEvent, hash?: H
       )
         throw new RuntimeError('INVALID_TRANSITION', 'invalid compaction prefix');
       const ids = new Set(c.replacedMessageIds);
+      const settledInPrefix = new Set<ToolCallId>();
+      for (const { message } of prefix)
+        if (message.role === 'tool') settledInPrefix.add(message.result.toolCallId);
       if (
         groups.some(
           (group) =>
             !group.complete ||
-            (ids.has(group.assistantMessageId) &&
-              group.callIds.some(
-                (id) =>
-                  !prefix.some(
-                    (item) => item.message.role === 'tool' && item.message.result.toolCallId === id,
-                  ),
-              )),
+            (ids.has(group.assistantMessageId) && group.callIds.some((id) => !settledInPrefix.has(id))),
         )
       )
         throw new RuntimeError('INVALID_TRANSITION', 'compaction splits tool group');

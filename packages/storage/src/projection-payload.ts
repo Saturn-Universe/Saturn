@@ -16,55 +16,82 @@ const sourcePaths: Record<string, readonly (readonly string[])[] | undefined> = 
   'tool.call.reconciled': [[], ['decision', 'result']],
 };
 
-function jsonDigest(text: string): Buffer {
-  return createHash('sha256').update(text).digest();
+const maxCachedReferences = 2048;
+interface SourceCache {
+  readonly committed: Map<string, string>;
+  readonly insert: Statement;
+  readonly lookup: Statement;
+}
+const caches = new WeakMap<Database, SourceCache>();
+
+function remember(references: Map<string, string>, hash: string, reference: string): string {
+  references.delete(hash);
+  references.set(hash, reference);
+  if (references.size > maxCachedReferences) references.delete(references.keys().next().value!);
+  return reference;
 }
 
-const inserts = new WeakMap<Database, Statement>();
-export function indexProjectionPayloads(
-  db: Database,
-  position: bigint,
-  type: string,
-  payload: unknown,
-): void {
-  const paths = sourcePaths[type];
-  if (!paths) return;
-  let insert = inserts.get(db);
-  if (!insert) {
-    insert = db.prepare(
-      'INSERT INTO projection_payload_sources (hash,position,path) VALUES(?,?,?) ON CONFLICT(hash) DO NOTHING',
-    );
-    inserts.set(db, insert);
-  }
-  for (const path of paths) {
-    const value = valueAtPath(payload, path);
-    if (typeof value !== 'object' || value === null) continue;
-    const text = JSON.stringify(value);
-    if (Buffer.byteLength(text) > largeJsonBytes)
-      insert.run(jsonDigest(text), position, JSON.stringify(path));
-  }
-}
+export type ProjectionPayloadWriter = ReturnType<typeof createProjectionPayloadWriter>;
 
-const lookups = new WeakMap<Database, Statement>();
-export function storeProjectionPayload(db: Database, text: string): string {
-  if (Buffer.byteLength(text) <= largeJsonBytes) return packStoredJson(text);
-  let lookup = lookups.get(db);
-  if (!lookup) {
-    lookup = db
-      .prepare(
-        'SELECT s.position,s.path,e.payload_json FROM projection_payload_sources s JOIN events_decoded e USING(position) WHERE s.hash=?',
-      )
-      .safeIntegers();
-    lookups.set(db, lookup);
+export function createProjectionPayloadWriter(db: Database) {
+  let cache = caches.get(db);
+  if (!cache) {
+    cache = {
+      committed: new Map(),
+      insert: db.prepare(
+        'INSERT INTO projection_payload_sources (hash,position,path) VALUES(?,?,?) ON CONFLICT(hash) DO NOTHING',
+      ),
+      lookup: db.prepare('SELECT position,path FROM projection_payload_sources WHERE hash=?').safeIntegers(),
+    };
+    caches.set(db, cache);
   }
-  const parent = lookup.get(jsonDigest(text));
-  if (parent) {
-    const path = JSON.parse(String(parent.path)) as string[];
-    const payload = String(parent.payload_json);
-    const original = path.length ? JSON.stringify(valueAtPath(JSON.parse(payload), path)) : payload;
-    if (original === text) return JSON.stringify([String(parent.position), ...path]);
+  const { committed, insert, lookup } = cache;
+  const staged = new Map<string, string>();
+  const byObject = new WeakMap<object, string>();
+  const digest = (text: string) => createHash('sha256').update(text).digest('hex');
+  const cached = (hash: string) => {
+    const reference = staged.get(hash) ?? committed.get(hash);
+    if (reference) return remember(staged, hash, reference);
+    return undefined;
+  };
+  const lookupReference = (hash: string) => {
+    const row = lookup.get(Buffer.from(hash, 'hex'));
+    if (!row) return undefined;
+    const path = JSON.parse(String(row.path)) as string[];
+    return remember(staged, hash, JSON.stringify([String(row.position), ...path]));
+  };
+  function storeSerialized(text: string): string {
+    if (Buffer.byteLength(text) <= largeJsonBytes) return packStoredJson(text);
+    const hash = digest(text);
+    return cached(hash) ?? lookupReference(hash) ?? packStoredJson(text);
   }
-  return packStoredJson(text);
+  return {
+    index(position: bigint, type: string, payload: unknown) {
+      for (const path of sourcePaths[type] ?? []) {
+        const value = valueAtPath(payload, path);
+        if (typeof value !== 'object' || value === null) continue;
+        const text = JSON.stringify(value);
+        if (Buffer.byteLength(text) <= largeJsonBytes) continue;
+        const hash = digest(text);
+        let reference = cached(hash);
+        if (!reference) {
+          reference = insert.run(Buffer.from(hash, 'hex'), position, JSON.stringify(path)).changes
+            ? remember(staged, hash, JSON.stringify([String(position), ...path]))
+            : lookupReference(hash)!;
+        }
+        byObject.set(value, reference);
+      }
+    },
+    store(value: unknown): string {
+      const reference = typeof value === 'object' && value !== null ? byObject.get(value) : undefined;
+      return reference ?? storeSerialized(JSON.stringify(value));
+    },
+    storeSerialized,
+    publish() {
+      // Only called after the write transaction has committed its source events.
+      for (const [hash, reference] of staged) remember(committed, hash, reference);
+    },
+  };
 }
 
 const projectionColumns = [
@@ -113,6 +140,7 @@ CREATE TABLE projection_payload_sources (
     .join('\n');
 
 export function migrateProjectionPayloads(db: Database): void {
+  const writer = createProjectionPayloadWriter(db);
   const types = Object.keys(sourcePaths);
   const events = db
     .prepare(
@@ -126,7 +154,7 @@ export function migrateProjectionPayloads(db: Database): void {
     if (!rows.length) break;
     for (const row of rows) {
       position = row.position as bigint;
-      indexProjectionPayloads(db, position, String(row.event_type), JSON.parse(String(row.payload_json)));
+      writer.index(position, String(row.event_type), JSON.parse(String(row.payload_json)));
     }
   }
   for (const [table, , columns] of projectionColumns) {
@@ -143,7 +171,7 @@ export function migrateProjectionPayloads(db: Database): void {
         columns.forEach((column, i) => {
           const stored = row[column];
           if (typeof stored !== 'string') return;
-          const encoded = storeProjectionPayload(db, unpackStoredJson(stored));
+          const encoded = writer.storeSerialized(unpackStoredJson(stored));
           if (stored !== encoded) updates[i]!.run(encoded, cursor);
         });
       }

@@ -78,6 +78,7 @@ export function projectBatchWithChanges(
   } as ProjectionChanges;
   const indexDraft = createIndexDraft(previous.indexes ?? buildIndexes(previous));
   const indexes = indexDraft.value;
+  const edits = createIndexEdits();
   state.indexes = indexes;
   const lazyCollections = new Map<ProjectionCollection, LazyCollection>();
   for (const key of projectionCollections) {
@@ -89,8 +90,15 @@ export function projectBatchWithChanges(
   // when an event actually changes one of its keys, so failed batches remain isolated.
   for (const event of events) {
     applyEvent(state, event, hash);
-    refreshIndexesForEvent(state, indexes, event);
+    refreshIndexesForEvent(state, indexes, event, edits);
     if (event.scope.kind !== 'agent_session') continue;
+    if (event.type === 'message.user.added' || event.type === 'message.assistant.added') {
+      changes.messages.set(
+        event.payload.message.id,
+        state.surfaces[event.scope.agentSessionId]!.items.at(-1)!,
+      );
+      continue;
+    }
     const ids = new Set<string>();
     if ('message' in event.payload) ids.add(event.payload.message.id);
     if (event.type === 'surface.compacted') {
@@ -126,12 +134,9 @@ function createIndexDraft(source: ProjectionIndexes) {
   };
 }
 
-function removeIndex(index: Record<string, readonly string[]>, key: string, value: string): void {
-  index[key] = (index[key] ?? []).filter((id) => id !== value);
-}
-
 function buildIndexes(state: ProjectionState): ProjectionIndexes {
   const indexes = emptyIndexes();
+  const { addIndex } = createIndexEdits();
   for (const session of Object.values(state.agentSessions)) {
     addIndex(indexes.agentSessionIdsByWorkspace, session.workspaceId, session.id);
     const owner = session.owner;
@@ -196,15 +201,35 @@ function buildIndexes(state: ProjectionState): ProjectionIndexes {
   return indexes;
 }
 
-function addIndex(index: Record<string, readonly string[]>, key: string, value: string): void {
-  const values = index[key] ?? [];
-  if (!values.includes(value)) index[key] = [...values, value];
+function createIndexEdits() {
+  type Index = Record<string, readonly string[]>;
+  const owned = new WeakSet<readonly string[]>();
+  function edit(index: Index, key: string): string[] {
+    const previous = index[key];
+    if (previous && owned.has(previous)) return previous as string[];
+    const list = previous?.slice() ?? [];
+    owned.add(list);
+    index[key] = list;
+    return list;
+  }
+  return {
+    // Each entry is appended only when the reducer creates its unique entity.
+    addIndex(index: Index, key: string, value: string): void {
+      edit(index, key).push(value);
+    },
+    removeIndex(index: Index, key: string, value: string): void {
+      const list = edit(index, key);
+      const offset = list.indexOf(value);
+      if (offset !== -1) list.splice(offset, 1);
+    },
+  };
 }
 
 function refreshIndexesForEvent(
   state: ProjectionState,
   indexes: ProjectionIndexes,
   event: RuntimeEvent,
+  { addIndex, removeIndex }: ReturnType<typeof createIndexEdits>,
 ): void {
   switch (event.type) {
     case 'agent_session.created': {
@@ -242,11 +267,10 @@ function refreshIndexesForEvent(
       if (!turnId) break;
       const turn = state.turns[turnId];
       if (turn) {
-        addIndex(indexes.turnIdsByAgentSession, turn.agentSessionId, turn.id);
-        indexes.turnOrdinalByAgentSession[turn.agentSessionId] = Math.max(
-          indexes.turnOrdinalByAgentSession[turn.agentSessionId] ?? 0,
-          turn.ordinal,
-        );
+        if (event.type === 'turn.queued') {
+          addIndex(indexes.turnIdsByAgentSession, turn.agentSessionId, turn.id);
+          indexes.turnOrdinalByAgentSession[turn.agentSessionId] = turn.ordinal;
+        }
         if (liveTurn(turn.status)) indexes.activeTurnByAgentSession[turn.agentSessionId] = turn.id;
         else if (indexes.activeTurnByAgentSession[turn.agentSessionId] === turn.id)
           delete indexes.activeTurnByAgentSession[turn.agentSessionId];
