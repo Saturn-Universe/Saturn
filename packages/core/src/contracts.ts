@@ -502,6 +502,8 @@ export interface RetryPolicy {
   readonly toolMaxAttemptsPerCall: number;
   readonly baseDelayMs: number;
   readonly maxDelayMs: number;
+  readonly transportBaseDelayMs?: number;
+  readonly transportMaxDelayMs?: number;
 }
 export interface AutoCompactionOptions {
   readonly enabled?: boolean;
@@ -553,6 +555,7 @@ export interface Turn {
   readonly status: TurnStatus;
   readonly deadlineAt?: ISODateTime;
   readonly pausedAt?: ISODateTime;
+  readonly transportResumeRequestId?: RequestId;
 }
 export interface Step {
   readonly id: StepId;
@@ -867,7 +870,11 @@ export interface EventDataMap {
   'run.cancelled': { readonly reason: string; readonly unresolvedCallIds: readonly ToolCallId[] };
   'turn.queued': { readonly turnId: TurnId; readonly ordinal: number; readonly inputMessageId: MessageId };
   'turn.started': { readonly turnId: TurnId; readonly startedAt: ISODateTime };
-  'turn.paused': { readonly turnId: TurnId; readonly reason: PauseReason };
+  'turn.paused': {
+    readonly turnId: TurnId;
+    readonly reason: PauseReason;
+    readonly transportRequestId?: RequestId;
+  };
   'turn.resumed': { readonly turnId: TurnId; readonly reason: string; readonly deadlineAt?: ISODateTime };
   'turn.completed': { readonly turnId: TurnId; readonly finalMessageId: MessageId; readonly usage: Usage };
   'turn.failed': { readonly turnId: TurnId; readonly error: RuntimeFailure; readonly usage: Usage };
@@ -1271,13 +1278,16 @@ export interface ProviderProfile {
   readonly revision: string;
   readonly protocol: ProviderProtocol;
   readonly baseURL: string;
+  readonly connectTimeoutMs?: number;
   readonly apiKeyRef: string;
   readonly headers: Readonly<Record<string, ProviderHeader>>;
   readonly credentialScopeRef: string;
   readonly codecId: string;
   readonly codecVersion: number;
   readonly models: Readonly<Record<string, ModelCapabilities>>;
-  readonly modelRoutes?: Readonly<Record<string, Partial<Pick<ProviderProfile, 'protocol' | 'baseURL'>>>>;
+  readonly modelRoutes?: Readonly<
+    Record<string, Partial<Pick<ProviderProfile, 'protocol' | 'baseURL' | 'connectTimeoutMs'>>>
+  >;
 }
 export interface ProviderBinding {
   readonly profileId: string;

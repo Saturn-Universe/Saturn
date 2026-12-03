@@ -60,6 +60,7 @@ const profile = z
     revision: id,
     codec_version: codecVersion,
     base_url: providerBaseUrlSchema,
+    connect_timeout_ms: positive.optional(),
     model_id: id,
     credential_ref: credentialRefSchema,
     default_reasoning_effort: id.optional(),
@@ -99,6 +100,7 @@ const teamPresetSchema = z.strictObject({
 });
 const modelOverride = z.strictObject({
   ...providerModelRouteSchema.shape,
+  connect_timeout_ms: positive.optional(),
   context_window: positive.optional(),
   max_output_tokens: positive.optional(),
   default_reasoning_effort: id.optional(),
@@ -115,6 +117,7 @@ const provider = z
   .strictObject({
     ...providerModelRouteSchema.shape,
     base_url: providerBaseUrlSchema,
+    connect_timeout_ms: positive.optional(),
     credential_ref: credentialRefSchema,
     models: z.union([
       z.array(providerModelIdSchema).min(1),
@@ -157,6 +160,7 @@ export interface ProviderProfileConfig {
   readonly revision: string;
   readonly codecVersion: 1 | 2;
   readonly baseURL: string;
+  readonly connectTimeoutMs?: number;
   readonly modelId: string;
   readonly protocol?: ProviderProtocol;
   readonly credentialRef: string;
@@ -203,6 +207,7 @@ export function parseProviderCatalog(value: unknown): ProviderCatalog {
       revision: value.revision,
       codecVersion: value.codec_version,
       baseURL: value.base_url,
+      ...(value.connect_timeout_ms !== undefined ? { connectTimeoutMs: value.connect_timeout_ms } : {}),
       modelId: value.model_id,
       credentialRef: value.credential_ref,
       ...(value.default_reasoning_effort ? { defaultReasoningEffort: value.default_reasoning_effort } : {}),
@@ -296,6 +301,7 @@ function expandProfile(
   const cached = override?.pricing?.cached_input_per_million ?? model?.pricing.cachedInputPerMillion;
   if (override?.pricing && (input === undefined || output === undefined)) throw invalid();
   const effort = override?.default_reasoning_effort ?? value.default_reasoning_effort;
+  const connectTimeoutMs = override.connect_timeout_ms ?? value.connect_timeout_ms;
   return {
     name,
     providerId,
@@ -303,6 +309,7 @@ function expandProfile(
     // Keep existing bindings on v1. Responses wire capture handles provider-specific reasoning fields.
     codecVersion: value.codec_version ?? 1,
     baseURL: override.base_url ?? value.base_url,
+    ...(connectTimeoutMs !== undefined ? { connectTimeoutMs } : {}),
     modelId,
     credentialRef: value.credential_ref,
     protocol,
@@ -360,6 +367,7 @@ export function formatProviderCatalog(catalog: ProviderCatalog): string {
           revision: p.revision,
           codec_version: p.codecVersion,
           base_url: p.baseURL,
+          ...(p.connectTimeoutMs !== undefined ? { connect_timeout_ms: p.connectTimeoutMs } : {}),
           model_id: p.modelId,
           credential_ref: p.credentialRef,
           ...(p.defaultReasoningEffort ? { default_reasoning_effort: p.defaultReasoningEffort } : {}),
@@ -417,6 +425,7 @@ export function catalogRegistrations(catalog: ProviderCatalog): ProviderProfile[
     const modelRoute = {
       ...(p.protocol && p.protocol !== route.protocol ? { protocol: p.protocol } : {}),
       ...(p.baseURL !== route.baseURL ? { baseURL: p.baseURL } : {}),
+      ...(p.connectTimeoutMs !== undefined ? { connectTimeoutMs: p.connectTimeoutMs } : {}),
     };
     const previous = groups.get(ref);
     const modelRoutes = {
