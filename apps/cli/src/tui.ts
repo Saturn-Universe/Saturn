@@ -1419,23 +1419,65 @@ function terminalText(text: string): string {
     .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
 }
 
+class FeedLayout {
+  readonly lines: (FeedAnchor & { text: string; fitted?: string })[] = [];
+  readonly selection: SelectionRow[] = [];
+  dirtyFrom = 0;
+  firstAnimated = Infinity;
+  frame = -1;
+  width = 0;
+  colored = false;
+  details = false;
+
+  invalidate(index: number) {
+    this.dirtyFrom = Math.min(this.dirtyFrom, index);
+  }
+}
+
 function renderFeedPane(
   model: OrbitalViewModel,
   leftWidth: number,
   height: number,
   p: Painter,
+  layout: FeedLayout,
   anchor?: FeedAnchor,
 ) {
-  const feedLines: (FeedAnchor & { text: string; indent: number; soft: boolean })[] = [];
+  const feedLines = layout.lines;
+  const frame = Math.max(0, Math.floor(model.spinnerFrame ?? 0));
+  if (layout.width !== leftWidth || layout.colored !== p.colored || layout.details !== !!model.showDetails) {
+    layout.invalidate(0);
+    layout.width = leftWidth;
+    layout.colored = p.colored;
+    layout.details = !!model.showDetails;
+  }
+  if (layout.frame !== frame) layout.invalidate(layout.firstAnimated);
+  layout.frame = frame;
+  let start = layout.dirtyFrom;
+  if (Number.isFinite(start)) {
+    start = Math.min(start, model.entries.length);
+    // A tail edit can change the preceding collapsed activity group, even across invisible entries.
+    while (start > 0 && !model.showDetails) {
+      const previous = model.entries[start - 1]!;
+      if (!previous.activity && previous.text) break;
+      start--;
+    }
+    while (feedLines.length && feedLines.at(-1)!.entry >= start) feedLines.pop();
+    layout.selection.length = feedLines.length;
+    if (layout.firstAnimated >= start) layout.firstAnimated = Infinity;
+  }
   const counts = new Map<ToolActivity, number>();
   const modifiedFiles = new Set<string>();
   const teamReporters: string[] = [];
   let activityStart = 0;
   let hasActivity = false;
   function append(entry: OrbitalEntry, index: number) {
-    if (feedLines.length) feedLines.push({ entry: index, line: -1, text: '', indent: 0, soft: false });
+    if (feedLines.length) {
+      feedLines.push({ entry: index, line: -1, text: '' });
+      layout.selection.push({ text: '', indent: 0, soft: false, columns: leftWidth });
+    }
+    if (entry.kind === 'thinking' && entry.streaming)
+      layout.firstAnimated = Math.min(layout.firstAnimated, index);
     const soft = new Set<number>();
-    const frame = Math.max(0, Math.floor(model.spinnerFrame ?? 0));
     for (const [line, text] of formatEntryLines(
       entry,
       leftWidth,
@@ -1446,7 +1488,13 @@ function renderFeedPane(
     ).entries()) {
       const indent =
         entry.kind === 'user' || (['assistant', 'team', 'thinking'].includes(entry.kind) && line > 0) ? 2 : 0;
-      feedLines.push({ entry: index, line, text, indent, soft: soft.has(line) });
+      feedLines.push({ entry: index, line, text });
+      layout.selection.push({
+        text: stripAnsi(text).slice(indent),
+        indent,
+        soft: soft.has(line),
+        columns: leftWidth,
+      });
     }
   }
   function flushActivities() {
@@ -1510,7 +1558,8 @@ function renderFeedPane(
     teamReporters.length = 0;
     hasActivity = false;
   }
-  for (const [index, entry] of model.entries.entries()) {
+  for (let index = start; index < model.entries.length; index++) {
+    const entry = model.entries[index]!;
     if (!model.showDetails && entry.activity) {
       if (!hasActivity) activityStart = index;
       hasActivity = true;
@@ -1535,6 +1584,7 @@ function renderFeedPane(
     append(text === entry.text && kind === entry.kind ? entry : { ...entry, kind, text }, index);
   }
   flushActivities();
+  layout.dirtyFrom = Infinity;
 
   const maxScroll = Math.max(0, feedLines.length - height);
   const anchorIndex = anchor
@@ -1550,7 +1600,8 @@ function renderFeedPane(
 
   const out: string[] = [];
   for (let i = 0; i < height; i++) {
-    out.push(fitCell(visible[i]?.text ?? '', leftWidth));
+    const row = visible[i];
+    out.push(row ? (row.fitted ??= fitCell(row.text, leftWidth)) : ' '.repeat(leftWidth));
   }
   let latestTarget: OrbitalFrame['latestTarget'];
   if (clampedScroll > 0 && out.length > 0) {
@@ -1566,12 +1617,13 @@ function renderFeedPane(
     latestTarget = { row: row + 1, colStart: columns + 1, colEnd: leftWidth };
   }
   const first = visible[0];
-  const allSelectionRows: SelectionRow[] = feedLines.map(({ text, indent, soft }, i) => ({
-    text: stripAnsi(text).slice(indent),
-    indent,
-    soft,
-    columns: latestTarget && i === endIndex - 1 ? latestTarget.colStart - 1 : leftWidth,
-  }));
+  const allSelectionRows = latestTarget ? layout.selection.slice() : layout.selection;
+  if (latestTarget && endIndex > 0) {
+    allSelectionRows[endIndex - 1] = {
+      ...allSelectionRows[endIndex - 1]!,
+      columns: latestTarget.colStart - 1,
+    };
+  }
   return {
     lines: out,
     selectionRows: allSelectionRows.slice(startIndex, endIndex),
@@ -1723,6 +1775,16 @@ export function renderOrbitalFrame(
   rows: number,
   anchor?: FeedAnchor,
 ): OrbitalFrame {
+  return renderFrame(model, cols, rows, new FeedLayout(), anchor);
+}
+
+function renderFrame(
+  model: OrbitalViewModel,
+  cols: number,
+  rows: number,
+  feedLayout: FeedLayout,
+  anchor?: FeedAnchor,
+): OrbitalFrame {
   const safeCols = Math.max(20, Math.floor(cols));
   const safeRows = Math.max(10, Math.floor(rows));
   const p = createTerminalPainter(terminalColorEnabled(model.color));
@@ -1763,7 +1825,7 @@ export function renderOrbitalFrame(
   const clippedOverlays = overlays.length > bodyHeight ? overlays.slice(-bodyHeight) : overlays;
   const baseHeight = Math.max(0, bodyHeight - clippedOverlays.length);
 
-  const feed = renderFeedPane(model, leftWidth, baseHeight, p, anchor);
+  const feed = renderFeedPane(model, leftWidth, baseHeight, p, feedLayout, anchor);
   const baseLeftRows = model.entries.length ? feed.lines : renderLandingPane(model, leftWidth, baseHeight, p);
   const overlayRows = clippedOverlays.map((line) => fitCell(line, leftWidth));
   const leftRows =
@@ -1776,7 +1838,7 @@ export function renderOrbitalFrame(
   const sidebarTargets = sidebar?.targets ?? [];
   const bodyRows: string[] = [];
   for (let i = 0; i < bodyHeight; i++) {
-    const leftCell = fitCell(leftRows[i] ?? '', leftWidth);
+    const leftCell = leftRows[i]!;
     if (wide) {
       const rightCell = fitCell(rightRows[i] ?? '', rightWidth);
       bodyRows.push(`${leftCell}${p.dim('│')}${rightCell}`);
@@ -1827,6 +1889,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
 
   let telemetry: OrbitalTuiOptions['initialModel'] = { ...options.initialModel };
   const entries: (OrbitalEntry & { readonly key?: string })[] = [];
+  const feedLayout = new FeedLayout();
   let historyPreview: readonly OrbitalEntry[] = [];
   let scrollOffset = 0;
   let newFeedOutput = false;
@@ -1938,10 +2001,11 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     syncSpinner();
     const cols = Math.max(20, stdout.columns ?? 100);
     const rows = Math.max(10, stdout.rows ?? 30);
-    const frame = renderOrbitalFrame(
+    const frame = renderFrame(
       buildViewModel(),
       cols,
       rows,
+      feedLayout,
       scrollOffset > 0 ? scrollAnchor : undefined,
     );
     lastFrame = frame;
@@ -2016,9 +2080,12 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     const next = { ...entry, text, ...(key ? { key } : {}) };
     const index = key ? entries.findIndex((item) => item.key === key) : -1;
     if (scrollOffset > 0 && text && text !== entries[index]?.text && !beforeKey) newFeedOutput = true;
-    if (index >= 0) entries[index] = next;
-    else {
+    if (index >= 0) {
+      feedLayout.invalidate(historyPreview.length ? 0 : index);
+      entries[index] = next;
+    } else {
       const before = beforeKey ? entries.findIndex((item) => item.key === beforeKey) : -1;
+      feedLayout.invalidate(historyPreview.length ? 0 : before < 0 ? entries.length : before);
       if (before < 0) entries.push(next);
       else {
         entries.splice(before, 0, next);
@@ -2032,6 +2099,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   function removeEntry(key: string) {
     const index = entries.findIndex((entry) => entry.key === key);
     if (index < 0) return;
+    feedLayout.invalidate(historyPreview.length ? 0 : index);
     entries.splice(index, 1);
     if (scrollAnchor && scrollAnchor.entry > index)
       scrollAnchor = { ...scrollAnchor, entry: scrollAnchor.entry - 1 };
@@ -3035,11 +3103,13 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       queueRender();
     },
     showHistoryPreview(preview) {
+      feedLayout.invalidate(0);
       historyPreview = preview;
       queueRender();
     },
     prependHistory(history) {
       if (historyPreview.length) {
+        feedLayout.invalidate(0);
         historyPreview = [];
         clearDragScroll();
         selection = undefined;
@@ -3050,6 +3120,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       const existing = new Set(entries.map((entry) => entry.key));
       const older = history.filter((entry) => !existing.has(entry.key));
       if (!older.length) return;
+      feedLayout.invalidate(0);
       entries.unshift(...older);
       if (scrollAnchor && scrollOffset > 0) {
         scrollAnchor = { ...scrollAnchor, entry: scrollAnchor.entry + older.length };
@@ -3064,6 +3135,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     removeEntry,
 
     clearEntries() {
+      feedLayout.invalidate(0);
       clearDragScroll();
       selection = undefined;
       entries.length = 0;
