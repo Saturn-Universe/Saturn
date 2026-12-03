@@ -2,7 +2,7 @@ import path from 'node:path';
 import { it, expect, describe } from 'vitest';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtemp, writeFile, readFile, mkdir } from 'node:fs/promises';
+import { lstat, mkdtemp, writeFile, readFile, mkdir } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import {
@@ -15,6 +15,7 @@ import {
 import { config } from './fixtures/event-fixtures.js';
 import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
 import { openSqliteStore } from '@saturn-universe/storage';
+import { resolveHostEndpoint } from '@saturn-universe/protocol';
 import { request } from '../apps/cli/dist/client.js';
 import { parseProviderCatalog, formatProviderCatalog } from '../apps/runtime-host/src/provider-catalog.js';
 
@@ -23,6 +24,71 @@ const { invokeCli } = await import(
 );
 const { hostCommand } = await import(
   pathToFileURL(path.resolve('tests/fixtures/host-process-fixture.mjs')).href
+);
+
+it.each(['exception', 'rejection'])(
+  'records late IPC errors and a fatal %s before the Host exits',
+  async (kind) => {
+    const root = await mkdtemp(path.resolve('.tmp/host-crash-'));
+    const preload = path.join(root, 'crash.cjs');
+    await writeFile(
+      preload,
+      `
+      const { Server } = require('node:net');
+      const listen = Server.prototype.listen;
+      const servers = [];
+      Server.prototype.listen = function (address, ...args) {
+        if (typeof address === 'string') servers.push(this);
+        return listen.call(this, address, ...args);
+      };
+      const write = process.stdout.write;
+      process.stdout.write = function (chunk, ...args) {
+        if (String(chunk).includes('"ready":true')) setImmediate(() => {
+          for (const server of servers) server.emit('error', Object.assign(new Error('late IPC test'), {
+            code: 'TEST_IPC_FAILURE',
+          }));
+          const error = Object.assign(new Error('fatal Host test'), { code: 'TEST_HOST_CRASH' });
+          if (${JSON.stringify(kind)} === 'exception') throw error;
+          Promise.reject(error);
+        });
+        return write.call(this, chunk, ...args);
+      };
+    `,
+    );
+
+    await expect(
+      promisify(execFile)(process.execPath, ['--require', preload, 'apps/runtime-host/dist/index.js', root], {
+        env: fixtureProcessEnvironment(),
+        timeout: 15000,
+        windowsHide: true,
+      }),
+    ).rejects.toMatchObject({ code: 1 });
+
+    const log = await readFile(path.join(root, '.saturn', 'host-diagnostics.jsonl'), 'utf8');
+    const records = log
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    const endpoints = [
+      resolveHostEndpoint(root).endpoint,
+      resolveHostEndpoint(root, { gateway: true }).endpoint,
+    ];
+    expect(records.filter(({ code }) => code === 'TEST_IPC_FAILURE')).toEqual(
+      endpoints.map((endpoint) =>
+        expect.objectContaining({ endpoint, stack: expect.stringContaining('late IPC test') }),
+      ),
+    );
+    expect(records.filter(({ code }) => code === 'TEST_HOST_CRASH')).toEqual([
+      expect.objectContaining({
+        origin: kind === 'exception' ? 'uncaughtException' : 'unhandledRejection',
+        stack: expect.stringContaining('fatal Host test'),
+      }),
+    ]);
+    if (process.platform !== 'win32')
+      for (const endpoint of endpoints)
+        await expect(lstat(endpoint)).rejects.toMatchObject({ code: 'ENOENT' });
+  },
+  20000,
 );
 
 describe('Host restart and recovery', () => {
