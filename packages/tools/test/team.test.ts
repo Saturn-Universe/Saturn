@@ -38,6 +38,7 @@ it('validates team_steer_member input and returns the runtime acceptance status'
 describe('spawn_team tool', () => {
   it('accepts v1 schema input without workSubpath for a coordinator', async () => {
     const { definition, handler } = createSpawnTeamTool({
+      legacyLimits: true,
       resolveCaller: async () => ({ memberId: 'main', depth: 0, maxDepth: 2, modeRef: 'review@1' }),
     });
     const registry = new Registry('1');
@@ -49,7 +50,7 @@ describe('spawn_team tool', () => {
   });
 
   it('registers with strict JSON schema, expected definition metadata, and spawns valid teams', async () => {
-    const binding = createSpawnTeamTool();
+    const binding = createSpawnTeamTool({ legacyLimits: true });
     expect(binding.definition).toMatchObject({
       name: spawnTeamToolName,
       version: '1',
@@ -226,6 +227,7 @@ describe('spawn_team tool', () => {
 
   it('supports workSubpath in v2 and enforces maxDepth / caller rootId resolution', async () => {
     const v2 = createSpawnTeamTool({
+      legacyLimits: true,
       includeSandboxProfile: true,
       includeWorkSubpath: true,
       resolveCaller: async (ctx) =>
@@ -336,7 +338,7 @@ describe('spawn_team tool', () => {
     const registry = new Registry('8', ['8']);
     registry.register(teamTool.definition, teamTool.handler, ['8']);
     expect(
-      registry.validateInput(spawnTeamToolName, '2', {
+      registry.validateInput(spawnTeamToolName, teamTool.definition.version, {
         reason: 'omitted parent is valid in schema',
         members: [{ id: 'w1', task: 'Solve task_01', workSubpath: 'task_01' }],
       }),
@@ -531,6 +533,40 @@ describe('spawn_team tool', () => {
         code: 'INVALID_TEAM_CONFIG',
         message: expect.stringContaining('0 slot(s) available'),
       },
+    });
+  });
+
+  it('admits large spawns under Mode limits and caps unconfigured concurrency at four', async () => {
+    const input = {
+      reason: 'Run a worker for each independent unit',
+      concurrency: 32,
+      members: Array.from({ length: 64 }, (_, index) => ({
+        id: `worker-${index}`,
+        parent: 'main',
+        task: 'Check the assigned unit',
+      })),
+    };
+    const bounded = createSpawnTeamTool({
+      resolveCaller: async () => ({
+        memberId: 'main',
+        depth: 0,
+        maxDepth: 2,
+        maxActiveDepth1: 64,
+        maxConcurrentWorkers: 64,
+      }),
+    });
+    const registry = new Registry('1');
+    registry.register(bounded.definition, bounded.handler);
+    expect(registry.validateInput(spawnTeamToolName, bounded.definition.version, input)).toBe(true);
+    expect(
+      registry.validateInput(spawnTeamToolName, bounded.definition.version, { ...input, concurrency: 1.5 }),
+    ).toBe(false);
+    await expect(bounded.handler.invoke(input, dummyContext)).resolves.toMatchObject({
+      outcome: { status: 'success', data: { team: { concurrency: 32, members: input.members } } },
+    });
+    const unconfigured = createSpawnTeamTool();
+    await expect(unconfigured.handler.invoke(input, dummyContext)).resolves.toMatchObject({
+      outcome: { status: 'success', data: { team: { concurrency: 4, members: input.members } } },
     });
   });
 

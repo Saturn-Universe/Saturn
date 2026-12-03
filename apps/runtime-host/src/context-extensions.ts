@@ -183,8 +183,8 @@ export const modeSandboxSchema = z.strictObject({
   fallback_policy: z.enum(['fail_closed', 'allow_host_fallback']).optional(),
   allow_target_services: z.boolean().optional(),
   worker_allow_target_services: z.boolean().optional(),
-  max_targets_per_run: z.number().int().min(1).max(16).optional(),
-  max_concurrent_containers: z.number().int().min(1).max(64).optional(),
+  max_targets_per_run: z.number().int().positive().optional(),
+  max_concurrent_containers: z.number().int().positive().optional(),
   allowed_target_capabilities: z
     .array(z.string().regex(/^[A-Z0-9_]+$/))
     .max(16)
