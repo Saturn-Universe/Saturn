@@ -127,6 +127,7 @@ const oldProcessVersions = new Map([
 ]);
 
 // SHA-256 of the snapshot JSON bytes for single Agent, Team main and Team worker.
+// The v4 hashes include the domain-neutral workSubpath description shipped in dev.17.
 const historical = [
   [
     '1',
@@ -148,8 +149,8 @@ const historical = [
   ],
   [
     '4',
-    'f97aa2fcc25a06573c620c1b6024d4a095f46f5da835b1586f9d8d5384a58a25',
-    '1e2d4885c50282897dde89876d4732dedb48a5dc34185cf639f6456df8596421',
+    'e95d0a0080b4c8a13467fd85a16520084fa87f38516e9d5865d625de5a5f365b',
+    '865861aef2712493f6a07ecdbf2769eedc4cf12f8b4abea3db6ad1858dfcffc5',
     '4c5bd246b1e4d0dd3963e7490833758bf1212d65663be03362269c96c47cf13f',
   ],
   [
