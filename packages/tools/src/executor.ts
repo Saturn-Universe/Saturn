@@ -52,7 +52,7 @@ import type {
 import type { Registry } from './registry.js';
 import { dataReviewToolName } from './data-review.js';
 import { isTeamMemberControlTool, spawnTeamToolName, teamNotifyParentToolName } from './team.js';
-import { outsideWorkspacePrefix, processTimeoutMs } from './workspace.js';
+import { normalizedWritePath, outsideWorkspacePrefix, processTimeoutMs } from './workspace.js';
 
 export const maxPluginTimeoutMs = 7_200_000;
 
@@ -115,7 +115,7 @@ const observationSchema = z.strictObject({
   ]),
 });
 export function createToolExecutor(d: ExecutorDependencies): Executor {
-  const permitsByRun = new Map<RunId, Map<string, ToolPermits>>();
+  const locks = new ToolLocks();
   const fileSnapshotsByRun = new Map<RunId, Map<string, Map<string, string>>>();
   function fileSnapshots(input: ToolBatchInput) {
     let sessions = fileSnapshotsByRun.get(input.runId);
@@ -424,7 +424,6 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
       return { status: 'paused', reason: state.pauseReason!, callIds: pending.map((call) => call.call.id) };
     let cursor = 0;
     let blocked = false;
-    let serial = Promise.resolve();
     const scope =
       (await d.toolPermitScope?.(env)) ??
       (d.isAgentIsolated?.(input.runId, input.agentSessionId)
@@ -440,44 +439,37 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
         while (cursor < pending.length && !blocked) {
           const call = pending[cursor++]!;
           const definition = call.definition!;
-          const serialCall = definition.concurrency === 'serial_per_run';
-          // Member controls must remain available while workers hold the team tool permits.
-          const coordinatorControl =
-            definition.source.kind === 'builtin' && isTeamMemberControlTool(definition.name);
-          const runScoped =
-            definition.source.kind === 'builtin'
-              ? [spawnTeamToolName, teamNotifyParentToolName, dataReviewToolName].includes(definition.name)
-              : scope?.workspaceWriteDirectory !== undefined;
-          if ((env.config.team || scope || runScoped) && !coordinatorControl) {
-            let runPermits = permitsByRun.get(input.runId);
-            if (!runPermits) permitsByRun.set(input.runId, (runPermits = new Map()));
-            const permitKey = runScoped ? input.runId : (scope?.key ?? input.runId);
-            let permits = runPermits.get(permitKey);
-            if (!permits) {
-              permits = new ToolPermits(env.config.limits.maxParallelTools);
-              runPermits.set(permitKey, permits);
-            }
-            if (permits.wouldWait(serialCall)) {
-              input.onToolWaiting?.(call.call.toolName, d.clock.now());
-            }
-            const release = await permits.acquire(serialCall);
-            try {
-              await invoke(d, env, input, call, validated.get(call.call.id)!, deadlineAt, toolState);
-            } finally {
-              release();
-              if (permits.idle) {
-                runPermits.delete(permitKey);
-                if (runPermits.size === 0 && permitsByRun.get(input.runId) === runPermits)
-                  permitsByRun.delete(input.runId);
-              }
-            }
-          } else if (serialCall) {
-            const work = serial.then(() =>
-              invoke(d, env, input, call, validated.get(call.call.id)!, deadlineAt, toolState),
+          const builtin = definition.source.kind === 'builtin';
+          const outOfBand =
+            builtin &&
+            (definition.name === teamNotifyParentToolName || isTeamMemberControlTool(definition.name));
+          const runControl = builtin && [spawnTeamToolName, dataReviewToolName].includes(definition.name);
+          const lockFiles =
+            builtin &&
+            !scope?.workspaceWriteDirectory &&
+            ['write_file', 'edit_file', 'apply_patch'].includes(definition.name);
+          const serialKey = runControl
+            ? ['control', input.runId, definition.name]
+            : ['scope', input.runId, scope?.key ?? (env.config.team ? input.runId : input.agentSessionId)];
+          const onWaiting = () => input.onToolWaiting?.(call.call.toolName, d.clock.now());
+          const release =
+            definition.concurrency === 'serial_per_run' && !outOfBand && !lockFiles
+              ? await locks.acquire([JSON.stringify(serialKey)], onWaiting)
+              : undefined;
+          try {
+            await invoke(
+              d,
+              env,
+              input,
+              call,
+              validated.get(call.call.id)!,
+              deadlineAt,
+              toolState,
+              lockFiles ? locks : undefined,
             );
-            serial = work;
-            await work;
-          } else await invoke(d, env, input, call, validated.get(call.call.id)!, deadlineAt, toolState);
+          } finally {
+            release?.();
+          }
           if ((await d.reader.read(call.call.id)).status === 'outcome_unknown') blocked = true;
         }
       },
@@ -672,47 +664,28 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
     reconcile,
     clearFileSnapshots: (runId) => fileSnapshotsByRun.delete(runId),
     clearRun(runId) {
-      permitsByRun.delete(runId);
       fileSnapshotsByRun.delete(runId);
     },
   };
 }
 
-class ToolPermits {
-  private active = 0;
-  private runningSerial = false;
-  private readonly pending: { serial: boolean; resolve(release: () => void): void }[] = [];
+class ToolLocks {
+  private readonly tails = new Map<string, Promise<void>>();
 
-  constructor(private readonly limit: number) {}
-
-  get idle(): boolean {
-    return !this.active && !this.pending.length;
-  }
-
-  wouldWait(serial: boolean): boolean {
-    return this.active >= this.limit || (serial && this.runningSerial);
-  }
-
-  acquire(serial: boolean): Promise<() => void> {
-    return new Promise((resolve) => {
-      this.pending.push({ serial, resolve });
-      this.dispatch();
+  async acquire(keys: readonly string[], onWaiting: () => void): Promise<() => void> {
+    const previous = keys.flatMap((key) => this.tails.get(key) ?? []);
+    if (previous.length) onWaiting();
+    // Reserve every target before waiting, so overlapping multi-file patches cannot deadlock.
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => {
+      resolve = done;
     });
-  }
-
-  private dispatch(): void {
-    while (this.active < this.limit) {
-      const index = this.pending.findIndex(({ serial }) => !serial || !this.runningSerial);
-      if (index < 0) return;
-      const { serial, resolve } = this.pending.splice(index, 1)[0]!;
-      this.active++;
-      if (serial) this.runningSerial = true;
-      resolve(() => {
-        this.active--;
-        if (serial) this.runningSerial = false;
-        this.dispatch();
-      });
-    }
+    for (const key of keys) this.tails.set(key, promise);
+    await Promise.all(previous);
+    return () => {
+      for (const key of keys) if (this.tails.get(key) === promise) this.tails.delete(key);
+      resolve();
+    };
   }
 }
 
@@ -726,6 +699,7 @@ async function invoke(
   value: import('@saturn-universe/core').JsonValue,
   deadlineAt: string | undefined,
   toolState: ToolBatchState,
+  fileLocks?: ToolLocks,
 ): Promise<void> {
   let call = original;
   const { handler } = await d.registry.resolveFrozen(call.definition!);
@@ -796,24 +770,35 @@ async function invoke(
         return;
       }
     }
-    const attempt = await startToolAttempt(d, env, input, call, deadlineAt);
-    if (!attempt) return;
-    const { id: attemptId } = attempt;
-    call = await d.reader.read(call.call.id);
-    const observation = await invokeObservation(
-      d,
-      env,
-      input,
-      call,
-      value,
-      deadlineAt,
-      handler,
-      attemptId,
-      toolState,
-      resources,
-    );
-    if (!observation) return;
-    if (!(await commitToolObservation(d, env, input, call, attempt, observation))) return;
+    // Take the scheduling lock before starting the attempt. The workspace also holds its
+    // I/O lock until the handler exits, including after an invocation timeout.
+    const release =
+      fileLocks && resources?.length
+        ? await fileLocks.acquire(
+            resources.map((resource) => JSON.stringify(['file', normalizedWritePath(resource)])),
+            () => input.onToolWaiting?.(call.call.toolName, d.clock.now()),
+          )
+        : undefined;
+    try {
+      const attempt = await startToolAttempt(d, env, input, call, deadlineAt);
+      if (!attempt) return;
+      call = await d.reader.read(call.call.id);
+      const observation = await invokeObservation(
+        d,
+        env,
+        input,
+        call,
+        value,
+        deadlineAt,
+        handler,
+        attempt.id,
+        toolState,
+        resources,
+      );
+      if (!observation || !(await commitToolObservation(d, env, input, call, attempt, observation))) return;
+    } finally {
+      release?.();
+    }
     call = await d.reader.read(call.call.id);
   }
 }
