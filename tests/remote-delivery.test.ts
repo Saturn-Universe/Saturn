@@ -133,6 +133,12 @@ it('delivers in commit order across devices and a Host crash, with exact targets
       agentSessionId,
       content: '  [管理员] Keep the original text.  ',
     } as const;
+    credentials.changeScope('Bo', 'grant', { agentTargets: ['reviewer'] });
+    await expect(sendHostCommand(b.client, first)).rejects.toMatchObject({ code: 'REMOTE_FORBIDDEN' });
+    await expect(
+      sendHostCommand(b.client, { type: 'run.steer', runId, memberId: 'editor', content: 'Check the title' }),
+    ).rejects.toMatchObject({ code: 'REMOTE_FORBIDDEN' });
+    credentials.changeScope('Bo', 'grant', { agentTargets: ['editor'] });
     const key = { commandId: randomUUID() };
     // Break the HTTP connection after IPC has committed but before the gateway writes its reply.
     const connection = new AbortController();
@@ -145,6 +151,7 @@ it('delivers in commit order across devices and a Host crash, with exact targets
     await host.ready;
     const retry = await sendHostCommand(b.client, first, key);
     expect(retry).toMatchObject({ agentSessionId, commandId: key.commandId });
+    credentials.changeScope('Bo', 'grant', { agentTargets: null });
     await expect(sendHostCommand(b.client, { ...first, content: 'Changed' }, key)).rejects.toMatchObject({
       code: 'IDEMPOTENCY_CONFLICT',
     });
@@ -289,7 +296,9 @@ it('delivers in commit order across devices and a Host crash, with exact targets
     const pending = { ...first, runId: nextRun.runId, agentSessionId: target.agentSessionId };
     const pendingKey = { commandId: randomUUID() };
     expect(await sendHostCommand(b.client, pending, pendingKey)).toMatchObject({ status: 'accepted' });
-    await hostCommand(root, { type: 'run.cancel', runId: nextRun.runId, reason: 'Documentation complete' });
+    const cancel = { type: 'run.cancel', runId: nextRun.runId, reason: 'Documentation complete' } as const;
+    await expect(sendHostCommand(b.client, cancel)).rejects.toMatchObject({ code: 'REMOTE_FORBIDDEN' });
+    await sendHostCommand(a.client, cancel);
     await expect
       .poll(async () => (await sendHostCommand(b.client, pending, pendingKey)).status)
       .toBe('undelivered');
@@ -342,6 +351,62 @@ it('delivers in commit order across devices and a Host crash, with exact targets
         input: { workspaceId, sessionId: locked.sessionId, content: [{ type: 'text', text: 'Review docs' }] },
       }),
     ).rejects.toMatchObject({ code: 'MODE_READ_ONLY' });
+    const readOnlyRun = await hostCommand(root, {
+      type: 'run.submit',
+      input: { workspaceId, sessionId: locked.sessionId, content: [{ type: 'text', text: 'Read locally' }] },
+    });
+    for (const command of [
+      { type: 'run.cancel', runId: readOnlyRun.runId, reason: 'Stop' },
+      { type: 'run.resume', runId: readOnlyRun.runId },
+    ] as const)
+      await expect(sendHostCommand(a.client, command)).rejects.toMatchObject({ code: 'MODE_READ_ONLY' });
+    credentials.changeScope('Bo', 'grant', { sessionIds: [locked.sessionId] });
+    expect((await b.client.info()).capabilities).not.toContain('session.create');
+    expect(await sendHostCommand(b.client, { type: 'session.list', workspaceId, limit: 1 })).toEqual([
+      expect.objectContaining({ id: locked.sessionId }),
+    ]);
+    const hidden = [
+      { type: 'session.query', sessionId },
+      { type: 'session.query', sessionId: agentSessionId },
+      { type: 'session.history', sessionId, limit: 10 },
+      { type: 'session.history.message', sessionId, position: '1', offset: 0 },
+      { type: 'session.usage', sessionId },
+      { type: 'run.query', runId },
+      { type: 'run.progress', runId, after: '0', limit: 1 },
+      { type: 'run.timeline', runId, after: '0' },
+      { type: 'team.query', runId },
+      { type: 'team.inbox', runId },
+      { type: 'surface.query', agentSessionId },
+      { type: 'context.query', runId },
+      { type: 'run.submit', sessionId, content: 'This request is out of scope' },
+      first,
+      create,
+    ];
+    await Promise.all(
+      hidden.map(async (command) => {
+        const response = await fetch(origin + '/v1/commands', {
+          method: 'POST',
+          headers: { authorization: 'Bearer ' + b.token, 'content-type': 'application/json' },
+          body: JSON.stringify({
+            protocolVersion: 1,
+            requestId: randomUUID(),
+            commandId: randomUUID(),
+            command,
+          }),
+        });
+        expect(response.status, command.type).toBe(403);
+        expect(await response.json()).toEqual({ error: 'REMOTE_FORBIDDEN' });
+      }),
+    );
+    credentials.changeScope('Bo', 'revoke-scope', { sessionIds: [locked.sessionId] });
+    expect(await sendHostCommand(b.client, { type: 'session.list', workspaceId })).toEqual([]);
+    const audited = credentials.audit(1000, 'Bo');
+    expect(audited).toContainEqual(
+      expect.objectContaining({ action: 'agent.message', result: 'REMOTE_FORBIDDEN' }),
+    );
+    expect(audited).toContainEqual(expect.objectContaining({ action: 'session.btw', result: 'ok' }));
+    expect(JSON.stringify(audited)).not.toContain(first.content);
+    expect(JSON.stringify(audited)).not.toContain('Private question');
   } finally {
     block = false;
     release();

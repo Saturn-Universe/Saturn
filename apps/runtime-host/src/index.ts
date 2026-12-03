@@ -17,6 +17,7 @@ import { createCommandDispatch } from './command-dispatch.js';
 import { loadHostConfiguration, parseHostArguments } from './host-configuration.js';
 import { createHostLogger, openHostDiagnostics } from './logger.js';
 import { resolveActiveMode } from './modes.js';
+import { authorizeMemberScope } from './remote-access.js';
 
 async function main(): Promise<void> {
   const startup = performance.now();
@@ -67,7 +68,14 @@ async function main(): Promise<void> {
         ...runtime.status,
       }) satisfies HostStatusSnapshot;
     const sockets = new Set<import('node:net').Socket>();
-    const commands = createCommandDispatch({ execute: runtime.handle, status: statusSnapshot, shutdown });
+    const commands = createCommandDispatch({
+      async execute(request, signal) {
+        await authorizeMemberScope(store!, request);
+        return runtime.handle(request, signal);
+      },
+      status: statusSnapshot,
+      shutdown,
+    });
     const writers = new Map<import('node:net').Socket, ReplyWriter>();
     let closing = false;
     let accepting = false;

@@ -154,8 +154,23 @@ const commands = {
   snapshot: () => ({ generation, state }),
   sessionHistory: (command: Parameters<typeof readSessionHistory>[3]) =>
     readSessionHistory(db, state, generation, command),
-  sessionList: (command: Parameters<typeof readSessionList>[3]) =>
-    readSessionList(db, state, generation, command),
+  sessionList: (command: Parameters<typeof readSessionList>[3], sessionIds?: readonly string[]) =>
+    readSessionList(db, state, generation, command, sessionIds),
+  runSessionId: (id: RunId) => state.runs[id]?.sessionId,
+  agentSessionOwner: (id: string) => state.agentSessions[id]?.owner,
+  approvalResolution(runId: RunId, approvalId: string) {
+    const row = db
+      .prepare(
+        `SELECT * FROM events_decoded WHERE run_id=? AND event_type='tool.approval.resolved'
+       AND json_extract(payload_json, '$.decision.approvalId')=? LIMIT 1`,
+      )
+      .safeIntegers()
+      .get(runId, approvalId);
+    const event = row && eventFromRow(row);
+    if (event?.type !== 'tool.approval.resolved')
+      throw new RuntimeError('NOT_FOUND', 'Approval resolution not found');
+    return event;
+  },
   sessionModeState(sessionId: SessionId) {
     const session = state.sessions[sessionId];
     if (!session) throw new RuntimeError('NOT_FOUND', 'Session not found');

@@ -1,4 +1,8 @@
 import { expect, it } from 'vitest';
+import { DatabaseSync } from 'node:sqlite';
+import { mkdtemp, rm } from 'node:fs/promises';
+import path from 'node:path';
+import { tmpdir } from 'node:os';
 import { decodeCommand, decodeGatewayCommand } from '@saturn-universe/protocol';
 import { listenGateway } from './gateway.js';
 import { AccessStore } from './access-store.js';
@@ -61,6 +65,71 @@ it('keeps request and command identifiers', () => {
   expect(
     decodeRemoteCommand(envelope({ type: 'run.progress', runId: 'run', limit: 1, after: '0' })),
   ).toMatchObject({ requestId: 'req', commandId: 'cmd' });
+});
+it('allows only a Lead to control a run and keeps approval identity on the Host', () => {
+  const actor = {
+    kind: 'user',
+    id: 'member',
+    memberId: 'member',
+    deviceId: 'device',
+    name: 'Ada',
+    role: 'lead',
+  };
+  const approval = {
+    type: 'tool.approval.resolve',
+    decision: { approvalId: 'approval', toolCallId: 'call', approved: true, reason: 'Reviewed' },
+  };
+  for (const command of [
+    approval,
+    { type: 'run.cancel', runId: 'run', reason: 'Done' },
+    { type: 'run.resume', runId: 'run' },
+  ]) {
+    expect(decodeRemoteCommand(envelope(command), 'lead').command).toEqual(command);
+    expect(decodeGatewayCommand(envelope(command, { actor })).command).toEqual(command);
+    for (const role of ['observer', 'collaborator'] as const) {
+      expect(() => decodeRemoteCommand(envelope(command), role)).toThrow('REMOTE_FORBIDDEN');
+      expect(() => decodeGatewayCommand(envelope(command, { actor: { ...actor, role } }))).toThrow(
+        'Gateway command is forbidden',
+      );
+    }
+  }
+  for (const field of [{ decidedAt: new Date().toISOString() }, { decidedBy: 'spoofed' }]) {
+    const command = { ...approval, decision: { ...approval.decision, ...field } };
+    expect(() => decodeRemoteCommand(envelope(command), 'lead')).toThrow('INVALID_COMMAND');
+    expect(() => decodeGatewayCommand(envelope(command, { actor }))).toThrow('server-assigned');
+  }
+});
+
+it('migrates legacy members in place and prevents audit updates, deletes and replacements', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'saturn-audit-'));
+  const filename = path.join(dir, 'access.sqlite');
+  const legacy = new DatabaseSync(filename);
+  legacy.exec(`
+    CREATE TABLE members (memberId TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, role TEXT NOT NULL);
+    INSERT INTO members VALUES ('legacy-id', 'Ada', 'collaborator');
+  `);
+  legacy.close();
+  const store = new AccessStore(filename);
+  const db = new DatabaseSync(filename);
+  try {
+    const { token, deviceId } = store.exchange(store.invite('Ada', 'collaborator', 60000));
+    expect(store.identify(token)).toMatchObject({ memberId: 'legacy-id', memberScope: {} });
+    store.changeScope('Ada', 'grant', { sessionIds: ['allowed'] });
+    expect(store.identify(token)?.memberScope).toEqual({ sessionIds: ['allowed'] });
+    const original = store.audit(10);
+    for (const sql of [
+      "UPDATE audit_log SET result='changed'",
+      'DELETE FROM audit_log',
+      "INSERT OR REPLACE INTO audit_log(id, action, occurredAt, result) VALUES (1, 'replacement', 'now', 'ok')",
+    ])
+      expect(() => db.exec(sql)).toThrow('append-only');
+    expect(store.audit(10)).toEqual(original);
+    expect(original).toContainEqual(expect.objectContaining({ action: 'invite.exchange', deviceId }));
+  } finally {
+    db.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 it('only sends bearer credentials to loopback HTTP or HTTPS origins', () => {
   for (const name of ['localhost.example', '127.1.2.999', '0.0.0.0', '[::]'])

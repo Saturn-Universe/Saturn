@@ -881,17 +881,24 @@ export function readSessionList(
   state: ProjectionState,
   generation: number,
   command: Extract<HostCommand, { type: 'session.list' }>,
+  sessionIds?: readonly string[],
 ): readonly SessionListItem[] {
   const { workspaceId } = command;
   const limit = Math.max(1, Math.min(command.limit ?? DEFAULT_SESSION_LIST_LIMIT, MAX_SESSION_LIST_LIMIT));
   const workspaceFilter = workspaceId ? ' AND s.workspace_id = ?' : '';
-  const parameters = workspaceId ? [generation, workspaceId, limit] : [generation, limit];
+  const sessionFilter = sessionIds ? ' AND s.session_id IN (SELECT value FROM json_each(?))' : '';
+  const parameters = [
+    generation,
+    ...(workspaceId ? [workspaceId] : []),
+    ...(sessionIds ? [JSON.stringify(sessionIds)] : []),
+    limit,
+  ];
   const sessionRows = db
     .prepare(
       `SELECT s.session_id, s.workspace_id, s.title, s.status, s.created_at,
          COALESCE((SELECT MAX(e.occurred_at) FROM events e WHERE e.session_id = s.session_id), s.created_at) AS updated_at
        FROM sessions s
-       WHERE s.generation = ?${workspaceFilter}
+       WHERE s.generation = ?${workspaceFilter}${sessionFilter}
        ORDER BY updated_at DESC, s.rowid DESC
        LIMIT ?`,
     )
