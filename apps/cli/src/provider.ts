@@ -1,12 +1,15 @@
 import { askChoice, terminalPrompt, type AuthPrompt } from './menu.js';
+import { saturnUserAgent } from './version.js';
 import { text as readText } from 'node:stream/consumers';
 import { enrichPrices, modelAlias } from './provider-pricing.js';
 import { chooseFromPages, chooseManyFromPages, type ChoiceItem } from './choice-menu.js';
 import { formatTokenCompact } from './usage.js';
 import { parseArgs } from 'node:util';
 import { isIP } from 'node:net';
+import { randomUUID } from 'node:crypto';
 import {
   geminiModelPath,
+  isOpenCodeGoEndpoint,
   normalizeProviderBaseUrl,
   normalizeProviderProtocol,
   openCodeClientHeaders,
@@ -323,6 +326,7 @@ export async function testModel(
 ) {
   const endpoint = normalizeProviderBaseUrl(baseUrl);
   if (!endpoint) throw new AuthError('EndPoint 需要完整的 HTTP 或 HTTPS URL。', 'USAGE');
+  const url = new URL(endpoint);
   const { path, headers, body } = modelTestRequest(protocol, key, model);
   let response: Response;
   try {
@@ -332,8 +336,10 @@ export async function testModel(
       signal: AbortSignal.timeout(15000),
       headers: {
         'Content-Type': 'application/json',
+        'User-Agent': saturnUserAgent,
         ...headers,
-        ...(new URL(endpoint).origin === 'https://opencode.ai' ? openCodeClientHeaders : {}),
+        ...(url.origin === 'https://opencode.ai' ? openCodeClientHeaders : {}),
+        ...(isOpenCodeGoEndpoint(url) ? { 'x-opencode-session': randomUUID() } : {}),
       },
       body: JSON.stringify(body),
     });

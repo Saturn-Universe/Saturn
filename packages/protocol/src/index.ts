@@ -576,6 +576,7 @@ export * from './mcp-config.js';
 export { redactExportValue } from './redaction.js';
 export {
   geminiModelPath,
+  isOpenCodeGoEndpoint,
   lookupModelMetadata,
   normalizeProviderBaseUrl,
   normalizeProviderProtocol,
