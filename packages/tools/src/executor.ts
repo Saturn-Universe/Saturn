@@ -38,6 +38,7 @@ import type {
   ToolHandler,
   ToolCallId,
   ToolApprovalDecision,
+  MemberActor,
   ReconciliationDecision,
   CommandId,
   EventIntent,
@@ -54,6 +55,9 @@ import { isTeamMemberControlTool, spawnTeamToolName, teamNotifyParentToolName } 
 import { outsideWorkspacePrefix, processTimeoutMs } from './workspace.js';
 
 export const maxPluginTimeoutMs = 7_200_000;
+
+type ApprovalChoice = Omit<ToolApprovalDecision, 'decidedAt' | 'decidedBy'> &
+  Partial<Pick<ToolApprovalDecision, 'decidedAt' | 'decidedBy'>>;
 
 interface ToolPermitScope {
   readonly key: string;
@@ -81,7 +85,13 @@ export interface ExecutorDependencies {
 export interface Executor extends ToolExecutor {
   clearFileSnapshots(runId: RunId): void;
   clearRun(runId: RunId): void;
-  resolveApproval(decision: ToolApprovalDecision, commandId: CommandId, resume?: boolean): Promise<void>;
+  resolveApproval(
+    decision: ApprovalChoice,
+    commandId: CommandId,
+    resume?: boolean,
+    automatic?: boolean,
+    actor?: MemberActor,
+  ): Promise<'resolved' | 'already_processed'>;
   reconcile(callId: ToolCallId, decision: ReconciliationDecision, commandId: CommandId): Promise<void>;
 }
 const artifact = z.unknown().refine((value) => value !== undefined, 'artifact is required');
@@ -530,43 +540,63 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
     }
   }
   async function resolveApproval(
-    decision: ToolApprovalDecision,
+    decision: ApprovalChoice,
     commandId: CommandId,
     resume = true,
     automatic = false,
-  ): Promise<void> {
-    const { decidedAt: _, ...identity } = decision;
-    const command = {
-      type: 'tool.approval.resolve',
-      decision: automatic ? identity : decision,
-      ...(resume ? {} : { resume: false }),
-    };
-    if (await d.journal.receipt(commandId, command)) return;
-    const approval = await d.reader.approval(decision.approvalId);
+    actor?: MemberActor,
+  ): Promise<'resolved' | 'already_processed'> {
+    const { decidedAt, decidedBy, ...identity } = decision;
+    const command = actor
+      ? {
+          memberId: actor.memberId,
+          approvalId: decision.approvalId,
+          approved: decision.approved,
+          reason: decision.reason,
+          resume,
+        }
+      : {
+          type: 'tool.approval.resolve',
+          decision: automatic ? { ...identity, decidedBy } : decision,
+          ...(resume ? {} : { resume: false }),
+        };
+    const approval = actor ? await d.reader.approval(decision.approvalId) : undefined;
+    if (approval && approval.request.toolCallId !== decision.toolCallId)
+      throw new RuntimeError('APPROVAL_CONFLICT', 'Approval does not belong to the selected call');
+    if (await d.journal.receipt(commandId, command)) return 'resolved';
+    if (approval && approval.status !== 'pending') return 'already_processed';
+    const recorded = actor
+      ? { ...identity, decidedAt: d.clock.now(), decidedBy: actor.name }
+      : decidedAt && decidedBy && { ...identity, decidedAt, decidedBy };
+    if (!recorded)
+      throw new RuntimeError('INVALID_COMMAND', 'Approval requires a decision identity and timestamp');
+    const current = approval ?? (await d.reader.approval(decision.approvalId));
     const call = await d.reader.read(decision.toolCallId);
     const turn = await d.state.turn(call.turnId);
     const env = await d.environment.load(turn.runId, turn.agentSessionId);
     const run = await d.state.run(turn.runId);
     if (
-      approval.request.toolCallId !== call.call.id ||
+      current.request.toolCallId !== call.call.id ||
       ['cancelling', 'cancelled', 'completed', 'failed'].includes(run.status)
     )
       throw new RuntimeError('APPROVAL_CONFLICT', 'Approval is no longer actionable');
-    if (approval.status !== 'pending')
+    if (current.status !== 'pending')
       throw new RuntimeError('APPROVAL_CONFLICT', 'Approval already resolved');
-    if (decision.approved && Date.parse(d.clock.now()) >= Date.parse(approval.request.expiresAt))
+    if (decision.approved && Date.parse(d.clock.now()) >= Date.parse(current.request.expiresAt))
       throw new RuntimeError('APPROVAL_EXPIRED', 'Approval expired');
     await d.journal.append(
       commandId,
       [
         d.journal.event('tool.approval.resolved', env.route, {
-          decision,
+          decision: recorded,
           ...(resume ? {} : { deferResume: true }),
         }),
       ],
       undefined,
       command,
+      actor,
     );
+    return 'resolved';
   }
   async function reconcile(
     callId: ToolCallId,

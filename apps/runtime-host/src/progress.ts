@@ -380,6 +380,7 @@ function progressEvent(event: RuntimeEvent, memberBySession: ReadonlyMap<string,
   if (event.type === 'tool.approval.resolved') {
     summary.approvalId = event.payload.decision.approvalId;
     summary.approved = event.payload.decision.approved;
+    summary.decidedBy = event.payload.decision.decidedBy;
   }
   if (event.type === 'message.assistant.added') {
     summary.messageId = event.payload.message.id;

@@ -28,6 +28,15 @@ const topics: Readonly<Record<string, HelpTopic>> = {
       invite: ['--name NAME --role observer|collaborator|lead [--ttl 1h]', '生成单次邀请码。'],
       list: ['', '查看成员与设备凭据。'],
       revoke: ['--device ID', '撤销设备。'],
+      grant: [
+        '--member NAME [--session ID ... | --all-sessions] [--agent ID ... | --all-agents]',
+        '设置或扩展成员的授权范围。',
+      ],
+      'revoke-scope': [
+        '--member NAME [--session ID ...] [--agent ID ...]',
+        '移除成员的指定会话或子代理授权。',
+      ],
+      audit: ['[--limit N] [--member NAME]', '按时间倒序查看协作审计。'],
       login: ['--remote URL --as ALIAS [--token-stdin]', '通过隐藏输入兑换邀请码。'],
     },
   },

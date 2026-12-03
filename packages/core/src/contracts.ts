@@ -2170,7 +2170,8 @@ export type HostCommand =
   | { readonly type: 'team.inbox'; readonly runId: RunId; readonly memberId?: string }
   | {
       readonly type: 'tool.approval.resolve';
-      readonly decision: ToolApprovalDecision;
+      readonly decision: Omit<ToolApprovalDecision, 'decidedAt' | 'decidedBy'> &
+        Partial<Pick<ToolApprovalDecision, 'decidedAt' | 'decidedBy'>>;
       readonly resume?: boolean;
     }
   | { readonly type: 'session.usage'; readonly sessionId: SessionId }
@@ -2199,8 +2200,14 @@ export type HostCommand =
       readonly limit: number;
       readonly interactive?: boolean;
     };
+export interface MemberScope {
+  readonly sessionIds?: readonly string[];
+  readonly agentTargets?: readonly string[];
+}
+
 export type HostProtocolRequest = Omit<ProtocolRequest, 'command'> & {
   readonly actor?: MemberActor;
+  readonly memberScope?: MemberScope;
   readonly command: HostCommand;
 };
 

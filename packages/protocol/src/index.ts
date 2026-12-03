@@ -39,6 +39,7 @@ export type {
   HostStatusSnapshot,
 } from './host-status.js';
 export type { ModelDisplay } from './wire-shapes.js';
+export type { MemberScope } from '@saturn-universe/core';
 export * from './endpoint.js';
 export type {
   AgentContextMetrics,
@@ -393,8 +394,8 @@ const commandSchema = z.discriminatedUnion('type', [
       approvalId: brandedId<'approval'>(),
       toolCallId: brandedId<'tool-call'>(),
       approved: z.boolean(),
-      decidedBy: id,
-      decidedAt: z.string().datetime(),
+      decidedBy: id.optional(),
+      decidedAt: z.string().datetime().optional(),
       reason: z.string(),
     }),
   }),
@@ -410,6 +411,12 @@ const requestSchema = z.strictObject({
 });
 const gatewayRequestSchema = requestSchema.extend({
   actor: memberActorSchema.optional(),
+  memberScope: z
+    .strictObject({
+      sessionIds: z.array(id).max(256).optional(),
+      agentTargets: z.array(id).max(256).optional(),
+    })
+    .optional(),
 });
 export function parseTeamConfig(value: unknown): TeamConfig {
   const decoded = team.safeParse(value);
@@ -453,6 +460,15 @@ export function parsePlannerConfig(value: unknown): PlannerConfig {
 }
 
 export function decodeCommand(text: string): HostProtocolRequest {
+  const request = decodeCommandInput(text);
+  if (
+    request.command.type === 'tool.approval.resolve' &&
+    (!request.command.decision.decidedBy || !request.command.decision.decidedAt)
+  )
+    throw new RuntimeError('INVALID_COMMAND', 'Local approval requires a decision identity and timestamp');
+  return request;
+}
+export function decodeCommandInput(text: string): HostProtocolRequest {
   return parseCommand(text, false);
 }
 const gatewayReads = new Set<string>([
@@ -469,7 +485,7 @@ const gatewayReads = new Set<string>([
   'surface.query',
   'context.query',
 ] satisfies readonly HostCommandInput['type'][]);
-export const gatewayWriteTypes = [
+const collaboratorWrites = [
   'session.create',
   'run.submit',
   'agent.message',
@@ -477,15 +493,32 @@ export const gatewayWriteTypes = [
   'run.steer',
   'session.btw',
 ] as const;
+const leadWrites = ['tool.approval.resolve', 'run.cancel', 'run.resume'] as const;
+export const gatewayWriteTypes = [...collaboratorWrites, ...leadWrites] as const;
 const gatewayWrites = new Set<string>(gatewayWriteTypes);
+const leadOnly = new Set<string>(leadWrites);
+export function gatewayRoleAllows(
+  type: HostCommandInput['type'],
+  role: 'observer' | 'collaborator' | 'lead',
+) {
+  return !gatewayWrites.has(type) || (role !== 'observer' && (!leadOnly.has(type) || role === 'lead'));
+}
+export function hasApprovalIdentity(command: HostProtocolRequest['command']) {
+  return (
+    command.type === 'tool.approval.resolve' &&
+    (command.decision.decidedBy !== undefined || command.decision.decidedAt !== undefined)
+  );
+}
 export function decodeGatewayCommand(text: string): HostProtocolRequest {
   const request = parseCommand(text, true);
   const type = request.command.type;
   if (type === 'host.status' || type === 'workspace.query') return request;
   if (!request.actor) throw new RuntimeError('GATEWAY_IDENTITY_REQUIRED', 'Missing authenticated member');
   if (gatewayReads.has(type)) return request;
-  if (!gatewayWrites.has(type) || request.actor.role === 'observer')
+  if (!gatewayWrites.has(type) || !gatewayRoleAllows(type, request.actor.role))
     throw new RuntimeError('REMOTE_FORBIDDEN', 'Gateway command is forbidden');
+  if (hasApprovalIdentity(request.command))
+    throw new RuntimeError('INVALID_COMMAND', 'Remote approval identity is server-assigned');
   if (
     request.command.type === 'run.submit' &&
     (Object.keys(request.command.input).some(
@@ -530,7 +563,9 @@ export function decodeReply(text: string): ProtocolReply {
   return decoded.data;
 }
 export type ProtocolSchemaMatchesCore = [
-  Assert<Equal<Wire<z.output<typeof requestSchema>>, Wire<Omit<HostProtocolRequest, 'actor'>>>>,
+  Assert<
+    Equal<Wire<z.output<typeof requestSchema>>, Wire<Omit<HostProtocolRequest, 'actor' | 'memberScope'>>>
+  >,
   Assert<Equal<Wire<z.output<typeof replySchema>>, Wire<ProtocolReply>>>,
 ];
 export * from './provider-credentials.js';

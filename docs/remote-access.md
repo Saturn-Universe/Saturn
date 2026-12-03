@@ -1,6 +1,16 @@
 # 远程协作工作台
 
-一个网关发布一个工作区。成员可以查看会话、代理、历史和正在执行的任务。observer 可以旁观，collaborator 和 lead 还可以在允许远程写入的 Mode 中派发任务、向子代理发言和发送纠偏。模型配置和模型凭据只在 Host 所在机器使用。
+一个网关发布一个工作区。成员可以查看授权会话、代理、历史和正在执行的任务。lead 还可以处理审批和控制运行。模型配置和模型凭据只在 Host 所在机器使用。
+
+| 操作 | observer | collaborator | lead |
+| --- | --- | --- | --- |
+| 查看授权会话、历史和运行，查看待审批及最终处理人 | ✓ | ✓ | ✓ |
+| 创建会话、派发任务、向代理发言、发起后续任务、纠偏 | | ✓ | ✓ |
+| 使用临时 `/btw` | | ✓ | ✓ |
+| 批准、拒绝、取消或恢复运行 | | | ✓ |
+| 管理成员范围、设备或审计 | 需登录网关主机 | 需登录网关主机 | 需登录网关主机 |
+
+除 `/btw` 外，远程写入须通过实际会话及目标 Mode 的 `remote_write` 检查。会话白名单启用后，远程成员只能操作已授权会话，由本机管理员创建新会话并授权。
 
 ## 本机开发与 WSL2
 
@@ -30,6 +40,8 @@ saturn --remote lab --session SESSION_ID
 
 有写入权限的成员用 `/new 标题` 创建会话，输入正文向主代理派任务。切换到子代理后，直接输入会向同一线程发送正式消息。忙碌的子代理按队列接收，等待中的子代理在允许恢复时继续。用 `/steer 正文` 纠偏，用 `/btw 问题` 私下提问；临时问答不使用工具，也不写入共享历史。目标结束后，`/followup 正文` 会引用该线程历史创建新任务。历史和进度里的 `[成员名]` 来自已验证的设备身份。
 
+运行暂停等待工具审批时，客户端显示审批 ID。lead 使用 `/approve APPROVAL_ID` 或 `/deny APPROVAL_ID`，也可以用 `/cancel [RUN_ID]` 或 `/resume [RUN_ID]` 控制运行。省略运行 ID 时使用当前会话的运行。所有角色都能看到已授权运行的审批结果和处理人。
+
 也可在命令行指定目标。省略 `--member` 会投给主代理；成员 ID 在指定 run 中解析，输出会显示确切的线程 ID。
 
 ~~~sh
@@ -42,6 +54,30 @@ saturn --remote lab steer --run RUN_ID --token-stdin "请复核结论" < device-
 ```sh
 saturn access revoke --device DEVICE_ID
 ```
+
+## 成员作用域与审计
+
+旧成员、新成员及其设备默认继承工作区级访问。授权通过成员名称管理，同时作用于该成员的所有设备。第一次使用 `--session` 或 `--agent` 会为对应维度启用白名单。后续 `grant` 追加授权。撤销最后一项会留下空白名单，恢复工作区级会话权限或子代理写权限分别使用 `--all-sessions` 或 `--all-agents`。
+
+```sh
+saturn access grant --member Bo --session SESSION_1 --session SESSION_2
+saturn access grant --member Bo --agent editor --agent AGENT_SESSION_ID
+saturn access revoke-scope --member Bo --session SESSION_2 --agent editor
+saturn access grant --member Bo --all-sessions --all-agents
+saturn access list
+saturn access audit --limit 100 --member Bo
+```
+
+会话白名单同时约束列表、查询、历史、运行、子代理视图和写入。只有 collaborator 可配置子代理写入白名单。团队成员 ID 匹配同名成员，代理会话 ID 指定单个线程。该白名单约束对指定子代理的消息、后续任务、纠偏和临时提问。主代理仍受角色、会话和 Mode 规则约束。
+
+`audit` 默认按倒序列出最近 100 条记录，`--member` 按名称筛选。审计独立于会话数据，记录邀请的生成与兑换、设备撤销、作用域变更、鉴权和授权拒绝，以及远程写入、审批和临时问答的调用结果。记录包括可识别的成员和设备 ID、动作、目标、时间、命令 ID 和结果。未知凭据的记录没有成员或设备 ID。临时问答只留下调用元数据，其他审计记录也不含聊天正文、令牌或邀请码。
+
+## 备份与恢复
+
+1. 停止网关、Host 及正在操作同一凭据库的 `saturn access` 进程。记下网关凭据目录和工作区的规范绝对路径。
+2. 在受限目录中复制网关凭据库 `$SATURN_ACCESS_DIR/<workspace-path-sha256>.sqlite` 以及工作区的 `.saturn/runtime.sqlite` 和 `.saturn/artifacts/`。凭据目录默认为网关账户的 `~/.saturn/access`。文件名使用工作区规范绝对路径的 SHA-256，Windows 先将路径转为小写。若停机后仍留有 SQLite 的 WAL 或回滚日志，使用 SQLite 的备份命令生成一致快照，或把数据库及其相关日志一起复制。归档发行包也提供 `saturn backup WORKSPACE BACKUP_FILE`，可打包 Host SQLite 及其引用的工件。
+3. 保持两端停机，先将待替换的数据库和相关日志移到受限的回滚目录，再把同一备份批次的文件恢复到原路径。对 Host 归档使用 `saturn restore WORKSPACE BACKUP_FILE`，并保留其配套清单、完成标记和工件包。检查凭据目录权限，依次启动 Host 和网关。
+4. 使用一个有效设备及一个在备份前已撤销的设备分别请求 `GET /v1/info`，确认前者可访问、后者返回 401。再打开一个旧本机会话并运行 `saturn access audit` 核对。备份只保留快照时的设备状态。若快照之后有撤销操作，网关重新对外提供服务前需重新撤销这些设备。
 
 ## 生产部署
 
@@ -85,7 +121,9 @@ Host 仅在专用网关管道上向网关 SID 授予读取、写入管道数据�
 {"protocolVersion":1,"requestId":"request-1","commandId":"command-1","command":{"type":"workspace.query"}}
 ```
 
-网关对白名单命令逐字段校验。读取列表包括 workspace.query、host.status、session.list、session.query、session.history、session.history.message、session.usage、run.query、run.progress、run.timeline、team.query、team.inbox、surface.query 和 context.query。调用方通过 `run.progress.after` 传递上次成功消费的 `cursor`。公开写命令有 session.create、run.submit、agent.message、agent.followup、run.steer 和 session.btw。run.submit 只接受 sessionId 与纯文本 content，使用服务器发布的工作区和配置。agent.message 需要 runId、agentSessionId 和 content。run.steer 可以使用 memberId 或 agentSessionId 指定目标。客户端身份、工作目录、配置和权限覆盖均会被拒绝。
+网关对白名单命令逐字段校验。读取列表包括 workspace.query、host.status、session.list、session.query、session.history、session.history.message、session.usage、run.query、run.progress、run.timeline、team.query、team.inbox、surface.query 和 context.query。调用方通过 `run.progress.after` 传递上次成功消费的 `cursor`。collaborator 和 lead 可调用 session.create、run.submit、agent.message、agent.followup、run.steer 和 session.btw。run.submit 只接受 sessionId 与纯文本 content，使用服务器发布的工作区和配置。agent.message 需要 runId、agentSessionId 和 content。run.steer 可以使用 memberId 或 agentSessionId 指定目标。角色或作用域不允许时返回 HTTP 403。
+
+`tool.approval.resolve`、`run.cancel` 和 `run.resume` 仅供 lead 调用。审批命令接收 `decision: { approvalId, toolCallId, approved, reason }` 和可选的 `resume`。设置 `resume: false` 可将恢复留给后续命令。服务端记录 `decidedBy` 和 `decidedAt`。同一成员以相同 `commandId` 重试相同决定会得到原回执。另一位 lead 已先提交有效决定时，响应返回 `outcome: "already_processed"`，并携带实际的 `approved`、`decidedBy`、`decidedAt` 和可用的 `decidedByMemberId`。
 
 正式消息和纠偏在 SQLite 提交后返回已接收，写入目标上下文后变为已送达，目标先结束则为未送达。断线后使用相同 commandId、目标和原文重试可查回原回执。同一成员复用 commandId 修改命令会收到 `IDEMPOTENCY_CONFLICT`。
 

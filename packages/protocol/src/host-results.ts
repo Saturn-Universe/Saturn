@@ -104,6 +104,11 @@ const surfaceCompaction = z.object({
 const approvalResolution = z.object({
   approvalId: z.custom<ApprovalId>(hasIdentifier),
   cursor: eventPosition,
+  outcome: z.enum(['resolved', 'already_processed']).optional(),
+  approved: z.boolean().optional(),
+  decidedBy: z.string().min(1).optional(),
+  decidedByMemberId: z.string().min(1).optional(),
+  decidedAt: z.string().datetime().optional(),
 });
 const toolReconciliation = z.object({
   toolCallId: z.custom<ToolCallId>(hasIdentifier),
@@ -186,7 +191,15 @@ export function validHostCommandResult(command: HostCommand, result: unknown): b
       return validContextQueryResult(result, command.runId);
     case 'tool.approval.resolve': {
       const receipt = approvalResolution.safeParse(result);
-      return receipt.success && receipt.data.approvalId === command.decision.approvalId;
+      return (
+        receipt.success &&
+        receipt.data.approvalId === command.decision.approvalId &&
+        (command.decision.decidedAt !== undefined ||
+          (receipt.data.outcome !== undefined &&
+            receipt.data.approved !== undefined &&
+            receipt.data.decidedBy !== undefined &&
+            receipt.data.decidedAt !== undefined))
+      );
     }
     case 'tool.reconcile': {
       const receipt = toolReconciliation.safeParse(result);
