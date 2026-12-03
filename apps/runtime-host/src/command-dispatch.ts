@@ -25,6 +25,8 @@ const commandLanes = {
   'run.cancel': 'mutations',
   'run.resume': 'mutations',
   'run.steer': 'mutations',
+  'agent.message': 'mutations',
+  'agent.followup': 'mutations',
   'run.submit': 'mutations',
   'session.create': 'mutations',
   'session.mode.select': 'mutations',

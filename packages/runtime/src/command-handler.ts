@@ -7,6 +7,7 @@ import {
   validateTeamConfig,
 } from '@saturn-universe/core';
 import type {
+  EventMetadata,
   AdmissionState,
   RunConfig,
   RuntimeCommand,
@@ -40,6 +41,7 @@ export function createCommandHandler(d: CommandDependencies) {
       command: RuntimeCommand,
       identity?: { version: 2; hash: string },
       prepareAgentConfig?: PrepareAgentConfig,
+      actor: EventMetadata['actor'] = { kind: 'user', id: 'local' },
     ): Promise<JsonValue> {
       if (command.type.endsWith('.query'))
         return query(
@@ -58,7 +60,7 @@ export function createCommandHandler(d: CommandDependencies) {
         commandId,
         commandHash,
         correlationId: commandId,
-        actor: { kind: 'user', id: 'local' },
+        actor,
         expected: [...streams.entries()].map(([key, stream]) => ({
           stream,
           lastSeq: state.streams[key] ?? 0,

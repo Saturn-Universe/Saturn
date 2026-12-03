@@ -101,6 +101,9 @@ export function reduceSurface(state: SurfaceState, event: SurfaceEvent, hash?: H
         ...items,
         {
           message: event.payload.message,
+          ...(event.type === 'message.user.added' && 'memberId' in event.metadata.actor
+            ? { actor: event.metadata.actor }
+            : {}),
           sourceEventId: event.id,
           orderSeq: event.streamSeq,
           orderPart: 0,

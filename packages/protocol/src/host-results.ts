@@ -47,6 +47,8 @@ export interface HostCommandResults {
   readonly 'run.submit': Readonly<Wire<z.output<typeof runSubmission>>>;
   readonly 'run.resume': Readonly<z.output<typeof runResume>>;
   readonly 'run.cancel': Readonly<Wire<z.output<typeof runCancellation>>>;
+  readonly 'agent.message': Readonly<z.output<typeof deliveryReceipt>>;
+  readonly 'agent.followup': HostCommandResults['run.submit'];
   readonly 'run.steer': Readonly<z.output<typeof runSteering>>;
   readonly 'run.query': RunQueryResult;
   readonly 'run.progress': RunProgressPage;
@@ -54,7 +56,7 @@ export interface HostCommandResults {
   readonly 'team.query': TeamQueryResult;
   readonly 'team.inbox': TeamInboxResult;
   readonly 'session.query': SessionSummary;
-  readonly 'session.mode.select': Readonly<z.output<typeof sessionModeSelection>>;
+  readonly 'session.mode.select': Readonly<Wire<z.output<typeof sessionModeSelection>>>;
   readonly 'session.btw': Readonly<z.output<typeof sideQuestion>>;
   readonly 'session.usage': SessionUsageResult;
   readonly 'session.history': SessionHistoryPage;
@@ -83,7 +85,15 @@ const runId = z.custom<RunId>(hasIdentifier);
 const runSubmission = z.object({ runId, turnId: z.custom<TurnId>(hasIdentifier), cursor });
 const runResume = z.object({ runId, cursor: eventPosition });
 const runCancellation = runResume.extend({ status: z.string().optional() });
-const runSteering = z.object({ runId, accepted: z.literal(true) });
+const deliveryFields = z.object({
+  commandId: z.string(),
+  agentSessionId: z.string(),
+  memberId: z.string(),
+  status: z.enum(['accepted', 'delivered', 'undelivered']),
+  position: eventPosition,
+});
+const runSteering = deliveryFields.partial().extend({ runId, accepted: z.literal(true) });
+const deliveryReceipt = deliveryFields.extend({ runId, accepted: z.literal(true) });
 const sideQuestion = z.object({ answer: z.string().trim().min(1) });
 const surfaceCompaction = z.object({
   runId,
@@ -108,6 +118,15 @@ export function validHostCommandResult(command: HostCommand, result: unknown): b
       return hostShutdown.safeParse(result).success;
     case 'run.model':
       return modelDisplaySchema.safeParse(result).success;
+    case 'agent.message': {
+      const receipt = deliveryReceipt.safeParse(result);
+      return (
+        receipt.success &&
+        receipt.data.runId === command.runId &&
+        receipt.data.agentSessionId === command.agentSessionId
+      );
+    }
+    case 'agent.followup':
     case 'run.submit':
       return runSubmission.safeParse(result).success;
     case 'run.resume':

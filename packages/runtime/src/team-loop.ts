@@ -358,7 +358,10 @@ export async function driveTeam(
           if (
             run.status === 'paused' ||
             (consumesWorkerSlot && slots <= 0) ||
-            (await d.state.resumePreference?.(runId, turnId)) !== 'automatic' ||
+            ((await d.state.resumePreference?.(runId, turnId)) !== 'automatic' &&
+              !run.deliveries?.some(
+                (d) => d.status === 'accepted' && d.agentSessionId === member.agentSessionId,
+              )) ||
             (await d.state.pendingTools(turnId)).some(
               (call) =>
                 call.status === 'outcome_unknown' ||
@@ -781,7 +784,12 @@ export async function driveTeam(
         );
         const unreadForMain = inbox.filter((message) => message.to === teamRootId && !message.readAt);
 
-        const hasPendingSteer = Boolean(d.pendingSteers && d.pendingSteers.size > 0);
+        const waitingForInput = new Set(
+          run.deliveries?.filter((item) => item.status === 'accepted').map((item) => item.agentSessionId),
+        );
+        const hasPendingSteer = Boolean(
+          d.pendingSteers?.size || waitingForInput.has(latestMain.agentSessionId),
+        );
         if (
           latestMain.status === 'completed' &&
           !hasPendingSteer &&
@@ -847,13 +855,14 @@ export async function driveTeam(
             (!asyncCoordinator || member.id !== teamRootId) &&
             !inFlight.has(member.id) &&
             ['queued', 'waiting'].includes(member.status) &&
-            latestTeam.members
-              .filter((child) => child.parent === member.id)
-              .every(
-                (child) =>
-                  (child.status === 'completed' || child.status === 'stopped' || degraded.has(child.id)) &&
-                  hasFinalReport(inbox, child),
-              ),
+            (waitingForInput.has(member.agentSessionId) ||
+              latestTeam.members
+                .filter((child) => child.parent === member.id)
+                .every(
+                  (child) =>
+                    (child.status === 'completed' || child.status === 'stopped' || degraded.has(child.id)) &&
+                    hasFinalReport(inbox, child),
+                )),
         );
         const mainReady =
           asyncCoordinator &&

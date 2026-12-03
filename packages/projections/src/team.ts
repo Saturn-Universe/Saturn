@@ -331,7 +331,10 @@ export function projectTeamTurn(s: ProjectionState, turn: Turn, e: TurnEvent): v
       invalid('team concurrency exceeded');
     }
   }
-  if (e.type === 'turn.started' && !(member.id === teamRootId && asyncCoordinator)) {
+  const hasDirectInput = s.runStates[turn.runId]?.deliveries?.some(
+    (item) => item.agentSessionId === turn.agentSessionId && item.status === 'accepted',
+  );
+  if (e.type === 'turn.started' && !hasDirectInput && !(member.id === teamRootId && asyncCoordinator)) {
     for (const child of team.members.filter(({ parent }) => parent === member.id)) {
       const childFinished =
         child.status === 'completed' || child.status === 'stopped' || isDegradedWorkerTurn(s, child.turnId);

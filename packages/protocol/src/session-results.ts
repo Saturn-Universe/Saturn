@@ -19,7 +19,7 @@ import type {
   SessionUsageSummary,
 } from '@saturn-universe/core';
 import { z } from 'zod';
-import { modelPricingSchema, runStopDetailsSchema } from './wire-shapes.js';
+import { memberActorSchema, modelPricingSchema, runStopDetailsSchema } from './wire-shapes.js';
 import type { Assert, Equal, Wire } from './wire-shapes.js';
 
 export type SessionSummary = {
@@ -107,6 +107,7 @@ export function parseSessionSummaryResult(value: unknown, requestedId: string): 
 
 const resultPosition = z.custom<string>(isEventPosition);
 const historyMessage = z.object({
+  actor: memberActorSchema.optional(),
   id: z.string(),
   runId: z.string(),
   position: resultPosition,

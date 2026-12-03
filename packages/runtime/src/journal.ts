@@ -80,7 +80,7 @@ export function createRuntimeJournal(d: JournalDependencies): RuntimeJournal {
     receipt(key, command) {
       return d.receipt(key, d.hash(command));
     },
-    append(key, build, turnId?: TurnId, command?: unknown) {
+    append(key, build, turnId?: TurnId, command?: unknown, actor = { kind: 'runtime', id: 'saturn' }) {
       const work = tail.then(async () => {
         const step =
           typeof build === 'function' && turnId
@@ -151,7 +151,7 @@ export function createRuntimeJournal(d: JournalDependencies): RuntimeJournal {
             commandId: key as CommandId,
             commandHash,
             correlationId: correlation,
-            actor: { kind: 'runtime', id: 'saturn' },
+            actor,
             hostEpoch: d.epoch,
             events,
             expected,
