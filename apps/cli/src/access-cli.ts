@@ -9,6 +9,7 @@ import { atomicWriteText } from './config-file.js';
 import { workspaceRoot } from './client.js';
 import { gatewayHostTransport } from './gateway-host.js';
 import { listenGateway } from './gateway.js';
+import { startGatewayPresence } from './gateway-presence.js';
 import { ensureHost } from './host-launcher.js';
 import { saveDeviceKey, readDeviceKey, type SavedKey } from './device-key.js';
 import { ensureHostWorkspace, sendHostCommand } from './host-command.js';
@@ -205,6 +206,7 @@ export async function serveCli(args: string[], workspace: string) {
       '提示：同账户开发模式下，允许宿主 shell 的 Agent 可以访问该账户的网关凭据。生产环境请分离 OS 用户。\n',
     );
   const store = await openStore(root);
+  let presence: ReturnType<typeof startGatewayPresence> | undefined;
   try {
     const server = await listenGateway({
       credentials: store,
@@ -214,8 +216,11 @@ export async function serveCli(args: string[], workspace: string) {
       port,
       ...(tls ? { tls } : {}),
       unsafeHttp: !!values['unsafe-http'],
+      onMemberActivity: (member) => presence?.touch(member),
     });
-    process.stderr.write('Saturn gateway ' + (tls ? 'https' : 'http') + '://' + bind + '\n');
+    const address = (tls ? 'https' : 'http') + '://' + bind;
+    presence = startGatewayPresence(root, address);
+    process.stderr.write('Saturn gateway ' + address + '\n');
     const close = () => {
       server.close();
       server.closeAllConnections();
@@ -227,5 +232,6 @@ export async function serveCli(args: string[], workspace: string) {
     process.off('SIGTERM', close);
   } finally {
     store.close();
+    await presence?.close();
   }
 }

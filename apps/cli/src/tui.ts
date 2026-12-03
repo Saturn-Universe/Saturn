@@ -93,6 +93,7 @@ export interface OrbitalSatellite {
   readonly task?: string | undefined;
   readonly parentMemberId?: string | undefined;
   readonly depth?: number | undefined;
+  readonly lastSteered?: { readonly by: string; readonly at: number };
 }
 
 const TERMINAL_SATELLITE_STATUSES = new Set(['completed', 'failed', 'interrupted', 'cancelled']);
@@ -195,6 +196,20 @@ export interface OrbitalViewModel extends SlashCommandContext {
   readonly warning?: string | undefined;
   readonly permissionMode?: PermissionMode;
   readonly workspaceTools: boolean;
+  readonly collaboration?:
+    | {
+        readonly kind: 'host';
+        readonly address: string;
+        readonly members: readonly { readonly name: string; readonly role: string }[];
+      }
+    | {
+        readonly kind: 'remote';
+        readonly member: string;
+        readonly role: string;
+        readonly scope: string;
+        readonly pendingApprovals?: number;
+      }
+    | undefined;
   readonly sandbox?: HostSandboxStatus | undefined;
   readonly sessionId?: string | undefined;
   readonly teamMember?: string | undefined;
@@ -211,6 +226,7 @@ export interface OrbitalViewModel extends SlashCommandContext {
   readonly liveAgents?: RunProgressPage['liveAgents'];
   readonly entries: readonly OrbitalEntry[];
   readonly scrollOffset: number;
+  readonly newFeedOutput?: boolean;
   readonly showSidebar: boolean;
   readonly showDetails?: boolean;
   readonly focusArea?: TuiFocusArea | undefined;
@@ -228,6 +244,7 @@ export interface OrbitalViewModel extends SlashCommandContext {
   readonly choicePicker?: ChoicePicker | undefined;
   readonly secretPrompt?: { readonly label: string; readonly maskLength: number } | undefined;
   readonly statusHint?: string | undefined;
+  readonly updateNotice?: string | undefined;
   readonly pendingSatellite?: string | undefined;
   readonly color?: boolean | undefined;
 }
@@ -266,6 +283,7 @@ export interface OrbitalFrame {
   readonly selectionRows: readonly SelectionRow[];
   readonly allSelectionRows: readonly SelectionRow[];
   readonly feedStartIndex: number;
+  readonly latestTarget?: { readonly row: number; readonly colStart: number; readonly colEnd: number };
   readonly composerRegion: ComposerRegion;
   readonly sidebarTargets: readonly SidebarTarget[];
   readonly sidebarNavigation?: SidebarNavigation | undefined;
@@ -680,7 +698,7 @@ function renderSidebarLines(
         : p.red(`${sb.backend} (${sb.state})`);
     lines.push(`  ${p.dim('沙箱状态')} ${stateLabel}`);
   }
-  if (model.boardUrl) {
+  if (model.boardUrl && !model.collaboration) {
     lines.push(`  ${p.dim('Board:')} ${p.cyan(terminalText(model.boardUrl))}`);
   }
   if (model.latestRunStatus && !model.activeRun) {
@@ -703,6 +721,24 @@ function renderSidebarLines(
     sats.findIndex(({ id }) => id === model.focusedSatelliteId),
   );
   const satReserve = Math.max(3, sats.length + 1);
+  if (model.collaboration && lines.length < height - 2) {
+    const collaboration = model.collaboration;
+    const rows = [` ${p.gold('COLLABORATION')}`];
+    if (collaboration.kind === 'remote') {
+      rows.push(`  ${p.cyan(terminalText(collaboration.member))} · ${collaboration.role}`);
+      rows.push(`  ${p.dim('授权范围')} ${collaboration.scope}`);
+      if (collaboration.role === 'lead')
+        rows.push(`  ${p.dim('待审批')} ${collaboration.pendingApprovals ?? 0}`);
+    } else {
+      rows.push(`  ${p.green('在线')} ${terminalText(collaboration.address)}`);
+      const { members } = collaboration;
+      for (const member of members.slice(0, 3)) rows.push(`  ${terminalText(member.name)} · ${member.role}`);
+      if (members.length > 3) rows.push(`  ${p.dim('+' + (members.length - 3) + ' 人')}`);
+    }
+    if (model.boardUrl) rows.splice(2, 0, `  ${p.dim('Board:')} ${p.cyan(terminalText(model.boardUrl))}`);
+    lines.push(...rows.slice(0, Math.max(0, height - lines.length - 2)));
+    if (lines.length < height - 2) lines.push('');
+  }
   const todos = model.todos;
   const doneCount = todos.filter((item) => item.status === 'completed').length;
 
@@ -755,9 +791,14 @@ function renderSidebarLines(
       const isActiveView = sat.id === viewedMember;
       const isRoot = sat.role === 'main';
       const { glyph, label } = states[index]!;
-      const status = isRoot
+      const baseStatus = isRoot
         ? rootStatus
         : truncateDisplay(terminalText(label).replace(/\s+/g, ' '), inner - 8);
+      const steer =
+        model.collaboration?.kind === 'host' && sat.lastSteered && now - sat.lastSteered.at < 300_000
+          ? ' @' + truncateDisplay(terminalText(sat.lastSteered.by).replace(/\s+/g, ' '), 10)
+          : '';
+      const status = truncateDisplay(baseStatus + steer, inner - 8);
       const statusWidth = stringDisplayWidth(status);
       const indent = sat.id === model.pendingSatellite || (isFocusedItem && !p.colored) ? '▸' : ' ';
       const prefix = `${indent}${branch ? p.dim(branch.trimEnd()) + ' ' : ''}${isRoot ? p.gold('◎') : glyph} `;
@@ -1511,22 +1552,25 @@ function renderFeedPane(
   for (let i = 0; i < height; i++) {
     out.push(fitCell(visible[i]?.text ?? '', leftWidth));
   }
-  let firstColumns = leftWidth;
+  let latestTarget: OrbitalFrame['latestTarget'];
   if (clampedScroll > 0 && out.length > 0) {
-    const badge = p.dim(` ↑ ${clampedScroll} `);
+    const label = truncateDisplay(
+      model.newFeedOutput ? ' ↓ 有新输出 · 回到最新 ' : ` ↓ 回到最新 (${clampedScroll}行) `,
+      leftWidth,
+    );
+    const badge = model.newFeedOutput ? p.cyan(label) : p.dim(label);
     const badgeW = stringDisplayWidth(badge);
-    if (leftWidth > badgeW + 4) {
-      firstColumns -= badgeW;
-      const firstBase = truncateDisplay(out[0]!, firstColumns);
-      out[0] = `${fitCell(firstBase, leftWidth - badgeW)}${badge}`;
-    }
+    const row = out.length - 1;
+    const columns = leftWidth - badgeW;
+    out[row] = (columns ? fitCell(truncateDisplay(out[row]!, columns), columns) : '') + badge;
+    latestTarget = { row: row + 1, colStart: columns + 1, colEnd: leftWidth };
   }
   const first = visible[0];
   const allSelectionRows: SelectionRow[] = feedLines.map(({ text, indent, soft }, i) => ({
     text: stripAnsi(text).slice(indent),
     indent,
     soft,
-    columns: i === startIndex && clampedScroll > 0 ? firstColumns : leftWidth,
+    columns: latestTarget && i === endIndex - 1 ? latestTarget.colStart - 1 : leftWidth,
   }));
   return {
     lines: out,
@@ -1535,6 +1579,7 @@ function renderFeedPane(
     feedStartIndex: startIndex,
     offset: clampedScroll,
     maxOffset: maxScroll,
+    ...(latestTarget ? { latestTarget } : {}),
     ...(first ? { anchor: { entry: first.entry, line: first.line } } : {}),
   };
 }
@@ -1654,6 +1699,8 @@ function renderInputDock(
   lines.push(botBorder);
 
   lines.push(...metadata, ...status);
+  if (model.updateNotice && lines.length < maxDockLines)
+    lines.push(p.dim(fitCell('↑ v' + model.updateNotice + ' · /update', cols)));
 
   return {
     lines,
@@ -1751,6 +1798,7 @@ export function renderOrbitalFrame(
     selectionRows: feed.selectionRows,
     allSelectionRows: feed.allSelectionRows,
     feedStartIndex: feed.feedStartIndex,
+    ...(feed.latestTarget && !clippedOverlays.length ? { latestTarget: feed.latestTarget } : {}),
     composerRegion: {
       topRow: bodyHeight + dock.composerTopOffset + 1,
       bottomRow: bodyHeight + dock.composerBottomOffset + 1,
@@ -1781,6 +1829,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   const entries: (OrbitalEntry & { readonly key?: string })[] = [];
   let historyPreview: readonly OrbitalEntry[] = [];
   let scrollOffset = 0;
+  let newFeedOutput = false;
   let scrollAnchor: FeedAnchor | undefined;
   let viewport: OrbitalFrame['viewport'] | undefined;
   let lastFrame: OrbitalFrame | undefined;
@@ -1857,6 +1906,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       entries: showPreview ? [...historyPreview, ...entries] : entries,
       ...(showPreview && !telemetry.statusHint ? { statusHint: '正在加载最新历史…' } : {}),
       scrollOffset,
+      newFeedOutput,
       showDetails,
       focusArea,
       focusedSatelliteId,
@@ -1904,7 +1954,8 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     composerScrollOffset = frame.composerRegion.scrollOffset;
     if (viewport.rows > 0) {
       scrollOffset = viewport.offset;
-      scrollAnchor = viewport.anchor;
+      scrollAnchor = scrollOffset > 0 ? viewport.anchor : undefined;
+      if (!scrollOffset) newFeedOutput = false;
     }
     const body = frame.lines.map((line, i) => `\x1b[${i + 1};1H${line}`).join('');
     let overlay = '';
@@ -1964,6 +2015,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     if (!text && !entry.detail && !entry.activity) return;
     const next = { ...entry, text, ...(key ? { key } : {}) };
     const index = key ? entries.findIndex((item) => item.key === key) : -1;
+    if (scrollOffset > 0 && text && text !== entries[index]?.text && !beforeKey) newFeedOutput = true;
     if (index >= 0) entries[index] = next;
     else {
       const before = beforeKey ? entries.findIndex((item) => item.key === beforeKey) : -1;
@@ -2047,6 +2099,12 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     };
   }
 
+  function resetFeedScroll() {
+    scrollOffset = 0;
+    scrollAnchor = undefined;
+    newFeedOutput = false;
+  }
+
   function scrollBy(delta: number) {
     if (!viewport?.rows) return;
     const offset = Math.max(0, Math.min(viewport.maxOffset, scrollOffset + delta));
@@ -2055,8 +2113,11 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       olderHistoryHandler?.();
     }
     if (offset === scrollOffset) return;
-    scrollOffset = offset;
-    scrollAnchor = undefined;
+    if (offset === 0) resetFeedScroll();
+    else {
+      scrollOffset = offset;
+      scrollAnchor = undefined;
+    }
     renderNow();
   }
 
@@ -2135,6 +2196,13 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       if (sideQuestion || approvalPrompt || choicePicker || secretPrompt || isPaletteVisible()) return;
       if (kind === 'down') {
         clearDragScroll();
+        const latest = lastFrame?.latestTarget;
+        if (latest && y === latest.row && x >= latest.colStart && x <= latest.colEnd) {
+          selection = undefined;
+          resetFeedScroll();
+          renderNow();
+          return;
+        }
         const hit = lastFrame?.sidebarTargets.find(
           (target) => target.row === y && x >= target.colStart && x <= target.colEnd,
         );
@@ -2290,6 +2358,10 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   };
 
   const emitSubmission = (value: string | null) => {
+    if (scrollOffset > 0 && (isPrompt(value) || /^\s*\/steer(?:\s|$)/i.test(value ?? ''))) {
+      resetFeedScroll();
+      renderNow();
+    }
     if (value !== null && immediateHandler && isImmediateSlashCommand(value)) {
       immediateHandler(value);
       return;
@@ -2333,6 +2405,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     const queueIndex = draft.trim() ? -1 : submissionQueue.findIndex(isPrompt);
     const text = draft.trim() || (queueIndex >= 0 ? submissionQueue[queueIndex]!.trim() : '');
     if (!text) return;
+    resetFeedScroll();
     if (queueIndex >= 0) submissionQueue.splice(queueIndex, 1);
     else resetBuffer();
     renderNow();
@@ -2590,6 +2663,14 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
 
     const palette = getPaletteState();
     const selectionInPalette = paletteSelection(palette, paletteIndex);
+    if ((key.ctrl || key.meta) && (key.name === 'home' || key.name === 'end')) {
+      if (key.name === 'home') scrollBy(Infinity);
+      else {
+        resetFeedScroll();
+        renderNow();
+      }
+      return;
+    }
 
     if (focusArea === 'sidebar') {
       const navigation = lastFrame?.sidebarNavigation;
@@ -2621,6 +2702,9 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         paletteDismissed = true;
         renderNow();
       } else if (hadSelection) {
+        renderNow();
+      } else if (buffer.length === 0 && scrollOffset > 0) {
+        resetFeedScroll();
         renderNow();
       } else if (telemetry.activeRun) {
         interruptHandler?.();
@@ -2802,6 +2886,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     }
 
     if (key.name === 'end') {
+      if (!buffer.length && !palette && !hadSelection && scrollOffset > 0) resetFeedScroll();
       cursor = buffer.length;
       syncComposerScrollToCursor();
       renderNow();
@@ -2983,8 +3068,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       selection = undefined;
       entries.length = 0;
       historyPreview = [];
-      scrollOffset = 0;
-      scrollAnchor = undefined;
+      resetFeedScroll();
       queueRender();
     },
 

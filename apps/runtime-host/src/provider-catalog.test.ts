@@ -13,6 +13,25 @@ import {
 import { ProviderRegistry } from '@saturn-universe/model';
 import { defaultCapabilities } from './configuration.js';
 
+it('round trips provider and per-model connection timeouts into the model registry', () => {
+  const parsed = parseProviderToml(`version = 1
+default_profile = "relay/default"
+[providers.relay]
+base_url = "https://example.test/v1"
+credential_ref = "env:FIXTURE_KEY"
+connect_timeout_ms = 45000
+[providers.relay.models.default]
+[providers.relay.models.slow]
+connect_timeout_ms = 75000
+`);
+  const catalog = parseProviderToml(formatProviderCatalog(parsed));
+  const registry = new ProviderRegistry();
+  for (const profile of catalogRegistrations(catalog)) registry.register(profile);
+  expect(
+    catalog.profiles.map((profile) => registry.resolve(profileModel(profile)).profile.connectTimeoutMs),
+  ).toEqual([45000, 75000]);
+});
+
 it.each([true, false])('rejects retired previousResponseId capability set to %s', (previousResponseId) => {
   const current = formatProviderCatalog({
     defaultProfile: 'fixture',

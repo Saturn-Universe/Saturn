@@ -7,6 +7,7 @@ import { CliError } from './cli-diagnostics.js';
 import type { HostTransport } from './client.js';
 import { sendHostCommand } from './host-command.js';
 import type { AccessStore } from './access-store.js';
+import type { Member } from './remote-http.js';
 import { decodeRemoteCommand, GatewayError, isLoopback, remoteWrites } from './remote-policy.js';
 import { SATURN_CLI_VERSION } from './version.js';
 
@@ -57,6 +58,7 @@ export interface GatewayOptions {
   port?: number;
   tls?: TlsOptions;
   unsafeHttp?: boolean;
+  onMemberActivity?: (member: Member) => void;
 }
 
 export async function listenGateway(options: GatewayOptions) {
@@ -109,6 +111,7 @@ export async function listenGateway(options: GatewayOptions) {
       throw error;
     }
     rateLimit('device:' + member.deviceId);
+    options.onMemberActivity?.({ memberId: member.memberId, name: member.name, role: member.role });
     if (req.method === 'GET' && req.url === '/v1/info') {
       const [status, workspaces] = await Promise.all([
         sendHostCommand(options.host, { type: 'host.status' }, { signal }),
@@ -120,6 +123,7 @@ export async function listenGateway(options: GatewayOptions) {
         serviceVersion: SATURN_CLI_VERSION,
         hostVersion: status.hostVersion,
         member: { memberId: member.memberId, name: member.name, role: member.role },
+        scope: member.memberScope,
         workspace: {
           workspaceId: workspaces[0].id,
           name: options.workspaceName,

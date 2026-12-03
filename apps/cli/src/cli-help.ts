@@ -44,7 +44,7 @@ const topics: Readonly<Record<string, HelpTopic>> = {
     summary: '配置 AI 服务和默认模型',
     actions: {
       add: [
-        '[<provider>] [--base-url URL] [--protocol openai-responses|openai-chat|anthropic|gemini] [--models ID[,ID...]] [--default ID | --model ID] [--api-key-stdin | --credential-ref env:NAME] [--no-probe] [--json]',
+        '[<provider>] [--name NAME] [--base-url URL] [--protocol openai-responses|openai-chat|anthropic|gemini] [--models ID[,ID...]] [--default ID | --model ID] [--api-key-stdin | --credential-ref env:NAME] [--no-probe] [--json]',
         '连接服务商并选择默认模型。交互模式下可直接运行。',
         'saturn provider add',
       ],
@@ -52,6 +52,7 @@ const topics: Readonly<Record<string, HelpTopic>> = {
       use: ['[<provider/model>]', '设置默认模型。'],
       test: ['[<provider/model>]', '发送一条短消息测试模型。'],
       remove: ['<provider> [--keep-config]', '移除服务或只移除密钥。'],
+      rename: ['<old> <new>', '重命名服务并保留密钥引用。'],
     },
   },
   config: {

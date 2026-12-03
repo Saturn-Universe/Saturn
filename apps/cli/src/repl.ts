@@ -22,6 +22,8 @@ import { approvalCommand, sendHostCommand } from './host-command.js';
 import type { HostLaunchOptions, ManagedHost } from './host-launcher.js';
 import { applyReplSessionMode, createReplHostConnection } from './repl-host.js';
 import { createReplRunObserver } from './repl-run-observer.js';
+import { readGatewayPresence } from './gateway-presence.js';
+import { cachedUpdateNotice, watchUpdateNotice } from './update-notifier.js';
 import {
   renderApprovalPrompt,
   renderAssistantText,
@@ -1043,6 +1045,22 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   }
 
   tui.enter();
+  const stopUpdateNotice = watchUpdateNotice((updateNotice) => tui.updateTelemetry({ updateNotice }));
+  let gatewayPresence = '';
+  const refreshGatewayPresence = async () => {
+    const presence = await readGatewayPresence(state.workdir);
+    const summary = presence ? JSON.stringify([presence.address, presence.members]) : '';
+    if (exiting || summary === gatewayPresence) return;
+    gatewayPresence = summary;
+    tui.updateTelemetry({
+      collaboration: presence
+        ? { kind: 'host', address: presence.address, members: presence.members }
+        : undefined,
+    });
+  };
+  const gatewayTimer = setInterval(() => void refreshGatewayPresence(), 4_000);
+  gatewayTimer.unref();
+  void refreshGatewayPresence();
   tui.onOlderHistory(() => void history?.loader.load());
   tui.onDetach(runObserver.detach);
   tui.onInterrupt?.(() => {
@@ -1476,6 +1494,27 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
             }
 
             const memberView = state.member;
+            if (
+              event.type === 'message.user.added' &&
+              event.steering &&
+              event.memberId &&
+              event.memberId !== 'planner' &&
+              event.actor &&
+              'name' in event.actor &&
+              typeof event.actor.name === 'string'
+            ) {
+              const sat = satellites.find(({ id }) => id === event.memberId);
+              if (sat) {
+                upsertSatellite({
+                  ...sat,
+                  lastSteered: {
+                    by: event.actor.name,
+                    at: event.occurredAt ? Date.parse(event.occurredAt) : Date.now(),
+                  },
+                });
+                telemetryDirty = true;
+              }
+            }
             if (!showTeamEvent(event, memberView)) continue;
             if (event.type === 'message.assistant.added' || event.type === 'tool.call.requested') {
               finalizeThinking(event.type === 'message.assistant.added' ? event.requestId : undefined);
@@ -1825,6 +1864,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     write: (text) => tui.appendEntry('system', text),
     writeLine: (text) => tui.appendEntry('system', text),
     clearScreen: () => tui.clearEntries(),
+    showUpdateResult: (statusHint) => tui.updateTelemetry({ statusHint, updateNotice: cachedUpdateNotice() }),
     submitAndFollow,
     followRun,
     ensureConnected,
@@ -1998,6 +2038,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     }
   } finally {
     exiting = true;
+    clearInterval(gatewayTimer);
+    stopUpdateNotice();
     runObserver.close();
     navigationAbort?.abort();
     sessionToken.abort();

@@ -13,6 +13,8 @@ export const modeRetrySchema = z
     tool_max_attempts_per_call: positive.optional(),
     base_delay_ms: positive.optional(),
     max_delay_ms: positive.optional(),
+    transport_base_delay_ms: positive.optional(),
+    transport_max_delay_ms: positive.optional(),
   })
   .refine(
     ({ base_delay_ms, max_delay_ms }) =>
@@ -33,7 +35,14 @@ export const modeCompactionSchema = z.strictObject({
 });
 
 export function readModeRetry(raw: z.output<typeof modeRetrySchema>): Partial<RetryPolicy> {
-  const { model_max_attempts_per_call, tool_max_attempts_per_call, base_delay_ms, max_delay_ms } = raw;
+  const {
+    model_max_attempts_per_call,
+    tool_max_attempts_per_call,
+    base_delay_ms,
+    max_delay_ms,
+    transport_base_delay_ms,
+    transport_max_delay_ms,
+  } = raw;
   return {
     ...(model_max_attempts_per_call !== undefined
       ? { modelMaxAttemptsPerCall: model_max_attempts_per_call }
@@ -43,6 +52,8 @@ export function readModeRetry(raw: z.output<typeof modeRetrySchema>): Partial<Re
       : {}),
     ...(base_delay_ms !== undefined ? { baseDelayMs: base_delay_ms } : {}),
     ...(max_delay_ms !== undefined ? { maxDelayMs: max_delay_ms } : {}),
+    ...(transport_base_delay_ms !== undefined ? { transportBaseDelayMs: transport_base_delay_ms } : {}),
+    ...(transport_max_delay_ms !== undefined ? { transportMaxDelayMs: transport_max_delay_ms } : {}),
   };
 }
 
@@ -50,7 +61,7 @@ export function resolveRetryPolicy(
   mode?: Partial<RetryPolicy>,
   explicit?: Partial<RetryPolicy>,
 ): RetryPolicy {
-  const policy = {
+  const policy: RetryPolicy = {
     modelMaxAttemptsPerCall: 3,
     toolMaxAttemptsPerCall: 1,
     baseDelayMs: 2000,
@@ -60,7 +71,8 @@ export function resolveRetryPolicy(
   };
   if (
     Object.values(policy).some((value) => !Number.isSafeInteger(value) || value < 1) ||
-    policy.baseDelayMs > policy.maxDelayMs
+    policy.baseDelayMs > policy.maxDelayMs ||
+    (policy.transportBaseDelayMs ?? 2_000) > (policy.transportMaxDelayMs ?? 30_000)
   ) {
     throw new RuntimeError(
       'INVALID_CONFIG',
