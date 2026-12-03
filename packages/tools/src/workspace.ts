@@ -126,43 +126,56 @@ export interface WorkspaceToolsOptions {
   readonly phase2?: boolean;
 }
 
-// Approved processes and file changes share a queue for overlapping workspace directories.
+// Approved processes and file changes share a queue for overlapping paths.
 const workspaceWriters = new Map<string, Map<string, Promise<void>>>();
+
+export function normalizedWritePath(resource: string): string {
+  const absolute = path.resolve(resolvedWorkspacePath(resource));
+  return process.platform === 'win32' ? absolute.toLowerCase() : absolute;
+}
 
 async function withWorkspaceWrite<T>(
   root: string,
   context: ToolContext,
   targets: readonly string[],
   run: () => Promise<T>,
+  files = false,
 ): Promise<T> {
   const assigned = context.workspaceWriteDirectory;
-  const directory =
+  const insideAssignment =
     assigned &&
     isContainedPath(root, assigned) &&
-    targets.every((target) => isContainedPath(assigned, target))
-      ? assigned
-      : root;
-  const rootKey = process.platform === 'win32' ? root.toLowerCase() : root;
-  const key = process.platform === 'win32' ? directory.toLowerCase() : directory;
+    targets.every((target) => isContainedPath(assigned, target));
+  const keys = (files && !assigned ? targets : [insideAssignment ? assigned : root]).map(normalizedWritePath);
+  const rootKey = normalizedWritePath(root);
   let writers = workspaceWriters.get(rootKey);
   if (!writers) workspaceWriters.set(rootKey, (writers = new Map()));
   const previous = [...writers].flatMap(([other, pending]) =>
-    isContainedPath(other, key) || isContainedPath(key, other) ? [pending] : [],
+    keys.some((key) => isContainedPath(other, key) || isContainedPath(key, other)) ? [pending] : [],
   );
   let release!: () => void;
   const next = new Promise<void>((resolve) => {
     release = resolve;
   });
-  writers.set(key, next);
+  for (const key of keys) writers.set(key, next);
   await Promise.all(previous);
   try {
     context.signal.throwIfAborted();
     return await run();
   } finally {
     release();
-    if (writers.get(key) === next) writers.delete(key);
+    for (const key of keys) if (writers.get(key) === next) writers.delete(key);
     if (writers.size === 0) workspaceWriters.delete(rootKey);
   }
+}
+
+function withFileWrite<T>(
+  root: string,
+  context: ToolContext,
+  targets: readonly string[],
+  run: () => Promise<T>,
+): Promise<T> {
+  return withWorkspaceWrite(root, context, targets, run, true);
 }
 
 export function createWorkspaceTools(
@@ -722,7 +735,7 @@ export function createWorkspaceTools(
         }
         const file = resolvedWorkspacePath(resource!);
         const effectiveRoot = ctx.effectiveRoot;
-        return withWorkspaceWrite(effectiveRoot, context, [file], async () => {
+        return withFileWrite(effectiveRoot, context, [file], async () => {
           const currentResolved = phase2
             ? await resolveWritableFile(context.workingDirectory, supplied, target)
             : await workspacePath(context.workingDirectory, supplied, 'file', false, false, target);
@@ -813,7 +826,7 @@ export function createWorkspaceTools(
         const target = targetFor(context);
         const file = resolvedWorkspacePath(resource!);
         const effectiveRoot = sandboxRoot(context.workingDirectory, target);
-        return withWorkspaceWrite(effectiveRoot, context, [file], async () => {
+        return withFileWrite(effectiveRoot, context, [file], async () => {
           const byteLength = Buffer.byteLength(content, 'utf8');
           if (byteLength > maxFileBytes)
             return failure('FILE_TOO_LARGE', 'Content exceeds the 256 KiB file limit');
@@ -1278,7 +1291,7 @@ export function createWorkspaceTools(
             throw new RuntimeError('SANDBOX_READONLY', 'Write operation denied in read-only sandbox');
           }
           const targets = approvedTargets.map(resolvedWorkspacePath);
-          return withWorkspaceWrite(ctx.effectiveRoot, context, targets, async () => {
+          return withFileWrite(ctx.effectiveRoot, context, targets, async () => {
             const cwd = context.workingDirectory;
             const patches = parseTextPatch(input.input);
             const verifyTargets = async () => {

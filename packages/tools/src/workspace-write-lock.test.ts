@@ -11,13 +11,79 @@ import type {
   TurnId,
   WorkspaceId,
 } from '@saturn-universe/core';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createWorkspaceTools } from './index.js';
 
 const tempDirs: string[] = [];
+const fileLink = vi.hoisted(() => ({
+  beforeLink: undefined as ((target: string) => Promise<void>) | undefined,
+}));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...fs,
+    async link(source: string, target: string) {
+      await fileLink.beforeLink?.(target);
+      return fs.link(source, target);
+    },
+  };
+});
 
 afterEach(async () => {
+  fileLink.beforeLink = undefined;
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+it('holds every patch target during I/O and lets unrelated files be written', async () => {
+  const root = await makeTempDir('patch-lock-');
+  const tools = createWorkspaceTools(root, false, { patchTools: true, phase2: true });
+  const patch = tools.find(({ definition }) => definition.name === 'apply_patch')!;
+  const write = tools.find(({ definition }) => definition.name === 'write_file')!;
+  const invoke = async (tool: typeof patch, input: JsonValue, member: string) => {
+    const context = workerContext(root, member);
+    const resources = await tool.handler.resolveResources!(input, root, context);
+    return tool.handler.invoke(input, { ...context, resources });
+  };
+  let held = false;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  fileLink.beforeLink = async (target) => {
+    if (path.basename(target) !== 'held.txt') return;
+    held = true;
+    await gate;
+  };
+  const patching = invoke(
+    patch,
+    {
+      input:
+        '*** Begin Patch\n*** Add File: held.txt\n+first\n*** Add File: reserved.txt\n+second\n*** End Patch',
+    },
+    'patcher',
+  );
+  const writes: Promise<unknown>[] = [];
+  try {
+    await expect.poll(() => held).toBe(true);
+    const conflicting = invoke(write, { path: './reserved.txt', content: 'conflict' }, 'conflicting');
+    const independent = invoke(write, { path: 'independent.txt', content: 'independent' }, 'independent');
+    writes.push(conflicting, independent);
+    await expect
+      .poll(() => readFile(path.join(root, 'independent.txt'), 'utf8').catch(() => ''))
+      .toBe('independent');
+    await expect(readFile(path.join(root, 'reserved.txt'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    release();
+    await expect(patching).resolves.toMatchObject({ outcome: { status: 'success' } });
+    await expect(conflicting).resolves.toMatchObject({
+      outcome: { status: 'error', error: { code: 'FILE_READ_REQUIRED' } },
+    });
+    await expect(independent).resolves.toMatchObject({ outcome: { status: 'success' } });
+    await expect(readFile(path.join(root, 'reserved.txt'), 'utf8')).resolves.toBe('second\n');
+  } finally {
+    release();
+    await Promise.allSettled([patching, ...writes]);
+  }
 });
 
 async function makeTempDir(prefix: string): Promise<string> {

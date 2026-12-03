@@ -1,5 +1,7 @@
 import { expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import path from 'node:path';
 import type {
   AgentExecutionScope,
   AgentId,
@@ -20,10 +22,21 @@ import {
   createHistoryBuilder,
 } from '@saturn-universe/context';
 import { responsesCodecs } from '@saturn-universe/model';
-import { createToolExecutor, Registry } from '@saturn-universe/tools';
+import {
+  createTeamNotifyParentTool,
+  createToolExecutor,
+  createWorkspaceTools,
+  Registry,
+} from '@saturn-universe/tools';
+import type { ExecutorDependencies } from '@saturn-universe/tools';
 import { toolHarness } from './fixtures/tool-fixtures.js';
 import { config, hash } from './fixtures/event-fixtures.js';
-import { invocation } from './fixtures/responses-fixtures.js';
+import {
+  callItem,
+  inProcessModelFixture,
+  invocation,
+  nativeResponse,
+} from './fixtures/responses-fixtures.js';
 import { decodeStoredRuntimeEvent } from '../packages/storage/src/validation.js';
 
 const definition: ToolBinding['definition'] = {
@@ -42,6 +55,13 @@ const definition: ToolBinding['definition'] = {
 const quiet = { info() {}, error() {} };
 const calls = [{ name: definition.name, args: '{}' }];
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 function stopped(code = 'TIMEOUT'): ToolObservation {
   return {
     effect: 'applied',
@@ -364,152 +384,7 @@ it('runs serial_per_run tools concurrently across isolated agents while serializ
       calls: [{ name: binding.definition.name, args: '{}' }],
       logger: quiet,
     });
-    const workerAgentId = randomUUID() as AgentId;
-    const workerSessionId = randomUUID() as AgentSessionId;
-    const workerTurnId = randomUUID() as TurnId;
-    const workerInputMsgId = randomUUID() as MessageId;
-    const workerAssistantMsgId = randomUUID() as MessageId;
-    const route2: AgentExecutionScope = {
-      ...f.route,
-      agentId: workerAgentId,
-      agentSessionId: workerSessionId,
-    };
-    const nowIso = f.clock.now();
-    await f.journal.append(`worker2:${workerSessionId}`, [
-      f.journal.event(
-        'agent.created',
-        { kind: 'workspace', workspaceId: f.route.workspaceId },
-        {
-          agent: {
-            id: workerAgentId,
-            workspaceId: f.route.workspaceId,
-            role: 'worker',
-            defaultScope: 'run',
-            modeRef: config.modeRef,
-            createdAt: nowIso,
-          },
-        },
-      ),
-      f.journal.event('agent_session.created', route2, {
-        agentSession: {
-          id: workerSessionId,
-          workspaceId: f.route.workspaceId,
-          agentId: workerAgentId,
-          owner: { scope: 'run', sessionId: f.route.sessionId, runId: f.task.runId },
-          status: 'open',
-          createdAt: nowIso,
-        },
-      }),
-      f.journal.event('run.agent.attached', f.runScope, {
-        membership: {
-          runId: f.task.runId,
-          agentId: workerAgentId,
-          agentSessionId: workerSessionId,
-          role: 'worker',
-          config,
-        },
-      }),
-      f.journal.event('turn.queued', route2, {
-        turnId: workerTurnId,
-        inputMessageId: workerInputMsgId,
-        ordinal: 1,
-      }),
-      f.journal.event('message.user.added', route2, {
-        message: {
-          id: workerInputMsgId,
-          agentSessionId: workerSessionId,
-          runId: f.task.runId,
-          turnId: workerTurnId,
-          role: 'user',
-          content: [{ type: 'text', text: 'Run worker tool' }],
-        },
-      }),
-      f.journal.event('turn.started', route2, { turnId: workerTurnId, startedAt: nowIso }),
-    ]);
-    const composer2 = createContextComposer({
-      reader: f.store.contextReader,
-      describe: f.model.gateway,
-      hash,
-      builder: createHistoryBuilder({
-        hash,
-        codecs: responsesCodecs,
-        counter: {
-          async estimate() {
-            return { inputTokens: 20, accuracy: 'conservative_estimate' };
-          },
-        },
-      }),
-      providers: createBuiltinProviders(await f.registry.specs(config)),
-      desiredOutputTokens: 100,
-    });
-    const assembly2 = await composer2.assemble({
-      ...route2,
-      turnId: workerTurnId,
-      config,
-      signal: new AbortController().signal,
-    });
-    const request2: ModelRequest = {
-      ...f.model.request,
-      id: randomUUID() as ModelRequest['id'],
-      callGroupId: randomUUID(),
-      runId: f.task.runId,
-      turnId: workerTurnId,
-      agentSessionId: workerSessionId,
-      binding: assembly2.binding,
-      messages: assembly2.messages,
-      responses: assembly2.responses,
-      tools: assembly2.tools,
-      context: {
-        surfaceSeq: assembly2.surfaceSeq,
-        selectedMessageIds: assembly2.selectedMessageIds,
-        assemblyHash: assembly2.assemblyHash,
-        providerVersions: assembly2.providerVersions,
-      },
-    };
-    const stepId2 = randomUUID() as StepId;
-    await f.journal.append(
-      `worker2-model-start:${workerSessionId}`,
-      (ordinal) => [
-        f.journal.event('step.started', route2, {
-          step: { id: stepId2, turnId: workerTurnId, ordinal, kind: 'model', status: 'running' },
-        }),
-        f.journal.event('model.requested', route2, { stepId: stepId2, request: slimModelRequest(request2) }),
-      ],
-      workerTurnId,
-    );
-    const response2 = await f.model.gateway.execute(request2, invocation());
-    const workerCall: ToolCall = {
-      id: randomUUID() as ToolCall['id'],
-      assistantMessageId: workerAssistantMsgId,
-      providerCallId: response2.toolCalls[0]?.providerCallId ?? 'call_worker2',
-      callIndex: 0,
-      toolName: binding.definition.name,
-      toolVersion: binding.definition.version,
-      arguments: { kind: 'json', value: {} },
-    };
-    await f.journal.append(`worker2-model-resp:${workerSessionId}`, [
-      f.journal.event('model.responded', route2, { stepId: stepId2, response: response2 }),
-      f.journal.event('message.assistant.added', route2, {
-        requestId: request2.id,
-        message: {
-          id: workerAssistantMsgId,
-          agentSessionId: workerSessionId,
-          runId: f.task.runId,
-          turnId: workerTurnId,
-          role: 'assistant',
-          content: response2.content,
-          toolCalls: [workerCall],
-        },
-      }),
-      f.journal.event('tool.call.requested', route2, {
-        turnId: workerTurnId,
-        call: workerCall,
-        executionKey: `saturn:${f.route.workspaceId}:${workerCall.id}`,
-        policyVersion: config.policyVersion,
-        definition: binding.definition,
-      }),
-      f.journal.event('step.completed', route2, { stepId: stepId2 }),
-    ]);
+    const worker = await attachToolWorker(f, [{ name: binding.definition.name, args: {} }]);
     const waitingCalls: string[] = [];
     const customExecutor = createToolExecutor({
       logger: quiet,
@@ -521,7 +396,7 @@ it('runs serial_per_run tools concurrently across isolated agents while serializ
           const base = await f.environment.load(runId, agentSessionId);
           return {
             ...base,
-            ...(agentSessionId === workerSessionId ? { route: route2 } : {}),
+            ...(agentSessionId === worker.route.agentSessionId ? { route: worker.route } : {}),
             config: {
               ...base.config,
               team: {
@@ -548,11 +423,7 @@ it('runs serial_per_run tools concurrently across isolated agents while serializ
       };
       // Simulate second worker session on the same run hitting the executor concurrently.
       const batchInput2: ToolBatchInput = {
-        runId: f.task.runId,
-        turnId: workerTurnId,
-        agentSessionId: workerSessionId,
-        assistantMessageId: workerAssistantMsgId,
-        signal: f.input.signal,
+        ...worker.input,
         onToolWaiting: (name) => waitingCalls.push(name),
       };
       const res = await Promise.all([
@@ -573,3 +444,415 @@ it('runs serial_per_run tools concurrently across isolated agents while serializ
   expect(maxConcurrentByMode.shared).toBe(1);
   expect(sharedWaiting.length).toBeGreaterThanOrEqual(1);
 });
+
+async function attachToolWorker(
+  f: Awaited<ReturnType<typeof toolHarness>>,
+  calls: readonly { name: string; version?: string; args: object }[],
+) {
+  const workerAgentId = randomUUID() as AgentId;
+  const workerSessionId = randomUUID() as AgentSessionId;
+  const workerTurnId = randomUUID() as TurnId;
+  const workerInputMsgId = randomUUID() as MessageId;
+  const workerAssistantMsgId = randomUUID() as MessageId;
+  const route2: AgentExecutionScope = {
+    ...f.route,
+    agentId: workerAgentId,
+    agentSessionId: workerSessionId,
+  };
+  const nowIso = f.clock.now();
+  await f.journal.append(`worker2:${workerSessionId}`, [
+    f.journal.event(
+      'agent.created',
+      { kind: 'workspace', workspaceId: f.route.workspaceId },
+      {
+        agent: {
+          id: workerAgentId,
+          workspaceId: f.route.workspaceId,
+          role: 'worker',
+          defaultScope: 'run',
+          modeRef: config.modeRef,
+          createdAt: nowIso,
+        },
+      },
+    ),
+    f.journal.event('agent_session.created', route2, {
+      agentSession: {
+        id: workerSessionId,
+        workspaceId: f.route.workspaceId,
+        agentId: workerAgentId,
+        owner: { scope: 'run', sessionId: f.route.sessionId, runId: f.task.runId },
+        status: 'open',
+        createdAt: nowIso,
+      },
+    }),
+    f.journal.event('run.agent.attached', f.runScope, {
+      membership: {
+        runId: f.task.runId,
+        agentId: workerAgentId,
+        agentSessionId: workerSessionId,
+        role: 'worker',
+        config,
+      },
+    }),
+    f.journal.event('turn.queued', route2, {
+      turnId: workerTurnId,
+      inputMessageId: workerInputMsgId,
+      ordinal: 1,
+    }),
+    f.journal.event('message.user.added', route2, {
+      message: {
+        id: workerInputMsgId,
+        agentSessionId: workerSessionId,
+        runId: f.task.runId,
+        turnId: workerTurnId,
+        role: 'user',
+        content: [{ type: 'text', text: 'Run worker tool' }],
+      },
+    }),
+    f.journal.event('turn.started', route2, { turnId: workerTurnId, startedAt: nowIso }),
+  ]);
+  const composer2 = createContextComposer({
+    reader: f.store.contextReader,
+    describe: f.model.gateway,
+    hash,
+    builder: createHistoryBuilder({
+      hash,
+      codecs: responsesCodecs,
+      counter: {
+        async estimate() {
+          return { inputTokens: 20, accuracy: 'conservative_estimate' };
+        },
+      },
+    }),
+    providers: createBuiltinProviders(await f.registry.specs(config)),
+    desiredOutputTokens: 100,
+  });
+  const assembly2 = await composer2.assemble({
+    ...route2,
+    turnId: workerTurnId,
+    config,
+    signal: new AbortController().signal,
+  });
+  const request2: ModelRequest = {
+    ...f.model.request,
+    id: randomUUID() as ModelRequest['id'],
+    callGroupId: randomUUID(),
+    runId: f.task.runId,
+    turnId: workerTurnId,
+    agentSessionId: workerSessionId,
+    binding: assembly2.binding,
+    messages: assembly2.messages,
+    responses: assembly2.responses,
+    tools: assembly2.tools,
+    context: {
+      surfaceSeq: assembly2.surfaceSeq,
+      selectedMessageIds: assembly2.selectedMessageIds,
+      assemblyHash: assembly2.assemblyHash,
+      providerVersions: assembly2.providerVersions,
+    },
+  };
+  const stepId2 = randomUUID() as StepId;
+  await f.journal.append(
+    `worker2-model-start:${workerSessionId}`,
+    (ordinal) => [
+      f.journal.event('step.started', route2, {
+        step: { id: stepId2, turnId: workerTurnId, ordinal, kind: 'model', status: 'running' },
+      }),
+      f.journal.event('model.requested', route2, { stepId: stepId2, request: slimModelRequest(request2) }),
+    ],
+    workerTurnId,
+  );
+  const model = await inProcessModelFixture(
+    nativeResponse(
+      calls.map(({ name, args }, index) => callItem(name, JSON.stringify(args), `call_worker_${index}`)),
+    ),
+  );
+  const response2 = await model.gateway.execute(request2, invocation());
+  const workerCalls = response2.toolCalls.map(
+    (modelCall, callIndex): ToolCall => ({
+      id: randomUUID() as ToolCall['id'],
+      assistantMessageId: workerAssistantMsgId,
+      providerCallId: modelCall.providerCallId,
+      callIndex,
+      toolName: modelCall.toolName,
+      toolVersion: calls[callIndex]!.version ?? '1',
+      arguments: modelCall.arguments,
+    }),
+  );
+  const definitions = (await f.registry.snapshot(config)).definitions;
+  await f.journal.append(`worker2-model-resp:${workerSessionId}`, [
+    f.journal.event('model.responded', route2, { stepId: stepId2, response: response2 }),
+    f.journal.event('message.assistant.added', route2, {
+      requestId: request2.id,
+      message: {
+        id: workerAssistantMsgId,
+        agentSessionId: workerSessionId,
+        runId: f.task.runId,
+        turnId: workerTurnId,
+        role: 'assistant',
+        content: response2.content,
+        toolCalls: workerCalls,
+      },
+    }),
+    ...workerCalls.map((call) =>
+      f.journal.event('tool.call.requested', route2, {
+        turnId: workerTurnId,
+        call,
+        executionKey: `saturn:${f.route.workspaceId}:${call.id}`,
+        policyVersion: config.policyVersion,
+        definition: definitions.find(
+          (definition) => definition.name === call.toolName && definition.version === call.toolVersion,
+        )!,
+      }),
+    ),
+    f.journal.event('step.completed', route2, { stepId: stepId2 }),
+  ]);
+  const input: ToolBatchInput = {
+    ...f.input,
+    agentSessionId: workerSessionId,
+    turnId: workerTurnId,
+    assistantMessageId: workerAssistantMsgId,
+  };
+  return { route: route2, input, calls: workerCalls };
+}
+
+it('runs 20 workers across independent tool scopes without reporting queued tools', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/concurrent-writes-'));
+  const release = deferred();
+  const entered: string[] = [];
+  const waiting: string[] = [];
+  const reports: string[] = [];
+  const write = createWorkspaceTools(root, false, { phase2: true }).find(
+    ({ definition }) => definition.name === 'write_file',
+  )!;
+  const notify = createTeamNotifyParentTool({
+    resolveCaller: async ({ agentSessionId }) => ({ memberId: agentSessionId, parentId: 'main', depth: 1 }),
+    notifyParent: async ({ text }) => {
+      reports.push(text);
+    },
+  });
+  const probe = (tool: ToolBinding): ToolBinding => ({
+    definition: { ...tool.definition, timeoutMs: 15000 },
+    handler: {
+      ...tool.handler,
+      async invoke(args, ctx) {
+        entered.push(tool.definition.name);
+        await release.promise;
+        return tool.handler.invoke(args, ctx);
+      },
+    },
+  });
+  const success: ToolObservation = { effect: 'none', outcome: { status: 'success', content: [] } };
+  const plugin: ToolBinding = {
+    definition: { ...definition, name: 'plugin_probe', source: { kind: 'plugin', sourceId: 'test-plugin' } },
+    handler: { invoke: async () => success },
+  };
+  const read: ToolBinding = {
+    definition: { ...definition, name: 'parallel_probe', concurrency: 'parallel', effects: 'read' },
+    handler: { invoke: async () => success },
+  };
+  const f = await toolHarness({
+    bindings: [plugin, read, write, notify].map(probe),
+    calls: [{ name: read.definition.name, args: '{}' }],
+    config: { ...config, limits: { ...config.limits, maxModelAttempts: 32 } },
+    logger: quiet,
+  });
+  const workers: Awaited<ReturnType<typeof attachToolWorker>>[] = [];
+  const assignments = new Map<AgentSessionId, string>();
+  let batches: Promise<unknown> = Promise.resolve();
+  try {
+    for (let i = 0; i < 5; i++) {
+      const isolated = await attachToolWorker(f, [{ name: plugin.definition.name, args: {} }]);
+      assignments.set(isolated.input.agentSessionId, path.join(root, `subpath-${i}`));
+      workers.push(
+        isolated,
+        await attachToolWorker(f, [{ name: read.definition.name, args: {} }]),
+        await attachToolWorker(f, [
+          {
+            name: 'write_file',
+            version: write.definition.version,
+            args: { path: `file-${i}.txt`, content: `from ${i}` },
+          },
+        ]),
+        await attachToolWorker(f, [{ name: notify.definition.name, args: { message: `report ${i}` } }]),
+      );
+    }
+    const executor = concurrentExecutor(f, root, workers, async ({ route }) => {
+      const directory = assignments.get(route.agentSessionId);
+      return directory
+        ? { key: `${route.runId}:subpath:${directory}`, workspaceWriteDirectory: directory }
+        : undefined;
+    });
+    batches = Promise.all(
+      workers.map(({ input }) =>
+        executor.executeBatch({
+          ...input,
+          onToolWaiting: (name) => waiting.push(name),
+        }),
+      ),
+    );
+    await expect.poll(() => entered.length, { timeout: 6000 }).toBe(workers.length);
+    expect(waiting).toEqual([]);
+    release.resolve();
+    await batches;
+    for (const { calls } of workers)
+      await expect(f.store.toolReader.read(calls[0]!.id)).resolves.toMatchObject({
+        result: { outcome: { status: 'success' } },
+      });
+    expect(reports.sort()).toEqual(Array.from({ length: 5 }, (_, i) => `report ${i}`));
+    for (let i = 0; i < 5; i++)
+      await expect(readFile(path.join(root, `file-${i}.txt`), 'utf8')).resolves.toBe(`from ${i}`);
+  } finally {
+    release.resolve();
+    await batches.catch(() => {});
+    await f.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 25000);
+
+it('queues aliases of the same target before invocation and preserves the first write', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/same-write-'));
+  const write = createWorkspaceTools(root, false, { phase2: true }).find(
+    ({ definition }) => definition.name === 'write_file',
+  )!;
+  const release = deferred();
+  const waiting: string[] = [];
+  const entered: unknown[] = [];
+  const f = await toolHarness({
+    bindings: [
+      {
+        definition: write.definition,
+        handler: {
+          ...write.handler,
+          async invoke(args, ctx) {
+            entered.push(args);
+            await release.promise;
+            return write.handler.invoke(args, ctx);
+          },
+        },
+      },
+    ],
+    calls: [{ name: 'write_file', args: '{"path":"shared.txt","content":"first"}' }],
+    logger: quiet,
+  });
+  const batches: Promise<unknown>[] = [];
+  try {
+    const first = await attachToolWorker(f, [
+      {
+        name: 'write_file',
+        version: write.definition.version,
+        args: { path: 'shared.txt', content: 'first' },
+      },
+    ]);
+    const worker = await attachToolWorker(f, [
+      {
+        name: 'write_file',
+        version: write.definition.version,
+        args: { path: './shared.txt', content: 'second' },
+      },
+    ]);
+    const executor = concurrentExecutor(f, root, [first, worker]);
+    batches.push(executor.executeBatch(first.input));
+    await expect.poll(() => entered.length).toBe(1);
+    batches.push(executor.executeBatch({ ...worker.input, onToolWaiting: (name) => waiting.push(name) }));
+    await expect.poll(() => waiting).toEqual(['write_file']);
+    expect(entered).toEqual([{ path: 'shared.txt', content: 'first' }]);
+    expect((await f.store.toolReader.read(worker.calls[0]!.id)).attempts).toEqual([]);
+    release.resolve();
+    await Promise.all(batches);
+    expect(entered).toEqual([
+      { path: 'shared.txt', content: 'first' },
+      { path: './shared.txt', content: 'second' },
+    ]);
+    await expect(f.store.toolReader.read(worker.calls[0]!.id)).resolves.toMatchObject({
+      result: { outcome: { status: 'error', error: { code: 'FILE_READ_REQUIRED' } } },
+    });
+    await expect(readFile(path.join(root, 'shared.txt'), 'utf8')).resolves.toBe('first');
+  } finally {
+    release.resolve();
+    await Promise.allSettled(batches);
+    await f.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('serializes spawn_team independently of tools in the same run', async () => {
+  const releaseSpawn = deferred();
+  let spawnCount = 0;
+  const waiting: string[] = [];
+  const success: ToolObservation = { effect: 'none', outcome: { status: 'success', content: [] } };
+  const spawn: ToolBinding = {
+    definition: { ...definition, name: 'spawn_team', timeoutMs: 10000 },
+    handler: {
+      async invoke() {
+        spawnCount++;
+        await releaseSpawn.promise;
+        return success;
+      },
+    },
+  };
+  const workerTool: ToolBinding = {
+    definition: { ...definition, name: 'worker_tool' },
+    handler: { invoke: async () => success },
+  };
+  const f = await toolHarness({
+    bindings: [spawn, workerTool],
+    calls: [{ name: spawn.definition.name, args: '{}' }],
+    logger: quiet,
+  });
+  const batches: Promise<unknown>[] = [];
+  try {
+    const second = await attachToolWorker(f, [{ name: spawn.definition.name, args: {} }]);
+    const worker = await attachToolWorker(f, [{ name: workerTool.definition.name, args: {} }]);
+    const executor = concurrentExecutor(f, f.root, [second, worker], async ({ route }) => ({
+      key: route.agentSessionId,
+    }));
+    batches.push(executor.executeBatch(f.input));
+    await expect.poll(() => spawnCount).toBe(1);
+    batches.push(executor.executeBatch({ ...second.input, onToolWaiting: (name) => waiting.push(name) }));
+    await expect.poll(() => waiting).toEqual(['spawn_team']);
+    await expect(executor.executeBatch(worker.input)).resolves.toMatchObject({ status: 'settled' });
+    expect(spawnCount).toBe(1);
+    releaseSpawn.resolve();
+    await Promise.all(batches);
+    expect(spawnCount).toBe(2);
+  } finally {
+    releaseSpawn.resolve();
+    await Promise.allSettled(batches);
+    await f.close();
+  }
+});
+
+function concurrentExecutor(
+  f: Awaited<ReturnType<typeof toolHarness>>,
+  workingDirectory: string,
+  workers: readonly Awaited<ReturnType<typeof attachToolWorker>>[],
+  toolPermitScope?: ExecutorDependencies['toolPermitScope'],
+) {
+  const routes = new Map(workers.map(({ route }) => [route.agentSessionId, route]));
+  return createToolExecutor({
+    logger: quiet,
+    registry: f.registry,
+    reader: f.store.toolReader,
+    state: f.store.stateReader,
+    environment: {
+      async load(runId, agentSessionId) {
+        const base = await f.environment.load(runId, agentSessionId);
+        return {
+          ...base,
+          route: (agentSessionId && routes.get(agentSessionId)) || base.route,
+          config: { ...base.config, team: { concurrency: workers.length, members: [] } },
+          workingDirectory,
+        };
+      },
+    },
+    journal: f.journal,
+    policy: { evaluate: async () => ({ decision: 'allow' }) },
+    ...(toolPermitScope ? { toolPermitScope } : {}),
+    clock: f.clock,
+    hash,
+    id: randomUUID,
+    instanceId: 'test-instance',
+    epoch: f.store.epoch,
+  });
+}

@@ -7,7 +7,7 @@ import { renderConversationEvent, renderReplHelp, renderSaturnLogo, renderShortc
 import { handleSlashCommand, SLASH_COMMAND_HINTS } from './slash-commands.js';
 import type { ReplHooks, ReplState } from './slash-commands.js';
 import { createOrbitalTui, renderOrbitalFrame } from './tui.js';
-import type { OrbitalViewModel } from './tui.js';
+import type { OrbitalEntry, OrbitalViewModel } from './tui.js';
 import { formatDuration, spinnerFrameMs } from './duration.js';
 import { createTerminalInput } from './terminal-input.js';
 import { copySelection, selectRows } from './terminal-selection.js';
@@ -136,6 +136,97 @@ it.each([false, true])('keeps one prompt when history arrives before rekeying: %
     output.mockRestore();
     resume.mockRestore();
     pause.mockRestore();
+  }
+});
+
+it('reuses unchanged transcript rows and matches a fresh layout across edits and view changes', () => {
+  const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const wrap = vi.spyOn(terminalText, 'wrapTextByWidth');
+  const initial = model();
+  const tui = createOrbitalTui({ hints: [], initialModel: initial });
+  const compare = (entries: OrbitalEntry[], changes: Partial<OrbitalViewModel> = {}) => {
+    tui.renderNow();
+    const actual = String(output.mock.calls.at(-1)?.[0]);
+    const expected = renderOrbitalFrame(
+      { ...initial, entries, ...changes },
+      process.stdout.columns ?? 100,
+      process.stdout.rows ?? 30,
+    );
+    expect(actual).toContain(expected.lines.map((line, i) => `\x1b[${i + 1};1H${line}`).join(''));
+  };
+  const first: OrbitalEntry = { kind: 'user', text: '固定历史📅' };
+  const activity: OrbitalEntry = { kind: 'tool', text: 'Read', activity: 'read_file' };
+  const invisible: OrbitalEntry = { kind: 'ledger', text: '', detail: 'details' };
+  const note: OrbitalEntry = { kind: 'system', text: 'Updated' };
+  try {
+    tui.enter();
+    tui.showHistoryPreview([first]);
+    tui.renderNow();
+    expect(String(output.mock.calls.at(-1)?.[0])).toContain(first.text);
+    tui.prependHistory([{ ...first, key: 'first' }]);
+    tui.setEntry(activity, 'one');
+    tui.setEntry(invisible, 'hidden');
+    compare([first, activity, invisible]);
+    wrap.mockClear();
+    tui.updateTelemetry({ turnCount: 1 });
+    tui.renderNow();
+    tui.setEntry(activity, 'two');
+    tui.renderNow();
+    expect(wrap.mock.calls.some(([text]) => text === first.text)).toBe(false);
+    compare([first, activity, invisible, activity], { turnCount: 1 });
+    tui.setEntry(note, 'hidden');
+    compare([first, activity, note, activity], { turnCount: 1 });
+    tui.removeEntry('hidden');
+    compare([first, activity, activity], { turnCount: 1 });
+    tui.setEntry(note, 'middle', 'two');
+    process.stdin.emit('data', '\x14');
+    compare([first, activity, note, activity], { turnCount: 1, showDetails: true });
+    tui.updateTelemetry({ showSidebar: true, color: true });
+    compare([first, activity, note, activity], {
+      turnCount: 1,
+      showDetails: true,
+      showSidebar: true,
+      color: true,
+    });
+    tui.clearEntries();
+    compare([], { turnCount: 1, showDetails: true, showSidebar: true, color: true });
+  } finally {
+    tui.leave();
+    wrap.mockRestore();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
+it('refreshes the streaming thinking header while retaining earlier history rows', () => {
+  vi.useFakeTimers();
+  const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const wrap = vi.spyOn(terminalText, 'wrapTextByWidth');
+  const tui = createOrbitalTui({ hints: [], initialModel: model({ activeRun: true }) });
+  try {
+    tui.setEntry({ kind: 'user', text: 'Earlier message' });
+    tui.setEntry({ kind: 'thinking', streaming: true, text: 'In progress' }, 'thought');
+    tui.enter();
+    expect(String(output.mock.calls.at(-1)?.[0])).toContain('⠋ Thinking…');
+    wrap.mockClear();
+    vi.advanceTimersByTime(spinnerFrameMs);
+    expect(String(output.mock.calls.at(-1)?.[0])).toContain('⠙ Thinking…');
+    expect(wrap.mock.calls.some(([text]) => text === 'Earlier message')).toBe(false);
+    tui.setEntry({ kind: 'thinking', text: 'Finished' }, 'thought');
+    vi.advanceTimersByTime(spinnerFrameMs);
+    expect(String(output.mock.calls.at(-1)?.[0])).toContain('✦ Thinking');
+  } finally {
+    tui.leave();
+    wrap.mockRestore();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+    vi.useRealTimers();
   }
 });
 
