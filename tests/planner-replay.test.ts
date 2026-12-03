@@ -421,7 +421,7 @@ it.each([
           ]),
         });
         if (joined.includes('Pivot protocol')) {
-          usedLinearFallback = joined.includes('Your previous response settled for a partial result');
+          usedLinearFallback = joined.includes('Your previous response reported a partial result');
           return respond('Completed after the linear verification reminder.', 'linear-completed');
         }
         if (hasOutput('continued-probe'))
