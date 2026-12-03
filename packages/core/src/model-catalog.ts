@@ -171,6 +171,10 @@ export interface ProviderPreset {
 
 export const openCodeClientHeaders = { 'x-opencode-client': 'saturn' } as const;
 
+export function isOpenCodeGoEndpoint(url: URL): boolean {
+  return url.origin === 'https://opencode.ai' && /^\/(?:inference|zen)\/go(?:\/|$)/.test(url.pathname);
+}
+
 export const providerPresets: readonly ProviderPreset[] = (
   [
     {
