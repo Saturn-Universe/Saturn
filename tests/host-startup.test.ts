@@ -55,7 +55,7 @@ vi.mock('@saturn-universe/storage', () => ({
   }),
 }));
 vi.mock('../apps/runtime-host/src/ownership.js', () => ({
-  acquireOwnership: async () => ({ lost: startup.ownership, release: startup.release }),
+  acquireOwnership: async () => ({ lost: startup.ownership, isHeld: () => true, release: startup.release }),
 }));
 vi.mock('../apps/runtime-host/src/composition.js', () => ({
   composeRuntime: async () => ({

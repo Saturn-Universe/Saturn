@@ -94,17 +94,25 @@ async function main(): Promise<void> {
     let closing = false;
     let accepting = false;
     const servers: ReturnType<typeof createServer>[] = [];
+    function stopListening() {
+      for (const server of servers) {
+        // Closing a Unix listener can unlink its pathname. An owner that just
+        // acquired the lock may already have bound that pathname again.
+        if (process.platform === 'win32' || ownership.isHeld()) server.close();
+        else server.unref();
+      }
+    }
     async function listen(address: string, gateway: boolean) {
       const server = createServer((socket) => {
+        if (closing) {
+          socket.end();
+          return;
+        }
         if (!accepting) {
           // The Windows ACL helper opens a handle during startup. No command is accepted yet.
           socket.on('error', () => {});
           socket.setTimeout(5000, () => socket.destroy());
           socket.resume();
-          return;
-        }
-        if (closing) {
-          socket.end();
           return;
         }
         sockets.add(socket);
@@ -143,17 +151,21 @@ async function main(): Promise<void> {
         try {
           server.listen(address, () => {
             server.off('error', reject);
-            if (process.platform !== 'win32') {
-              const { dev, ino } = lstatSync(address, { bigint: true });
-              ownedSockets.set(address, { dev, ino });
+            servers.push(server);
+            try {
+              if (process.platform !== 'win32') {
+                const { dev, ino } = lstatSync(address, { bigint: true });
+                ownedSockets.set(address, { dev, ino });
+              }
+              resolve();
+            } catch (error) {
+              reject(error);
             }
-            resolve();
           });
         } finally {
           if (previous !== undefined) process.umask(previous);
         }
       });
-      servers.push(server);
       await grantGatewayAccess(address, gateway ? args.gatewayIdentity : undefined);
     }
     try {
@@ -161,7 +173,7 @@ async function main(): Promise<void> {
       await listen(resolveHostEndpoint(root, { gateway: true }).endpoint, true);
       accepting = true;
     } catch (error) {
-      for (const server of servers) server.close();
+      stopListening();
       for (const socket of sockets) socket.destroy();
       throw error;
     }
@@ -183,7 +195,7 @@ async function main(): Promise<void> {
       if (closing) return;
       closing = true;
       unsubscribeCursor();
-      for (const server of servers) server.close();
+      stopListening();
       await commands.close();
       await Promise.all([...writers.values()].map((writer) => writer.drain()));
       for (const socket of sockets) socket.end();
