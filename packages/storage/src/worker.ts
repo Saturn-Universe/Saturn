@@ -130,8 +130,8 @@ port.on('message', ({ id, method, args }: SqliteWorkerRequest) => {
 const commands = {
   ...createProjectionReaders(db, () => ({ state, generation })),
   open,
-  commit: (request: CommitRequest) => commit(decodeCommit(request)),
-  appendJournal: (request: JournalAppendRequest) => commit(request),
+  commit: (request: CommitRequest) => commit({ direct: decodeCommit(request) }),
+  appendJournal: (request: JournalAppendRequest) => commit({ journal: request }),
   head,
   readStream(stream: StreamRef, after: number, limit: number) {
     return db
@@ -436,7 +436,9 @@ function journalStatement(sql: string): Statement {
 
 const causalIndex = new CausalIndex(journalStatement);
 
-function commit(input: CommitRequest | JournalAppendRequest): CommitReceipt {
+function commit(source: { direct: CommitRequest } | { journal: JournalAppendRequest }): CommitReceipt {
+  const journal = 'journal' in source;
+  const input = journal ? source.journal : source.direct;
   let next = state;
   let nextCheckpoint = checkpoint;
   const payloads = createProjectionPayloadWriter(db);
@@ -451,10 +453,9 @@ function commit(input: CommitRequest | JournalAppendRequest): CommitReceipt {
           throw new RuntimeError('IDEMPOTENCY_CONFLICT', 'command ID already has another hash');
         return receipt(input.commandId, true);
       }
-      const journal = !('expected' in input);
       let intents = input.events;
-      if (journal && input.turnId !== undefined) {
-        const turnId = input.turnId;
+      if (journal && source.journal.turnId !== undefined) {
+        const turnId = source.journal.turnId;
         let ordinal = nextStepOrdinal(turnId);
         intents = intents.map((event) => {
           if (event.type !== 'step.started') return event;
@@ -477,13 +478,14 @@ function commit(input: CommitRequest | JournalAppendRequest): CommitReceipt {
       // A journal append takes its snapshot under the same immediate write transaction.
       // This includes the Run stream for every AgentSession event that carries a Run ID.
       const expected = (
-        journal ? readStreamHeads([...streamsRequiredForCommit(intents).values()]) : [...input.expected]
+        journal
+          ? readStreamHeads([...streamsRequiredForCommit(intents).values()])
+          : [...source.direct.expected]
       ).sort((a, b) => streamKey(a.stream).localeCompare(streamKey(b.stream)));
-      if (!journal)
-        for (const item of expected) {
-          if (readStreamHead(item.stream) !== item.lastSeq)
-            throw new RuntimeError('VERSION_CONFLICT', 'stream version changed');
-        }
+      for (const item of expected) {
+        const current = journal ? (state.streams[streamKey(item.stream)] ?? 0) : readStreamHead(item.stream);
+        if (current !== item.lastSeq) throw new RuntimeError('VERSION_CONFLICT', 'stream version changed');
+      }
       const events: RuntimeEvent[] = [];
       const seqs = new Map(expected.map(({ stream, lastSeq }) => [streamKey(stream), lastSeq]));
       const recordedAt = new Date().toISOString();
@@ -496,17 +498,17 @@ function commit(input: CommitRequest | JournalAppendRequest): CommitReceipt {
       );
       if (allocated > position) position = allocated;
       const causal = journal ? causalIndex.resolve(intents, input.commandId, position) : undefined;
-      const request = causal
+      const request = journal
         ? decodeCommit({
             commandId: input.commandId,
             commandHash: input.commandHash,
             hostEpoch: input.hostEpoch,
             actor: input.actor,
             expected,
-            correlationId: causal.correlationId,
-            events: causal.events,
+            correlationId: causal!.correlationId,
+            events: causal!.events,
           })
-        : (input as CommitRequest);
+        : source.direct;
       const eventIds = new Set<EventId>();
       for (const [index, intent] of request.events.entries()) {
         if (position === MAX_EVENT_POSITION)

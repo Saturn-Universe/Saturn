@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { eventPositionCodec } from '@saturn-universe/core';
-import type { EventIntent, RuntimeEvent } from '@saturn-universe/core';
+import type { CommandId, EventIntent, RunId, RuntimeEvent } from '@saturn-universe/core';
 import { Sqlite } from './driver.js';
 import { CausalIndex, causalIndexMigration } from './journal-causality.js';
 
@@ -21,10 +21,22 @@ it('chooses the latest eligible position within each type priority, including pr
       }) as EventIntent;
     const record = (position: number, intent: EventIntent) => {
       insert.run(position, intent.id, intent.type, 'run', intent.id);
-      index.record({
+      return index.record({
         ...intent,
+        envelopeVersion: 1,
+        stream: { kind: 'run', id: 'run' as RunId },
+        streamSeq: position,
         position: eventPositionCodec.fromDatabase(BigInt(position)),
-        metadata: { correlationId: intent.id },
+        recordedAt: '2026-01-01T00:00:00.000Z',
+        metadata: {
+          actor: { kind: 'runtime', id: 'test' },
+          causationId: null,
+          correlationId: intent.id,
+          commandId: 'cmd' as CommandId,
+          commandHash: 'a'.repeat(64),
+          commandEventIndex: 0,
+          commandEventCount: 1,
+        },
       } as RuntimeEvent);
     };
     const failed = (id: string) => event('tool.call.failed', id, { toolCallId: 'call', attemptId: id });
@@ -52,6 +64,9 @@ it('chooses the latest eligible position within each type priority, including pr
         { causationId: 'attempt-completed' },
       ],
     });
+    const next = record(4, failed('committed-retry'))!;
+    index.publish([next]);
+    expect(index.resolve([starting], 'command', 4n).events[0]?.causationId).toBe('committed-retry');
   } finally {
     db.close();
   }
