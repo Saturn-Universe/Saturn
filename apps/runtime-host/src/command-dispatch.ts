@@ -3,13 +3,13 @@ import type { HostCommand, HostProtocolRequest, JsonValue } from '@saturn-univer
 import type { HostCommandResults, HostStatusSnapshot, ProtocolReply } from '@saturn-universe/protocol';
 import { CommandQueue } from './ipc.js';
 
-type Lane = 'reads' | 'mutations' | 'sideQuestions';
+type Lane = 'reads' | 'progress' | 'mutations' | 'sideQuestions';
 type QueuedCommand = Exclude<HostCommand['type'], 'host.status' | 'host.shutdown'>;
 
 const commandLanes = {
   'context.query': 'reads',
   'run.model': 'reads',
-  'run.progress': 'reads',
+  'run.progress': 'progress',
   'run.query': 'reads',
   'run.timeline': 'reads',
   'session.export': 'reads',
@@ -48,6 +48,7 @@ export function createCommandDispatch({
 }) {
   const queues = {
     reads: new CommandQueue(),
+    progress: new CommandQueue(),
     mutations: new CommandQueue(),
     sideQuestions: new CommandQueue(),
   } satisfies Record<Lane, CommandQueue>;
