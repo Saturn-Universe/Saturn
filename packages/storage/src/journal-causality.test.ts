@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import { eventPositionCodec } from '@saturn-universe/core';
 import type { EventIntent, RuntimeEvent } from '@saturn-universe/core';
 import { Sqlite } from './driver.js';
 import { CausalIndex, causalIndexMigration } from './journal-causality.js';
@@ -22,7 +23,7 @@ it('chooses the latest eligible position within each type priority, including pr
       insert.run(position, intent.id, intent.type, 'run', intent.id);
       index.record({
         ...intent,
-        position: String(position),
+        position: eventPositionCodec.fromDatabase(BigInt(position)),
         metadata: { correlationId: intent.id },
       } as RuntimeEvent);
     };
