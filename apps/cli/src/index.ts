@@ -46,6 +46,15 @@ async function main(): Promise<void> {
     output({ ok: true, result: { help } });
     return;
   }
+  const remoteArgs = stripWorkspaceFlag(argv);
+  const group = remoteArgs.rest[0];
+  if (group === 'serve' || group === 'access') {
+    const { serveCli, accessCli } = await import('./access-cli.js');
+    return (group === 'serve' ? serveCli : accessCli)(
+      remoteArgs.rest.slice(1),
+      remoteArgs.workspace ?? process.cwd(),
+    );
+  }
   if (head === 'auth') throw new AuthError('设置 AI 服务请运行 saturn provider add。', 'USAGE');
   if (head === 'run' || head === 'session') return runFlagFirst(argv);
   if (argv[0] === 'host') {
@@ -81,7 +90,7 @@ function hasPositionalHostRoot(args: readonly string[]): boolean {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === '--allow-unsafe-sandbox-fallback') continue;
-    if (['--config', '--profile', '--task-profile', '--mode'].includes(arg)) i++;
+    if (['--config', '--profile', '--task-profile', '--mode', '--gateway-identity'].includes(arg)) i++;
     else if (!arg.startsWith('-')) return true;
   }
   return false;
