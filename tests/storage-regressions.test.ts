@@ -61,6 +61,7 @@ import { createRequire } from 'node:module';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { runtimeHarness } from './fixtures/runtime-fixtures.js';
+import { toolHarness } from './fixtures/tool-fixtures.js';
 import { resumeTeamAdmission, spawnTeam } from '../packages/runtime/src/team-admission.js';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -1017,6 +1018,38 @@ it('preserves a database created by another writer immediately before restore pu
 
 describe('Scoped storage access and crash replay', () => {
   const Database = createRequire(import.meta.url)('better-sqlite3');
+
+  it('updates Model and Tool state without updating their immutable payload columns', async () => {
+    const model = await runtimeHarness();
+    try {
+      const db = new Database(path.join(model.root, 'runtime.sqlite'));
+      try {
+        db.exec(`CREATE TRIGGER immutable_request BEFORE UPDATE OF request_json ON model_requests
+          BEGIN SELECT RAISE(ABORT, 'immutable request rewritten'); END`);
+        await model.runtime.loop.drive(model.task.runId, new AbortController().signal);
+        expect(db.prepare('SELECT status FROM model_requests').all()).toEqual([{ status: 'responded' }]);
+      } finally {
+        db.close();
+      }
+    } finally {
+      await model.close();
+    }
+
+    const tools = await toolHarness();
+    try {
+      const db = new Database(path.join(tools.root, 'runtime.sqlite'));
+      try {
+        db.exec(`CREATE TRIGGER immutable_call BEFORE UPDATE OF call_json,definition_json ON tool_calls
+          BEGIN SELECT RAISE(ABORT, 'immutable call rewritten'); END`);
+        await tools.executor.executeBatch(tools.input);
+        expect(db.prepare('SELECT status FROM tool_calls').all()).toEqual([{ status: 'settled' }]);
+      } finally {
+        db.close();
+      }
+    } finally {
+      await tools.close();
+    }
+  });
 
   it('appends with scoped cause/head queries, without global history or snapshot reads', async () => {
     const f = await runtimeHarness();
