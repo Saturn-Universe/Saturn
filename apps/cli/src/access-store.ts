@@ -75,12 +75,12 @@ export class AccessStore {
       return { deviceId, token };
     });
   }
-  authenticate(token: string): Member | undefined {
+  authenticate(token: string): (Member & { deviceId: string }) | undefined {
     return this.#db
       .prepare(
-        'SELECT m.memberId, m.name, m.role FROM devices d JOIN members m USING(memberId) WHERE d.digest=? AND d.revoked IS NULL',
+        'SELECT m.memberId, m.name, m.role, d.deviceId FROM devices d JOIN members m USING(memberId) WHERE d.digest=? AND d.revoked IS NULL',
       )
-      .get(digest(token)) as unknown as Member | undefined;
+      .get(digest(token)) as unknown as (Member & { deviceId: string }) | undefined;
   }
   list() {
     return this.#db

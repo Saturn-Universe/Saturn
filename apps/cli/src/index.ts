@@ -240,6 +240,8 @@ async function runFlagFirst(args: string[]): Promise<void> {
       allowPositionals: true,
       strict: true,
       options: {
+        run: { type: 'string' },
+        member: { type: 'string' },
         remote: { type: 'string' },
         'token-stdin': { type: 'boolean' },
         workspace: { type: 'string', short: 'C' },
@@ -255,8 +257,31 @@ async function runFlagFirst(args: string[]): Promise<void> {
   } catch {
     throw new CliError('USAGE');
   }
-  if (parsed.positionals.length) throw new CliError('USAGE');
   const values = parsed.values;
+  if (values.remote && parsed.positionals[0] === 'steer') {
+    const [, content] = parsed.positionals;
+    if (
+      typeof values.remote !== 'string' ||
+      typeof values.run !== 'string' ||
+      !values.run ||
+      !content?.trim() ||
+      parsed.positionals.length !== 2 ||
+      Object.keys(values).some((k) => !['remote', 'run', 'member', 'token-stdin'].includes(k))
+    )
+      throw new CliError('USAGE');
+    const { openRemote } = await import('./access-cli.js');
+    const { remoteSteer, formatDelivery } = await import('./remote-repl.js');
+    const receipt = await remoteSteer(
+      await openRemote(values.remote, !!values['token-stdin']),
+      values.run,
+      content,
+      typeof values.member === 'string' ? { memberId: values.member } : {},
+    );
+    process.stdout.write(formatDelivery(receipt) + '\n');
+    return;
+  }
+  if (parsed.positionals.length || values.run !== undefined || values.member !== undefined)
+    throw new CliError('USAGE');
   if (values.remote !== undefined || values['token-stdin']) {
     if (
       typeof values.remote !== 'string' ||

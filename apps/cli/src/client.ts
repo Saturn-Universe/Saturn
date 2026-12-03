@@ -30,8 +30,9 @@ export interface HostTransport {
 
 export type HostTarget = string | HostTransport;
 
-export function localHostTransport(root: string): HostTransport {
-  return { exchange: (envelope, timeout, signal) => exchangeIpc(root, envelope, timeout, signal) };
+export function localHostTransport(root: string, gateway = false): HostTransport {
+  const { endpoint } = resolveHostEndpoint(root, { gateway });
+  return { exchange: (envelope, timeout, signal) => exchangeIpc(endpoint, envelope, timeout, signal) };
 }
 
 export async function request(
@@ -79,13 +80,12 @@ export async function request(
 }
 
 async function exchangeIpc(
-  root: string,
+  endpoint: string,
   decoded: ReturnType<typeof decodeCommand>,
   timeout: number,
   signal?: AbortSignal,
 ): Promise<string> {
   const deadline = timeout === 0 ? Infinity : performance.now() + timeout;
-  const { endpoint } = resolveHostEndpoint(root);
   return new Promise<string>((resolve, reject) => {
     const socket = connect({ path: endpoint, ...(signal ? { signal } : {}) });
     const reader = new IpcFrameReader(maxReplyBodyBytes);

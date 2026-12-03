@@ -6,7 +6,7 @@ import { CliError } from './cli-diagnostics.js';
 import type { HostTransport } from './client.js';
 import { sendHostCommand } from './host-command.js';
 import type { AccessStore } from './access-store.js';
-import { decodeRemoteCommand, GatewayError, isLoopback } from './remote-policy.js';
+import { decodeRemoteCommand, GatewayError, isLoopback, remoteWrites } from './remote-policy.js';
 import { SATURN_CLI_VERSION } from './version.js';
 
 type Credentials = Pick<AccessStore, 'exchange' | 'authenticate'>;
@@ -71,15 +71,22 @@ export async function listenGateway(options: GatewayOptions) {
     if (++bucket.count > 1200) throw new GatewayError(429, 'RATE_LIMIT');
   }
   async function route(req: http.IncomingMessage, signal: AbortSignal) {
-    rateLimit(req.socket.remoteAddress ?? '');
     // v1 has no browser credential flow. Add same-origin policy with cookie support.
     if (req.headers.origin !== undefined) throw new GatewayError(403, 'ORIGIN_FORBIDDEN');
     if (req.method === 'POST' && req.url === '/v1/access/exchange') {
+      rateLimit('exchange:' + req.socket.remoteAddress);
       const invite = bearer(req);
       if (!/^\s*\{\s*\}\s*$/.test(await body(req))) throw new GatewayError(400, 'INVALID_EXCHANGE');
       return options.credentials.exchange(invite);
     }
-    const member = authenticateRequest(req, options.credentials);
+    let member;
+    try {
+      member = authenticateRequest(req, options.credentials);
+    } catch (error) {
+      rateLimit('unauthenticated:' + req.socket.remoteAddress);
+      throw error;
+    }
+    rateLimit('device:' + member.deviceId);
     if (req.method === 'GET' && req.url === '/v1/info') {
       const [status, workspaces] = await Promise.all([
         sendHostCommand(options.host, { type: 'host.status' }, { signal }),
@@ -90,20 +97,44 @@ export async function listenGateway(options: GatewayOptions) {
       return {
         serviceVersion: SATURN_CLI_VERSION,
         hostVersion: status.hostVersion,
-        member,
+        member: { memberId: member.memberId, name: member.name, role: member.role },
         workspace: {
           workspaceId: workspaces[0].id,
           name: options.workspaceName,
           mode: status.activeMode.ref,
         },
-        capabilities: ['commands.read'],
+        capabilities: [
+          'commands.read',
+          ...(member.role === 'observer'
+            ? []
+            : [...remoteWrites].filter(
+                (type) =>
+                  type === 'session.btw' ||
+                  status.availableModes.some((mode) => mode.remoteWrite) ||
+                  status.activeMode.remoteWrite,
+              )),
+        ],
       };
     }
     if (req.method !== 'POST' || req.url !== '/v1/commands') throw new GatewayError(404, 'NOT_FOUND');
-    const envelope = decodeRemoteCommand(await body(req));
+    const envelope = decodeRemoteCommand(await body(req), member.role);
     // Recheck after receiving the body so a slow upload cannot retain revoked access.
-    authenticateRequest(req, options.credentials);
-    const raw = await options.host.exchange(envelope, 30000, signal);
+    const verified = authenticateRequest(req, options.credentials);
+    let command = envelope.command;
+    if (command.type === 'run.submit') {
+      const workspaces = await sendHostCommand(options.host, { type: 'workspace.query' }, { signal });
+      if (workspaces.length !== 1) throw new GatewayError(503, 'WORKSPACE_UNAVAILABLE');
+      command = { type: 'run.submit', input: { ...command.input, workspaceId: workspaces[0]!.id } };
+    }
+    const raw = await options.host.exchange(
+      {
+        ...envelope,
+        command,
+        actor: { kind: 'user', id: verified.memberId, ...verified },
+      },
+      30000,
+      signal,
+    );
     const reply = decodeReply(raw);
     if (
       reply.requestId !== envelope.requestId ||

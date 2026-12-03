@@ -13,9 +13,42 @@ import { stripAnsi } from './terminal-text.js';
 const readOnly = '远程只读 · 可以查看会话、代理和运行进度。';
 const clean = (value: string) => stripAnsi(value).replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
 
+export function remoteSteer(
+  transport: RemoteHostTransport,
+  runId: string,
+  content: string,
+  target: { memberId?: string; agentSessionId?: string },
+) {
+  return sendHostCommand(transport, { type: 'run.steer', runId, content, ...target });
+}
+const deliveryLabels = { accepted: '已接收', delivered: '已送达', undelivered: '未送达' };
+export function formatDelivery(receipt: Awaited<ReturnType<typeof remoteSteer>>) {
+  return [
+    deliveryLabels[receipt.status ?? 'accepted'],
+    receipt.memberId,
+    receipt.agentSessionId,
+    receipt.commandId,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
 export async function runRemoteRepl(transport: RemoteHostTransport, initialSession?: string) {
   const { info, status, boardUrl } = await connectRemoteHost(transport);
+  const writable = info.member.role !== 'observer';
+  const guidance = writable ? '远程协作 · 输入 /help 查看可用命令。' : readOnly;
   const hints = [
+    ...(writable && info.capabilities.includes('run.steer')
+      ? [
+          { command: '/steer', takesArgs: true, summary: '向当前代理发送纠偏' },
+          { command: '/followup', takesArgs: true, summary: '基于当前子线程另建后续任务' },
+        ]
+      : []),
+    ...(writable && info.capabilities.includes('session.create')
+      ? [{ command: '/new', takesArgs: true, summary: '创建并打开会话' }]
+      : []),
+    ...(writable && info.capabilities.includes('session.btw')
+      ? [{ command: '/btw', takesArgs: true, summary: '私下询问当前代理' }]
+      : []),
     { command: '/sessions', summary: '列出会话' },
     { command: '/open', takesArgs: true, summary: '打开会话 ID' },
     { command: '/agents', summary: '列出会话中的代理' },
@@ -29,7 +62,7 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
       ? createOrbitalTui({
           hints,
           initialModel: {
-            workdir: info.workspace.name + ' · 远程只读',
+            workdir: info.workspace.name + (writable ? ' · 远程协作' : ' · 远程只读'),
             hostPhase: 'attached',
             profileLabel: info.member.name,
             credReady: true,
@@ -44,7 +77,7 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
             showSidebar: true,
             activeMode: status.activeMode,
             boardUrl,
-            statusHint: readOnly,
+            statusHint: guidance,
           },
         })
       : undefined;
@@ -62,6 +95,8 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
   let runId: string | undefined;
   let history: ReturnType<typeof createSessionHistoryLoader> | undefined;
   let view = 0;
+  let selection: Promise<void> | undefined;
+  let targetReady = true;
   const agents = new Map<string, string>();
   async function stop() {
     observer?.abort();
@@ -78,6 +113,7 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
         commandId: randomUUID(),
         values: { after, 'poll-ms': '500', 'timeout-ms': '0', reconnect: true },
         interactiveProgress: true,
+        followPaused: true,
       },
       (frame) => {
         if (controller.signal.aborted) return;
@@ -87,7 +123,30 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
         }
         if (frame.result.cursor) cursors.set(id, frame.result.cursor);
         for (const event of frame.result.events ?? []) {
+          for (const item of event.undelivered ?? []) {
+            if (!agentId || agentId === item.agentSessionId)
+              print(['未送达', item.memberId, item.agentSessionId, item.commandId].join(' · '));
+          }
           if (agentId && event.agentSessionId !== agentId) continue;
+          if (event.deliveryStatus && event.deliveryStatus in deliveryLabels)
+            print(
+              deliveryLabels[event.deliveryStatus as keyof typeof deliveryLabels] +
+                ' · ' +
+                (event.memberId ?? 'main') +
+                ' · ' +
+                (event.agentSessionId ?? ''),
+            );
+          const actor = event.actor;
+          if (
+            event.type === 'message.user.added' &&
+            actor &&
+            typeof actor === 'object' &&
+            'name' in actor &&
+            typeof actor.name === 'string'
+          ) {
+            print('[' + actor.name + '] → ' + (event.memberId ?? 'main') + ' · ' + event.text);
+            continue;
+          }
           const rendered = renderProgressEvent(event);
           if (rendered) print(rendered);
         }
@@ -101,21 +160,22 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
   }
   async function open(id: string, member?: string) {
     const generation = ++view;
+    targetReady = false;
     history?.close();
     await stop();
     const session = await sendHostCommand(transport, { type: 'session.query', sessionId: id });
     if (generation !== view) return;
-    sessionId = session.id;
-    runId = session.latestRun?.id;
-    agentId = session.member?.agentSessionId;
-    agents.clear();
-    if (runId) {
-      const team = await sendHostCommand(transport, { type: 'team.query', runId }).catch((error: unknown) => {
-        if (error instanceof CliError && error.code === 'TEAM_NOT_FOUND') return { members: [] };
-        throw error;
-      });
+    const nextRun = session.latestRun?.id;
+    const nextAgents = new Map<string, string>();
+    if (nextRun) {
+      const team = await sendHostCommand(transport, { type: 'team.query', runId: nextRun }).catch(
+        (error: unknown) => {
+          if (error instanceof CliError && error.code === 'TEAM_NOT_FOUND') return { members: [] };
+          throw error;
+        },
+      );
       if (generation !== view) return;
-      for (const item of team.members) agents.set(item.id, item.agentSessionId);
+      for (const item of team.members) nextAgents.set(item.id, item.agentSessionId);
       tui?.updateTelemetry({
         satellites: team.members.map((m) => ({
           id: m.id,
@@ -124,18 +184,22 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
         })),
       });
     }
-    if (member && member !== 'main') {
-      agentId = agents.get(member);
-      if (!agentId) {
-        print('代理不存在。');
-        return;
-      }
-    }
+    if (member && member !== 'main' && !nextAgents.has(member)) throw new CliError('INVALID_TARGET');
+    sessionId = session.id;
+    runId = nextRun;
+    agentId = member
+      ? member === 'main'
+        ? undefined
+        : nextAgents.get(member)
+      : session.member?.agentSessionId;
+    targetReady = true;
+    agents.clear();
+    for (const [key, value] of nextAgents) agents.set(key, value);
     tui?.clearEntries();
     tui?.updateTelemetry({
       sessionId,
       teamMember: member ?? session.member?.id ?? 'main',
-      statusHint: readOnly,
+      statusHint: guidance,
     });
     history = createSessionHistoryLoader(
       transport,
@@ -144,7 +208,7 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
         onPage(messages) {
           const entries = messages.map((m) => ({
             kind: 'system' as const,
-            text: clean('[' + m.role + '] ' + m.text),
+            text: clean('[' + (m.actor?.name ?? m.role) + '] ' + m.text),
             key: historyEntryKey(m),
           }));
           if (tui) tui.prependHistory(entries);
@@ -153,7 +217,7 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
         onMessage(message, text) {
           if (tui)
             tui.setEntry(
-              { kind: 'system', text: clean('[' + message.role + '] ' + text) },
+              { kind: 'system', text: clean('[' + (message.actor?.name ?? message.role) + '] ' + text) },
               historyEntryKey(message),
             );
           else print(text.slice(message.text.length));
@@ -164,10 +228,31 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
       },
     );
     await history.load();
+    if (generation !== view) return;
+    if (runId) {
+      const run = await sendHostCommand(transport, { type: 'run.query', runId });
+      if (generation !== view) return;
+      for (const receipt of (run.deliveries ?? [])
+        .filter((d) => !agentId || d.agentSessionId === agentId)
+        .slice(-20)) {
+        const name = 'name' in receipt.actor ? receipt.actor.name : receipt.actor.id;
+        print(
+          '[' +
+            name +
+            '] ' +
+            [
+              deliveryLabels[receipt.status],
+              receipt.memberId,
+              receipt.agentSessionId,
+              receipt.commandId,
+            ].join(' · '),
+        );
+      }
+    }
     if (
       generation === view &&
       runId &&
-      ['running', 'created', 'cancelling'].includes(session.latestRun!.status)
+      ['running', 'created', 'paused', 'cancelling'].includes(session.latestRun!.status)
     )
       await follow(runId, history.through ?? '0');
   }
@@ -184,12 +269,12 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
   tui?.enter();
   tui?.onOlderHistory(() => void history?.load());
   tui?.onSelectSatellite?.((member) => {
-    if (sessionId) void open(sessionId, member).catch(report);
+    if (sessionId) selection = open(sessionId, member).catch(report);
   });
   tui?.onDetach(() => observer?.abort());
   tui?.onInterrupt?.(() => observer?.abort());
   try {
-    print(readOnly + ' ' + info.member.name + ' · ' + info.workspace.name);
+    print(guidance + ' ' + info.member.name + ' · ' + info.workspace.name);
     if (initialSession) await open(initialSession);
     else await sessions();
     for (;;) {
@@ -198,23 +283,105 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
       const [cmd, arg, ...extra] = line.trim().split(/\s+/);
       try {
         if (cmd === '/exit' || cmd === '/quit') break;
+        await selection;
+        if (
+          !targetReady &&
+          (cmd === '/steer' || cmd === '/btw' || cmd === '/followup' || !cmd?.startsWith('/'))
+        )
+          throw new CliError('INVALID_TARGET');
+        if (writable && cmd === '/new' && arg && info.capabilities.includes('session.create')) {
+          const { sessionId: created } = await sendHostCommand(transport, {
+            type: 'session.create',
+            workspaceId: info.workspace.workspaceId,
+            title: line.trim().slice(5),
+          });
+          await open(created);
+          continue;
+        }
+        if (writable && cmd === '/btw' && arg && sessionId && info.capabilities.includes('session.btw')) {
+          const { answer } = await sendHostCommand(transport, {
+            type: 'session.btw',
+            sessionId,
+            ...(agentId ? { agentSessionId: agentId } : {}),
+            question: line.trim().slice(5),
+          });
+          print('私下回答 · ' + (agentId ?? 'main') + '\n' + answer);
+          continue;
+        }
+        if (writable && cmd && (cmd === '/steer' || cmd === '/followup' || !cmd.startsWith('/'))) {
+          if (!sessionId && !cmd.startsWith('/')) {
+            const created = await sendHostCommand(transport, {
+              type: 'session.create',
+              workspaceId: info.workspace.workspaceId,
+              title: line.trim().slice(0, 100),
+            });
+            await open(created.sessionId);
+          }
+          const content = cmd.startsWith('/') ? line.trimStart().slice(cmd.length + 1) : line;
+          if (!content.trim() || !sessionId) throw new CliError('INVALID_COMMAND');
+          if (cmd === '/steer' && runId)
+            print(
+              formatDelivery(
+                await remoteSteer(transport, runId, content, agentId ? { agentSessionId: agentId } : {}),
+              ),
+            );
+          else if (cmd === '/followup' && agentId && runId) {
+            const result = await sendHostCommand(transport, {
+              type: 'agent.followup',
+              runId,
+              agentSessionId: agentId,
+              content,
+            });
+            print('后续任务 · ' + result.runId);
+            await open(sessionId);
+          } else if (!cmd.startsWith('/') && agentId && runId)
+            print(
+              formatDelivery(
+                await sendHostCommand(transport, {
+                  type: 'agent.message',
+                  runId,
+                  agentSessionId: agentId,
+                  content,
+                }),
+              ),
+            );
+          else if (!cmd.startsWith('/') && !agentId) {
+            const result = await sendHostCommand(transport, {
+              type: 'run.submit',
+              input: {
+                workspaceId: info.workspace.workspaceId,
+                sessionId,
+                content: [{ type: 'text', text: content }],
+              },
+            });
+            print('已提交 · main · ' + result.runId);
+            await open(sessionId);
+          } else throw new CliError('INVALID_TARGET');
+          continue;
+        }
         if (extra.length) {
           print(readOnly);
           continue;
         }
         if (cmd === '/sessions') await sessions();
         else if (cmd === '/open' && arg) await open(arg);
-        else if (cmd === '/agents')
+        else if (cmd === '/agents') {
+          if (runId) {
+            const team = await sendHostCommand(transport, { type: 'team.query', runId });
+            for (const m of team.members) agents.set(m.id, m.agentSessionId);
+          }
           print(['main', ...Array.from(agents.keys()).filter((id) => id !== 'main')].join('\n'));
-        else if (cmd === '/agent' && arg && sessionId) await open(sessionId, arg);
+        } else if (cmd === '/agent' && arg && sessionId) await open(sessionId, arg);
         else if (cmd === '/follow' && (arg ?? runId)) {
           const id = (arg ?? runId)!;
           await follow(id, cursors.get(id) ?? '0');
         } else if (cmd === '/board' && boardUrl) print(boardUrl);
         else if (cmd === '/help') print(hints.map((h) => h.command + '  ' + h.summary).join('\n'));
-        else print(readOnly + ' 输入 /help 查看可用命令。');
+        else print(writable ? '命令或目标无效。输入 /help 查看可用命令。' : readOnly);
       } catch (error) {
-        report(error as Error);
+        if (error instanceof CliError && error.code === 'TARGET_ENDED')
+          print('目标已结束。可用 /followup 基于此线程创建后续任务。');
+        else report(error as Error);
       }
     }
   } finally {
