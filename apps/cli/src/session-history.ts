@@ -1,5 +1,6 @@
 import { MAX_SESSION_HISTORY_PAGE_SIZE } from '@saturn-universe/protocol';
 import type { SessionHistoryMessage, SessionHistoryPage } from '@saturn-universe/protocol';
+import type { HostTarget } from './client.js';
 import { CliError } from './cli-diagnostics.js';
 import { sendHostCommand } from './host-command.js';
 
@@ -30,7 +31,7 @@ export function historyEntryKey(message: SessionHistoryMessage): string {
 }
 
 export function createSessionHistoryLoader(
-  workdir: string,
+  workdir: HostTarget,
   route: HistoryRoute,
   output: HistoryOutput,
   firstPageLimit = MAX_SESSION_HISTORY_PAGE_SIZE,
@@ -114,6 +115,9 @@ export function createSessionHistoryLoader(
   }
 
   return {
+    get through() {
+      return cursor?.through;
+    },
     load(): Promise<void> {
       if (closed || cursor?.before === null) return Promise.resolve();
       pending ??= loadPage().finally(() => {
