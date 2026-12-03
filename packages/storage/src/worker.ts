@@ -440,6 +440,7 @@ function commit(input: CommitRequest | JournalAppendRequest): CommitReceipt {
   let next = state;
   let nextCheckpoint = checkpoint;
   const payloads = createProjectionPayloadWriter(db);
+  const committedCauses: NonNullable<ReturnType<CausalIndex['record']>>[] = [];
   const result = db
     .transaction(() => {
       const previous = journalStatement('SELECT command_hash FROM command_receipts WHERE command_id=?').get(
@@ -547,7 +548,8 @@ function commit(input: CommitRequest | JournalAppendRequest): CommitReceipt {
         } as RuntimeEvent;
         insertEvent(event);
         payloads.index(position, event.type, event.payload);
-        causalIndex.record(event, causal?.facts[index]);
+        const fact = causalIndex.record(event, causal?.facts[index]);
+        if (fact) committedCauses.push(fact);
         events.push(event);
         eventIds.add(event.id);
       }
@@ -596,6 +598,7 @@ function commit(input: CommitRequest | JournalAppendRequest): CommitReceipt {
   state = next;
   checkpoint = nextCheckpoint;
   payloads.publish();
+  causalIndex.publish(committedCauses);
   return result;
 }
 function insertEvent(e: RuntimeEvent): void {
@@ -842,6 +845,7 @@ function rebuild(through?: EventPosition) {
   generation = rebuilt.target;
   state = rebuilt.replayed;
   checkpoint = checkpointMark(state.through, rebuilt.checkpointBytes);
+  causalIndex.clearCache();
   reclaimFreePages();
   return { generation, through: state.through, digest: canonicalDigest(state) };
 }
