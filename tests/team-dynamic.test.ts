@@ -895,7 +895,7 @@ it('triggers verification-gated continuation turn on premature mid-task bail-out
       .toBe('completed');
 
     expect(f.fixture.requests).toHaveLength(4);
-    expect(seenInputs[2]).toContain('Continue using the available tools');
+    expect(seenInputs[2]).toContain('use the available tools to implement and verify the remaining work');
     const turns = await f.store.stateReader.turns(runId);
     expect(turns).toHaveLength(2);
     expect(turns.every((t) => t.status === 'completed')).toBe(true);
