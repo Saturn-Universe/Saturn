@@ -15,6 +15,7 @@ import { defaultCapabilities } from './configuration.js';
 
 it('round trips provider and per-model connection timeouts into the model registry', () => {
   const parsed = parseProviderToml(`version = 1
+default_profile = "relay/default"
 [providers.relay]
 base_url = "https://example.test/v1"
 credential_ref = "env:FIXTURE_KEY"
