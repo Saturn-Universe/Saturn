@@ -15,7 +15,6 @@ import {
 } from '@saturn-universe/core';
 import type {
   AgentExecutionScope,
-  AgentId,
   AgentInput,
   AgentLoop,
   AgentResult,
@@ -41,6 +40,8 @@ import type {
   TurnId,
   WorkerSandboxProfile,
 } from '@saturn-universe/core';
+
+import { spawnTeam } from './team-admission.js';
 
 interface Dependencies {
   agent: AgentLoop;
@@ -466,71 +467,15 @@ export async function driveTeam(
                 usage: run.chargedUsage,
               };
             }
-            const { planner: _planner, teamHint: _teamHint, ...baseConfig } = mainEnv.config;
-            const createdAt = d.now();
-            const spawnEvents: EventIntent[] = [
-              d.journal.event('run.team.planned', scope, {
-                plannerAgentSessionId: main.agentSessionId,
-                decision: 'team',
-                reason: spawnReq.reason,
-                team: spawnedTeam,
-              }),
-            ];
-            for (const member of spawnedTeam.members) {
-              const workerAgentId = d.id() as AgentId;
-              const workerAgentSessionId = d.id() as AgentSessionId;
-              const workerConfig = d.freezeWorkerConfig
-                ? await d.freezeWorkerConfig(runId, mainEnv.config, spawnedTeam, workerAgentSessionId, member)
-                : { ...baseConfig, team: spawnedTeam, agentDepth: 1 };
-              spawnEvents.push(
-                d.journal.event(
-                  'agent.created',
-                  { kind: 'workspace', workspaceId: scope.workspaceId },
-                  {
-                    agent: {
-                      id: workerAgentId,
-                      workspaceId: scope.workspaceId,
-                      role: 'worker',
-                      defaultScope: 'run',
-                      modeRef: workerConfig.modeRef,
-                      createdAt,
-                    },
-                  },
-                ),
-                d.journal.event(
-                  'agent_session.created',
-                  {
-                    kind: 'agent_session',
-                    workspaceId: scope.workspaceId,
-                    sessionId: scope.sessionId,
-                    runId,
-                    agentId: workerAgentId,
-                    agentSessionId: workerAgentSessionId,
-                  },
-                  {
-                    agentSession: {
-                      id: workerAgentSessionId,
-                      workspaceId: scope.workspaceId,
-                      agentId: workerAgentId,
-                      owner: { scope: 'run', sessionId: scope.sessionId, runId },
-                      status: 'open',
-                      createdAt,
-                    },
-                  },
-                ),
-                d.journal.event('run.agent.attached', scope, {
-                  membership: {
-                    runId,
-                    agentId: workerAgentId,
-                    agentSessionId: workerAgentSessionId,
-                    role: 'worker',
-                    teamMemberId: member.id,
-                    config: workerConfig,
-                  },
-                }),
-              );
-            }
-            await d.journal.append(`team:${runId}:spawn:${main.turnId}`, spawnEvents);
+            await spawnTeam(
+              d,
+              scope,
+              `team:${runId}:spawn:${main.turnId}`,
+              mainEnv.config,
+              main.agentSessionId,
+              spawnReq.reason,
+              spawnedTeam,
+            );
             lastMainActivityAt = Date.now();
             // Read the updated team and recompute worker slots before waiting for a wake-up.
             continue scheduling;
@@ -608,77 +553,15 @@ export async function driveTeam(
                       usage: run.chargedUsage,
                     };
                   }
-                  const createdAt = d.now();
-                  const { planner: _planner, teamHint: _teamHint, ...baseWorkerConfig } = memberEnv.config;
-                  const subEvents: EventIntent[] = [
-                    d.journal.event('run.team.planned', scope, {
-                      plannerAgentSessionId: member.agentSessionId,
-                      decision: 'team',
-                      reason: subReq.reason,
-                      team: subTeam,
-                    }),
-                  ];
-                  for (const child of subTeam.members) {
-                    const childAgentId = d.id() as AgentId;
-                    const childAgentSessionId = d.id() as AgentSessionId;
-                    const childConfig = d.freezeWorkerConfig
-                      ? await d.freezeWorkerConfig(
-                          runId,
-                          memberEnv.config,
-                          subTeam,
-                          childAgentSessionId,
-                          child,
-                        )
-                      : { ...baseWorkerConfig, team: subTeam, agentDepth: depth + 1 };
-                    subEvents.push(
-                      d.journal.event(
-                        'agent.created',
-                        { kind: 'workspace', workspaceId: scope.workspaceId },
-                        {
-                          agent: {
-                            id: childAgentId,
-                            workspaceId: scope.workspaceId,
-                            role: 'worker',
-                            defaultScope: 'run',
-                            modeRef: childConfig.modeRef,
-                            createdAt,
-                          },
-                        },
-                      ),
-                      d.journal.event(
-                        'agent_session.created',
-                        {
-                          kind: 'agent_session',
-                          workspaceId: scope.workspaceId,
-                          sessionId: scope.sessionId,
-                          runId,
-                          agentId: childAgentId,
-                          agentSessionId: childAgentSessionId,
-                        },
-                        {
-                          agentSession: {
-                            id: childAgentSessionId,
-                            workspaceId: scope.workspaceId,
-                            agentId: childAgentId,
-                            owner: { scope: 'run', sessionId: scope.sessionId, runId },
-                            status: 'open',
-                            createdAt,
-                          },
-                        },
-                      ),
-                      d.journal.event('run.agent.attached', scope, {
-                        membership: {
-                          runId,
-                          agentId: childAgentId,
-                          agentSessionId: childAgentSessionId,
-                          role: 'worker',
-                          teamMemberId: child.id,
-                          config: childConfig,
-                        },
-                      }),
-                    );
-                  }
-                  await d.journal.append(`team:${runId}:subspawn:${member.id}:${member.turnId}`, subEvents);
+                  await spawnTeam(
+                    d,
+                    scope,
+                    `team:${runId}:subspawn:${member.id}:${member.turnId}`,
+                    memberEnv.config,
+                    member.agentSessionId,
+                    subReq.reason,
+                    subTeam,
+                  );
                   subSpawned = true;
                   break;
                 }

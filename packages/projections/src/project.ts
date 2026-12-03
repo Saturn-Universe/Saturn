@@ -737,8 +737,8 @@ function reduceRunEvent(
             'This checkpoint already has a continuation Run',
           );
       }
-      attachTeamMember(s, m);
-      add(s.memberships, `${m.runId}:${a.id}`, m);
+      const attached = attachTeamMember(s, e.payload) ?? m;
+      add(s.memberships, `${m.runId}:${a.id}`, attached);
       s.occupancy[a.id] = m.runId;
       break;
     }
@@ -1670,7 +1670,7 @@ function validateBatch(s: ProjectionState, events: readonly RuntimeEvent[]): voi
       )
         invalid('team admission must attach the entire roster');
     }
-    if (e.type === 'run.team.planned') {
+    if (e.type === 'run.team.planned' && !e.payload.staged) {
       const team = s.teams[e.scope.runId];
       const nonSearchMemberships = (s.indexes.membershipIdsByRun[e.scope.runId] ?? []).filter(
         (id) => s.memberships[id]?.searchBranchId === undefined,
