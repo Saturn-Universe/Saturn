@@ -157,6 +157,29 @@ describe('saturn provider', () => {
     expect(await run('list')).toContain('relay/gpt-5.4 · 当前默认 · 缺少密钥');
   });
 
+  it('adds a named preset and renames the provider without changing its credential file', async () => {
+    await run('add', 'openai', '--name', 'primary', '--api-key', secret, '--models', 'demo', '--no-probe');
+    const before = await readFile(credentialPath, 'utf8');
+    await writeFile(
+      configPath,
+      (await readFile(configPath, 'utf8')) + '\n[task_profiles]\nplan = "primary/demo"\n',
+    );
+    await run('rename', 'primary', 'renamed');
+    expect(await readFile(credentialPath, 'utf8')).toBe(before);
+    const config = parse(await readFile(configPath, 'utf8'));
+    expect(config).toMatchObject({
+      default_profile: 'renamed/demo',
+      task_profiles: { plan: 'renamed/demo' },
+      providers: {
+        renamed: {
+          base_url: 'https://api.openai.com/v1',
+          credential_ref: 'env:SATURN_PROVIDER_PRIMARY_API_KEY',
+        },
+      },
+    });
+    expect(config.providers).not.toHaveProperty('primary');
+  });
+
   it('keeps config byte-for-byte with --keep-config and repairs references on removal', async () => {
     await writeFile(configPath, legacy);
     await run(...loginArgs('relay'), '--default', 'custom/model');
@@ -250,6 +273,7 @@ describe('saturn provider', () => {
       .mockResolvedValueOnce('6')
       .mockResolvedValueOnce('')
       .mockResolvedValueOnce('https://relay.example/v1')
+      .mockResolvedValueOnce('')
       .mockResolvedValueOnce(secret)
       .mockResolvedValueOnce('2');
     const close = vi.fn();
@@ -285,6 +309,7 @@ describe('saturn provider', () => {
       ['编号: '],
       ['编号: '],
       ['EndPoint: '],
+      ['Enter provider name [relay-example]: '],
       ['API Key: ', true],
       [expect.stringContaining('搜索')],
     ]);
@@ -310,9 +335,9 @@ describe('saturn provider', () => {
     expect(output).not.toMatch(/seedream|fixture-vector|暂不支持|视觉输入/);
     expect(output).not.toContain(secret);
     expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
-      default_profile: 'custom-1/custom/model',
+      default_profile: 'relay-example/custom/model',
       providers: {
-        'custom-1': {
+        'relay-example': {
           protocol: 'openai-chat',
           models: ['custom/model'],
           model_overrides: {
@@ -331,7 +356,11 @@ describe('saturn provider', () => {
   });
 
   it('uses --protocol without showing the Custom protocol prompt', async () => {
-    const question = vi.fn().mockResolvedValueOnce('https://relay.example/v1').mockResolvedValueOnce(secret);
+    const question = vi
+      .fn()
+      .mockResolvedValueOnce('http://127.0.0.1:1234/v1')
+      .mockResolvedValueOnce('')
+      .mockResolvedValueOnce(secret);
     const writeLine = vi.fn();
     await runProviderCommand(['add', 'custom', '--protocol', 'gemini', '--models', 'custom-model'], {
       env,
@@ -339,7 +368,11 @@ describe('saturn provider', () => {
       prompt: { question, close: vi.fn() },
       writeLine,
     });
-    expect(question.mock.calls).toEqual([['EndPoint: '], ['API Key: ', true]]);
+    expect(question.mock.calls).toEqual([
+      ['EndPoint: '],
+      ['Enter provider name [custom-1]: '],
+      ['API Key: ', true],
+    ]);
     expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
       providers: { 'custom-1': { protocol: 'gemini', models: ['custom-model'] } },
     });
@@ -763,7 +796,10 @@ describe('provider add TTY wizard', () => {
 
   it('runs Custom steps in order and shows the model protocol and capabilities', async () => {
     const select = vi.mocked(clack.select).mockResolvedValueOnce('custom').mockResolvedValueOnce('gemini');
-    const text = vi.mocked(clack.text).mockResolvedValueOnce('https://relay.example/v1beta');
+    const text = vi
+      .mocked(clack.text)
+      .mockResolvedValueOnce('https://relay.example/v1beta')
+      .mockResolvedValueOnce('my-relay');
     const autocomplete = vi.mocked(clack.autocomplete).mockResolvedValueOnce('demo');
     const probe = vi.fn<typeof probeProviderEndpoint>().mockResolvedValue({
       protocol: 'gemini',
@@ -814,6 +850,7 @@ describe('provider add TTY wizard', () => {
       select.mock.invocationCallOrder[0],
       select.mock.invocationCallOrder[1],
       text.mock.invocationCallOrder[0],
+      text.mock.invocationCallOrder[1],
       vi.mocked(clack.password).mock.invocationCallOrder[0],
       vi.mocked(clack.spinner).mock.invocationCallOrder[0],
       probe.mock.invocationCallOrder[0],
@@ -822,10 +859,13 @@ describe('provider add TTY wizard', () => {
     ].map((step) => step!);
     expect(order).toEqual([...order].sort((a, b) => a - b));
     expect(clack.outro).toHaveBeenCalledWith(expect.stringContaining(configPath));
-    expect(clack.outro).toHaveBeenCalledWith(expect.stringContaining('custom-1/demo'));
+    expect(text).toHaveBeenCalledWith(
+      expect.objectContaining({ message: 'Enter provider name', defaultValue: 'relay-example' }),
+    );
+    expect(clack.outro).toHaveBeenCalledWith(expect.stringContaining('my-relay/demo'));
     expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
-      default_profile: 'custom-1/demo',
-      providers: { 'custom-1': { protocol: 'gemini' } },
+      default_profile: 'my-relay/demo',
+      providers: { 'my-relay': { protocol: 'gemini' } },
     });
   });
 
