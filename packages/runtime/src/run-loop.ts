@@ -12,7 +12,6 @@ import {
 } from '@saturn-universe/core';
 import type {
   HostCommand,
-  AgentId,
   AgentSessionId,
   RunLoop,
   RunId,
@@ -44,6 +43,7 @@ import type {
   WorkerSandboxProfile,
 } from '@saturn-universe/core';
 import type { CommandDependencies } from './command-dependencies.js';
+import { resumeTeamAdmission, spawnTeam } from './team-admission.js';
 import { createCommandHandler } from './command-handler.js';
 import {
   approvalResumeDeadline,
@@ -399,6 +399,16 @@ export function createRunLoop(
       inputMessageId: currentTurn.inputMessageId,
     };
     let teamState = await d.state.team?.(runId);
+    if (teamState?.pendingAdmission && (await d.state.run(runId)).status === 'running' && !signal.aborted) {
+      try {
+        await resumeTeamAdmission(d, scope, teamState);
+      } catch (error) {
+        const latest = await d.state.run(runId);
+        if (isTerminalRunStatus(latest.status)) return;
+        if (latest.status !== 'cancelling') throw error;
+      }
+      teamState = await d.state.team?.(runId);
+    }
     let teamCompleted = false;
 
     const completionPolicy = d.completionPolicy ?? defaultCompletionPolicy;
@@ -575,73 +585,16 @@ export function createRunLoop(
           break;
         }
 
-        const { planner: _planner, teamHint: _teamHint, ...baseConfig } = env.config;
-        const createdAt = d.now();
-        const spawnEvents: EventIntent[] = [
-          d.journal.event('run.team.planned', scope, {
-            plannerAgentSessionId: route.agentSessionId,
-            decision: 'team',
-            reason: spawnReq.reason,
-            team: spawnedTeam,
-          }),
-        ];
-        for (const member of spawnedTeam.members) {
-          const workerAgentId = d.id() as AgentId;
-          const workerAgentSessionId = d.id() as AgentSessionId;
-          const workerConfig = d.freezeWorkerConfig
-            ? await d.freezeWorkerConfig(runId, env.config, spawnedTeam, workerAgentSessionId, member)
-            : { ...baseConfig, team: spawnedTeam, agentDepth: 1 };
-          spawnEvents.push(
-            d.journal.event(
-              'agent.created',
-              { kind: 'workspace', workspaceId: route.workspaceId },
-              {
-                agent: {
-                  id: workerAgentId,
-                  workspaceId: route.workspaceId,
-                  role: 'worker',
-                  defaultScope: 'run',
-                  modeRef: workerConfig.modeRef,
-                  createdAt,
-                },
-              },
-            ),
-            d.journal.event(
-              'agent_session.created',
-              {
-                kind: 'agent_session',
-                workspaceId: route.workspaceId,
-                sessionId: route.sessionId,
-                runId,
-                agentId: workerAgentId,
-                agentSessionId: workerAgentSessionId,
-              },
-              {
-                agentSession: {
-                  id: workerAgentSessionId,
-                  workspaceId: route.workspaceId,
-                  agentId: workerAgentId,
-                  owner: { scope: 'run', sessionId: route.sessionId, runId },
-                  status: 'open',
-                  createdAt,
-                },
-              },
-            ),
-            d.journal.event('run.agent.attached', scope, {
-              membership: {
-                runId,
-                agentId: workerAgentId,
-                agentSessionId: workerAgentSessionId,
-                role: 'worker',
-                teamMemberId: member.id,
-                config: workerConfig,
-              },
-            }),
-          );
-        }
-
         try {
-          await d.journal.append(`team:${runId}:spawn:${currentTurn.ordinal}`, spawnEvents);
+          await spawnTeam(
+            d,
+            scope,
+            `team:${runId}:spawn:${currentTurn.ordinal}`,
+            env.config,
+            route.agentSessionId,
+            spawnReq.reason,
+            spawnedTeam,
+          );
         } catch (error) {
           const latest = await d.state.run(runId);
           if (isTerminalRunStatus(latest.status)) return;

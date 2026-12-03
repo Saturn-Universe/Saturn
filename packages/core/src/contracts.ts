@@ -467,6 +467,7 @@ export interface TeamState {
   readonly tasks: readonly TeamTaskState[];
   readonly inbox: readonly TeamInboxMessage[];
   readonly plan?: TeamPlanState;
+  readonly pendingAdmission?: { readonly planId: EventId; readonly team: TeamConfig };
 }
 export interface TeamMemberState {
   readonly id: string;
@@ -788,7 +789,10 @@ export interface EventDataMap {
     readonly workingDirectoryUri: string;
     readonly submissionIdentityVersion?: 2;
   };
-  'run.agent.attached': { readonly membership: RunAgent };
+  'run.agent.attached': {
+    readonly membership: RunAgent;
+    readonly sharedWorkerConfigFrom?: AgentSessionId;
+  };
   'run.delivery.accepted': Pick<
     Delivery,
     'key' | 'commandId' | 'agentSessionId' | 'memberId' | 'kind' | 'content'
@@ -797,6 +801,7 @@ export interface EventDataMap {
   'run.team.planned': {
     readonly plannerAgentSessionId: AgentSessionId;
     readonly decision: 'single' | 'team';
+    readonly staged?: true;
     readonly reason: string;
     readonly summary?: string;
     readonly fallback?: boolean;
