@@ -210,9 +210,9 @@ export class CausalIndex {
     return fact;
   }
 
-  resolve(intents: readonly EventIntent[], correlation: string, after: bigint) {
+  resolve(intents: readonly EventIntent[], correlation: string, after: bigint, useCache = true) {
     const runs = [...new Set(intents.map(runIdOf).filter((run): run is string => Boolean(run)))];
-    const lookup = new CausalBatch(this, runs, true);
+    const lookup = new CausalBatch(this, runs, useCache);
     for (const { causationId } of intents) if (causationId) lookup.loadExplicit(causationId);
     const facts: CausalFact[] = [];
     const events = intents.map((event, index) => {
