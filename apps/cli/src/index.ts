@@ -12,7 +12,7 @@ import { sendHostCommand } from './host-command.js';
 import { buildHostSpawnEnv, ensureHost, resolveHostEntry, shouldEnableEnvProxy } from './host-launcher.js';
 import { renderModelFailure } from './renderer.js';
 import { runConfigCommand } from './config-cli.js';
-import { startRepl } from './repl.js';
+import { startRepl, startRemoteRepl } from './repl.js';
 import type { CliOutput, CliResult } from './results.js';
 import { inspectUserConfig } from './user-config.js';
 import { SATURN_CLI_VERSION } from './version.js';
@@ -54,6 +54,19 @@ async function main(): Promise<void> {
       remoteArgs.rest.slice(1),
       remoteArgs.workspace ?? process.cwd(),
     );
+  }
+  if (argv.some((arg) => arg === '--remote' || arg.startsWith('--remote='))) {
+    const { values } = parseArgs({
+      args: argv,
+      options: {
+        remote: { type: 'string' },
+        session: { type: 'string' },
+        'token-stdin': { type: 'boolean' },
+      },
+    });
+    if (!values.remote) throw new CliError('USAGE');
+    const { openRemote } = await import('./access-cli.js');
+    return startRemoteRepl(await openRemote(values.remote, !!values['token-stdin']), values.session);
   }
   if (head === 'auth') throw new AuthError('设置 AI 服务请运行 saturn provider add。', 'USAGE');
   if (head === 'run' || head === 'session') return runFlagFirst(argv);
