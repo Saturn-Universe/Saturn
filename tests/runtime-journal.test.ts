@@ -6,7 +6,6 @@ import { transitionRun } from '@saturn-universe/core';
 import type { CommandId, StepId, MessageId, RunId, EventIntent, SessionId } from '@saturn-universe/core';
 import { toolHarness } from './fixtures/tool-fixtures.js';
 import { runtimeHarness } from './fixtures/runtime-fixtures.js';
-import { nativeResponse } from './fixtures/responses-fixtures.js';
 import { createRuntimeJournal } from '@saturn-universe/runtime';
 import { config, hash } from './fixtures/event-fixtures.js';
 
@@ -64,7 +63,7 @@ it('submits overlapping appends in one request each and allocates same-Turn ordi
         ],
         f.task.turnId,
       );
-    const pending = [append('first'), append('second'), append('first')];
+    const pending = [append('first'), append('second'), append('first')] as const;
     expect(requests).toEqual(['first', 'second', 'first']);
     const [first, second, duplicate] = await Promise.all(pending);
     expect(first.events).toMatchObject([{ payload: { step: { ordinal: 1 } } }]);
