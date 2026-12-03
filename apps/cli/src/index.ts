@@ -41,12 +41,12 @@ async function main(): Promise<void> {
   }
 
   const head = argv[0];
-  const help = requestedHelp(stripWorkspaceFlag(argv).rest);
+  const remoteArgs = stripWorkspaceFlag(argv);
+  const help = requestedHelp(remoteArgs.rest);
   if (help !== undefined) {
     output({ ok: true, result: { help } });
     return;
   }
-  const remoteArgs = stripWorkspaceFlag(argv);
   const group = remoteArgs.rest[0];
   if (group === 'serve' || group === 'access') {
     const { serveCli, accessCli } = await import('./access-cli.js');
@@ -54,19 +54,6 @@ async function main(): Promise<void> {
       remoteArgs.rest.slice(1),
       remoteArgs.workspace ?? process.cwd(),
     );
-  }
-  if (argv.some((arg) => arg === '--remote' || arg.startsWith('--remote='))) {
-    const { values } = parseArgs({
-      args: argv,
-      options: {
-        remote: { type: 'string' },
-        session: { type: 'string' },
-        'token-stdin': { type: 'boolean' },
-      },
-    });
-    if (!values.remote) throw new CliError('USAGE');
-    const { openRemote } = await import('./access-cli.js');
-    return startRemoteRepl(await openRemote(values.remote, !!values['token-stdin']), values.session);
   }
   if (head === 'auth') throw new AuthError('设置 AI 服务请运行 saturn provider add。', 'USAGE');
   if (head === 'run' || head === 'session') return runFlagFirst(argv);
@@ -253,6 +240,8 @@ async function runFlagFirst(args: string[]): Promise<void> {
       allowPositionals: true,
       strict: true,
       options: {
+        remote: { type: 'string' },
+        'token-stdin': { type: 'boolean' },
         workspace: { type: 'string', short: 'C' },
         profile: { type: 'string' },
         'task-profile': { type: 'string' },
@@ -268,6 +257,19 @@ async function runFlagFirst(args: string[]): Promise<void> {
   }
   if (parsed.positionals.length) throw new CliError('USAGE');
   const values = parsed.values;
+  if (values.remote !== undefined || values['token-stdin']) {
+    if (
+      typeof values.remote !== 'string' ||
+      !values.remote ||
+      Object.keys(values).some((key) => !['remote', 'session', 'token-stdin'].includes(key))
+    )
+      throw new CliError('USAGE');
+    const { openRemote } = await import('./access-cli.js');
+    return startRemoteRepl(
+      await openRemote(values.remote, !!values['token-stdin']),
+      typeof values.session === 'string' ? values.session : undefined,
+    );
+  }
   const modeRef = typeof values.mode === 'string' ? values.mode : undefined;
   const skillRefs = Array.isArray(values.skill) ? (values.skill as string[]) : undefined;
   if (

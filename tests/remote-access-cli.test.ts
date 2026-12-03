@@ -47,6 +47,14 @@ it('logs in from an unrelated directory, blocks TUI writes locally and leaves th
       .poll(() => (server.exitCode === null ? stderr : 'early exit: ' + stderr), { timeout: 20000 })
       .toContain('Saturn gateway');
     expect(stderr).toContain('宿主 shell');
+    await cli(
+      ['mcp', 'add', 'fixture', '--scope', 'project', '--', 'node', '--remote=child-option'],
+      '',
+      true,
+    );
+    expect(
+      JSON.parse(await readFile(path.join(viewer, '.mcp.json'), 'utf8')).mcpServers.fixture.args,
+    ).toContain('--remote=child-option');
     const { result } = JSON.parse(await cli(['session', '--title', 'Remote test', '--json']));
     const invite = await cli(['access', 'invite', '--name', 'reviewer', '--role', 'observer']);
     const logged = await cli(
