@@ -8,6 +8,7 @@ import { CommandQueue, ReplyWriter } from '../apps/runtime-host/src/ipc.js';
 import { acquireOwnership } from '../apps/runtime-host/src/ownership.js';
 import { createCommandDispatch } from '../apps/runtime-host/src/command-dispatch.js';
 import { decodeCommand } from '@saturn-universe/protocol';
+import type { EventPosition, HostCommand, RunId, SessionId } from '@saturn-universe/core';
 
 it('skips disconnected satellite reads queued before the latest selection', async () => {
   let release!: () => void;
@@ -65,6 +66,47 @@ it('serves a read lane while a mutation is blocked and bounds queued work', asyn
   expect(await Promise.all([first, second])).toEqual([1, 2]);
   await Promise.all([mutations.close(), reads.close()]);
   await expect(mutations.submit(async () => 4)).rejects.toMatchObject({ code: 'HOST_CLOSING' });
+});
+
+it('serves context and history reads while progress is awaiting storage', async () => {
+  const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+  const { promise: stoppedAtProgress, resolve: started } = Promise.withResolvers<void>();
+  const dispatch = createCommandDispatch({
+    async execute({ command }) {
+      if (command.type === 'run.progress') {
+        started();
+        await gate;
+      }
+      return command.type;
+    },
+    status: vi.fn(),
+    shutdown: vi.fn(),
+  });
+  function submit(command: HostCommand) {
+    const request = decodeCommand(
+      JSON.stringify({
+        protocolVersion: 1,
+        requestId: randomUUID(),
+        commandId: randomUUID(),
+        command,
+      }),
+    );
+    return dispatch.submit(request, new AbortController().signal);
+  }
+  const runId = 'r' as RunId;
+  const progress = submit({ type: 'run.progress', runId, after: '0' as EventPosition, limit: 10 });
+  try {
+    await stoppedAtProgress;
+    const reads = Promise.all([
+      submit({ type: 'context.query', runId }),
+      submit({ type: 'session.history', sessionId: 's' as SessionId, limit: 10 }),
+    ]);
+    await expect(reads).resolves.toMatchObject([{ result: 'context.query' }, { result: 'session.history' }]);
+  } finally {
+    release();
+    await progress;
+    await dispatch.close();
+  }
 });
 
 it('writes replies to a real socket with backpressure and survives client disconnect', async () => {

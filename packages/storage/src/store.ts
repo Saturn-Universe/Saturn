@@ -25,6 +25,7 @@ import type {
   SurfaceReader,
   RuntimeStateReader,
   ToolExecutionReader,
+  ToolCallId,
   JournalWriter,
   JournalAppendRequest,
   EventId,
@@ -59,6 +60,7 @@ export interface SqliteStore extends RuntimeCommit, EventReader, JournalWriter {
   admission(command: RuntimeCommand): Promise<AdmissionSnapshot>;
   environmentReader: ExecutionEnvironmentReader;
   runDetails(runId: RunId): Promise<RunDetails>;
+  progressState(runId: RunId, memberRevision?: number): Promise<WorkerResult<'progressState'>>;
   pendingApprovals(runId: RunId): Promise<readonly import('@saturn-universe/core').ToolExecution[]>;
   sessionDetails(sessionId: SessionId): Promise<SessionDetails>;
   sessionModeState(sessionId: SessionId): Promise<WorkerResult<'sessionModeState'>>;
@@ -102,7 +104,9 @@ export interface SqliteStore extends RuntimeCommit, EventReader, JournalWriter {
   surfaceReader: SurfaceReader;
   contextReader: ContextStateReader;
   stateReader: RuntimeStateReader;
-  toolReader: ToolExecutionReader;
+  toolReader: ToolExecutionReader & {
+    readMany(ids: readonly ToolCallId[]): Promise<WorkerResult<'callsById'>>;
+  };
   artifactStore: ArtifactStore;
   verify(): Promise<{
     sqliteVersion: string;
@@ -207,8 +211,9 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
     throw error;
   }
   const surfaceReader: SurfaceReader = { read: (id) => call('surface', id) };
-  const toolReader: ToolExecutionReader = {
+  const toolReader: SqliteStore['toolReader'] = {
     read: (id) => call('call', id),
+    readMany: (ids) => call('callsById', ids),
     pending: (id) => call('pending', id),
     approval: (id) => call('approval', id),
   };
@@ -246,6 +251,7 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
     admission: (command) => call('admission', command),
     environmentReader: { load: (id, agentSessionId) => call('environment', id, agentSessionId) },
     runDetails: (id) => call('runDetails', id),
+    progressState: (id, memberRevision) => call('progressState', id, memberRevision),
     pendingApprovals: (id) => call('pendingApprovals', id),
     sessionDetails: (id) => call('sessionDetails', id),
     sessionModeState: (id) => call('sessionModeState', id),

@@ -15,6 +15,7 @@ import type {
   MessageId,
   RunConfig,
   RunId,
+  RunProgressPage,
   SessionId,
   ToolExecution,
   TurnId,
@@ -22,6 +23,7 @@ import type {
 } from '@saturn-universe/core';
 import { openSqliteStore } from '@saturn-universe/storage';
 import { composeRuntime } from '../apps/runtime-host/src/composition.js';
+import { createLiveText, runProgress } from '../apps/runtime-host/src/progress.js';
 import { formatProviderCatalog, parseProviderCatalog } from '../apps/runtime-host/src/provider-catalog.js';
 import { callItem, modelFixture, nativeResponse, textItem } from './fixtures/responses-fixtures.js';
 
@@ -224,6 +226,44 @@ it('replays historical planner and run.search.* events cleanly in SQLite project
       ],
     });
 
+    const live = createLiveText();
+    const progress = async (reader = store) =>
+      (await runProgress(
+        reader,
+        {
+          type: 'run.progress',
+          runId,
+          after: await reader.head(),
+          limit: 100,
+        },
+        live,
+      )) as unknown as RunProgressPage;
+    live.update(
+      {
+        ...runScope,
+        agentId: plannerAgentId,
+        agentSessionId: plannerAgentSessionId,
+        turnId,
+        inputMessageId: msgId,
+      },
+      { phase: 'thinking' },
+    );
+    live.update(
+      {
+        ...runScope,
+        agentId: branchAgentId,
+        agentSessionId: branchAgentSessionId,
+        turnId,
+        inputMessageId: msgId,
+      },
+      { phase: 'thinking' },
+    );
+    const before = await progress();
+    expect(before.liveAgents?.planner?.agentSessionId).toBe(plannerAgentSessionId);
+    expect(before.liveAgents?.b1).toBeUndefined();
+    const cached = await store.progressState(runId);
+    expect((await store.progressState(runId, cached.members?.revision)).members).toBeUndefined();
+
     await store.commit({
       commandId: randomUUID() as CommandId,
       commandHash: hash('hist-plan-search'),
@@ -328,12 +368,23 @@ it('replays historical planner and run.search.* events cleanly in SQLite project
       ],
     });
 
+    expect((await progress()).liveAgents?.b1?.agentSessionId).toBe(branchAgentSessionId);
     await store.rebuild();
     const team = await store.stateReader.team!(runId);
     expect(team?.plan?.decision).toBe('single');
     const searches = await store.stateReader.searches!(runId);
     expect(searches).toHaveLength(1);
     expect(searches[0]?.status).toBe('solved');
+    await store.close();
+    const reopened = await openSqliteStore({
+      filename: path.join(dir, 'runtime.sqlite'),
+      instanceId: randomUUID(),
+    });
+    try {
+      expect((await progress(reopened)).liveAgents?.b1?.agentSessionId).toBe(branchAgentSessionId);
+    } finally {
+      await reopened.close();
+    }
   } finally {
     await store.close();
   }

@@ -132,12 +132,85 @@ export interface RunDetails extends RunState {
   readonly tools: readonly (ProjectionState['calls'][string] & { readonly memberId?: string })[];
   readonly error?: { readonly code: string; readonly diagnosticId: string; readonly message?: string };
 }
+
+type ProgressMemberCache = {
+  generation: number;
+  membershipIds: readonly string[] | undefined;
+  attached: ReadonlyMap<AgentSessionId, string>;
+  teamMembers: ProjectionState['teams'][string]['members'] | undefined;
+  planner: AgentSessionId | undefined;
+  searches: ProjectionState['searches'][string] | undefined;
+  view: {
+    revision: number;
+    memberBySession: ReadonlyMap<AgentSessionId, string>;
+    activeMembers: ReadonlyMap<AgentSessionId, string>;
+  };
+};
+
 // The worker serializes only the requested view. Indexed lists select keys, then reuse
 // already validated projection facts; Context is assembled within the same dispatch.
 export function createProjectionReaders(
   db: Database,
   current: () => { state: ProjectionState; generation: number },
 ) {
+  const progressMembers = new Map<RunId, ProgressMemberCache>();
+  let progressRevision = 0;
+
+  function progressState(id: RunId, known?: number) {
+    const { state, generation } = current();
+    const run = found(state.runStates[id]);
+    const membershipIds = state.indexes.membershipIdsByRun[id];
+    const teamMembers = state.teams[id]?.members;
+    const planner = state.teams[id]?.plan?.plannerAgentSessionId;
+    const searches = state.searches[id];
+    let entry = progressMembers.get(id);
+    if (entry?.generation !== generation) entry = undefined;
+    if (
+      !entry ||
+      entry.membershipIds !== membershipIds ||
+      entry.teamMembers !== teamMembers ||
+      entry.planner !== planner ||
+      entry.searches !== searches
+    ) {
+      // Run membership is append-only within a generation. Reuse the existing
+      // identities when team activity changes or another AgentSession is attached.
+      const attached = new Map(entry?.attached);
+      for (const key of membershipIds?.slice(entry?.membershipIds?.length ?? 0) ?? []) {
+        const { agentSessionId, teamMemberId, searchBranchId, role, config } = found(state.memberships[key]);
+        const memberId =
+          teamMemberId ??
+          searchBranchId ??
+          (role === 'main' ? 'main' : config.modeRef === 'planner@1' ? 'planner' : undefined);
+        if (memberId) attached.set(agentSessionId, memberId);
+      }
+      const memberBySession = new Map(attached);
+      const activeMembers = new Map<AgentSessionId, string>();
+      const main = state.indexes.mainMembershipByRun[id];
+      if (main) activeMembers.set(main as AgentSessionId, 'main');
+      for (const member of teamMembers ?? []) {
+        memberBySession.set(member.agentSessionId, member.id);
+        if (member.status === 'running' || member.status === 'paused')
+          activeMembers.set(member.agentSessionId, member.id);
+      }
+      if (planner && !memberBySession.has(planner)) memberBySession.set(planner, 'planner');
+      for (const search of searches ?? [])
+        for (const branch of search.branches) memberBySession.set(branch.agentSessionId, branch.branchId);
+      entry = {
+        generation,
+        membershipIds,
+        attached,
+        teamMembers,
+        planner,
+        searches,
+        view: { revision: ++progressRevision, memberBySession, activeMembers },
+      };
+    }
+    progressMembers.delete(id);
+    progressMembers.set(id, entry);
+    if (progressMembers.size > 256) progressMembers.delete(progressMembers.keys().next().value!);
+    return { run, head: state.through, members: known === entry.view.revision ? undefined : entry.view };
+  }
+
   const surface = (key: AgentSessionId): SessionSurface => {
     const { state, generation } = current();
     const { requests: _requests, requestedCallIds: _requestedCallIds, ...view } = found(state.surfaces[key]);
@@ -163,6 +236,7 @@ export function createProjectionReaders(
   return {
     surface,
     run: (id: RunId) => found(current().state.runStates[id]),
+    progressState,
     pendingApprovals(id: RunId) {
       const { state } = current();
       return (state.indexes.pendingCallIdsByRun[id] ?? [])
@@ -227,6 +301,10 @@ export function createProjectionReaders(
         .map((row) => found(state.agentSessions[String(row.agent_session_id)]));
     },
     call: (id: ToolCallId) => found(current().state.calls[id]),
+    callsById(ids: readonly ToolCallId[]) {
+      const { state } = current();
+      return ids.map((id) => found(state.calls[id]));
+    },
     pending: (id: TurnId) => calls(id, true),
     approval(id: ApprovalId): ToolApprovalState {
       const approval = found(current().state.approvals[id]);
