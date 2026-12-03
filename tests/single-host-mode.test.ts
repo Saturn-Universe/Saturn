@@ -9,6 +9,7 @@ import type {
   CommandId,
   HostCommand,
   RunId,
+  SessionHistoryPage,
   SessionId,
   WorkspaceId,
 } from '@saturn-universe/core';
@@ -366,11 +367,16 @@ read_only_tools = ["wait_tool"]
           attempt.status === 'failed' ? attempt.error.code : attempt.status,
         ),
       ).toEqual(['responded', 'steered', 'responded']);
-      const { messages } = (await f.send({ type: 'session.history', sessionId, limit: 20 })) as {
-        messages: unknown[];
-      };
-      expect(JSON.stringify(messages)).toContain(firstSteer);
-      expect(JSON.stringify(messages)).toContain(secondSteer);
+      const historyCommand = { type: 'session.history', sessionId, limit: 20 } as const;
+      const history = await f.send(historyCommand);
+      expect(validHostCommandResult(historyCommand, history)).toBe(true);
+      const { messages } = history as unknown as SessionHistoryPage;
+      const steering = messages.filter(({ steering }) => steering === true);
+      expect(steering).toMatchObject([
+        { role: 'user', text: firstSteer },
+        { role: 'user', text: secondSteer },
+      ]);
+      expect(new Set(steering.map(({ id }) => id)).size).toBe(2);
       const persisted = JSON.stringify([
         db.prepare('SELECT payload_json FROM events').all(),
         db.prepare('SELECT message_json FROM session_messages').all(),

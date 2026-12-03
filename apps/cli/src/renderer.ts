@@ -490,6 +490,10 @@ export function renderAssistantText(text: string): string {
     .replace(/(\btool returned\s+)`?PROGRAM_NOT_FOUND\b`?/gi, '$1“the required executable is unavailable”');
 }
 
+export function renderUserText(text: string, steering?: boolean): string {
+  return steering && text ? `[steer] ${text}` : text;
+}
+
 function modelFailureMessage(error: RenderProgressEvent['error']): string {
   const message = error?.message;
   return message &&
