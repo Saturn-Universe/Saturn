@@ -75,6 +75,70 @@ it('submits overlapping appends in one request each and allocates same-Turn ordi
   }
 });
 
+it('commits concurrent journal writes together and rolls back only conflicting commands', async () => {
+  const f = await runtimeHarness();
+  const db = new Database(path.join(f.root, 'runtime.sqlite'));
+  try {
+    const { route, scope } = await startRun(f);
+    const journal = f.runtime.journal;
+    const usage = (await f.store.stateReader.run(f.task.runId)).chargedUsage;
+    const expected = await f.store.streamHeads([{ kind: 'run', id: route.runId }]);
+    const first = journal.event('run.cancel_requested', scope, { reason: 'group' });
+    const invalid = journal.event('run.cancel_requested', scope, { reason: 'duplicate transition' });
+    const interrupt = journal.event('turn.interrupted', route, {
+      turnId: f.task.turnId,
+      reason: 'cancelled',
+      usage,
+      unresolvedCallIds: [],
+    });
+
+    // A separate COMMIT after the first append would fail this deferred constraint.
+    db.exec(`CREATE TABLE batch_parent (id INTEGER PRIMARY KEY);
+      CREATE TABLE batch_child (id INTEGER REFERENCES batch_parent DEFERRABLE INITIALLY DEFERRED);
+      CREATE TRIGGER batch_probe AFTER INSERT ON command_receipts BEGIN
+        INSERT INTO batch_child SELECT 1 WHERE NEW.command_id='batched-cancel';
+        INSERT INTO batch_parent SELECT 1 WHERE NEW.command_id='batched-interrupt';
+      END`);
+    const observed: boolean[] = [];
+    const unsubscribe = f.store.subscribe(() => {
+      observed.push(Boolean(db.prepare('SELECT 1 FROM batch_parent').get()));
+    });
+    const results = await Promise.allSettled([
+      journal.append('batched-cancel', [first]),
+      journal.append('batched-invalid', [invalid]),
+      journal.append('batched-cancel', [invalid]),
+      f.store.commit({
+        commandId: 'batched-stale' as CommandId,
+        commandHash: hash(invalid),
+        correlationId: 'batched-stale',
+        actor: { kind: 'runtime', id: 'test' },
+        hostEpoch: f.store.epoch,
+        events: [invalid],
+        expected,
+      }),
+      journal.append('batched-interrupt', [interrupt]),
+    ]);
+    unsubscribe();
+    expect(results).toMatchObject([
+      { status: 'fulfilled', value: { events: [{ id: first.id }] } },
+      { status: 'rejected', reason: { code: 'INVALID_TRANSITION' } },
+      { status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } },
+      { status: 'rejected', reason: { code: 'VERSION_CONFLICT' } },
+      { status: 'fulfilled', value: { events: [{ metadata: { causationId: first.id } }] } },
+    ]);
+    expect(observed).toEqual([true, true]);
+    expect(await f.store.receipt('batched-invalid')).toBeNull();
+    expect(db.prepare('SELECT 1 FROM events WHERE event_id=?').get(invalid.id)).toBeUndefined();
+    const cancelled = await journal.append('after-batch', [
+      journal.event('run.cancelled', scope, { reason: 'group', unresolvedCallIds: [] }),
+    ]);
+    expect(cancelled.events[0]?.metadata.causationId).toBe(interrupt.id);
+  } finally {
+    db.close();
+    await f.close();
+  }
+});
+
 it.each(['pause', 'cancel'] as const)(
   'guards Agent step writes interleaved with Run %s',
   async (transition) => {
@@ -176,7 +240,7 @@ it('backfills causes from a pre-index database and repairs them during rebuild',
     await f.store.close();
     const db = new Database(path.join(f.root, 'runtime.sqlite'));
     try {
-      db.exec('DROP TABLE causal_facts; DELETE FROM schema_migrations WHERE version=7');
+      db.exec('DROP TABLE causal_facts; DELETE FROM schema_migrations WHERE version>=7');
     } finally {
       db.close();
     }

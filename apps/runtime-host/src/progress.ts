@@ -144,13 +144,24 @@ export function createLiveText() {
   };
 }
 
+type ProgressMembers = NonNullable<Awaited<ReturnType<SqliteStore['progressState']>>['members']>;
+const membersByStore = new WeakMap<SqliteStore, Map<RunId, ProgressMembers>>();
+
 export async function runProgress(
   store: SqliteStore,
   command: Extract<HostCommand, { type: 'run.progress' }>,
   liveText?: ReturnType<typeof createLiveText>,
 ): Promise<JsonValue> {
-  const state = await store.stateReader.run(command.runId);
-  const head = await store.head();
+  let memberCache = membersByStore.get(store);
+  if (!memberCache) membersByStore.set(store, (memberCache = new Map()));
+  const cached = memberCache.get(command.runId);
+  const { run: state, head, members } = await store.progressState(command.runId, cached?.revision);
+  const resolved = (members ?? cached)!;
+  if (resolved.revision >= (memberCache.get(command.runId)?.revision ?? 0)) {
+    memberCache.delete(command.runId);
+    memberCache.set(command.runId, resolved);
+    if (memberCache.size > 256) memberCache.delete(memberCache.keys().next().value!);
+  }
   if (BigInt(command.after) > BigInt(head))
     throw new RuntimeError('INVALID_CURSOR', 'Cursor is ahead of EventLog');
   // Bound the page by the observed Run projection. A terminal status can never overtake its events.
@@ -160,7 +171,7 @@ export async function runProgress(
     ? await store.readRunPage(command.runId, command.after, through, command.limit)
     : [];
   let cursor = !hasRange ? command.after : events.length < command.limit ? through : events.at(-1)!.position;
-  const { memberBySession, activeMembers } = await resolveMemberMap(store, command.runId, events);
+  const { memberBySession, activeMembers } = resolved;
   const liveAgents = new Map<string, LiveAgentTelemetry>();
   if (state.status === 'running' || state.status === 'paused' || state.status === 'cancelling') {
     for (const [agentSessionId, memberId] of activeMembers)
@@ -285,61 +296,6 @@ export async function runTimeline(
     }),
     ...(matching.length > events.length ? { nextAfter: events.at(-1)!.position } : {}),
   } satisfies RunTimelinePage & JsonValue;
-}
-
-async function resolveMemberMap(
-  store: SqliteStore,
-  runId: Extract<HostCommand, { type: 'run.progress' }>['runId'],
-  events: readonly RuntimeEvent[],
-) {
-  const memberBySession = new Map<AgentSessionId, string>();
-  const activeMembers = new Map<AgentSessionId, string>();
-  const mainEnv = await store.environmentReader.load(runId).catch(() => undefined);
-  if (mainEnv) {
-    memberBySession.set(mainEnv.route.agentSessionId, 'main');
-    activeMembers.set(mainEnv.route.agentSessionId, 'main');
-  }
-  const team = await store.stateReader.team?.(runId);
-  if (team) {
-    for (const member of team.members) {
-      memberBySession.set(member.agentSessionId, member.id);
-      if (member.status === 'running' || member.status === 'paused')
-        activeMembers.set(member.agentSessionId, member.id);
-    }
-    if (team.plan?.plannerAgentSessionId && !memberBySession.has(team.plan.plannerAgentSessionId))
-      memberBySession.set(team.plan.plannerAgentSessionId, 'planner');
-  }
-  const searches = await store.stateReader.searches?.(runId).catch(() => undefined);
-  if (searches) {
-    for (const search of searches) {
-      for (const branch of search.branches) {
-        memberBySession.set(branch.agentSessionId, branch.branchId);
-      }
-    }
-  }
-  const owned = await store.stateReader.ownedAgentSessions(runId);
-  for (const session of owned) {
-    if (memberBySession.has(session.id)) continue;
-    const env = await store.environmentReader.load(runId, session.id).catch(() => undefined);
-    if (env?.config.modeRef === 'planner@1') {
-      memberBySession.set(session.id, 'planner');
-    }
-  }
-  for (const event of events) {
-    if (event.type === 'run.search.branch.created') {
-      memberBySession.set(event.payload.agentSessionId, event.payload.branchId);
-      continue;
-    }
-    if (event.type !== 'run.agent.attached') continue;
-    const { membership } = event.payload;
-    if (membership.teamMemberId) memberBySession.set(membership.agentSessionId, membership.teamMemberId);
-    else if (membership.searchBranchId)
-      memberBySession.set(membership.agentSessionId, membership.searchBranchId);
-    else if (membership.role === 'main') memberBySession.set(membership.agentSessionId, 'main');
-    else if (membership.config.modeRef === 'planner@1')
-      memberBySession.set(membership.agentSessionId, 'planner');
-  }
-  return { memberBySession, activeMembers };
 }
 
 type ProgressEventRow = Record<string, JsonValue> & RunProgressPage['events'][number];
@@ -507,13 +463,10 @@ async function resolveToolCalls(store: SqliteStore, events: readonly RuntimeEven
     const id = toolCallId(event);
     if (id) needed.add(id);
   }
-  await Promise.all(
-    [...needed]
-      .filter((id) => !calls.has(id))
-      .map(async (id) => {
-        calls.set(id, (await store.toolReader.read(id)).call);
-      }),
-  );
+  const missing = [...needed].filter((id) => !calls.has(id));
+  if (missing.length) {
+    for (const { call } of await store.toolReader.readMany(missing)) calls.set(call.id, call);
+  }
   return calls;
 }
 

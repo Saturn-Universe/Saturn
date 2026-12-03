@@ -27,10 +27,9 @@ import type {
   TurnId,
   WorkspaceId,
 } from '@saturn-universe/core';
-import type { ProjectionState } from '@saturn-universe/projections';
 import { openSqliteStore } from '../dist/index.js';
 import { Sqlite } from './driver.js';
-import { unpackStoredJson } from './stored-json.js';
+import { readCheckpoint } from './projection-checkpoint.js';
 
 const time = '2026-11-24T00:00:00.000Z';
 const hash = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex');
@@ -131,7 +130,7 @@ describe('storage & projection compaction regression', () => {
     const backgroundDigest = hash(backgroundMessages);
     const epochId = hash({ agentSessionId, turnId, configDigest });
 
-    let store = await openSqliteStore({ filename, instanceId: 'compact-1', checkpointInterval: 10 });
+    let store = await openSqliteStore({ filename, instanceId: 'compact-1', checkpointInterval: 1 });
     try {
       let wsSeq = 0;
       let sessSeq = 0;
@@ -631,13 +630,19 @@ describe('storage & projection compaction regression', () => {
       const db = new Sqlite(filename, { readonly: true });
       try {
         const checkpointRows = db
-          .prepare("SELECT through_position, snapshot_json FROM checkpoints WHERE projection_name='core'")
-          .all() as { through_position: number; snapshot_json: string }[];
+          .prepare("SELECT snapshot_json FROM checkpoints WHERE projection_name='core'")
+          .all();
         expect(checkpointRows).toHaveLength(1);
 
-        const snapshotJson = checkpointRows[0]!.snapshot_json;
-        const snapshotBytes = Buffer.byteLength(snapshotJson, 'utf8');
-        const parsedSnapshot = JSON.parse(unpackStoredJson(snapshotJson)) as ProjectionState;
+        const snapshot = checkpointRows[0]!.snapshot_json;
+        if (!Buffer.isBuffer(snapshot)) throw new Error('expected a BLOB checkpoint');
+        const snapshotBytes = snapshot.length;
+        const { state: parsedSnapshot } = readCheckpoint(
+          db,
+          snapshotBeforeClose.generation,
+          snapshotBeforeClose.state.through,
+        );
+        expect(parsedSnapshot.through).toBe(snapshotBeforeClose.state.through);
 
         // Verify settled models, surface.requests, and continuations carry zero heavy O(N^2) fields
         expect(Object.keys(parsedSnapshot.surfaces[agentSessionId]!.requests)).toHaveLength(0);
