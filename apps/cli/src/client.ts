@@ -20,8 +20,22 @@ type HostReply =
   | Extract<ProtocolReply, { ok: true }>
   | (Omit<Extract<ProtocolReply, { ok: false }>, 'error'> & { readonly error: CliError });
 
+export interface HostTransport {
+  exchange(
+    request: ReturnType<typeof decodeCommand>,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<string>;
+}
+
+export type HostTarget = string | HostTransport;
+
+export function localHostTransport(root: string): HostTransport {
+  return { exchange: (envelope, timeout, signal) => exchangeIpc(root, envelope, timeout, signal) };
+}
+
 export async function request(
-  root: string,
+  target: HostTarget,
   command: unknown,
   commandId: string,
   timeoutMs = MAX_HOST_REQUEST_TIMEOUT_MS,
@@ -38,9 +52,41 @@ export async function request(
   }
   const timeout = Math.min(timeoutMs, MAX_HOST_REQUEST_TIMEOUT_MS);
   if (!Number.isFinite(timeout) || timeout < 0) throw new RangeError('Invalid Host request timeout');
+  const transport = typeof target === 'string' ? localHostTransport(target) : target;
+  const frame = await transport.exchange(decoded, timeout, signal);
+  try {
+    const reply = decodeReply(frame);
+    if (
+      reply.requestId !== decoded.requestId ||
+      (reply.ok && !validHostCommandResult(decoded.command, reply.result))
+    )
+      throw new Error();
+    if (!reply.ok) {
+      const { code, message, retryable } = reply.error;
+      return {
+        ...reply,
+        error: new CliError(
+          safeCode(code),
+          /\[diagnosticId: ([a-f0-9-]{36})\]/.exec(message)?.[1],
+          retryable,
+        ),
+      };
+    }
+    return reply;
+  } catch {
+    throw new CliError('INVALID_REPLY');
+  }
+}
+
+async function exchangeIpc(
+  root: string,
+  decoded: ReturnType<typeof decodeCommand>,
+  timeout: number,
+  signal?: AbortSignal,
+): Promise<string> {
   const deadline = timeout === 0 ? Infinity : performance.now() + timeout;
   const { endpoint } = resolveHostEndpoint(root);
-  const frame = await new Promise<string>((resolve, reject) => {
+  return new Promise<string>((resolve, reject) => {
     const socket = connect({ path: endpoint, ...(signal ? { signal } : {}) });
     const reader = new IpcFrameReader(maxReplyBodyBytes);
     let settled = false;
@@ -80,28 +126,6 @@ export async function request(
     });
     socket.once('close', () => fail('HOST_DISCONNECTED'));
   });
-  try {
-    const reply = decodeReply(frame);
-    if (
-      reply.requestId !== decoded.requestId ||
-      (reply.ok && !validHostCommandResult(decoded.command, reply.result))
-    )
-      throw new Error();
-    if (!reply.ok) {
-      const { code, message, retryable } = reply.error;
-      return {
-        ...reply,
-        error: new CliError(
-          safeCode(code),
-          /\[diagnosticId: ([a-f0-9-]{36})\]/.exec(message)?.[1],
-          retryable,
-        ),
-      };
-    }
-    return reply;
-  } catch {
-    throw new CliError('INVALID_REPLY');
-  }
 }
 
 export async function workspaceRoot(value: string): Promise<string> {

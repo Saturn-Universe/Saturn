@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import type { HostCommandInput, HostCommandResults } from '@saturn-universe/protocol';
 import { CliError } from './cli-diagnostics.js';
-import { request } from './client.js';
+import { request, type HostTarget } from './client.js';
 import type { ReconciliationRequest } from './reconcile-command.js';
 
 interface HostCommandOptions {
@@ -12,7 +12,7 @@ interface HostCommandOptions {
 }
 
 export async function sendHostCommand<Type extends keyof HostCommandResults>(
-  root: string,
+  root: HostTarget,
   command: { readonly type: Type } & Extract<HostCommandInput, { readonly type: Type }>,
   { commandId = randomUUID(), timeoutMs, signal }: HostCommandOptions = {},
 ): Promise<HostCommandResults[Type]> {

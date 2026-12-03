@@ -27,6 +27,7 @@ export function parseHostArguments(args: readonly string[]) {
   let profile: string | undefined;
   let taskProfile: string | undefined;
   let mode: string | undefined;
+  let gatewayIdentity: string | undefined;
   let inspectModes = false;
   let allowUnsafeSandboxFallback = false;
   for (let i = 0; i < args.length; i++) {
@@ -35,9 +36,13 @@ export function parseHostArguments(args: readonly string[]) {
       allowUnsafeSandboxFallback = true;
     } else if (arg === '--inspect-modes') {
       inspectModes = true;
-    } else if (['--config', '--profile', '--task-profile', '--mode'].includes(arg)) {
+    } else if (['--config', '--profile', '--task-profile', '--mode', '--gateway-identity'].includes(arg)) {
       const value = args[++i];
       if (!value || value.startsWith('--')) throw invalid();
+      if (arg === '--gateway-identity') {
+        if (gatewayIdentity) throw invalid();
+        gatewayIdentity = value;
+      }
       if (arg === '--config') {
         if (configFile) throw invalid();
         configFile = value;
@@ -65,6 +70,7 @@ export function parseHostArguments(args: readonly string[]) {
     ...(profile ? { profile } : {}),
     ...(taskProfile ? { taskProfile } : {}),
     ...(mode ? { mode } : {}),
+    ...(gatewayIdentity ? { gatewayIdentity } : {}),
     ...(inspectModes ? { inspectModes: true } : {}),
     ...(allowUnsafeSandboxFallback ? { allowUnsafeSandboxFallback: true } : {}),
   };
