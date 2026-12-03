@@ -1,5 +1,6 @@
 import {
   RuntimeError,
+  defaultTeamConcurrency,
   resolveEffectiveTeamConcurrency,
   teamNotifyMessagePrefix,
   validateTeamConfig,
@@ -31,6 +32,7 @@ export interface SpawnTeamCallerContext {
 }
 
 export interface CreateSpawnTeamToolOptions {
+  readonly legacyLimits?: boolean;
   readonly includeSandboxProfile?: boolean;
   readonly includeWorkSubpath?: boolean;
   readonly resolveCaller?: (ctx: ToolContext) => Promise<SpawnTeamCallerContext>;
@@ -56,28 +58,30 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
   const includeSandboxProfile = options?.includeSandboxProfile === true;
   const includeWorkSubpath = options?.includeWorkSubpath === true;
   const resolveModeRef = options?.resolveModeRef;
-  const isV2 = includeSandboxProfile || includeWorkSubpath;
+  const extended = includeSandboxProfile || includeWorkSubpath;
+  const legacyLimits = options?.legacyLimits === true;
+  const version = resolveModeRef ? 6 : extended ? 5 : 4;
   return {
     definition: {
       name: spawnTeamToolName,
-      version: resolveModeRef ? '3' : isV2 ? '2' : '1',
-      description: isV2
+      version: String(legacyLimits ? version - 3 : version),
+      description: extended
         ? "Default to handling single-file, single-binary, simple linear verification, or short-command tasks directly as a single agent; do NOT spawn workers for simple static checks, a single debugging session, or short validation scripts. Call spawn_team only when the task genuinely contains 2+ time-consuming, independent modules or subsystems (e.g., separate services, frontend/backend splits, or parallel multi-module analysis in a large codebase) where you need parallel coverage while occupied elsewhere. Give each worker a strictly non-overlapping scope and concrete deliverable so teammates do not repeat identical baseline checks. members[].parent is optional and defaults to the current caller ('main' for the main session, or your own member ID for a Depth-1 worker; main-session aliases 'coordinator', 'root', and 'self' automatically normalize to 'main'). End your turn immediately with NO further tool calls after calling this tool so the runtime executes the team workers and returns their reports in the next turn."
         : 'Default to handling single-file, single-binary, simple linear verification, or short-command tasks directly as a single agent; do NOT spawn workers for simple static checks, a single debugging session, or short validation scripts. Call spawn_team only when the task genuinely contains 2+ time-consuming, independent modules or subsystems (e.g., separate services, frontend/backend splits, or parallel multi-module analysis in a large codebase) where you need parallel coverage while occupied elsewhere. Give each worker a strictly non-overlapping scope and concrete deliverable so teammates do not repeat identical baseline checks. End your turn immediately with NO further tool calls after calling this tool so the runtime executes the team workers and returns their reports in the next turn.',
       inputSchema: {
         type: 'object',
         properties: {
           reason: { type: 'string', minLength: 1, maxLength: 1000 },
-          concurrency: { type: 'integer', minimum: 1, maximum: 16 },
+          concurrency: { type: 'integer', minimum: 1, ...(legacyLimits ? { maximum: 16 } : {}) },
           members: {
             type: 'array',
             minItems: 1,
-            maxItems: 15,
+            ...(legacyLimits ? { maxItems: 15 } : {}),
             items: {
               type: 'object',
               properties: {
                 id: { type: 'string', minLength: 1, maxLength: 64 },
-                parent: isV2
+                parent: extended
                   ? {
                       type: 'string',
                       minLength: 1,
@@ -86,7 +90,7 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
                         "Optional parent member ID. Omit to default to the current caller ('main' for the main coordinator, or your own member ID for a Depth-1 worker). For the main coordinator, 'coordinator', 'root', and 'self' normalize to 'main'.",
                     }
                   : { type: 'string', minLength: 1, maxLength: 64 },
-                task: { type: 'string', minLength: 1, maxLength: isV2 ? 8000 : 4000 },
+                task: { type: 'string', minLength: 1, maxLength: extended ? 8000 : 4000 },
                 ...(resolveModeRef
                   ? {
                       modeRef: {
@@ -112,7 +116,7 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
                     }
                   : {}),
               },
-              required: isV2 ? ['id', 'task'] : ['id', 'parent', 'task'],
+              required: extended ? ['id', 'task'] : ['id', 'parent', 'task'],
               additionalProperties: false,
             },
           },
@@ -192,11 +196,18 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
             );
           }
         }
+        if (
+          parsed.concurrency !== undefined &&
+          (!Number.isSafeInteger(parsed.concurrency) || parsed.concurrency < 1)
+        )
+          return invalidTeam('concurrency must be a positive integer');
+        const maxConcurrency =
+          caller.maxConcurrentWorkers ?? (legacyLimits ? undefined : defaultTeamConcurrency);
         const concurrency =
-          parsed.concurrency === undefined || caller.maxConcurrentWorkers === undefined
+          parsed.concurrency === undefined || maxConcurrency === undefined
             ? parsed.concurrency
             : resolveEffectiveTeamConcurrency(parsed.concurrency, {
-                teamMaxConcurrency: caller.maxConcurrentWorkers,
+                teamMaxConcurrency: maxConcurrency,
               });
         const team: TeamConfig = {
           members,

@@ -114,10 +114,11 @@ export function planTeam(
       validateTeamConfig(team);
     }
     const historicalTasks = current?.tasks ?? [];
+    const historicalIds = new Set(historicalTasks.map(({ memberId }) => memberId));
     const maxWorkers = maxRunTeamWorkers(mainMembership.config);
     if (
       historicalTasks.length + team.members.length > maxWorkers ||
-      team.members.some(({ id }) => historicalTasks.some(({ memberId }) => memberId === id))
+      team.members.some(({ id }) => historicalIds.has(id))
     )
       invalid('team wave exceeds the Run member limit or reuses a member ID');
     if (isWorkerSubSpawner && spawnerMember) {

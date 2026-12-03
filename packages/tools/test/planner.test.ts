@@ -10,10 +10,10 @@ describe('submit_plan tool', () => {
     expect(binding.definition.name).toBe(plannerToolName);
     const registry = new Registry('planner', ['planner']);
     registry.register(binding.definition, binding.handler);
-    expect(registry.validateInput('submit_plan', '1', { decision: 'single', reason: 'Simple task' })).toBe(
+    expect(registry.validateInput('submit_plan', '2', { decision: 'single', reason: 'Simple task' })).toBe(
       true,
     );
-    expect(registry.validateInput('submit_plan', '1', { decision: 'single', reason: 'x', extra: true })).toBe(
+    expect(registry.validateInput('submit_plan', '2', { decision: 'single', reason: 'x', extra: true })).toBe(
       false,
     );
 
@@ -106,7 +106,7 @@ describe('submit_plan tool', () => {
     const registry = new Registry('planner', ['planner']);
     registry.register(binding.definition, binding.handler);
     expect(
-      registry.validateInput('submit_plan', '1', {
+      registry.validateInput('submit_plan', '2', {
         decision: 'single',
         reason: 'Inspect and fix',
         evidence: ['src/app.ts:42'],
@@ -115,7 +115,7 @@ describe('submit_plan tool', () => {
       }),
     ).toBe(true);
     expect(
-      registry.validateInput('submit_plan', '1', {
+      registry.validateInput('submit_plan', '2', {
         decision: 'single',
         reason: 'Too many criteria',
         verification_criteria: Array.from({ length: 11 }, (_, i) => `criterion ${i}`),

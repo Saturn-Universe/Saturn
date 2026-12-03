@@ -10,8 +10,6 @@ export const teamRootId = 'main';
 export const plannerMemberId = 'planner';
 export const defaultTeamConcurrency = 4;
 export const maxTeamDepth = 2;
-export const maxTeamMembers = 16;
-export const maxAsyncTeamMembers = 256;
 export const teamModeSelectorPattern =
   /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:@[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$/;
 export const teamMemberIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -39,9 +37,8 @@ export function resolveEffectiveTeamConcurrency(
   return Math.max(1, Math.min(concurrency, config?.teamMaxConcurrency ?? concurrency));
 }
 
-export function maxRunTeamWorkers(config: Pick<RunConfig, 'teamAsyncCoordinator' | 'teamHint'>): number {
-  if (config.teamHint?.maxMembers !== undefined) return config.teamHint.maxMembers;
-  return isAsyncCoordinatorConfig(config) ? maxAsyncTeamMembers : maxTeamMembers - 1;
+export function maxRunTeamWorkers(config: Pick<RunConfig, 'teamHint'>): number {
+  return config.teamHint?.maxMembers ?? Infinity;
 }
 
 export function coordinatorPollIntervalMs(config: Pick<RunConfig, 'coordinatorPollIntervalMs'>): number {
@@ -82,16 +79,12 @@ export function validateTeamConfig(
   options?: { readonly rootId?: string; readonly maxDepth?: number },
 ): asserts value is TeamConfig {
   if (!isRecord(value) || !Array.isArray(value.members)) invalid('team members must be an array');
-  if (value.members.length + 1 > maxTeamMembers) invalid(`team exceeds ${maxTeamMembers} members`);
   const concurrency = value.concurrency;
   if (
     concurrency !== undefined &&
-    (typeof concurrency !== 'number' ||
-      !Number.isSafeInteger(concurrency) ||
-      concurrency < 1 ||
-      concurrency > maxTeamMembers)
+    (typeof concurrency !== 'number' || !Number.isSafeInteger(concurrency) || concurrency < 1)
   )
-    invalid(`team concurrency must be between 1 and ${maxTeamMembers}`);
+    invalid('team concurrency must be a positive integer');
   if (
     value.rootId !== undefined &&
     (typeof value.rootId !== 'string' || !teamMemberIdPattern.test(value.rootId))
@@ -152,20 +145,16 @@ export function validatePlannerConfig(value: unknown): asserts value is PlannerC
     invalid('planner mode must be auto or force_team');
   if (
     value.maxMembers !== undefined &&
-    (typeof value.maxMembers !== 'number' ||
-      !Number.isSafeInteger(value.maxMembers) ||
-      value.maxMembers < 1 ||
-      value.maxMembers > maxTeamMembers - 1)
+    (typeof value.maxMembers !== 'number' || !Number.isSafeInteger(value.maxMembers) || value.maxMembers < 1)
   )
-    invalid(`planner maxMembers must be between 1 and ${maxTeamMembers - 1}`);
+    invalid('planner maxMembers must be a positive integer');
   if (
     value.concurrency !== undefined &&
     (typeof value.concurrency !== 'number' ||
       !Number.isSafeInteger(value.concurrency) ||
-      value.concurrency < 1 ||
-      value.concurrency > maxTeamMembers)
+      value.concurrency < 1)
   )
-    invalid(`planner concurrency must be between 1 and ${maxTeamMembers}`);
+    invalid('planner concurrency must be a positive integer');
 }
 
 export function validateTeamHintConfig(value: unknown): asserts value is TeamHintConfig {
@@ -174,20 +163,16 @@ export function validateTeamHintConfig(value: unknown): asserts value is TeamHin
     invalid('teamHint force must be a boolean');
   if (
     value.maxMembers !== undefined &&
-    (typeof value.maxMembers !== 'number' ||
-      !Number.isSafeInteger(value.maxMembers) ||
-      value.maxMembers < 1 ||
-      value.maxMembers > maxTeamMembers - 1)
+    (typeof value.maxMembers !== 'number' || !Number.isSafeInteger(value.maxMembers) || value.maxMembers < 1)
   )
-    invalid(`teamHint maxMembers must be between 1 and ${maxTeamMembers - 1}`);
+    invalid('teamHint maxMembers must be a positive integer');
   if (
     value.concurrency !== undefined &&
     (typeof value.concurrency !== 'number' ||
       !Number.isSafeInteger(value.concurrency) ||
-      value.concurrency < 1 ||
-      value.concurrency > maxTeamMembers)
+      value.concurrency < 1)
   )
-    invalid(`teamHint concurrency must be between 1 and ${maxTeamMembers}`);
+    invalid('teamHint concurrency must be a positive integer');
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
