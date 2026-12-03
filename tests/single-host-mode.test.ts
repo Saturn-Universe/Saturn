@@ -9,6 +9,7 @@ import type {
   CommandId,
   HostCommand,
   RunId,
+  SessionHistoryPage,
   SessionId,
   WorkspaceId,
 } from '@saturn-universe/core';
@@ -366,11 +367,16 @@ read_only_tools = ["wait_tool"]
           attempt.status === 'failed' ? attempt.error.code : attempt.status,
         ),
       ).toEqual(['responded', 'steered', 'responded']);
-      const { messages } = (await f.send({ type: 'session.history', sessionId, limit: 20 })) as {
-        messages: unknown[];
-      };
-      expect(JSON.stringify(messages)).toContain(firstSteer);
-      expect(JSON.stringify(messages)).toContain(secondSteer);
+      const historyCommand = { type: 'session.history', sessionId, limit: 20 } as const;
+      const history = await f.send(historyCommand);
+      expect(validHostCommandResult(historyCommand, history)).toBe(true);
+      const { messages } = history as unknown as SessionHistoryPage;
+      const steering = messages.filter(({ steering }) => steering === true);
+      expect(steering).toMatchObject([
+        { role: 'user', text: firstSteer },
+        { role: 'user', text: secondSteer },
+      ]);
+      expect(new Set(steering.map(({ id }) => id)).size).toBe(2);
       const persisted = JSON.stringify([
         db.prepare('SELECT payload_json FROM events').all(),
         db.prepare('SELECT message_json FROM session_messages').all(),
@@ -1395,64 +1401,74 @@ read_only_tools = ["${name}_lookup"]
 }
 
 it.each([
-  { requested: undefined, expected: 2 },
-  { requested: 1, expected: 1 },
-  { requested: 8, expected: 3 },
-])('uses concurrency $expected for a Mode team request of $requested', async ({ requested, expected }) => {
-  const workers = ['one', 'two', 'three'].map((id) => ({ id, parent: 'main', task: 'worker-' + id }));
-  let dispatched = false;
-  const f = await createModeHarness(
-    async (body) => {
-      const first = JSON.stringify((body.input as unknown[])[0]);
-      if (first.includes('worker-')) return { response: nativeResponse() };
-      if (dispatched) return { response: nativeResponse() };
-      dispatched = true;
-      return {
-        response: nativeResponse([
-          callItem(
-            'spawn_team',
-            JSON.stringify({
-              reason: 'Verify scheduler settings',
-              members: workers,
-              ...(requested === undefined ? {} : { concurrency: requested }),
-            }),
-          ),
-        ]),
-      };
-    },
-    { mode: 'bounded' },
-  );
-  try {
-    await writeFile(
-      f.configFile!,
-      (await readFile(f.configFile!, 'utf8')) +
-        `
+  { requested: undefined, expected: 2, max: 3, workerCount: 3 },
+  { requested: 1, expected: 1, max: 3, workerCount: 3 },
+  { requested: 8, expected: 3, max: 3, workerCount: 3 },
+  { requested: 32, expected: 32, max: 64, workerCount: 20 },
+  { requested: 32, expected: 4, max: undefined, workerCount: 6 },
+])(
+  'uses concurrency $expected for a Mode team request of $requested',
+  async ({ requested, expected, max, workerCount }) => {
+    const workers = Array.from({ length: workerCount }, (_, index) => ({
+      id: `worker-${index}`,
+      parent: 'main',
+      task: `worker-${index}`,
+    }));
+    let dispatched = false;
+    const f = await createModeHarness(
+      async (body) => {
+        const first = JSON.stringify((body.input as unknown[])[0]);
+        if (first.includes('worker-')) return { response: nativeResponse() };
+        if (dispatched) return { response: nativeResponse() };
+        dispatched = true;
+        return {
+          response: nativeResponse([
+            callItem(
+              'spawn_team',
+              JSON.stringify({
+                reason: 'Verify scheduler settings',
+                members: workers,
+                ...(requested === undefined ? {} : { concurrency: requested }),
+              }),
+            ),
+          ]),
+        };
+      },
+      max === undefined ? {} : { mode: 'bounded' },
+    );
+    try {
+      if (max !== undefined)
+        await writeFile(
+          f.configFile!,
+          (await readFile(f.configFile!, 'utf8')) +
+            `
 [modes."bounded@1".team]
 async_coordinator = true
 max_depth = 1
 default_concurrency = 2
-max_concurrency = 3
-max_active_depth1 = 3
+max_concurrency = ${max}
+max_active_depth1 = ${max}
 worker_soft_checkpoint_ms = 13500
 `,
-    );
-    await f.start();
-    const target = await f.createWorkspaceAndSession();
-    const { runId } = await submitModeTurn(f, target, 'Run worker checks');
-    await f.waitFor(runId, 'completed');
-    const team = await f.store.stateReader.team!(runId);
-    expect(team?.concurrency).toBe(expected);
-    expect(team?.tasks).toHaveLength(3);
-    for (const worker of team!.members.filter(({ parent }) => parent !== null)) {
-      expect((await f.store.environmentReader.load(runId, worker.agentSessionId)).config).toMatchObject({
-        workerSoftCheckpointMs: 13500,
-        teamMaxActiveDepth1: 3,
-      });
+        );
+      await f.start();
+      const target = await f.createWorkspaceAndSession();
+      const { runId } = await submitModeTurn(f, target, 'Run worker checks');
+      await f.waitFor(runId, 'completed');
+      const team = await f.store.stateReader.team!(runId);
+      expect(team?.concurrency).toBe(expected);
+      expect(team?.tasks).toHaveLength(workerCount);
+      for (const worker of team!.members.filter(({ parent }) => parent !== null)) {
+        expect((await f.store.environmentReader.load(runId, worker.agentSessionId)).config).toMatchObject({
+          teamMaxConcurrency: max ?? 4,
+          ...(max === undefined ? {} : { workerSoftCheckpointMs: 13500, teamMaxActiveDepth1: max }),
+        });
+      }
+    } finally {
+      await f.close();
     }
-  } finally {
-    await f.close();
-  }
-});
+  },
+);
 
 it('rejects depth two in both submitted teams and spawn_team when Mode max_depth is one', async () => {
   const members = [

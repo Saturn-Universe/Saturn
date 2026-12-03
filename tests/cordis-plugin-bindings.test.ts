@@ -1494,7 +1494,7 @@ it.each(['unbound', 'pre-guidance'] as const)(
         parameters: unknown;
       }[];
       // Unbound v6 resolves its historical spawn schema; bound runs use their recorded definition.
-      const legacySpawn = createSpawnTeamTool().definition;
+      const legacySpawn = createSpawnTeamTool({ legacyLimits: true }).definition;
       const expected = initial.map((tool) =>
         kind === 'unbound' && tool.name === spawnTeamToolName
           ? { ...tool, description: legacySpawn.description, parameters: legacySpawn.inputSchema }

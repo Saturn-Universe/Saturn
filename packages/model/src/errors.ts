@@ -42,6 +42,10 @@ export class GatewayError extends Error {
   }
 }
 
+export function unsupportedCapability(reason: string): GatewayError {
+  return new GatewayError('unsupported_capability', false, false, undefined, reason);
+}
+
 export function classify(error: unknown, signal: AbortSignal): GatewayError {
   if (signal.aborted) {
     if (signal.reason instanceof GatewayError) return signal.reason;

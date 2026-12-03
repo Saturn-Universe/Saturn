@@ -509,6 +509,7 @@ function createToolsService(
   const freeze = (
     runConfig: RunConfig,
     target: ContributionTarget = { role: primaryRole(runConfig) },
+    legacyTeamTools = false,
   ): Pick<RunConfig, 'toolSnapshot'> & { pluginBindings: NonNullable<RunConfig['pluginBindings']> } => {
     const mcp = checkToolSet(runConfig);
     const overrides = new Map(
@@ -519,8 +520,9 @@ function createToolsService(
         )
         .map((entry) => [entry.name, entry]),
     );
+    const spawnVersion = legacyTeamTools ? '3' : registry.isActive(spawnTeamToolName, '6') ? '6' : '5';
     if (
-      runConfig.teamDefaultConcurrency !== undefined &&
+      (!legacyTeamTools || runConfig.teamDefaultConcurrency !== undefined) &&
       (runConfig.toolSetVersion === '4' ||
         mcp ||
         [
@@ -529,11 +531,18 @@ function createToolsService(
           phaseOneToolSetVersion,
           workspaceToolSetVersion,
         ].includes(runConfig.toolSetVersion)) &&
-      registry.isActive(spawnTeamToolName, '3') &&
+      registry.isActive(spawnTeamToolName, spawnVersion) &&
       !overrides.has(spawnTeamToolName)
     ) {
-      overrides.set(spawnTeamToolName, { name: spawnTeamToolName, version: '3', toolSets: [] });
+      overrides.set(spawnTeamToolName, { name: spawnTeamToolName, version: spawnVersion, toolSets: [] });
     }
+    if (
+      !legacyTeamTools &&
+      runConfig.toolSetVersion === 'planner' &&
+      registry.isActive(plannerToolName, '2') &&
+      !overrides.has(plannerToolName)
+    )
+      overrides.set(plannerToolName, { name: plannerToolName, version: '2', toolSets: [] });
     const filtered = configForToolRole(runConfig, target.role);
     const snapshot = registry.snapshotForAdmission(filtered, overrides, ({ name, version, scopeKey }) =>
       knownPluginTools.has(

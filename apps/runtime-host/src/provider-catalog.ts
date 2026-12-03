@@ -300,6 +300,7 @@ function expandProfile(
     name,
     providerId,
     revision: value.revision ?? '1',
+    // Keep existing bindings on v1. Responses wire capture handles provider-specific reasoning fields.
     codecVersion: value.codec_version ?? 1,
     baseURL: override.base_url ?? value.base_url,
     modelId,

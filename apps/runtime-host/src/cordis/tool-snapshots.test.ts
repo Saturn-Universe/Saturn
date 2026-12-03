@@ -253,6 +253,12 @@ it('preserves historical snapshot bytes across all six tool plugin mount orders'
           expect.objectContaining({ name: 'grep', version: '1' }),
         ]),
       );
+      const admitted = tools.freeze({ modeRef: 'default@1', toolSetVersion: current } as RunConfig);
+      const spawn = admitted.toolSnapshot?.definitions.find(({ name }) => name === 'spawn_team');
+      expect(spawn).toMatchObject({ version: '5' });
+      expect(spawn?.inputSchema).not.toHaveProperty('properties.members.maxItems');
+      expect(spawn?.inputSchema).not.toHaveProperty('properties.concurrency.maximum');
+      await expect(tools.registry.resolveFrozen(spawn!)).resolves.toHaveProperty('definition', spawn);
       expect(tools.mcpServers).toEqual([
         { id: 'alpha', discovery: 'ready', toolCount: 2 },
         { id: 'zeta', discovery: 'ready', toolCount: 2 },
@@ -260,7 +266,7 @@ it('preserves historical snapshot bytes across all six tool plugin mount orders'
       const serialized: string[][] = [[JSON.stringify(currentSnapshot)]];
       for (const [toolSetVersion, ...expected] of historical) {
         const base = { modeRef: 'default@1', toolSetVersion } as RunConfig;
-        const parent = { ...base, team, ...tools.freeze({ ...base, team }) };
+        const parent = { ...base, team, ...tools.freeze({ ...base, team }, undefined, true) };
         const worker = (await tools.freezeWorker(parent, team)).toolSnapshot;
         const historicalWorker = (await tools.freezeWorker(base, team)).toolSnapshot;
         expect(JSON.stringify(historicalWorker)).toBe(JSON.stringify(worker));

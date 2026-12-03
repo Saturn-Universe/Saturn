@@ -964,7 +964,7 @@ it.each([
 
 it('keeps the submitted prompt and a later steering message distinct across history pages', async () => {
   const prompt = { id: 'original', runId: 'same-run', position: '3', role: 'user', text: 'First prompt' };
-  const steering = { id: 'follow-up', runId: 'same-run', position: '5', role: 'user' };
+  const steering = { id: 'follow-up', runId: 'same-run', position: '5', role: 'user', steering: true };
   mocks.send.mockImplementation(async (_root, command) => {
     if (command.type === 'session.query') return { id: command.sessionId };
     if (command.type === 'session.history.message') return { ...steering, text: 'detail' };
@@ -986,11 +986,11 @@ it('keeps the submitted prompt and a later steering message distinct across hist
 
   expect
     .soft(prependHistory)
-    .toHaveBeenNthCalledWith(1, [{ kind: 'user', text: 'Later ', key: 'message:follow-up' }]);
+    .toHaveBeenNthCalledWith(1, [{ kind: 'user', text: '[steer] Later ', key: 'message:follow-up' }]);
   expect
     .soft(prependHistory)
     .toHaveBeenNthCalledWith(2, [{ kind: 'user', text: 'First prompt', key: 'message:original' }]);
-  expect(setEntry).toHaveBeenCalledWith({ kind: 'user', text: 'Later detail' }, 'message:follow-up');
+  expect(setEntry).toHaveBeenCalledWith({ kind: 'user', text: '[steer] Later detail' }, 'message:follow-up');
 });
 
 it('binds the submitted prompt preview to its committed message identity', async () => {
@@ -1018,7 +1018,10 @@ it('binds the submitted prompt preview to its committed message identity', async
 
   expect(setEntry).toHaveBeenCalledWith({ kind: 'user', text: 'A full prompt' }, 'input:run-1');
   expect(rekeyEntry).toHaveBeenCalledExactlyOnceWith('input:run-1', 'message:original');
-  expect(setEntry).toHaveBeenCalledWith({ kind: 'user', text: 'Another thought' }, 'message:follow-up');
+  expect(setEntry).toHaveBeenCalledWith(
+    { kind: 'user', text: '[steer] Another thought' },
+    'message:follow-up',
+  );
 });
 
 it('formats resume commands based on workdir vs cwd', () => {
@@ -1048,6 +1051,14 @@ it('opens a member by its session ID and follows only its events while keeping t
         through: '1',
         messages: [
           { role: 'user', runId: 'run-1', id: 'assignment', position: '1', text: 'Write the README' },
+          {
+            role: 'user',
+            runId: 'run-1',
+            id: 'writer-steer',
+            position: '2',
+            text: 'Add an example',
+            steering: true,
+          },
         ],
       };
     if (command.type === 'run.query')
@@ -1081,7 +1092,18 @@ it('opens a member by its session ID and follows only its events while keeping t
     };
     progress(output, event);
     progress(output, event);
-    return { cursor: '3', status: 'paused', pauseReason: 'approval' };
+    const steering = {
+      position: '4',
+      type: 'message.user.added',
+      memberId: 'writer',
+      agentSessionId: 'writer-session',
+      messageId: 'writer-steer',
+      text: 'Add an example',
+      steering: true,
+    };
+    progress(output, steering);
+    progress(output, steering);
+    return { cursor: '4', status: 'paused', pauseReason: 'approval' };
   });
   approval.mockResolvedValueOnce('d');
   mocks.slash.mockImplementationOnce(async () => {
@@ -1100,6 +1122,10 @@ it('opens a member by its session ID and follows only its events while keeping t
   );
   expect(prependHistory).toHaveBeenCalledWith([
     { kind: 'user', text: 'Write the README', key: 'message:assignment' },
+    { kind: 'user', text: '[steer] Add an example', key: 'message:writer-steer' },
+  ]);
+  expect(setEntry.mock.calls.filter(([, key]) => key === 'message:writer-steer')).toEqual([
+    [{ kind: 'user', text: '[steer] Add an example' }, 'message:writer-steer'],
   ]);
   expect(setEntry.mock.calls.filter(([, key]) => key === 'message:writer-message')).toHaveLength(1);
   expect(setEntry.mock.calls.some(([, key]) => key === 'message:main-message')).toBe(false);

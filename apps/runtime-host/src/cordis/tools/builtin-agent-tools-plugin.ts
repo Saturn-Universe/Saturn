@@ -122,8 +122,18 @@ export function createBuiltinAgentToolsPlugin(
       const tail = [
         // Existing Run bindings can still resolve v1 even when no historical set is configured.
         {
-          binding: createSpawnTeamTool({ ...(resolveCaller ? { resolveCaller } : {}) }),
+          binding: createSpawnTeamTool({ legacyLimits: true, ...(resolveCaller ? { resolveCaller } : {}) }),
           versions: spawnTeamV1Versions,
+          priority: 0,
+        },
+        {
+          binding: createSpawnTeamTool({
+            legacyLimits: true,
+            includeSandboxProfile: true,
+            includeWorkSubpath: true,
+            ...(resolveCaller ? { resolveCaller } : {}),
+          }),
+          versions: sets.spawnTeamV2Versions,
           priority: 0,
         },
         {
@@ -132,29 +142,29 @@ export function createBuiltinAgentToolsPlugin(
             includeWorkSubpath: true,
             ...(resolveCaller ? { resolveCaller } : {}),
           }),
-          versions: sets.spawnTeamV2Versions,
+          versions: [],
           priority: 0,
         },
         ...(resolveWorkerModeRef
-          ? [
-              {
-                binding: createSpawnTeamTool({
-                  includeSandboxProfile: true,
-                  includeWorkSubpath: true,
-                  resolveModeRef: resolveWorkerModeRef,
-                  ...(resolveCaller ? { resolveCaller } : {}),
-                }),
-                versions: [],
-                priority: 0,
-              },
-            ]
+          ? [true, false].map((legacyLimits) => ({
+              binding: createSpawnTeamTool({
+                legacyLimits,
+                includeSandboxProfile: true,
+                includeWorkSubpath: true,
+                resolveModeRef: resolveWorkerModeRef,
+                ...(resolveCaller ? { resolveCaller } : {}),
+              }),
+              versions: [],
+              priority: 0,
+            }))
           : []),
         {
           binding: createTodoWriteTool(),
           versions: [...sets.defaultVersions, dataReviewToolSet],
           priority: 1,
         },
-        { binding: createPlannerTool(), versions: ['planner'], priority: 2 },
+        { binding: createPlannerTool({ legacyLimits: true }), versions: ['planner'], priority: 2 },
+        { binding: createPlannerTool(), versions: [], priority: 2 },
         { binding: createDataReviewTool(previousDataReview), versions: [dataReviewToolSet], priority: 3 },
         ...(skillService && skillService.skills.length > 0
           ? [{ binding: createNativeSkillTool(skillService), versions: sets.defaultVersions, priority: 4 }]

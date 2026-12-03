@@ -129,7 +129,7 @@ it.each([
   ['prompts/instructions.md', 'prompts/missing.md', 'instructions_file'],
   ['./plugin/index.mjs', './plugin/missing.mjs', 'plugins.local.entry'],
   ['schema_version = 1', 'schema_version = 2', 'bundle.schema_version'],
-  ['schema_version = 1', 'min_saturn_version = "0.1.2-dev.99"', 'Upgrade Saturn'],
+  ['schema_version = 1', 'min_saturn_version = "999.0.0"', 'Upgrade Saturn'],
   ['process_manager = true', 'process_manager = "yes"', 'tools.process_manager'],
 ])('reports from the CLI when %s becomes %s', async (from, to, error) => {
   await bundle('source', manifest.replace(from, to));

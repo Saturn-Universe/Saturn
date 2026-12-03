@@ -686,7 +686,7 @@ function historyMessage(
   offset: number,
   state: ProjectionState,
 ): SessionHistoryMessage {
-  const { message, requestId, response, reasoningSummary } = JSON.parse(row.payload_json) as {
+  const { message, requestId, response, reasoningSummary, steering } = JSON.parse(row.payload_json) as {
     message?: {
       id: string;
       runId: string;
@@ -705,6 +705,7 @@ function historyMessage(
     requestId?: string;
     response?: ModelResponse;
     reasoningSummary?: string;
+    steering?: true;
   };
   const actor = JSON.parse(row.actor_json) as import('@saturn-universe/core').EventMetadata['actor'];
   const callId = message?.result?.toolCallId;
@@ -771,6 +772,7 @@ function historyMessage(
 
   return {
     ...(message?.role === 'user' && 'memberId' in actor ? { actor } : {}),
+    ...(message?.role === 'user' && steering === true ? { steering } : {}),
     id: message?.id ?? (response?.requestId ?? requestId)!,
     runId: message?.runId ?? row.run_id,
     role: message?.role ?? 'thinking',

@@ -2242,6 +2242,7 @@ export interface SessionListItem {
 
 export type SessionHistoryMessage = {
   readonly actor?: MemberActor;
+  readonly steering?: true;
   readonly id: string;
   readonly runId: string;
   readonly position: string;
