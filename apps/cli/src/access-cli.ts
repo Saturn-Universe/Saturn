@@ -125,6 +125,41 @@ export async function accessCli(args: string[], workspace: string) {
       if (!values.device) throw new CliError('USAGE');
       store.revoke(values.device);
       process.stdout.write('设备已撤销。\n');
+    } else if (action === 'grant' || action === 'revoke-scope') {
+      const { values } = parseArgs({
+        args: rest,
+        options: {
+          member: { type: 'string' },
+          session: { type: 'string', multiple: true },
+          agent: { type: 'string', multiple: true },
+          'all-sessions': { type: 'boolean' },
+          'all-agents': { type: 'boolean' },
+        },
+      });
+      const allSessions = values['all-sessions'];
+      const allAgents = values['all-agents'];
+      if (
+        !values.member ||
+        !(values.session || values.agent || allSessions || allAgents) ||
+        (allSessions && values.session) ||
+        (allAgents && values.agent) ||
+        (action === 'revoke-scope' && (allSessions || allAgents))
+      )
+        throw new CliError('USAGE');
+      const scope = store.changeScope(values.member, action, {
+        ...(allSessions || values.session ? { sessionIds: allSessions ? null : values.session! } : {}),
+        ...(allAgents || values.agent ? { agentTargets: allAgents ? null : values.agent! } : {}),
+      });
+      process.stdout.write(JSON.stringify(scope, null, 2) + '\n');
+    } else if (action === 'audit') {
+      const { values } = parseArgs({
+        args: rest,
+        options: { limit: { type: 'string' }, member: { type: 'string' } },
+      });
+      const limit = Number(values.limit ?? '100');
+      if (!/^\d+$/.test(values.limit ?? '100') || !Number.isSafeInteger(limit) || limit < 1)
+        throw new CliError('USAGE');
+      process.stdout.write(JSON.stringify(store.audit(limit, values.member), null, 2) + '\n');
     } else throw new CliError('USAGE');
   } finally {
     store.close();

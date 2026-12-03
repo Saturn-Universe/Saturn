@@ -1,6 +1,11 @@
 import { isIP } from 'node:net';
 import { CliError } from './cli-diagnostics.js';
-import { decodeCommand, gatewayWriteTypes } from '@saturn-universe/protocol';
+import {
+  decodeCommandInput,
+  gatewayRoleAllows,
+  gatewayWriteTypes,
+  hasApprovalIdentity,
+} from '@saturn-universe/protocol';
 import type { HostCommandInput } from '@saturn-universe/protocol';
 
 // Freeze the public v1 fields independently of changes to the local IPC schema.
@@ -9,6 +14,9 @@ const fields = {
   'agent.message': ['runId', 'agentSessionId', 'content'],
   'agent.followup': ['runId', 'agentSessionId', 'content'],
   'run.steer': ['runId', 'agentSessionId', 'memberId', 'content'],
+  'run.cancel': ['runId', 'reason'],
+  'run.resume': ['runId'],
+  'tool.approval.resolve': ['decision', 'resume'],
   'session.create': ['workspaceId', 'title'],
   'session.btw': ['sessionId', 'agentSessionId', 'question'],
   'workspace.query': [],
@@ -38,7 +46,7 @@ export class GatewayError extends CliError {
 
 export const remoteWrites = new Set<HostCommandInput['type']>(gatewayWriteTypes);
 export function decodeRemoteCommand(body: string, role?: 'observer' | 'collaborator' | 'lead') {
-  let envelope: ReturnType<typeof decodeCommand>;
+  let envelope: ReturnType<typeof decodeCommandInput>;
   try {
     const value = JSON.parse(body);
     if (value?.command?.type === 'run.submit') {
@@ -50,15 +58,18 @@ export function decodeRemoteCommand(body: string, role?: 'observer' | 'collabora
         input: { workspaceId: 'published', sessionId, content: [{ type: 'text', text: content }] },
       };
     }
-    envelope = decodeCommand(JSON.stringify(value));
+    envelope = decodeCommandInput(JSON.stringify(value));
   } catch {
     throw new GatewayError(400, 'INVALID_COMMAND');
   }
   const type = envelope.command.type;
   if (!Object.hasOwn(fields, type)) throw new GatewayError(403, 'REMOTE_READ_ONLY');
-  if (role === 'observer' && remoteWrites.has(type)) throw new GatewayError(403, 'REMOTE_FORBIDDEN');
+  if (role && !gatewayRoleAllows(type, role)) throw new GatewayError(403, 'REMOTE_FORBIDDEN');
   const allowed: readonly string[] = fields[type as keyof typeof fields];
-  if (Object.keys(envelope.command).some((key) => key !== 'type' && !allowed.includes(key)))
+  if (
+    hasApprovalIdentity(envelope.command) ||
+    Object.keys(envelope.command).some((key) => key !== 'type' && !allowed.includes(key))
+  )
     throw new GatewayError(400, 'INVALID_COMMAND');
   return envelope;
 }
