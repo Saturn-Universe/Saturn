@@ -116,6 +116,10 @@ pnpm link:cli
 
 Use `saturn --version` to check the installed version or `saturn doctor` to diagnose configuration issues. Installing bundles from Git requires Git.
 
+## Read-only remote access
+
+Run `saturn serve` in the server workspace. Invited members can open sessions and follow runs with `saturn --remote ALIAS`. See the [remote access and deployment guide (Chinese)](docs/remote-access.md).
+
 ## Configuration
 
 After running `saturn provider add` or `saturn config init`, your user configuration lives at `~/.saturn/config.toml`:
