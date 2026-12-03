@@ -973,6 +973,7 @@ export interface RuntimeFailure {
   readonly code: string;
   readonly message: string;
   readonly retryable: boolean;
+  readonly diagnosticId?: string;
   readonly budget?: BudgetUsage;
   readonly checkpoint?: RunCheckpoint;
 }

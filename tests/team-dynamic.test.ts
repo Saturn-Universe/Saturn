@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { RuntimeError } from '@saturn-universe/core';
 import type {
   ApprovalId,
   CommandId,
@@ -42,6 +43,7 @@ async function setupTeamHost(
     asyncCoordinator?: boolean;
     maxDepth?: number;
     attempts?: number;
+    diagnostics?: string[];
   } = {},
 ) {
   const fixture = await modelFixture(handler);
@@ -99,7 +101,11 @@ async function setupTeamHost(
 
   const dbPath = path.join(root, '.saturn/runtime.sqlite');
   let store = await openSqliteStore({ filename: dbPath, instanceId: randomUUID() });
-  let host = await composeRuntime(store, root);
+  const { diagnostics } = options;
+  const diagnosticDestination = diagnostics
+    ? { write: (line: string) => void diagnostics.push(line) }
+    : undefined;
+  let host = await composeRuntime(store, root, {}, diagnosticDestination);
 
   const send = (command: HostCommand) =>
     host.handle({
@@ -133,7 +139,7 @@ async function setupTeamHost(
       await host.close();
       await store.close();
       store = await openSqliteStore({ filename: dbPath, instanceId: randomUUID() });
-      host = await composeRuntime(store, root);
+      host = await composeRuntime(store, root, {}, diagnosticDestination);
       await host.recover();
     },
     async close() {
@@ -316,6 +322,73 @@ it.each([128, 256])(
     }
   },
   70000,
+);
+
+it.each(['run.started', 'run.team.planned'] as const)(
+  'terminalizes the run when the driver unexpectedly fails during %s',
+  async (eventType) => {
+    const diagnostics: string[] = [];
+    const f = await setupTeamHost(
+      () =>
+        call(
+          'spawn_team',
+          {
+            reason: 'Dispatch two independent checks',
+            members: [
+              { id: 'one', task: 'Check one' },
+              { id: 'two', task: 'Check two' },
+            ],
+          },
+          'failure',
+        ),
+      { diagnostics },
+    );
+    const commit = f.store.commit;
+    const message = 'Injected driver failure with synthetic-v01-team-key';
+    const code = eventType === 'run.started' ? 'DRIVER_FAILED' : 'INVALID_COMMAND';
+    f.store.commit = (request) =>
+      request.events.some(({ type }) => type === eventType)
+        ? Promise.reject(code === 'DRIVER_FAILED' ? new Error(message) : new RuntimeError(code, message))
+        : commit(request);
+    try {
+      const { runId } = (await f.send({
+        type: 'run.submit',
+        input: {
+          workspaceId: f.workspaceId,
+          sessionId: f.sessionId,
+          content: [{ type: 'text', text: 'Dispatch two checks' }],
+        },
+      })) as { runId: RunId };
+      await expect.poll(async () => (await f.store.stateReader.run(runId)).status).toBe('failed');
+      const diagnostic = diagnostics
+        .map((line) => JSON.parse(line))
+        .find((row) => row.code === 'DRIVER_FAILED');
+      expect(diagnostic).toMatchObject({ runId, diagnosticId: expect.any(String) });
+      const error = {
+        code,
+        diagnosticId: diagnostic.diagnosticId,
+        message: 'Injected driver failure with [REDACTED]',
+      };
+      expect(await f.send({ type: 'run.query', runId })).toMatchObject({
+        status: 'failed',
+        activeTurnIds: [],
+        error,
+      });
+      const progress = (await f.send({
+        type: 'run.progress',
+        runId,
+        after: '0' as EventPosition,
+        limit: 100,
+        interactive: true,
+      })) as { events: unknown[] };
+      expect(progress.events).toContainEqual(expect.objectContaining({ type: 'run.failed', error }));
+      const events = await f.store.readForRuns([runId], []);
+      expect(events.filter(({ type }) => type === 'run.failed')).toHaveLength(1);
+      expect(JSON.stringify(events)).not.toContain('synthetic-v01-team-key');
+    } finally {
+      await f.close();
+    }
+  },
 );
 
 it('isolates implicit read snapshots for parallel workers and rejects the stale writer', async () => {
