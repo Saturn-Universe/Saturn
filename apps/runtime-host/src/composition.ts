@@ -138,7 +138,7 @@ export async function composeRuntime(
   const shared: SharedHostServices = {
     hostConfiguration,
     dependencies,
-    journal: createRuntimeJournal({ ...dependencies, stateReader: store.stateReader }),
+    journal: createRuntimeJournal(dependencies),
     liveProgress: createLiveText(),
     processManager,
     secrets,

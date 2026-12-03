@@ -318,11 +318,10 @@ describe('workerSoftCheckpointMs reminder', () => {
         async receipt() {
           return null;
         },
-        async append(key, build) {
+        async append(key, events) {
           if (options?.failSoftCheckpoint && key.includes(':soft-checkpoint:')) {
             throw new Error('simulated soft checkpoint rejection');
           }
-          const events = typeof build === 'function' ? build(1) : build;
           appended.push(...events);
           for (const ev of events) {
             if (ev.type === 'message.user.added' && ev.payload.steeringSource === 'main')

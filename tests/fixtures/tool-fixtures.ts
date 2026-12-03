@@ -174,9 +174,9 @@ async function prepareToolHarness(root: string, initialStore: SqliteStore, optio
   const stepId = randomUUID() as StepId;
   await journal.append(
     'model-start',
-    (ordinal) => [
+    [
       journal.event('step.started', route, {
-        step: { id: stepId, turnId: task.turnId, ordinal, kind: 'model', status: 'running' },
+        step: { id: stepId, turnId: task.turnId, ordinal: 0, kind: 'model', status: 'running' },
       }),
       journal.event('model.requested', route, { stepId, request: slimModelRequest(request) }),
     ],

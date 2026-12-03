@@ -755,9 +755,9 @@ describe('Tool execution and approvals', () => {
       const attemptId = randomUUID() as AttemptId;
       await f.journal.append(
         'crash-start',
-        (ordinal) => [
+        [
           f.journal.event('step.started', f.route, {
-            step: { id: stepId, turnId: f.task.turnId, ordinal, kind: 'tool', status: 'running' },
+            step: { id: stepId, turnId: f.task.turnId, ordinal: 0, kind: 'tool', status: 'running' },
           }),
           f.journal.event('tool.call.started', f.route, {
             attempt: {
@@ -1010,9 +1010,9 @@ describe('Tool execution and approvals', () => {
       const attemptId = randomUUID() as AttemptId;
       await f.journal.append(
         'start-before-crash',
-        (ordinal) => [
+        [
           f.journal.event('step.started', f.route, {
-            step: { id: stepId, turnId: f.task.turnId, ordinal, kind: 'tool', status: 'running' },
+            step: { id: stepId, turnId: f.task.turnId, ordinal: 0, kind: 'tool', status: 'running' },
           }),
           f.journal.event('tool.call.started', f.route, {
             attempt: {

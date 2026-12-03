@@ -11,6 +11,7 @@ import {
   RuntimeError,
   streamForScope,
   streamKey,
+  streamsRequiredForCommit,
   terminalRunEventTypes,
 } from '@saturn-universe/core';
 import type {
@@ -19,9 +20,7 @@ import type {
   CommitReceipt,
   EventId,
   EventPosition,
-  ExpectedStepOrdinal,
-  JournalAppendSnapshot,
-  JournalRunCursor,
+  JournalAppendRequest,
   RunId,
   RuntimeCommand,
   RuntimeEvent,
@@ -46,6 +45,7 @@ import {
   writeCheckpoint,
 } from './projection-checkpoint.js';
 import { decodeCommit, decodeStoredRuntimeEvent } from './validation.js';
+import { CausalIndex } from './journal-causality.js';
 import {
   LocalArtifactStore,
   artifactBundleDirectory,
@@ -131,6 +131,7 @@ const commands = {
   ...createProjectionReaders(db, () => ({ state, generation })),
   open,
   commit: (request: CommitRequest) => commit(decodeCommit(request)),
+  appendJournal: (request: JournalAppendRequest) => commit(request),
   head,
   readStream(stream: StreamRef, after: number, limit: number) {
     return db
@@ -215,21 +216,16 @@ const commands = {
   admission: (command: RuntimeCommand) => readAdmission(db, state, generation, command),
   streamHeads: readStreamHeads,
   nextStepOrdinal,
-  readJournalAppendSnapshot(
-    streams: readonly StreamRef[],
-    runs: readonly JournalRunCursor[],
-    step?: ExpectedStepOrdinal,
-  ): JournalAppendSnapshot {
-    return db.transaction(() => {
-      if (step && nextStepOrdinal(step.turnId) !== step.ordinal)
-        throw new RuntimeError('VERSION_CONFLICT', 'Step ordinal changed before append snapshot');
-      return { expected: readStreamHeads(streams), tails: readRunTails(runs) };
-    })();
-  },
   readForRuns(runIds: readonly RunId[], eventIds: readonly EventId[], after?: EventPosition) {
     const rows = new Map<string, RuntimeEvent>();
-    for (const { events } of readRunTails(runIds.map((runId) => ({ runId, after }))))
-      for (const event of events) rows.set(event.id, event);
+    const query = journalStatement(
+      'SELECT * FROM events_decoded WHERE run_id=? AND position>? ORDER BY position',
+    ).safeIntegers();
+    for (const runId of runIds)
+      for (const row of query.all(runId, BigInt(after ?? '0'))) {
+        const event = eventFromRow(row);
+        rows.set(event.id, event);
+      }
     for (const id of eventIds) {
       if (rows.has(id)) continue;
       const row = db.prepare('SELECT * FROM events_decoded WHERE event_id=?').safeIntegers().get(id);
@@ -373,7 +369,12 @@ async function open() {
   db.pragma('wal_autocheckpoint=' + Math.max(1, Math.floor(WAL_CHECKPOINT_BYTES / pageBytes)));
   const integrity = db
     .transaction(() => {
-      if (initializeDatabaseSchema(db)) {
+      if (
+        initializeDatabaseSchema(db, () => {
+          for (const { event } of readCompleteEventLog(db, eventPositionCodec.parse('0'), head(), true))
+            causalIndex.record(event);
+        })
+      ) {
         insertProjectionGeneration(db, 1, 'active');
         db.prepare('INSERT INTO projection_meta VALUES(1,1)').run();
         persistProjection(db, state, 1);
@@ -433,33 +434,54 @@ function journalStatement(sql: string): Statement {
   return statement;
 }
 
-function commit(request: CommitRequest): CommitReceipt {
+const causalIndex = new CausalIndex(journalStatement);
+
+function commit(input: CommitRequest | JournalAppendRequest): CommitReceipt {
   let next = state;
   let nextCheckpoint = checkpoint;
   const result = db
     .transaction(() => {
       const previous = journalStatement('SELECT command_hash FROM command_receipts WHERE command_id=?').get(
-        request.commandId,
+        input.commandId,
       );
       if (previous) {
-        if (previous.command_hash !== request.commandHash)
+        if (previous.command_hash !== input.commandHash)
           throw new RuntimeError('IDEMPOTENCY_CONFLICT', 'command ID already has another hash');
-        return receipt(request.commandId, true);
+        return receipt(input.commandId, true);
       }
-      requireWriteLease(request.hostEpoch);
+      const journal = !('expected' in input);
+      let intents = input.events;
+      if (journal && input.turnId !== undefined) {
+        const turnId = input.turnId;
+        let ordinal = nextStepOrdinal(turnId);
+        intents = intents.map((event) => {
+          if (event.type !== 'step.started') return event;
+          const step = event.payload.step;
+          if (step.turnId !== turnId)
+            throw new RuntimeError(
+              'INVALID_COMMAND',
+              'Step ordinal allocation Turn does not match the intent',
+            );
+          return { ...event, payload: { step: { ...step, ordinal: ordinal++ } } };
+        });
+      }
+      requireWriteLease(input.hostEpoch);
       if (
-        request.events.some(
+        intents.some(
           (event) => event.type === 'tool.call.started' && event.payload.attempt.hostEpoch !== epoch,
         )
       )
         throw new RuntimeError('STALE_HOST', 'tool attempt epoch differs from owning Host');
-      const expected = [...request.expected].sort((a, b) =>
-        streamKey(a.stream).localeCompare(streamKey(b.stream)),
-      );
-      for (const item of expected) {
-        if (readStreamHead(item.stream) !== item.lastSeq)
-          throw new RuntimeError('VERSION_CONFLICT', 'stream version changed');
-      }
+      // A journal append takes its snapshot under the same immediate write transaction.
+      // This includes the Run stream for every AgentSession event that carries a Run ID.
+      const expected = (
+        journal ? readStreamHeads([...streamsRequiredForCommit(intents).values()]) : [...input.expected]
+      ).sort((a, b) => streamKey(a.stream).localeCompare(streamKey(b.stream)));
+      if (!journal)
+        for (const item of expected) {
+          if (readStreamHead(item.stream) !== item.lastSeq)
+            throw new RuntimeError('VERSION_CONFLICT', 'stream version changed');
+        }
       const events: RuntimeEvent[] = [];
       const seqs = new Map(expected.map(({ stream, lastSeq }) => [streamKey(stream), lastSeq]));
       const recordedAt = new Date().toISOString();
@@ -471,6 +493,19 @@ function commit(request: CommitRequest): CommitReceipt {
         ),
       );
       if (allocated > position) position = allocated;
+      const causal = journal ? causalIndex.resolve(intents, input.commandId, position) : undefined;
+      const request = causal
+        ? decodeCommit({
+            commandId: input.commandId,
+            commandHash: input.commandHash,
+            hostEpoch: input.hostEpoch,
+            actor: input.actor,
+            expected,
+            correlationId: causal.correlationId,
+            events: causal.events,
+          })
+        : (input as CommitRequest);
+      const eventIds = new Set<EventId>();
       for (const [index, intent] of request.events.entries()) {
         if (position === MAX_EVENT_POSITION)
           throw new RuntimeError('STORAGE_CAPACITY', 'EventPosition exhausted');
@@ -483,8 +518,8 @@ function commit(request: CommitRequest): CommitReceipt {
           throw new RuntimeError('STORAGE_CAPACITY', 'stream sequence exhausted');
         if (
           intent.causationId &&
-          !events.some((e) => e.id === intent.causationId) &&
-          !db.prepare('SELECT event_id FROM events WHERE event_id=?').get(intent.causationId)
+          !eventIds.has(intent.causationId) &&
+          !journalStatement('SELECT 1 FROM events WHERE event_id=?').get(intent.causationId)
         )
           throw new RuntimeError('INVALID_TRANSITION', 'missing or future causation');
         const event = {
@@ -510,7 +545,9 @@ function commit(request: CommitRequest): CommitReceipt {
           payload: intent.payload,
         } as RuntimeEvent;
         insertEvent(event);
+        causalIndex.record(event, causal?.facts[index]);
         events.push(event);
+        eventIds.add(event.id);
       }
       try {
         const projected = projectBatchWithChanges(state, events, canonicalDigest);
@@ -531,10 +568,13 @@ function commit(request: CommitRequest): CommitReceipt {
           error instanceof Error ? error.message : 'projector failed',
         );
       }
-      for (const item of expected)
+      for (const item of expected) {
+        const seq = seqs.get(streamKey(item.stream))!;
+        if (seq === item.lastSeq) continue;
         journalStatement(
           'INSERT INTO event_streams VALUES(?,?,?) ON CONFLICT(scope_kind,stream_id) DO UPDATE SET last_seq=excluded.last_seq',
-        ).run(item.stream.kind, item.stream.id, seqs.get(streamKey(item.stream))!);
+        ).run(item.stream.kind, item.stream.id, seq);
+      }
       journalStatement('INSERT INTO command_receipts VALUES(?,?,?,?,?)').run(
         request.commandId,
         request.commandHash,
@@ -643,16 +683,6 @@ function nextStepOrdinal(turnId: TurnId): number {
     ).get(generation, turnId)!.value,
   );
 }
-function readRunTails(runs: readonly JournalRunCursor[]): JournalAppendSnapshot['tails'] {
-  if (!runs.length) return [];
-  const query = journalStatement(
-    'SELECT * FROM events_decoded WHERE run_id=? AND position>? ORDER BY position',
-  ).safeIntegers();
-  return runs.map(({ runId, after }) => ({
-    runId,
-    events: query.all(runId, BigInt(after ?? '0')).map(eventFromRow),
-  }));
-}
 function readGlobal(after: EventPosition, through: EventPosition, limit: number): RuntimeEvent[] {
   return db
     .prepare('SELECT * FROM events_decoded WHERE position>? AND position<=? ORDER BY position LIMIT ?')
@@ -662,11 +692,16 @@ function readGlobal(after: EventPosition, through: EventPosition, limit: number)
 }
 
 // Replay and backup coverage read ranges that begin and end at command boundaries.
-function* readCompleteEventLog(database: Database, after: EventPosition, through: EventPosition) {
-  const rows = database
-    .prepare('SELECT * FROM events_decoded WHERE position>? AND position<=? ORDER BY position')
-    .safeIntegers()
-    .iterate(BigInt(after), BigInt(through));
+function* readCompleteEventLog(
+  database: Database,
+  after: EventPosition,
+  through: EventPosition,
+  allowWrite = false,
+) {
+  const select = 'SELECT * FROM events_decoded WHERE position>? AND position<=? ORDER BY position';
+  const rows = allowWrite
+    ? readEventPages(database.prepare(select + ' LIMIT 128').safeIntegers(), BigInt(after), BigInt(through))
+    : database.prepare(select).safeIntegers().iterate(BigInt(after), BigInt(through));
   let first: RuntimeEvent['metadata'] | undefined;
   let nextIndex = 0;
   for (const row of rows) {
@@ -689,6 +724,17 @@ function* readCompleteEventLog(database: Database, after: EventPosition, through
     yield { event, endsCommand };
   }
   if (first) throw new RuntimeError('PROJECTION_FAILED', 'incomplete command batch');
+}
+
+// Materialize a page before deriving index rows. SQLite disallows writes while
+// an iterator is active on the same connection.
+function* readEventPages(query: Statement, after: bigint, through: bigint) {
+  while (after < through) {
+    const page = query.all(after, through);
+    if (!page.length) break;
+    yield* page;
+    after = page.at(-1)!.position as bigint;
+  }
 }
 
 function scanBackupCoverage(database: Database, through: EventPosition) {
@@ -744,10 +790,15 @@ function loadState(g: number): ProjectionState {
   };
   return replayed;
 }
-function replayTail(initial: ProjectionState, through: EventPosition): ProjectionState {
+function replayTail(
+  initial: ProjectionState,
+  through: EventPosition,
+  rebuildCausality = false,
+): ProjectionState {
   let replayed = initial;
   let batch: RuntimeEvent[] = [];
-  for (const { event, endsCommand } of readCompleteEventLog(db, initial.through, through)) {
+  for (const { event, endsCommand } of readCompleteEventLog(db, initial.through, through, rebuildCausality)) {
+    if (rebuildCausality) causalIndex.record(event);
     batch.push(event);
     if (endsCommand) {
       replayed = projectBatch(replayed, batch, canonicalDigest);
@@ -768,7 +819,8 @@ function rebuild(through?: EventPosition) {
       const target = Number(
         db.prepare('SELECT COALESCE(MAX(generation),0)+1 value FROM projection_generations').get()!.value,
       );
-      const replayed = replayTail(initialProjection(), eventHead);
+      db.exec('DELETE FROM causal_facts');
+      const replayed = replayTail(initialProjection(), eventHead, true);
       insertProjectionGeneration(db, target, 'building');
       persistProjection(db, replayed, target);
       const checkpointBytes = writeCheckpoint(db, replayed, target);
