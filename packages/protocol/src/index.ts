@@ -489,3 +489,5 @@ export {
   providerProtocols,
 } from '@saturn-universe/core';
 export type { ModelMetadata, ModelPricing, ProviderProtocol, ProviderPreset } from '@saturn-universe/core';
+
+export { pipeScriptArgs, validateWindowsSid, windowsPowerShell } from './windows-pipe.js';

@@ -1,0 +1,198 @@
+import { createHash } from 'node:crypto';
+import { readFile, readdir } from 'node:fs/promises';
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+import { accessDirectory } from './access-paths.js';
+import { AccessStore } from './access-store.js';
+import { CliError, UsageError } from './cli-diagnostics.js';
+import { atomicWriteText } from './config-file.js';
+import { localHostTransport, workspaceRoot } from './client.js';
+import { gatewayHostTransport } from './gateway-host.js';
+import { listenGateway } from './gateway.js';
+import { ensureHost } from './host-launcher.js';
+import { saveDeviceKey, readDeviceKey, type SavedKey } from './device-key.js';
+import { ensureHostWorkspace, sendHostCommand } from './host-command.js';
+import { terminalPrompt } from './menu.js';
+import { RemoteHostTransport, remoteRequest, type Member } from './remote-http.js';
+import { isLoopback, remoteOrigin } from './remote-policy.js';
+
+async function openStore(root: string) {
+  const dir = await accessDirectory(root);
+  const key = createHash('sha256')
+    .update(process.platform === 'win32' ? root.toLowerCase() : root)
+    .digest('hex');
+  return new AccessStore(path.join(dir, key + '.sqlite'));
+}
+
+async function readToken(stdin: boolean, label: string) {
+  let value = '';
+  if (stdin) {
+    if (process.stdin.isTTY) throw new UsageError('--token-stdin 需要管道输入。');
+    for await (const chunk of process.stdin) {
+      value += chunk.toString();
+      if (value.length > 256) throw new CliError('INVALID_CREDENTIAL');
+    }
+    value = value.trim();
+  } else {
+    if (!process.stdin.isTTY) throw new UsageError('非交互式登录请使用 --token-stdin。');
+    const prompt = terminalPrompt(process.stdin, process.stderr);
+    try {
+      value = await prompt.question(label, true);
+    } finally {
+      prompt.close();
+    }
+  }
+  if (!/^[\w-]{43}$/.test(value)) throw new CliError('INVALID_CREDENTIAL');
+  return value;
+}
+
+function aliasFile(dir: string, alias: string) {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(alias)) throw new CliError('INVALID_ALIAS');
+  return path.join(dir, 'remote-' + alias + '.json');
+}
+
+export async function openRemote(remote: string, stdin: boolean) {
+  type Profile = { origin: string } & SavedKey;
+  const byUrl = /^https?:\/\//i.test(remote);
+  const origin = byUrl ? remoteOrigin(remote) : undefined;
+  if (origin && stdin) return new RemoteHostTransport(origin, await readToken(true, ''));
+  const dir = await accessDirectory();
+  const loadProfile = async (file: string) => JSON.parse(await readFile(file, 'utf8')) as Profile;
+  if (!origin) {
+    const profile = await loadProfile(aliasFile(dir, remote));
+    return new RemoteHostTransport(
+      profile.origin,
+      stdin ? await readToken(true, '') : await readDeviceKey(profile),
+    );
+  }
+  const matches: Profile[] = [];
+  for (const name of await readdir(dir)) {
+    if (!/^remote-[\w-]+\.json$/.test(name)) continue;
+    const profile = await loadProfile(path.join(dir, name));
+    if (profile.origin === origin) matches.push(profile);
+  }
+  if (matches.length > 1) throw new UsageError('此 URL 有多台设备，请使用登录别名连接。');
+  const token = matches[0] ? await readDeviceKey(matches[0]) : await readToken(false, '设备凭据：');
+  return new RemoteHostTransport(origin, token);
+}
+
+export async function accessCli(args: string[], workspace: string) {
+  const [action, ...rest] = args;
+  if (action === 'login') {
+    const { values } = parseArgs({
+      args: rest,
+      options: { remote: { type: 'string' }, as: { type: 'string' }, 'token-stdin': { type: 'boolean' } },
+    });
+    if (!values.remote || !values.as) throw new CliError('USAGE');
+    const origin = remoteOrigin(values.remote);
+    const filename = aliasFile(await accessDirectory(), values.as);
+    const invite = await readToken(!!values['token-stdin'], '一次性邀请码：');
+    const result = JSON.parse(await remoteRequest(origin, '/v1/access/exchange', invite, '{}')) as {
+      deviceId: string;
+      token: string;
+    };
+    if (!/^[\w-]{43}$/.test(result.token) || typeof result.deviceId !== 'string')
+      throw new CliError('INVALID_REPLY');
+    await atomicWriteText(
+      filename,
+      JSON.stringify({
+        origin,
+        deviceId: result.deviceId,
+        ...(await saveDeviceKey(result.token, result.deviceId)),
+      }),
+      0o600,
+    );
+    process.stdout.write('设备已连接 ' + result.deviceId + '\n');
+    return;
+  }
+  const root = await workspaceRoot(workspace);
+  const store = await openStore(root);
+  try {
+    if (action === 'invite') {
+      const { values } = parseArgs({
+        args: rest,
+        options: { name: { type: 'string' }, role: { type: 'string' }, ttl: { type: 'string' } },
+      });
+      const ttl = /^(\d+)(s|m|h|d)$/.exec(values.ttl ?? '1h');
+      if (!values.name || !values.role || !ttl) throw new CliError('USAGE');
+      const unit = { s: 1000, m: 60000, h: 3600000, d: 86400000 }[ttl[2]!]!;
+      const invite = store.invite(values.name, values.role as Member['role'], Number(ttl[1]) * unit);
+      process.stdout.write(invite + '\n');
+    } else if (action === 'list' && rest.length === 0) {
+      process.stdout.write(JSON.stringify(store.list(), null, 2) + '\n');
+    } else if (action === 'revoke') {
+      const { values } = parseArgs({ args: rest, options: { device: { type: 'string' } } });
+      if (!values.device) throw new CliError('USAGE');
+      store.revoke(values.device);
+      process.stdout.write('设备已撤销。\n');
+    } else throw new CliError('USAGE');
+  } finally {
+    store.close();
+  }
+}
+
+export async function serveCli(args: string[], workspace: string) {
+  const { values } = parseArgs({
+    args,
+    options: {
+      bind: { type: 'string' },
+      'tls-cert': { type: 'string' },
+      'tls-key': { type: 'string' },
+      'unsafe-http': { type: 'boolean' },
+      'host-identity': { type: 'string' },
+    },
+  });
+  const bind = values.bind ?? '127.0.0.1:4096';
+  const match = /^(?:\[([\da-f:]+)\]|([A-Za-z\d.-]+))(?::(\d+))?$/i.exec(bind);
+  const port = Number(match?.[3] ?? 4096);
+  if (!match || !(port >= 1 && port <= 65535) || !!values['tls-cert'] !== !!values['tls-key'])
+    throw new CliError('USAGE');
+  const root = await workspaceRoot(workspace);
+  const tls =
+    values['tls-cert'] && values['tls-key']
+      ? { cert: await readFile(values['tls-cert']), key: await readFile(values['tls-key']) }
+      : undefined;
+  if (!tls && !values['unsafe-http'] && !isLoopback((match[1] ?? match[2])!))
+    throw new UsageError('非回环监听需要 TLS 证书或显式 --unsafe-http。');
+  const host = values['host-identity']
+    ? gatewayHostTransport(root, values['host-identity'])
+    : localHostTransport(root);
+  const status = values['host-identity']
+    ? await sendHostCommand(host, { type: 'host.status' })
+    : (await ensureHost(root, { detach: true })).status;
+  if (!values['host-identity']) await ensureHostWorkspace(root);
+  if (
+    !values['host-identity'] &&
+    (!status.sandbox ||
+      status.sandbox.backend === 'host' ||
+      status.sandbox.fallbackActive ||
+      status.sandbox.state !== 'ready')
+  )
+    process.stderr.write(
+      '提示：同账户开发模式下，允许宿主 shell 的 Agent 可以访问该账户的网关凭据。生产环境请分离 OS 用户。\n',
+    );
+  const store = await openStore(root);
+  try {
+    const server = await listenGateway({
+      credentials: store,
+      host,
+      workspaceName: path.basename(root),
+      hostname: (match[1] ?? match[2])!,
+      port,
+      ...(tls ? { tls } : {}),
+      unsafeHttp: !!values['unsafe-http'],
+    });
+    process.stderr.write('Saturn gateway ' + (tls ? 'https' : 'http') + '://' + bind + '\n');
+    const close = () => {
+      server.close();
+      server.closeAllConnections();
+    };
+    process.once('SIGINT', close);
+    process.once('SIGTERM', close);
+    await new Promise<void>((resolve) => server.once('close', resolve));
+    process.off('SIGINT', close);
+    process.off('SIGTERM', close);
+  } finally {
+    store.close();
+  }
+}

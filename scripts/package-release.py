@@ -51,7 +51,7 @@ def package_files(source, extra_exclusions=(), root_exclusions=()):
 def release_source_files(workspace):
     files = {ROOT / name for name in (
         'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'tsconfig.base.json',
-        'README.md', 'scripts/release-entry.mjs', 'scripts/build.mjs', 'scripts/workspace-packages.mjs',
+        'README.md', 'docs/remote-access.md', 'scripts/release-entry.mjs', 'scripts/build.mjs', 'scripts/workspace-packages.mjs',
         'scripts/verify-all.mjs', 'scripts/package-release.py', 'scripts/verify-release.py',
         'scripts/verify-release-compat.mjs',
     )}
@@ -234,6 +234,7 @@ def package(output, node, verify_workspace=False):
                 compress_type=ZIP_DEFLATED,
             )
             archive.write(ROOT / 'README.md', 'README.md')
+            archive.write(ROOT / 'docs/remote-access.md', 'docs/remote-access.md')
         with ZipFile(staged, 'a', compression=ZIP_DEFLATED, compresslevel=5) as archive:
             metadata = plugin_runtime_metadata(archive, installed, node, Path(temp) / 'runtime')
             archive.writestr('release.json', json.dumps({
