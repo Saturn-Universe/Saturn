@@ -124,7 +124,7 @@ it.each([
   ['name = "../escape"', /bundle\.name/],
   ['version = "1.0"', /bundle\.version/],
   ['min_saturn_version = "latest"', /bundle\.min_saturn_version/],
-  ['min_saturn_version = "0.1.2-dev.99"', /Upgrade Saturn to 0\.1\.2-dev\.99/],
+  ['min_saturn_version = "999.0.0"', /Upgrade Saturn to 999\.0\.0/],
   ['unexpected = true', /bundle.*unexpected/],
 ])('rejects invalid Bundle metadata %s', async (metadata, message) => {
   const { load } = await modeBundleFixture(`[bundle]\n${metadata}\n[modes."fixture@1"]`);
