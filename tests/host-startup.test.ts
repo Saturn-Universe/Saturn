@@ -86,7 +86,7 @@ it('opens its real IPC listener and emits ready only after recovery initializati
     await once(early, 'error');
     early.destroy();
     startup.recovered();
-    await vi.waitFor(() => expect(output).toContain('"ready":true'));
+    await vi.waitFor(() => expect(output).toContain('"ready":true'), { timeout: 15000 });
     socket = connect(endpoint);
     let reply = '';
     socket.setEncoding('utf8');

@@ -455,7 +455,7 @@ export function parsePlannerConfig(value: unknown): PlannerConfig {
 export function decodeCommand(text: string): HostProtocolRequest {
   return parseCommand(text, false);
 }
-const gatewayReads = new Set<HostCommandInput['type']>([
+const gatewayReads = new Set<string>([
   'session.list',
   'session.query',
   'session.history',
@@ -468,7 +468,7 @@ const gatewayReads = new Set<HostCommandInput['type']>([
   'team.inbox',
   'surface.query',
   'context.query',
-]);
+] satisfies readonly HostCommandInput['type'][]);
 export const gatewayWriteTypes = [
   'session.create',
   'run.submit',
@@ -477,7 +477,7 @@ export const gatewayWriteTypes = [
   'run.steer',
   'session.btw',
 ] as const;
-const gatewayWrites = new Set<HostCommandInput['type']>(gatewayWriteTypes);
+const gatewayWrites = new Set<string>(gatewayWriteTypes);
 export function decodeGatewayCommand(text: string): HostProtocolRequest {
   const request = parseCommand(text, true);
   const type = request.command.type;
