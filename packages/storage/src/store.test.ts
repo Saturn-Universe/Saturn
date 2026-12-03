@@ -27,6 +27,8 @@ import { openSqliteStore, restoreSqliteBackup } from '../dist/index.js';
 import { writeFixtureBackupManifest } from '../test/backup-fixtures.js';
 import { Sqlite } from './driver.js';
 import { storeEventPayload } from './event-payload.js';
+import { decompressStoredJson, packStoredJson } from './stored-json.js';
+import { migration } from './migration.js';
 
 const workspaceId = 'w' as WorkspaceId;
 const time = '2026-11-10T00:00:00.000Z';
@@ -267,8 +269,10 @@ describe('real worker SQLite commits', () => {
           DROP VIEW tool_executions_decoded;
           DROP TABLE projection_payload_sources;
           DROP TABLE causal_facts;
-          UPDATE checkpoints SET snapshot_json=saturn_unpack_json(snapshot_json);
           DELETE FROM schema_migrations WHERE version>=3;`);
+        const packed = db.prepare('SELECT snapshot_json FROM checkpoints').get()?.snapshot_json;
+        if (!Buffer.isBuffer(packed)) throw new Error('expected a BLOB checkpoint');
+        db.prepare('UPDATE checkpoints SET snapshot_json=?').run(decompressStoredJson(packed).toString());
         db.exec(guard);
       })();
       db.exec(
@@ -540,7 +544,7 @@ describe('real worker SQLite commits', () => {
              WHERE generation=(SELECT active_generation FROM projection_meta WHERE singleton=1) AND scope_key='global'`,
           );
           const expected = { generation: before.generation, position: '257' };
-          expect(activeCheckpoint.get()).toEqual(expected);
+          await vi.waitFor(() => expect(activeCheckpoint.get()).toEqual(expected), { timeout: 5000 });
           if (operation === 'rebuild') {
             await expect(prior.rebuild()).rejects.toMatchObject({ code: 'STALE_HOST' });
           } else {
@@ -1527,6 +1531,89 @@ it.each(['todo_write', 'skill'] as const)('reads session pages with %s', async (
     ).rejects.toMatchObject({ code: 'INVALID_CURSOR' });
   } finally {
     await store.close();
+  }
+});
+
+it('writes background checkpoints as BLOB after commit and recovers BLOB and legacy Base64 snapshots', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/store-background-checkpoint-'));
+  const filename = path.join(root, 'runtime.sqlite');
+  const store = await openSqliteStore({ filename, instanceId: 'blob-writer', checkpointInterval: 1 });
+  const db = new Sqlite(filename);
+  const query = db.prepare('SELECT snapshot_json, CAST(through_position AS TEXT) position FROM checkpoints');
+  try {
+    db.exec(`CREATE TRIGGER checkpoint_requires_receipt BEFORE INSERT ON checkpoints
+      WHEN NEW.through_position>0 AND NOT EXISTS (
+        SELECT 1 FROM command_receipts WHERE last_position=NEW.through_position
+      ) BEGIN SELECT RAISE(ABORT, 'checkpoint before receipt'); END`);
+    const receipt = await store.commit(request(store.epoch, [workspace('file:///' + '資料/'.repeat(1024))]));
+    const snapshot = await store.snapshot();
+    await vi.waitFor(() => expect(query.get()).toMatchObject({ position: receipt.lastPosition }));
+    const stored = query.get()?.snapshot_json;
+    expect(Buffer.isBuffer(stored)).toBe(true);
+    if (!Buffer.isBuffer(stored)) throw new Error('expected a BLOB checkpoint');
+    const json = decompressStoredJson(stored).toString();
+    expect(JSON.parse(json)).toEqual(snapshot.state);
+    await store.close();
+
+    const reopened = await openSqliteStore({ filename, instanceId: 'blob-reader' });
+    try {
+      expect(await reopened.snapshot()).toEqual(snapshot);
+      expect((await reopened.rebuild()).digest).toBe(hash(snapshot.state));
+    } finally {
+      await reopened.close();
+    }
+
+    const legacy = packStoredJson(json);
+    expect(legacy.startsWith('"zstd1:')).toBe(true);
+    db.transaction(() => {
+      db.exec('ALTER TABLE checkpoints RENAME TO blob_checkpoints');
+      db.exec(migration.slice(migration.indexOf('CREATE TABLE checkpoints')));
+      db.prepare(
+        `INSERT INTO checkpoints SELECT generation,projection_name,scope_key,projection_version,
+        through_position,through_stream_seq,?,snapshot_hash FROM blob_checkpoints`,
+      ).run(legacy);
+      db.exec('DROP TABLE blob_checkpoints; DELETE FROM schema_migrations WHERE version=8');
+    })();
+    const migrated = await openSqliteStore({ filename, instanceId: 'legacy-reader' });
+    try {
+      expect((await migrated.snapshot()).state).toEqual(snapshot.state);
+      expect(query.get()?.snapshot_json).toBe(legacy);
+    } finally {
+      await migrated.close();
+    }
+  } finally {
+    await store.close();
+    db.close();
+  }
+});
+
+it('discards in-flight checkpoints from a rebuilt generation and retains the seed if writeback fails', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/store-checkpoint-rebuild-race-'));
+  const filename = path.join(root, 'runtime.sqlite');
+  const store = await openSqliteStore({ filename, instanceId: 'checkpoint-race', checkpointInterval: 1 });
+  const db = new Sqlite(filename);
+  try {
+    db.exec(`CREATE TRIGGER reject_checkpoint BEFORE INSERT ON checkpoints
+      WHEN NEW.through_position>0 BEGIN SELECT RAISE(ABORT,'injected background failure'); END`);
+    const writing = store.commit(request(store.epoch, [workspace(root)]));
+    const rebuilding = store.rebuild();
+    const [receipt, rebuilt] = await Promise.all([writing, rebuilding]);
+    expect(rebuilt.through).toBe(receipt.lastPosition);
+    const snapshot = await store.snapshot();
+    await store.close();
+    expect(db.prepare('SELECT generation, through_position FROM checkpoints').all()).toEqual([
+      { generation: rebuilt.generation, through_position: 0 },
+    ]);
+    db.exec('DROP TRIGGER reject_checkpoint');
+    const recovered = await openSqliteStore({ filename, instanceId: 'checkpoint-recovery' });
+    try {
+      expect(await recovered.snapshot()).toEqual(snapshot);
+    } finally {
+      await recovered.close();
+    }
+  } finally {
+    await store.close();
+    db.close();
   }
 });
 

@@ -176,7 +176,7 @@ it('backfills causes from a pre-index database and repairs them during rebuild',
     await f.store.close();
     const db = new Database(path.join(f.root, 'runtime.sqlite'));
     try {
-      db.exec('DROP TABLE causal_facts; DELETE FROM schema_migrations WHERE version=7');
+      db.exec('DROP TABLE causal_facts; DELETE FROM schema_migrations WHERE version>=7');
     } finally {
       db.close();
     }

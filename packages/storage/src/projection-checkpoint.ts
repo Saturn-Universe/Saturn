@@ -1,4 +1,4 @@
-import { packStoredJson, unpackStoredJson } from './stored-json.js';
+import { compressStoredJson, decompressStoredJson, unpackStoredJson } from './stored-json.js';
 import { createHash } from 'node:crypto';
 import { isEventPosition, RuntimeError } from '@saturn-universe/core';
 import type { EventPosition } from '@saturn-universe/core';
@@ -14,7 +14,7 @@ const { through: _through, indexes, ...collections } = initialProjection();
 const requiredCollections = Object.keys(collections);
 const requiredIndexes = Object.keys(indexes);
 
-function snapshotDigest(serialized: string): string {
+export function snapshotDigest(serialized: string | Uint8Array): string {
   return createHash('sha256').update(serialized).digest('hex');
 }
 
@@ -95,7 +95,9 @@ export function readCheckpoint(db: Database, generation: number, head: EventPosi
     throw new RuntimeError('REBUILD_REQUIRED', 'checkpoint cursor is not a committed command boundary');
   let serialized: string;
   try {
-    serialized = unpackStoredJson(String(row.snapshot_json));
+    serialized = Buffer.isBuffer(row.snapshot_json)
+      ? decompressStoredJson(row.snapshot_json).toString('utf8')
+      : unpackStoredJson(String(row.snapshot_json));
   } catch {
     throw new RuntimeError('REBUILD_REQUIRED', 'invalid checkpoint encoding');
   }
@@ -110,9 +112,57 @@ export function readCheckpoint(db: Database, generation: number, head: EventPosi
   return { state, bytes: Buffer.byteLength(serialized) };
 }
 
-export function writeCheckpoint(db: Database, state: ProjectionState, generation: number): number {
-  const serialized = JSON.stringify(state);
-  const digest = snapshotDigest(serialized);
+export interface CheckpointTarget {
+  generation: number;
+  position: EventPosition;
+}
+
+export interface CheckpointData extends CheckpointTarget {
+  compressed: Uint8Array;
+  digest: string;
+  bytes: number;
+}
+
+// A newly built generation can always recover by replaying from the empty projection.
+// This small, fixed seed is prepared outside SQLite transactions.
+const emptySnapshot = Buffer.from(JSON.stringify(initialProjection()));
+const emptyDigest = snapshotDigest(emptySnapshot);
+const emptyCompressed = compressStoredJson(emptySnapshot);
+
+export function seedCheckpoint(db: Database, generation: number, head: EventPosition) {
+  writeCheckpoint(db, generation, '0' as EventPosition, emptyCompressed, emptyDigest, head);
+}
+
+export function installCheckpoint(db: Database, data: CheckpointData, head: EventPosition): boolean {
+  const { generation, position, compressed, digest } = data;
+  const eligible = db.prepare(`SELECT 1 FROM projection_meta m JOIN projection_generations g
+    ON g.generation=m.active_generation WHERE m.singleton=1 AND g.generation=? AND g.status='active'
+    AND g.through_position=? AND g.through_position>=?
+    AND EXISTS(SELECT 1 FROM events WHERE position=? AND command_event_index=command_event_count-1)
+    AND NOT EXISTS(SELECT 1 FROM checkpoints WHERE generation=g.generation AND projection_name=?
+      AND scope_key=? AND through_position>=?)`);
+  const cursor = BigInt(position);
+  if (!eligible.get(generation, BigInt(head), cursor, cursor, coreProjectionName, globalScope, cursor))
+    return false;
+  writeCheckpoint(
+    db,
+    generation,
+    position,
+    Buffer.from(compressed.buffer, compressed.byteOffset, compressed.byteLength),
+    digest,
+    head,
+  );
+  return true;
+}
+
+function writeCheckpoint(
+  db: Database,
+  generation: number,
+  position: EventPosition,
+  snapshot: Buffer,
+  digest: string,
+  head: EventPosition,
+) {
   db.prepare('DELETE FROM checkpoints WHERE generation=? AND projection_name=? AND scope_key=?').run(
     generation,
     coreProjectionName,
@@ -126,10 +176,12 @@ export function writeCheckpoint(db: Database, state: ProjectionState, generation
     coreProjectionName,
     globalScope,
     coreProjectionVersion,
-    BigInt(state.through),
-    packStoredJson(serialized),
+    BigInt(position),
+    snapshot,
     digest,
   );
-  db.prepare('UPDATE projection_generations SET digest=? WHERE generation=?').run(digest, generation);
-  return Buffer.byteLength(serialized);
+  db.prepare('UPDATE projection_generations SET digest=? WHERE generation=?').run(
+    position === head ? digest : null,
+    generation,
+  );
 }
