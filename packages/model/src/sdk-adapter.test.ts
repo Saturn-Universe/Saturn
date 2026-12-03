@@ -276,6 +276,77 @@ async function fixture(
   return { gateway, makeRequest, options: { signal: new AbortController().signal, timeoutMs: 3000 } };
 }
 
+it.each([
+  { name: 'unlisted', raw: '{}', toolName: 'unlisted', arguments: { kind: 'json', value: {} } },
+  {
+    name: 'weather',
+    raw: '{"city":',
+    toolName: 'weather.lookup',
+    arguments: { kind: 'invalid', raw: '{"city":' },
+  },
+])('preserves the invalid $name call in JSON and streamed chat responses', async (sample) => {
+  const call = { id: 'call-1', type: 'function', function: { name: sample.name, arguments: sample.raw } };
+  await using server = await mockServer((_request, response, index) => {
+    if (index === 0) {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(
+        JSON.stringify({
+          id: 'chat-1',
+          usage,
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', content: null, tool_calls: [call] },
+              finish_reason: 'tool_calls',
+            },
+          ],
+        }),
+      );
+    } else {
+      sse(response, [
+        {
+          id: 'chat-1',
+          choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...call }] }, finish_reason: null }],
+        },
+        { id: 'chat-1', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage },
+      ]);
+    }
+  });
+  const { gateway, makeRequest, options } = await fixture('openai-chat', server.baseURL);
+  const expected = {
+    turnDisposition: 'tool_calls',
+    toolCalls: [{ providerCallId: call.id, toolName: sample.toolName, arguments: sample.arguments }],
+    continuation: {
+      outputItems: [{ kind: 'function_call', value: { call_id: call.id, arguments: sample.raw } }],
+    },
+  };
+  expect(await gateway.execute(makeRequest(), options)).toMatchObject(expected);
+  const events: ModelStreamEvent[] = [];
+  for await (const event of gateway.stream(makeRequest(), options)) events.push(event);
+  expect(events.at(-1)).toMatchObject({ type: 'finished', response: expected });
+});
+
+it('reports the unsupported SDK part type in a file response', async () => {
+  await using server = await mockServer((_request, response) => {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(
+      JSON.stringify({
+        ...responses.gemini.text,
+        candidates: [
+          {
+            content: { role: 'model', parts: [{ inlineData: { mimeType: 'image/png', data: 'YQ==' } }] },
+            finishReason: 'STOP',
+          },
+        ],
+      }),
+    );
+  });
+  const { gateway, makeRequest, options } = await fixture('gemini', server.baseURL);
+  await expect(gateway.execute(makeRequest(), options)).rejects.toMatchObject({
+    error: { code: 'unsupported_item', retryable: false, message: expect.stringContaining('part.type=file') },
+  });
+});
+
 it('maps unsupported chat effort and preserves reasoning across successive tool calls', async () => {
   await using server = await mockServer((_request, response, index) => {
     response.writeHead(200, { 'content-type': 'application/json' });
