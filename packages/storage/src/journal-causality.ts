@@ -26,22 +26,66 @@ type CausalFact = Readonly<Record<Field, string | undefined>> & {
   readonly position: bigint;
 };
 
+// The Run-level codes are the fixed prefix used by the schema's partial index.
+// Append new codes at the end of causeTypes to preserve stored values.
+const runCauseTypes = [
+  'run.created',
+  'run.started',
+  'run.paused',
+  'run.cancel_requested',
+  'run.completed',
+  'run.failed',
+  'run.cancelled',
+  'turn.started',
+  'turn.resumed',
+  'turn.completed',
+  'turn.failed',
+  'turn.interrupted',
+  'tool.approval.resolved',
+  'tool.call.requested',
+  'tool.call.started',
+  'tool.call.reconciled',
+] as const satisfies readonly EventType[];
+const causeTypes = [
+  ...runCauseTypes,
+  'turn.queued',
+  'turn.paused',
+  'step.failed',
+  'message.user.added',
+  'message.assistant.added',
+  'model.requested',
+  'model.responded',
+  'model.failed',
+  'tool.approval.requested',
+  'tool.call.completed',
+  'tool.call.failed',
+  'tool.call.denied',
+  'tool.call.rejected',
+  'tool.call.outcome_unknown',
+  'tool.call.settled',
+  'run.team.message.sent',
+  'run.team.member.stop_requested',
+] as const satisfies readonly EventType[];
+type CauseType = (typeof causeTypes)[number];
+const codeByType = new Map<EventType, number>(causeTypes.map((type, code) => [type, code + 1]));
+const runKindFilter = `event_kind IN (${runCauseTypes.map((type) => codeByType.get(type)).join(',')})`;
+
 export const causalIndexMigration = `
 CREATE TABLE causal_facts (
   position INTEGER PRIMARY KEY REFERENCES events(position),
-  event_type TEXT NOT NULL,
+  event_kind INTEGER NOT NULL,
   run_id TEXT NOT NULL,
   ${fields
     .slice(1)
     .map((field) => `${columns[field]} TEXT`)
     .join(',\n  ')}
 ) STRICT;
-CREATE INDEX causal_run ON causal_facts(run_id,event_type,position DESC);
+CREATE INDEX causal_run ON causal_facts(run_id,event_kind,position DESC) WHERE ${runKindFilter};
 ${fields
   .slice(1)
   .map((field) => {
     const column = columns[field];
-    return `CREATE INDEX causal_${column} ON causal_facts(run_id,${column},event_type,position DESC) WHERE ${column} IS NOT NULL;`;
+    return `CREATE INDEX causal_${column} ON causal_facts(run_id,${column},event_kind,position DESC) WHERE ${column} IS NOT NULL AND event_kind>0;`;
   })
   .join('\n')}
 ${turnFields
@@ -122,16 +166,19 @@ export class CausalIndex {
     );
   }
 
-  latest(runId: string, field: Field, id: string, type?: EventType, useCache = false) {
+  latest(runId: string, field: Field, id: string, type?: CauseType, useCache = false) {
     const key = useCache ? causalKey(runId, field, id, type) : undefined;
     const hot = key === undefined ? undefined : this.recent.get(key);
     if (hot) return hot;
     const entity = field === 'runId' ? '' : ` AND ${columns[field]}=?`;
-    const match = type === undefined ? ' AND turn_id IS NOT NULL' : ' AND event_type=?';
-    const args = [runId, ...(entity ? [id] : []), ...(type === undefined ? [] : [type])];
+    const match =
+      type === undefined
+        ? ' AND turn_id IS NOT NULL'
+        : ` AND event_kind=? AND ${field === 'runId' ? runKindFilter : 'event_kind>0'}`;
+    const args = [runId, ...(entity ? [id] : []), ...(type === undefined ? [] : [codeByType.get(type)!])];
     const durable = factFromRow(
       this.statement(
-        `SELECT c.*,e.event_id,e.correlation_id FROM (
+        `SELECT c.*,e.event_type,e.event_id,e.correlation_id FROM (
         SELECT * FROM causal_facts WHERE run_id=?${entity}${match} ORDER BY position DESC LIMIT 1
       ) c JOIN events e USING(position)`,
       )
@@ -143,12 +190,14 @@ export class CausalIndex {
 
   private insert(fact: CausalFact) {
     if (!fact.runId) return;
+    const kind = codeByType.get(fact.type) ?? 0;
+    if (!kind && !(fact.turnId && turnFields.some((field) => fact[field] !== undefined))) return;
     this.statement(
-      `INSERT INTO causal_facts(position,event_type,${Object.values(columns).join(',')})
+      `INSERT INTO causal_facts(position,event_kind,${Object.values(columns).join(',')})
       VALUES(${Array(fields.length + 2)
         .fill('?')
         .join(',')})`,
-    ).run(fact.position, fact.type, ...fields.map((field) => fact[field] ?? null));
+    ).run(fact.position, kind, ...fields.map((field) => fact[field] ?? null));
   }
 
   record(event: RuntimeEvent, derived?: CausalFact): CausalFact | undefined {
@@ -213,7 +262,7 @@ class CausalBatch {
     }
   }
 
-  latest(types: readonly EventType[], field: Field, id: string | undefined, runId?: string) {
+  latest(types: readonly CauseType[], field: Field, id: string | undefined, runId?: string) {
     if (id === undefined) return undefined;
     let best: CausalFact | undefined;
     for (const run of runId === undefined ? this.candidateRuns : [runId]) {
@@ -298,13 +347,13 @@ function causalFact(
 }
 
 function findCause(event: EventIntent, current: CausalFact, lookup: CausalBatch): CausalFact | undefined {
-  const latest = (types: readonly EventType[], field: Field, id?: string, runId?: string) =>
+  const latest = (types: readonly CauseType[], field: Field, id?: string, runId?: string) =>
     lookup.latest(types, field, id, runId);
   const { runId: run, turnId: turn, stepId: step, callId: call } = current;
-  const sameRun = (types: readonly EventType[]) => latest(types, 'runId', run, run);
-  const sameTurn = (types: readonly EventType[]) => latest(types, 'turnId', turn);
-  const sameStep = (types: readonly EventType[]) => latest(types, 'stepId', step);
-  const sameCall = (types: readonly EventType[]) => latest(types, 'callId', call);
+  const sameRun = (types: readonly (typeof runCauseTypes)[number][]) => latest(types, 'runId', run, run);
+  const sameTurn = (types: readonly CauseType[]) => latest(types, 'turnId', turn);
+  const sameStep = (types: readonly CauseType[]) => latest(types, 'stepId', step);
+  const sameCall = (types: readonly CauseType[]) => latest(types, 'callId', call);
   switch (event.type) {
     case 'run.started':
       return sameRun(['run.created']);
@@ -366,7 +415,7 @@ function findCause(event: EventIntent, current: CausalFact, lookup: CausalBatch)
     case 'step.failed':
     case 'step.interrupted': {
       const modelType = event.type === 'step.completed' ? 'model.responded' : 'model.failed';
-      const toolTypes: EventType[] =
+      const toolTypes: CauseType[] =
         event.type === 'step.completed'
           ? ['tool.call.completed', 'tool.call.failed']
           : event.type === 'step.failed'
