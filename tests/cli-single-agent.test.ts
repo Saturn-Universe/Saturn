@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { attach as remoteAttach } from '../apps/cli/src/attach.js';
 import { AccessStore } from '../apps/cli/src/access-store.js';
-import { localHostTransport } from '../apps/cli/src/client.js';
+import { gatewayHostTransport } from '../apps/cli/src/gateway-host.js';
 import { listenGateway } from '../apps/cli/src/gateway.js';
 import { sendHostCommand } from '../apps/cli/src/host-command.js';
 import { RemoteHostTransport, remoteRequest } from '../apps/cli/src/remote-http.js';
@@ -1412,7 +1412,7 @@ it('replays the same run for two remote devices across gateway restart and immed
   const filename = path.join(vault, 'access.sqlite');
   let store = new AccessStore(filename);
   const start = (port: number) =>
-    listenGateway({ credentials: store, host: localHostTransport(f.root), workspaceName: 'test', port });
+    listenGateway({ credentials: store, host: gatewayHostTransport(f.root), workspaceName: 'test', port });
   let server = await start(0);
   const port = (server.address() as import('node:net').AddressInfo).port;
   const origin = 'http://127.0.0.1:' + port;

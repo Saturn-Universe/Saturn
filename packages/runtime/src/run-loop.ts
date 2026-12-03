@@ -952,12 +952,18 @@ export function createRunLoop(
         )
     )
       throw new RuntimeError('RUN_BLOCKED', 'Run still has unresolved blockers');
-    if (automatic && (await d.state.resumePreference?.(runId)) !== 'automatic') return false;
-    const team = await d.state.team?.(runId);
-    const blocked = state.blockedTurnIds.slice(
-      0,
-      team && team.members.length > 1 ? team.concurrency : undefined,
+    const awaitingInput = new Set(
+      state.deliveries?.filter((d) => d.status === 'accepted').map((d) => d.agentSessionId),
     );
+    if (automatic && !awaitingInput.size && (await d.state.resumePreference?.(runId)) !== 'automatic')
+      return false;
+    const team = await d.state.team?.(runId);
+    const ordered = [...state.blockedTurnIds].sort(
+      (a, b) =>
+        Number(awaitingInput.has(turns.find((t) => t.id === b)!.agentSessionId)) -
+        Number(awaitingInput.has(turns.find((t) => t.id === a)!.agentSessionId)),
+    );
+    const blocked = ordered.slice(0, team && team.members.length > 1 ? team.concurrency : undefined);
     const resumedTurns = await Promise.all(
       blocked.map(async (turnId) => {
         const blocked = turns.find((turn) => turn.id === turnId)!;

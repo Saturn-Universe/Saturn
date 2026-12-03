@@ -328,6 +328,8 @@ export async function createSessionModeRuntime({
           return runtime.handle(request, signal);
         });
       case 'run.resume':
+      case 'agent.message':
+      case 'agent.followup':
       case 'run.steer':
       case 'run.cancel':
       case 'surface.compact':

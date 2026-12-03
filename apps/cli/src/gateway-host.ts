@@ -12,13 +12,14 @@ import {
 import { localHostTransport, type HostTransport } from './client.js';
 import { CliError } from './cli-diagnostics.js';
 
-export function gatewayHostTransport(root: string, expectedIdentity: string): HostTransport {
-  const { endpoint, key } = resolveHostEndpoint(root);
+export function gatewayHostTransport(root: string, expectedIdentity?: string): HostTransport {
+  const local = localHostTransport(root, true);
+  const { endpoint, key } = resolveHostEndpoint(root, { gateway: true });
+  if (!expectedIdentity) return local;
   if (process.platform === 'win32') return windowsTransport(key, validateWindowsSid(expectedIdentity));
   const uid = Number(expectedIdentity);
   if (!/^\d+$/.test(expectedIdentity) || !Number.isSafeInteger(uid) || uid === 0 || uid === process.getuid!())
     throw new CliError('HOST_IDENTITY_REQUIRED');
-  const local = localHostTransport(root);
   return {
     async exchange(request, timeout, signal) {
       const socket = await lstat(endpoint);

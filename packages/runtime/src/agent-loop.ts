@@ -86,6 +86,7 @@ export interface AgentLoopDependencies {
   hash: Hash;
   id(): string;
   random?: () => number;
+  allowsRemoteInput?: (runId: RunId, agentSessionId: AgentSessionId) => Promise<boolean>;
   checkpointOnContextPressure?: boolean;
   autoCompaction?: boolean | AutoCompactionOptions;
   liveText?: {
@@ -166,6 +167,37 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     }
   }
 
+  async function drainDeliveries(
+    input: AgentInput,
+    route: AgentExecutionScope,
+    pending: NonNullable<import('@saturn-universe/core').RunState['deliveries']>,
+  ) {
+    for (const delivery of pending) {
+      if (delivery.status !== 'accepted' || delivery.agentSessionId !== input.agentSessionId) continue;
+      const allowed =
+        !('memberId' in delivery.actor) || (await d.allowsRemoteInput?.(input.runId, input.agentSessionId));
+      const event = allowed
+        ? d.journal.event('message.user.added', route, {
+            deliveryKey: delivery.key,
+            ...(delivery.kind === 'steer' ? { steering: true } : {}),
+            message: {
+              id: d.id() as MessageId,
+              role: 'user',
+              runId: input.runId,
+              turnId: input.turnId,
+              agentSessionId: input.agentSessionId,
+              content: [{ type: 'text', text: delivery.content }],
+            },
+          })
+        : d.journal.event(
+            'run.delivery.closed',
+            { kind: 'run', workspaceId: route.workspaceId, sessionId: route.sessionId, runId: route.runId },
+            { key: delivery.key },
+          );
+      await d.journal.append('deliver:' + delivery.key, [event], undefined, delivery.key, delivery.actor);
+    }
+  }
+
   async function executeTurn(
     input: AgentInput,
     signal: AbortSignal,
@@ -230,6 +262,9 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         const result = await consumePreviousResponse(input, signal, last, route, steering);
         if (result) return result;
       }
+      // Executing a tool batch can take arbitrarily long. Read the queue after it settles.
+      const ready = last?.status === 'responded' ? await d.state.run(input.runId) : run;
+      if (ready.deliveries) await drainDeliveries(input, route, ready.deliveries);
       if (steering.pending.size) {
         if (signal.aborted || (await d.state.run(input.runId)).status === 'cancelling')
           return interrupt(input, 'cancelled', undefined, signal);
@@ -429,8 +464,16 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           );
         });
         if (settledSpawnTeam) {
-          const usage = (await d.state.run(input.runId)).chargedUsage;
-          if (steering.pending.size) return;
+          const current = await d.state.run(input.runId);
+          const usage = current.chargedUsage;
+          if (
+            steering.pending.size ||
+            current.deliveries?.some(
+              (d) => d.agentSessionId === input.agentSessionId && d.status === 'accepted',
+            ) ||
+            (current.deliveries?.length && surface.items.at(-1)?.message.role === 'user')
+          )
+            return;
           steering.accepting = false;
           const completed: AgentResult = {
             status: 'completed',
@@ -449,8 +492,19 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         }
       }
     } else if (last.response.turnDisposition === 'final') {
-      const usage = (await d.state.run(input.runId)).chargedUsage;
-      if (steering.pending.size) return;
+      const current = await d.state.run(input.runId);
+      const usage = current.chargedUsage;
+      if (
+        current.deliveries?.some(
+          (d) => d.agentSessionId === input.agentSessionId && d.status === 'accepted',
+        ) ||
+        steering.pending.size
+      )
+        return;
+      if (current.deliveries?.length) {
+        const surface = await d.surface.read(input.agentSessionId);
+        if (surface.items.at(-1)?.message.role === 'user') return;
+      }
       steering.accepting = false;
       const result: AgentResult = {
         status: 'completed',
@@ -911,7 +965,13 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     const attemptStartMs = performance.now();
     const attempt = new AbortController();
     steering.attempt = attempt;
-    if (steering.pending.size) attempt.abort();
+    if (
+      steering.pending.size ||
+      (await d.state.run(input.runId)).deliveries?.some(
+        (d) => d.status === 'accepted' && d.kind === 'steer' && d.agentSessionId === input.agentSessionId,
+      )
+    )
+      attempt.abort();
     const settleSteeredAttempt = () =>
       failAttempt(
         input,
@@ -1331,6 +1391,9 @@ export function createAgentLoop(d: AgentLoopDependencies) {
   return {
     execute,
     resume: execute,
+    interruptForDelivery(agentSessionId: AgentSessionId) {
+      steering.get(agentSessionId)?.attempt?.abort();
+    },
     async steer(agentSessionId: AgentSessionId, commandId: CommandId, command: SteeringCommand) {
       if (await d.journal.receipt(`steer:${commandId}`, command)) return;
       const turn = steering.get(agentSessionId);
@@ -1347,7 +1410,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         if (turn.input.runId === runId) steering.delete(agentSessionId);
       }
     },
-  } satisfies AgentLoop & Record<'steer' | 'clearSteering', unknown>;
+  } satisfies AgentLoop & Record<'steer' | 'clearSteering' | 'interruptForDelivery', unknown>;
 
   function elapsedBudget(
     maxWallTimeMs: number | undefined,

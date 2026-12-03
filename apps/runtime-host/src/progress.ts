@@ -218,6 +218,14 @@ export async function runProgress(
   let rowBytes = 0;
   for (const event of events) {
     const row = progressEvent(event, memberBySession);
+    const closed = state.deliveries?.filter((d) => d.closedAt === event.position);
+    if (closed?.length)
+      row.undelivered = closed.map((d) => ({
+        memberId: d.memberId,
+        agentSessionId: d.agentSessionId,
+        commandId: d.commandId,
+        actor: { ...d.actor },
+      }));
     if (calls) {
       addInteractiveDetails(event, row, calls, state, limits);
       // Leave room for the reply envelope, live telemetry and pending approvals.
@@ -348,6 +356,13 @@ function progressEvent(event: RuntimeEvent, memberBySession: ReadonlyMap<string,
     const memberId = memberBySession.get(event.scope.agentSessionId);
     if (memberId) summary.memberId = memberId;
   }
+  if (event.type === 'run.delivery.accepted') {
+    summary.deliveryStatus = 'accepted';
+    summary.actor = { ...event.metadata.actor };
+    summary.memberId = event.payload.memberId;
+    summary.agentSessionId = event.payload.agentSessionId;
+  }
+  if (event.type === 'message.user.added' && event.payload.deliveryKey) summary.deliveryStatus = 'delivered';
   if ('turnId' in event.payload) summary.turnId = event.payload.turnId;
   if ('stepId' in event.payload) summary.stepId = event.payload.stepId;
   if (event.type === 'step.started')
@@ -719,6 +734,7 @@ function addInteractiveDetails(
       break;
     }
     case 'message.user.added':
+      if ('memberId' in event.metadata.actor) summary.actor = { ...event.metadata.actor };
       if (event.payload.steering) summary.steering = true;
       summary.messageId = event.payload.message.id;
       summary.text = bounded(

@@ -68,7 +68,7 @@ export function createHistoryBuilder(d: {
           'MODEL_IN_FLIGHT',
           'cannot assemble another request while a model is in flight',
         );
-      const active = surface.items.filter((item) => item.active);
+      const active = surface.items.filter((item) => item.active).map(withSpeaker);
       const turns = [...new Set(active.map((item) => item.message.turnId))];
       if (!turns.includes(input.selection.requiredTurnId))
         throw new RuntimeError('INVALID_HISTORY', 'required Turn missing');
@@ -437,6 +437,18 @@ async function plan(
     replaySources,
     transport: { kind: 'local_replay' },
   };
+}
+
+function withSpeaker(item: SurfaceItem): SurfaceItem {
+  const { actor, message } = item;
+  if (!actor || message.role !== 'user') return item;
+  // Keep user-controlled text inside its own JSON value on both model transports.
+  const speaker = { memberId: actor.memberId, name: actor.name, role: actor.role };
+  const content: ContentPart[] = [
+    { type: 'text', text: JSON.stringify({ speaker, content: message.content }) },
+    ...message.content.filter((part) => part.type !== 'text'),
+  ];
+  return { ...item, message: { ...message, content } };
 }
 
 async function appendEndedHistory(

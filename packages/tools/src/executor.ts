@@ -1156,6 +1156,7 @@ function context(
   const checkpointSourceRunId = env.config.checkpoint?.sourceRunId;
   return {
     ...env.route,
+    actor: Object.freeze(env.actor ? { ...env.actor } : { kind: 'user' as const, id: 'local' }),
     ...(checkpointSourceRunId ? { checkpointSourceRunId } : {}),
     turnId: call.turnId,
     attemptId: call.attempts.at(-1)!.id,

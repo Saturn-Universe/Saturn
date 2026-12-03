@@ -78,6 +78,7 @@ const modelDisplay = {
   contextWindow: z.number().optional(),
 };
 export const modeSummary = z.object({
+  remoteWrite: z.boolean().optional(),
   ref: z.string().regex(contextExtensionRefPattern),
   displayName: z.string(),
   description: z.string(),

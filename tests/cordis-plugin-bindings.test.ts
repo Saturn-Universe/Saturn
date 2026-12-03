@@ -29,6 +29,7 @@ import { openSqliteStore } from '@saturn-universe/storage';
 import type { SqliteStore } from '@saturn-universe/storage';
 import {
   createCounterTool,
+  createSpawnTeamTool,
   createProcessManager,
   spawnTeamToolName,
   teamNotifyParentToolName,
@@ -1487,7 +1488,19 @@ it.each(['unbound', 'pre-guidance'] as const)(
       expect((await f.store.environmentReader.load(legacyRunId)).config).toEqual(legacy);
       await f.recover();
       await f.status(legacyRunId, 'completed');
-      expect(f.fixture.requests[1]?.body.tools).toEqual(f.fixture.requests[0]?.body.tools);
+      const initial = f.fixture.requests[0]!.body.tools as {
+        name: string;
+        description: string;
+        parameters: unknown;
+      }[];
+      // Unbound v6 resolves its historical spawn schema; bound runs use their recorded definition.
+      const legacySpawn = createSpawnTeamTool().definition;
+      const expected = initial.map((tool) =>
+        kind === 'unbound' && tool.name === spawnTeamToolName
+          ? { ...tool, description: legacySpawn.description, parameters: legacySpawn.inputSchema }
+          : tool,
+      );
+      expect(f.fixture.requests[1]?.body.tools).toEqual(expected);
       const instructions = String(f.fixture.requests[1]?.body.instructions);
       expect(instructions).toContain('<environment_context>');
       expect(instructions.includes('Workspace files:')).toBe(kind === 'unbound');

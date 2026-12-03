@@ -10,7 +10,7 @@ import type { CliOutput } from './results.js';
 
 export async function attach(
   root: HostTarget,
-  args: RunProgressArguments & { readonly initialPollMs?: number },
+  args: RunProgressArguments & { readonly initialPollMs?: number; readonly followPaused?: boolean },
   output: (frame: CliOutput) => void,
   signal: AbortSignal,
 ): Promise<{
@@ -55,9 +55,12 @@ export async function attach(
       ]);
       if (page.events.length || marker !== last) output({ ok: true, type: 'progress', result: page });
       last = marker;
-      if (!page.hasMore && page.pluginBlock)
+      if (!page.hasMore && !args.followPaused && page.pluginBlock)
         return { cursor, status: 'paused', pauseReason: page.pluginBlock.code };
-      if (!page.hasMore && (page.status === 'paused' || isTerminalRunStatus(page.status)))
+      if (
+        !page.hasMore &&
+        ((!args.followPaused && page.status === 'paused') || isTerminalRunStatus(page.status))
+      )
         return {
           cursor,
           status: page.status,

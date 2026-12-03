@@ -5,19 +5,20 @@ import { pipeScriptArgs, validateWindowsSid, windowsPowerShell } from '@saturn-u
 
 // Unix uses a dedicated group shared only by the Host and gateway accounts.
 // Windows grants the gateway data access to the pipe without granting instance creation.
-export async function grantGatewayAccess(endpoint: string, identity: string) {
+export async function grantGatewayAccess(endpoint: string, identity?: string) {
   if (process.platform !== 'win32') {
+    if (!identity) return chmod(endpoint, 0o600);
     if (!/^\d+$/.test(identity)) throw new Error('Expected numeric gateway group ID');
     await chown(endpoint, process.getuid!(), Number(identity));
     await chmod(endpoint, 0o660);
     return;
   }
-  const sid = validateWindowsSid(identity);
+  const sid = identity && validateWindowsSid(identity);
   const name = endpoint.slice(endpoint.lastIndexOf('\\') + 1);
   if (!/^saturn-[a-f0-9]{64}$/.test(name)) throw new Error('Invalid pipe name');
   const script = `
 $owner=[Security.Principal.WindowsIdentity]::GetCurrent().User
-$gateway=[Security.Principal.SecurityIdentifier]::new('${sid}')
+${sid ? `$gateway=[Security.Principal.SecurityIdentifier]::new('${sid}')` : '$gateway=$null'}
 if ($owner -eq $gateway) {throw 'Host and gateway require separate accounts'}
 $pipe=[IO.Pipes.NamedPipeClientStream]::new('.', '${name}', [IO.Pipes.PipeAccessRights]'ReadData,WriteData,ReadPermissions,ChangePermissions', [IO.Pipes.PipeOptions]::None, [Security.Principal.TokenImpersonationLevel]::Identification, [IO.HandleInheritability]::None)
 try {
@@ -28,7 +29,7 @@ try {
   $network=[Security.Principal.SecurityIdentifier]::new('S-1-5-2')
   $acl.AddAccessRule([IO.Pipes.PipeAccessRule]::new($network,[IO.Pipes.PipeAccessRights]::FullControl,'Deny'))
   $acl.AddAccessRule([IO.Pipes.PipeAccessRule]::new($owner,[IO.Pipes.PipeAccessRights]::FullControl,'Allow'))
-  $acl.AddAccessRule([IO.Pipes.PipeAccessRule]::new($gateway,[IO.Pipes.PipeAccessRights]'ReadData,WriteData,ReadPermissions,Synchronize','Allow'))
+  if ($gateway) { $acl.AddAccessRule([IO.Pipes.PipeAccessRule]::new($gateway,[IO.Pipes.PipeAccessRights]'ReadData,WriteData,ReadPermissions,Synchronize','Allow')) }
   $pipe.SetAccessControl($acl)
 } finally {$pipe.Dispose()}`;
   await promisify(execFile)(windowsPowerShell(), pipeScriptArgs(script), {

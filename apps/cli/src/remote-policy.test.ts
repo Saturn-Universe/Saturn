@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import { decodeCommand, decodeGatewayCommand } from '@saturn-universe/protocol';
 import { listenGateway } from './gateway.js';
 import { AccessStore } from './access-store.js';
 import { decodeRemoteCommand, isLoopback, remoteOrigin } from './remote-policy.js';
@@ -24,6 +25,37 @@ it.each([
   'constructor',
 ])('rejects %s', (type) => {
   expect(() => decodeRemoteCommand(envelope({ type }))).toThrow();
+});
+it.each([
+  { type: 'session.create', workspaceId: 'workspace', title: 'new' },
+  { type: 'session.btw', sessionId: 'session', agentSessionId: 'worker', question: 'question' },
+])('checks member roles for $type', (command) => {
+  expect(() => decodeRemoteCommand(envelope(command), 'observer')).toThrow('REMOTE_FORBIDDEN');
+  for (const role of ['collaborator', 'lead'] as const)
+    expect(decodeRemoteCommand(envelope(command), role).command).toEqual(command);
+});
+it('accepts authenticated identity only on the dedicated IPC and refuses local overrides', () => {
+  const actor = {
+    kind: 'user',
+    id: 'member',
+    memberId: 'member',
+    deviceId: 'device',
+    name: 'Ada',
+    role: 'lead',
+  };
+  const command = { type: 'run.steer', runId: 'run', memberId: 'editor', content: 'Update docs' };
+  expect(decodeGatewayCommand(envelope(command, { actor })).actor).toEqual(actor);
+  expect(() => decodeCommand(envelope(command, { actor }))).toThrow();
+  expect(() => decodeGatewayCommand(envelope(command))).toThrow();
+  expect(() => decodeGatewayCommand(envelope(command, { actor: { ...actor, role: 'observer' } }))).toThrow();
+  for (const field of ['workingDirectoryUri', 'permissionMode', 'config', 'actor']) {
+    expect(() =>
+      decodeRemoteCommand(
+        envelope({ type: 'run.submit', sessionId: 'session', content: 'Update docs', [field]: 'x' }),
+        'lead',
+      ),
+    ).toThrow();
+  }
 });
 it('keeps request and command identifiers', () => {
   expect(
@@ -52,7 +84,9 @@ it('expires and consumes invitations, and revokes one device independently', asy
     const a = store.exchange(invite);
     expect(() => store.exchange(invite)).toThrow();
     const b = store.exchange(store.invite('Ada', 'observer', 60000));
-    expect(store.authenticate(a.token)).toEqual(store.authenticate(b.token));
+    expect(store.authenticate(a.token)?.memberId).toEqual(store.authenticate(b.token)?.memberId);
+    expect(store.authenticate(a.token)?.deviceId).toBe(a.deviceId);
+    expect(store.authenticate(b.token)?.deviceId).toBe(b.deviceId);
     expect(JSON.stringify(store.list())).not.toContain(a.token);
     store.revoke(a.deviceId);
     expect(store.authenticate(a.token)).toBeUndefined();
@@ -97,3 +131,37 @@ it('rejects cleartext public binds, unauthenticated reads and oversized bodies b
     store.close();
   }
 });
+
+it('limits authenticated peers independently behind one reverse proxy', async () => {
+  const credentials = new AccessStore(':memory:');
+  const server = await listenGateway({
+    credentials,
+    port: 0,
+    workspaceName: 'dev',
+    host: {
+      async exchange() {
+        throw new Error('Unexpected IPC');
+      },
+    },
+  });
+  const ping = async (token: string) => {
+    const response = await fetch(
+      'http://127.0.0.1:' + (server.address() as import('node:net').AddressInfo).port + '/unknown',
+      { headers: { authorization: 'Bearer ' + token } },
+    );
+    await response.arrayBuffer();
+    return response.status;
+  };
+  try {
+    const join = () => credentials.exchange(credentials.invite('Ada', 'observer', 60000)).token;
+    const first = join(),
+      second = join();
+    for (let i = 0; i < 1200; i++) expect(await ping(first)).toBe(404);
+    expect(await ping(first)).toBe(429);
+    expect(await ping(second)).toBe(404);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    credentials.close();
+  }
+}, 30000);

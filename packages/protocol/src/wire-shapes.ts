@@ -2,6 +2,17 @@ import { z } from 'zod';
 import { isEventPosition } from '@saturn-universe/core';
 import type { EventPosition, ModelPricing, RunStopDetails } from '@saturn-universe/core';
 
+export const memberActorSchema = z
+  .strictObject({
+    kind: z.literal('user'),
+    id: z.string().min(1),
+    memberId: z.string().min(1),
+    deviceId: z.string().min(1),
+    name: z.string().min(1).max(128),
+    role: z.enum(['observer', 'collaborator', 'lead']),
+  })
+  .refine((value) => value.id === value.memberId);
+
 export const runResultIdentity = { runId: z.string().min(1), status: z.string().min(1) };
 export const eventPositionSchema = z
   .custom<string>(isEventPosition)
