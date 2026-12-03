@@ -25,6 +25,7 @@ import { createReplRunObserver } from './repl-run-observer.js';
 import {
   renderApprovalPrompt,
   renderAssistantText,
+  renderUserText,
   renderBanner,
   renderConversationEvent,
   renderProgressEvent,
@@ -937,6 +938,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       };
     }
     const content = fullText ?? message.text;
+    if (message.role === 'user') return { kind: 'user', text: renderUserText(content, message.steering) };
     return {
       kind: message.role,
       text: message.role === 'assistant' ? renderAssistantText(content) : content,
@@ -1498,7 +1500,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
               if (!event.messageId) continue;
               const key = messageEntryKey(event.messageId);
               if (memberView || event.steering) {
-                if (event.text) tui.setEntry({ kind: 'user', text: event.text }, key);
+                if (event.text)
+                  tui.setEntry({ kind: 'user', text: renderUserText(event.text, event.steering) }, key);
               } else if (pendingInputKey && (!event.memberId || event.memberId === 'main')) {
                 tui.rekeyEntry(pendingInputKey, key);
                 pendingInputKey = undefined;

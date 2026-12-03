@@ -58,6 +58,7 @@ export function createSessionHistoryLoader(
         chunk.id !== message.id ||
         chunk.runId !== message.runId ||
         chunk.role !== message.role ||
+        chunk.steering !== message.steering ||
         !chunk.text.length
       )
         throw new CliError('INVALID_REPLY');
