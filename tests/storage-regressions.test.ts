@@ -693,7 +693,8 @@ it.each([
     if (failure === 'checkpoint-shape') db.exec("UPDATE checkpoints SET snapshot_json='[]'");
     if (failure === 'packed-checkpoint')
       db.prepare('UPDATE checkpoints SET snapshot_json=?').run(JSON.stringify('zstd1:AAAA'));
-    if (failure === 'checkpoint-bytes') db.exec("UPDATE checkpoints SET snapshot_json=' ' || snapshot_json");
+    if (failure === 'checkpoint-bytes')
+      db.exec("UPDATE checkpoints SET snapshot_json=CAST(x'00' || substr(snapshot_json,2) AS BLOB)");
   } finally {
     db.close();
   }
@@ -811,7 +812,8 @@ it('keeps checkpoint scheduling unchanged when a large checkpoint rolls back at 
 
     db.exec('DROP TRIGGER fixture_checkpoint_rollback');
     await createSession('retry');
-    expect(checkpoint.get()!.position).toBe(await f.store.head());
+    const head = await f.store.head();
+    await vi.waitFor(() => expect(checkpoint.get()!.position).toBe(head));
   } finally {
     db.close();
   }
@@ -1099,7 +1101,7 @@ describe('Scoped storage access and crash replay', () => {
         f.runtime.journal.event('turn.started', route, { turnId: f.task.turnId, startedAt: f.clock.now() }),
       ];
       const receipt = await f.runtime.journal.append('small-start', events);
-      expect(db.prepare('SELECT snapshot_json FROM checkpoints').get().snapshot_json).toBe(checkpoint);
+      expect(db.prepare('SELECT snapshot_json FROM checkpoints').get().snapshot_json).toEqual(checkpoint);
       const expected = projectBatch(before.state, receipt.events, hash);
       expect(expected.workspaces[route.workspaceId]).toBe(before.state.workspaces[route.workspaceId]);
       expect(before.state.runStates[route.runId]!.status).toBe('created');

@@ -50,6 +50,24 @@ DELETE FROM checkpoints WHERE generation IN (
 );
 `;
 
+const blobCheckpointMigration = `
+ALTER TABLE checkpoints RENAME TO legacy_checkpoints;
+CREATE TABLE checkpoints (
+  generation INTEGER NOT NULL REFERENCES projection_generations(generation),
+  projection_name TEXT NOT NULL,
+  scope_key TEXT NOT NULL,
+  projection_version INTEGER NOT NULL CHECK(projection_version > 0),
+  through_position INTEGER NOT NULL CHECK(through_position >= 0),
+  through_stream_seq INTEGER NOT NULL CHECK(through_stream_seq >= 0),
+  snapshot_json ANY NOT NULL CHECK(typeof(snapshot_json)='blob' OR
+    (typeof(snapshot_json)='text' AND json_valid(snapshot_json))),
+  snapshot_hash TEXT NOT NULL,
+  PRIMARY KEY(generation, projection_name, scope_key, through_position)
+) STRICT;
+INSERT INTO checkpoints SELECT * FROM legacy_checkpoints;
+DROP TABLE legacy_checkpoints;
+`;
+
 const schemaLedger = (
   [
     [1, migration],
@@ -59,6 +77,7 @@ const schemaLedger = (
     [5, projectionPayloadMigration],
     [6, deleteRetiredCheckpoints],
     [7, causalIndexMigration],
+    [8, blobCheckpointMigration],
   ] as const
 ).map(([version, sql]) => ({
   version,
