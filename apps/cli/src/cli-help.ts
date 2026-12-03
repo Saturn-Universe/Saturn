@@ -14,6 +14,19 @@ type HelpTopic = {
 );
 
 const topics: Readonly<Record<string, HelpTopic>> = {
+  serve: {
+    summary: '发布当前工作区的只读网关',
+    options: '[--bind HOST:PORT] [--tls-cert FILE --tls-key FILE] [--host-identity UID|SID] [--unsafe-http]',
+  },
+  access: {
+    summary: '管理协作成员和设备',
+    actions: {
+      invite: ['--name NAME --role observer|collaborator|lead [--ttl 1h]', '生成单次邀请码。'],
+      list: ['', '查看成员与设备凭据。'],
+      revoke: ['--device ID', '撤销设备。'],
+      login: ['--remote URL --as ALIAS [--token-stdin]', '通过隐藏输入兑换邀请码。'],
+    },
+  },
   provider: {
     summary: '配置 AI 服务和默认模型',
     actions: {
@@ -112,6 +125,7 @@ export const help = [
   '  saturn                 打开工作台',
   '  saturn provider add    连接 AI 服务',
   '  saturn --session ID    打开已有对话',
+  '  saturn --remote ALIAS   以只读方式打开远程工作台',
   '  saturn --version, -v   显示版本',
   '',
   ...Object.entries(topics).map(([name, { summary }]) => '  saturn ' + name.padEnd(16) + summary),

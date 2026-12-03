@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { isTerminalRunStatus } from '@saturn-universe/protocol';
 import type { TerminalRunStatus } from '@saturn-universe/protocol';
-import { MAX_HOST_REQUEST_TIMEOUT_MS } from './client.js';
+import { MAX_HOST_REQUEST_TIMEOUT_MS, type HostTarget } from './client.js';
 import { CliError, isHostConnectionError } from './cli-diagnostics.js';
 import { integer, runProgressCommand } from './commands.js';
 import type { RunProgressArguments } from './commands.js';
@@ -9,7 +9,7 @@ import { sendHostCommand } from './host-command.js';
 import type { CliOutput } from './results.js';
 
 export async function attach(
-  root: string,
+  root: HostTarget,
   args: RunProgressArguments & { readonly initialPollMs?: number },
   output: (frame: CliOutput) => void,
   signal: AbortSignal,

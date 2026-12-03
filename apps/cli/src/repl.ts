@@ -2015,6 +2015,14 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   }
 }
 
+export async function startRemoteRepl(
+  transport: import('./remote-http.js').RemoteHostTransport,
+  sessionId?: string,
+) {
+  const { runRemoteRepl } = await import('./remote-repl.js');
+  await runRemoteRepl(transport, sessionId);
+}
+
 export async function startRepl(options: ReplOptions): Promise<void> {
   const hostOptions: HostLaunchOptions = {
     ...(options.config ? { config: options.config } : {}),

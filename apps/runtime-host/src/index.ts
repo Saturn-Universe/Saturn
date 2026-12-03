@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { createRequire } from 'node:module';
+import { grantGatewayAccess } from './gateway-ipc.js';
 import { createServer } from 'node:net';
 import { mkdir, realpath, chmod, lstat, unlink } from 'node:fs/promises';
 import path from 'node:path';
@@ -56,13 +58,27 @@ async function main(): Promise<void> {
     const unsubscribeCursor = store.subscribe((cursor) => {
       latestCursor = cursor;
     });
+    const { version: hostVersion } = createRequire(import.meta.url)('../package.json') as { version: string };
     const statusSnapshot = () =>
-      ({ epoch: store!.epoch, cursor: latestCursor, ...runtime.status }) satisfies HostStatusSnapshot;
+      ({
+        hostVersion,
+        epoch: store!.epoch,
+        cursor: latestCursor,
+        ...runtime.status,
+      }) satisfies HostStatusSnapshot;
     const sockets = new Set<import('node:net').Socket>();
     const commands = createCommandDispatch({ execute: runtime.handle, status: statusSnapshot, shutdown });
     const writers = new Map<import('node:net').Socket, ReplyWriter>();
     let closing = false;
+    let accepting = false;
     const server = createServer((socket) => {
+      if (!accepting) {
+        // The Windows ACL helper opens a handle during startup. No command is accepted yet.
+        socket.on('error', () => {});
+        socket.setTimeout(5000, () => socket.destroy());
+        socket.resume();
+        return;
+      }
       if (closing) {
         socket.end();
         return;
@@ -89,9 +105,22 @@ async function main(): Promise<void> {
     }
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
-      server.listen(endpoint, () => resolve());
+      // Bind with owner-only permissions even if the caller uses a permissive umask.
+      const previous = process.platform === 'win32' ? undefined : process.umask(0o177);
+      try {
+        server.listen(endpoint, () => resolve());
+      } finally {
+        if (previous !== undefined) process.umask(previous);
+      }
     });
-    if (process.platform !== 'win32') await chmod(endpoint, 0o600);
+    try {
+      if (args.gatewayIdentity) await grantGatewayAccess(endpoint, args.gatewayIdentity);
+      else if (process.platform !== 'win32') await chmod(endpoint, 0o600);
+      accepting = true;
+    } catch (error) {
+      server.close();
+      throw error;
+    }
     // Composition awaits external module imports and Cordis startup before IPC opens.
     startupLogger.info(
       { storageMs, ...store.startupTimings, hostReadyMs: Math.round(performance.now() - startup) },
