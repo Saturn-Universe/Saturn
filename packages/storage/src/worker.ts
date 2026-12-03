@@ -98,7 +98,6 @@ let checkpointTask: Promise<void> | undefined;
 let checkpointRequested = false;
 let closingCheckpoints = false;
 let startupTimings = { checkpointMs: 0, replayMs: 0 };
-let queue = Promise.resolve();
 
 function checkpointMark(position: EventPosition, bytes: number) {
   return { position, bytes, atMs: Date.now() };
@@ -175,42 +174,85 @@ function startCheckpoint(): Promise<void> | undefined {
   return checkpointTask;
 }
 
-export type SqliteWorkerMethods = typeof commands;
+type WriteRequest = SqliteWorkerRequest<'commit'> | SqliteWorkerRequest<'appendJournal'>;
+
+export type SqliteWorkerMethods = typeof commands & {
+  commit(request: CommitRequest): CommitReceipt;
+  appendJournal(request: JournalAppendRequest): CommitReceipt;
+};
 export type SqliteWorkerRequest<Method extends keyof SqliteWorkerMethods = keyof SqliteWorkerMethods> = {
   id: number;
   method: Method;
   args: Parameters<SqliteWorkerMethods[Method]>;
 };
-export type SqliteWorkerReply = { id: number } & (
+type WorkerResult =
   | { value: unknown; error?: never }
-  | { error: { code: string; message: string }; value?: never }
-);
+  | { error: { code: string; message: string }; value?: never };
+export type SqliteWorkerReply = { id: number } & WorkerResult;
 
-port.on('message', ({ id, method, args }: SqliteWorkerRequest) => {
-  queue = queue.then(async () => {
+const pendingRequests: SqliteWorkerRequest[] = [];
+let draining = false;
+const maxWriteBatch = 64;
+const concurrentWriteWindowMs = 3;
+
+port.on('message', (request: SqliteWorkerRequest) => {
+  pendingRequests.push(request);
+  if (draining) return;
+  draining = true;
+  // Collect messages already arriving in this turn without a timer on single writes.
+  setImmediate(() => void drainRequests());
+});
+
+function isWrite(request: SqliteWorkerRequest): request is WriteRequest {
+  return request.method === 'commit' || request.method === 'appendJournal';
+}
+
+function failure(error: unknown): Extract<WorkerResult, { error: unknown }> {
+  return {
+    error: {
+      code: error instanceof RuntimeError ? error.code : 'STORAGE_UNAVAILABLE',
+      message: error instanceof Error ? error.message : 'storage failed',
+    },
+  };
+}
+
+async function drainRequests() {
+  while (pendingRequests.length) {
+    const request = pendingRequests.shift()!;
+    const { id } = request;
+    if (isWrite(request)) {
+      // A queued second write signals contention. Give the rest of its burst a
+      // bounded window when no read or maintenance operation is already waiting.
+      if (
+        pendingRequests.length < maxWriteBatch - 1 &&
+        pendingRequests.length &&
+        pendingRequests.every(isWrite)
+      )
+        await delay(concurrentWriteWindowMs);
+      const batch = [request];
+      while (batch.length < maxWriteBatch && pendingRequests[0] && isWrite(pendingRequests[0])) {
+        batch.push(pendingRequests.shift() as WriteRequest);
+      }
+      commitBatch(batch);
+      continue;
+    }
     try {
-      if (!Object.hasOwn(commands, method))
+      if (!Object.hasOwn(commands, request.method))
         throw new RuntimeError('UNSUPPORTED', 'unknown storage operation');
       // The sender correlates the method with its argument tuple before posting.
-      const handler = commands[method] as (...received: SqliteWorkerRequest['args']) => unknown;
-      const value = await handler(...args);
-      port.postMessage({ id, value } satisfies SqliteWorkerReply);
+      const handler = commands[request.method as keyof typeof commands] as (
+        ...received: SqliteWorkerRequest['args']
+      ) => unknown;
+      port.postMessage({ id, value: await handler(...request.args) } satisfies SqliteWorkerReply);
     } catch (error) {
-      port.postMessage({
-        id,
-        error: {
-          code: error instanceof RuntimeError ? error.code : 'STORAGE_UNAVAILABLE',
-          message: error instanceof Error ? error.message : 'storage failed',
-        },
-      } satisfies SqliteWorkerReply);
+      port.postMessage({ id, ...failure(error) } satisfies SqliteWorkerReply);
     }
-  });
-});
+  }
+  draining = false;
+}
 const commands = {
   ...createProjectionReaders(db, () => ({ state, generation })),
   open,
-  commit: (request: CommitRequest) => commit({ direct: decodeCommit(request) }),
-  appendJournal: (request: JournalAppendRequest) => commit({ journal: request }),
   head,
   readStream(stream: StreamRef, after: number, limit: number) {
     return db
@@ -521,162 +563,194 @@ function journalStatement(sql: string): Statement {
 
 const causalIndex = new CausalIndex(journalStatement);
 
-function commit(source: { direct: CommitRequest } | { journal: JournalAppendRequest }): CommitReceipt {
-  const journal = 'journal' in source;
-  const input = journal ? source.journal : source.direct;
+function commitBatch(batch: readonly WriteRequest[]): void {
   let next = state;
-  const payloads = createProjectionPayloadWriter(db);
-  const committedCauses: NonNullable<ReturnType<CausalIndex['record']>>[] = [];
-  const result = db
-    .transaction(() => {
-      const previous = journalStatement('SELECT command_hash FROM command_receipts WHERE command_id=?').get(
-        input.commandId,
-      );
-      if (previous) {
-        if (previous.command_hash !== input.commandHash)
-          throw new RuntimeError('IDEMPOTENCY_CONFLICT', 'command ID already has another hash');
-        return receipt(input.commandId, true);
-      }
-      let intents = input.events;
-      if (journal && source.journal.turnId !== undefined) {
-        const turnId = source.journal.turnId;
-        let ordinal = nextStepOrdinal(turnId);
-        intents = intents.map((event) => {
-          if (event.type !== 'step.started') return event;
-          const step = event.payload.step;
-          if (step.turnId !== turnId)
-            throw new RuntimeError(
-              'INVALID_COMMAND',
-              'Step ordinal allocation Turn does not match the intent',
-            );
-          return { ...event, payload: { step: { ...step, ordinal: ordinal++ } } };
+  const staged: ReturnType<typeof stageCommit>[] = [];
+  let results: WorkerResult[];
+  try {
+    results = db
+      .transaction(() => {
+        const multiple = batch.length > 1;
+        // Once the SQL transaction has staged a write, its causal facts are newer
+        // than the committed cache. Query the transaction directly until publish.
+        const stage = (request: WriteRequest) => stageCommit(request, next, next === state);
+        // better-sqlite3 implements nested transactions as SAVEPOINTs.
+        const write = multiple ? db.transaction(stage) : stage;
+        return batch.map((request) => {
+          try {
+            const change = write(request);
+            next = change.state;
+            staged.push(change);
+            return { value: change.receipt };
+          } catch (error) {
+            if (!multiple || !db.inTransaction) throw error;
+            return failure(error);
+          }
         });
-      }
-      requireWriteLease(input.hostEpoch);
-      if (
-        intents.some(
-          (event) => event.type === 'tool.call.started' && event.payload.attempt.hostEpoch !== epoch,
-        )
-      )
-        throw new RuntimeError('STALE_HOST', 'tool attempt epoch differs from owning Host');
-      // A journal append takes its snapshot under the same immediate write transaction.
-      // This includes the Run stream for every AgentSession event that carries a Run ID.
-      const expected = (
-        journal
-          ? readStreamHeads([...streamsRequiredForCommit(intents).values()])
-          : [...source.direct.expected]
-      ).sort((a, b) => streamKey(a.stream).localeCompare(streamKey(b.stream)));
-      for (const item of expected) {
-        const current = journal ? (state.streams[streamKey(item.stream)] ?? 0) : readStreamHead(item.stream);
-        if (current !== item.lastSeq) throw new RuntimeError('VERSION_CONFLICT', 'stream version changed');
-      }
-      const events: RuntimeEvent[] = [];
-      const seqs = new Map(expected.map(({ stream, lastSeq }) => [streamKey(stream), lastSeq]));
-      const recordedAt = new Date().toISOString();
-      let position = BigInt(head());
-      const allocated = BigInt(
-        String(
-          journalStatement("SELECT CAST(seq AS TEXT) value FROM sqlite_sequence WHERE name='events'").get()
-            ?.value ?? '0',
-        ),
-      );
-      if (allocated > position) position = allocated;
-      const causal = journal ? causalIndex.resolve(intents, input.commandId, position) : undefined;
-      const request = journal
-        ? decodeCommit({
-            commandId: input.commandId,
-            commandHash: input.commandHash,
-            hostEpoch: input.hostEpoch,
-            actor: input.actor,
-            expected,
-            correlationId: causal!.correlationId,
-            events: causal!.events,
-          })
-        : source.direct;
-      const eventIds = new Set<EventId>();
-      for (const [index, intent] of request.events.entries()) {
-        if (position === MAX_EVENT_POSITION)
-          throw new RuntimeError('STORAGE_CAPACITY', 'EventPosition exhausted');
-        position += 1n;
-        const stream = streamForScope(intent.scope);
-        const key = streamKey(stream);
-        const streamSeq = seqs.get(key)! + 1;
-        seqs.set(key, streamSeq);
-        if (!Number.isSafeInteger(streamSeq))
-          throw new RuntimeError('STORAGE_CAPACITY', 'stream sequence exhausted');
-        if (
-          intent.causationId &&
-          !eventIds.has(intent.causationId) &&
-          !journalStatement('SELECT 1 FROM events WHERE event_id=?').get(intent.causationId)
-        )
-          throw new RuntimeError('INVALID_TRANSITION', 'missing or future causation');
-        const event = {
-          id: intent.id,
-          type: intent.type,
-          envelopeVersion: 1,
-          eventVersion: intent.eventVersion,
-          scope: intent.scope,
-          stream,
-          streamSeq,
-          position: eventPositionCodec.fromDatabase(position),
-          occurredAt: intent.occurredAt,
-          recordedAt,
-          metadata: {
-            actor: request.actor,
-            correlationId: request.correlationId,
-            causationId: intent.causationId,
-            commandId: request.commandId,
-            commandHash: request.commandHash,
-            commandEventIndex: index,
-            commandEventCount: request.events.length,
-          },
-          payload: intent.payload,
-        } as RuntimeEvent;
-        insertEvent(event);
-        payloads.index(position, event.type, event.payload);
-        const fact = causalIndex.record(event, causal?.facts[index]);
-        if (fact) committedCauses.push(fact);
-        events.push(event);
-        eventIds.add(event.id);
-      }
-      try {
-        const projected = projectBatchWithChanges(state, events, canonicalDigest);
-        next = projected.state;
-        persistProjection(db, next, generation, projected.changes, payloads);
-      } catch (error) {
-        if (error instanceof RuntimeError) throw error;
-        throw new RuntimeError(
-          'PROJECTION_FAILED',
-          error instanceof Error ? error.message : 'projector failed',
-        );
-      }
-      for (const item of expected) {
-        const seq = seqs.get(streamKey(item.stream))!;
-        if (seq === item.lastSeq) continue;
-        journalStatement(
-          'INSERT INTO event_streams VALUES(?,?,?) ON CONFLICT(scope_kind,stream_id) DO UPDATE SET last_seq=excluded.last_seq',
-        ).run(item.stream.kind, item.stream.id, seq);
-      }
-      journalStatement('INSERT INTO command_receipts VALUES(?,?,?,?,?)').run(
-        request.commandId,
-        request.commandHash,
-        events.length,
-        BigInt(events[0]!.position),
-        BigInt(events.at(-1)!.position),
-      );
-      return {
-        commandId: request.commandId,
-        events,
-        lastPosition: events.at(-1)!.position,
-        deduplicated: false,
-      };
-    })
-    .immediate();
+      })
+      .immediate();
+  } catch (error) {
+    for (const { id } of batch) port.postMessage({ id, ...failure(error) } satisfies SqliteWorkerReply);
+    return;
+  }
   state = next;
-  payloads.publish();
-  causalIndex.publish(committedCauses);
-  scheduleCheckpoint();
-  return result;
+  for (const change of staged) {
+    change.payloads.publish();
+    causalIndex.publish(change.causes);
+  }
+  for (const [index, { id }] of batch.entries()) {
+    port.postMessage({ id, ...results[index]! } satisfies SqliteWorkerReply);
+  }
+  if (staged.some(({ receipt }) => !receipt.deduplicated)) scheduleCheckpoint();
+}
+
+function stageCommit(source: WriteRequest, previousState: ProjectionState, useCausalCache: boolean) {
+  const direct = source.method === 'commit' ? decodeCommit(source.args[0]) : undefined;
+  const journal = source.method === 'appendJournal' ? source.args[0] : undefined;
+  const input = journal ?? direct!;
+  const payloads = createProjectionPayloadWriter(db);
+  const causes: NonNullable<ReturnType<CausalIndex['record']>>[] = [];
+  const previous = journalStatement('SELECT command_hash FROM command_receipts WHERE command_id=?').get(
+    input.commandId,
+  );
+  if (previous) {
+    if (previous.command_hash !== input.commandHash)
+      throw new RuntimeError('IDEMPOTENCY_CONFLICT', 'command ID already has another hash');
+    return { state: previousState, receipt: receipt(input.commandId, true), payloads, causes };
+  }
+  let intents = input.events;
+  if (journal?.turnId !== undefined) {
+    const turnId = journal.turnId;
+    let ordinal = nextStepOrdinal(turnId);
+    intents = intents.map((event) => {
+      if (event.type !== 'step.started') return event;
+      const step = event.payload.step;
+      if (step.turnId !== turnId)
+        throw new RuntimeError('INVALID_COMMAND', 'Step ordinal allocation Turn does not match the intent');
+      return { ...event, payload: { step: { ...step, ordinal: ordinal++ } } };
+    });
+  }
+  requireWriteLease(input.hostEpoch);
+  if (
+    intents.some((event) => event.type === 'tool.call.started' && event.payload.attempt.hostEpoch !== epoch)
+  )
+    throw new RuntimeError('STALE_HOST', 'tool attempt epoch differs from owning Host');
+  // A journal append takes its snapshot under the same immediate write transaction.
+  // This includes the Run stream for every AgentSession event that carries a Run ID.
+  const expected = (
+    journal ? readStreamHeads([...streamsRequiredForCommit(intents).values()]) : [...direct!.expected]
+  ).sort((a, b) => streamKey(a.stream).localeCompare(streamKey(b.stream)));
+  for (const item of expected) {
+    const current = journal
+      ? (previousState.streams[streamKey(item.stream)] ?? 0)
+      : readStreamHead(item.stream);
+    if (current !== item.lastSeq) throw new RuntimeError('VERSION_CONFLICT', 'stream version changed');
+  }
+  const events: RuntimeEvent[] = [];
+  const seqs = new Map(expected.map(({ stream, lastSeq }) => [streamKey(stream), lastSeq]));
+  const recordedAt = new Date().toISOString();
+  let position = BigInt(head());
+  const allocated = BigInt(
+    String(
+      journalStatement("SELECT CAST(seq AS TEXT) value FROM sqlite_sequence WHERE name='events'").get()
+        ?.value ?? '0',
+    ),
+  );
+  if (allocated > position) position = allocated;
+  const causal = journal
+    ? causalIndex.resolve(intents, input.commandId, position, useCausalCache)
+    : undefined;
+  const request = journal
+    ? decodeCommit({
+        commandId: input.commandId,
+        commandHash: input.commandHash,
+        hostEpoch: input.hostEpoch,
+        actor: input.actor,
+        expected,
+        correlationId: causal!.correlationId,
+        events: causal!.events,
+      })
+    : direct!;
+  const eventIds = new Set<EventId>();
+  for (const [index, intent] of request.events.entries()) {
+    if (position === MAX_EVENT_POSITION)
+      throw new RuntimeError('STORAGE_CAPACITY', 'EventPosition exhausted');
+    position += 1n;
+    const stream = streamForScope(intent.scope);
+    const key = streamKey(stream);
+    const streamSeq = seqs.get(key)! + 1;
+    seqs.set(key, streamSeq);
+    if (!Number.isSafeInteger(streamSeq))
+      throw new RuntimeError('STORAGE_CAPACITY', 'stream sequence exhausted');
+    if (
+      intent.causationId &&
+      !eventIds.has(intent.causationId) &&
+      !journalStatement('SELECT 1 FROM events WHERE event_id=?').get(intent.causationId)
+    )
+      throw new RuntimeError('INVALID_TRANSITION', 'missing or future causation');
+    const event = {
+      id: intent.id,
+      type: intent.type,
+      envelopeVersion: 1,
+      eventVersion: intent.eventVersion,
+      scope: intent.scope,
+      stream,
+      streamSeq,
+      position: eventPositionCodec.fromDatabase(position),
+      occurredAt: intent.occurredAt,
+      recordedAt,
+      metadata: {
+        actor: request.actor,
+        correlationId: request.correlationId,
+        causationId: intent.causationId,
+        commandId: request.commandId,
+        commandHash: request.commandHash,
+        commandEventIndex: index,
+        commandEventCount: request.events.length,
+      },
+      payload: intent.payload,
+    } as RuntimeEvent;
+    insertEvent(event);
+    payloads.index(position, event.type, event.payload);
+    const fact = causalIndex.record(event, causal?.facts[index]);
+    if (fact) causes.push(fact);
+    events.push(event);
+    eventIds.add(event.id);
+  }
+  let next: ProjectionState;
+  try {
+    const projected = projectBatchWithChanges(previousState, events, canonicalDigest);
+    next = projected.state;
+    persistProjection(db, next, generation, projected.changes, payloads);
+  } catch (error) {
+    if (error instanceof RuntimeError) throw error;
+    throw new RuntimeError('PROJECTION_FAILED', error instanceof Error ? error.message : 'projector failed');
+  }
+  for (const item of expected) {
+    const seq = seqs.get(streamKey(item.stream))!;
+    if (seq === item.lastSeq) continue;
+    journalStatement(
+      'INSERT INTO event_streams VALUES(?,?,?) ON CONFLICT(scope_kind,stream_id) DO UPDATE SET last_seq=excluded.last_seq',
+    ).run(item.stream.kind, item.stream.id, seq);
+  }
+  journalStatement('INSERT INTO command_receipts VALUES(?,?,?,?,?)').run(
+    request.commandId,
+    request.commandHash,
+    events.length,
+    BigInt(events[0]!.position),
+    BigInt(events.at(-1)!.position),
+  );
+  return {
+    state: next,
+    receipt: {
+      commandId: request.commandId,
+      events,
+      lastPosition: events.at(-1)!.position,
+      deduplicated: false,
+    },
+    payloads,
+    causes,
+  };
 }
 function insertEvent(e: RuntimeEvent): void {
   const s = e.scope;
