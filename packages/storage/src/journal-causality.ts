@@ -1,3 +1,248 @@
+import { terminalRunEventTypes } from '@saturn-universe/core';
+import type { EventId, EventIntent, EventType, RuntimeEvent } from '@saturn-universe/core';
+import type { Row, Statement } from './driver.js';
+
+type JournalEvent = EventIntent | RuntimeEvent;
+const columns = {
+  runId: 'run_id',
+  turnId: 'turn_id',
+  stepId: 'step_id',
+  callId: 'call_id',
+  attemptId: 'attempt_id',
+  requestId: 'request_id',
+  approvalId: 'approval_id',
+  messageId: 'message_id',
+  toolStepId: 'tool_step_id',
+} as const;
+type Field = keyof typeof columns;
+const fields = Object.keys(columns) as Field[];
+const turnFields = ['stepId', 'callId', 'requestId', 'attemptId'] as const;
+type TurnField = (typeof turnFields)[number];
+type CausalFact = Readonly<Record<Field, string | undefined>> & {
+  readonly id: EventId;
+  readonly type: EventType;
+  readonly runId: string;
+  readonly correlationId: string;
+  readonly position: bigint;
+};
+
+export const causalIndexMigration = `
+CREATE TABLE causal_facts (
+  position INTEGER PRIMARY KEY REFERENCES events(position),
+  event_type TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  ${fields
+    .slice(1)
+    .map((field) => `${columns[field]} TEXT`)
+    .join(',\n  ')}
+) STRICT;
+CREATE INDEX causal_run ON causal_facts(run_id,event_type,position DESC);
+${fields
+  .slice(1)
+  .map((field) => {
+    const column = columns[field];
+    return `CREATE INDEX causal_${column} ON causal_facts(run_id,${column},event_type,position DESC) WHERE ${column} IS NOT NULL;`;
+  })
+  .join('\n')}
+${turnFields
+  .map((field) => {
+    const column = columns[field];
+    return `CREATE INDEX causal_turn_for_${column} ON causal_facts(run_id,${column},position DESC) WHERE turn_id IS NOT NULL AND ${column} IS NOT NULL;`;
+  })
+  .join('\n')}
+`;
+
+function newer(current: CausalFact | undefined, candidate: CausalFact | undefined) {
+  return candidate && (!current || candidate.position > current.position) ? candidate : current;
+}
+
+function causalKey(runId: string, field: Field, id: string, type?: EventType) {
+  return JSON.stringify([runId, field, id, type]);
+}
+
+function* factKeys(fact: CausalFact) {
+  for (const field of fields) {
+    const id = fact[field];
+    if (id !== undefined) yield causalKey(fact.runId, field, id, fact.type);
+  }
+  if (!fact.turnId) return;
+  for (const field of turnFields) {
+    const id = fact[field];
+    if (id !== undefined) yield causalKey(fact.runId, field, id);
+  }
+}
+
+function factFromRow(row: Row | undefined): CausalFact | undefined {
+  if (!row) return undefined;
+  return {
+    id: row.event_id as EventId,
+    type: row.event_type as EventType,
+    position: row.position as bigint,
+    correlationId: String(row.correlation_id),
+    runId: String(row.run_id ?? ''),
+    turnId: (row.turn_id as string | undefined) ?? undefined,
+    stepId: (row.step_id as string | undefined) ?? undefined,
+    callId: (row.call_id as string | undefined) ?? undefined,
+    requestId: (row.request_id as string | undefined) ?? undefined,
+    attemptId: (row.attempt_id as string | undefined) ?? undefined,
+    approvalId: (row.approval_id as string | undefined) ?? undefined,
+    messageId: (row.message_id as string | undefined) ?? undefined,
+    toolStepId: (row.tool_step_id as string | undefined) ?? undefined,
+  };
+}
+
+export class CausalIndex {
+  private readonly recent = new Map<string, CausalFact>();
+
+  constructor(private readonly statement: (sql: string) => Statement) {}
+
+  private remember(key: string, fact: CausalFact) {
+    this.recent.delete(key);
+    this.recent.set(key, fact);
+    if (this.recent.size > 4096) this.recent.delete(this.recent.keys().next().value!);
+    return fact;
+  }
+
+  publish(facts: readonly CausalFact[]) {
+    for (const fact of facts) for (const key of factKeys(fact)) this.remember(key, fact);
+  }
+
+  clearCache() {
+    this.recent.clear();
+  }
+
+  byId(id: EventId) {
+    return factFromRow(
+      this.statement(
+        `SELECT c.*,e.position,e.run_id,e.event_type,e.event_id,e.correlation_id
+      FROM events e LEFT JOIN causal_facts c USING(position) WHERE e.event_id=?`,
+      )
+        .safeIntegers()
+        .get(id),
+    );
+  }
+
+  latest(runId: string, field: Field, id: string, type?: EventType, useCache = false) {
+    const key = useCache ? causalKey(runId, field, id, type) : undefined;
+    const hot = key === undefined ? undefined : this.recent.get(key);
+    if (hot) return hot;
+    const entity = field === 'runId' ? '' : ` AND ${columns[field]}=?`;
+    const match = type === undefined ? ' AND turn_id IS NOT NULL' : ' AND event_type=?';
+    const args = [runId, ...(entity ? [id] : []), ...(type === undefined ? [] : [type])];
+    const durable = factFromRow(
+      this.statement(
+        `SELECT c.*,e.event_id,e.correlation_id FROM (
+        SELECT * FROM causal_facts WHERE run_id=?${entity}${match} ORDER BY position DESC LIMIT 1
+      ) c JOIN events e USING(position)`,
+      )
+        .safeIntegers()
+        .get(...args),
+    );
+    return key !== undefined && durable ? this.remember(key, durable) : durable;
+  }
+
+  private insert(fact: CausalFact) {
+    if (!fact.runId) return;
+    this.statement(
+      `INSERT INTO causal_facts(position,event_type,${Object.values(columns).join(',')})
+      VALUES(${Array(fields.length + 2)
+        .fill('?')
+        .join(',')})`,
+    ).run(fact.position, fact.type, ...fields.map((field) => fact[field] ?? null));
+  }
+
+  record(event: RuntimeEvent, derived?: CausalFact): CausalFact | undefined {
+    if (!runIdOf(event)) return;
+    const correlationId = event.metadata.correlationId;
+    const fact = derived
+      ? { ...derived, correlationId }
+      : causalFact(event, BigInt(event.position), correlationId, new CausalBatch(this, []));
+    this.insert(fact);
+    return fact;
+  }
+
+  resolve(intents: readonly EventIntent[], correlation: string, after: bigint) {
+    const runs = [...new Set(intents.map(runIdOf).filter((run): run is string => Boolean(run)))];
+    const lookup = new CausalBatch(this, runs, true);
+    for (const { causationId } of intents) if (causationId) lookup.loadExplicit(causationId);
+    const facts: CausalFact[] = [];
+    const events = intents.map((event, index) => {
+      const fact = causalFact(event, after + BigInt(index + 1), correlation, lookup);
+      const cause = event.causationId ? lookup.byId(event.causationId) : findCause(event, fact, lookup);
+      correlation = cause?.correlationId ?? correlation;
+      const derived = { ...fact, correlationId: correlation };
+      facts.push(derived);
+      lookup.add(derived);
+      return event.causationId ? event : { ...event, causationId: cause?.id ?? null };
+    });
+    return { events, facts, correlationId: correlation };
+  }
+}
+
+// Only earlier events of this command are visible here. Durable lookups use
+// indexed identities and event types, never the decoded event history.
+class CausalBatch {
+  private readonly pending = new Map<string, CausalFact>();
+  private readonly ids = new Map<EventId, CausalFact | undefined>();
+  private readonly candidateRuns: Set<string>;
+
+  constructor(
+    private readonly index: CausalIndex,
+    private readonly runs: readonly string[],
+    private readonly useCache = false,
+  ) {
+    this.candidateRuns = new Set(runs);
+  }
+
+  byId(id: EventId) {
+    return this.ids.get(id);
+  }
+
+  loadExplicit(id: EventId) {
+    if (this.ids.has(id)) return;
+    const fact = this.index.byId(id);
+    this.ids.set(id, fact);
+    if (fact && !this.runs.includes(fact.runId)) this.add(fact);
+  }
+
+  add(fact: CausalFact) {
+    this.ids.set(fact.id, fact);
+    this.candidateRuns.add(fact.runId);
+    for (const key of factKeys(fact)) {
+      this.pending.set(key, newer(this.pending.get(key), fact)!);
+    }
+  }
+
+  latest(types: readonly EventType[], field: Field, id: string | undefined, runId?: string) {
+    if (id === undefined) return undefined;
+    let best: CausalFact | undefined;
+    for (const run of runId === undefined ? this.candidateRuns : [runId]) {
+      for (const type of types) {
+        const local = this.pending.get(causalKey(run, field, id, type));
+        const durable =
+          !run || (runId === undefined && !this.runs.includes(run)) || local
+            ? undefined
+            : this.index.latest(run, field, id, type, this.useCache);
+        best = newer(best, local ?? durable);
+      }
+    }
+    return best;
+  }
+
+  latestTurn(run: string, dimensions: readonly (readonly [TurnField, string | undefined])[]) {
+    let best: CausalFact | undefined;
+    for (const [field, id] of dimensions) {
+      if (id === undefined) continue;
+      best = newer(
+        best,
+        this.pending.get(causalKey(run, field, id)) ??
+          (run ? this.index.latest(run, field, id, undefined, this.useCache) : undefined),
+      );
+    }
+    return best?.turnId;
+  }
+}
+
 function causalFact(
   event: JournalEvent,
   position: bigint,
@@ -266,222 +511,4 @@ function attemptIdOf(event: JournalEvent): string | undefined {
 }
 function runIdOf(event: JournalEvent): string | undefined {
   return 'runId' in event.scope ? event.scope.runId : undefined;
-}
-import { terminalRunEventTypes } from '@saturn-universe/core';
-import type { EventId, EventIntent, EventType, RuntimeEvent } from '@saturn-universe/core';
-import type { Row, Statement } from './driver.js';
-
-type JournalEvent = EventIntent | RuntimeEvent;
-const columns = {
-  runId: 'run_id',
-  turnId: 'turn_id',
-  stepId: 'step_id',
-  callId: 'call_id',
-  attemptId: 'attempt_id',
-  requestId: 'request_id',
-  approvalId: 'approval_id',
-  messageId: 'message_id',
-  toolStepId: 'tool_step_id',
-} as const;
-type Field = keyof typeof columns;
-const fields = Object.keys(columns) as Field[];
-const turnFields = ['stepId', 'callId', 'requestId', 'attemptId'] as const;
-type TurnField = (typeof turnFields)[number];
-type CausalFact = Readonly<Record<Field, string | undefined>> & {
-  readonly id: EventId;
-  readonly type: EventType;
-  readonly runId: string;
-  readonly correlationId: string;
-  readonly position: bigint;
-};
-
-export const causalIndexMigration = `
-CREATE TABLE causal_facts (
-  position INTEGER PRIMARY KEY REFERENCES events(position),
-  event_type TEXT NOT NULL,
-  run_id TEXT NOT NULL,
-  ${fields
-    .slice(1)
-    .map((field) => `${columns[field]} TEXT`)
-    .join(',\n  ')}
-) STRICT;
-CREATE INDEX causal_run ON causal_facts(run_id,event_type,position DESC);
-${fields
-  .slice(1)
-  .map((field) => {
-    const column = columns[field];
-    return `CREATE INDEX causal_${column} ON causal_facts(run_id,${column},event_type,position DESC) WHERE ${column} IS NOT NULL;`;
-  })
-  .join('\n')}
-${turnFields
-  .map((field) => {
-    const column = columns[field];
-    return `CREATE INDEX causal_turn_for_${column} ON causal_facts(run_id,${column},position DESC) WHERE turn_id IS NOT NULL AND ${column} IS NOT NULL;`;
-  })
-  .join('\n')}
-`;
-
-function newer(current: CausalFact | undefined, candidate: CausalFact | undefined) {
-  return candidate && (!current || candidate.position > current.position) ? candidate : current;
-}
-
-function factFromRow(row: Row | undefined): CausalFact | undefined {
-  if (!row) return undefined;
-  return {
-    id: row.event_id as EventId,
-    type: row.event_type as EventType,
-    position: row.position as bigint,
-    correlationId: String(row.correlation_id),
-    runId: String(row.run_id ?? ''),
-    turnId: (row.turn_id as string | undefined) ?? undefined,
-    stepId: (row.step_id as string | undefined) ?? undefined,
-    callId: (row.call_id as string | undefined) ?? undefined,
-    requestId: (row.request_id as string | undefined) ?? undefined,
-    attemptId: (row.attempt_id as string | undefined) ?? undefined,
-    approvalId: (row.approval_id as string | undefined) ?? undefined,
-    messageId: (row.message_id as string | undefined) ?? undefined,
-    toolStepId: (row.tool_step_id as string | undefined) ?? undefined,
-  };
-}
-
-export class CausalIndex {
-  constructor(private readonly statement: (sql: string) => Statement) {}
-
-  byId(id: EventId) {
-    return factFromRow(
-      this.statement(
-        `SELECT c.*,e.position,e.run_id,e.event_type,e.event_id,e.correlation_id
-      FROM events e LEFT JOIN causal_facts c USING(position) WHERE e.event_id=?`,
-      )
-        .safeIntegers()
-        .get(id),
-    );
-  }
-
-  latest(runId: string, field: Field, id: string, type?: EventType) {
-    const entity = field === 'runId' ? '' : ` AND ${columns[field]}=?`;
-    const match = type === undefined ? ' AND turn_id IS NOT NULL' : ' AND event_type=?';
-    const args = [runId, ...(entity ? [id] : []), ...(type === undefined ? [] : [type])];
-    return factFromRow(
-      this.statement(
-        `SELECT c.*,e.event_id,e.correlation_id FROM (
-        SELECT * FROM causal_facts WHERE run_id=?${entity}${match} ORDER BY position DESC LIMIT 1
-      ) c JOIN events e USING(position)`,
-      )
-        .safeIntegers()
-        .get(...args),
-    );
-  }
-
-  private insert(fact: CausalFact) {
-    if (!fact.runId) return;
-    this.statement(
-      `INSERT INTO causal_facts(position,event_type,${Object.values(columns).join(',')})
-      VALUES(${Array(fields.length + 2)
-        .fill('?')
-        .join(',')})`,
-    ).run(fact.position, fact.type, ...fields.map((field) => fact[field] ?? null));
-  }
-
-  record(event: RuntimeEvent, derived?: CausalFact): void {
-    if (!runIdOf(event)) return;
-    this.insert(
-      derived ??
-        causalFact(event, BigInt(event.position), event.metadata.correlationId, new CausalBatch(this, [])),
-    );
-  }
-
-  resolve(intents: readonly EventIntent[], correlation: string, after: bigint) {
-    const runs = [...new Set(intents.map(runIdOf).filter((run): run is string => Boolean(run)))];
-    const lookup = new CausalBatch(this, runs);
-    for (const { causationId } of intents) if (causationId) lookup.loadExplicit(causationId);
-    const facts: CausalFact[] = [];
-    const events = intents.map((event, index) => {
-      const fact = causalFact(event, after + BigInt(index + 1), correlation, lookup);
-      const cause = event.causationId ? lookup.byId(event.causationId) : findCause(event, fact, lookup);
-      correlation = cause?.correlationId ?? correlation;
-      const derived = { ...fact, correlationId: correlation };
-      facts.push(derived);
-      lookup.add(derived);
-      return event.causationId ? event : { ...event, causationId: cause?.id ?? null };
-    });
-    return { events, facts, correlationId: correlation };
-  }
-}
-
-// Only earlier events of this command are visible here. Durable lookups use
-// indexed identities and event types, never the decoded event history.
-class CausalBatch {
-  private readonly pending = new Map<string, CausalFact>();
-  private readonly ids = new Map<EventId, CausalFact | undefined>();
-  private readonly explicitRuns = new Set<string>();
-
-  constructor(
-    private readonly index: CausalIndex,
-    private readonly runs: readonly string[],
-  ) {}
-
-  private key(runId: string, field: Field, id: string, type?: EventType) {
-    return JSON.stringify([runId, field, id, type]);
-  }
-
-  byId(id: EventId) {
-    return this.ids.get(id);
-  }
-
-  loadExplicit(id: EventId) {
-    if (this.ids.has(id)) return;
-    const fact = this.index.byId(id);
-    this.ids.set(id, fact);
-    if (fact && !this.runs.includes(fact.runId)) {
-      this.explicitRuns.add(fact.runId);
-      this.add(fact);
-    }
-  }
-
-  add(fact: CausalFact) {
-    this.ids.set(fact.id, fact);
-    this.explicitRuns.add(fact.runId);
-    for (const field of fields) {
-      const id = fact[field];
-      if (id === undefined) continue;
-      const key = this.key(fact.runId, field, id, fact.type);
-      this.pending.set(key, newer(this.pending.get(key), fact)!);
-    }
-    if (!fact.turnId) return;
-    for (const field of turnFields) {
-      const id = fact[field];
-      if (id === undefined) continue;
-      const key = this.key(fact.runId, field, id);
-      this.pending.set(key, newer(this.pending.get(key), fact)!);
-    }
-  }
-
-  latest(types: readonly EventType[], field: Field, id: string | undefined, runId?: string) {
-    if (id === undefined) return undefined;
-    let best: CausalFact | undefined;
-    for (const run of runId === undefined ? new Set([...this.runs, ...this.explicitRuns]) : [runId]) {
-      for (const type of types) {
-        const local = this.pending.get(this.key(run, field, id, type));
-        const durable =
-          !run || (runId === undefined && !this.runs.includes(run)) || local
-            ? undefined
-            : this.index.latest(run, field, id, type);
-        best = newer(best, local ?? durable);
-      }
-    }
-    return best;
-  }
-
-  latestTurn(run: string, dimensions: readonly (readonly [TurnField, string | undefined])[]) {
-    let best: CausalFact | undefined;
-    for (const [field, id] of dimensions) {
-      if (id === undefined) continue;
-      best = newer(
-        best,
-        this.pending.get(this.key(run, field, id)) ?? (run ? this.index.latest(run, field, id) : undefined),
-      );
-    }
-    return best?.turnId;
-  }
 }
