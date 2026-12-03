@@ -416,14 +416,34 @@ it('scrolls the first and last feed rows without scrolling the dock', () => {
     output.mockClear();
     wheel(1);
     expect(output).toHaveBeenCalledTimes(1);
-    expect(output.mock.calls.at(-1)?.[0]).toContain('↑ 3');
+    expect(output.mock.calls.at(-1)?.[0]).toContain('↓ 回到最新 (3行)');
     wheel(6);
     expect(output).toHaveBeenCalledTimes(2);
-    expect(output.mock.calls.at(-1)?.[0]).toContain('↑ 6');
+    expect(output.mock.calls.at(-1)?.[0]).toContain('↓ 回到最新 (6行)');
     wheel(7);
     wheel(8);
     wheel(10);
     expect(output).toHaveBeenCalledTimes(2);
+    tui.setEntry({ kind: 'assistant', text: 'newest draft', streaming: true }, 'draft');
+    tui.renderNow();
+    expect(output.mock.calls.at(-1)?.[0]).toContain('↓ 有新输出 · 回到最新');
+    process.stdin.emit('data', '\x1b[<0;39;6M');
+    expect(output.mock.calls.at(-1)?.[0]).not.toContain('回到最新');
+    process.stdin.emit('data', '\x1b[1;5H');
+    expect(output.mock.calls.at(-1)?.[0]).toContain('回到最新');
+    process.stdin.emit('data', '\x1b[1;3F');
+    expect(output.mock.calls.at(-1)?.[0]).not.toContain('回到最新');
+    wheel(1);
+    process.stdin.emit('data', '\x1b[27u');
+    expect(output.mock.calls.at(-1)?.[0]).not.toContain('回到最新');
+    wheel(1);
+    process.stdin.emit('data', '\x1b[F');
+    expect(output.mock.calls.at(-1)?.[0]).not.toContain('回到最新');
+    for (const prompt of ['next message', '/steer change direction']) {
+      wheel(1);
+      process.stdin.emit('data', prompt + '\r');
+      expect(output.mock.calls.at(-1)?.[0]).not.toContain('回到最新');
+    }
   } finally {
     tui.leave();
     output.mockRestore();
