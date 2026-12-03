@@ -284,6 +284,7 @@ export function acceptSdkResponse(
   checkSecrets(id, secrets);
   checkSecrets(sdk.text, secrets);
   const outputItems: ResponsesOutputItem[] = [];
+  const invalidClientCalls = new Map<string, string>();
   for (const part of sdk.content) {
     const itemId = id + ':' + outputItems.length;
     const replay = replayOptions(protocol, 'providerMetadata' in part ? part.providerMetadata : undefined);
@@ -312,6 +313,7 @@ export function acceptSdkResponse(
         });
         break;
       case 'tool-call':
+        if (part.invalid && !part.providerExecuted) invalidClientCalls.set(part.toolCallId, part.toolName);
         outputItems.push({
           kind: 'function_call',
           value: {
@@ -329,7 +331,24 @@ export function acceptSdkResponse(
       case 'custom':
         break;
       default:
-        throw new GatewayError('unsupported_item');
+        // The SDK appends a tool-error for an invalid call. Saturn reports that call's error during execution.
+        if (
+          part.type === 'tool-error' &&
+          part.dynamic &&
+          !part.providerExecuted &&
+          invalidClientCalls.get(part.toolCallId) === part.toolName
+        ) {
+          invalidClientCalls.delete(part.toolCallId);
+          break;
+        }
+        checkSecrets(part.type, secrets);
+        throw new GatewayError(
+          'unsupported_item',
+          false,
+          false,
+          undefined,
+          `Unsupported SDK response part: part.type=${part.type}`,
+        );
     }
   }
   JSON.stringify(outputItems, (key, value: unknown) => {
