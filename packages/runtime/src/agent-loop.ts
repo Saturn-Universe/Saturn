@@ -942,9 +942,9 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     try {
       const started = await d.journal.append(
         `request:${request.id}:start`,
-        (ordinal) => [
+        [
           d.journal.event('step.started', route, {
-            step: { id: stepId, turnId: input.turnId, ordinal, kind: 'model', status: 'running' },
+            step: { id: stepId, turnId: input.turnId, ordinal: 0, kind: 'model', status: 'running' },
           }),
           d.journal.event('model.requested', route, { stepId, request: slimModelRequest(request) }),
         ],

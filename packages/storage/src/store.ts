@@ -25,7 +25,10 @@ import type {
   SurfaceReader,
   RuntimeStateReader,
   ToolExecutionReader,
-  JournalReader,
+  JournalWriter,
+  JournalAppendRequest,
+  EventId,
+  TurnId,
   ExecutionEnvironmentReader,
   RuntimeCommand,
   HostCommand,
@@ -45,7 +48,7 @@ type WorkerResult<Method extends keyof SqliteWorkerMethods> = Awaited<
   ReturnType<SqliteWorkerMethods[Method]>
 >;
 
-export interface SqliteStore extends RuntimeCommit, EventReader, JournalReader {
+export interface SqliteStore extends RuntimeCommit, EventReader, JournalWriter {
   readonly epoch: number;
   readonly startupTimings: { readonly checkpointMs: number; readonly replayMs: number };
   snapshot(): Promise<{
@@ -90,6 +93,12 @@ export interface SqliteStore extends RuntimeCommit, EventReader, JournalReader {
     limit: number,
   ): Promise<readonly RuntimeEvent[]>;
   streamHeads(streams: readonly StreamRef[]): Promise<readonly ExpectedStream[]>;
+  nextStepOrdinal(turnId: TurnId): Promise<number>;
+  readForRuns(
+    runIds: readonly RunId[],
+    eventIds: readonly EventId[],
+    after?: EventPosition,
+  ): Promise<readonly RuntimeEvent[]>;
   surfaceReader: SurfaceReader;
   contextReader: ContextStateReader;
   stateReader: RuntimeStateReader;
@@ -216,21 +225,23 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
     modelAttempts: (id) => call('modelAttempts', id),
     pendingTools: toolReader.pending,
   };
+  const notifyCommit = async (pending: Promise<CommitReceipt>) => {
+    const result = await pending;
+    if (!result.deduplicated)
+      for (const listener of listeners) {
+        try {
+          listener(result.lastPosition);
+        } catch {
+          /* Consumers recover from the durable cursor. */
+        }
+      }
+    return result;
+  };
   return {
     epoch: opened.epoch,
     startupTimings: opened.startupTimings,
-    async commit(request: CommitRequest) {
-      const result = await call('commit', request);
-      if (!result.deduplicated)
-        for (const listener of listeners) {
-          try {
-            listener(result.lastPosition);
-          } catch {
-            /* Consumers recover from the durable cursor. */
-          }
-        }
-      return result;
-    },
+    commit: (request: CommitRequest) => notifyCommit(call('commit', request)),
+    appendJournal: (request: JournalAppendRequest) => notifyCommit(call('appendJournal', request)),
     snapshot: () => call('snapshot'),
     admission: (command) => call('admission', command),
     environmentReader: { load: (id, agentSessionId) => call('environment', id, agentSessionId) },
@@ -251,8 +262,6 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
     hasNumericReview: (runId) => call('hasNumericReview', runId),
     readRunTimeline: (runId, after, through, limit) => call('readRunTimeline', runId, after, through, limit),
     nextStepOrdinal: (turnId) => call('nextStepOrdinal', turnId),
-    readJournalAppendSnapshot: (streams, runs, step) =>
-      call('readJournalAppendSnapshot', streams, runs, step),
     readForRuns: (runIds, eventIds, after) => call('readForRuns', runIds, eventIds, after),
     streamHeads: (streams) => call('streamHeads', streams),
     receipt: (id, hash) => call('receipt', id, hash),

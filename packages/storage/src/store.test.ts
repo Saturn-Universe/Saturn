@@ -266,6 +266,7 @@ describe('real worker SQLite commits', () => {
           DROP VIEW tool_calls_decoded;
           DROP VIEW tool_executions_decoded;
           DROP TABLE projection_payload_sources;
+          DROP TABLE causal_facts;
           UPDATE checkpoints SET snapshot_json=saturn_unpack_json(snapshot_json);
           DELETE FROM schema_migrations WHERE version>=3;`);
         db.exec(guard);

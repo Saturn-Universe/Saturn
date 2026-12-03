@@ -554,9 +554,9 @@ async function attachToolWorker(
   const stepId2 = randomUUID() as StepId;
   await f.journal.append(
     `worker2-model-start:${workerSessionId}`,
-    (ordinal) => [
+    [
       f.journal.event('step.started', route2, {
-        step: { id: stepId2, turnId: workerTurnId, ordinal, kind: 'model', status: 'running' },
+        step: { id: stepId2, turnId: workerTurnId, ordinal: 0, kind: 'model', status: 'running' },
       }),
       f.journal.event('model.requested', route2, { stepId: stepId2, request: slimModelRequest(request2) }),
     ],

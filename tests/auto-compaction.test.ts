@@ -18,6 +18,7 @@ import type {
   CommitReceipt,
   EventId,
   EventPosition,
+  EventIntent,
   MessageId,
   ModelCapabilities,
   ModelGateway,
@@ -1828,20 +1829,17 @@ describe('Module A: Two-stage auto-compaction', () => {
             occurredAt: now,
             causationId: null,
           }) as never,
-        append: async (
-          _key: string,
-          events:
-            | readonly { type: RuntimeEvent['type']; scope: RuntimeEvent['scope']; payload: unknown }[]
-            | ((
-                ordinal: number,
-              ) => readonly { type: RuntimeEvent['type']; scope: RuntimeEvent['scope']; payload: unknown }[]),
-        ) => {
-          const nextOrdinal =
+        append: async (_key: string, events: readonly EventIntent[]) => {
+          let nextOrdinal =
             (Object.values(projection.steps)
               .filter((s) => s.turnId === turnId)
               .sort((a, b) => a.ordinal - b.ordinal)
               .at(-1)?.ordinal ?? 0) + 1;
-          const list = typeof events === 'function' ? events(nextOrdinal) : events;
+          const list = events.map((event) =>
+            event.type === 'step.started' && event.payload.step.ordinal === 0
+              ? { ...event, payload: { step: { ...event.payload.step, ordinal: nextOrdinal++ } } }
+              : event,
+          );
           const committed = commitEvents(
             list.map((e) => ({ type: e.type, scope: e.scope, payload: e.payload })),
           );
@@ -2337,22 +2335,17 @@ describe('Module A: Two-stage auto-compaction', () => {
               occurredAt: now,
               causationId: null,
             }) as never,
-          append: async (
-            _key: string,
-            events:
-              | readonly { type: RuntimeEvent['type']; scope: RuntimeEvent['scope']; payload: unknown }[]
-              | ((ordinal: number) => readonly {
-                  type: RuntimeEvent['type'];
-                  scope: RuntimeEvent['scope'];
-                  payload: unknown;
-                }[]),
-          ) => {
-            const nextOrdinal =
+          append: async (_key: string, events: readonly EventIntent[]) => {
+            let nextOrdinal =
               (Object.values(projection.steps)
                 .filter((s) => s.turnId === turnId)
                 .sort((a, b) => a.ordinal - b.ordinal)
                 .at(-1)?.ordinal ?? 0) + 1;
-            const list = typeof events === 'function' ? events(nextOrdinal) : events;
+            const list = events.map((event) =>
+              event.type === 'step.started' && event.payload.step.ordinal === 0
+                ? { ...event, payload: { step: { ...event.payload.step, ordinal: nextOrdinal++ } } }
+                : event,
+            );
             const committed = commitEvents(
               list.map((e) => ({ type: e.type, scope: e.scope, payload: e.payload })),
             );

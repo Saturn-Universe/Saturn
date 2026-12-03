@@ -11,6 +11,7 @@ import type {
   ScopeFor,
   EventDataMap,
   EventIntent,
+  CommitRequest,
   CommitReceipt,
   TurnId,
   AgentExecutionScope,
@@ -20,10 +21,6 @@ import type {
   ToolDefinition,
   ToolHandler,
   EventId,
-  EventPosition,
-  RuntimeEvent,
-  StreamRef,
-  ExpectedStream,
   RunAgent,
   BackgroundHistoryMessage,
   HistoryMessage,
@@ -54,33 +51,13 @@ export interface AdmissionSnapshot {
   state: AdmissionState;
 }
 
-export interface JournalRunCursor {
-  readonly runId: RunId;
-  readonly after?: EventPosition | undefined;
+export interface JournalAppendRequest extends Omit<CommitRequest, 'expected' | 'correlationId'> {
+  /** Allocate ordinals for step.started intents using the latest state of this Turn. */
+  readonly turnId?: TurnId;
 }
 
-export interface ExpectedStepOrdinal {
-  readonly turnId: TurnId;
-  readonly ordinal: number;
-}
-
-export interface JournalAppendSnapshot {
-  readonly expected: readonly ExpectedStream[];
-  readonly tails: readonly { readonly runId: RunId; readonly events: readonly RuntimeEvent[] }[];
-}
-
-export interface JournalReader {
-  nextStepOrdinal(turnId: TurnId): Promise<number>;
-  readJournalAppendSnapshot(
-    streams: readonly StreamRef[],
-    runs: readonly JournalRunCursor[],
-    step?: ExpectedStepOrdinal,
-  ): Promise<JournalAppendSnapshot>;
-  readForRuns(
-    runIds: readonly RunId[],
-    eventIds: readonly EventId[],
-    after?: EventPosition,
-  ): Promise<readonly RuntimeEvent[]>;
+export interface JournalWriter {
+  appendJournal(request: JournalAppendRequest): Promise<CommitReceipt>;
 }
 
 export interface RuntimeJournal {
@@ -93,7 +70,8 @@ export interface RuntimeJournal {
   receipt(key: string, command: unknown): Promise<CommitReceipt | null>;
   append(
     key: string,
-    events: readonly EventIntent[] | ((nextStepOrdinal: number) => readonly EventIntent[]),
+    events: readonly EventIntent[],
+    /** When supplied, the Worker replaces the ordinal of each Step start for this Turn. */
     turnId?: TurnId,
     command?: unknown,
     actor?: import('./contracts.js').EventMetadata['actor'],
