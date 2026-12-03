@@ -454,8 +454,10 @@ function progressEvent(event: RuntimeEvent, memberBySession: ReadonlyMap<string,
   }
   if (event.type === 'run.plugin.availability')
     summary.pluginBlock = event.payload.block ? { ...event.payload.block } : null;
-  if (event.type === 'run.failed' || event.type === 'turn.failed' || event.type === 'step.failed')
-    summary.error = { code: event.payload.error.code, diagnosticId: event.id };
+  if (event.type === 'run.failed' || event.type === 'turn.failed' || event.type === 'step.failed') {
+    const { code, diagnosticId, message } = event.payload.error;
+    summary.error = { code, diagnosticId: diagnosticId ?? event.id, ...(diagnosticId ? { message } : {}) };
+  }
   if (event.type === 'run.failed') {
     const { budget, checkpoint } = event.payload.error;
     if (budget) summary.limit = { ...budget };

@@ -10,18 +10,25 @@ import type { CommitRequest } from '@saturn-universe/core';
 import { schemas, roots } from './schema.js';
 
 export function decodeCommit(value: unknown): CommitRequest {
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    if (!('commandId' in value) || value.commandId === undefined || value.commandId === '')
+      throw new RuntimeError('INVALID_COMMAND', 'missing commandId');
+    if (
+      !('commandHash' in value) ||
+      typeof value.commandHash !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(value.commandHash)
+    )
+      throw new RuntimeError('INVALID_COMMAND', 'invalid commandHash (expected 64 lowercase hex digits)');
+  }
   if (!matches(value, roots.CommitRequest))
     throw new RuntimeError('INVALID_COMMAND', 'invalid commit structure');
   const request = value as CommitRequest;
-  const json = JSON.stringify(value);
-  if (
-    !request.events.length ||
-    request.events.length > 1000 ||
-    new TextEncoder().encode(json).byteLength > 8 * 1024 * 1024 ||
-    !request.commandId ||
-    !/^[a-f0-9]{64}$/.test(request.commandHash)
-  )
-    throw new RuntimeError('INVALID_COMMAND', 'invalid batch size or command hash');
+  if (!request.events.length) throw new RuntimeError('INVALID_COMMAND', 'empty event batch');
+  if (request.events.length > 1000)
+    throw new RuntimeError('INVALID_COMMAND', `event count ${request.events.length} exceeds 1000`);
+  const bytes = Buffer.byteLength(JSON.stringify(request));
+  if (bytes > 8 * 1024 * 1024)
+    throw new RuntimeError('INVALID_COMMAND', `serialized batch size ${bytes} bytes exceeds 8 MiB`);
   const expected = new Set(request.expected.map(({ stream }) => streamKey(stream)));
   if (
     expected.size !== request.expected.length ||

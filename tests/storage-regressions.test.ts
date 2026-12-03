@@ -12,6 +12,8 @@ import {
 } from '@saturn-universe/core';
 import type {
   AgentExecutionScope,
+  AgentId,
+  AgentSessionId,
   CommandId,
   EventPosition,
   EventScope,
@@ -59,6 +61,7 @@ import { createRequire } from 'node:module';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { runtimeHarness } from './fixtures/runtime-fixtures.js';
+import { resumeTeamAdmission, spawnTeam } from '../packages/runtime/src/team-admission.js';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
@@ -340,6 +343,172 @@ it('enforces event scope contracts on submissions and stored events', async () =
         expect.objectContaining({ code: 'MIGRATION_REQUIRED', message: 'unknown or invalid event schema' }),
       );
     }
+  }
+});
+
+it('rebuilds a historical team whose worker attachment contains the complete roster', async () => {
+  const f = await fixture();
+  const { workspaceId, sessionId, runId } = f.runScope;
+  const agentId = 'legacy-worker' as AgentId;
+  const agentSessionId = 'legacy-worker-session' as AgentSessionId;
+  const team = { members: [{ id: 'legacy', parent: 'main', task: 'Replay the historical attachment' }] };
+  await command(f.store, [
+    event('run.team.planned', f.runScope, {
+      plannerAgentSessionId: f.route.agentSessionId,
+      decision: 'team',
+      reason: 'Historical plan',
+      team,
+    }),
+    event(
+      'agent.created',
+      { kind: 'workspace', workspaceId },
+      {
+        agent: {
+          id: agentId,
+          workspaceId,
+          role: 'worker',
+          defaultScope: 'run',
+          modeRef: config.modeRef,
+          createdAt: time,
+        },
+      },
+    ),
+    event(
+      'agent_session.created',
+      { kind: 'agent_session', workspaceId, sessionId, runId, agentId, agentSessionId },
+      {
+        agentSession: {
+          id: agentSessionId,
+          workspaceId,
+          agentId,
+          owner: { scope: 'run', sessionId, runId },
+          status: 'open',
+          createdAt: time,
+        },
+      },
+    ),
+    event('run.agent.attached', f.runScope, {
+      membership: {
+        runId,
+        agentId,
+        agentSessionId,
+        role: 'worker',
+        teamMemberId: 'legacy',
+        config: { ...config, team, agentDepth: 1 },
+      },
+    }),
+  ]);
+  await f.store.rebuild();
+  expect((await f.store.stateReader.team!(runId))?.members.map(({ id }) => id)).toEqual(['main', 'legacy']);
+  expect((await f.store.environmentReader.load(runId, agentSessionId)).config.team).toEqual(team);
+});
+
+it('replays and resumes a partially committed team admission without duplicating workers', async () => {
+  const f = await fixture();
+  await command(f.store, [
+    event('turn.failed', f.route, {
+      turnId: f.task.turnId,
+      error: { code: 'FIXTURE', message: 'End the fixture turn', retryable: false },
+      usage: { inputTokens: 0, outputTokens: 0, accuracy: 'reported' },
+    }),
+  ]);
+  const dependencies = (store: SqliteStore) => {
+    const deps = {
+      commit: store,
+      reader: store,
+      receipt: (id: string, digest: string) => store.receipt(id, digest),
+      stateReader: store.stateReader,
+      state: store.stateReader,
+      environment: store.environmentReader,
+      hash,
+      id: randomUUID,
+      now: () => time,
+      epoch: store.epoch,
+      rootUri: pathToFileURL(f.root).href,
+    };
+    return { ...deps, journal: createRuntimeJournal(deps) };
+  };
+  const initial = dependencies(f.store);
+  const append = initial.journal.append;
+  const afterFirstBatch = new Error('process stopped after committing the first admission batch');
+  initial.journal.append = (key, ...args) => {
+    if (key.includes(':admit:')) throw afterFirstBatch;
+    return append(key, ...args);
+  };
+  const team = {
+    members: Array.from({ length: 66 }, (_, i) => ({ id: `resume-${i}`, parent: 'main', task: `Task ${i}` })),
+  };
+  await expect(
+    spawnTeam(
+      initial,
+      f.runScope,
+      'interrupted-spawn',
+      config,
+      f.route.agentSessionId,
+      'Resume fixture',
+      team,
+    ),
+  ).rejects.toBe(afterFirstBatch);
+  const partial = await f.store.stateReader.team!(f.task.runId);
+  expect(partial?.pendingAdmission?.team).toEqual(team);
+  expect(partial?.members.length).toBeGreaterThan(1);
+  expect(partial?.members.length).toBeLessThan(67);
+  await f.store.close();
+  stores.delete(f.store);
+
+  const reopened = await openSqliteStore({ filename: f.filename, instanceId: randomUUID() });
+  stores.add(reopened);
+  await reopened.rebuild();
+  expect(await reopened.stateReader.team!(f.task.runId)).toEqual(partial);
+  const resumed = dependencies(reopened);
+  await resumeTeamAdmission(resumed, f.runScope, await reopened.stateReader.team!(f.task.runId));
+  await spawnTeam(
+    resumed,
+    f.runScope,
+    'interrupted-spawn',
+    config,
+    f.route.agentSessionId,
+    'Resume fixture',
+    team,
+  );
+  await reopened.rebuild();
+  const complete = await reopened.stateReader.team!(f.task.runId);
+  expect(complete?.pendingAdmission).toBeUndefined();
+  expect(complete?.members.map(({ id }) => id)).toEqual(['main', ...team.members.map(({ id }) => id)]);
+  expect(complete?.members.slice(0, partial?.members.length)).toEqual(partial?.members);
+});
+
+it('explains commit size and identity validation failures', () => {
+  const intent = event(
+    'workspace.archived',
+    { kind: 'workspace', workspaceId: 'workspace' as WorkspaceId },
+    {
+      reason: 'archived',
+    },
+  );
+  const request = {
+    commandId: 'validation',
+    commandHash: hash(intent),
+    correlationId: 'validation',
+    actor: { kind: 'runtime', id: 'audit' },
+    hostEpoch: 1,
+    expected: [],
+    events: [intent],
+  };
+  const { commandId: _commandId, ...missingId } = request;
+  for (const [invalid, message] of [
+    [{ ...request, events: [] }, /empty event batch/],
+    [{ ...request, events: Array.from({ length: 1001 }, () => intent) }, /event count 1001 exceeds 1000/],
+    [
+      { ...request, correlationId: '界'.repeat(3 * 1024 * 1024) },
+      /serialized batch size \d+ bytes exceeds 8 MiB/,
+    ],
+    [{ ...request, commandHash: 'bad-hash' }, /invalid commandHash/],
+    [missingId, /missing commandId/],
+  ] as const) {
+    expect(() => decodeCommit(invalid)).toThrowError(
+      expect.objectContaining({ code: 'INVALID_COMMAND', message: expect.stringMatching(message) }),
+    );
   }
 });
 
