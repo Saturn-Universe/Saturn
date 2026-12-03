@@ -104,11 +104,14 @@ export function modelRetryDelayMs(
   attempt: number,
   retryAfterMs: number | undefined,
   random = Math.random,
+  transport = false,
 ): number {
   if (retryAfterMs !== undefined) return retryAfterMs;
-  const base = Math.min(retry.maxDelayMs, retry.baseDelayMs * 2 ** (attempt - 1));
+  const minimum = transport ? (retry.transportBaseDelayMs ?? 2_000) : retry.baseDelayMs;
+  const maximum = transport ? (retry.transportMaxDelayMs ?? 30_000) : retry.maxDelayMs;
+  const base = Math.min(maximum, minimum * 2 ** (attempt - 1));
   const sample = Math.max(0, Math.min(1, random()));
-  return Math.min(retry.maxDelayMs, Math.round(base * (0.85 + 0.3 * sample)));
+  return Math.min(maximum, Math.round(base * (0.85 + 0.3 * sample)));
 }
 
 type SteeringCommand = Extract<HostCommand, { type: 'run.steer' }> & { readonly source?: 'main' };
@@ -360,6 +363,8 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         state.reservedTokens,
         hooks,
         lastWireRequest,
+        turn.transportResumeRequestId,
+        env.membership?.role === 'main' && env.membership.searchBranchId === undefined,
       );
       if (!planned) continue;
       if ('status' in planned) return planned;
@@ -534,6 +539,8 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     reservedTokens: number,
     hooks: RuntimeHooks | undefined,
     previousWireRequest: ModelRequest | undefined,
+    transportResumeRequestId: RequestId | undefined,
+    mayPauseForTransport: boolean,
   ): Promise<ModelRequest | AgentResult | undefined> {
     const last = attempts.at(-1);
     const autoCompactOpts = resolveAutoCompactionOptions(config.compaction ?? d.autoCompaction);
@@ -542,6 +549,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     try {
       const retryPrevious =
         last?.status === 'failed' &&
+        last.request.id !== transportResumeRequestId &&
         last.error.code !== 'steered' &&
         !(await d.surface.read(input.agentSessionId)).items.some(
           (item) =>
@@ -550,6 +558,27 @@ export function createAgentLoop(d: AgentLoopDependencies) {
             item.message.role === 'user',
         );
       if (retryPrevious) {
+        if (
+          mayPauseForTransport &&
+          last.error.code === 'transport' &&
+          last.error.retryable &&
+          last.request.attempt >= config.retry.modelMaxAttemptsPerCall &&
+          attempts
+            .filter(({ request }) => request.callGroupId === last.request.callGroupId)
+            .every(
+              (attempt) =>
+                attempt.status === 'failed' && attempt.error.code === 'transport' && attempt.error.retryable,
+            )
+        ) {
+          await d.journal.append(`transport:${last.request.id}:pause`, [
+            d.journal.event('turn.paused', route, {
+              turnId: input.turnId,
+              reason: 'recovery_review',
+              transportRequestId: last.request.id,
+            }),
+          ]);
+          return { status: 'paused', turnId: input.turnId, reason: 'recovery_review' };
+        }
         if (!last.error.retryable || last.request.attempt >= config.retry.modelMaxAttemptsPerCall)
           return failTurn(input, { code: last.error.code, message: last.error.message, retryable: false });
         const safeOverflow =
@@ -1286,7 +1315,13 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     const usage = errorUsage ?? observation?.usage;
     let retryAt: string | undefined;
     if (error.retryable && attempt.request.attempt < config.retry.modelMaxAttemptsPerCall) {
-      const delay = modelRetryDelayMs(config.retry, attempt.request.attempt, error.retryAfterMs, d.random);
+      const delay = modelRetryDelayMs(
+        config.retry,
+        attempt.request.attempt,
+        error.retryAfterMs,
+        d.random,
+        error.code === 'transport',
+      );
       const retryTime = Date.parse(d.clock.now()) + delay;
       retryAt = new Date(Math.min(8.64e15, retryTime)).toISOString();
     }

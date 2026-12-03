@@ -1916,6 +1916,24 @@ it('rejects a disconnected SSE body after provisional text without accepting an 
   }
 });
 
+it.each(['UND_ERR_CONNECT_TIMEOUT', 'ECONNRESET'])(
+  'retains %s as a retryable transport failure',
+  async (code) => {
+    const f = await modelFixture(() => ({ response: nativeResponse() }));
+    try {
+      const transport: typeof fetch = async () => {
+        throw new TypeError('fetch failed', { cause: Object.assign(new Error(code), { code }) });
+      };
+      const gateway = createModelGateway(f.registry, { resolve: async () => 'test-key' }, transport);
+      await expect(gateway.execute(f.request, invocation())).rejects.toMatchObject({
+        error: { code: 'transport', retryable: true, details: { underlyingCode: code } },
+      });
+    } finally {
+      await f.close();
+    }
+  },
+);
+
 it('requires the declared native phase capability and accepts the corrected declaration', async () => {
   const f = await modelFixture(() => ({ response: nativeResponse([textItem('OK')]) }));
   try {

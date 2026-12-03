@@ -986,12 +986,17 @@ function reduceTurnEvent(
         }
       }
       if (e.type === 'turn.resumed') deadlineAt = e.payload.deadlineAt ?? deadlineAt;
+      const terminal = s.terminal[t.id] as
+        | Extract<RuntimeEvent, { type: 'turn.paused' }>['payload']
+        | undefined;
+      const transportResumeRequestId = e.type === 'turn.resumed' ? terminal?.transportRequestId : undefined;
       const { pausedAt: _, ...previous } = t;
       s.turns[t.id] = {
         ...previous,
         status,
         ...(deadlineAt ? { deadlineAt } : {}),
         ...(e.type === 'turn.paused' ? { pausedAt: e.occurredAt } : {}),
+        ...(transportResumeRequestId ? { transportResumeRequestId } : {}),
       };
       projectTeamTurn(s, s.turns[t.id]!, e);
       r = {
