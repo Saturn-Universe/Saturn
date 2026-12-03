@@ -1316,6 +1316,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         attempt: attempt.request.attempt,
         code: error.code,
         retryable: error.retryable,
+        ...(error.code === 'unsupported_capability' ? { reason: error.message } : {}),
         ...(retryAt ? { retryAt } : {}),
         ...(details
           ? {

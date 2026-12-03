@@ -21,7 +21,7 @@ import type {
   ModelToolCall,
   JsonValue,
 } from '@saturn-universe/core';
-import { GatewayError, classify } from './errors.js';
+import { GatewayError, classify, unsupportedCapability } from './errors.js';
 import { decodeToolCalls, digest, responsesCodecs } from './codec.js';
 import { acceptSdkResponse, createSdkSettings, sdkStreamProgress } from './sdk-adapter.js';
 import { sdkProviderFailure } from './provider-errors.js';
@@ -262,7 +262,8 @@ export function createModelGateway(
     try {
       const prepared = await prepare(request, options, timeouts, capture, publish);
       if (prepared.protocol !== 'openai-responses') sdkSecrets = prepared.secrets;
-      if (!prepared.capabilities.streaming) throw new GatewayError('unsupported_capability');
+      if (!prepared.capabilities.streaming)
+        throw unsupportedCapability('The provider does not support streaming.');
       const result = streamText({
         ...prepared.settings,
         onError: () => {
@@ -512,33 +513,43 @@ function validateCapabilities(
   const r = capabilities.responses,
     options = request.responsesOptions;
   const nativeResponses = protocol === 'openai-responses';
+  if (nativeResponses && r.store === 'unsupported')
+    throw unsupportedCapability('The Responses provider cannot disable store.');
+  if (nativeResponses && r.truncation === 'unsupported')
+    throw unsupportedCapability('The Responses provider cannot disable truncation.');
+  if (request.tools.length && !capabilities.tools)
+    throw unsupportedCapability('The provider does not support tools.');
+  if (request.output.kind === 'json' && !capabilities.structuredOutput)
+    throw unsupportedCapability('The provider does not support structuredOutput for JSON output.');
+  if (request.maxOutputTokens > capabilities.maxOutputTokens || request.maxOutputTokens < 1)
+    throw unsupportedCapability('maxOutputTokens is outside the provider limits.');
   if (
-    (nativeResponses && (r.store === 'unsupported' || r.truncation === 'unsupported')) ||
-    (request.tools.length && !capabilities.tools) ||
-    (request.output.kind === 'json' && !capabilities.structuredOutput) ||
-    request.maxOutputTokens > capabilities.maxOutputTokens ||
-    request.maxOutputTokens < 1
+    options.reasoning?.effort &&
+    (!r.reasoningModel ||
+      (nativeResponses &&
+        r.reasoningEfforts.length > 0 &&
+        !r.reasoningEfforts.includes(options.reasoning.effort)))
   )
-    throw new GatewayError('unsupported_capability');
+    throw unsupportedCapability('The provider does not support the requested reasoning.effort.');
+  if (options.reasoning?.summary && (!nativeResponses || !r.reasoningSummary))
+    throw unsupportedCapability('The provider does not support reasoning.summary.');
   if (
-    (options.reasoning?.effort &&
-      (!r.reasoningModel ||
-        (nativeResponses &&
-          r.reasoningEfforts.length > 0 &&
-          !r.reasoningEfforts.includes(options.reasoning.effort)))) ||
-    (options.reasoning?.summary && (!nativeResponses || !r.reasoningSummary)) ||
-    (options.reasoning?.context &&
-      (!nativeResponses || !r.reasoningContexts.includes(options.reasoning.context))) ||
-    (options.parallelToolCalls !== undefined && (protocol === 'gemini' || !r.parallelToolCallsParameter)) ||
-    (options.metadata && (!nativeResponses || !r.metadataParameter)) ||
-    options.extensionOptions
+    options.reasoning?.context &&
+    (!nativeResponses || !r.reasoningContexts.includes(options.reasoning.context))
   )
-    throw new GatewayError('unsupported_capability');
-  if (
-    (options.parallelToolCalls === true && !capabilities.parallelToolCalls) ||
-    (nativeResponses && r.encryptedReasoning === 'required' && r.encryptedContentInclude === 'unsupported')
-  )
-    throw new GatewayError('unsupported_capability');
+    throw unsupportedCapability('The provider does not support the requested reasoning.context.');
+  if (options.parallelToolCalls !== undefined && (protocol === 'gemini' || !r.parallelToolCallsParameter))
+    throw unsupportedCapability('The provider does not accept the parallelToolCalls option.');
+  if (options.metadata && (!nativeResponses || !r.metadataParameter))
+    throw unsupportedCapability('The provider does not support request metadata.');
+  if (options.extensionOptions)
+    throw unsupportedCapability('The provider does not support extensionOptions.');
+  if (options.parallelToolCalls === true && !capabilities.parallelToolCalls)
+    throw unsupportedCapability('The provider does not support parallelToolCalls.');
+  if (nativeResponses && r.encryptedReasoning === 'required' && r.encryptedContentInclude === 'unsupported')
+    throw unsupportedCapability(
+      'encryptedReasoning requires include support for reasoning.encrypted_content.',
+    );
 }
 
 interface SdkResult {
@@ -569,7 +580,9 @@ function accept(
       (item) => item.kind === 'message' && item.value.phase !== null && item.value.phase !== undefined,
     )
   )
-    throw new GatewayError('unsupported_capability');
+    throw unsupportedCapability(
+      'The provider emitted a message phase with assistantPhase set to not_emitted.',
+    );
   const content = outputItems.flatMap((item) =>
     item.kind === 'message'
       ? item.value.content.map((part) => ({

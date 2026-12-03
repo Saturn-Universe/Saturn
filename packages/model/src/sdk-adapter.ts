@@ -17,7 +17,7 @@ import type {
   ResponsesOutputItem,
 } from '@saturn-universe/core';
 import { decodeToolCalls, digest } from './codec.js';
-import { GatewayError } from './errors.js';
+import { GatewayError, unsupportedCapability } from './errors.js';
 import { parseJson, replayOptions, sdkMessages, type SdkProtocol } from './sdk-messages.js';
 import { providerFailure, transportFailure } from './provider-errors.js';
 import { maxCaptureBytes, observeBody, readBounded } from './wire.js';
@@ -162,14 +162,17 @@ export function createSdkSettings(
   const parallel = request.responsesOptions.parallelToolCalls;
   const mappedEffort = reasoningEfforts.safeParse(effort);
   if (effort !== undefined && protocol !== 'openai-chat' && !mappedEffort.success)
-    throw new GatewayError('unsupported_capability');
+    throw unsupportedCapability('The SDK adapter cannot map the requested reasoning.effort.');
   let maxOutputTokens = request.maxOutputTokens;
   let thinking: AnthropicLanguageModelOptions['thinking'];
   if (protocol === 'anthropic' && mappedEffort.success) {
     const caps = anthropicCapabilities(modelId);
     if (mappedEffort.data !== 'none' && !caps.supportsAdaptiveThinking && !caps.rejectsBudgetThinking) {
       const budgetTokens = Math.min(thinkingBudgets[mappedEffort.data], maxOutputTokens - 1);
-      if (budgetTokens < 1024) throw new GatewayError('unsupported_capability');
+      if (budgetTokens < 1024)
+        throw unsupportedCapability(
+          'maxOutputTokens is too low for the requested Anthropic reasoning.effort.',
+        );
       thinking = { type: 'enabled', budgetTokens };
       // The Anthropic adapter adds thinking tokens to the visible output limit.
       maxOutputTokens -= budgetTokens;
