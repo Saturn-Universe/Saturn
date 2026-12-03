@@ -15,9 +15,13 @@
     "mdast-util-from-markdown": "^2.1.0",
     "mdast-util-gfm": "^3.1.0",
     "micromark-extension-gfm": "^3.0.0",
+    "semver": "7.8.6",
     "smol-toml": "1.9.1"
   },
   "bin": {
     "saturn": "./dist/index.js"
+  },
+  "devDependencies": {
+    "@types/semver": "7.8.0"
   }
 }

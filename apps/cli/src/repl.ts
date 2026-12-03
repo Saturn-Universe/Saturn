@@ -23,6 +23,7 @@ import type { HostLaunchOptions, ManagedHost } from './host-launcher.js';
 import { applyReplSessionMode, createReplHostConnection } from './repl-host.js';
 import { createReplRunObserver } from './repl-run-observer.js';
 import { readGatewayPresence } from './gateway-presence.js';
+import { cachedUpdateNotice, watchUpdateNotice } from './update-notifier.js';
 import {
   renderApprovalPrompt,
   renderAssistantText,
@@ -1044,6 +1045,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   }
 
   tui.enter();
+  const stopUpdateNotice = watchUpdateNotice((updateNotice) => tui.updateTelemetry({ updateNotice }));
   let gatewayPresence = '';
   const refreshGatewayPresence = async () => {
     const presence = await readGatewayPresence(state.workdir);
@@ -1862,6 +1864,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     write: (text) => tui.appendEntry('system', text),
     writeLine: (text) => tui.appendEntry('system', text),
     clearScreen: () => tui.clearEntries(),
+    showUpdateResult: (statusHint) => tui.updateTelemetry({ statusHint, updateNotice: cachedUpdateNotice() }),
     submitAndFollow,
     followRun,
     ensureConnected,
@@ -2036,6 +2039,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   } finally {
     exiting = true;
     clearInterval(gatewayTimer);
+    stopUpdateNotice();
     runObserver.close();
     navigationAbort?.abort();
     sessionToken.abort();

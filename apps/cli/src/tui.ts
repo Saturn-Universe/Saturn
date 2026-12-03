@@ -244,6 +244,7 @@ export interface OrbitalViewModel extends SlashCommandContext {
   readonly choicePicker?: ChoicePicker | undefined;
   readonly secretPrompt?: { readonly label: string; readonly maskLength: number } | undefined;
   readonly statusHint?: string | undefined;
+  readonly updateNotice?: string | undefined;
   readonly pendingSatellite?: string | undefined;
   readonly color?: boolean | undefined;
 }
@@ -1698,6 +1699,8 @@ function renderInputDock(
   lines.push(botBorder);
 
   lines.push(...metadata, ...status);
+  if (model.updateNotice && lines.length < maxDockLines)
+    lines.push(p.dim(fitCell('↑ v' + model.updateNotice + ' · /update', cols)));
 
   return {
     lines,

@@ -9,6 +9,7 @@ import type { GatewayInfo, RemoteHostTransport } from './remote-http.js';
 import { renderProgressEvent } from './renderer.js';
 import { createOrbitalTui } from './tui.js';
 import { stripAnsi } from './terminal-text.js';
+import { cachedUpdateNotice, updateCommand, watchUpdateNotice } from './update-notifier.js';
 
 const readOnly = '远程只读 · 可以查看会话、代理和运行进度。输入 /help 查看命令。';
 const clean = (value: string) => stripAnsi(value).replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
@@ -80,6 +81,7 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
     { command: '/follow', takesArgs: true, summary: '从上次游标继续观察运行' },
     ...(boardUrl ? [{ command: '/board', summary: '显示远程看板地址' }] : []),
     { command: '/exit', summary: '断开连接' },
+    { command: '/update', takesArgs: true, summary: '查看升级指引或忽略当前版本' },
   ];
   const tui =
     process.stdin.isTTY && process.stdout.isTTY
@@ -350,6 +352,9 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
   }
   const report = (e: Error) => print(e.message);
   tui?.enter();
+  const stopUpdateNotice = tui
+    ? watchUpdateNotice((updateNotice) => tui.updateTelemetry({ updateNotice }))
+    : undefined;
   const presenceStop = new AbortController();
   let presencePending = false;
   const presenceTimer = tui
@@ -388,6 +393,13 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
       const [cmd, arg, ...extra] = line.trim().split(/\s+/);
       try {
         if (cmd === '/exit' || cmd === '/quit') break;
+        if (cmd === '/update') {
+          if (extra.length || (arg && arg !== 'dismiss')) throw new CliError('INVALID_COMMAND');
+          const statusHint = await updateCommand(arg === 'dismiss');
+          if (tui) tui.updateTelemetry({ statusHint, updateNotice: cachedUpdateNotice() });
+          else print(statusHint);
+          continue;
+        }
         await selection;
         if (cmd === '/approve' || cmd === '/deny') {
           if (!can('tool.approval.resolve')) throw new CliError('REMOTE_FORBIDDEN');
@@ -526,6 +538,7 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
   } finally {
     clearInterval(presenceTimer);
     presenceStop.abort();
+    stopUpdateNotice?.();
     view++;
     history?.close();
     await stop();
