@@ -10,6 +10,7 @@ import type {
   EventPosition,
   HostCommand,
   RunId,
+  RuntimeEvent,
   SessionId,
   TeamState,
   TodoItem,
@@ -302,11 +303,14 @@ it.each([128, 256])(
       expect(team?.tasks.every(({ status }) => status === 'completed')).toBe(true);
       expect(scheduled.size).toBe(count);
       const events = await f.store.readForRuns([runId], []);
-      const plans = events.filter(({ type }) => type === 'run.team.planned');
+      const plans = events.filter(
+        (event): event is RuntimeEvent<'run.team.planned'> => event.type === 'run.team.planned',
+      );
       expect(plans).toHaveLength(1);
       expect(plans[0]?.payload.team?.members).toHaveLength(count);
       const workers = events.filter(
-        (e) => e.type === 'run.agent.attached' && e.payload.membership.role === 'worker',
+        (event): event is RuntimeEvent<'run.agent.attached'> =>
+          event.type === 'run.agent.attached' && event.payload.membership.role === 'worker',
       );
       expect(workers).toHaveLength(count);
       expect(new Set(workers.map(({ metadata }) => metadata.commandId)).size).toBeGreaterThan(1);
