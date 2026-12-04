@@ -20,7 +20,7 @@ The opt-in Provider smoke test sends one request to the selected `openai-respons
 
 ## Development Standards
 
-Workspace packages live under `packages/*` and `apps/*`, built-in plugins live under `plugins/*`, and cross-package integration tests live under `tests/`. For custom Mode authoring, see the [Mode Development Guide](docs/mode-development.md).
+Workspace packages live under `packages/*` and `apps/*`, built-in Cordis Host plugins live under `apps/runtime-host/src/cordis/`, and cross-package integration tests live under `tests/`. For external Mode Bundle v1 authoring, see the [Mode Development Guide](docs/mode-development.md).
 
 - **Package Boundaries**: Saturn enforces strict dependency boundaries via `pnpm boundaries` (`scripts/check-project-boundaries.mjs`). Notably:
   - `@saturn-universe/core` and `@saturn-universe/projections` must remain deterministic and free of external runtime I/O.
