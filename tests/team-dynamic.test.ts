@@ -19,9 +19,14 @@ import type {
 } from '@saturn-universe/core';
 import { openSqliteStore } from '@saturn-universe/storage';
 import { composeRuntime } from '../apps/runtime-host/src/composition.js';
-import { formatProviderCatalog, parseProviderCatalog } from '../apps/runtime-host/src/provider-catalog.js';
+import {
+  formatProviderCatalog,
+  parseProviderCatalog,
+  parseProviderToml,
+} from '../apps/runtime-host/src/provider-catalog.js';
 import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
 import { extractSpawnTeamCall } from '../packages/runtime/src/team-loop.js';
+import { Sqlite } from '../packages/storage/src/driver.js';
 import { callItem, modelFixture, nativeResponse, textItem } from './fixtures/responses-fixtures.js';
 
 const { startHost, hostCommand } = await import(
@@ -45,6 +50,7 @@ async function setupTeamHost(
     maxDepth?: number;
     attempts?: number;
     diagnostics?: string[];
+    workerRouting?: boolean;
   } = {},
 ) {
   const fixture = await modelFixture(handler);
@@ -61,10 +67,11 @@ async function setupTeamHost(
     run_defaults: {
       max_model_attempts: options.attempts ?? (options.asyncCoordinator ? 24 : 16),
       ...(options.asyncCoordinator ? { mode_ref: 'async@1', max_parallel_tools: 1 } : {}),
+      ...(options.workerRouting ? { mode_ref: 'planner@1', max_total_tokens: 50000 } : {}),
     },
-    ...(options.asyncCoordinator
-      ? {
-          modes: {
+    modes: {
+      ...(options.asyncCoordinator
+        ? {
             'async@1': {
               display_name: 'Async Team Mode',
               sandbox: { backend: 'host', scope: 'none' },
@@ -74,9 +81,18 @@ async function setupTeamHost(
                 ...(options.maxDepth !== undefined ? { max_depth: options.maxDepth } : {}),
               },
             },
-          },
-        }
-      : {}),
+          }
+        : {}),
+      ...(options.workerRouting
+        ? {
+            'planner@1': {
+              tools: { workspace_tools: true },
+              team: { max_depth: 2 },
+              worker: { provider_id: 'worker-provider', max_total_tokens: 14000, max_turns: 1 },
+            },
+          }
+        : {}),
+    },
     profiles: {
       main: {
         provider_id: 'main-provider',
@@ -87,6 +103,28 @@ async function setupTeamHost(
         credential_ref: 'env:SATURN_V01_TEAM_KEY',
         capabilities: fixture.profile.models.fixed,
       },
+      ...(options.workerRouting
+        ? {
+            fast: {
+              provider_id: 'main-provider',
+              revision: '1',
+              codec_version: 1,
+              base_url: fixture.baseURL,
+              model_id: 'fast',
+              credential_ref: 'env:SATURN_V01_TEAM_KEY',
+              capabilities: fixture.profile.models.fixed,
+            },
+            light: {
+              provider_id: 'worker-provider',
+              revision: '1',
+              codec_version: 1,
+              base_url: fixture.baseURL,
+              model_id: 'light',
+              credential_ref: 'env:SATURN_V01_TEAM_KEY',
+              capabilities: fixture.profile.models.fixed,
+            },
+          }
+        : {}),
     },
     team_presets: {
       duo: {
@@ -137,9 +175,17 @@ async function setupTeamHost(
     workspaceId: ws.workspaceId,
     sessionId: sess.sessionId,
     async reopen() {
+      const database = new Sqlite(dbPath, { readonly: true });
+      const snapshot = path.join(root, '.saturn/restart.sqlite');
+      try {
+        // Capture the committed state before graceful shutdown can cancel a live driver.
+        await database.backup(snapshot);
+      } finally {
+        database.close();
+      }
       await host.close();
       await store.close();
-      store = await openSqliteStore({ filename: dbPath, instanceId: randomUUID() });
+      store = await openSqliteStore({ filename: snapshot, instanceId: randomUUID() });
       host = await composeRuntime(store, root, {}, diagnosticDestination);
       await host.recover();
     },
@@ -150,6 +196,306 @@ async function setupTeamHost(
     },
   };
 }
+
+it('freezes static worker routes and limits before committing the Run', async () => {
+  const f = await setupTeamHost(
+    (body, index) => ({
+      response: nativeResponse([textItem('ROUTE DONE', 'final_answer', `msg_route_${index}`)], {
+        model: String(body.model),
+      }),
+    }),
+    { workerRouting: true },
+  );
+  const input = {
+    workspaceId: f.workspaceId,
+    sessionId: f.sessionId,
+    content: [{ type: 'text' as const, text: 'Use distinct worker routes' }],
+  };
+  try {
+    await expect(
+      f.send({
+        type: 'run.submit',
+        input: {
+          ...input,
+          config: {
+            team: { members: [{ id: 'unknown', parent: 'main', task: 'Check', modelId: 'missing' }] },
+          },
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: 'INVALID_TEAM_CONFIG',
+      message: expect.stringContaining('worker-provider/missing'),
+    });
+    const { runId } = (await f.send({
+      type: 'run.submit',
+      input: {
+        ...input,
+        config: {
+          team: {
+            members: [
+              { id: 'baseline', parent: 'main', task: 'Use the Run route', modeRef: 'default@1' },
+              { id: 'light', parent: 'main', task: 'Use the Mode route', limits: { maxTurns: 2 } },
+              {
+                id: 'fast',
+                parent: 'main',
+                task: 'Override the Mode route',
+                providerId: 'main-provider',
+                modelId: 'fast',
+              },
+            ],
+          },
+        },
+      },
+    })) as { runId: RunId };
+    await expect
+      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 10000 })
+      .toBe('completed');
+    const team = (await f.store.stateReader.team?.(runId))!;
+    const frozen = await Promise.all(
+      team.members.map(async ({ id, agentSessionId }) => {
+        const { config } = await f.store.environmentReader.load(runId, agentSessionId);
+        return [
+          id,
+          { model: config.model, binding: config.providerBinding, limits: config.workerLimits },
+        ] as const;
+      }),
+    );
+    expect(Object.fromEntries(frozen)).toMatchObject({
+      main: { model: { providerId: 'main-provider', modelId: 'fixed' } },
+      baseline: { model: { providerId: 'main-provider', modelId: 'fixed' }, limits: undefined },
+      light: {
+        model: { providerId: 'worker-provider', modelId: 'light' },
+        binding: { profileId: 'worker-provider' },
+        limits: { maxTotalTokens: 14000, maxTurns: 2 },
+      },
+      fast: { model: { providerId: 'main-provider', modelId: 'fast' }, limits: { maxTurns: 1 } },
+    });
+    expect(f.fixture.requests.map(({ body }) => body.model).sort()).toEqual([
+      'fast',
+      'fixed',
+      'fixed',
+      'light',
+    ]);
+  } finally {
+    await f.close();
+  }
+}, 15000);
+
+it('continues other dynamic members within the Run budget after a worker reaches its restored token limit', async () => {
+  const f = await setupTeamHost(
+    (body, index) => {
+      const model = String(body.model);
+      const input = JSON.stringify((body.input as unknown[])[0]);
+      if (model === 'light') {
+        return {
+          response: nativeResponse(
+            [
+              callItem(
+                'edit_file',
+                JSON.stringify({ path: 'sample.txt', old_text: 'before', new_text: 'after' }),
+                'routing-edit',
+              ),
+            ],
+            { model, usage: { input_tokens: 13990, output_tokens: 10, total_tokens: 14000 } },
+          ),
+        };
+      }
+      if (model === 'fast' || !input.includes('ROUTE_PLANNER') || index > 0)
+        return {
+          response: nativeResponse([textItem('ROUTE DONE', 'final_answer', `msg_route_${index}`)], { model }),
+        };
+      return {
+        response: nativeResponse(
+          [
+            callItem(
+              'spawn_team',
+              JSON.stringify({
+                reason: 'Independent tasks',
+                concurrency: 2,
+                members: [
+                  { id: 'limited', task: 'Edit sample.txt' },
+                  {
+                    id: 'fast',
+                    task: 'Prepare a report',
+                    providerId: 'main-provider',
+                    modelId: 'fast',
+                    limits: { maxTotalTokens: 0, maxTurns: 0 },
+                  },
+                ],
+              }),
+              'routing-spawn',
+            ),
+          ],
+          { model },
+        ),
+      };
+    },
+    { workerRouting: true },
+  );
+  try {
+    await writeFile(path.join(f.root, 'sample.txt'), 'before\n');
+    const { runId } = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        content: [{ type: 'text', text: 'ROUTE_PLANNER' }],
+        config: { limits: { maxTurns: 4 } },
+      },
+    })) as { runId: RunId };
+    await expect
+      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 10000 })
+      .toBe('paused');
+    const before = await f.store.stateReader.run(runId);
+    const team = (await f.store.stateReader.team?.(runId))!;
+    const limited = team.members.find(({ id }) => id === 'limited')!;
+    const peer = team.members.find(({ id }) => id === 'fast')!;
+    const { config } = await f.store.environmentReader.load(runId, limited.agentSessionId);
+    expect(config).toMatchObject({
+      model: { providerId: 'worker-provider', modelId: 'light' },
+      providerBinding: { profileId: 'worker-provider' },
+      workerLimits: { maxTotalTokens: 14000, maxTurns: 1 },
+    });
+    expect(before.workerBudgets?.[limited.agentSessionId]).toMatchObject({
+      chargedUsage: { inputTokens: 13990, outputTokens: 10 },
+      turnsStarted: 1,
+      reservedTokens: 0,
+    });
+    const file = path.join(f.root, '.saturn/config.toml');
+    const catalog = parseProviderToml(await readFile(file, 'utf8'));
+    await writeFile(
+      file,
+      formatProviderCatalog({
+        ...catalog,
+        modes: {
+          ...catalog.modes,
+          'planner@1': {
+            ...catalog.modes?.['planner@1'],
+            worker: { provider_id: 'main-provider', model_id: 'fast', max_total_tokens: 0, max_turns: 5 },
+          },
+        },
+      }),
+    );
+    await f.reopen();
+    expect((await f.store.environmentReader.load(runId, limited.agentSessionId)).config).toEqual(config);
+    expect((await f.store.stateReader.run(runId)).workerBudgets).toEqual(before.workerBudgets);
+    const [pending] = await f.store.pendingApprovals(runId);
+    await f.send({
+      type: 'tool.approval.resolve',
+      decision: {
+        approvalId: pending!.approval!.request.approvalId,
+        toolCallId: pending!.call.id,
+        approved: false,
+        decidedBy: 'test-user',
+        decidedAt: new Date().toISOString(),
+        reason: 'Continue after review',
+      },
+      resume: true,
+    });
+    await expect
+      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 10000 })
+      .toBe('completed');
+    expect(await f.store.stateReader.turnResult(limited.turnId!)).toMatchObject({
+      status: 'interrupted',
+      reason: 'limit',
+      budget: { resource: 'tokens', scope: 'worker', used: 14000, max: 14000 },
+    });
+    expect(await f.store.stateReader.turnResult(peer.turnId!)).toMatchObject({ status: 'completed' });
+    const finished = await f.store.stateReader.run(runId);
+    expect(finished.turnsStarted).toBe(4);
+    expect(finished.chargedUsage.inputTokens + finished.chargedUsage.outputTokens).toBe(14090);
+    expect(f.fixture.requests.map(({ body }) => body.model).sort()).toEqual([
+      'fast',
+      'fixed',
+      'fixed',
+      'light',
+    ]);
+  } finally {
+    await f.close();
+  }
+}, 25000);
+
+it('enforces a worker Turn limit across delegated turns and lets the peer and coordinator continue', async () => {
+  const f = await setupTeamHost(
+    (body, index) => {
+      const model = String(body.model);
+      const firstInput = JSON.stringify((body.input as unknown[])[0]);
+      if (firstInput.includes('TURN_LIMIT_DELEGATOR')) {
+        return {
+          response: nativeResponse(
+            [
+              callItem(
+                'spawn_team',
+                JSON.stringify({
+                  reason: 'Delegate verification',
+                  members: [
+                    { id: 'child', task: 'TURN_LIMIT_CHILD', providerId: 'main-provider', modelId: 'fast' },
+                  ],
+                }),
+                'turn-limit-spawn',
+              ),
+            ],
+            { model },
+          ),
+        };
+      }
+      return {
+        response: nativeResponse([textItem('TURN LIMIT PEER DONE', 'final_answer', `msg_turns_${index}`)], {
+          model,
+        }),
+      };
+    },
+    { workerRouting: true },
+  );
+  try {
+    const { runId } = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        content: [{ type: 'text', text: 'Collect the worker findings.' }],
+        config: {
+          limits: { maxTurns: 4 },
+          team: {
+            members: [
+              { id: 'delegator', parent: 'main', task: 'TURN_LIMIT_DELEGATOR' },
+              {
+                id: 'peer',
+                parent: 'main',
+                task: 'TURN_LIMIT_PEER',
+                providerId: 'main-provider',
+                modelId: 'fast',
+              },
+            ],
+          },
+        },
+      },
+    })) as { runId: RunId };
+    await expect
+      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 10000 })
+      .toBe('completed');
+    const team = (await f.store.stateReader.team?.(runId))!;
+    const delegator = team.members.find(({ id }) => id === 'delegator')!;
+    const child = team.members.find(({ id }) => id === 'child')!;
+    const peer = team.members.find(({ id }) => id === 'peer')!;
+    expect(await f.store.stateReader.turnResult(delegator.turnId!)).toMatchObject({
+      status: 'interrupted',
+      reason: 'limit',
+      budget: { resource: 'turns', scope: 'worker', used: 1, max: 1 },
+    });
+    expect(await f.store.stateReader.turnResult(child.turnId!)).toMatchObject({ status: 'completed' });
+    expect(await f.store.stateReader.turnResult(peer.turnId!)).toMatchObject({ status: 'completed' });
+    expect((await f.store.stateReader.run(runId)).turnsStarted).toBe(4);
+    expect(f.fixture.requests.map(({ body }) => body.model).sort()).toEqual([
+      'fast',
+      'fast',
+      'fixed',
+      'light',
+    ]);
+  } finally {
+    await f.close();
+  }
+}, 15000);
 
 it('injects host environment snapshot, updates todos via todo_write, and returns enriched session.query stats', async () => {
   const seenInstructions: string[] = [];

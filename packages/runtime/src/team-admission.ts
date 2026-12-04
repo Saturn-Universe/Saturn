@@ -1,4 +1,4 @@
-import { canonicalJson } from '@saturn-universe/core';
+import { canonicalJson, RuntimeError } from '@saturn-universe/core';
 import type {
   AgentId,
   AgentSessionId,
@@ -28,6 +28,20 @@ type Dependencies = {
     member: TeamMemberConfig,
   ) => Promise<RunConfig>;
 };
+
+export function fallbackWorkerConfig(parent: RunConfig, member: TeamMemberConfig): RunConfig {
+  if (
+    (member.providerId !== undefined && member.providerId.trim() !== parent.model.providerId) ||
+    (member.modelId !== undefined && member.modelId.trim() !== parent.model.modelId)
+  )
+    throw new RuntimeError('INVALID_TEAM_CONFIG', `Unknown worker model route for "${member.id}"`);
+  const { planner: _planner, teamHint: _hint, workerLimits: _parentLimits, ...fallback } = parent;
+  return {
+    ...fallback,
+    agentDepth: (parent.agentDepth ?? 0) + 1,
+    ...(member.limits ? { workerLimits: member.limits } : {}),
+  };
+}
 
 // Leave room for the commit envelope, stream guards and journal causation IDs.
 const admissionBatchBytes = 4 * 1024 * 1024;
@@ -79,7 +93,6 @@ async function appendWorkers(
   first?: { key: string; plan: EventIntent; payload: unknown },
 ): Promise<void> {
   const { runId, workspaceId, sessionId } = scope;
-  const { planner: _planner, teamHint: _hint, ...fallback } = parent;
   const sources = new Map<string, AgentSessionId>();
   for (const { id } of team.members) {
     const source = attached.get(id);
@@ -90,25 +103,12 @@ async function appendWorkers(
   let events: EventIntent[] = first ? [first.plan] : [];
   let bytes = first ? Buffer.byteLength(JSON.stringify(first.plan)) : 0;
   let memberIds: string[] = [];
-  const flush = async () => {
-    if (first) {
-      const receipt = await d.journal.append(first.key, events, undefined, first.payload);
-      if (!receipt.events.some(({ id }) => id === planId)) {
-        // Another driver committed the plan first. Only its persisted attachments are authoritative.
-        await resumeTeamAdmission(d, scope, await d.state.team?.(runId));
-        return false;
-      }
-      first = undefined;
-    } else {
-      await d.journal.append(`team:${runId}:admit:${planId}:${memberIds[0]}`, events, undefined, {
-        planId,
-        memberIds,
-      });
-    }
+  const batches: { events: EventIntent[]; memberIds: string[] }[] = [];
+  const sealBatch = () => {
+    batches.push({ events, memberIds });
     events = [];
     bytes = 0;
     memberIds = [];
-    return true;
   };
 
   const createdAt = d.now();
@@ -118,7 +118,7 @@ async function appendWorkers(
     const agentSessionId = d.id() as AgentSessionId;
     const frozen = d.freezeWorkerConfig
       ? await d.freezeWorkerConfig(runId, parent, team, agentSessionId, member)
-      : { ...fallback, agentDepth: (parent.agentDepth ?? 0) + 1 };
+      : fallbackWorkerConfig(parent, member);
     const { base, shared } = splitWorkerConfig(frozen);
     const sharedKey = canonicalJson(shared);
     const sharedWorkerConfigFrom = sharedKey === '{}' ? undefined : sources.get(sharedKey);
@@ -169,12 +169,29 @@ async function appendWorkers(
       events.length &&
       (bytes + workerBytes > admissionBatchBytes ||
         events.length + workerEvents.length > admissionBatchEvents)
-    ) {
-      if (!(await flush())) return;
-    }
+    )
+      sealBatch();
     events.push(...workerEvents);
     memberIds.push(member.id);
     bytes += workerBytes;
   }
-  if (events.length) await flush();
+  if (events.length) sealBatch();
+
+  // Validate and freeze the entire request before a failed member can leave a staged plan incomplete.
+  for (const batch of batches) {
+    if (first) {
+      const receipt = await d.journal.append(first.key, batch.events, undefined, first.payload);
+      if (!receipt.events.some(({ id }) => id === planId)) {
+        // Another driver committed the plan first. Only its persisted attachments are authoritative.
+        await resumeTeamAdmission(d, scope, await d.state.team?.(runId));
+        return;
+      }
+      first = undefined;
+    } else {
+      await d.journal.append(`team:${runId}:admit:${planId}:${batch.memberIds[0]}`, batch.events, undefined, {
+        planId,
+        memberIds: batch.memberIds,
+      });
+    }
+  }
 }

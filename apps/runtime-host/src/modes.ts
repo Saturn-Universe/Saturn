@@ -13,7 +13,7 @@ import type {
 import type { RawModeDefinition } from './context-extensions.js';
 import type { ProviderCatalog } from './provider-catalog.js';
 import { readConfiguredPluginGrant } from './plugin-tool-grants.js';
-import { readConfiguredRunBudget, type ModeBudgetLayers } from './run-budget.js';
+import { readConfiguredRunBudget, readConfiguredWorker, type ModeBudgetLayers } from './run-budget.js';
 import { readModeCompaction, readModeRetry, resolveRetryPolicy } from './runtime-tuning.js';
 
 export const BUILTIN_MODES: readonly ModeDefinition[] = [
@@ -305,6 +305,7 @@ function configureMode(ref: string, raw: RawModeDefinition, builtin?: Registered
       : undefined;
   const budget = { ...builtin?.budget, overrides: readConfiguredRunBudget(raw.limits) };
   const limits = { ...budget.defaults, ...budget.overrides };
+  const worker = readConfiguredWorker(raw.worker, base?.worker);
   const retry = raw.retry ? readModeRetry(raw.retry) : base?.retry;
   if (retry) resolveRetryPolicy(retry);
   const compaction = raw.compaction ? readModeCompaction(raw.compaction) : base?.compaction;
@@ -328,6 +329,7 @@ function configureMode(ref: string, raw: RawModeDefinition, builtin?: Registered
     ...(sandbox ? { sandbox } : {}),
     ...(team ? { team } : {}),
     ...(Object.keys(limits).length ? { limits } : {}),
+    ...(worker ? { worker } : {}),
     ...(retry ? { retry } : {}),
     ...(compaction ? { compaction } : {}),
   };

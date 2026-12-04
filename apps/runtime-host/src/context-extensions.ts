@@ -12,7 +12,7 @@ import {
   pluginIdSchema,
 } from './plugin-configuration.js';
 import { configuredPluginGrantFields, validConfiguredPluginGrant } from './plugin-tool-grants.js';
-import { configuredRunBudgetShape } from './run-budget.js';
+import { configuredRunBudgetShape, configuredWorkerShape } from './run-budget.js';
 import { modeCompactionSchema, modeRetrySchema } from './runtime-tuning.js';
 
 const maxFileBytes = 64 * 1024;
@@ -231,6 +231,7 @@ const modeDefinitionShape = {
   sandbox: modeSandboxSchema.optional(),
   team: modeTeamSchema.optional(),
   limits: modeLimitsSchema.optional(),
+  worker: z.strictObject(configuredWorkerShape).optional(),
   retry: modeRetrySchema.optional(),
   compaction: modeCompactionSchema.optional(),
 };

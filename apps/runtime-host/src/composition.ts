@@ -83,7 +83,7 @@ import { executionTarget, primaryRole } from './cordis/scoped-layers.js';
 import type { ContributionTarget } from './cordis/scoped-layers.js';
 import { resolveActiveMode, resolveModeToolLayers } from './modes.js';
 import { resolveDefaultReasoning, resolveRunDefaults, resolveWorkerReasoning } from './provider-catalog.js';
-import { explicitTimingLimits, hardLimits } from './run-budget.js';
+import { explicitTimingLimits, hardLimits, readConfiguredWorker } from './run-budget.js';
 import { resolveWebSearchKey } from './user-config.js';
 
 type RuntimeOptions = {
@@ -695,10 +695,32 @@ async function assembleRuntime(
     executor,
     verify: verifyConfigVersions,
     verifyTool: (definition) => registry.resolveFrozen(definition),
-    async freeze(parent, team, agentSessionId, depth) {
-      let config = parent;
-      const capabilities = resolveFrozenModel(parent).capabilities;
-      if (parent.modeRef !== activeMode.ref) {
+    async freeze(parent, team, agentSessionId, member, depth, runConfig) {
+      const modeChanged = parent.modeRef !== activeMode.ref;
+      const configured = activeMode.worker;
+      const selected = saturnModel.selectWorkerModel(
+        runConfig.model,
+        member.providerId?.trim() ?? configured?.providerId,
+        member.modelId?.trim() ?? configured?.modelId,
+      );
+      const routeChanged =
+        selected !== undefined || canonicalJson(parent.model) !== canonicalJson(runConfig.model);
+      const model = selected?.model ?? runConfig.model;
+      const resolved = selected?.resolvedModel ?? resolveFrozenModel(runConfig);
+      const { capabilities, binding } = resolved;
+      const maxTotalTokens =
+        member.limits?.maxTotalTokens ??
+        configured?.limits?.maxTotalTokens ??
+        (modeChanged ? activeMode.limits?.maxTotalTokens : undefined);
+      const maxTurns =
+        member.limits?.maxTurns ??
+        configured?.limits?.maxTurns ??
+        (modeChanged ? activeMode.limits?.maxTurns : undefined);
+      if ((maxTotalTokens ?? 0) > hardLimits.maxTotalTokens || (maxTurns ?? 0) > hardLimits.maxTurns)
+        throw new RuntimeError('INVALID_TEAM_CONFIG', `Worker "${member.id}" limits exceed hard maximum`);
+      const { workerLimits: _parentWorkerLimits, ...parentConfig } = parent;
+      let config: RunConfig = parentConfig;
+      if (modeChanged || routeChanged) {
         const parentSpawn = (parent.pluginBindings?.tools ?? parent.toolSnapshot?.definitions)?.find(
           ({ name }) => name === spawnTeamToolName,
         );
@@ -710,19 +732,24 @@ async function assembleRuntime(
           workerSoftCheckpointMs: _checkpoint,
           compaction: _compaction,
           ...base
-        } = parent;
-        const defaults = resolveRunDefaults(parent.model, catalog?.runDefaults, {
+        } = parentConfig;
+        const defaults = resolveRunDefaults(model, catalog?.runDefaults, {
           modeBudget,
           capabilities,
           modeRuntime: activeMode,
+          ...(selected?.profileReasoningEffort
+            ? { profileReasoningEffort: selected.profileReasoningEffort }
+            : {}),
           ...(parent.runtimeOverrides ? { overrides: parent.runtimeOverrides } : {}),
         });
-        const { wallTimeMs: modeWallTime, ...modeLimits } = defaults.limits;
+        const { wallTimeMs: modeWallTime, maxTurns: _modeTurns, ...modeLimits } = defaults.limits;
         const limits = {
           ...modeLimits,
+          maxTotalTokens: runConfig.limits.maxTotalTokens,
+          ...(runConfig.limits.maxTurns !== undefined ? { maxTurns: runConfig.limits.maxTurns } : {}),
           ...(parent.limits.wallTimeMs !== undefined ? { wallTimeMs: parent.limits.wallTimeMs } : {}),
         };
-        for (const key of ['maxModelAttempts', 'maxToolCalls', 'maxSteps', 'maxTotalTokens'] as const) {
+        for (const key of ['maxModelAttempts', 'maxToolCalls', 'maxSteps'] as const) {
           const parentLimit = parent.limits[key];
           if (isLimited(parentLimit))
             limits[key] = isLimited(limits[key]) ? Math.min(limits[key], parentLimit) : parentLimit;
@@ -735,15 +762,42 @@ async function assembleRuntime(
           reasoning: parent.responses.reasoning ?? null,
         };
         const modeEffort = activeMode.reasoning?.workerEffort;
+        const { reasoning: _reasoning, parallelToolCalls, metadata, ...responses } = parent.responses;
+        const workerSoftCheckpointMs = modeChanged
+          ? activeMode.team?.workerSoftCheckpointMs
+          : parent.workerSoftCheckpointMs;
+        const compaction = modeChanged ? defaults.compaction : parent.compaction;
         config = {
           ...base,
+          model,
+          providerBinding: binding,
           modeRef: activeMode.ref,
-          ...(parent.workerReasoningDefaults || modeEffort
-            ? { workerReasoningDefaults: { ...workerReasoning, ...(modeEffort ? { modeEffort } : {}) } }
+          ...(routeChanged
+            ? {
+                responses: {
+                  ...responses,
+                  ...(parallelToolCalls !== undefined && capabilities.responses?.parallelToolCallsParameter
+                    ? { parallelToolCalls: parallelToolCalls && capabilities.parallelToolCalls }
+                    : {}),
+                  ...(metadata && capabilities.responses?.metadataParameter ? { metadata } : {}),
+                },
+              }
             : {}),
-          toolSetVersion: tools.defaultVersion(capabilities),
-          teamMaxDepth: Math.min(parent.teamMaxDepth ?? 1, activeMode.team?.maxDepth ?? 1),
-          ...(!legacyTeamTools
+          ...(parent.workerReasoningDefaults || modeEffort || routeChanged
+            ? {
+                workerReasoningDefaults: {
+                  ...workerReasoning,
+                  ...(routeChanged ? { reasoning: defaults.responses.reasoning ?? null } : {}),
+                  ...(modeEffort ? { modeEffort } : {}),
+                },
+              }
+            : {}),
+          toolSetVersion:
+            modeChanged || !capabilities.tools ? tools.defaultVersion(capabilities) : parent.toolSetVersion,
+          ...(modeChanged
+            ? { teamMaxDepth: Math.min(parent.teamMaxDepth ?? 1, activeMode.team?.maxDepth ?? 1) }
+            : {}),
+          ...(modeChanged && !legacyTeamTools
             ? {
                 teamDefaultConcurrency: activeMode.team?.defaultConcurrency ?? defaultTeamConcurrency,
                 teamMaxConcurrency:
@@ -752,26 +806,45 @@ async function assembleRuntime(
                   defaultTeamConcurrency,
               }
             : {}),
-          ...(activeMode.team?.workerSoftCheckpointMs !== undefined
-            ? { workerSoftCheckpointMs: activeMode.team.workerSoftCheckpointMs }
-            : {}),
-          ...(toolLayers.permissionMode
+          ...(workerSoftCheckpointMs !== undefined ? { workerSoftCheckpointMs } : {}),
+          ...(modeChanged && toolLayers.permissionMode
             ? { policyVersion: interactiveToolPolicies[toolLayers.permissionMode] }
             : {}),
-          limits,
-          retry: parent.runtimeOverrides || activeMode.retry ? defaults.retry : parent.retry,
-          ...(defaults.compaction ? { compaction: defaults.compaction } : {}),
-          ...(await freezeContextExtensions(root, activeMode, catalog?.skills)),
+          limits: modeChanged ? limits : parent.limits,
+          retry: modeChanged && (parent.runtimeOverrides || activeMode.retry) ? defaults.retry : parent.retry,
+          ...(compaction ? { compaction } : {}),
+          ...(modeChanged
+            ? await freezeContextExtensions(root, activeMode, catalog?.skills)
+            : parent.contextExtensions
+              ? { contextExtensions: parent.contextExtensions }
+              : {}),
         };
         const { bindings } = freezeContributions(config, { role: 'worker', agentSessionId }, legacyTeamTools);
         config = {
           ...config,
           pluginBindings: {
             ...bindings,
-            ...(pluginBindings?.modelProvider ? { modelProvider: pluginBindings.modelProvider } : {}),
+            ...(routeChanged || pluginBindings?.modelProvider
+              ? {
+                  modelProvider: {
+                    profileRef: model.profileRef,
+                    providerId: binding.profileId,
+                    revision: binding.profileRevision,
+                    compatibilityKey: binding.compatibilityKey,
+                  },
+                }
+              : {}),
           },
         };
       }
+      if (maxTotalTokens !== undefined || maxTurns !== undefined)
+        config = {
+          ...config,
+          workerLimits: {
+            ...(maxTotalTokens !== undefined ? { maxTotalTokens } : {}),
+            ...(maxTurns !== undefined ? { maxTurns } : {}),
+          },
+        };
       return tools.freezeWorker(config, team, agentSessionId, capabilities, { depth });
     },
     start: async (workerInput) => {
@@ -846,6 +919,7 @@ async function assembleRuntime(
     team: TeamConfig,
     agentSessionId: AgentSessionId,
     member: TeamMemberConfig,
+    staticAdmission = false,
   ) {
     let selector = member.modeRef;
     let depth = (parent.agentDepth ?? 0) + 1;
@@ -856,19 +930,29 @@ async function assembleRuntime(
       const ancestorParent = ancestor.parent;
       ancestor = team.members.find(({ id }) => id === ancestorParent);
     }
-    const ref = selector ? resolveModeSelector(selector, availableModes)?.ref : parent.modeRef;
+    const selectedMode = resolveModeSelector(selector ?? parent.modeRef, availableModes);
+    if (!selectedMode)
+      throw new RuntimeError('INVALID_TEAM_CONFIG', `Unknown worker Mode: ${selector ?? parent.modeRef}`);
     if (
       (parent.remoteInitiated ||
-        (await store.stateReader.run(runId)).deliveries?.some(
-          (d) => 'memberId' in d.actor && d.status !== 'undelivered',
-        )) &&
-      (!ref || !resolveModeSelector(ref, availableModes)?.remoteWrite)
+        (!staticAdmission &&
+          (await store.stateReader.run(runId)).deliveries?.some(
+            (d) => 'memberId' in d.actor && d.status !== 'undelivered',
+          ))) &&
+      !selectedMode.remoteWrite
     )
       throw new RuntimeError('MODE_READ_ONLY', 'This worker Mode does not accept remote tasks');
-    if (!ref) throw new RuntimeError('INVALID_TEAM_CONFIG', `Unknown worker Mode: ${selector}`);
-    return workerRuntime(runId, agentSessionId, ref).then((runtime) =>
-      runtime.freeze(parent, team, agentSessionId, depth),
-    );
+    const runConfig =
+      staticAdmission || (parent.agentDepth ?? 0) === 0 ? parent : (await environment.load(runId)).config;
+    const runtime = await workerRuntime(runId, agentSessionId, selectedMode.ref);
+    try {
+      return await runtime.freeze(parent, team, agentSessionId, member, depth, runConfig);
+    } catch (error) {
+      await workers.release(runId, agentSessionId);
+      if (error instanceof RuntimeError && error.code === 'INVALID_TEAM_CONFIG')
+        throw new RuntimeError(error.code, `Worker "${member.id}": ${error.message}`);
+      throw error;
+    }
   }
   const loop = createRunLoop({
     ...dependencies,
@@ -1421,6 +1505,8 @@ async function assembleRuntime(
                 task: member.task.split('{{prompt}}').join(userPrompt || '(empty)'),
                 ...(member.sandbox_profile ? { sandboxProfile: member.sandbox_profile } : {}),
                 ...(member.work_subpath ? { workSubpath: member.work_subpath } : {}),
+                ...(member.mode_ref !== undefined ? { modeRef: member.mode_ref } : {}),
+                ...readConfiguredWorker(member),
               })),
             };
           }
@@ -1432,8 +1518,6 @@ async function assembleRuntime(
               team,
               activeMode.team?.maxDepth !== undefined ? { maxDepth: activeMode.team.maxDepth } : undefined,
             );
-            if (team.members.some(({ modeRef }) => modeRef !== undefined))
-              throw new RuntimeError('INVALID_TEAM_CONFIG', 'Team member modeRef is supported by spawn_team');
             if (
               activeMode.team?.asyncCoordinator &&
               activeMode.sandbox?.backend !== 'host' &&
@@ -1601,24 +1685,34 @@ async function assembleRuntime(
           };
           // Legacy receipts hash the resolved command, including its main Agent's bindings.
           const previousMain = previous?.events.find((event) => event.type === 'run.agent.attached');
-          const result = (await admission.handle(
-            commandId,
-            {
-              type: 'run.submit',
-              input: {
-                workspaceId: input.workspaceId,
-                sessionId: input.sessionId,
-                content: input.content,
-                config: previousMain
-                  ? prepareAgentConfig(withContext, 'main', previousMain.payload.membership.agentSessionId)
-                  : { ...withContext, ...(actor ? { remoteInitiated: true as const } : {}) },
-                ...(input.workingDirectoryUri ? { workingDirectoryUri: input.workingDirectoryUri } : {}),
+          let admittingRunId: RunId | undefined;
+          const result = (await admission
+            .handle(
+              commandId,
+              {
+                type: 'run.submit',
+                input: {
+                  workspaceId: input.workspaceId,
+                  sessionId: input.sessionId,
+                  content: input.content,
+                  config: previousMain
+                    ? prepareAgentConfig(withContext, 'main', previousMain.payload.membership.agentSessionId)
+                    : { ...withContext, ...(actor ? { remoteInitiated: true as const } : {}) },
+                  ...(input.workingDirectoryUri ? { workingDirectoryUri: input.workingDirectoryUri } : {}),
+                },
               },
-            },
-            previous ? undefined : identity,
-            prepareAgentConfig,
-            request.actor,
-          )) as Pick<HostCommandResults['run.submit'], 'runId' | 'turnId'>;
+              previous ? undefined : identity,
+              prepareAgentConfig,
+              request.actor,
+              (runId, parent, team, agentSessionId, member) => {
+                admittingRunId = runId;
+                return freezeWorker(runId, parent, team, agentSessionId, member, true);
+              },
+            )
+            .catch(async (error: unknown) => {
+              if (admittingRunId) await workers.release(admittingRunId);
+              throw error;
+            })) as Pick<HostCommandResults['run.submit'], 'runId' | 'turnId'>;
           if (!previous) schedule(result.runId);
           return { runId: result.runId, turnId: result.turnId };
         });

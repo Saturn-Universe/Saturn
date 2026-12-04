@@ -29,6 +29,8 @@ import type {
   PersistedResponsesHistoryPlan,
   ResponsesHistoryPlan,
   BudgetUsage,
+  ModelTokenUsage,
+  WorkerBudgetState,
   RunState,
   ModelResponse,
   AgentExecutionRole,
@@ -143,11 +145,22 @@ export function modelReasoningSummary(response: ModelResponse, streamed?: string
     .join('\n');
   return (canonical.trim() ? canonical : (streamed ?? '')).slice(0, maxModelReasoningSummaryLength);
 }
-export function settledModelTokens(state: RunState): number {
+export const emptyWorkerBudget: WorkerBudgetState = {
+  chargedUsage: { inputTokens: 0, outputTokens: 0, accuracy: 'reported' },
+  reservedTokens: 0,
+  turnsStarted: 0,
+};
+
+export function settledModelTokens(state: ModelTokenUsage): number {
   return state.chargedUsage.inputTokens + state.chargedUsage.outputTokens + (state.unknownUsageTokens ?? 0);
 }
 
-export function modelTokenBudget(state: RunState, max: number, nextReservation?: number): BudgetUsage {
+export function modelTokenBudget(
+  state: ModelTokenUsage,
+  max: number,
+  nextReservation?: number,
+  scope?: BudgetUsage['scope'],
+): BudgetUsage {
   const used = settledModelTokens(state);
   const unknownUsageTokens = state.unknownUsageTokens ?? 0;
   const required = nextReservation === undefined ? undefined : used + nextReservation;
@@ -159,9 +172,36 @@ export function modelTokenBudget(state: RunState, max: number, nextReservation?:
     resource: 'tokens',
     used,
     max,
+    ...(scope ? { scope } : {}),
     ...(required === undefined ? {} : { required }),
     ...(unknownUsageTokens > 0 ? { unknownUsageTokens, triggeredByUnknownUsage } : {}),
   };
+}
+
+export function modelTokenBudgets(run: RunState, config: RunConfig, agentSessionId: AgentSessionId) {
+  const budgets: { usage: ModelTokenUsage; max: number; scope?: BudgetUsage['scope'] }[] = [];
+  if (config.limits.maxTotalTokens > 0) budgets.push({ usage: run, max: config.limits.maxTotalTokens });
+  const workerMax = config.workerLimits?.maxTotalTokens ?? 0;
+  if (workerMax > 0)
+    budgets.push({
+      usage: run.workerBudgets?.[agentSessionId] ?? emptyWorkerBudget,
+      max: workerMax,
+      scope: 'worker',
+    });
+  return budgets;
+}
+
+export function turnStartBudget(
+  run: RunState,
+  agentSessionId: AgentSessionId,
+  max = 0,
+  workerMax = 0,
+): BudgetUsage | undefined {
+  const workerUsed = run.workerBudgets?.[agentSessionId]?.turnsStarted ?? 0;
+  if (workerMax > 0 && workerUsed >= workerMax)
+    return { resource: 'turns', scope: 'worker', used: workerUsed, max: workerMax };
+  const used = run.turnsStarted ?? 0;
+  if (max > 0 && used >= max) return { resource: 'turns', used, max };
 }
 export interface ToolBinding {
   readonly definition: ToolDefinition;
