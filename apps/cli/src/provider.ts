@@ -18,6 +18,7 @@ import {
   resolveCredentialMap,
   providerPresets,
   userConfigPath,
+  type ProviderPreset,
   type ProviderProtocol,
 } from '@saturn-universe/protocol';
 import {
@@ -39,7 +40,138 @@ import {
 } from './provider-discovery.js';
 import { customProtocols, providerWizard } from './provider-wizard.js';
 
-const addPresets = providerPresets.filter(({ id }) => id !== 'anthropic' && id !== 'google');
+export const addPresets: readonly ProviderPreset[] = providerPresets.filter(
+  ({ id }) => id !== 'anthropic' && id !== 'google',
+);
+
+export interface ProviderPresetStatus {
+  readonly preset: ProviderPreset;
+  readonly configured: boolean;
+  readonly envKey?: string;
+  readonly envValue?: string;
+}
+
+export async function inspectProviderPresets(
+  root: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<readonly ProviderPresetStatus[]> {
+  const [used, credentials] = await Promise.all([layeredProviderNames(env), resolveCredentialMap(root, env)]);
+  return addPresets.map((preset) => {
+    const envKey = preset.defaultEnvKey;
+    const envValue = envKey ? credentials.values.get(envKey) : undefined;
+    return {
+      preset,
+      configured: used.has(preset.id),
+      ...(envKey && envValue ? { envKey, envValue } : {}),
+    };
+  });
+}
+
+export async function suggestCustomProviderName(
+  baseUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ readonly suggestion: string; readonly used: ReadonlySet<string> }> {
+  const used = await layeredProviderNames(env);
+  const host = new URL(baseUrl).hostname.replace(/^\[|\]$/g, '');
+  let n = 1;
+  while (used.has(`custom-${n}`)) n++;
+  const domain =
+    host.includes('.') && !isIP(host) && !host.endsWith('.localhost') && !host.endsWith('.local')
+      ? host.replaceAll('.', '-').replace(/-+$/, '')
+      : undefined;
+  const suggestion = domain && providerIdSchema.safeParse(domain).success ? domain : `custom-${n}`;
+  return { suggestion, used };
+}
+
+export function validateProviderApiKey(
+  apiKey: string,
+  providerId: string,
+  baseUrl: string,
+): string | undefined {
+  if (!apiKey?.trim() || apiKey !== apiKey.trim() || /[\u0000-\u001f\u007f]/.test(apiKey))
+    return '请输入一行有效的 API Key。';
+  if (providerId.includes(apiKey) || baseUrl.includes(apiKey) || decodeURI(baseUrl).includes(apiKey))
+    return '请只在密钥输入框中填写 API Key。';
+  return undefined;
+}
+
+export function validateProviderModels(
+  providerId: string,
+  models: readonly string[],
+  protocol: ProviderProtocol,
+  discovered: readonly DiscoveredModel[],
+  apiKey: string,
+): string | undefined {
+  const knownModel = new Map(discovered.map((model) => [model.id, model]));
+  if (
+    !models.length ||
+    models.some(
+      (model) =>
+        !model ||
+        `${providerId}/${model}`.length > 200 ||
+        ((knownModel.get(model)?.protocol ?? protocol) === 'gemini' && !geminiModelPath(model)) ||
+        /[\u0000-\u001f\u007f-\u009f]/.test(model) ||
+        (apiKey && model.includes(apiKey)),
+    )
+  )
+    return '请指定有效的模型名称。';
+  return undefined;
+}
+
+export async function discoverProviderModels(options: {
+  readonly providerId: string;
+  readonly baseUrl: string;
+  readonly apiKey: string;
+  readonly explicitProtocol?: ProviderProtocol;
+  readonly preset?: ProviderPreset;
+  readonly signal?: AbortSignal;
+  readonly probe?: typeof probeProviderEndpoint;
+  readonly prices?: typeof enrichPrices;
+}): Promise<{
+  readonly protocol: ProviderProtocol;
+  readonly discovered: readonly DiscoveredModel[];
+  readonly candidates: readonly DiscoveredModel[];
+  readonly warning?: string;
+  readonly authFailed?: boolean;
+}> {
+  const { providerId: id, baseUrl, apiKey, explicitProtocol, preset, signal } = options;
+  const openCodeModelsUrl = baseUrl === preset?.defaultBaseUrl ? preset?.openCodeModelsUrl : undefined;
+  const preferredProtocol =
+    explicitProtocol ??
+    (preset?.id === 'custom'
+      ? 'openai-chat'
+      : baseUrl === preset?.defaultBaseUrl
+        ? preset?.defaultProtocol
+        : undefined) ??
+    inferProviderProtocol(baseUrl);
+  const probe = options.probe ?? probeProviderEndpoint;
+  const prices = options.prices ?? enrichPrices;
+  const result = await probe(baseUrl, apiKey, { preferredProtocol, ...(signal ? { signal } : {}) });
+  signal?.throwIfAborted();
+  const filtered = result.models.filter((model) => (id + '/' + model.id).length <= 200);
+  const discovered = openCodeModelsUrl
+    ? filtered
+    : signal
+      ? await prices(baseUrl, filtered, undefined, signal)
+      : await prices(baseUrl, filtered);
+  const protocol = explicitProtocol ?? result.protocol;
+  const candidates = discovered.filter(supportsTextModel);
+  return {
+    protocol,
+    discovered,
+    candidates,
+    ...(result.warning ? { warning: result.warning } : {}),
+    ...(result.authFailed ? { authFailed: true } : {}),
+  };
+}
+
+export function formatDiscoveredModelLabel(model: DiscoveredModel): string {
+  return modelChoice(model).label;
+}
+
+export function formatDiscoveredModelCost(model: DiscoveredModel): string | undefined {
+  return modelCost(model);
+}
 
 interface ProviderOptions {
   readonly prices?: typeof enrichPrices;
@@ -419,15 +551,7 @@ async function login(
   let expectedExisting: boolean | undefined;
   if (flags.name !== undefined) requestedId = flags.name;
   else if (custom && (wizard || prompt)) {
-    const used = await layeredProviderNames(env);
-    const host = new URL(baseUrl).hostname.replace(/^\[|\]$/g, '');
-    let n = 1;
-    while (used.has(`custom-${n}`)) n++;
-    const domain =
-      host.includes('.') && !isIP(host) && !host.endsWith('.localhost') && !host.endsWith('.local')
-        ? host.replaceAll('.', '-').replace(/-+$/, '')
-        : undefined;
-    const suggestion = domain && providerIdSchema.safeParse(domain).success ? domain : `custom-${n}`;
+    const { suggestion, used } = await suggestCustomProviderName(baseUrl, env);
     for (;;) {
       const name =
         (wizard
@@ -480,14 +604,13 @@ async function login(
     presetKey ??
     (reference ? (await resolveCredentialMap(root, env)).values.get(reference.slice(4)) : undefined);
   if (reference && !configuredKey) throw new AuthError('指定的环境变量没有密钥。');
-  const apiKey =
+  const rawApiKey =
     configuredKey ??
     (flags['api-key-stdin'] ? (await readText(process.stdin)).trimEnd() : flags['api-key']) ??
     (wizard ? await providerWizard.apiKey() : await prompt?.question('API Key: ', true));
-  if (!apiKey?.trim() || apiKey !== apiKey.trim() || /[\u0000-\u001f\u007f]/.test(apiKey))
-    throw new AuthError('请输入一行有效的 API Key。', 'USAGE');
-  if (id.includes(apiKey) || baseUrl.includes(apiKey) || decodeURI(baseUrl).includes(apiKey))
-    throw new AuthError('请只在密钥输入框中填写 API Key。', 'USAGE');
+  const apiKeyError = validateProviderApiKey(rawApiKey ?? '', id, baseUrl);
+  if (apiKeyError || !rawApiKey) throw new AuthError(apiKeyError ?? '请输入一行有效的 API Key。', 'USAGE');
+  const apiKey = rawApiKey;
 
   const preferredProtocol =
     explicitProtocol ??

@@ -31,6 +31,7 @@ export interface ProviderDiscovery {
   readonly confidence: 'detected' | 'inferred' | 'unknown';
   readonly models: readonly DiscoveredModel[];
   readonly warning?: string;
+  readonly authFailed?: boolean;
 }
 
 type ModelListProtocol = 'openai' | 'anthropic' | 'gemini';
@@ -284,8 +285,9 @@ export async function probeProviderEndpoint(
         redirect: 'error',
       });
       if (!response.ok) {
+        const authFailed = response.status === 401 || response.status === 403;
         await response.body?.cancel();
-        return unavailable;
+        return authFailed ? { ...unavailable, authFailed: true } : unavailable;
       }
       const models = openCodeModels(await response.json(), preset?.openCodeModelsUrl, apiKey);
       return models ? { protocol: fallback, confidence: 'detected', models } : unavailable;
@@ -299,6 +301,7 @@ export async function probeProviderEndpoint(
     gemini: { 'x-goog-api-key': apiKey },
   };
   const formats = new Set<ModelListProtocol>([modelListProtocol(fallback), 'openai', 'anthropic', 'gemini']);
+  let sawAuthError = false;
   for (const format of formats) {
     if (signal.aborted) break;
     const suffix = format === 'gemini' ? '/models?pageSize=1000' : '/models';
@@ -310,6 +313,7 @@ export async function probeProviderEndpoint(
         redirect: 'error',
       });
       if (!response.ok) {
+        if (response.status === 401 || response.status === 403) sawAuthError = true;
         await response.body?.cancel();
         continue;
       }
@@ -322,5 +326,5 @@ export async function probeProviderEndpoint(
     const openaiFallback = fallback === 'openai-chat' ? fallback : 'openai-responses';
     return { protocol: openaiFallback, confidence: 'inferred', models };
   }
-  return unavailable;
+  return sawAuthError ? { ...unavailable, authFailed: true } : unavailable;
 }

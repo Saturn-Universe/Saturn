@@ -46,6 +46,14 @@ import { formatDuration, spinnerFrameMs } from './duration.js';
 import { copySelection, selectRows } from './terminal-selection.js';
 import type { SelectionRow } from './terminal-selection.js';
 import { formatTokenCompact } from './usage.js';
+import {
+  createProviderWizardSession,
+  renderProviderWizardOverlay,
+  type ProviderWizardController,
+  type ProviderWizardDeps,
+  type ProviderWizardResult,
+  type ProviderWizardView,
+} from './tui-provider-wizard.js';
 
 export type HostPhase = 'connecting' | 'ready' | 'attached' | 'error';
 
@@ -243,6 +251,7 @@ export interface OrbitalViewModel extends SlashCommandContext {
   readonly approvalPrompt?: PendingApprovalView | undefined;
   readonly choicePicker?: ChoicePicker | undefined;
   readonly secretPrompt?: { readonly label: string; readonly maskLength: number } | undefined;
+  readonly providerWizard?: ProviderWizardView | undefined;
   readonly statusHint?: string | undefined;
   readonly updateNotice?: string | undefined;
   readonly pendingSatellite?: string | undefined;
@@ -338,6 +347,7 @@ export interface OrbitalTui {
   promptApproval(pending: PendingApprovalView, signal?: AbortSignal): Promise<'y' | 'n' | 'd' | null>;
   promptChoice(prompt: ChoicePrompt): Promise<string | null>;
   promptSecret(label: string): Promise<string | null>;
+  openProviderWizard(deps: ProviderWizardDeps): Promise<ProviderWizardResult>;
   promptResumeSession?(items: readonly ResumeSessionChoice[]): Promise<string | null>;
   onDetach(fn: () => void): void;
   onInterrupt?(fn: () => void): void;
@@ -1798,7 +1808,7 @@ function renderFrame(
   const p = createTerminalPainter(terminalColorEnabled(model.color));
 
   const wide = safeCols >= 100 && model.showSidebar;
-  const modal = model.secretPrompt || model.choicePicker;
+  const modal = model.providerWizard || model.secretPrompt || model.choicePicker;
   const choiceRows = model.choicePicker ? Math.min(5, model.choicePicker.options.length + 3) : 0;
   const maxDockLines = safeRows - (modal ? Math.max(3, choiceRows) : 1);
   const dock = renderInputDock(model, safeCols, maxDockLines, p, wide);
@@ -1818,10 +1828,14 @@ function renderFrame(
     : undefined;
   const overlays: string[] = [];
   const choices =
-    model.choicePicker && !model.secretPrompt
+    model.choicePicker && !model.secretPrompt && !model.providerWizard
       ? renderChoiceOverlay(model.choicePicker, leftWidth, p, bodyHeight)
       : undefined;
-  if (model.secretPrompt) {
+  if (model.providerWizard) {
+    overlays.push(
+      ...renderProviderWizardOverlay(model.providerWizard, leftWidth, bodyHeight, model.spinnerFrame ?? 0, p),
+    );
+  } else if (model.secretPrompt) {
     overlays.push(...renderSecretOverlay(model.secretPrompt, leftWidth, p));
   } else if (choices) {
     overlays.push(...choices.lines);
@@ -1942,6 +1956,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   let secretPrompt:
     | { readonly label: string; value: string; readonly resolve: (value: string | null) => void }
     | undefined;
+  let providerWizard: ProviderWizardController | undefined;
   let sideQuestion: SideQuestion | undefined;
   let sideRequest: AbortController | undefined;
   let statusHint: string | undefined;
@@ -2012,6 +2027,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
             },
           }
         : {}),
+      ...(providerWizard ? { providerWizard: providerWizard.view() } : {}),
       ...(sideQuestion ? { sideQuestion } : {}),
       ...(statusHint ? { statusHint } : {}),
     };
@@ -2253,7 +2269,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       else keyboardInput.write(text);
     },
     ({ x, y, direction }) => {
-      if (sideQuestion || choicePicker || secretPrompt) return;
+      if (sideQuestion || choicePicker || secretPrompt || providerWizard) return;
       if (viewport && x >= 1 && x <= viewport.columns && y >= 1 && y <= viewport.rows) {
         scrollBy(-direction * 3);
         if (selection?.target === 'feed' && selection.dragging && lastFrame) {
@@ -2291,7 +2307,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         }
         return;
       }
-      if (sideQuestion || approvalPrompt || secretPrompt || isPaletteVisible()) return;
+      if (sideQuestion || approvalPrompt || secretPrompt || providerWizard || isPaletteVisible()) return;
       if (kind === 'down') {
         clearDragScroll();
         const latest = lastFrame?.latestTarget;
@@ -2395,6 +2411,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         approvalPrompt ||
         choicePicker ||
         secretPrompt ||
+        providerWizard ||
         isPaletteVisible()
       )
         return;
@@ -2442,6 +2459,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         telemetry.hostPhase === 'connecting' ||
         telemetry.activeRun ||
         Boolean(telemetry.thinking) ||
+        Boolean(providerWizard?.isAnimating()) ||
         Boolean(sideQuestion && sideQuestion.result === undefined));
     if (shouldAnimate && !spinTimer) {
       spinTimer = setInterval(() => {
@@ -2616,7 +2634,8 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       if (key.name === 'paste-end') {
         const content = paste;
         paste = undefined;
-        if (secretPrompt) appendSecret(content);
+        if (providerWizard) providerWizard.handlePaste(content);
+        else if (secretPrompt) appendSecret(content);
         else if (!approvalPrompt && !sideQuestion && !choicePicker) insertText(terminalText(content));
       } else if (str) paste += str;
       return;
@@ -2628,6 +2647,11 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       disarmCtrlC();
     }
     statusHint = undefined;
+
+    if (providerWizard) {
+      providerWizard.handleKey(str, key);
+      return;
+    }
 
     if (secretPrompt) {
       if (key.name === 'escape' || (key.ctrl && key.name === 'c')) {
@@ -3030,7 +3054,8 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   }
 
   function promptChoice(prompt: ChoicePrompt): Promise<string | null> {
-    if (left || choiceWaiter || secretPrompt || !prompt.options.length) return Promise.resolve(null);
+    if (left || choiceWaiter || secretPrompt || providerWizard || !prompt.options.length)
+      return Promise.resolve(null);
     clearDragScroll();
     selection = undefined;
     choicePicker = {
@@ -3128,6 +3153,11 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         resolve(null);
       }
       settleChoice(null);
+      if (providerWizard) {
+        const active = providerWizard;
+        providerWizard = undefined;
+        active.cancel();
+      }
       settleSecret(null);
     },
 
@@ -3235,11 +3265,36 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     promptChoice,
 
     promptSecret(label) {
-      if (left || choiceWaiter || secretPrompt) return Promise.resolve(null);
+      if (left || choiceWaiter || secretPrompt || providerWizard) return Promise.resolve(null);
       clearDragScroll();
       selection = undefined;
       return new Promise((resolve) => {
         secretPrompt = { label, value: '', resolve };
+        renderNow();
+      });
+    },
+
+    openProviderWizard(deps) {
+      if (left || choiceWaiter || secretPrompt || providerWizard) return Promise.resolve({ saved: false });
+      clearDragScroll();
+      selection = undefined;
+      return new Promise((resolve) => {
+        const controller = createProviderWizardSession(
+          deps,
+          () => {
+            if (providerWizard !== controller) return;
+            syncSpinner();
+            queueRender();
+          },
+          (result) => {
+            if (providerWizard === controller) providerWizard = undefined;
+            syncSpinner();
+            queueRender();
+            resolve(result);
+          },
+        );
+        providerWizard = controller;
+        syncSpinner();
         renderNow();
       });
     },
