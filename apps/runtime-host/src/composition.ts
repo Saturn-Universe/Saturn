@@ -107,10 +107,15 @@ export async function composeRuntime(
   options: RuntimeOptions = {},
   diagnosticDestination?: Parameters<typeof createHostLogger>[1],
 ) {
+  const configStarted = performance.now();
   const hostConfiguration = await loadHostConfiguration(root, options.configFile);
   const { activeMode, availableModes } = resolveActiveMode(hostConfiguration.catalog, options.mode);
   const secrets: string[] = [];
   const logger = createHostLogger(secrets, diagnosticDestination);
+  logger.info(
+    { mode: activeMode.ref, modeConfigMs: Math.round(performance.now() - configStarted) },
+    'Mode configuration resolved',
+  );
   const processManager = createProcessManager({
     directory: path.join(root, '.saturn', 'processes'),
     async getRunDeadline(runId) {
@@ -232,7 +237,16 @@ async function assembleRuntime(
     ),
   );
   for (const secret of secrets) if (!shared.secrets.includes(secret)) shared.secrets.push(secret);
+  const importStarted = performance.now();
   const externalPlugins = plugins ?? (await loadModePlugins(activeMode, hostConfiguration, logger));
+  logger.info(
+    {
+      mode: activeMode.ref,
+      count: externalPlugins.length,
+      pluginImportMs: Math.round(performance.now() - importStarted),
+    },
+    'Mode plugins imported',
+  );
   const pluginStatuses = new Map<string, Readonly<Record<string, JsonValue>>>();
   const skillService = await createSkillRegistryService(root, activeMode, catalog, {
     packageRoot: hostConfiguration.modePackageDirectories.get(activeMode.ref),
@@ -1234,6 +1248,7 @@ async function assembleRuntime(
         workspaceTools: toolLayers.workspaceTools,
         ...(saturnSandbox ? { sandbox: saturnSandbox.status() } : {}),
         ...(boardUrl ? { boardUrl } : {}),
+        boardPending: [...pluginStatuses.values()].some((entry) => entry.boardPending === true),
         activeMode: {
           ref: activeMode.ref,
           ...(activeMode.remoteWrite ? { remoteWrite: true } : {}),

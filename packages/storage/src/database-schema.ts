@@ -1,5 +1,5 @@
 import { RuntimeError } from '@saturn-universe/core';
-import type { Database } from './driver.js';
+import type { Database, ReadDatabase } from './driver.js';
 import { storeEventPayload } from './event-payload.js';
 import { unpackStoredJson } from './stored-json.js';
 import { canonicalDigest } from './integrity.js';
@@ -85,6 +85,20 @@ const schemaLedger = (
   sql: version === 1 ? sql.replace(/^PRAGMA .*;\n/gm, '') : sql,
 }));
 
+function appliedSchemaVersion(database: ReadDatabase): number {
+  const rows = database.prepare('SELECT version,checksum FROM schema_migrations ORDER BY version').all();
+  return rows.every((row, index) => {
+    const expected = schemaLedger[index];
+    return expected && row.version === expected.version && row.checksum === expected.checksum;
+  })
+    ? rows.length
+    : 0;
+}
+
+export function hasCurrentDatabaseSchema(database: ReadDatabase): boolean {
+  return appliedSchemaVersion(database) === schemaLedger.length;
+}
+
 // The caller holds a write transaction through schema initialization and lease acquisition.
 export function initializeDatabaseSchema(database: Database, populateCausalIndex: () => void) {
   let appliedCount = 0;
@@ -92,19 +106,11 @@ export function initializeDatabaseSchema(database: Database, populateCausalIndex
     database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_migrations'").get(),
   );
   if (initialized) {
-    const applied = database.prepare('SELECT version,checksum FROM schema_migrations ORDER BY version').all();
-    if (
-      applied.length < 2 ||
-      applied.length > schemaLedger.length ||
-      schemaLedger.slice(0, applied.length).some(({ version, checksum }, index) => {
-        const record = applied[index]!;
-        return record.version !== version || record.checksum !== checksum;
-      })
-    ) {
+    appliedCount = appliedSchemaVersion(database);
+    if (appliedCount < 2) {
       throw new RuntimeError('MIGRATION_REQUIRED', 'unsupported schema version or checksum');
     }
-    if (applied.length === schemaLedger.length) return false;
-    appliedCount = applied.length;
+    if (appliedCount === schemaLedger.length) return false;
   } else if (database.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get())
     throw new RuntimeError('MIGRATION_REQUIRED', 'database has no Saturn schema ledger');
 

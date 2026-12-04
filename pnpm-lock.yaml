@@ -244,6 +244,9 @@ importers:
       '@saturn-universe/runtime-host':
         specifier: workspace:*
         version: link:../runtime-host
+      '@saturn-universe/storage':
+        specifier: workspace:*
+        version: link:../../packages/storage
       better-sqlite3:
         specifier: 13.0.3
         version: 13.0.3

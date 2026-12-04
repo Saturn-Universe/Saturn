@@ -66,6 +66,7 @@ export type PaletteState =
       readonly hasSpace: boolean;
       readonly items: readonly (Pick<SlashCommandHint, 'command' | 'summary'> & {
         readonly takesArgs: boolean;
+        readonly submitWithoutArgs?: boolean;
         readonly currentBadge: string | undefined;
       })[];
     }
@@ -190,10 +191,11 @@ export function resolvePaletteState(
     kind: 'commands',
     token: cmdToken,
     hasSpace,
-    items: matches.map(({ command, summary, takesArgs, currentValue }) => ({
+    items: matches.map(({ command, summary, takesArgs, submitWithoutArgs, currentValue }) => ({
       command,
       summary,
       takesArgs: takesArgs ?? false,
+      ...(submitWithoutArgs ? { submitWithoutArgs } : {}),
       currentBadge: currentValue?.(ctx),
     })),
   };
@@ -214,6 +216,8 @@ export function resolvePaletteAction(
   if (state.kind === 'commands') {
     const selected = state.hasSpace ? undefined : state.items[selectedIndex];
     if (!selected) return undefined;
+    if (key === 'enter' && selected.submitWithoutArgs && selected.command === state.token.toLowerCase())
+      return { kind: 'submit', text: selected.command };
     if (selected.takesArgs) return { kind: 'edit', text: `${selected.command} ` };
     return { kind: key === 'tab' ? 'edit' : 'submit', text: selected.command };
   }

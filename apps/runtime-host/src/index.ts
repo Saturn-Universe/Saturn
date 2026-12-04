@@ -75,7 +75,9 @@ async function main(): Promise<void> {
       throw new RuntimeError('WORKSPACE_MISMATCH', 'database belongs to another root');
     const runtime = await composeRuntime(store, root, args, diagnostics.destination);
     closeRuntime = runtime.close;
+    const recoveryStarted = performance.now();
     await runtime.recover();
+    const recoveryMs = Math.round(performance.now() - recoveryStarted);
     let latestCursor = await store.head();
     const unsubscribeCursor = store.subscribe((cursor) => {
       latestCursor = cursor;
@@ -185,6 +187,7 @@ async function main(): Promise<void> {
       });
       await grantGatewayAccess(address, gateway ? args.gatewayIdentity : undefined);
     }
+    const ipcStarted = performance.now();
     try {
       await listen(endpoint, false);
       await listen(resolveHostEndpoint(root, { gateway: true }).endpoint, true);
@@ -196,7 +199,13 @@ async function main(): Promise<void> {
     }
     // Composition awaits external module imports and Cordis startup before IPC opens.
     startupLogger.info(
-      { storageMs, ...store.startupTimings, hostReadyMs: Math.round(performance.now() - startup) },
+      {
+        storageMs,
+        ...store.startupTimings,
+        recoveryMs,
+        ipcMs: Math.round(performance.now() - ipcStarted),
+        hostReadyMs: Math.round(performance.now() - startup),
+      },
       'Host ready',
     );
     process.stdout.write(
