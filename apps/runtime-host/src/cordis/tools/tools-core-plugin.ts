@@ -520,7 +520,9 @@ function createToolsService(
         )
         .map((entry) => [entry.name, entry]),
     );
-    const spawnVersion = legacyTeamTools ? '3' : registry.isActive(spawnTeamToolName, '6') ? '6' : '5';
+    const spawnVersion = legacyTeamTools
+      ? '3'
+      : (['7', '6', '5'].find((version) => registry.isActive(spawnTeamToolName, version)) ?? '5');
     if (
       (!legacyTeamTools || runConfig.teamDefaultConcurrency !== undefined) &&
       (runConfig.toolSetVersion === '4' ||

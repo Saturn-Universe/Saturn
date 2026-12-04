@@ -1,7 +1,7 @@
 import {
   BudgetError,
-  isLimited,
   modelTokenBudget,
+  modelTokenBudgets,
   RuntimeError,
   settledModelTokens,
   waitForOperation,
@@ -432,16 +432,20 @@ export function createContextComposer(
     const { binding, capabilities } = await d.describe.describe(input.config.model);
     if (input.config.providerBinding && d.hash(input.config.providerBinding) !== d.hash(binding))
       throw new RuntimeError('INVALID_CONFIG', 'Frozen Run Provider binding is unavailable');
-    const used = settledModelTokens(state.runState);
-    const tokenLimited = !side && isLimited(input.config.limits.maxTotalTokens);
-    const remaining = tokenLimited
-      ? input.config.limits.maxTotalTokens - used - state.runState.reservedTokens
-      : Infinity;
+    const tokenBudget = side
+      ? undefined
+      : modelTokenBudgets(state.runState, input.config, input.agentSessionId)
+          .map((budget) => ({
+            ...budget,
+            remaining: budget.max - settledModelTokens(budget.usage) - budget.usage.reservedTokens,
+          }))
+          .sort((a, b) => a.remaining - b.remaining)[0];
+    const remaining = tokenBudget?.remaining ?? Infinity;
     const desiredOutputTokens = side ? 512 : (d.desiredOutputTokens ?? capabilities.maxOutputTokens);
     const safetyMargin = d.safetyMargin ?? 64;
     const output = outputReserve(capabilities, desiredOutputTokens, safetyMargin);
     if (
-      tokenLimited &&
+      tokenBudget &&
       remaining <= output &&
       output > 0 &&
       capabilities.contextWindow > output + safetyMargin
@@ -489,7 +493,7 @@ export function createContextComposer(
         )
         .catch((error: unknown) => {
           if (error instanceof ContinuationBudgetError) {
-            if (tokenLimited && error.requiredTokens <= windowInputTokens)
+            if (tokenBudget && error.requiredTokens <= windowInputTokens)
               throw runTokenError(error.requiredTokens);
             throw new ContinuationBudgetError(error.requiredTokens, windowInputTokens);
           }
@@ -499,7 +503,7 @@ export function createContextComposer(
       if (result.status === 'over_budget') {
         const trimmed = trimOptionalContext(prompt, background);
         if (!trimmed) {
-          if (tokenLimited && result.requiredTokens <= windowInputTokens)
+          if (tokenBudget && result.requiredTokens <= windowInputTokens)
             throw runTokenError(result.requiredTokens);
           throw new BudgetError('CONTEXT_BUDGET_EXCEEDED', {
             resource: 'context',
@@ -533,13 +537,10 @@ export function createContextComposer(
     }
 
     function runTokenError(inputTokens: number, outputTokens = budget.outputTokens) {
+      const { usage, max, scope } = tokenBudget!;
       return new BudgetError(
         'RUN_BUDGET_EXCEEDED',
-        modelTokenBudget(
-          state.runState,
-          input.config.limits.maxTotalTokens,
-          state.runState.reservedTokens + inputTokens + outputTokens,
-        ),
+        modelTokenBudget(usage, max, usage.reservedTokens + inputTokens + outputTokens, scope),
       );
     }
   }

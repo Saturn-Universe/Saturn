@@ -7,6 +7,7 @@ import {
   maxModelReasoningSummaryLength,
   modelReasoningSummary,
   modelTokenBudget,
+  modelTokenBudgets,
   reportDiagnostic,
   resolveSubagentMaxModelAttempts,
   resolveSubagentWallTimeMs,
@@ -14,6 +15,7 @@ import {
   RuntimeError,
   shouldTriggerCompaction,
   slimModelRequest,
+  turnStartBudget,
   validateStartedRun,
   waitForOperation,
 } from '@saturn-universe/core';
@@ -23,6 +25,7 @@ import type {
   ExecutionEnvironment,
   AgentExecutionScope,
   RunConfig,
+  RunState,
   LoggerPort,
   AgentInput,
   AgentResult,
@@ -217,10 +220,23 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     const hooks = d.hooks?.(config, env);
     const startedRun = validateStartedRun(entry, config.limits);
     let turn = await d.state.turn(input.turnId);
-    if (turn.status === 'queued' && (await d.state.run(input.runId)).status === 'running') {
-      await d.journal.append(`turn:${input.turnId}:start`, [
-        d.journal.event('turn.started', route, { turnId: input.turnId, startedAt: d.clock.now() }),
-      ]);
+    const beforeStart = turn.status === 'queued' ? await d.state.run(input.runId) : undefined;
+    if (beforeStart?.status === 'running') {
+      const checkTurnBudget = (run: RunState) =>
+        turnStartBudget(run, input.agentSessionId, config.limits.maxTurns, config.workerLimits?.maxTurns);
+      const exhausted = checkTurnBudget(beforeStart);
+      if (exhausted) return interrupt(input, 'limit', exhausted);
+      try {
+        await d.journal.append(`turn:${input.turnId}:start`, [
+          d.journal.event('turn.started', route, { turnId: input.turnId, startedAt: d.clock.now() }),
+        ]);
+      } catch (error) {
+        if (error instanceof RuntimeError && error.code === 'RUN_BUDGET_EXCEEDED') {
+          const budget = checkTurnBudget(await d.state.run(input.runId));
+          if (budget) return interrupt(input, 'limit', budget);
+        }
+        throw error;
+      }
       turn = await d.state.turn(input.turnId);
     }
     if (d.liveAgents)
@@ -331,6 +347,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         }
       }
       const subagentMaxAttempts = isSubagentTurn ? resolveSubagentMaxModelAttempts(config.limits) : 0;
+      const tokenBudgets = modelTokenBudgets(state, config, input.agentSessionId);
       const counters: BudgetUsage[] = [
         ...(isLimited(config.limits.maxModelAttempts)
           ? [
@@ -347,9 +364,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         ...(isLimited(config.limits.maxSteps)
           ? [{ resource: 'steps' as const, used: state.stepsStarted, max: config.limits.maxSteps }]
           : []),
-        ...(isLimited(config.limits.maxTotalTokens)
-          ? [modelTokenBudget(state, config.limits.maxTotalTokens)]
-          : []),
+        ...tokenBudgets.map(({ usage, max, scope }) => modelTokenBudget(usage, max, undefined, scope)),
       ];
       const exhausted = counters.find(({ used, max }) => used >= max);
       if (exhausted) return interrupt(input, 'limit', exhausted);
@@ -373,14 +388,12 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         return interrupt(input, 'timeout', elapsedBudget(limitWallTimeMs, deadlineAt));
       const request = planned;
       lastWireRequest = request;
-      if (isLimited(config.limits.maxTotalTokens)) {
-        const budget = modelTokenBudget(
-          state,
-          config.limits.maxTotalTokens,
-          request.budget.reservedTotalTokens,
-        );
-        if (budget.required! > budget.max) return interrupt(input, 'limit', budget);
-      }
+      const requestBudget = tokenBudgets
+        .map(({ usage, max, scope }) =>
+          modelTokenBudget(usage, max, request.budget.reservedTotalTokens, scope),
+        )
+        .find(({ required, max }) => required! > max);
+      if (requestBudget) return interrupt(input, 'limit', requestBudget);
       try {
         if (steering.pending.size) continue;
         const result = await runModelAttempt(
@@ -906,11 +919,16 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       if (signal.aborted) return interrupt(input, 'cancelled', undefined, signal);
       if (error instanceof RuntimeError && error.code === 'PLUGIN_VERSION_UNAVAILABLE') throw error;
       if (error instanceof RuntimeError && error.code === 'RUN_BUDGET_EXCEEDED') {
-        if (config.team && (reservedTokens || (await d.state.run(input.runId)).reservedTokens)) {
+        const budget = error instanceof BudgetError ? error.budget : undefined;
+        if (
+          budget?.scope !== 'worker' &&
+          config.team &&
+          (reservedTokens || (await d.state.run(input.runId)).reservedTokens)
+        ) {
           await waitForBudget(signal);
           return;
         }
-        return interrupt(input, 'limit', error instanceof BudgetError ? error.budget : undefined);
+        return interrupt(input, 'limit', budget);
       }
       reportDiagnostic(d.logger, error, d.id(), 'CONTEXT_FAILED', {
         runId: input.runId,
@@ -973,9 +991,18 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           (isLimited(config.limits.maxSteps) && current.stepsStarted >= config.limits.maxSteps)
         )
           return interrupt(input, 'limit');
-        if (isLimited(config.limits.maxTotalTokens)) {
-          const budget = modelTokenBudget(current, config.limits.maxTotalTokens);
+        for (const { usage, max, scope } of modelTokenBudgets(current, config, input.agentSessionId)) {
+          const budget = modelTokenBudget(usage, max, undefined, scope);
           if (budget.used >= budget.max) return interrupt(input, 'limit', budget);
+          if (
+            scope === 'worker' &&
+            budget.used + usage.reservedTokens + request.budget.reservedTotalTokens > max
+          )
+            return interrupt(
+              input,
+              'limit',
+              modelTokenBudget(usage, max, usage.reservedTokens + request.budget.reservedTotalTokens, scope),
+            );
         }
         // Another member reserved or charged tokens after this request was composed.
         // Rebuild against current usage or let the competing reservation settle first.

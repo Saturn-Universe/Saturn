@@ -112,6 +112,28 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
     return { model, resolvedModel, profileReasoningEffort: selected?.defaultReasoningEffort };
   }
 
+  function selectWorkerModel(fallback: ModelRef, providerId?: string, modelId?: string) {
+    const provider = providerId ?? fallback.providerId;
+    if (provider === fallback.providerId && (modelId === undefined || modelId === fallback.modelId)) return;
+    const profiles = catalog?.profiles.filter((profile) => profile.providerId === provider) ?? [];
+    const matching = profiles.filter((profile) => profile.modelId === (modelId ?? fallback.modelId));
+    const selected =
+      matching.find(({ name }) => name === catalog?.defaultProfile) ??
+      (matching.length === 1 ? matching[0] : undefined) ??
+      (modelId === undefined
+        ? (profiles.find(({ name }) => name === catalog?.defaultProfile) ??
+          (profiles.length === 1 ? profiles[0] : undefined))
+        : undefined);
+    if (selected) return selectRunModel({ model: profileModel(selected) });
+    const ambiguous = matching.length > 1 || (modelId === undefined && profiles.length > 1);
+    throw new RuntimeError(
+      'INVALID_TEAM_CONFIG',
+      ambiguous
+        ? `Ambiguous worker model route for provider "${provider}". Select an unambiguous provider and model.`
+        : `Unknown worker model route: ${provider}${modelId === undefined ? '' : `/${modelId}`}`,
+    );
+  }
+
   function resolveFrozenModel(config: RunConfig) {
     const model = config.model;
     const expected = config.pluginBindings?.modelProvider;
@@ -219,6 +241,7 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
     },
     requireActive,
     selectRunModel,
+    selectWorkerModel,
     resolveFrozenModel,
     verifyCheckpointCredential(config: RunConfig) {
       requireCredential(resolveFrozenModel(config).profile.apiKeyRef);
