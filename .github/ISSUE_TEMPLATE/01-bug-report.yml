@@ -1,0 +1,45 @@
+name: Bug report
+description: Report unexpected behavior in Saturn.
+type: Bug
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Saturn version
+      description: Run `saturn --version`, or provide the commit SHA if you built from source.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: List the steps in order, including the command you ran and any relevant Mode or Provider.
+    validations:
+      required: true
+      min_length: 15
+  - type: textarea
+    id: actual-behavior
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Operating system and Node.js version
+      placeholder: Windows 11, Node.js 26.13.1
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Share the relevant excerpt and remove API keys, tokens, and other private values.
+      render: text

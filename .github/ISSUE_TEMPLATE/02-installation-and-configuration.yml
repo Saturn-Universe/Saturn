@@ -1,0 +1,38 @@
+name: Installation and configuration
+description: Get help when installing Saturn or setting it up to run.
+labels: [setup]
+body:
+  - type: input
+    id: environment
+    attributes:
+      label: Operating system and Node.js version
+      description: Include the Node.js version if Node.js is installed.
+      placeholder: Ubuntu 24.04, Node.js 26.13.1
+    validations:
+      required: true
+  - type: input
+    id: install-method
+    attributes:
+      label: Installation method
+      placeholder: npm, install script, or source build
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Saturn version
+      description: Run `saturn --version` if Saturn is installed.
+  - type: textarea
+    id: failure
+    attributes:
+      label: Failing command and error
+      description: Include the command you ran and the exact error or unexpected output. Remove private values.
+    validations:
+      required: true
+      min_length: 10
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Relevant output from saturn doctor
+      description: Fill this in if Saturn can run. Remove API keys, tokens, and other private values.
+      render: text

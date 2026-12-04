@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Ask a usage question
+    url: https://github.com/Saturn-Universe/Saturn/discussions/categories/q-a
+    about: Get help using Saturn in Discussions Q&A.
+  - name: Report a security vulnerability privately
+    url: https://github.com/Saturn-Universe/Saturn/blob/main/SECURITY.md#reporting-a-vulnerability
+    about: Follow the maintainer email instructions in the security policy to report a vulnerability privately.
