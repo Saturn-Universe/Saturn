@@ -158,6 +158,21 @@ export function createBuiltinAgentToolsPlugin(
               priority: 0,
             }))
           : []),
+        ...(resolveWorkerModeRef
+          ? [
+              {
+                binding: createSpawnTeamTool({
+                  includeSandboxProfile: true,
+                  includeWorkSubpath: true,
+                  includeWorkerExecution: true,
+                  resolveModeRef: resolveWorkerModeRef,
+                  ...(resolveCaller ? { resolveCaller } : {}),
+                }),
+                versions: [],
+                priority: 0,
+              },
+            ]
+          : []),
         {
           binding: createTodoWriteTool(),
           versions: [...sets.defaultVersions, dataReviewToolSet],

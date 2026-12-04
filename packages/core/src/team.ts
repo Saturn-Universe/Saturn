@@ -121,6 +121,23 @@ export function validateTeamConfig(
     if (member.workSubpath !== undefined) {
       validateWorkSubpath(member.workSubpath as string);
     }
+    for (const key of ['providerId', 'modelId'] as const) {
+      const value = member[key];
+      if (value !== undefined && (typeof value !== 'string' || !value.trim() || value.length > 200))
+        invalid(`invalid ${key} for team member ${member.id}`);
+    }
+    if (member.limits !== undefined) {
+      if (!isRecord(member.limits)) invalid(`invalid limits for team member ${member.id}`);
+      for (const [key, value] of Object.entries(member.limits)) {
+        if (
+          !['maxTotalTokens', 'maxTurns'].includes(key) ||
+          typeof value !== 'number' ||
+          !Number.isSafeInteger(value) ||
+          value < 0
+        )
+          invalid(`invalid limit ${key} for team member ${member.id}`);
+      }
+    }
     if (member.id === teamRootId || member.id === effectiveRoot || parents.has(member.id))
       invalid(`duplicate team member ${member.id}`);
     parents.set(member.id, member.parent);

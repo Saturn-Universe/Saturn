@@ -237,6 +237,17 @@ export interface ModeTeamConfig {
 
 export type ModeLimitsConfig = Partial<RuntimeLimits>;
 
+export type WorkerLimits = {
+  readonly maxTotalTokens?: number;
+  readonly maxTurns?: number;
+};
+
+export interface WorkerExecutionConfig {
+  readonly providerId?: string;
+  readonly modelId?: string;
+  readonly limits?: WorkerLimits;
+}
+
 export interface ModeDefinition {
   readonly remoteWrite?: boolean;
   readonly ref: string;
@@ -250,6 +261,7 @@ export interface ModeDefinition {
   readonly sandbox?: SandboxConfig;
   readonly team?: ModeTeamConfig;
   readonly limits?: ModeLimitsConfig;
+  readonly worker?: WorkerExecutionConfig;
   readonly retry?: Partial<RetryPolicy>;
   readonly compaction?: AutoCompactionOptions;
 }
@@ -285,6 +297,7 @@ export interface RunConfig {
   };
   readonly model: ModelRef;
   readonly providerBinding?: ProviderBinding;
+  readonly workerLimits?: WorkerLimits;
   readonly toolSnapshot?: ToolSnapshot;
   readonly pluginBindings?: RunPluginBindings;
   readonly policyVersion: string;
@@ -461,7 +474,7 @@ export interface TeamConfig {
   readonly concurrency?: number;
   readonly rootId?: string;
 }
-export interface TeamMemberConfig {
+export interface TeamMemberConfig extends WorkerExecutionConfig {
   readonly id: string;
   readonly parent: string;
   readonly task: string;
@@ -533,6 +546,7 @@ export interface RuntimeLimits {
   readonly maxToolCalls: number;
   readonly maxSteps: number;
   readonly maxTotalTokens: number;
+  readonly maxTurns?: number;
   readonly subagentMaxModelAttempts?: number;
   readonly wallTimeMs?: number;
   readonly subagentWallTimeMs?: number;
@@ -971,6 +985,7 @@ export interface BudgetUsage {
     | 'toolCalls'
     | 'steps'
     | 'tokens'
+    | 'turns'
     | 'context'
     | 'timeMs'
     | 'modelOutput';
@@ -979,6 +994,7 @@ export interface BudgetUsage {
   readonly required?: number;
   readonly unknownUsageTokens?: number;
   readonly triggeredByUnknownUsage?: boolean;
+  readonly scope?: 'worker';
 }
 export interface RuntimeFailure {
   readonly code: string;
@@ -2032,7 +2048,17 @@ export type Delivery = {
   readonly position: EventPosition;
 };
 
-export interface RunState {
+export interface ModelTokenUsage {
+  readonly chargedUsage: Usage;
+  readonly reservedTokens: number;
+  readonly unknownUsageTokens?: number;
+}
+
+export interface WorkerBudgetState extends ModelTokenUsage {
+  readonly turnsStarted: number;
+}
+
+export interface RunState extends ModelTokenUsage {
   readonly deliveries?: readonly Delivery[];
   readonly runId: RunId;
   readonly status: RunStatus;
@@ -2047,10 +2073,9 @@ export interface RunState {
   readonly modelAttempts: number;
   readonly toolCallsStarted: number;
   readonly stepsStarted: number;
-  readonly chargedUsage: Usage;
-  readonly reservedTokens: number;
   readonly unknownUsageRequests?: number;
-  readonly unknownUsageTokens?: number;
+  readonly turnsStarted?: number;
+  readonly workerBudgets?: Readonly<Record<string, WorkerBudgetState>>;
   readonly deadlineAt?: ISODateTime;
 }
 interface RunPluginBlock {
@@ -2183,6 +2208,7 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
       | 'pluginBindings'
       | 'checkpoint'
       | 'workerReasoningDefaults'
+      | 'workerLimits'
       | 'limits'
       | 'retry'
       | 'runtimeOverrides'

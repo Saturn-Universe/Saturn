@@ -35,6 +35,7 @@ export interface CreateSpawnTeamToolOptions {
   readonly legacyLimits?: boolean;
   readonly includeSandboxProfile?: boolean;
   readonly includeWorkSubpath?: boolean;
+  readonly includeWorkerExecution?: boolean;
   readonly resolveCaller?: (ctx: ToolContext) => Promise<SpawnTeamCallerContext>;
   readonly resolveModeRef?: (selector: string) => string | undefined;
 }
@@ -49,6 +50,9 @@ interface SpawnTeamInput {
     readonly sandboxProfile?: 'default' | 'readonly' | 'build';
     readonly workSubpath?: string;
     readonly modeRef?: string;
+    readonly providerId?: string;
+    readonly modelId?: string;
+    readonly limits?: TeamConfig['members'][number]['limits'];
   }[];
 }
 
@@ -57,10 +61,11 @@ const MAIN_PARENT_ALIASES = new Set(['coordinator', 'root', 'self']);
 export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolBinding {
   const includeSandboxProfile = options?.includeSandboxProfile === true;
   const includeWorkSubpath = options?.includeWorkSubpath === true;
+  const includeWorkerExecution = options?.includeWorkerExecution === true;
   const resolveModeRef = options?.resolveModeRef;
   const extended = includeSandboxProfile || includeWorkSubpath;
   const legacyLimits = options?.legacyLimits === true;
-  const version = resolveModeRef ? 6 : extended ? 5 : 4;
+  const version = includeWorkerExecution ? 7 : resolveModeRef ? 6 : extended ? 5 : 4;
   return {
     definition: {
       name: spawnTeamToolName,
@@ -103,6 +108,31 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
                   : {}),
                 ...(includeSandboxProfile
                   ? { sandboxProfile: { type: 'string', enum: ['default', 'readonly', 'build'] } }
+                  : {}),
+                ...(includeWorkerExecution
+                  ? {
+                      providerId: {
+                        type: 'string',
+                        minLength: 1,
+                        maxLength: 200,
+                        description: 'Optional configured provider ID.',
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                        maxLength: 200,
+                        description: 'Optional configured model ID.',
+                      },
+                      limits: {
+                        type: 'object',
+                        properties: {
+                          maxTotalTokens: { type: 'integer', minimum: 0 },
+                          maxTurns: { type: 'integer', minimum: 0 },
+                        },
+                        additionalProperties: false,
+                        description: 'Optional limits for this worker. Use 0 to inherit the Run cap.',
+                      },
+                    }
                   : {}),
                 ...(includeWorkSubpath
                   ? {
@@ -184,6 +214,11 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
             ...(member.sandboxProfile !== undefined ? { sandboxProfile: member.sandboxProfile } : {}),
             ...(member.workSubpath !== undefined ? { workSubpath: member.workSubpath } : {}),
             ...(modeRef !== undefined ? { modeRef } : {}),
+            ...(includeWorkerExecution && member.providerId !== undefined
+              ? { providerId: member.providerId }
+              : {}),
+            ...(includeWorkerExecution && member.modelId !== undefined ? { modelId: member.modelId } : {}),
+            ...(includeWorkerExecution && member.limits !== undefined ? { limits: member.limits } : {}),
           });
         }
         if (caller.depth === 0 && caller.maxActiveDepth1 !== undefined) {

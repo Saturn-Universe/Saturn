@@ -277,7 +277,19 @@ task = "Review this request: {{prompt}}"
 - `worker_soft_checkpoint_ms` is the elapsed interval after which a worker gets a reminder to checkpoint its progress. Use `0` to disable the reminder. Existing top-level `worker_soft_checkpoint_ms` settings remain supported. The nested field takes precedence.
 - A Run with an explicit `config.team` or `teamPreset` uses that selection. Otherwise, `default_preset` selects a named entry in `team_presets` and expands `{{prompt}}` with the submitted text. An unknown Mode default is reported when a submission needs it.
 
-Each member of `spawn_team` may set `modeRef` to a short name such as `beta` or a versioned reference such as `beta@1`. The Host validates every explicit selector before accepting the dispatch. A member that omits `modeRef` inherits its parent's Mode. A worker using a different Mode gets that Mode's prompts, tools, plugins, and budgets within the parent Run's limits. Saturn retains the worker's Cordis scope while the worker is active and releases its reference when it finishes, fails, or is stopped, including on Run cancellation. Sessions and other workers using that scope keep their own references.
+Team members can set `modeRef` to a short name such as `beta` or a versioned reference such as `beta@1`. Use `mode_ref` in a TOML team preset. The Host validates explicit selectors at admission. A member that omits `modeRef` inherits its parent's Mode. A worker using a different Mode gets that Mode's prompts, tools, plugins, and budgets within the Run's limits. Saturn retains the worker's Cordis scope while the worker is active and releases its reference when it finishes, fails, or is stopped, including on Run cancellation. Sessions and other workers using that scope keep their own references.
+
+```toml
+[modes."code-audit@1".worker]
+provider_id = "local"
+model_id = "small"
+max_total_tokens = 12000
+max_turns = 2
+```
+
+Each `config.team` or `spawn_team` member can set `providerId`, `modelId`, and `limits` with `maxTotalTokens` and `maxTurns`. A TOML preset member uses the same field names as the `worker` table above. Member values override the worker's Mode field by field. With no route override, the worker uses the Run's configured Provider and model. A model-only selection stays with the effective Provider. A Provider-only selection uses the Run's model when available, otherwise the Provider's configured default or its only model. An unknown or ambiguous route returns an admission error.
+
+Saturn freezes each worker's route, Provider binding, and limits at admission. It restores them and the worker's recorded usage when the Host restarts. Worker limits apply independently. Set an individual limit to `0` to remove that worker cap. Run-wide limits such as `max_total_tokens` and `max_turns` still apply across all members.
 
 When async coordination uses a per-run-and-worker container sandbox, the coordinator snapshots the session’s assets directory. Each depth-one worker supplies its own `workSubpath`, which a depth-two worker can inherit.
 

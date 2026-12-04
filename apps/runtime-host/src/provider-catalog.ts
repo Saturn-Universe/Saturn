@@ -34,7 +34,9 @@ import { modeDefinitionsSchema, skillDefinitionsSchema } from './context-extensi
 import { configurationTable } from './plugin-configuration.js';
 import {
   configuredRunBudgetShape,
+  configuredWorkerShape,
   hardLimits,
+  readConfiguredWorker,
   resolveRunBudget,
   type ModeBudgetLayers,
 } from './run-budget.js';
@@ -93,6 +95,8 @@ const teamPresetSchema = z.strictObject({
         task: z.string().trim().min(1),
         sandbox_profile: z.enum(['default', 'readonly', 'build']).optional(),
         work_subpath: z.string().trim().min(1).max(512).optional(),
+        mode_ref: id.optional(),
+        ...configuredWorkerShape,
       }),
     )
     .min(1)
@@ -199,6 +203,8 @@ export function parseProviderCatalog(value: unknown): ProviderCatalog {
         task: m.task,
         ...(m.sandbox_profile ? { sandboxProfile: m.sandbox_profile } : {}),
         ...(m.work_subpath ? { workSubpath: validateWorkSubpath(m.work_subpath) } : {}),
+        ...(m.mode_ref !== undefined ? { modeRef: m.mode_ref } : {}),
+        ...readConfiguredWorker(m),
       })),
     });
   }

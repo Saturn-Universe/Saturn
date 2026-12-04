@@ -10,6 +10,7 @@ import type {
   AgentSessionId,
   RunConfig,
   TeamConfig,
+  TeamMemberConfig,
   ToolDefinition,
   EventId,
   HostCommand,
@@ -37,7 +38,9 @@ export interface WorkerModeRuntime {
     parent: RunConfig,
     team: TeamConfig,
     agentSessionId: AgentSessionId,
+    member: TeamMemberConfig,
     depth: number,
+    runConfig: RunConfig,
   ) => Promise<RunConfig>;
   readonly verify: (config: RunConfig) => Promise<void>;
   readonly verifyTool: (definition: ToolDefinition) => Promise<unknown>;

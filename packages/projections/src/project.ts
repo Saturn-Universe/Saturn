@@ -1,20 +1,25 @@
 import {
   acceptsModelResponse,
+  BudgetError,
   canonicalJson,
+  emptyWorkerBudget,
   contextExtensionRefPattern,
   earlierDeadline,
   isLimited,
   isTerminalRunEventType,
   isTerminalRunStatus,
+  modelTokenBudget,
   ownerAllowsRoute,
   resolveSubagentWallTimeMs,
   settledModelTokens,
+  turnStartBudget,
   streamKey,
   RuntimeError,
   transitionRun,
 } from '@saturn-universe/core';
 import type {
   Run,
+  AgentSessionId,
   Turn,
   RuntimeEvent,
   RunState,
@@ -24,6 +29,7 @@ import type {
   EventPosition,
   Hash,
   Usage,
+  WorkerBudgetState,
 } from '@saturn-universe/core';
 import { initialSurface, reduceSurface, type SurfaceState } from './surface.js';
 import {
@@ -599,6 +605,20 @@ function applyEvent(s: ProjectionState, e: RuntimeEvent, hash: Hash): void {
   s.through = e.position;
 }
 
+function updateWorkerBudget(
+  run: RunState,
+  id: AgentSessionId,
+  update: (budget: WorkerBudgetState) => WorkerBudgetState,
+): RunState {
+  return {
+    ...run,
+    workerBudgets: {
+      ...run.workerBudgets,
+      [id]: update(run.workerBudgets?.[id] ?? emptyWorkerBudget),
+    },
+  };
+}
+
 function reduceWorkspaceEvent(
   s: ProjectionState,
   e: Extract<RuntimeEvent, { type: 'workspace.created' | 'workspace.archived' }>,
@@ -1031,6 +1051,21 @@ function reduceTurnEvent(
       let deadlineAt = t.deadlineAt;
       if (e.type === 'turn.started') {
         const membership = s.memberships[`${t.runId}:${t.agentSessionId}`];
+        const main = s.indexes.mainMembershipByRun[t.runId];
+        const runConfig = s.memberships[`${t.runId}:${main}`]!.config;
+        const turnBudget = turnStartBudget(
+          r!,
+          t.agentSessionId,
+          runConfig.limits.maxTurns,
+          membership?.config.workerLimits?.maxTurns,
+        );
+        if (turnBudget) throw new BudgetError('RUN_BUDGET_EXCEEDED', turnBudget);
+        if (isLimited(runConfig.limits.maxTurns)) r = { ...r!, turnsStarted: (r!.turnsStarted ?? 0) + 1 };
+        if (isLimited(membership?.config.workerLimits?.maxTurns))
+          r = updateWorkerBudget(r!, t.agentSessionId, (budget) => ({
+            ...budget,
+            turnsStarted: budget.turnsStarted + 1,
+          }));
         if (membership?.role === 'worker') {
           const subagentWall = resolveSubagentWallTimeMs(membership.config.limits);
           if (isLimited(subagentWall)) {
@@ -1210,6 +1245,12 @@ function reduceModelEvent(
         modelAttempts: r!.modelAttempts + 1,
         reservedTokens: r!.reservedTokens + request.budget.reservedTotalTokens,
       };
+      const member = s.memberships[`${request.runId}:${request.agentSessionId}`];
+      if (isLimited(member?.config.workerLimits?.maxTotalTokens))
+        r = updateWorkerBudget(r, request.agentSessionId, (budget) => ({
+          ...budget,
+          reservedTokens: budget.reservedTokens + request.budget.reservedTotalTokens,
+        }));
       break;
     }
     case 'model.responded':
@@ -1290,22 +1331,30 @@ function reduceModelEvent(
         reservedTokens: r!.reservedTokens - fact.request.budget.reservedTotalTokens,
         chargedUsage: usage ? sumUsage(r!.chargedUsage, usage) : r!.chargedUsage,
       };
+      const estimated = fact.legacyEstimatedUsage;
+      const unknownTokens = estimated
+        ? estimated.inputTokens + estimated.outputTokens
+        : fact.request.budget.reservedTotalTokens;
+      const member = s.memberships[`${r.runId}:${fact.request.agentSessionId}`];
+      if (isLimited(member?.config.workerLimits?.maxTotalTokens))
+        r = updateWorkerBudget(r, fact.request.agentSessionId, (budget) => ({
+          ...budget,
+          reservedTokens: budget.reservedTokens - fact.request.budget.reservedTotalTokens,
+          ...(usage
+            ? { chargedUsage: sumUsage(budget.chargedUsage, usage) }
+            : { unknownUsageTokens: (budget.unknownUsageTokens ?? 0) + unknownTokens }),
+        }));
       if (!usage) {
         const main = s.indexes.mainMembershipByRun[r.runId];
         const strict = [main, fact.request.agentSessionId].some((agent) =>
           isLimited(s.memberships[`${r!.runId}:${agent}`]?.config.limits.maxTotalTokens ?? 0),
         );
-        const estimated = fact.legacyEstimatedUsage;
         r = {
           ...r,
           unknownUsageRequests: (r.unknownUsageRequests ?? 0) + 1,
           ...(strict
             ? {
-                unknownUsageTokens:
-                  (r.unknownUsageTokens ?? 0) +
-                  (estimated
-                    ? estimated.inputTokens + estimated.outputTokens
-                    : fact.request.budget.reservedTotalTokens),
+                unknownUsageTokens: (r.unknownUsageTokens ?? 0) + unknownTokens,
               }
             : {}),
         };
@@ -1853,6 +1902,15 @@ function checkLimits(s: ProjectionState, runId: string, r: RunState, e: RuntimeE
           : undefined;
   const turnDeadlineAt = turnId ? s.turns[turnId]?.deadlineAt : undefined;
   const branch = e.type === 'model.requested' && s.memberships[`${runId}:${e.scope.agentSessionId}`];
+  if (e.type === 'model.requested' && branch) {
+    const max = branch.config.workerLimits?.maxTotalTokens;
+    const worker = r.workerBudgets?.[e.scope.agentSessionId];
+    if (worker && isLimited(max) && worker.reservedTokens + settledModelTokens(worker) > max)
+      throw new BudgetError(
+        'RUN_BUDGET_EXCEEDED',
+        modelTokenBudget(worker, max, worker.reservedTokens, 'worker'),
+      );
+  }
   if (
     branch &&
     branch.searchBranchId !== undefined &&
