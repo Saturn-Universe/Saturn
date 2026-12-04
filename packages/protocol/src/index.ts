@@ -432,6 +432,17 @@ const commandSchema = z.discriminatedUnion('type', [
       reason: z.string(),
     }),
   }),
+  z.strictObject({
+    type: z.literal('operator.respond'),
+    runId: brandedId<'run'>(),
+    requestId: brandedId<'approval'>(),
+    response: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('text'), text: z.string().trim().min(1).max(8192) }),
+      z.strictObject({ kind: z.literal('choice'), optionId: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/) }),
+      z.strictObject({ kind: z.literal('external_complete') }),
+      z.strictObject({ kind: z.literal('cancel') }),
+    ]),
+  }),
   z.strictObject({ type: z.literal('tool.reconcile'), toolCallId: brandedId<'tool-call'>(), decision }),
 ]);
 export type HostCommandInput = z.input<typeof commandSchema>;
@@ -527,7 +538,7 @@ const collaboratorWrites = [
   'board.action',
   'session.btw',
 ] as const;
-const leadWrites = ['tool.approval.resolve', 'run.cancel', 'run.resume'] as const;
+const leadWrites = ['tool.approval.resolve', 'operator.respond', 'run.cancel', 'run.resume'] as const;
 export const gatewayWriteTypes = [...collaboratorWrites, ...leadWrites] as const;
 const gatewayWrites = new Set<string>(gatewayWriteTypes);
 const leadOnly = new Set<string>(leadWrites);

@@ -225,6 +225,29 @@ it('renders no-argument configuration, MCP, skill, and sandbox status directly',
   ]);
 });
 
+it.each([
+  ['done', { kind: 'external_complete' }],
+  ['cancel', { kind: 'cancel' }],
+  ['choice high', { kind: 'choice', optionId: 'high' }],
+  ['text use test inputs', { kind: 'text', text: 'use test inputs' }],
+])('sends /respond %s for the current run and resumes following it', async (action, response) => {
+  const runId = 'operator-run';
+  const requestId = 'operator-request';
+  const state = { ...createState(), lastRunId: runId, runCursors: new Map([[runId, '19']]) };
+  const { hooks } = createHooks();
+  const request = vi.mocked(client.request);
+  request.mockResolvedValueOnce({
+    requestId,
+    ok: true,
+    result: { runId, requestId, cursor: '21', outcome: 'resolved' },
+  });
+  await expect(handleSlashCommand(`/respond ${requestId} ${action}`, state, hooks)).resolves.toBe('continue');
+  expect(request.mock.calls.map(([, sent]) => sent)).toEqual([
+    { type: 'operator.respond', runId, requestId, response },
+  ]);
+  expect(hooks.followRun).toHaveBeenCalledExactlyOnceWith(runId, '19');
+});
+
 describe('selecting an approval within the current run', () => {
   const runId = 'run-approval';
   const pending = [

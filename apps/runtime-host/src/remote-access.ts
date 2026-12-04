@@ -13,6 +13,7 @@ async function agentOwner(store: SqliteStore, id: AgentSessionId) {
 
 export async function authorizeMemberScope(store: SqliteStore, request: HostProtocolRequest) {
   const { actor, memberScope, command } = request;
+  if (command.type === 'operator.respond' && actor && actor.role !== 'lead') forbidden();
   if (
     command.type === 'board.action' &&
     (!actor || actor.role === 'observer' || (command.action.kind !== 'planner_hint' && actor.role !== 'lead'))

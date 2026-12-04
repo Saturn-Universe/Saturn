@@ -562,13 +562,20 @@ function renderDockStatus(model: OrbitalViewModel, cols: number, p: Painter, hid
     lines.push(fitCell(p.cyan(`Board: ${terminalText(model.boardUrl)}`), cols));
   }
   if (model.pauseReason && !model.activeRun && !model.approvalPrompt) {
-    lines.push(fitCell(p.yellow(`已暂停 · ${model.pauseReason}`), cols));
+    lines.push(
+      fitCell(
+        p.yellow(`已暂停 · ${model.pauseReason === 'operator' ? '等待人工回应' : model.pauseReason}`),
+        cols,
+      ),
+    );
     const commands =
-      model.pauseReason === 'approval'
-        ? ['/approve', '/deny']
-        : model.pauseReason === 'PLUGIN_VERSION_UNAVAILABLE'
-          ? ['/cancel']
-          : ['/resume', '/reconcile'];
+      model.pauseReason === 'operator'
+        ? ['/respond']
+        : model.pauseReason === 'approval'
+          ? ['/approve', '/deny']
+          : model.pauseReason === 'PLUGIN_VERSION_UNAVAILABLE'
+            ? ['/cancel']
+            : ['/resume', '/reconcile'];
     let actions = '';
     for (const command of commands) {
       const next = actions ? `${actions} ${command}` : command;

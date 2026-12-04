@@ -597,6 +597,10 @@ export function renderProgressEvent(event: RenderProgressEvent): string | undefi
     }
     case 'tool.approval.resolved':
       return `${event.approved ? green('[Approval]') : red('[Approval]')} ${event.approved ? 'approved' : 'denied'}`;
+    case 'operator.requested':
+      return `${yellow(`[Operator${actor}]`)} awaiting response · ${event.approval?.approvalId ?? ''}`;
+    case 'operator.resolved':
+      return `${event.approved ? green('[Operator]') : red('[Operator]')} ${event.approved ? 'responded' : 'cancelled'}`;
     case 'message.assistant.added': {
       const text = renderAssistantText(event.text ?? '');
       if (!text.trim()) return undefined;
