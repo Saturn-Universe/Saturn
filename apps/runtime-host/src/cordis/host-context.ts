@@ -45,6 +45,7 @@ type PluginHostServices = Pick<
   | 'onWorkerLifecycle'
 > & {
   queryToolExecutions?: (runId: RunId, query: ToolExecutionQuery) => Promise<SettledToolExecutionPage>;
+  wakeCoordinator?: (pluginId: string, runId: import('@saturn-universe/core').RunId) => Promise<boolean>;
   defineSandboxJob?: (
     pluginId: string,
     ...args: Parameters<NonNullable<SaturnPluginRegistrarV1['defineSandboxJob']>>

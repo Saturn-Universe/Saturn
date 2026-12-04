@@ -10,6 +10,7 @@ import {
   validateTeamConfig,
   maxTeamDepth,
   isAsyncCoordinatorConfig,
+  waitForOperation,
 } from '@saturn-universe/core';
 import type {
   HostCommand,
@@ -25,6 +26,8 @@ import type {
   RuntimeStateReader,
   ExecutionEnvironmentReader,
   RunCompletionContext,
+  RuntimeHooks,
+  RunCompletionGuardDecision,
   RunCompletionDecisionKind,
   RunCompletionPolicy,
   ToolExecutionReader,
@@ -92,6 +95,7 @@ export function createRunLoop(
     ) => Promise<RunConfig>;
     verifyPluginVersions?: (runId: RunId) => Promise<void>;
     completionPolicy?: RunCompletionPolicy;
+    completionGuard?: (config: RunConfig, agentSessionId: AgentSessionId) => RuntimeHooks['guardCompletion'];
     createCheckpoint?: (input: AgentInput, prior?: RunCheckpoint) => Promise<RunCheckpoint | undefined>;
     onWorkerStart?: (input: {
       readonly runId: RunId;
@@ -116,6 +120,7 @@ export function createRunLoop(
   checkPluginVersions(runId: RunId): Promise<void>;
   resumeAutomatically(runId: RunId, commandId: CommandId): Promise<boolean>;
   wakeTeam(runId: RunId): Promise<void> | undefined;
+  wakeCoordinator(runId: RunId): boolean;
   steer(commandId: CommandId, command: Extract<HostCommand, { type: 'run.steer' }>): Promise<void>;
   steerMember(caller: MemberToolCaller, memberId: string, message: string): Promise<TeamMemberActionResult>;
   stopMember(caller: MemberToolCaller, memberId: string, reason: string): Promise<TeamMemberActionResult>;
@@ -125,6 +130,7 @@ export function createRunLoop(
 } {
   const handler = createCommandHandler(d);
   const teamWakes = new Map<RunId, TeamWake>();
+  const completionWakes = new Map<RunId, AbortController>();
   const pendingCoordinatorSteers = new Map<
     RunId,
     Map<CommandId, { readonly commandId: CommandId; readonly content: string }>
@@ -635,7 +641,7 @@ export function createRunLoop(
         ...(surface ? { surface } : {}),
         ...(teamState?.plan ? { plan: teamState.plan } : {}),
       };
-      const rawDecision =
+      let rawDecision =
         priorSearch?.trigger === 'stagnation' || priorSearch?.trigger === 'consecutive_failures'
           ? {
               kind: 'branch' as const,
@@ -644,6 +650,44 @@ export function createRunLoop(
               reason: 'Continue the recorded search.',
             }
           : await completionPolicy.decide(current, stepResult, completionContext);
+      if (
+        current.status === 'running' &&
+        stepResult.status === 'completed' &&
+        (rawDecision === 'complete' || (typeof rawDecision !== 'string' && rawDecision.kind === 'complete'))
+      ) {
+        const guard = d.completionGuard?.(env.config, route.agentSessionId);
+        if (guard) {
+          const result = await waitForCompletionGuard(guard, completionContext, current, signal);
+          current = await d.state.run(runId);
+          if (isTerminalRunStatus(current.status)) return;
+          if (result.kind === 'cancel' || current.status === 'cancelling' || signal.aborted) {
+            decision = 'cancel';
+            finalResult = stepResult;
+            break;
+          }
+          if (
+            result.kind === 'timeout' ||
+            (result.kind === 'continue' && continuationTurnsUsed >= maxContinuationTurns)
+          ) {
+            decision = 'fail';
+            finalResult = {
+              status: 'failed',
+              turnId: currentTurn.id,
+              usage: current.chargedUsage,
+              error:
+                result.kind === 'timeout'
+                  ? {
+                      code: 'TIMEOUT',
+                      message: 'Run deadline reached while waiting for completion guard',
+                      retryable: false,
+                    }
+                  : { code: 'COMPLETION_GUARD_LIMIT', message: result.reason, retryable: false },
+            };
+            break;
+          }
+          if (result.kind === 'continue') rawDecision = result;
+        }
+      }
       if (typeof rawDecision === 'string') {
         decision = rawDecision;
         finalResult = stepResult;
@@ -835,6 +879,73 @@ export function createRunLoop(
       ]);
     }
   }
+  async function waitForCompletionGuard(
+    guard: NonNullable<RuntimeHooks['guardCompletion']>,
+    context: RunCompletionContext,
+    initial: Awaited<ReturnType<RuntimeStateReader['run']>>,
+    signal: AbortSignal,
+  ): Promise<RunCompletionGuardDecision | { kind: 'timeout' } | { kind: 'cancel' }> {
+    const { runId, agentSessionId, turnId } = context;
+    const { route } = await d.environment.load(runId);
+    const scope = { kind: 'run' as const, workspaceId: route.workspaceId, sessionId: route.sessionId, runId };
+    let state = initial;
+    while (!signal.aborted && state.status === 'running') {
+      const remaining = state.deadlineAt ? Date.parse(state.deadlineAt) - Date.parse(d.now()) : Infinity;
+      if (remaining <= 0) return { kind: 'timeout' };
+      const wake = new AbortController();
+      completionWakes.set(runId, wake);
+      const deadline = Number.isFinite(remaining)
+        ? AbortSignal.timeout(Math.min(remaining, 2_147_483_647))
+        : undefined;
+      const life = deadline ? AbortSignal.any([signal, deadline]) : signal;
+      const check = AbortSignal.any([
+        life,
+        AbortSignal.timeout(Math.min(context.config.limits.toolTimeoutMs, 5_000)),
+      ]);
+      try {
+        let verdict: RunCompletionGuardDecision;
+        try {
+          verdict = await waitForOperation(check, () =>
+            guard({ runId, agentSessionId, turnId, signal: check }),
+          );
+          const valid =
+            verdict?.kind === 'allow' ||
+            (typeof verdict?.reason === 'string' &&
+              verdict.reason.trim() &&
+              verdict.reason.length <= 4096 &&
+              (verdict.kind === 'wait' ||
+                (verdict.kind === 'continue' &&
+                  typeof verdict.input === 'string' &&
+                  verdict.input.trim() &&
+                  verdict.input.length <= 32768)));
+          if (!valid) {
+            throw new RuntimeError('INVALID_COMPLETION_GUARD', 'Invalid completion guard decision');
+          }
+        } catch {
+          verdict = {
+            kind: 'wait',
+            reason: check.aborted ? 'Completion guard timed out' : 'Completion guard failed',
+          };
+        }
+        if (!life.aborted) {
+          const reason = verdict.kind === 'wait' ? verdict.reason : undefined;
+          if (state.completionGuardReason !== reason)
+            await d.journal.append(`run:${runId}:completion-guard:${state.lastRunSeq}`, [
+              d.journal.event('run.completion_guard', scope, { reason: reason ?? null }),
+            ]);
+          if (verdict.kind !== 'wait') return verdict;
+        }
+        const wait = AbortSignal.any([life, wake.signal]);
+        await waitForOperation(wait, () => new Promise<never>(() => {})).catch(() => {});
+      } catch (error) {
+        if (!signal.aborted && (await d.state.run(runId)).status === 'running') throw error;
+      } finally {
+        completionWakes.delete(runId);
+      }
+      state = await d.state.run(runId);
+    }
+    return { kind: 'cancel' };
+  }
   async function requestCancel(
     runId: RunId,
     commandId: CommandId,
@@ -976,6 +1087,18 @@ export function createRunLoop(
       const checked = new Promise<void>((resolve) => wake.waiters.add(resolve));
       wake.target.dispatchEvent(new Event('wake'));
       return checked;
+    },
+    wakeCoordinator(runId) {
+      if (stopping || active.get(runId)?.controller.signal.aborted) return false;
+      const completion = completionWakes.get(runId);
+      if (completion) {
+        completion.abort();
+        return true;
+      }
+      const team = teamWakes.get(runId);
+      if (!team) return false;
+      team.target.dispatchEvent(new Event('wake'));
+      return true;
     },
     async drain() {
       await Promise.all([...cancellations, ...[...active.values()].map((item) => item.work)]);

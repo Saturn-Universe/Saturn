@@ -724,6 +724,7 @@ export type RunEventType =
   | 'run.search.branch.evaluated'
   | 'run.search.converged'
   | 'run.plugin.availability'
+  | 'run.completion_guard'
   | RunTransition;
 export type ScopeFor<K> = K extends WorkspaceEventType
   ? WorkspaceScope
@@ -869,6 +870,7 @@ export interface EventDataMap {
   'run.paused': { readonly reason: PauseReason; readonly blockedTurnId: TurnId };
   'run.resumed': { readonly reason: 'approval' | 'reconciled' | 'user' | 'recovery' };
   'run.plugin.availability': { readonly block: PluginVersionBlock | null };
+  'run.completion_guard': { readonly reason: string | null };
   'run.cancel_requested': { readonly reason: string };
   'run.completed': { readonly resultMessageId: MessageId; readonly usage: Usage };
   'run.failed': { readonly error: RuntimeFailure; readonly usage: Usage };
@@ -1745,6 +1747,9 @@ export type ModelRequestPatch = Pick<ResponsesRequestOptions, 'metadata'>;
 type HookResult<T> = T | void | Promise<T | void>;
 
 export interface RuntimeHooks {
+  guardCompletion?(
+    input: RunCompletionGuardInput,
+  ): RunCompletionGuardDecision | Promise<RunCompletionGuardDecision>;
   /** Return a patch to the provider metadata. The request snapshot is isolated. */
   beforeModelRequest?(request: ModelRequest): HookResult<ModelRequestPatch>;
   /** The decision may only tighten the effective permission. */
@@ -2024,6 +2029,7 @@ export interface RunState {
   readonly status: RunStatus;
   readonly pauseReason?: PauseReason;
   readonly pluginBlock?: PluginVersionBlock;
+  readonly completionGuardReason?: string;
   readonly lastRunSeq: number;
   readonly throughPosition: EventPosition;
   readonly activeTurnIds: readonly TurnId[];
@@ -2073,6 +2079,16 @@ export type ModelAttemptState = { readonly request: PersistedModelRequest; reado
     }
 );
 export type RunCompletionDecisionKind = 'complete' | 'continue' | 'pause' | 'fail' | 'cancel' | 'branch';
+export interface RunCompletionGuardInput {
+  readonly runId: RunId;
+  readonly agentSessionId: AgentSessionId;
+  readonly turnId: TurnId;
+  readonly signal: AbortSignal;
+}
+export type RunCompletionGuardDecision =
+  | { readonly kind: 'allow' }
+  | { readonly kind: 'wait'; readonly reason: string }
+  | { readonly kind: 'continue'; readonly reason: string; readonly input: string };
 export type RunCompletionDecision =
   | { readonly kind: 'complete' | 'pause' | 'fail' | 'cancel'; readonly reason?: string }
   | { readonly kind: 'continue'; readonly reason: string; readonly input: string }
@@ -2342,6 +2358,7 @@ export interface SessionExportPage {
 type RunEventPage = Pick<RunStopDetails, 'pluginBlock'> & {
   readonly runId: string;
   readonly status: string;
+  readonly completionGuardReason?: string | undefined;
   readonly events: readonly { readonly type: string; readonly position: EventPosition }[];
 };
 

@@ -457,6 +457,12 @@ function applyEvent(s: ProjectionState, e: RuntimeEvent, hash: Hash): void {
       r = { ...rest, ...(e.payload.block ? { pluginBlock: e.payload.block } : {}) };
       break;
     }
+    case 'run.completion_guard': {
+      if (!r || r.status !== 'running') invalid('run cannot change completion guard state');
+      const { completionGuardReason: _, ...rest } = r;
+      r = { ...rest, ...(e.payload.reason === null ? {} : { completionGuardReason: e.payload.reason }) };
+      break;
+    }
     case 'run.delivery.accepted': {
       const { key, agentSessionId, memberId } = e.payload;
       const member = s.teams[e.scope.runId]?.members.find((m) => m.agentSessionId === agentSessionId);
@@ -866,12 +872,13 @@ function reduceRunEvent(
       )
         invalid('terminal usage mismatch');
       const status = transitionRun(r.status, e.type);
-      const { pauseReason: _, pluginBlock, ...rest } = r;
+      const { pauseReason: _, pluginBlock, completionGuardReason, ...rest } = r;
       r = {
         ...rest,
         status,
         ...(e.type === 'run.paused' ? { pauseReason: e.payload.reason } : {}),
         ...(pluginBlock && status !== 'cancelling' && !isTerminalRunStatus(status) ? { pluginBlock } : {}),
+        ...(completionGuardReason && status === 'running' ? { completionGuardReason } : {}),
       };
       if (e.type === 'run.started') {
         const mainAgentSessionId = s.indexes.mainMembershipByRun[id];
