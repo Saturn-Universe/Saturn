@@ -50,7 +50,7 @@ import type {
   TurnId,
 } from '@saturn-universe/core';
 import type { ProjectionState } from '@saturn-universe/projections';
-import type { Database, Row } from './driver.js';
+import type { Database, ReadDatabase, Row } from './driver.js';
 
 export function readRecoverableRuns(db: Database, generation: number): readonly RunId[] {
   const statuses = terminalRunStatuses.map(() => '?').join(', ');
@@ -961,8 +961,8 @@ function extractFirstMessageText(payloadJson: string): string | undefined {
 }
 
 export function readSessionList(
-  db: Database,
-  state: ProjectionState,
+  db: ReadDatabase,
+  state: ProjectionState | undefined,
   generation: number,
   command: Extract<HostCommand, { type: 'session.list' }>,
   sessionIds?: readonly string[],
@@ -1021,13 +1021,22 @@ export function readSessionList(
      LIMIT 1`,
   );
 
+  const selectedMode = state
+    ? undefined
+    : db.prepare(
+        `SELECT COALESCE(json_extract(payload_json,'$.modeRef'),json_extract(payload_json,'$.session.modeRef')) AS mode_ref
+     FROM events_decoded WHERE session_id=? AND event_type IN ('session.created','session.mode.selected')
+     ORDER BY position DESC LIMIT 1`,
+      );
   return sessionRows.map((row) => {
     const id = String(row.session_id);
     const runCountRow = countRunsStmt.get(generation, id) as { count?: number | bigint } | undefined;
     const latestRun = latestRunStmt.get(generation, id) as { run_id?: string; status?: string } | undefined;
     const latestRunId = typeof latestRun?.run_id === 'string' ? latestRun.run_id : undefined;
     const latestRunStatus = typeof latestRun?.status === 'string' ? latestRun.status : undefined;
-    const selectedModeRef = state.sessions[id]?.modeRef;
+    const persistedMode = selectedMode?.get(id)?.mode_ref;
+    const selectedModeRef =
+      state?.sessions[id]?.modeRef ?? (typeof persistedMode === 'string' ? persistedMode : undefined);
     const runMode =
       !selectedModeRef && latestRunId
         ? (runModeStmt.get(generation, latestRunId) as { mode_ref?: string } | undefined)

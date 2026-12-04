@@ -195,7 +195,16 @@ export async function startHostContext(
       }
     })());
   try {
+    const initStarted = performance.now();
     await lifecycle.replace(async () => externalPlugins);
+    logger.info(
+      {
+        mode: effectiveMode.ref,
+        count: externalPlugins.length,
+        pluginInitMs: Math.round(performance.now() - initStarted),
+      },
+      'External plugins initialized',
+    );
     return { ...required, dispose, lifecycle };
   } catch (error) {
     await dispose();

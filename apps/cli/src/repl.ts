@@ -1,6 +1,9 @@
 import path from 'node:path';
+import { readWorkspaceSessionPreview } from '@saturn-universe/storage';
 import { createInterface } from 'node:readline/promises';
 import {
+  DEFAULT_SESSION_LIST_LIMIT,
+  parseSessionListResult,
   isTerminalRunEventType,
   MAX_SESSION_HISTORY_PAGE_SIZE,
   mergeAgentContextMetrics,
@@ -817,6 +820,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   let sessionToken = new AbortController();
   let viewGeneration = 0;
   let restoredSessionId: string | undefined;
+  let restoringSummary: ReturnType<typeof refreshSummary> | undefined;
   let history:
     | {
         sessionId: string;
@@ -1026,8 +1030,10 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     if (!targetId || restoredSessionId === targetId) return;
     restoredSessionId = targetId;
     const signal = sessionToken.signal;
+    restoringSummary =
+      sessionSummary?.id === targetId ? Promise.resolve(sessionSummary) : refreshSummary(true);
     void (async () => {
-      const info = sessionSummary?.id === targetId ? sessionSummary : await refreshSummary(true);
+      const info = await restoringSummary;
       if (signal.aborted || exiting || state.sessionId !== targetId) return;
       const hadFollowingRun = Boolean(followingRun);
       await bindHistory(targetId).load();
@@ -1064,7 +1070,10 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         : undefined,
     });
   };
-  const gatewayTimer = setInterval(() => void refreshGatewayPresence(), 4_000);
+  const gatewayTimer = setInterval(() => {
+    void refreshGatewayPresence();
+    if (state.host?.status.boardPending) void refreshHostStatus(sessionToken.signal);
+  }, 4_000);
   gatewayTimer.unref();
   void refreshGatewayPresence();
   tui.onOlderHistory(() => void history?.loader.load());
@@ -1911,6 +1920,26 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       if (observedResumeState?.runId === runId) return observedResumeState.state !== 'finished';
       const latest = sessionSummary?.latestRun;
       return latest?.id === runId && latest.status === 'paused';
+    },
+    async prepareResume(previewList) {
+      const pending = hostBootPromise;
+      if (!pending) {
+        if (state.sessionId && !sessionSummary) await restoringSummary;
+        return;
+      }
+      tui.updateTelemetry({ statusHint: '正在启动 Saturn，随后恢复会话' });
+      try {
+        if (previewList) {
+          tui.renderNow();
+          const snapshot = readWorkspaceSessionPreview(state.workdir);
+          const preview = snapshot && parseSessionListResult(snapshot, undefined, DEFAULT_SESSION_LIST_LIMIT);
+          if (preview) return preview;
+        }
+        if (!(await pending)) return 'startup-failed';
+        if (state.sessionId && !sessionSummary) await restoringSummary;
+      } finally {
+        tui.updateTelemetry({ statusHint: undefined });
+      }
     },
     pickSession: (sessions) => tui.promptResumeSession?.(sessions) ?? Promise.resolve(null),
     onRunCancelRequested(runId) {

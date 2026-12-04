@@ -158,6 +158,7 @@ beforeEach(() => {
     return {
       enter: enterTui,
       leave: leaveTui,
+      renderNow() {},
       appendEntry,
       setEntry,
       rekeyEntry,
@@ -1626,6 +1627,67 @@ it('retries a failed startup for a command already waiting for Host', async () =
   expect(commandHost).toHaveBeenCalledExactlyOnceWith(replacement);
   expect(appendEntry).toHaveBeenCalledWith('error', 'Error: Startup failed');
   expect(model.hostPhase).toBe('attached');
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((ok, fail) => {
+    resolve = ok;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+it('shows and clears the resume wait, reporting a failed launch once without retrying it', async () => {
+  const launch = deferred<ManagedHost>();
+  mocks.ensureHost.mockReturnValueOnce(launch.promise);
+  const slash = await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
+  mocks.slash.mockImplementationOnce(slash.handleSlashCommand);
+  submissions = ['/resume explicit-id', null];
+  const done = startRepl({ workdir: process.cwd() });
+  try {
+    await vi.waitFor(() => expect(model.statusHint).toBe('正在启动 Saturn，随后恢复会话'));
+  } finally {
+    launch.reject(new Error('Startup failed'));
+    await done;
+  }
+  expect(model.statusHint).toBeUndefined();
+  expect(appendEntry.mock.calls.filter(([kind]) => kind === 'error')).toEqual([
+    ['error', 'Error: Startup failed'],
+  ]);
+  expect(mocks.ensureHost).toHaveBeenCalledOnce();
+  expect(mocks.send).not.toHaveBeenCalled();
+});
+
+it('waits for the restored session summary before routing a cold bare /resume to its paused run', async () => {
+  const launch = deferred<ManagedHost>();
+  const summary = deferred<{ id: string; latestRun: { id: string; status: string } }>();
+  mocks.ensureHost.mockReturnValueOnce(launch.promise);
+  const slash = await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
+  mocks.slash.mockImplementationOnce(slash.handleSlashCommand);
+  mocks.send.mockImplementation(async (_root, command) => {
+    if (command.type === 'session.query') return summary.promise;
+    if (command.type === 'session.history') return { through: '0', messages: [] };
+    if (command.type === 'run.resume') return { runId: 'paused-run' };
+    return hostStatusFixture({});
+  });
+  mocks.attach.mockResolvedValueOnce({ cursor: '1', status: 'completed' });
+  submissions = ['/resume', null];
+  const done = startRepl({ workdir: process.cwd(), sessionId: 'saved' });
+  try {
+    await vi.waitFor(() => expect(model.statusHint).toBe('正在启动 Saturn，随后恢复会话'));
+    launch.resolve({ owned: false, status: hostStatusFixture({}) });
+    await vi.waitFor(() =>
+      expect(mocks.send.mock.calls.some(([, cmd]) => cmd.type === 'session.query')).toBe(true),
+    );
+  } finally {
+    launch.resolve({ owned: false, status: hostStatusFixture({}) });
+    summary.resolve({ id: 'saved', latestRun: { id: 'paused-run', status: 'paused' } });
+    await done;
+  }
+  expect(mocks.send).toHaveBeenCalledWith(process.cwd(), { type: 'run.resume', runId: 'paused-run' });
+  expect(mocks.send.mock.calls.some(([, cmd]) => cmd.type === 'session.list')).toBe(false);
 });
 
 it('leaves inherited reasoning defaults for the Host to resolve at submission', async () => {

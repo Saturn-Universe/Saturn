@@ -55,6 +55,7 @@ export interface HostStatusFields extends HostModelDisplay {
   readonly availableModes: readonly ModeSummary[];
   readonly sandbox?: HostSandboxStatus;
   readonly boardUrl?: string;
+  readonly boardPending?: boolean;
   readonly modes?: readonly string[];
   readonly skills?: readonly string[];
   readonly discoveredSkills?: readonly DiscoveredSkillSummary[];
@@ -121,6 +122,7 @@ const hostStatus = z.object({
     })
     .optional(),
   boardUrl: z.string().optional(),
+  boardPending: z.boolean().optional(),
   modes: strings.optional(),
   skills: strings.optional(),
   discoveredSkills: z
