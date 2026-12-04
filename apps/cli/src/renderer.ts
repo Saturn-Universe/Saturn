@@ -1349,8 +1349,9 @@ export function renderReplHelp(): string {
     '  /model        选择模型和思考强度',
     '  /sandbox      查看隔离环境',
     '  /run          查看当前任务状态',
+    '  /update       检查并安装 Saturn 更新',
     '  <prompt>                               Run prompt',
-    '  /steer <message>                       转向当前运行（Ctrl+Enter / Alt+Enter）',
+    '  /steer <message>                       转向当前运行',
     '  /btw <question>                        即时旁白问答，不写入历史',
     '  /team [--concurrency N] [--max-members N] [--preset NAME] [--file FILE] <prompt>',
     '                                         Launch an agent team, or bare `/team [runId]` to view board',
@@ -1387,8 +1388,8 @@ export function renderReplHelp(): string {
 export function renderShortcutHelp(): string {
   return [
     bold('全屏终端快捷键：'),
-    '  Enter                    提交输入；命令面板或侧边栏中确认选择',
-    '  Ctrl+Enter / Alt+Enter   运行中转向，优先使用草稿，其次使用队首消息',
+    '  Enter                    提交输入或确认选择，运行中空输入时插队发送队首消息',
+    '  Ctrl+Enter               运行中转向，优先使用草稿，其次使用队首消息',
     '  Ctrl+J                   在光标处插入换行',
     '  行末 \\ + Enter            插入换行',
     '  ↑ / ↓                    选择命令/参数/侧边栏代理；多行输入内移动光标，首行/末行或空输入时浏览历史',

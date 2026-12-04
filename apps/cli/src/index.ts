@@ -37,6 +37,7 @@ const showUpdate =
 if (
   !json &&
   !process.env.CI &&
+  argv[0] !== 'update' &&
   (showUpdate || (process.stdin.isTTY && process.stdout.isTTY && argv[0] !== 'host'))
 )
   scheduleUpdateCheck();
@@ -76,6 +77,19 @@ async function main(): Promise<void> {
     );
   }
   if (head === 'auth') throw new AuthError('设置 AI 服务请运行 saturn provider add。', 'USAGE');
+  if (head === 'update') {
+    if (argv.length !== 1) throw new UsageError('用法：saturn update');
+    const { prepareSelfUpdate, installSelfUpdate } = await import('./self-update.js');
+    try {
+      const plan = await prepareSelfUpdate();
+      if (plan.target) await installSelfUpdate(plan, (message) => process.stdout.write(message + '\n'));
+      else process.stdout.write(`Saturn ${plan.current} 已是最新版本。\n`);
+    } catch (error) {
+      process.stderr.write((error instanceof Error ? error.message : String(error)) + '\n');
+      process.exitCode = 1;
+    }
+    return;
+  }
   if (head === 'run' || head === 'session') return runFlagFirst(argv);
   if (argv[0] === 'host') {
     await runHostProcess(argv.slice(1));
