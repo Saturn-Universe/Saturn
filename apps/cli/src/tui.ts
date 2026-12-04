@@ -276,6 +276,7 @@ export interface ComposerRegion {
 
 export interface OrbitalFrame {
   readonly sideQuestionMaxScroll?: number;
+  readonly choiceTargets?: readonly { readonly id: string; readonly row: number; readonly colEnd: number }[];
   readonly lines: string[];
   readonly cursorRow: number;
   readonly cursorCol: number;
@@ -970,7 +971,7 @@ function formatPickerTime(iso: string): string {
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function renderChoiceOverlay(picker: ChoicePicker, leftWidth: number, p: Painter, maxRows: number): string[] {
+function renderChoiceOverlay(picker: ChoicePicker, leftWidth: number, p: Painter, maxRows: number) {
   const boxWidth = Math.min(leftWidth, Math.max(Math.min(leftWidth, 44), Math.min(82, leftWidth - 2)));
   const innerWidth = boxWidth - 4;
   const { options, selectedIndex, subtitle, title } = picker;
@@ -979,6 +980,7 @@ function renderChoiceOverlay(picker: ChoicePicker, leftWidth: number, p: Painter
   if (subtitle && maxRows >= 4) rows.push(row(p.dim(terminalText(subtitle))));
   const visibleCount = Math.min(10, Math.max(1, maxRows - rows.length - 1));
   const start = choiceViewport(selectedIndex, options.length, visibleCount);
+  const targets: { id: string; row: number; colEnd: number }[] = [];
   for (const [index, option] of options.slice(start, start + visibleCount).entries()) {
     const selected = index + start === selectedIndex;
     const current = option.current ? '● 当前' : '';
@@ -990,6 +992,7 @@ function renderChoiceOverlay(picker: ChoicePicker, leftWidth: number, p: Painter
     const label = truncateDisplay(terminalText(option.label), labelWidth);
     const left = selected ? p.brightCyan('▸ ') + p.whiteBold(label) : '  ' + label;
     rows.push(row(right ? fitCell(left, innerWidth - rightWidth) + right : left));
+    targets.push({ id: option.id, row: rows.length, colEnd: boxWidth });
   }
   const footerText = '── ↑↓ 选择  Enter 确认  Esc 取消 ';
   const footerTrunc = truncateDisplay(footerText, Math.max(0, boxWidth - 2));
@@ -997,7 +1000,7 @@ function renderChoiceOverlay(picker: ChoicePicker, leftWidth: number, p: Painter
   const botBorder = p.cyan(`╰${footerTrunc}${'─'.repeat(botFill)}╯`);
 
   rows.push(botBorder);
-  return rows;
+  return { lines: rows, targets };
 }
 
 function renderSecretOverlay(
@@ -1796,7 +1799,8 @@ function renderFrame(
 
   const wide = safeCols >= 100 && model.showSidebar;
   const modal = model.secretPrompt || model.choicePicker;
-  const maxDockLines = safeRows - (modal ? 3 : 1);
+  const choiceRows = model.choicePicker ? Math.min(5, model.choicePicker.options.length + 3) : 0;
+  const maxDockLines = safeRows - (modal ? Math.max(3, choiceRows) : 1);
   const dock = renderInputDock(model, safeCols, maxDockLines, p, wide);
   const bodyHeight = Math.max(1, safeRows - dock.lines.length);
 
@@ -1813,10 +1817,14 @@ function renderFrame(
     ? renderSideQuestionOverlay(model.sideQuestion, leftWidth, bodyHeight, model.spinnerFrame ?? 0, p)
     : undefined;
   const overlays: string[] = [];
+  const choices =
+    model.choicePicker && !model.secretPrompt
+      ? renderChoiceOverlay(model.choicePicker, leftWidth, p, bodyHeight)
+      : undefined;
   if (model.secretPrompt) {
     overlays.push(...renderSecretOverlay(model.secretPrompt, leftWidth, p));
-  } else if (model.choicePicker) {
-    overlays.push(...renderChoiceOverlay(model.choicePicker, leftWidth, p, bodyHeight));
+  } else if (choices) {
+    overlays.push(...choices.lines);
   } else if (sideQuestion) {
     overlays.push(...sideQuestion.lines);
   } else if (model.approvalPrompt) {
@@ -1862,6 +1870,13 @@ function renderFrame(
     cursorCol,
     cursorVisible: !modal && !sideQuestion && dock.cursorVisible,
     ...(sideQuestion ? { sideQuestionMaxScroll: sideQuestion.maxScroll } : {}),
+    ...(choices
+      ? {
+          choiceTargets: choices.targets
+            .map((target) => ({ ...target, row: bodyHeight - choices.lines.length + target.row }))
+            .filter(({ row }) => row >= 1),
+        }
+      : {}),
     selectionRows: feed.selectionRows,
     allSelectionRows: feed.allSelectionRows,
     feedStartIndex: feed.feedStartIndex,
@@ -2267,7 +2282,16 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       }
     },
     ({ kind, x, y }) => {
-      if (sideQuestion || approvalPrompt || choicePicker || secretPrompt || isPaletteVisible()) return;
+      if (choicePicker) {
+        if (kind === 'down') {
+          const target = lastFrame?.choiceTargets?.find(
+            ({ row, colEnd }) => row === y && x >= 1 && x <= colEnd,
+          );
+          if (target) settleChoice(target.id);
+        }
+        return;
+      }
+      if (sideQuestion || approvalPrompt || secretPrompt || isPaletteVisible()) return;
       if (kind === 'down') {
         clearDragScroll();
         const latest = lastFrame?.latestTarget;
@@ -2638,11 +2662,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         key.name === 'enter'
       ) {
         const selected = key.name === 'escape' || key.ctrl ? null : (options[selectedIndex]?.id ?? null);
-        const resolve = choiceWaiter;
-        choiceWaiter = undefined;
-        choicePicker = undefined;
-        resolve(selected);
-        queueRender();
+        settleChoice(selected);
       }
       return;
     }
@@ -2675,7 +2695,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         return;
       }
       const ch = (str ?? '').trim().toLowerCase();
-      if (ch === 'y' || ch === 'n' || ch === 'd') {
+      if (!isSlashDraft(buffer) && (ch === 'y' || ch === 'n' || ch === 'd')) {
         const resolve = approvalWaiter;
         approvalWaiter = undefined;
         approvalPrompt = undefined;
@@ -3001,6 +3021,14 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     renderNow();
   }
 
+  function settleChoice(selected: string | null): void {
+    const resolve = choiceWaiter;
+    choiceWaiter = undefined;
+    choicePicker = undefined;
+    resolve?.(selected);
+    if (!left) queueRender();
+  }
+
   function promptChoice(prompt: ChoicePrompt): Promise<string | null> {
     if (left || choiceWaiter || secretPrompt || !prompt.options.length) return Promise.resolve(null);
     clearDragScroll();
@@ -3099,12 +3127,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         approvalWaiter = undefined;
         resolve(null);
       }
-      if (choiceWaiter) {
-        const resolve = choiceWaiter;
-        choiceWaiter = undefined;
-        choicePicker = undefined;
-        resolve(null);
-      }
+      settleChoice(null);
       settleSecret(null);
     },
 

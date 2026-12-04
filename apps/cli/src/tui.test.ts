@@ -2023,6 +2023,44 @@ it('submits bare /model and renders successive choices in the same terminal scre
   }
 });
 
+it('accepts arrow keys and a mouse click in the update choice overlay', async () => {
+  const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const initialModel = model({ activeRun: true });
+  const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel });
+  const prompt = {
+    title: 'Saturn 更新',
+    subtitle: '1.0.0 → 1.1.0',
+    options: [
+      { id: 'install', label: '结束后更新' },
+      { id: 'close', label: '关闭' },
+    ],
+  };
+  try {
+    tui.enter();
+    const keyboard = tui.promptChoice(prompt);
+    process.stdin.emit('data', '\x1b[B\r');
+    await expect(keyboard).resolves.toBe('close');
+
+    const mouse = tui.promptChoice(prompt);
+    const { choiceTargets } = renderOrbitalFrame(
+      model({ activeRun: true, choicePicker: { ...prompt, selectedIndex: 0 } }),
+      process.stdout.columns ?? 100,
+      process.stdout.rows ?? 30,
+    );
+    const installRow = choiceTargets?.find(({ id }) => id === 'install')?.row;
+    expect(installRow).toBeDefined();
+    process.stdin.emit('data', `\x1b[<0;4;${installRow}M`);
+    await expect(mouse).resolves.toBe('install');
+  } finally {
+    tui.leave();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
 it('masks typed and pasted secrets, handles backspace, and keeps secrets out of the composer', async () => {
   const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);

@@ -10,7 +10,6 @@ import {
   parseTeamConfig,
   resolveModeSelector,
 } from '@saturn-universe/protocol';
-import { updateCommand } from './update-notifier.js';
 import type {
   DiscoveredSkillSummary,
   HostProfileSummary,
@@ -76,7 +75,7 @@ const profileHint: SlashCommandHint = {
 export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesArgs?: boolean })[] = [
   { command: '/btw', summary: '旁白问答（不写入历史）', takesArgs: true },
   { command: '/steer', summary: '转向当前运行（Ctrl+Enter）', takesArgs: true },
-  { command: '/update', summary: '查看升级指引或忽略当前版本', takesArgs: true },
+  { command: '/update', summary: '检查并安装 Saturn 更新', takesArgs: false },
   {
     command: '/team',
     summary: 'Launch an Agent Team (or inspect team board)',
@@ -411,7 +410,7 @@ export interface ReplHooks {
   getNavigationSignal?(): AbortSignal | undefined;
   renderBanner?(): string;
   clearScreen?(): void;
-  showUpdateResult?(text: string): void;
+  requestUpdate?(): Promise<void>;
 }
 
 export function tokenizeCommandLine(line: string): string[] {
@@ -587,7 +586,8 @@ async function persistGlobalDefaults(
 const immediateSlash = /^\/(btw|steer)(?:\s+([\s\S]*))?$/i;
 
 export function isImmediateSlashCommand(line: string): boolean {
-  return immediateSlash.test(line.trim());
+  const trimmed = line.trim();
+  return immediateSlash.test(trimmed) || /^\/update(?:\s|$)/i.test(trimmed);
 }
 
 export async function handleSlashCommand(
@@ -1611,11 +1611,9 @@ export async function handleSlashCommand(
     }
 
     case '/update': {
-      if (args.length && (args.length !== 1 || args[0] !== 'dismiss'))
-        throw new Error('Usage: /update [dismiss]');
-      const text = await updateCommand(args[0] === 'dismiss');
-      if (hooks.showUpdateResult) hooks.showUpdateResult(text);
-      else hooks.writeLine(text);
+      if (args.length) throw new Error('用法：/update');
+      if (hooks.requestUpdate) await hooks.requestUpdate();
+      else hooks.writeLine('运行 saturn update 检查并安装更新。');
       return 'continue';
     }
 

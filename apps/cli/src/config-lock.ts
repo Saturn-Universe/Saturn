@@ -6,7 +6,7 @@ import { projectMcpConfigPath, saturnHomeDir, workspaceConfigPath } from '@satur
 const SQLITE_BUSY = 5;
 const sqlitePrimaryCodeMask = 0xff;
 
-async function withSqliteWriteLock<T>(
+export async function withSqliteWriteLock<T>(
   filename: string,
   timeoutError: () => Error,
   update: () => Promise<T>,
