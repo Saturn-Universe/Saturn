@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
+import { isTerminalRunStatus } from '@saturn-universe/protocol';
 import { createSessionHistoryLoader, historyEntryKey } from './session-history.js';
 import { CliError } from './cli-diagnostics.js';
 import { attach } from './attach.js';
@@ -9,7 +10,8 @@ import type { GatewayInfo, RemoteHostTransport } from './remote-http.js';
 import { renderProgressEvent } from './renderer.js';
 import { createOrbitalTui } from './tui.js';
 import { stripAnsi } from './terminal-text.js';
-import { cachedUpdateNotice, updateCommand, watchUpdateNotice } from './update-notifier.js';
+import { watchUpdateNotice } from './update-notifier.js';
+import { installSelfUpdate, prepareSelfUpdate, updateChoice, type SelfUpdatePlan } from './self-update.js';
 
 const readOnly = '远程只读 · 可以查看会话、代理和运行进度。输入 /help 查看命令。';
 const clean = (value: string) => stripAnsi(value).replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
@@ -81,7 +83,7 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
     { command: '/follow', takesArgs: true, summary: '从上次游标继续观察运行' },
     ...(boardUrl ? [{ command: '/board', summary: '显示远程看板地址' }] : []),
     { command: '/exit', summary: '断开连接' },
-    { command: '/update', takesArgs: true, summary: '查看升级指引或忽略当前版本' },
+    { command: '/update', summary: '检查并安装本机 Saturn 更新' },
   ];
   const tui =
     process.stdin.isTTY && process.stdout.isTTY
@@ -134,12 +136,18 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
   }
   let observedRunId: string | undefined;
   let observedStatus: string | undefined;
+  let scheduledUpdate: { readonly runId: string; readonly plan: SelfUpdatePlan } | undefined;
+  let readyUpdate: SelfUpdatePlan | undefined;
   function showStatus(id: string, status: string) {
     if (id === observedRunId && status === observedStatus) return;
     observedRunId = id;
     observedStatus = status;
     print('运行状态 · ' + status);
     tui?.updateTelemetry({ statusHint: '运行状态 · ' + status });
+    if (scheduledUpdate?.runId === id && isTerminalRunStatus(status)) {
+      readyUpdate = scheduledUpdate.plan;
+      tui?.leave();
+    }
   }
   function pending(approvalId: string, toolCallId: string, toolName: string) {
     approvalCalls.set(approvalId, toolCallId);
@@ -228,9 +236,18 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
       },
       controller.signal,
     )
-      .then(() => {})
+      .then((result) => {
+        if (!controller.signal.aborted && isTerminalRunStatus(result.status)) showStatus(id, result.status);
+      })
       .catch((error: Error) => {
         if (!controller.signal.aborted) print(error.message);
+      })
+      .finally(() => {
+        if (observer === controller) observer = undefined;
+        if (scheduledUpdate?.runId === id && !readyUpdate) {
+          scheduledUpdate = undefined;
+          print('Run 尚未结束。任务完成后可重新运行 /update。');
+        }
       });
   }
   async function open(id: string, member?: string) {
@@ -387,17 +404,45 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
     print(guidance + ' ' + info.member.name + ' · ' + info.workspace.name);
     if (initialSession) await open(initialSession);
     else await sessions();
-    for (;;) {
+    while (!readyUpdate) {
       const line = tui ? await tui.waitForSubmission() : ((await input!.next()).value as string | undefined);
       if (line === null || line === undefined) break;
       const [cmd, arg, ...extra] = line.trim().split(/\s+/);
       try {
         if (cmd === '/exit' || cmd === '/quit') break;
         if (cmd === '/update') {
-          if (extra.length || (arg && arg !== 'dismiss')) throw new CliError('INVALID_COMMAND');
-          const statusHint = await updateCommand(arg === 'dismiss');
-          if (tui) tui.updateTelemetry({ statusHint, updateNotice: cachedUpdateNotice() });
-          else print(statusHint);
+          if (arg || extra.length) throw new Error('用法：/update');
+          if (!tui) {
+            print('运行 saturn update 检查并安装更新。');
+            continue;
+          }
+          if (scheduledUpdate) {
+            tui.updateTelemetry({ statusHint: 'Run 结束后更新 Saturn。' });
+            continue;
+          }
+          tui.updateTelemetry({ statusHint: '正在检查更新…' });
+          const plan = await prepareSelfUpdate().finally(() =>
+            tui.updateTelemetry({ statusHint: undefined }),
+          );
+          if (!plan.target) {
+            tui.updateTelemetry({
+              statusHint: `Saturn ${plan.current} 已是最新版本。`,
+              updateNotice: undefined,
+            });
+            continue;
+          }
+          const watched =
+            observer && !observer.signal.aborted && !isTerminalRunStatus(observedStatus)
+              ? observedRunId
+              : undefined;
+          tui.updateTelemetry({ updateNotice: plan.target });
+          if ((await tui.promptChoice(updateChoice(plan, Boolean(watched)))) !== 'install') continue;
+          if (watched && !isTerminalRunStatus(observedStatus) && !observer) {
+            tui.updateTelemetry({ statusHint: 'Run 尚未结束。任务完成后再更新。' });
+          } else if (watched && !isTerminalRunStatus(observedStatus)) {
+            scheduledUpdate = { runId: watched, plan };
+            tui.updateTelemetry({ statusHint: 'Run 结束后更新 Saturn。' });
+          } else readyUpdate = plan;
           continue;
         }
         await selection;
@@ -544,5 +589,13 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
     await stop();
     lines?.close();
     tui?.leave();
+  }
+  if (readyUpdate) {
+    try {
+      await installSelfUpdate(readyUpdate, (message) => process.stdout.write(message + '\n'));
+    } catch (error) {
+      process.stderr.write((error instanceof Error ? error.message : String(error)) + '\n');
+      process.exitCode = 1;
+    }
   }
 }

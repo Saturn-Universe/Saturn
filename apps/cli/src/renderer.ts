@@ -1349,6 +1349,7 @@ export function renderReplHelp(): string {
     '  /model        选择模型和思考强度',
     '  /sandbox      查看隔离环境',
     '  /run          查看当前任务状态',
+    '  /update       检查并安装 Saturn 更新',
     '  <prompt>                               Run prompt',
     '  /steer <message>                       转向当前运行',
     '  /btw <question>                        即时旁白问答，不写入历史',

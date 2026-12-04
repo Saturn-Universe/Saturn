@@ -2,6 +2,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import {
   isTerminalRunEventType,
+  isTerminalRunStatus,
   MAX_SESSION_HISTORY_PAGE_SIZE,
   mergeAgentContextMetrics,
 } from '@saturn-universe/protocol';
@@ -23,7 +24,8 @@ import type { HostLaunchOptions, ManagedHost } from './host-launcher.js';
 import { applyReplSessionMode, createReplHostConnection } from './repl-host.js';
 import { createReplRunObserver } from './repl-run-observer.js';
 import { readGatewayPresence } from './gateway-presence.js';
-import { cachedUpdateNotice, watchUpdateNotice } from './update-notifier.js';
+import { watchUpdateNotice } from './update-notifier.js';
+import { installSelfUpdate, prepareSelfUpdate, updateChoice, type SelfUpdatePlan } from './self-update.js';
 import {
   renderApprovalPrompt,
   renderAssistantText,
@@ -708,7 +710,8 @@ async function runPipedRepl(options: ReplOptions, hostOptions: HostLaunchOptions
 
 async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions): Promise<void> {
   const state = initialReplState(options);
-  const connection = createReplHostConnection(state, hostOptions);
+  // A confirmed update leaves the Host running while the terminal switches to npm.
+  const connection = createReplHostConnection(state, { ...hostOptions, detach: true });
 
   let sessionSummary: SessionSummary | undefined;
   let runningModel: ModelDisplay | undefined;
@@ -718,6 +721,11 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   const runObserver = createReplRunObserver(state.workdir, state.runCursors, connection.recover);
   let followingRun: string | undefined;
   let pendingRun: Promise<HostCommandResults['run.submit']> | undefined;
+  let waitingForInput = false;
+  let updateDialogOpen = false;
+  let scheduledUpdate: SelfUpdatePlan | undefined;
+  let readyUpdate: SelfUpdatePlan | undefined;
+  let unfinishedRun: string | undefined;
   const runStarts = new Map<string, number>();
   let openingMember = false;
   let navigationSeq = 0;
@@ -1783,6 +1791,15 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       await approvals.close();
       if (interruptingRun === runId) interruptingRun = undefined;
       followingRun = undefined;
+      if (terminalStatus) {
+        if (unfinishedRun === runId) unfinishedRun = undefined;
+      } else {
+        unfinishedRun = runId;
+        if (scheduledUpdate && !exiting) {
+          scheduledUpdate = undefined;
+          tui.appendEntry('system', 'Run 尚未结束。任务完成后可重新运行 /update。');
+        }
+      }
       liveMemberSessions.clear();
       liveParentSessionId = undefined;
       liveStatus = undefined;
@@ -1875,12 +1892,60 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     await followRun(result.runId, '0', inputKey, sessionId);
   }
 
+  async function requestUpdate(): Promise<void> {
+    if (updateDialogOpen) return;
+    if (scheduledUpdate) {
+      tui.updateTelemetry({ statusHint: 'Run 结束后更新 Saturn。' });
+      return;
+    }
+    updateDialogOpen = true;
+    tui.updateTelemetry({ statusHint: '正在检查更新…' });
+    try {
+      const plan = await prepareSelfUpdate();
+      if (exiting) return;
+      if (!plan.target) {
+        tui.updateTelemetry({ statusHint: `Saturn ${plan.current} 已是最新版本。`, updateNotice: undefined });
+        return;
+      }
+      const running = Boolean(followingRun || pendingRun);
+      if (!running && unfinishedRun) {
+        const run = await sendHostCommand(state.workdir, { type: 'run.query', runId: unfinishedRun });
+        if (!isTerminalRunStatus(run.status)) {
+          tui.updateTelemetry({ statusHint: 'Run 尚未结束。任务完成后再更新。' });
+          return;
+        }
+        unfinishedRun = undefined;
+      }
+      tui.updateTelemetry({ statusHint: undefined, updateNotice: plan.target });
+      const choice = await tui.promptChoice(updateChoice(plan, running));
+      if (choice !== 'install' || exiting) return;
+      if (!followingRun && !pendingRun && unfinishedRun) {
+        tui.updateTelemetry({ statusHint: 'Run 尚未结束。任务完成后再更新。' });
+        return;
+      }
+      scheduledUpdate = plan;
+      if (waitingForInput && !followingRun && !pendingRun) {
+        readyUpdate = plan;
+        tui.leave();
+      } else if (followingRun || pendingRun) {
+        tui.updateTelemetry({ statusHint: 'Run 结束后更新 Saturn。' });
+      }
+    } catch (error) {
+      if (!exiting) {
+        tui.updateTelemetry({ statusHint: undefined });
+        tui.appendEntry('error', formatCliError(error));
+      }
+    } finally {
+      updateDialogOpen = false;
+    }
+  }
+
   const hooks: ReplHooks = {
     promptMcpSecret: (label) => tui.promptSecret(label),
     write: (text) => tui.appendEntry('system', text),
     writeLine: (text) => tui.appendEntry('system', text),
     clearScreen: () => tui.clearEntries(),
-    showUpdateResult: (statusHint) => tui.updateTelemetry({ statusHint, updateNotice: cachedUpdateNotice() }),
+    requestUpdate,
     submitAndFollow,
     followRun,
     ensureConnected,
@@ -2040,9 +2105,11 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   });
 
   try {
-    while (!exiting) {
+    while (!exiting && !readyUpdate) {
+      waitingForInput = true;
       const rawLine = await tui.waitForSubmission();
-      if (rawLine === null) break;
+      waitingForInput = false;
+      if (rawLine === null || readyUpdate) break;
       const trimmed = rawLine.trim();
       if (!trimmed) continue;
 
@@ -2059,6 +2126,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         if (!trimmed.startsWith('/')) tui.appendEntry('user', trimmed);
         tui.appendEntry('error', formatCliError(error));
       }
+      if (scheduledUpdate && !unfinishedRun) readyUpdate = scheduledUpdate;
     }
   } finally {
     exiting = true;
@@ -2073,13 +2141,19 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     if (!hostToStop && hostBootPromise) {
       hostToStop = await hostBootPromise;
     }
-    if (hostToStop?.owned && hostToStop.stop) {
-      await hostToStop.stop();
-    }
+    if (!readyUpdate && hostToStop?.owned) await hostToStop.stop?.();
     if (state.sessionId) {
       process.stdout.write(
         `\n会话已保存，使用以下命令恢复会话：\n  ${formatResumeCommand(state.workdir, state.sessionId)}\n`,
       );
+    }
+  }
+  if (readyUpdate) {
+    try {
+      await installSelfUpdate(readyUpdate, (message) => process.stdout.write(message + '\n'));
+    } catch (error) {
+      process.stderr.write(formatCliError(error) + '\n');
+      process.exitCode = 1;
     }
   }
 }

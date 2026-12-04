@@ -62,6 +62,18 @@ function createHooks() {
   return { hooks, lines };
 }
 
+it('runs /update immediately and rejects update subcommands', async () => {
+  const state = createState();
+  const { hooks } = createHooks();
+  hooks.requestUpdate = vi.fn(async () => {});
+  expect(isImmediateSlashCommand('/update')).toBe(true);
+  expect(SLASH_COMMAND_HINTS.find(({ command }) => command === '/update')?.takesArgs).toBe(false);
+  await expect(handleSlashCommand('/update', state, hooks)).resolves.toBe('continue');
+  await expect(handleSlashCommand('/update dismiss', state, hooks)).rejects.toThrow('用法：/update');
+  await expect(handleSlashCommand('/update install', state, hooks)).rejects.toThrow('用法：/update');
+  expect(hooks.requestUpdate).toHaveBeenCalledTimes(1);
+});
+
 describe('/mcp auth', () => {
   it.each(['user', 'project'] as const)(
     'updates the current %s HTTP service before restarting',

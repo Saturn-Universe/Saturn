@@ -14,6 +14,7 @@ type HelpTopic = {
 );
 
 const topics: Readonly<Record<string, HelpTopic>> = {
+  update: { summary: '检查并安装 Saturn 更新', options: '' },
   steer: {
     summary: '远程定向纠偏',
     options: 'saturn --remote ALIAS steer --run RUN_ID [--member MEMBER_ID] [--token-stdin] "内容"',
