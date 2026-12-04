@@ -7,18 +7,28 @@
               <rect x="0.5" y="0.5" width="839" height="391" rx="10" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
 
               <!-- ==================== L1: INTERFACE ==================== -->
-              <text x="108" y="39" text-anchor="end" font-size="10.5" font-weight="600" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">Interface</text>
+              <text x="108" y="40" text-anchor="end" font-size="10.5" font-weight="600" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">Interface</text>
 
-              <rect x="124" y="14" width="440" height="42" rx="7" fill="#161b22" stroke="#30363d" stroke-width="1.1"/>
-              <text x="344" y="40" text-anchor="middle" font-size="13" font-weight="700" fill="#f0f6fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">apps/cli</text>
+              <rect x="124" y="14" width="212" height="44" rx="7" fill="#161b22" stroke="#30363d" stroke-width="1.1"/>
+              <text x="230" y="33" text-anchor="middle" font-size="13" font-weight="700" fill="#f0f6fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">apps/cli</text>
+              <text x="230" y="48" text-anchor="middle" font-size="10" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">TUI · CLI</text>
 
-              <rect x="580" y="14" width="244" height="42" rx="7" fill="#161b22" stroke="#30363d" stroke-width="1.1"/>
-              <text x="702" y="40" text-anchor="middle" font-size="13" font-weight="700" fill="#f0f6fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">Web Board</text>
+              <line x1="336" y1="36" x2="350" y2="36" stroke="#484f58" stroke-width="1.2" stroke-dasharray="3 2" marker-end="url(#arrDown)"/>
+
+              <rect x="352" y="14" width="212" height="44" rx="7" fill="#161b22" stroke="#22d3ee" stroke-width="1.1"/>
+              <text x="458" y="33" text-anchor="middle" font-size="13" font-weight="700" fill="#f0f6fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">Remote Gateway</text>
+              <text x="458" y="48" text-anchor="middle" font-size="10" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">saturn serve · HTTP v1</text>
+
+              <rect x="580" y="14" width="244" height="44" rx="7" fill="#161b22" stroke="#30363d" stroke-width="1.1"/>
+              <text x="702" y="33" text-anchor="middle" font-size="13" font-weight="700" fill="#f0f6fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">Web Board</text>
+              <text x="702" y="48" text-anchor="middle" font-size="10" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">Mode UI</text>
 
               <!-- L1 -> L2 / L3 arrows -->
-              <line x1="214" y1="56" x2="214" y2="154" stroke="#484f58" stroke-width="1.2" stroke-dasharray="3 3" marker-end="url(#arrDown)"/>
+              <line x1="214" y1="58" x2="214" y2="154" stroke="#484f58" stroke-width="1.2" stroke-dasharray="3 3" marker-end="url(#arrDown)"/>
               <text x="206" y="110" text-anchor="end" font-size="9.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">IPC</text>
-              <line x1="702" y1="56" x2="702" y2="78" stroke="#484f58" stroke-width="1.2" marker-end="url(#arrDown)"/>
+              <line x1="284" y1="58" x2="284" y2="78" stroke="#484f58" stroke-width="1.2" marker-end="url(#arrDown)"/>
+              <line x1="458" y1="58" x2="458" y2="78" stroke="#484f58" stroke-width="1.2" marker-end="url(#arrDown)"/>
+              <line x1="702" y1="58" x2="702" y2="78" stroke="#484f58" stroke-width="1.2" marker-end="url(#arrDown)"/>
 
               <!-- ==================== L2: HOST & MODES ==================== -->
               <text x="108" y="109" text-anchor="end" font-size="10.5" font-weight="600" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">Host &amp; Modes</text>
