@@ -37,10 +37,27 @@ const user: ResponsesInputItem = {
   content: [{ type: 'input_text', text: 'Weather?' }],
 };
 const resultText = 'Sunny in Shanghai.';
+const anthropicMessageStart = {
+  type: 'message_start',
+  message: {
+    id: 'anthropic-1',
+    model: modelIds.anthropic,
+    type: 'message',
+    role: 'assistant',
+    content: [],
+    stop_reason: null,
+    stop_sequence: null,
+    usage: { input_tokens: 12, output_tokens: 0 },
+  },
+};
 
 function sse(response: ServerResponse, values: readonly object[]) {
   response.writeHead(200, { 'content-type': 'text/event-stream' });
-  response.end(values.map((value) => `data: ${JSON.stringify(value)}\n\n`).join('') + 'data: [DONE]\n\n');
+  response.end(sseFrames(values) + 'data: [DONE]\n\n');
+}
+
+function sseFrames(values: readonly object[]) {
+  return values.map((value) => `data: ${JSON.stringify(value)}\n\n`).join('');
 }
 
 function chatStream(response: ServerResponse) {
@@ -79,19 +96,7 @@ function anthropicStream(response: ServerResponse) {
   const delta = (index: number, delta: object) => ({ type: 'content_block_delta', index, delta });
   const stop = (index: number) => ({ type: 'content_block_stop', index });
   sse(response, [
-    {
-      type: 'message_start',
-      message: {
-        id: 'anthropic-1',
-        model: modelIds.anthropic,
-        type: 'message',
-        role: 'assistant',
-        content: [],
-        stop_reason: null,
-        stop_sequence: null,
-        usage: { input_tokens: 12, output_tokens: 0 },
-      },
-    },
+    anthropicMessageStart,
     start(0, { type: 'thinking', thinking: '', signature: '' }),
     delta(0, { type: 'thinking_delta', thinking: 'Check the weather.' }),
     delta(0, { type: 'signature_delta', signature: 'signed-thought' }),
@@ -99,9 +104,11 @@ function anthropicStream(response: ServerResponse) {
     start(1, { type: 'text', text: '' }),
     delta(1, { type: 'text_delta', text: 'Checking.' }),
     stop(1),
-    start(2, { type: 'tool_use', id: 'call-weather', name: 'weather', input: {} }),
-    delta(2, { type: 'input_json_delta', partial_json: JSON.stringify(args) }),
+    start(2, { type: 'fallback', from: { model: 'overloaded-model' }, to: { model: modelIds.anthropic } }),
     stop(2),
+    start(3, { type: 'tool_use', id: 'call-weather', name: 'weather', input: {} }),
+    delta(3, { type: 'input_json_delta', partial_json: JSON.stringify(args) }),
+    stop(3),
     {
       type: 'message_delta',
       delta: { stop_reason: 'tool_use', stop_sequence: null },
@@ -128,6 +135,9 @@ function geminiStream(response: ServerResponse) {
             parts: [{ functionCall: { name: 'weather', args }, thoughtSignature: 'gemini-signature' }],
           },
           finishReason: 'STOP',
+          groundingMetadata: {
+            groundingChunks: [{ web: { uri: 'https://source.example/weather', title: 'Weather report' } }],
+          },
         },
       ],
       usageMetadata: geminiUsage,
@@ -357,25 +367,147 @@ it.each([
   expect(events.at(-1)).toMatchObject({ type: 'finished', response: expected });
 });
 
-it('reports the unsupported SDK part type in a file response', async () => {
-  await using server = await mockServer((_request, response) => {
-    response.writeHead(200, { 'content-type': 'application/json' });
-    response.end(
-      JSON.stringify({
-        ...responses.gemini.text,
-        candidates: [
+it.each(['socket disconnect', 'EOF without a finish frame'] as const)(
+  'preserves partial chat progress without accepting a tool call after %s',
+  async (ending) => {
+    const partialText = 'Checking the weather.';
+    const fragment = JSON.stringify(args);
+    const frames = sseFrames([
+      {
+        id: 'interrupted-chat',
+        choices: [{ index: 0, delta: { role: 'assistant', content: partialText }, finish_reason: null }],
+      },
+      {
+        id: 'interrupted-chat',
+        choices: [
           {
-            content: { role: 'model', parts: [{ inlineData: { mimeType: 'image/png', data: 'YQ==' } }] },
-            finishReason: 'STOP',
+            index: 0,
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: 'unfinished-call',
+                  type: 'function',
+                  function: { name: 'weather', arguments: fragment },
+                },
+              ],
+            },
+            finish_reason: null,
           },
         ],
-      }),
+      },
+    ]);
+    let disconnect: (() => void) | undefined;
+    await using server = await mockServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      disconnect = () => response.destroy();
+      if (ending === 'socket disconnect') response.write(frames);
+      else response.end(frames);
+    });
+    const { gateway, makeRequest, options } = await fixture('openai-chat', server.baseURL);
+    const events: ModelStreamEvent[] = [];
+    for await (const event of gateway.stream(makeRequest(), options)) {
+      events.push(event);
+      // Wait until the client observed the arguments before dropping the connection.
+      if (ending === 'socket disconnect' && event.type === 'activity' && event.stage === 'tool-input-delta')
+        disconnect?.();
+    }
+    expect(events).toContainEqual(expect.objectContaining({ type: 'text_delta', text: partialText }));
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: 'activity', stage: 'tool-input-delta', bytes: fragment.length }),
     );
+    expect(events.at(-1)).toMatchObject({
+      type: 'failed',
+      error: {
+        ...(ending === 'socket disconnect'
+          ? { code: 'transport', retryable: true, outcomeUnknown: true }
+          : { code: 'protocol', retryable: false }),
+        details: { phase: 'stream_idle' },
+      },
+    });
+    expect(
+      events.filter(({ type }) => type === 'finished' || type === 'tool_delta' || type === 'usage'),
+    ).toEqual([]);
+    expect(server.requests).toHaveLength(1);
+  },
+);
+
+it.each([
+  { type: 'file', part: { inlineData: { mimeType: 'image/png', data: 'YQ==' } } },
+  { type: 'reasoning-file', part: { thought: true, inlineData: { mimeType: 'image/png', data: 'YQ==' } } },
+])('reports the unsupported SDK part type $type without publishing tool calls', async ({ type, part }) => {
+  const candidate = {
+    content: {
+      role: 'model',
+      parts: [{ functionCall: { name: 'weather', args } }, part],
+    },
+    finishReason: 'STOP',
+  };
+  const body = { ...responses.gemini.text, candidates: [candidate] };
+  const expected = {
+    code: 'unsupported_item',
+    retryable: false,
+    message: `Unsupported SDK response part: part.type=${type}`,
+  };
+  await using server = await mockServer((_request, response, index) => {
+    if (index) sse(response, [body]);
+    else {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(body));
+    }
   });
   const { gateway, makeRequest, options } = await fixture('gemini', server.baseURL);
-  await expect(gateway.execute(makeRequest(), options)).rejects.toMatchObject({
-    error: { code: 'unsupported_item', retryable: false, message: expect.stringContaining('part.type=file') },
+  await expect(gateway.execute(makeRequest(), options)).rejects.toMatchObject({ error: expected });
+  // The adapter exposes provisional activity only. Call deltas become executable after a finished response.
+  const events: ModelStreamEvent[] = [];
+  for await (const event of gateway.stream(makeRequest(), options)) events.push(event);
+  expect(events.at(-1)).toMatchObject({ type: 'failed', error: expected });
+  expect(events.filter(({ type }) => type === 'finished' || type === 'tool_delta')).toEqual([]);
+});
+
+it('rejects an Anthropic provider-executed call that names a local tool', async () => {
+  const call = {
+    type: 'mcp_tool_use',
+    id: 'server-weather',
+    name: 'weather',
+    input: args,
+    server_name: 'private-' + apiKey,
+  };
+  await using server = await mockServer((_request, response, index) => {
+    if (index) {
+      sse(response, [
+        anthropicMessageStart,
+        { type: 'content_block_start', index: 0, content_block: { ...call, input: {} } },
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'input_json_delta', partial_json: JSON.stringify(args) },
+        },
+        { type: 'content_block_stop', index: 0 },
+        {
+          type: 'message_delta',
+          delta: { stop_reason: 'end_turn', stop_sequence: null },
+          usage: { output_tokens: 8 },
+        },
+        { type: 'message_stop' },
+      ]);
+    } else {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ ...responses.anthropic.text, content: [call] }));
+    }
   });
+  const { gateway, makeRequest, options } = await fixture('anthropic', server.baseURL);
+  const expected = {
+    code: 'unsupported_item',
+    retryable: false,
+    message: 'Unsupported SDK response part: part.type=tool-call (providerExecuted=true)',
+  };
+  await expect(gateway.execute(makeRequest(), options)).rejects.toMatchObject({ error: expected });
+  const events: ModelStreamEvent[] = [];
+  for await (const event of gateway.stream(makeRequest(), options)) events.push(event);
+  expect(events.at(-1)).toMatchObject({ type: 'failed', error: expected });
+  expect(events.filter(({ type }) => type === 'finished' || type === 'tool_delta')).toEqual([]);
+  expect(JSON.stringify(events)).not.toContain(apiKey);
 });
 
 it('maps unsupported chat effort and preserves reasoning across successive tool calls', async () => {
@@ -522,6 +654,11 @@ describe.each(['openai-chat', 'anthropic', 'gemini'] as const)('%s adapter over 
       continuation: { protocol, capture: { source: 'sdk', complete: true } },
       toolCalls: [{ toolName: 'weather.lookup', arguments: { kind: 'json', value: args } }],
     });
+    expect(finished.response.continuation.outputItems.map(({ kind }) => kind)).toEqual([
+      'reasoning',
+      'message',
+      'function_call',
+    ]);
     const call = finished.response.toolCalls[0]!;
     const followUp = makeRequest([
       user,
