@@ -397,6 +397,30 @@ const commandSchema = z.discriminatedUnion('type', [
   }),
   z.strictObject({ type: z.literal('run.resume'), runId: brandedId<'run'>() }),
   z.strictObject({
+    type: z.literal('board.action'),
+    runId: brandedId<'run'>(),
+    grant: z.string().uuid(),
+    action: z.discriminatedUnion('kind', [
+      z.strictObject({
+        kind: z.literal('approval'),
+        approvalId: brandedId<'approval'>(),
+        toolCallId: brandedId<'tool-call'>(),
+        approved: z.boolean(),
+        reason: z.string().max(4096),
+      }),
+      z.strictObject({
+        kind: z.literal('planner_hint'),
+        agentSessionId: brandedId<'agent-session'>(),
+        content: z.string().trim().min(1).max(32768),
+      }),
+      z.strictObject({
+        kind: z.literal('stop_worker'),
+        memberId: id,
+        reason: z.string().trim().min(1).max(4000),
+      }),
+    ]),
+  }),
+  z.strictObject({
     type: z.literal('tool.approval.resolve'),
     resume: z.boolean().optional(),
     decision: z.strictObject({
@@ -500,12 +524,16 @@ const collaboratorWrites = [
   'agent.message',
   'agent.followup',
   'run.steer',
+  'board.action',
   'session.btw',
 ] as const;
 const leadWrites = ['tool.approval.resolve', 'run.cancel', 'run.resume'] as const;
 export const gatewayWriteTypes = [...collaboratorWrites, ...leadWrites] as const;
 const gatewayWrites = new Set<string>(gatewayWriteTypes);
 const leadOnly = new Set<string>(leadWrites);
+function isGatewayWrite(type: string): type is (typeof gatewayWriteTypes)[number] {
+  return gatewayWrites.has(type);
+}
 export function gatewayRoleAllows(
   type: HostCommandInput['type'],
   role: 'observer' | 'collaborator' | 'lead',
@@ -524,7 +552,7 @@ export function decodeGatewayCommand(text: string): HostProtocolRequest {
   if (type === 'host.status' || type === 'workspace.query') return request;
   if (!request.actor) throw new RuntimeError('GATEWAY_IDENTITY_REQUIRED', 'Missing authenticated member');
   if (gatewayReads.has(type)) return request;
-  if (!gatewayWrites.has(type) || !gatewayRoleAllows(type, request.actor.role))
+  if (!isGatewayWrite(type) || !gatewayRoleAllows(type, request.actor.role))
     throw new RuntimeError('REMOTE_FORBIDDEN', 'Gateway command is forbidden');
   if (hasApprovalIdentity(request.command))
     throw new RuntimeError('INVALID_COMMAND', 'Remote approval identity is server-assigned');
