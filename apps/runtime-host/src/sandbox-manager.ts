@@ -88,6 +88,11 @@ export interface SandboxProbeContext {
   readonly workSubpath?: string;
 }
 
+export interface WorkspaceSandboxCleanup {
+  readonly started: boolean;
+  run(cleanup: () => Promise<void>): Promise<void>;
+}
+
 export interface SandboxManagerOptions {
   readonly root: string;
   readonly mode: ModeDefinition;
@@ -95,7 +100,7 @@ export interface SandboxManagerOptions {
   readonly allowUnsafeFallback?: boolean;
   readonly runner?: ContainerRunner;
   readonly checkKvmAvailable?: () => boolean;
-  readonly cleanupOrphans?: (cleanup: () => Promise<void>) => Promise<void>;
+  readonly cleanupOrphans?: WorkspaceSandboxCleanup;
 }
 
 export interface SandboxTargetStartInput {
@@ -1394,7 +1399,16 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         return;
       }
       signal?.throwIfAborted();
-      const check = await runner.checkRuntime(backend);
+      // Only metadata queries overlap. An unsuccessful runtime check cannot
+      // claim the workspace cleanup or authorize removing any resources.
+      const labels = { 'saturn.managed': 'true', 'saturn.workspace': workspaceHash };
+      const inspectOrphans = !options.cleanupOrphans?.started;
+      const [check, orphans, orphanNetworks, [image]] = await Promise.all([
+        runner.checkRuntime(backend),
+        inspectOrphans ? runner.listManagedContainers(labels).catch(() => []) : [],
+        inspectOrphans ? runner.listManagedNetworks?.(labels).catch(() => []) : [],
+        Promise.allSettled([resolvedImage ? runner.hasImage(resolvedImage) : false]),
+      ]);
       if (!check.ok) {
         applyFallbackOrThrow(
           'SANDBOX_UNAVAILABLE',
@@ -1405,20 +1419,18 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       signal?.throwIfAborted();
 
       const cleanup = async () => {
-        const labels = { 'saturn.managed': 'true', 'saturn.workspace': workspaceHash };
-        const orphans = await runner.listManagedContainers(labels).catch(() => []);
         for (const orphan of orphans) {
           await runner.removeContainer(orphan.id).catch(() => {});
         }
-        const orphanNetworks = await runner.listManagedNetworks?.(labels).catch(() => []);
         for (const orphanNet of orphanNetworks ?? []) {
           await runner.removeNetwork?.(orphanNet.name).catch(() => {});
         }
       };
-      await (options.cleanupOrphans ? options.cleanupOrphans(cleanup) : cleanup());
+      await (options.cleanupOrphans ? options.cleanupOrphans.run(cleanup) : cleanup());
       signal?.throwIfAborted();
 
-      if (!resolvedImage || !(await runner.hasImage(resolvedImage))) {
+      if (image.status === 'rejected') throw image.reason;
+      if (!resolvedImage || !image.value) {
         applyFallbackOrThrow(
           'SANDBOX_IMAGE_MISSING',
           `Sandbox image "${resolvedImage ?? '(unspecified)'}" is missing locally`,

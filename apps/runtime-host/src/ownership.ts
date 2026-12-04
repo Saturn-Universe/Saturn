@@ -2,12 +2,19 @@ import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import path from 'node:path';
 import { RuntimeError } from '@saturn-universe/core';
+import { windowsPowerShell, pipeScriptArgs } from '@saturn-universe/protocol/host-bootstrap';
+import { windowsGatewayGrant } from './gateway-ipc.js';
 
 export async function acquireOwnership(
   key: string,
   dataDir: string,
   options: { startupTimeoutMs?: number; releaseTimeoutMs?: number } = {},
-): Promise<{ lost: Promise<void>; isHeld(): boolean; release(): Promise<void> }> {
+): Promise<{
+  lost: Promise<void>;
+  isHeld(): boolean;
+  release(): Promise<void>;
+  applyWindowsGrant(request: string): Promise<void>;
+}> {
   const child = startOwner(key, dataDir);
   const exited = new Promise<void>((resolve) => {
     child.once('close', () => resolve());
@@ -18,7 +25,7 @@ export async function acquireOwnership(
   });
   child.stderr.resume();
   try {
-    await waitUntilOwned(child, options.startupTimeoutMs ?? 15000);
+    await waitForReply(child, 'OWNED', options.startupTimeoutMs ?? 15000);
   } catch (error) {
     if (child.exitCode === null && child.signalCode === null) child.kill();
     await exited;
@@ -28,6 +35,11 @@ export async function acquireOwnership(
   return {
     lost: exited,
     isHeld: () => !release && child.exitCode === null && child.signalCode === null,
+    async applyWindowsGrant(request) {
+      const applied = waitForReply(child, 'GRANTED', 10_000);
+      child.stdin.write(request + '\n');
+      await applied;
+    },
     release() {
       release ??= releaseOwner(child, exited, options.releaseTimeoutMs ?? 5000);
       return release;
@@ -51,20 +63,27 @@ function startOwner(key: string, dataDir: string): ChildProcessWithoutNullStream
       { stdio: ['pipe', 'pipe', 'pipe'] },
     );
   return spawn(
-    path.join(
-      process.env.SystemRoot ?? 'C:\\Windows',
-      'System32',
-      'WindowsPowerShell',
-      'v1.0',
-      'powershell.exe',
-    ),
-    [
-      '-NoLogo',
-      '-NoProfile',
-      '-NonInteractive',
-      '-Command',
-      '$m=[Threading.Mutex]::new($false,$env:SATURN_MUTEX_NAME);$held=$false;try {try {$held=$m.WaitOne(0)} catch [Threading.AbandonedMutexException] {$held=$true};if(-not $held){exit 73};[Console]::Out.WriteLine("OWNED");[Console]::Out.Flush();[Console]::In.ReadLine()|Out-Null} finally {if($held){$m.ReleaseMutex()};$m.Dispose()}',
-    ],
+    windowsPowerShell(),
+    pipeScriptArgs(`
+${windowsGatewayGrant}
+$m=[Threading.Mutex]::new($false,$env:SATURN_MUTEX_NAME)
+$held=$false
+try {
+  try { $held=$m.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held=$true }
+  if (-not $held) { exit 73 }
+  [Console]::Out.WriteLine('OWNED')
+  [Console]::Out.Flush()
+  $line=[Console]::In.ReadLine()
+  if ($line) {
+    $fields=$line.Split('|')
+    try {
+      Set-SaturnGatewayAccess $fields[0] $fields[1] $fields[2]
+      [Console]::Out.WriteLine('GRANTED')
+    } catch { [Console]::Out.WriteLine('FAILED') }
+    [Console]::Out.Flush()
+    [Console]::In.ReadLine() | Out-Null
+  }
+} finally { if ($held) { $m.ReleaseMutex() }; $m.Dispose() }`),
     {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -73,7 +92,11 @@ function startOwner(key: string, dataDir: string): ChildProcessWithoutNullStream
   );
 }
 
-function waitUntilOwned(child: ChildProcessWithoutNullStreams, timeoutMs: number): Promise<void> {
+function waitForReply(
+  child: ChildProcessWithoutNullStreams,
+  expected: 'OWNED' | 'GRANTED',
+  timeoutMs: number,
+): Promise<void> {
   return new Promise((resolve, reject) => {
     let buffer = '';
     const cleanup = () => {
@@ -92,15 +115,24 @@ function waitUntilOwned(child: ChildProcessWithoutNullStreams, timeoutMs: number
     };
     const data = (chunk: Buffer) => {
       buffer += chunk.toString();
-      if (buffer.includes('OWNED\n') || buffer.includes('OWNED\r\n')) {
+      if (!buffer.includes('\n')) return;
+      if (buffer.trim() === expected) {
         cleanup();
         resolve();
+      } else {
+        cleanup();
+        reject(new Error('Windows ownership helper failed to apply gateway access'));
       }
     };
     const timer = setTimeout(() => {
       cleanup();
-      reject(new RuntimeError('OWNERSHIP_TIMEOUT', 'OS ownership startup timed out'));
+      reject(
+        expected === 'OWNED'
+          ? new RuntimeError('OWNERSHIP_TIMEOUT', 'OS ownership startup timed out')
+          : new Error('Windows gateway access timed out'),
+      );
     }, timeoutMs);
+    if (child.exitCode !== null || child.signalCode !== null) return exit();
     child.once('error', error);
     child.once('exit', exit);
     child.stdout.on('data', data);

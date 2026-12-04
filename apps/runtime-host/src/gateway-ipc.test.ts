@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { pipeScriptArgs, resolveHostEndpoint, windowsPowerShell } from '@saturn-universe/protocol';
 import { expect, it } from 'vitest';
+import { acquireOwnership } from './ownership.js';
 import { grantGatewayAccess } from './gateway-ipc.js';
 
 it.runIf(process.platform === 'win32')('restricts the gateway grant to the gateway pipe', async () => {
@@ -16,9 +17,10 @@ it.runIf(process.platform === 'win32')('restricts the gateway grant to the gatew
   ];
   const servers = endpoints.map(() => createServer((socket) => socket.resume()));
   const gatewaySid = 'S-1-5-21-1000-2000-3000-1001';
+  const owner = await acquireOwnership(resolveHostEndpoint(root).key, root);
   try {
     await Promise.all(servers.map((server, i) => once(server.listen(endpoints[i]!), 'listening')));
-    await grantGatewayAccess(endpoints[0]!, endpoints[1]!, gatewaySid);
+    await grantGatewayAccess(endpoints[0]!, endpoints[1]!, gatewaySid, owner.applyWindowsGrant);
     const pipeNames = endpoints.map((endpoint) => endpoint.slice(endpoint.lastIndexOf('\\') + 1));
     const script = `
 foreach ($name in @('${pipeNames[0]}','${pipeNames[1]}')) {
@@ -38,6 +40,7 @@ foreach ($name in @('${pipeNames[0]}','${pipeNames[1]}')) {
     });
     expect(stdout.trim().split(/\s+/)).toEqual(['1', '0', '1', '1', '1']);
   } finally {
+    await owner.release();
     for (const server of servers) if (server.listening) server.close();
   }
 });

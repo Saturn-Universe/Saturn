@@ -148,7 +148,12 @@ export async function composeRuntime(
     liveProgress: createLiveText(),
     processManager,
     secrets,
-    cleanupSandboxOrphans: (cleanup) => (sandboxCleanup ??= cleanup()),
+    cleanupSandboxOrphans: {
+      get started() {
+        return sandboxCleanup !== undefined;
+      },
+      run: (cleanup) => (sandboxCleanup ??= cleanup()),
+    },
   };
   return createSessionModeRuntime({
     store,
@@ -168,7 +173,7 @@ type SharedHostServices = {
   liveProgress: ReturnType<typeof createLiveText>;
   processManager: ProcessManager;
   secrets: string[];
-  cleanupSandboxOrphans(cleanup: () => Promise<void>): Promise<void>;
+  cleanupSandboxOrphans: import('./sandbox-manager.js').WorkspaceSandboxCleanup;
 };
 
 async function composeModeRuntime(

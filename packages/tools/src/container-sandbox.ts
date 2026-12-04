@@ -855,8 +855,14 @@ async function captureCombinedCli(
 export function createDockerContainerRunner(dockerBinary = 'docker'): ContainerRunner {
   return {
     async checkRuntime(backend) {
-      const info = await runSimpleCli(dockerBinary, ['info', '--format', '{{json .}}'], 10_000);
-      if (info.error || info.exitCode !== 0) {
+      // Plain Docker only needs a response from the daemon. Request its server version;
+      // enumerating client plugins and all daemon info is only needed for named runtimes.
+      const args =
+        backend === 'docker'
+          ? ['version', '--format', '{{.Server.Version}}']
+          : ['info', '--format', '{{json .}}'];
+      const info = await runSimpleCli(dockerBinary, args, 10_000);
+      if (info.error || info.exitCode !== 0 || !info.stdout.trim()) {
         const detail = info.stderr.trim() || info.error?.message || `exit ${info.exitCode}`;
         return { ok: false, reason: `Docker daemon unavailable: ${detail}` };
       }
