@@ -1122,7 +1122,12 @@ async function assembleRuntime(
     const prepareRun = async (signal: AbortSignal) => {
       if (saturnSandbox) {
         const mainEnv = await environment.load(runId);
-        await saturnSandbox.ensureMainSandbox(runId, mainEnv.route.agentSessionId, mainEnv.route.sessionId);
+        await saturnSandbox.ensureMainSandbox(
+          runId,
+          mainEnv.route.agentSessionId,
+          mainEnv.route.sessionId,
+          signal,
+        );
       }
       await prepare?.(signal);
     };

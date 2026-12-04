@@ -1,17 +1,26 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
 import path from 'node:path';
 import { RuntimeError } from '@saturn-universe/core';
 import type {
   AgentSessionId,
   RunId,
   SandboxBackendKind,
+  SandboxLaunchConfig,
   SandboxNetworkMode,
   SandboxReadonlyMount,
   SandboxResourceLimits,
   ToolObservation,
 } from '@saturn-universe/core';
+import {
+  egressDestinations,
+  EGRESS_PROXY_HOST,
+  EGRESS_PROXY_PORT,
+  EGRESS_PROXY_PROGRAM,
+  isContainerHostname,
+} from './container-egress.js';
 import { terminateProcessTree } from './execution-backend.js';
 import { relativePathWithin } from './path-containment.js';
 import type { ExecCommandInput, ExecutionBackend, ExecutionTarget } from './execution-backend.js';
@@ -19,7 +28,7 @@ import type { ProcessStartInput } from './process-manager.js';
 
 export type ContainerBackendKind = Exclude<SandboxBackendKind, 'host'>;
 
-export interface ContainerStartSpec {
+export interface ContainerStartSpec extends SandboxLaunchConfig {
   readonly backend: ContainerBackendKind;
   readonly name: string;
   readonly image: string;
@@ -28,9 +37,7 @@ export interface ContainerStartSpec {
   readonly workDirReadOnly?: boolean;
   readonly network: SandboxNetworkMode;
   readonly networkName?: string;
-  readonly proxyUrl?: string;
   readonly capAdd?: readonly string[];
-  readonly readonlyMounts?: readonly SandboxReadonlyMount[];
   readonly kvm?: boolean;
   readonly tmpfsSizeMb?: number;
   readonly resources?: SandboxResourceLimits;
@@ -39,6 +46,15 @@ export interface ContainerStartSpec {
   readonly runId: string;
   readonly memberId: string;
   readonly extraLabels?: Readonly<Record<string, string>>;
+}
+
+export interface EgressProxyStartSpec {
+  readonly name: string;
+  readonly image: string;
+  readonly networkName: string;
+  readonly allowedDestinations: readonly string[];
+  readonly labels: Readonly<Record<string, string>>;
+  readonly signal?: AbortSignal;
 }
 
 export interface ContainerExecStreamOptions {
@@ -151,7 +167,12 @@ export interface ContainerRunner {
     input: ProcessStartInput,
     executionKey?: string,
   ): ProcessStartInput;
-  createInternalNetwork?(name: string, labels: Readonly<Record<string, string>>): Promise<void>;
+  createInternalNetwork?(
+    name: string,
+    labels: Readonly<Record<string, string>>,
+    options?: { readonly isolated?: boolean },
+  ): Promise<void>;
+  startEgressProxy?(spec: EgressProxyStartSpec): Promise<{ readonly containerId: string }>;
   connectNetwork?(networkName: string, containerId: string, aliases?: readonly string[]): Promise<void>;
   disconnectNetwork?(networkName: string, containerId: string): Promise<void>;
   removeNetwork?(networkName: string): Promise<void>;
@@ -634,6 +655,16 @@ export function buildDockerRunArgs(spec: ContainerStartSpec): string[] {
     if (!/^[A-Z0-9_]+$/.test(cap)) {
       throw new RuntimeError('SANDBOX_CONFIG_INVALID', `Invalid Linux capability: "${cap}"`);
     }
+    if (
+      spec.network === 'strict_proxy' &&
+      ['ALL', 'CAP_NET_ADMIN', 'CAP_NET_RAW', 'CAP_SYS_ADMIN', 'NET_ADMIN', 'NET_RAW', 'SYS_ADMIN'].includes(
+        cap,
+      )
+    )
+      throw new RuntimeError(
+        'SANDBOX_CONFIG_INVALID',
+        `Capability ${cap} is incompatible with strict proxy isolation`,
+      );
     args.push(`--cap-add=${cap}`);
   }
   if (spec.user && spec.backend !== 'sysbox') {
@@ -648,9 +679,25 @@ export function buildDockerRunArgs(spec: ContainerStartSpec): string[] {
     args.push(`--network=${spec.networkName?.trim() || 'bridge'}`);
   } else if (spec.network === 'proxy') {
     args.push(`--network=${spec.networkName?.trim() || 'bridge'}`);
-    if (spec.proxyUrl?.trim()) {
-      args.push('-e', `HTTP_PROXY=${spec.proxyUrl.trim()}`, '-e', `HTTPS_PROXY=${spec.proxyUrl.trim()}`);
-    }
+  } else if (spec.network === 'strict_proxy') {
+    if (
+      spec.backend !== 'docker' ||
+      !spec.networkName ||
+      !/^saturn-egress-[a-z0-9-]+$/.test(spec.networkName) ||
+      spec.proxyUrl !== undefined ||
+      Object.keys(spec.extraHosts ?? {}).length
+    )
+      throw new RuntimeError('SANDBOX_CONFIG_INVALID', 'Strict proxy requires a Host-owned Docker network');
+    args.push(`--network=${spec.networkName}`, '--dns=127.0.0.1');
+  }
+  for (const [host, address] of Object.entries(spec.extraHosts ?? {})) {
+    if (
+      !isContainerHostname(host) ||
+      (!isIP(address) &&
+        (address !== 'host-gateway' || (spec.network !== 'proxy' && spec.network !== 'bridge')))
+    )
+      throw new RuntimeError('SANDBOX_CONFIG_INVALID', 'Invalid sandbox extra host mapping');
+    args.push('--add-host', `${host}:${address}`);
   }
 
   if (spec.kvm === true) {
@@ -687,6 +734,27 @@ export function buildDockerRunArgs(spec: ContainerStartSpec): string[] {
   if (gpu !== undefined) args.push('--gpus', `device=${gpu}`);
   args.push('-w', workDirContainer);
   args.push('-e', 'HOME=/tmp', '-e', 'TERM=xterm-256color', '-e', 'SATURN_SANDBOX=1');
+  for (const [key, value] of Object.entries(spec.env ?? {})) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || typeof value !== 'string' || value.includes('\0'))
+      throw new RuntimeError('SANDBOX_CONFIG_INVALID', 'Invalid sandbox environment variable');
+    if (spec.network === 'strict_proxy' && /^(?:https?|all)_proxy$/i.test(key))
+      throw new RuntimeError(
+        'SANDBOX_CONFIG_INVALID',
+        'Strict proxy environment must use the Host-owned proxy',
+      );
+    args.push('-e', `${key}=${value}`);
+  }
+  const proxy =
+    spec.network === 'strict_proxy'
+      ? `http://${EGRESS_PROXY_HOST}:${EGRESS_PROXY_PORT}`
+      : spec.network === 'proxy'
+        ? spec.proxyUrl?.trim()
+        : undefined;
+  if (proxy) {
+    for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'])
+      args.push('-e', `${key}=${proxy}`);
+    if (spec.network === 'strict_proxy') args.push('-e', `ALL_PROXY=${proxy}`, '-e', `all_proxy=${proxy}`);
+  }
   args.push(spec.image, '/bin/sh', '-c', 'trap "exit 0" TERM INT; while :; do sleep 3600; done');
   if (args.includes('--privileged')) {
     throw new RuntimeError('SANDBOX_CONFIG_INVALID', 'Privileged sandbox containers are forbidden');
@@ -963,10 +1031,12 @@ export function createDockerContainerRunner(dockerBinary = 'docker'): ContainerR
       const res = await runSimpleCli(dockerBinary, args, 30_000);
       if (res.error || res.exitCode !== 0) {
         const msg = res.stderr.trim() || res.error?.message || `docker run exited ${res.exitCode}`;
+        if (!/already in use/i.test(msg)) await runSimpleCli(dockerBinary, ['rm', '-f', spec.name]);
         throw new RuntimeError('SANDBOX_START_FAILED', `Failed to start sandbox container: ${msg}`);
       }
       const containerId = res.stdout.trim().split(/\r?\n/)[0]?.trim();
       if (!containerId) {
+        await runSimpleCli(dockerBinary, ['rm', '-f', spec.name]);
         throw new RuntimeError('SANDBOX_START_FAILED', 'docker run returned no container ID');
       }
       return { containerId };
@@ -1164,8 +1234,16 @@ export function createDockerContainerRunner(dockerBinary = 'docker'): ContainerR
       await runSimpleCli(dockerBinary, ['rm', '-f', containerId], 15_000);
     },
 
-    async createInternalNetwork(name, labels) {
+    async createInternalNetwork(name, labels, options) {
       const args = ['network', 'create', '--internal'];
+      if (options?.isolated) {
+        args.push(
+          '--driver=bridge',
+          '--ipv6=false',
+          '--opt',
+          'com.docker.network.bridge.gateway_mode_ipv4=isolated',
+        );
+      }
       for (const [key, value] of Object.entries(labels)) {
         args.push('--label', `${key}=${value}`);
       }
@@ -1173,11 +1251,93 @@ export function createDockerContainerRunner(dockerBinary = 'docker'): ContainerR
       const res = await runSimpleCli(dockerBinary, args, 15_000);
       if (res.error || res.exitCode !== 0) {
         const msg = res.stderr.trim() || res.error?.message || `docker network create exited ${res.exitCode}`;
-        if (/already exists/i.test(msg)) return;
+        if (/already exists/i.test(msg)) {
+          if (!options?.isolated) return;
+        } else if (res.error && options?.isolated) {
+          await runSimpleCli(dockerBinary, ['network', 'rm', name]);
+        }
         throw new RuntimeError(
           'SANDBOX_NETWORK_FAILED',
           `Failed to create internal network "${name}": ${msg}`,
         );
+      }
+    },
+
+    async startEgressProxy(spec) {
+      spec.signal?.throwIfAborted();
+      assertValidImageName(spec.image);
+      const allowed = egressDestinations(spec.allowedDestinations);
+      const args = [
+        'run',
+        '-d',
+        '--init',
+        '--name',
+        spec.name,
+        '--network',
+        spec.networkName,
+        '--network-alias',
+        EGRESS_PROXY_HOST,
+        '--read-only',
+        '--cap-drop=ALL',
+        '--security-opt=no-new-privileges',
+        '--pids-limit=64',
+        '--memory=64m',
+        '--user=65534:65534',
+        '--entrypoint=python3',
+        '--pull=never',
+      ];
+      for (const [key, value] of Object.entries(spec.labels)) args.push('--label', `${key}=${value}`);
+      args.push(
+        spec.image,
+        '-I',
+        '-S',
+        '-c',
+        EGRESS_PROXY_PROGRAM,
+        JSON.stringify(allowed),
+        String(EGRESS_PROXY_PORT),
+      );
+      let remove = true;
+      try {
+        const started = await runSimpleCli(dockerBinary, args, 30_000);
+        if (started.exitCode !== 0 || !started.stdout.trim()) {
+          if (/already in use/i.test(started.stderr)) remove = false;
+          throw new RuntimeError('SANDBOX_START_FAILED', 'Could not start the strict egress proxy container');
+        }
+        const containerId = started.stdout.trim();
+        const readyBy = performance.now() + 8000;
+        while (performance.now() < readyBy) {
+          spec.signal?.throwIfAborted();
+          const ready = await runSimpleCli(
+            dockerBinary,
+            [
+              'exec',
+              containerId,
+              'python3',
+              '-I',
+              '-c',
+              'import socket,sys; socket.create_connection((socket.gethostbyname(socket.gethostname()), int(sys.argv[1])), 0.5).close()',
+              String(EGRESS_PROXY_PORT),
+            ],
+            1500,
+            spec.signal,
+          );
+          if (ready.exitCode === 0) {
+            // Connect only after the listener has bound the isolated address, so the outbound bridge exposes no listener.
+            const connected = await runSimpleCli(dockerBinary, ['network', 'connect', 'bridge', containerId]);
+            spec.signal?.throwIfAborted();
+            if (connected.exitCode !== 0)
+              throw new RuntimeError(
+                'SANDBOX_NETWORK_FAILED',
+                'Could not attach the strict egress proxy to the outbound bridge',
+              );
+            return { containerId };
+          }
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new RuntimeError('SANDBOX_START_FAILED', 'Strict egress proxy did not become ready');
+      } catch (error) {
+        if (remove) await runSimpleCli(dockerBinary, ['rm', '-f', spec.name]);
+        throw error;
       }
     },
 
