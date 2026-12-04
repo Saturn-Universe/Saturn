@@ -23,6 +23,7 @@ import type {
 import { formatDuration } from './duration.js';
 import { CliError, formatCommandDiagnostic, formatDiagnosticReference } from './cli-diagnostics.js';
 import { approvalCommand, sendHostCommand } from './host-command.js';
+import { renderOperatorRequest } from './operator-command.js';
 import type { HostLaunchOptions, ManagedHost } from './host-launcher.js';
 import { applyReplSessionMode, createReplHostConnection } from './repl-host.js';
 import { createReplRunObserver } from './repl-run-observer.js';
@@ -175,6 +176,11 @@ function createApprovalQueue(
       const approval = pending.find(({ approvalId }) => !shown.has(approvalId));
       if (!approval) return;
       const { approvalId, toolCallId, toolName } = approval;
+      if (approval.operator) {
+        shown.add(approvalId);
+        report(renderOperatorRequest(approvalId, approval.operator, approval.memberId));
+        continue;
+      }
       const controller = new AbortController();
       active = { approvalId, controller };
       shown.add(approvalId);
@@ -235,6 +241,7 @@ function createApprovalQueue(
                 approvalId: approval.request.approvalId,
                 resources: approval.request.resources ?? [],
                 reason: approval.request.reason ?? '',
+                ...(approval.request.operator ? { operator: approval.request.operator } : {}),
                 ...(memberId ? { memberId } : {}),
               },
             ];
@@ -245,6 +252,9 @@ function createApprovalQueue(
     },
     get resolved() {
       return resolved;
+    },
+    get onlyOperatorPending() {
+      return pending.length > 0 && pending.every(({ operator }) => operator !== undefined);
     },
     async close() {
       update([]);
@@ -1765,12 +1775,17 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       }
 
       if (result.status === 'paused') {
-        pauseReason = result.pauseReason ?? 'unknown';
+        pauseReason =
+          result.pauseReason === 'approval' && approvals.onlyOperatorPending
+            ? 'operator'
+            : (result.pauseReason ?? 'unknown');
         observedResumeState = { runId, state: 'paused' };
         const actions =
-          pauseReason === 'PLUGIN_VERSION_UNAVAILABLE'
-            ? '恢复原插件版本后使用 /resume，或使用 /cancel 结束任务'
-            : '核对后使用 /reconcile 或 /resume 继续';
+          pauseReason === 'operator'
+            ? '使用 /respond 回应或取消人工请求'
+            : pauseReason === 'PLUGIN_VERSION_UNAVAILABLE'
+              ? '恢复原插件版本后使用 /resume，或使用 /cancel 结束任务'
+              : '核对后使用 /reconcile 或 /resume 继续';
         tui.setEntry({
           kind: 'system',
           text: `[已暂停] 原因：${pauseReason}，${actions}`,

@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { isTerminalRunStatus } from '@saturn-universe/protocol';
+import type { RunProgressApproval } from '@saturn-universe/protocol';
 import { createSessionHistoryLoader, historyEntryKey } from './session-history.js';
 import { CliError } from './cli-diagnostics.js';
 import { attach } from './attach.js';
 import { sendHostCommand } from './host-command.js';
+import { operatorCommand, renderOperatorRequest } from './operator-command.js';
 import { connectRemoteHost } from './repl-host.js';
 import type { GatewayInfo, RemoteHostTransport } from './remote-http.js';
 import { renderProgressEvent } from './renderer.js';
@@ -73,6 +75,9 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
           { command: '/approve', takesArgs: true, summary: '批准指定审批 ID' },
           { command: '/deny', takesArgs: true, summary: '拒绝指定审批 ID' },
         ]
+      : []),
+    ...(can('operator.respond')
+      ? [{ command: '/respond', takesArgs: true, summary: '回应或取消当前运行的人工请求' }]
       : []),
     ...(can('run.cancel') ? [{ command: '/cancel', takesArgs: true, summary: '取消当前或指定运行' }] : []),
     ...(can('run.resume') ? [{ command: '/resume', takesArgs: true, summary: '恢复当前或指定运行' }] : []),
@@ -149,20 +154,37 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
       tui?.leave();
     }
   }
-  function pending(approvalId: string, toolCallId: string, toolName: string) {
-    approvalCalls.set(approvalId, toolCallId);
+  function pending(
+    approvalId: string,
+    toolCallId: string,
+    toolName: string,
+    operator?: RunProgressApproval['operator'],
+    memberId?: string,
+  ) {
+    if (!operator) approvalCalls.set(approvalId, toolCallId);
     syncCollaboration();
     if (reportedApprovals.has(approvalId)) return;
     reportedApprovals.add(approvalId);
-    print('待审批 · ' + toolName + ' · ' + approvalId);
+    print(
+      operator
+        ? renderOperatorRequest(approvalId, operator, memberId, can('operator.respond'))
+        : '待审批 · ' + toolName + ' · ' + approvalId,
+    );
   }
-  function decided(approvalId: string, approved: boolean, decidedBy: string) {
+  function decided(approvalId: string, approved: boolean, decidedBy: string, operator = false) {
     approvalCalls.delete(approvalId);
     syncCollaboration();
     const key = 'resolved:' + approvalId;
     if (reportedApprovals.has(key)) return;
     reportedApprovals.add(key);
-    print((approved ? '已批准' : '已拒绝') + ' · ' + decidedBy + ' · ' + approvalId);
+    const status = operator
+      ? approved
+        ? '人工请求已回应'
+        : '人工请求已取消'
+      : approved
+        ? '已批准'
+        : '已拒绝';
+    print(status + ' · ' + decidedBy + ' · ' + approvalId);
   }
   async function stop() {
     observer?.abort();
@@ -193,19 +215,26 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
           const active = new Set(frame.result.pendingApprovals.map(({ approvalId }) => approvalId));
           for (const id of approvalCalls.keys()) if (!active.has(id)) approvalCalls.delete(id);
           for (const approval of frame.result.pendingApprovals)
-            pending(approval.approvalId, approval.toolCallId, approval.toolName);
+            pending(
+              approval.approvalId,
+              approval.toolCallId,
+              approval.toolName,
+              approval.operator,
+              approval.memberId,
+            );
           syncCollaboration();
         }
         for (const event of frame.result.events ?? []) {
           if (
-            event.type === 'tool.approval.resolved' &&
+            (event.type === 'tool.approval.resolved' || event.type === 'operator.resolved') &&
             typeof event.approvalId === 'string' &&
             typeof event.approved === 'boolean' &&
             typeof event.decidedBy === 'string'
           ) {
-            decided(event.approvalId, event.approved, event.decidedBy);
+            decided(event.approvalId, event.approved, event.decidedBy, event.type === 'operator.resolved');
             continue;
           }
+          if (event.type === 'operator.requested') continue;
           for (const item of event.undelivered ?? []) {
             if (!agentId || agentId === item.agentSessionId)
               print(['未送达', item.memberId, item.agentSessionId, item.commandId].join(' · '));
@@ -329,10 +358,16 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
       const run = await sendHostCommand(transport, { type: 'run.query', runId });
       if (generation !== view) return;
       showStatus(runId, run.status);
-      for (const { call, approval } of run.tools ?? []) {
-        if (approval?.status === 'pending') pending(approval.request.approvalId, call.id, call.toolName);
+      for (const { call, approval, memberId } of run.tools ?? []) {
+        if (approval?.status === 'pending')
+          pending(approval.request.approvalId, call.id, call.toolName, approval.request.operator, memberId);
         else if (approval?.decision?.approved !== undefined && approval.decision.decidedBy)
-          decided(approval.request.approvalId, approval.decision.approved, approval.decision.decidedBy);
+          decided(
+            approval.request.approvalId,
+            approval.decision.approved,
+            approval.decision.decidedBy,
+            Boolean(approval.request.operator),
+          );
       }
       for (const receipt of (run.deliveries ?? [])
         .filter((d) => !agentId || d.agentSessionId === agentId)
@@ -446,6 +481,17 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
           continue;
         }
         await selection;
+        if (cmd === '/respond') {
+          if (!can('operator.respond')) throw new CliError('REMOTE_FORBIDDEN');
+          if (!runId || !arg) throw new CliError('INVALID_TARGET');
+          const result = await sendHostCommand(transport, operatorCommand(runId, [arg, ...extra]));
+          print(
+            (result.outcome === 'resolved' ? '人工请求已处理' : '人工请求已经处理') +
+              ' · ' +
+              result.requestId,
+          );
+          continue;
+        }
         if (cmd === '/approve' || cmd === '/deny') {
           if (!can('tool.approval.resolve')) throw new CliError('REMOTE_FORBIDDEN');
           const toolCallId = arg && approvalCalls.get(arg);

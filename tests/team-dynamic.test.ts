@@ -9,6 +9,7 @@ import type {
   CommandId,
   EventPosition,
   HostCommand,
+  MemberActor,
   RunId,
   RuntimeEvent,
   SessionId,
@@ -19,6 +20,7 @@ import type {
 } from '@saturn-universe/core';
 import { openSqliteStore } from '@saturn-universe/storage';
 import { composeRuntime } from '../apps/runtime-host/src/composition.js';
+import { authorizeMemberScope } from '../apps/runtime-host/src/remote-access.js';
 import {
   formatProviderCatalog,
   parseProviderCatalog,
@@ -51,6 +53,8 @@ async function setupTeamHost(
     attempts?: number;
     diagnostics?: string[];
     workerRouting?: boolean;
+    remoteWrite?: boolean;
+    wallTimeMs?: number;
   } = {},
 ) {
   const fixture = await modelFixture(handler);
@@ -66,6 +70,7 @@ async function setupTeamHost(
     workspace_tools: options.workspaceTools ?? false,
     run_defaults: {
       max_model_attempts: options.attempts ?? (options.asyncCoordinator ? 24 : 16),
+      ...(options.wallTimeMs !== undefined ? { wall_time_ms: options.wallTimeMs } : {}),
       ...(options.asyncCoordinator ? { mode_ref: 'async@1', max_parallel_tools: 1 } : {}),
       ...(options.workerRouting ? { mode_ref: 'planner@1', max_total_tokens: 50000 } : {}),
     },
@@ -74,6 +79,7 @@ async function setupTeamHost(
         ? {
             'async@1': {
               display_name: 'Async Team Mode',
+              ...(options.remoteWrite ? { remote_write: true } : {}),
               sandbox: { backend: 'host', scope: 'none' },
               team: {
                 async_coordinator: true,
@@ -196,6 +202,248 @@ async function setupTeamHost(
     },
   };
 }
+
+it('restores a Worker operator request and resumes its Turn after a scoped external confirmation', async () => {
+  let spawned = false;
+  let workerSawConfirmation = false;
+  const f = await setupTeamHost(
+    (body) => {
+      const input = body.input as { type: string; call_id?: string; output?: string }[];
+      const output = input.find(
+        ({ type, call_id }) => type === 'function_call_output' && call_id === 'external',
+      );
+      if (output) {
+        workerSawConfirmation = output.output?.includes('external_complete') ?? false;
+        return final('Operator confirmed. Worker finished.', 'worker_answered');
+      }
+      if (input.some(({ type }) => type === 'function_call_output'))
+        return final('Coordinator finished.', 'coordinator');
+      const history = JSON.stringify(input);
+      if (history.includes('OPERATOR EXTERNAL TASK'))
+        return call(
+          'ask_operator',
+          { kind: 'external', prompt: 'Finish linking the account in the browser.' },
+          'external',
+        );
+      if (history.includes('SIBLING INDEPENDENT TASK')) return final('Sibling finished.', 'sibling');
+      if (!spawned && history.includes('Open external operator request')) {
+        spawned = true;
+        return call(
+          'spawn_team',
+          {
+            reason: 'Run independently',
+            concurrency: 1,
+            members: [
+              { id: 'alpha', parent: 'main', task: 'OPERATOR EXTERNAL TASK' },
+              { id: 'beta', parent: 'main', task: 'SIBLING INDEPENDENT TASK' },
+            ],
+          },
+          'spawn_operator',
+        );
+      }
+      return final('Coordinator finished.', 'coordinator');
+    },
+    { asyncCoordinator: true, remoteWrite: true },
+  );
+  try {
+    const { runId } = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        content: [{ type: 'text', text: 'Open external operator request' }],
+      },
+    })) as { runId: RunId };
+    await expect
+      .poll(
+        async () => (await f.store.stateReader.team!(runId))?.members.map(({ id, status }) => [id, status]),
+        { timeout: 8000 },
+      )
+      .toEqual(
+        expect.arrayContaining([
+          ['alpha', 'paused'],
+          ['beta', 'completed'],
+        ]),
+      );
+    const [waiting] = await f.store.pendingApprovals(runId);
+    const { approvalId: requestId } = waiting!.approval!.request;
+    expect(
+      await f.send({ type: 'run.progress', runId, after: '0' as EventPosition, limit: 100 }),
+    ).toMatchObject({
+      pendingApprovals: [
+        expect.objectContaining({
+          approvalId: requestId,
+          memberId: 'alpha',
+          operator: { kind: 'external', prompt: 'Finish linking the account in the browser.' },
+        }),
+      ],
+      events: expect.arrayContaining([
+        expect.objectContaining({ type: 'operator.requested', agentSessionId: waiting!.agentSessionId }),
+      ]),
+    });
+    await f.reopen();
+    expect(await f.store.pendingApprovals(runId)).toMatchObject([
+      {
+        agentSessionId: waiting!.agentSessionId,
+        turnId: waiting!.turnId,
+        approval: { status: 'pending', request: { approvalId: requestId } },
+      },
+    ]);
+    await expect(
+      f.send({
+        type: 'tool.approval.resolve',
+        decision: {
+          approvalId: requestId,
+          toolCallId: waiting!.call.id,
+          approved: true,
+          decidedAt: new Date().toISOString(),
+          decidedBy: 'local',
+          reason: 'bypass',
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'OPERATOR_RESPONSE_REQUIRED' });
+    await expect(
+      f.send({ type: 'operator.respond', runId, requestId, response: { kind: 'text', text: 'wrong kind' } }),
+    ).rejects.toMatchObject({ code: 'OPERATOR_RESPONSE_INVALID' });
+    const lead: MemberActor = {
+      kind: 'user',
+      id: 'lead',
+      memberId: 'lead',
+      deviceId: 'lead-device',
+      name: 'Lead',
+      role: 'lead',
+    };
+    const command = {
+      type: 'operator.respond',
+      runId,
+      requestId,
+      response: { kind: 'external_complete' },
+    } as const;
+    const { sessionId: otherSessionId } = (await f.send({
+      type: 'session.create',
+      workspaceId: f.workspaceId,
+      title: 'Separate Run',
+    })) as { sessionId: SessionId };
+    const { runId: otherRunId } = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: otherSessionId,
+        content: [{ type: 'text', text: 'Independent session.' }],
+      },
+    })) as { runId: RunId };
+    await expect(f.send({ ...command, runId: otherRunId })).rejects.toMatchObject({
+      code: 'OPERATOR_REQUEST_NOT_FOUND',
+    });
+    const envelope = {
+      protocolVersion: 1,
+      requestId: randomUUID(),
+      commandId: randomUUID() as CommandId,
+      command,
+    } as const;
+    await expect(
+      authorizeMemberScope(f.store, {
+        ...envelope,
+        actor: lead,
+        memberScope: { sessionIds: ['other-session'] },
+      }),
+    ).rejects.toMatchObject({ code: 'REMOTE_FORBIDDEN' });
+    await expect(
+      f.host.handle({ ...envelope, actor: { ...lead, role: 'collaborator' } }),
+    ).rejects.toMatchObject({ code: 'REMOTE_FORBIDDEN' });
+    const receipt = await f.host.handle({ ...envelope, actor: lead });
+    expect(receipt).toMatchObject({ requestId, runId, outcome: 'resolved' });
+    expect(await f.host.handle({ ...envelope, actor: lead })).toEqual(receipt);
+    expect(
+      await f.host.handle({ ...envelope, commandId: randomUUID() as CommandId, actor: lead }),
+    ).toMatchObject({ outcome: 'already_processed' });
+    await expect
+      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 8000 })
+      .toBe('completed');
+    const settled = await f.store.toolReader.read(waiting!.call.id);
+    expect(settled).toMatchObject({
+      agentSessionId: waiting!.agentSessionId,
+      turnId: waiting!.turnId,
+      status: 'settled',
+      result: { outcome: { status: 'success', data: { kind: 'external_complete' } } },
+    });
+    expect(workerSawConfirmation).toBe(true);
+  } finally {
+    await f.close();
+  }
+}, 25000);
+
+it.each(['cancel', 'expire'] as const)(
+  'settles an operator choice request when it expires or is cancelled (%s)',
+  async (finish) => {
+    let asked = false;
+    const f = await setupTeamHost(
+      () => {
+        if (asked) return final('Operator request closed.', 'operator_closed');
+        asked = true;
+        return call(
+          'ask_operator',
+          {
+            kind: 'choice',
+            prompt: 'Select a configuration.',
+            options: [
+              { id: 'low', label: 'Low' },
+              { id: 'high', label: 'High' },
+            ],
+          },
+          'choose_operator',
+        );
+      },
+      { ...(finish === 'expire' ? { wallTimeMs: 1500 } : {}) },
+    );
+    try {
+      const { runId } = (await f.send({
+        type: 'run.submit',
+        input: {
+          workspaceId: f.workspaceId,
+          sessionId: f.sessionId,
+          content: [{ type: 'text', text: 'Request a choice.' }],
+        },
+      })) as { runId: RunId };
+      await expect
+        .poll(async () => (await f.store.pendingApprovals(runId)).length, { timeout: 6000 })
+        .toBe(1);
+      const [waiting] = await f.store.pendingApprovals(runId);
+      const requestId = waiting!.approval!.request.approvalId;
+      if (finish === 'cancel') {
+        await expect(
+          f.send({
+            type: 'operator.respond',
+            runId,
+            requestId,
+            response: { kind: 'choice', optionId: 'invalid' },
+          }),
+        ).rejects.toMatchObject({ code: 'OPERATOR_RESPONSE_INVALID' });
+        await f.send({ type: 'operator.respond', runId, requestId, response: { kind: 'cancel' } });
+      }
+      await expect
+        .poll(async () => (await f.store.toolReader.read(waiting!.call.id)).status, { timeout: 7000 })
+        .toBe('settled');
+      const code = finish === 'cancel' ? 'OPERATOR_REQUEST_CANCELLED' : 'OPERATOR_REQUEST_EXPIRED';
+      expect((await f.store.toolReader.read(waiting!.call.id)).result?.outcome).toMatchObject({
+        status: 'denied',
+        error: { code },
+      });
+      if (finish === 'expire')
+        await expect(
+          f.send({
+            type: 'operator.respond',
+            runId,
+            requestId,
+            response: { kind: 'choice', optionId: 'low' },
+          }),
+        ).rejects.toMatchObject({ code });
+    } finally {
+      await f.close();
+    }
+  },
+  15000,
+);
 
 it('freezes static worker routes and limits before committing the Run', async () => {
   const f = await setupTeamHost(

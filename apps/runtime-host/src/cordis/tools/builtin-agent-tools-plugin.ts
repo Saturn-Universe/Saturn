@@ -10,6 +10,7 @@ import type {
   ToolSpec,
 } from '@saturn-universe/core';
 import {
+  createAskOperatorTool,
   createCounterTool,
   createDataReviewTool,
   createPlannerTool,
@@ -181,6 +182,7 @@ export function createBuiltinAgentToolsPlugin(
         { binding: createPlannerTool({ legacyLimits: true }), versions: ['planner'], priority: 2 },
         { binding: createPlannerTool(), versions: [], priority: 2 },
         { binding: createDataReviewTool(previousDataReview), versions: [dataReviewToolSet], priority: 3 },
+        { binding: createAskOperatorTool(), versions: [], priority: 4 },
         ...(skillService && skillService.skills.length > 0
           ? [{ binding: createNativeSkillTool(skillService), versions: sets.defaultVersions, priority: 4 }]
           : []),

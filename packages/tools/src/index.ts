@@ -2,6 +2,7 @@ export { Registry } from './registry.js';
 export { createToolExecutor, maxPluginTimeoutMs } from './executor.js';
 export type { Executor, ExecutorDependencies } from './executor.js';
 export { createCounterTool } from './counter.js';
+export { askOperatorToolName, createAskOperatorTool } from './operator.js';
 export { createPlannerTool, plannerToolName } from './planner.js';
 export { createExploreHypothesesTool, exploreHypothesesToolName } from './search.js';
 export type { ExploreHypothesisInput } from './search.js';

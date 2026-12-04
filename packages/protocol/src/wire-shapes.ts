@@ -36,6 +36,17 @@ export const approvalSummary = {
   approvalId: approvalIdentity.approvalId,
   resources: z.array(z.string()).readonly(),
   reason: z.string(),
+  operator: z
+    .discriminatedUnion('kind', [
+      z.object({ kind: z.literal('text'), prompt: z.string() }),
+      z.object({ kind: z.literal('external'), prompt: z.string() }),
+      z.object({
+        kind: z.literal('choice'),
+        prompt: z.string(),
+        options: z.array(z.object({ id: z.string(), label: z.string() })).readonly(),
+      }),
+    ])
+    .optional(),
 };
 
 export function toolApprovalIdentitiesAreUnique(

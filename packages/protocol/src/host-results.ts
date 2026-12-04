@@ -71,6 +71,7 @@ export interface HostCommandResults {
   readonly 'surface.query': SurfaceQueryResult;
   readonly 'context.query': ContextQueryResult;
   readonly 'tool.approval.resolve': Readonly<z.output<typeof approvalResolution>>;
+  readonly 'operator.respond': Readonly<z.output<typeof operatorResponseReceipt>>;
   readonly 'tool.reconcile': Readonly<z.output<typeof toolReconciliation>>;
 }
 
@@ -85,6 +86,10 @@ const sessionModeSelection = sessionCreation.extend({ mode: modeSummary, cursor:
 const runId = z.custom<RunId>(hasIdentifier);
 const runSubmission = z.object({ runId, turnId: z.custom<TurnId>(hasIdentifier), cursor });
 const runResume = z.object({ runId, cursor: eventPosition });
+const operatorResponseReceipt = runResume.extend({
+  requestId: z.custom<ApprovalId>(hasIdentifier),
+  outcome: z.enum(['resolved', 'already_processed']),
+});
 const runCancellation = runResume.extend({ status: z.string().optional() });
 const deliveryFields = z.object({
   commandId: z.string(),
@@ -191,6 +196,14 @@ export function validHostCommandResult(command: HostCommand, result: unknown): b
       return validSurfaceQueryResult(result, command.agentSessionId);
     case 'context.query':
       return validContextQueryResult(result, command.runId);
+    case 'operator.respond': {
+      const receipt = operatorResponseReceipt.safeParse(result);
+      return (
+        receipt.success &&
+        receipt.data.runId === command.runId &&
+        receipt.data.requestId === command.requestId
+      );
+    }
     case 'tool.approval.resolve': {
       const receipt = approvalResolution.safeParse(result);
       return (
