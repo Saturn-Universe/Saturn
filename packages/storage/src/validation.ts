@@ -60,6 +60,7 @@ const zeroAllowedLimitKeys = new Set([
   'maxToolCalls',
   'maxSteps',
   'maxTotalTokens',
+  'maxTurns',
   'subagentMaxModelAttempts',
   'wallTimeMs',
   'subagentWallTimeMs',
@@ -109,6 +110,8 @@ function validatePayloadNumbers(
     for (const [key, value] of Object.entries(config.limits)) {
       if (value !== undefined) count(value, !zeroAllowedLimitKeys.has(key));
     }
+    if (config.workerLimits?.maxTotalTokens !== undefined) count(config.workerLimits.maxTotalTokens);
+    if (config.workerLimits?.maxTurns !== undefined) count(config.workerLimits.maxTurns);
     Object.values(config.retry).forEach((value) => count(value, true));
     if (config.team !== undefined) validateTeamConfig(config.team);
     if (config.teamMaxDepth !== undefined) count(config.teamMaxDepth, true);

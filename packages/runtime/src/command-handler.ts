@@ -24,16 +24,26 @@ import type {
   SessionId,
   SurfaceQuerySnapshot,
   AgentSessionId,
+  TeamConfig,
+  TeamMemberConfig,
   RunId,
   TurnId,
   MessageId,
 } from '@saturn-universe/core';
 import type { CommandDependencies } from './command-dependencies.js';
+import { fallbackWorkerConfig } from './team-admission.js';
 type PrepareAgentConfig = (
   config: RunConfig,
   role: 'main' | 'worker' | 'planner',
   id: AgentSessionId,
 ) => RunConfig;
+type PrepareWorkerConfig = (
+  runId: RunId,
+  parent: RunConfig,
+  team: TeamConfig,
+  id: AgentSessionId,
+  member: TeamMemberConfig,
+) => Promise<RunConfig>;
 export function createCommandHandler(d: CommandDependencies) {
   return {
     async handle(
@@ -42,6 +52,7 @@ export function createCommandHandler(d: CommandDependencies) {
       identity?: { version: 2; hash: string },
       prepareAgentConfig?: PrepareAgentConfig,
       actor: EventMetadata['actor'] = { kind: 'user', id: 'local' },
+      prepareWorkerConfig?: PrepareWorkerConfig,
     ): Promise<JsonValue> {
       if (command.type.endsWith('.query'))
         return query(
@@ -54,7 +65,14 @@ export function createCommandHandler(d: CommandDependencies) {
       const previous = await d.receipt(commandId, commandHash);
       if (previous) return result(previous);
       const { state } = await (d.reader.admission ? d.reader.admission(command) : d.reader.snapshot());
-      const events = decide(state, command, d, identity?.version, prepareAgentConfig);
+      const events = await decide(
+        state,
+        command,
+        d,
+        identity?.version,
+        prepareAgentConfig,
+        prepareWorkerConfig,
+      );
       const streams = streamsRequiredForCommit(events);
       const receipt = await d.commit.commit({
         commandId,
@@ -72,13 +90,14 @@ export function createCommandHandler(d: CommandDependencies) {
     },
   };
 }
-function decide(
+async function decide(
   s: AdmissionState,
   c: RuntimeCommand,
   d: CommandDependencies,
   identityVersion?: 2,
   prepareAgentConfig?: PrepareAgentConfig,
-): EventIntent[] {
+  prepareWorkerConfig?: PrepareWorkerConfig,
+): Promise<EventIntent[]> {
   const occurredAt = d.now();
   const event = <T extends EventType>(type: T, scope: ScopeFor<T>, payload: EventDataMap[T]): EventIntent =>
     ({
@@ -189,7 +208,7 @@ function decide(
         Object.values(s.turns)
           .filter((t) => t.agentSessionId === agentSessionId)
           .reduce((max, t) => Math.max(max, t.ordinal), 0) + 1;
-      return [
+      const runEvents = [
         event('run.created', runScope, {
           runId,
           inputMessageId: messageId,
@@ -206,11 +225,21 @@ function decide(
             ...(team ? { teamMemberId: teamRootId } : {}),
           },
         }),
-        ...(team?.members.flatMap(({ id: teamMemberId }) => {
+      ];
+      const workerEvents: EventIntent[] = [];
+      if (team) {
+        for (const member of team.members) {
           const agentId = d.id() as AgentId;
           const agentSessionId = d.id() as AgentSessionId;
-          const workerConfig = prepareAgentConfig?.(input.config, 'worker', agentSessionId) ?? input.config;
-          return [
+          const workerConfig = prepareWorkerConfig
+            ? await prepareWorkerConfig(runId, mainConfig, team, agentSessionId, member)
+            : (() => {
+                const config = prepareAgentConfig?.(input.config, 'worker', agentSessionId) ?? input.config;
+                return member.providerId !== undefined || member.modelId !== undefined || member.limits
+                  ? fallbackWorkerConfig(config, member)
+                  : config;
+              })();
+          workerEvents.push(
             event(
               'agent.created',
               { kind: 'workspace', workspaceId },
@@ -246,11 +275,15 @@ function decide(
                 agentSessionId,
                 role: 'worker',
                 config: workerConfig,
-                teamMemberId,
+                teamMemberId: member.id,
               },
             }),
-          ];
-        }) ?? []),
+          );
+        }
+      }
+      return [
+        ...runEvents,
+        ...workerEvents,
         ...(planner && input.plannerConfig
           ? (() => {
               const plannerAgentId = d.id() as AgentId;

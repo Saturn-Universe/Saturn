@@ -139,6 +139,11 @@ const team = z.strictObject({
       sandboxProfile: z.enum(['default', 'readonly', 'build']).optional(),
       workSubpath: z.string().optional(),
       modeRef: id.optional(),
+      providerId: id.optional(),
+      modelId: id.optional(),
+      limits: z
+        .strictObject({ maxTotalTokens: nonnegative.optional(), maxTurns: nonnegative.optional() })
+        .optional(),
     }),
   ),
   concurrency: positive.optional(),
@@ -200,6 +205,7 @@ const config = z.strictObject({
       maxToolCalls: nonnegative,
       maxSteps: nonnegative,
       maxTotalTokens: nonnegative,
+      maxTurns: nonnegative.optional(),
       subagentMaxModelAttempts: nonnegative.optional(),
       wallTimeMs: positive.optional(),
       subagentWallTimeMs: positive.optional(),
