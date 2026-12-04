@@ -24,6 +24,7 @@ import type {
   SurfaceReader,
   RuntimeStateReader,
   ToolExecutionReader,
+  ToolExecutionQuery,
   ToolCallId,
   JournalWriter,
   JournalAppendRequest,
@@ -106,6 +107,7 @@ export interface SqliteStore extends RuntimeCommit, EventReader, JournalWriter {
   stateReader: RuntimeStateReader;
   toolReader: ToolExecutionReader & {
     readMany(ids: readonly ToolCallId[]): Promise<WorkerResult<'callsById'>>;
+    settled(runId: RunId, query: ToolExecutionQuery): Promise<WorkerResult<'settledToolExecutions'>>;
   };
   artifactStore: ArtifactStore;
   verify(): Promise<{
@@ -229,6 +231,7 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
   const toolReader: SqliteStore['toolReader'] = {
     read: (id) => call('call', id),
     readMany: (ids) => call('callsById', ids),
+    settled: (id, query) => call('settledToolExecutions', id, query),
     pending: (id) => call('pending', id),
     approval: (id) => call('approval', id),
   };

@@ -31,6 +31,7 @@ import type {
   BudgetUsage,
   RunState,
   ModelResponse,
+  AgentExecutionRole,
 } from './contracts.js';
 
 export interface AdmissionState {
@@ -85,6 +86,16 @@ export interface ExecutionEnvironment {
   readonly workingDirectory: string;
   readonly membership?: RunAgent;
 }
+export function primaryAgentRole(config: RunConfig): 'planner' | 'main' {
+  return config.toolSetVersion === 'planner' || config.modeRef === 'planner@1' ? 'planner' : 'main';
+}
+
+export function agentExecutionRole(config: RunConfig, membership?: RunAgent): AgentExecutionRole {
+  if (membership?.searchBranchId !== undefined) return 'search';
+  if (membership?.role === 'worker') return membership.teamMemberId === undefined ? 'planner' : 'worker';
+  return primaryAgentRole(config);
+}
+
 export function configForDerivedAgent(
   config: RunConfig,
   role: 'worker' | 'search',

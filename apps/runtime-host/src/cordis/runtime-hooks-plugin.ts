@@ -1,5 +1,10 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { RuntimeError, rewriteModelRequest, tightenToolPermission } from '@saturn-universe/core';
+import {
+  RuntimeError,
+  rewriteModelRequest,
+  snapshotToolPermissionRequest,
+  tightenToolPermission,
+} from '@saturn-universe/core';
 import type { HookBinding, HookRegistry, RuntimeHooks } from '@saturn-universe/core';
 import {
   contributionScopeKey,
@@ -109,17 +114,24 @@ export const runtimeHooksPlugin = {
             async evaluateToolPermission(request, permission) {
               // Await each bound contribution. Cordis bail would stop at the first Promise.
               for (const evaluate of permissions) {
-                const proposed = await evaluate(structuredClone(request), structuredClone(permission));
+                const proposed = await evaluate(
+                  snapshotToolPermissionRequest(request),
+                  structuredClone(permission),
+                );
                 permission = tightenToolPermission(permission, proposed);
               }
               return permission;
             },
           }),
           ...(formats.length && {
-            async formatToolResult(result, text) {
+            async formatToolResult(result, text, context) {
               let replacement: string | undefined;
               for (const format of formats) {
-                const proposed = await format(structuredClone(result), replacement ?? text);
+                const proposed = await format(
+                  structuredClone(result),
+                  replacement ?? text,
+                  context ? { ...context } : undefined,
+                );
                 if (proposed === undefined) continue;
                 if (typeof proposed !== 'string')
                   throw new RuntimeError(

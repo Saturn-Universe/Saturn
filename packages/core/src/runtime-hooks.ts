@@ -1,5 +1,5 @@
 import { RuntimeError } from './diagnostics.js';
-import type { ModelRequest, RuntimeHooks, ToolPermission } from './contracts.js';
+import type { ModelRequest, RuntimeHooks, ToolPermission, ToolPermissionRequest } from './contracts.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return (
@@ -9,11 +9,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   );
 }
 
-function freezeSnapshot(value: unknown): void {
+export function freezeSnapshot<T>(value: T): T {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {
     Object.freeze(value);
     for (const child of Object.values(value)) freezeSnapshot(child);
   }
+  return value;
+}
+
+export function snapshotToolPermissionRequest(request: ToolPermissionRequest): ToolPermissionRequest {
+  const snapshot = structuredClone(request);
+  freezeSnapshot(snapshot.arguments);
+  Object.defineProperty(snapshot, 'arguments', { writable: false, configurable: false });
+  return snapshot;
 }
 
 export async function rewriteModelRequest(
