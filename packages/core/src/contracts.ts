@@ -1700,7 +1700,9 @@ export interface ToolExecutor {
   recover(input: ToolBatchInput): Promise<ToolBatchResult>;
 }
 
-export interface ToolPermissionRequest {
+export type AgentExecutionRole = 'main' | 'worker' | 'planner' | 'search';
+
+export interface ToolPermissionPolicyRequest {
   readonly toolCallId: ToolCallId;
   readonly definition: ToolDefinition;
   readonly argumentsHash: string;
@@ -1708,13 +1710,21 @@ export interface ToolPermissionRequest {
   readonly policyVersion: string;
   readonly runId: RunId;
 }
+export interface ToolPermissionRequest extends ToolPermissionPolicyRequest {
+  /** JSON input validated against the frozen tool schema. Hooks receive a deep-frozen snapshot. */
+  readonly arguments: JsonValue;
+  readonly agentSessionId: AgentSessionId;
+  /** Team member ID, omitted for callers without a team membership. */
+  readonly memberId?: string;
+  readonly role: AgentExecutionRole;
+}
 export type ToolPermission =
   | { readonly decision: 'allow' }
   | { readonly decision: 'deny'; readonly reason: string }
   | { readonly decision: 'ask'; readonly reason: string };
 export type PermissionMode = 'strict' | 'default' | 'full';
 export interface ToolPermissionPolicy {
-  evaluate(request: ToolPermissionRequest): Promise<ToolPermission>;
+  evaluate(request: ToolPermissionPolicyRequest): Promise<ToolPermission>;
 }
 
 export interface HookBinding {
@@ -1743,7 +1753,11 @@ export interface RuntimeHooks {
     permission: ToolPermission,
   ): HookResult<ToolPermission>;
   /** Replace model-facing text in a settled result. The original result is isolated. */
-  formatToolResult?(result: ToolResult, text: string): HookResult<string>;
+  formatToolResult?(
+    result: ToolResult,
+    text: string,
+    context?: Pick<ToolContext, 'runId' | 'agentSessionId' | 'signal'>,
+  ): HookResult<string>;
 }
 export interface ToolApprovalRequest {
   readonly approvalId: ApprovalId;
@@ -1814,6 +1828,31 @@ export interface ToolExecutionReader {
   read(toolCallId: ToolCallId): Promise<ToolExecution>;
   pending(turnId: TurnId): Promise<readonly ToolExecution[]>;
   approval(approvalId: ApprovalId): Promise<ToolApprovalState>;
+}
+
+export interface ToolExecutionQuery {
+  readonly agentSessionId?: AgentSessionId;
+  readonly toolCallId?: ToolCallId;
+  readonly after?: EventPosition;
+  readonly limit?: number;
+}
+
+export interface SettledToolExecution {
+  readonly position: EventPosition;
+  readonly runId: RunId;
+  readonly agentSessionId: AgentSessionId;
+  readonly memberId?: string;
+  readonly role: AgentExecutionRole;
+  readonly toolCallId: ToolCallId;
+  readonly toolName: string;
+  readonly arguments: Extract<ToolCall['arguments'], { kind: 'json' }> | { readonly kind: 'invalid' };
+  readonly result: ToolResult;
+  readonly status: 'settled';
+}
+
+export interface SettledToolExecutionPage {
+  readonly records: readonly SettledToolExecution[];
+  readonly nextAfter?: EventPosition;
 }
 
 export type ContextPhase = 'core' | 'mode' | 'tools' | 'session' | 'extensions';

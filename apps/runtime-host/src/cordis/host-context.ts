@@ -1,7 +1,14 @@
 import { Context } from '@deepseek-ai/cordis';
 import type { Fiber } from '@deepseek-ai/cordis';
 import { RuntimeError } from '@saturn-universe/core';
-import type { EventPosition, LoggerPort, ModeDefinition } from '@saturn-universe/core';
+import type {
+  EventPosition,
+  LoggerPort,
+  ModeDefinition,
+  RunId,
+  SettledToolExecutionPage,
+  ToolExecutionQuery,
+} from '@saturn-universe/core';
 import type { SqliteStore } from '@saturn-universe/storage';
 import type { PluginSessionPaths, SaturnPluginRegistrarV1 } from '@saturn-universe/plugin-sdk';
 import { createHostLogger } from '../logger.js';
@@ -37,6 +44,7 @@ type PluginHostServices = Pick<
   | 'syncWorkspaceSubpaths'
   | 'onWorkerLifecycle'
 > & {
+  queryToolExecutions?: (runId: RunId, query: ToolExecutionQuery) => Promise<SettledToolExecutionPage>;
   defineSandboxJob?: (
     pluginId: string,
     ...args: Parameters<NonNullable<SaturnPluginRegistrarV1['defineSandboxJob']>>

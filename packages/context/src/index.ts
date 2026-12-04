@@ -322,11 +322,14 @@ export function createContextComposer(
     const format = (await d.hooks?.(input.config, input))?.formatToolResult;
     const formatToolResult: RuntimeHooks['formatToolResult'] =
       format &&
-      ((result, text) =>
-        waitForOperation(
-          AbortSignal.any([input.signal, AbortSignal.timeout(input.config.limits.modelTimeoutMs)]),
-          () => format(result, text),
-        ));
+      ((result, text) => {
+        const signal = AbortSignal.any([
+          input.signal,
+          AbortSignal.timeout(input.config.limits.modelTimeoutMs),
+        ]);
+        const { runId, agentSessionId } = input;
+        return waitForOperation(signal, () => format(result, text, { runId, agentSessionId, signal }));
+      });
     const state = side?.snapshot ?? (await d.reader.read(input.agentSessionId, input.runId));
     if (
       state.surface.agentSessionId !== input.agentSessionId ||

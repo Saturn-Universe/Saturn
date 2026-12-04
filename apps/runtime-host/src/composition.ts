@@ -69,7 +69,7 @@ import { freezeContextExtensions } from './context-extensions.js';
 import { createLiveText, runProgress, runTimeline } from './progress.js';
 import { createSkillRegistryService } from './skills-runtime.js';
 import { interactiveToolPolicies, isInteractiveToolPolicy } from './cordis/tools/tools-core-plugin.js';
-import { createToolResultReader } from './tool-result.js';
+import { createPluginToolExecutionReader, createToolResultReader } from './tool-result.js';
 import { createRunCheckpoint } from './run-checkpoint.js';
 import { resolvePluginSessionPaths } from './session-paths.js';
 import { defineSandboxJob } from './sandbox-job.js';
@@ -354,6 +354,7 @@ async function assembleRuntime(
       redactValue(value) {
         return redactExportValue(value, secrets) as JsonValue;
       },
+      queryToolExecutions: createPluginToolExecutionReader(store.toolReader, shared.secrets),
       ...(toolLayers.processManager
         ? {
             defineSandboxJob: (pluginId, definition) =>

@@ -1,6 +1,62 @@
-import { RuntimeError } from '@saturn-universe/core';
-import type { ToolBinding, ToolCallId, ToolExecutionReader } from '@saturn-universe/core';
+import { freezeSnapshot, RuntimeError } from '@saturn-universe/core';
+import type {
+  ContentPart,
+  JsonValue,
+  RunId,
+  SettledToolExecutionPage,
+  ToolBinding,
+  ToolCallId,
+  ToolExecutionQuery,
+  ToolExecutionReader,
+  ToolOutcome,
+} from '@saturn-universe/core';
 import { toolResultTextPage } from '@saturn-universe/context';
+import type { SqliteStore } from '@saturn-universe/storage';
+import { redactExportValue } from './logger.js';
+
+export function createPluginToolExecutionReader(
+  reader: Pick<SqliteStore['toolReader'], 'settled'>,
+  hostSecrets: readonly string[],
+) {
+  return async (runId: RunId, query: ToolExecutionQuery): Promise<SettledToolExecutionPage> => {
+    const { page, toolCredentials } = await reader.settled(runId, query);
+    const secrets = [...hostSecrets, ...toolCredentials];
+    const redact = <T extends JsonValue>(value: T) => redactExportValue(value, secrets) as T;
+    const records = page.records.map((record) => {
+      const { arguments: args, result } = record;
+      const { outcome, evidenceRef, ...fact } = result;
+      const redactPart = (part: ContentPart): ContentPart => {
+        switch (part.type) {
+          case 'text':
+            return { type: 'text', text: redact(part.text) };
+          case 'file':
+            return { ...part, name: redact(part.name) };
+          case 'image':
+            return part.alt === undefined ? part : { ...part, alt: redact(part.alt) };
+        }
+      };
+      const data = outcome.data === undefined ? {} : { data: redact(outcome.data) };
+      const redactedOutcome: ToolOutcome =
+        outcome.status === 'success'
+          ? { status: 'success', content: outcome.content.map(redactPart), ...data }
+          : {
+              status: outcome.status,
+              error: { ...outcome.error, message: redact(outcome.error.message) },
+              ...data,
+            };
+      return {
+        ...record,
+        arguments: args.kind === 'json' ? { ...args, value: redact(args.value) } : args,
+        result: {
+          ...fact,
+          outcome: redactedOutcome,
+          ...(evidenceRef === undefined ? {} : { evidenceRef: redact(evidenceRef) }),
+        },
+      };
+    });
+    return freezeSnapshot({ ...page, records });
+  };
+}
 
 interface ReadToolResultInput {
   tool_call_id: string;
