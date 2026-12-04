@@ -1,10 +1,12 @@
 import {
+  agentExecutionRole,
   canonicalJson,
   earlierDeadline,
   isLimited,
   reportDiagnostic,
   resolveSubagentWallTimeMs,
   RuntimeError,
+  snapshotToolPermissionRequest,
   tightenToolPermission,
   validateArtifactRef,
   validateStartedRun,
@@ -48,7 +50,7 @@ import type {
   RunId,
   RunConfig,
   RuntimeHooks,
-  ToolPermissionRequest,
+  ToolPermissionPolicyRequest,
 } from '@saturn-universe/core';
 import type { Registry } from './registry.js';
 import { dataReviewToolName } from './data-review.js';
@@ -308,13 +310,13 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
           await reject(d, env, current, error.code, error.message, true);
           continue;
         }
-        const request: ToolPermissionRequest = {
+        const request: ToolPermissionPolicyRequest = {
           toolCallId: current.call.id,
           definition: current.definition,
           argumentsHash: d.hash(current.call.arguments),
           resources,
           policyVersion: env.config.policyVersion,
-          runId: input.runId,
+          runId: env.route.runId,
         };
         let permission = await d.policy.evaluate(request);
         if (
@@ -325,11 +327,20 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
         const hook = d.hooks?.(env.config, env).evaluateToolPermission;
         if (hook) {
           try {
+            const snapshot = snapshotToolPermissionRequest({
+              ...request,
+              arguments: current.call.arguments.value,
+              agentSessionId: env.route.agentSessionId,
+              ...(env.membership?.teamMemberId === undefined
+                ? {}
+                : { memberId: env.membership.teamMemberId }),
+              role: agentExecutionRole(env.config, env.membership),
+            });
             permission = tightenToolPermission(
               permission,
               await waitForOperation(
                 AbortSignal.any([input.signal, AbortSignal.timeout(env.config.limits.toolTimeoutMs)]),
-                () => hook(structuredClone(request), structuredClone(permission)),
+                () => hook(snapshot, structuredClone(permission)),
               ),
             );
           } catch (error) {

@@ -1,5 +1,6 @@
 import semver from 'semver';
 import type {
+  AgentExecutionRole,
   AgentSessionId,
   ArtifactRef,
   ContextProvider,
@@ -7,14 +8,23 @@ import type {
   JsonValue,
   LoggerPort,
   ProviderProfile,
+  RunId,
   RuntimeHooks,
+  SettledToolExecutionPage,
   ToolContext,
   ToolDefinition,
+  ToolExecutionQuery,
   ToolHandler,
   ToolRegistrationOptions,
 } from '@saturn-universe/core';
 
 export type { ContextProviderInput, ToolContext };
+export type {
+  SettledToolExecution,
+  SettledToolExecutionPage,
+  ToolExecutionQuery,
+  ToolPermissionRequest,
+} from '@saturn-universe/core';
 
 export const SATURN_PLUGIN_API_VERSION = 1;
 export const SATURN_PLUGIN_SDK_VERSION = '0.1.3-dev.9';
@@ -29,7 +39,7 @@ interface PluginV1 {
   readonly version: string;
 }
 
-export type SaturnAgentRoleV1 = 'main' | 'worker' | 'planner' | 'search';
+export type SaturnAgentRoleV1 = AgentExecutionRole;
 export type SaturnPluginScopeV1 =
   | { readonly kind: 'global' }
   | { readonly kind: 'role'; readonly roles: readonly SaturnAgentRoleV1[] }
@@ -130,6 +140,10 @@ export interface SaturnPluginRegistrarV1 {
   }>;
   /** Subscribe to worker sandbox lifecycle events emitted by the Host team scheduler. */
   onWorkerLifecycle?(listener: (event: WorkerLifecycleEvent) => void | Promise<void>): () => void;
+  /** Read a redacted page of settled calls while handling a Host callback for the current Run. */
+  queryToolExecutions?(
+    query?: ToolExecutionQuery & { readonly runId?: RunId },
+  ): Promise<SettledToolExecutionPage>;
   /** Report non-sensitive plugin runtime status fields (such as a local board URL) to the Host. */
   reportStatus?(status: Readonly<Record<string, JsonValue>> | undefined): void;
   registerTool(

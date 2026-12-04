@@ -297,6 +297,7 @@ export default {
 | `registerModelProfile(profile)`                        | Contributes a `ProviderProfile`                                                                          |
 | `registerContextProvider(provider, options?)`          | Injects prompt or background sections during context assembly                                            |
 | `registerHook(hook, options?)`                         | Registers `RuntimeHooks` (e.g., `evaluateToolPermission` for monotonic permission tightening)            |
+| `queryToolExecutions(query?)`                           | Reads a redacted page of settled tools in the Run of the current Host callback                           |
 | `onDispose(cleanup)`                                   | Registers async cleanup invoked when the plugin deactivates or the Host shuts down                       |
 
 Valid `SaturnPluginScopeV1` shapes:
@@ -306,6 +307,14 @@ Valid `SaturnPluginScopeV1` shapes:
 - `{ kind: 'agentSession', agentSessionId }`
 
 ---
+
+### Tool permissions and execution records
+
+`evaluateToolPermission(request, permission)` receives the validated tool `arguments` as a deep-frozen snapshot, along with the Host's `agentSessionId`, team `memberId` when assigned, and `role`. A single Agent has role `main` or `planner` according to its tool set and mode. Return `ask` or `deny` to tighten an existing permission.
+
+Use `await api.queryToolExecutions?.({ agentSessionId, limit })` inside a registered tool handler, context provider, runtime hook, or worker lifecycle listener. The Host supplies the current Run scope and rejects requests for any other Run. Omit `agentSessionId` to include all Agent Sessions in the Run, or provide `toolCallId` to select one call. Pass `nextAfter` as `after` to continue in settlement order. The default page limit is 20 records and the maximum is 50.
+
+Records include the caller, tool name, structured arguments, final outcome, and any retained artifact references. The Host redacts credentials and returns retained results, including large outputs. Invalid JSON inputs are represented as `{ kind: 'invalid' }`.
 
 ### Offline jobs and durable outputs
 

@@ -1,10 +1,12 @@
 import {
+  agentExecutionRole,
   DEFAULT_SESSION_EXPORT_LIMIT,
   DEFAULT_SESSION_LIST_LIMIT,
   eventPositionCodec,
   MAX_SESSION_EXPORT_LIMIT,
   MAX_SESSION_LIST_LIMIT,
   isTodoStatus,
+  isEventPosition,
   modelReasoningSummary,
   nonTerminalRunStatuses,
   RuntimeError,
@@ -38,6 +40,8 @@ import type {
   SessionSurface,
   SessionUsageBucket,
   SessionUsageSummary,
+  SettledToolExecution,
+  SettledToolExecutionPage,
   Turn,
   Step,
   EventDataMap,
@@ -46,6 +50,7 @@ import type {
   ToolDefinition,
   ToolApprovalState,
   ToolCallId,
+  ToolExecutionQuery,
   ToolOutcome,
   TurnId,
 } from '@saturn-universe/core';
@@ -304,6 +309,52 @@ export function createProjectionReaders(
     callsById(ids: readonly ToolCallId[]) {
       const { state } = current();
       return ids.map((id) => found(state.calls[id]));
+    },
+    settledToolExecutions(runId: RunId, { agentSessionId, toolCallId, after, limit = 20 }: ToolExecutionQuery) {
+      const { state, generation } = current();
+      if (!Number.isInteger(limit) || limit < 1 || limit > 50)
+        throw new RuntimeError('INVALID_ARGUMENTS', 'Tool execution page limit must be between 1 and 50');
+      if (after !== undefined && !isEventPosition(after))
+        throw new RuntimeError('INVALID_CURSOR', 'Invalid tool execution cursor');
+      const start = after === undefined ? 0n : eventPositionCodec.toDatabase(after);
+      const rows = db
+        .prepare(
+          `SELECT c.tool_call_id, e.position
+           FROM tool_calls c
+           JOIN session_messages m ON m.generation=c.generation AND m.message_id=c.result_message_id
+           JOIN events e ON e.event_id=m.source_event_id
+           WHERE c.generation=? AND c.run_id=? AND c.status='settled' AND e.position>?
+             ${agentSessionId === undefined ? '' : 'AND c.agent_session_id=?'}
+             ${toolCallId === undefined ? '' : 'AND c.tool_call_id=?'}
+           ORDER BY e.position LIMIT ?`,
+        )
+        .safeIntegers()
+        .iterate(
+          generation,
+          runId,
+          start,
+          ...(agentSessionId === undefined ? [] : [agentSessionId]),
+          ...(toolCallId === undefined ? [] : [toolCallId]),
+          limit + 1,
+        );
+      const { entries: records, nextPosition } = collectSessionPage(rows, limit, (row): SettledToolExecution => {
+        const { agentSessionId, call, result } = found(state.calls[String(row.tool_call_id)]);
+        const member = found(state.memberships[`${runId}:${agentSessionId}`]);
+        return {
+          position: eventPositionCodec.fromDatabase(row.position as bigint),
+          runId,
+          agentSessionId,
+          ...(member.teamMemberId === undefined ? {} : { memberId: member.teamMemberId }),
+          role: agentExecutionRole(member.config, member),
+          toolCallId: call.id,
+          toolName: call.toolName,
+          arguments: call.arguments.kind === 'json' ? call.arguments : { kind: 'invalid' },
+          result: found(result),
+          status: 'settled',
+        };
+      });
+      const page: SettledToolExecutionPage = { records, ...(nextPosition ? { nextAfter: nextPosition } : {}) };
+      return { page, toolCredentials: records.length ? readToolCredentials(db, 'run_id', runId) : [] };
     },
     pending: (id: TurnId) => calls(id, true),
     approval(id: ApprovalId): ToolApprovalState {
@@ -873,11 +924,11 @@ function collectSessionPage<T extends { readonly position: string }>(
   rows: Iterable<Row>,
   limit: number,
   format: (row: Row) => T,
-) {
+): { entries: T[]; nextPosition?: T['position'] } {
   const entries: T[] = [];
   let bytes = 0;
   for (const row of rows) {
-    if (entries.length >= limit) return { entries, nextPosition: entries.at(-1)?.position };
+    if (entries.length >= limit) return { entries, nextPosition: entries.at(-1)!.position };
     const entry = format(row);
     const entryBytes = Buffer.byteLength(JSON.stringify(entry));
     // Return at least one row when available so the caller can advance.
@@ -1180,14 +1231,24 @@ export function readSessionExport(
       };
     },
   );
-  const toolCredentials = db
+  return {
+    sessionId: targetSessionId,
+    through,
+    records,
+    toolCredentials: readToolCredentials(db, 'session_id', targetSessionId),
+    ...(nextAfter ? { nextAfter } : {}),
+  };
+}
+
+function readToolCredentials(db: Database, scope: 'session_id' | 'run_id', id: string): string[] {
+  return db
     .prepare(
       `SELECT json_extract(e.payload_json, '$.call.arguments.value.auth') AS auth
        FROM events_decoded e
-       WHERE e.session_id = ? AND e.event_type = 'tool.call.requested'
+       WHERE e.${scope} = ? AND e.event_type = 'tool.call.requested'
          AND json_type(e.payload_json, '$.call.arguments.value.auth') = 'object'`,
     )
-    .all(targetSessionId)
+    .all(id)
     .flatMap(({ auth }) => {
       if (typeof auth !== 'string') return [];
       const value = JSON.parse(auth) as { token?: unknown; cookie?: unknown; password?: unknown } | null;
@@ -1201,13 +1262,6 @@ export function readSessionExport(
           : []),
       ].filter((secret): secret is string => typeof secret === 'string' && Boolean(secret.trim()));
     });
-  return {
-    sessionId: targetSessionId,
-    through,
-    records,
-    toolCredentials,
-    ...(nextAfter ? { nextAfter } : {}),
-  };
 }
 export function readAdmission(
   db: Database,
