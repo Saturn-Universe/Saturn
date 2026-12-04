@@ -43,6 +43,7 @@ import {
   readCheckpoint,
   seedCheckpoint,
   installCheckpoint,
+  encodeProjectionCheckpoint,
   type CheckpointTarget,
   type CheckpointData,
 } from './projection-checkpoint.js';
@@ -119,6 +120,8 @@ function scheduleCheckpoint(force = false): void {
 }
 
 async function encodeCheckpoint(target: CheckpointTarget): Promise<CheckpointData> {
+  // During close all prior writes have drained. This worker already owns the exact final state.
+  if (closingCheckpoints) return encodeProjectionCheckpoint(state, target.generation);
   const worker = (checkpointWorker ??= new Worker(new URL('./checkpoint-worker.js', import.meta.url), {
     workerData: options.filename,
   }));

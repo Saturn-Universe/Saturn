@@ -123,6 +123,17 @@ export interface CheckpointData extends CheckpointTarget {
   bytes: number;
 }
 
+export function encodeProjectionCheckpoint(state: ProjectionState, generation: number): CheckpointData {
+  const serialized = Buffer.from(JSON.stringify(state));
+  return {
+    generation,
+    position: state.through,
+    compressed: compressStoredJson(serialized),
+    digest: snapshotDigest(serialized),
+    bytes: serialized.length,
+  };
+}
+
 // A newly built generation can always recover by replaying from the empty projection.
 // This small, fixed seed is prepared outside SQLite transactions.
 const emptySnapshot = Buffer.from(JSON.stringify(initialProjection()));

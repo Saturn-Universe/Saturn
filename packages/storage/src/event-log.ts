@@ -1,6 +1,6 @@
 import { eventPositionCodec, RuntimeError } from '@saturn-universe/core';
 import type { EventPosition, RuntimeEvent } from '@saturn-universe/core';
-import { projectBatch, type ProjectionState } from '@saturn-universe/projections';
+import { createProjectionReplay, type ProjectionState } from '@saturn-universe/projections';
 import type { Database, Row, Statement } from './driver.js';
 import { canonicalDigest } from './integrity.js';
 import { decodeStoredRuntimeEvent } from './validation.js';
@@ -100,26 +100,26 @@ function* readEventPages(query: Statement, after: bigint, through: bigint) {
 
 export function replayTail(
   db: Database,
-  initial: ProjectionState,
+  state: ProjectionState,
   through: EventPosition,
   recordCause?: (event: RuntimeEvent) => void,
 ): ProjectionState {
-  let replayed = initial;
+  const apply = createProjectionReplay(state, canonicalDigest);
   let batch: RuntimeEvent[] = [];
   for (const { event, endsCommand } of readCompleteEventLog(
     db,
-    initial.through,
+    state.through,
     through,
     recordCause !== undefined,
   )) {
     recordCause?.(event);
     batch.push(event);
     if (endsCommand) {
-      replayed = projectBatch(replayed, batch, canonicalDigest);
+      apply(batch);
       batch = [];
     }
   }
-  if (replayed.through !== through)
+  if (state.through !== through)
     throw new RuntimeError('PROJECTION_FAILED', 'EventLog tail ended before head');
-  return replayed;
+  return state;
 }
