@@ -1,0 +1,21 @@
+name: Documentation issue
+description: Report missing, unclear, or incorrect Saturn documentation.
+labels: [documentation]
+body:
+  - type: input
+    id: page
+    attributes:
+      label: Page URL or file path
+      description: For missing documentation, point to where you looked for it.
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What is missing, unclear, or incorrect?
+    validations:
+      required: true
+  - type: textarea
+    id: suggested-change
+    attributes:
+      label: Suggested change

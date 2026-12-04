@@ -1,0 +1,24 @@
+name: Feature request
+description: Suggest a new Saturn capability or an improvement to an existing one.
+type: Feature
+labels: [enhancement]
+body:
+  - type: textarea
+    id: use-case
+    attributes:
+      label: What are you trying to do?
+      description: Describe your use case and where Saturn falls short.
+    validations:
+      required: true
+  - type: textarea
+    id: desired-outcome
+    attributes:
+      label: What would help?
+      description: Explain the outcome you want.
+    validations:
+      required: true
+  - type: textarea
+    id: current-workaround
+    attributes:
+      label: How do you handle this today?
+      description: Share any workarounds or alternatives you have tried.
