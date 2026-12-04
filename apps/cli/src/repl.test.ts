@@ -82,6 +82,13 @@ const mocks = vi.hoisted(() => ({
   send: vi.fn(),
   slash: vi.fn(),
   createTui: vi.fn(),
+  prepareSelfUpdate: vi.fn(),
+  installSelfUpdate: vi.fn(),
+}));
+vi.mock('./self-update.js', async (original) => ({
+  ...(await original<typeof import('./self-update.js')>()),
+  prepareSelfUpdate: mocks.prepareSelfUpdate,
+  installSelfUpdate: mocks.installSelfUpdate,
 }));
 vi.mock('./attach.js', () => ({ attach: mocks.attach }));
 vi.mock('./host-command.js', async (original) => ({
@@ -117,6 +124,7 @@ let submissions: (string | null)[];
 let snapshots: OrbitalViewModel[];
 let selectSatelliteHandler: ((memberId: string) => void | Promise<void>) | undefined;
 let interruptHandler: (() => void) | undefined;
+let immediateHandler: ((line: string) => void) | undefined;
 let olderHistoryHandler: (() => void) | undefined;
 const approval = vi.fn();
 const promptChoice = vi.fn();
@@ -154,6 +162,7 @@ beforeEach(() => {
     model = { ...options.initialModel, entries: [], scrollOffset: 0, buffer: '', cursor: 0, color: false };
     selectSatelliteHandler = undefined;
     interruptHandler = undefined;
+    immediateHandler = undefined;
     olderHistoryHandler = undefined;
     return {
       enter: enterTui,
@@ -166,7 +175,9 @@ beforeEach(() => {
       clearEntries() {},
       showHistoryPreview,
       onDetach() {},
-      onImmediateSubmission() {},
+      onImmediateSubmission(handler: (line: string) => void) {
+        immediateHandler = handler;
+      },
       onSteer() {},
       closeSideQuestion() {},
       onInterrupt(handler: () => void) {
@@ -201,6 +212,64 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
+
+it.each(['completed', 'detached'] as const)(
+  'installs only after a scheduled Run has completed (%s)',
+  async (outcome) => {
+    const plan = { current: '1.0.0', target: '1.1.0' };
+    const stopHostProcess = vi.fn();
+    mocks.ensureHost.mockResolvedValue({
+      owned: true,
+      status: hostStatusFixture({}),
+      stop: stopHostProcess,
+    });
+    mocks.prepareSelfUpdate.mockResolvedValueOnce(plan);
+    mocks.slash.mockImplementationOnce(async (_line, _state, hooks) => {
+      await hooks.requestUpdate();
+      return 'continue';
+    });
+    promptChoice.mockResolvedValueOnce('install');
+    let finishRun!: () => void;
+    mocks.attach.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishRun = () =>
+            resolve(
+              outcome === 'completed'
+                ? { cursor: '1', status: 'completed' }
+                : { cursor: '1', detached: true },
+            );
+        }),
+    );
+    const replDone = startRepl({ workdir: process.cwd() });
+    await vi.waitFor(() => expect(finishRun).toBeTypeOf('function'));
+    immediateHandler!('/update');
+    await vi.waitFor(() => expect(model.statusHint).toBe('Run 结束后更新 Saturn。'));
+    expect(promptChoice).toHaveBeenCalledWith(
+      expect.objectContaining({
+        subtitle: '1.0.0 → 1.1.0',
+        options: [
+          { id: 'install', label: '结束后更新' },
+          { id: 'close', label: '关闭' },
+        ],
+      }),
+    );
+    expect(mocks.installSelfUpdate).not.toHaveBeenCalled();
+    finishRun();
+    await replDone;
+    if (outcome === 'completed') {
+      expect(mocks.installSelfUpdate).toHaveBeenCalledExactlyOnceWith(plan, expect.any(Function));
+      expect(mocks.ensureHost).toHaveBeenCalledWith(process.cwd(), expect.objectContaining({ detach: true }));
+      expect(stopHostProcess).not.toHaveBeenCalled();
+      expect(leaveTui.mock.invocationCallOrder[0]).toBeLessThan(
+        mocks.installSelfUpdate.mock.invocationCallOrder[0]!,
+      );
+    } else {
+      expect(mocks.installSelfUpdate).not.toHaveBeenCalled();
+      expect(appendEntry).toHaveBeenCalledWith('system', 'Run 尚未结束。任务完成后可重新运行 /update。');
+    }
+  },
+);
 
 it('keeps paused reason and commands visible while releasing input, then clears it on resume', async () => {
   submissions = ['task', '/usage', '/resume', null];
@@ -1401,7 +1470,7 @@ it('starts Host with the requested default and switches an existing session live
     submissions = ['/mode security', null];
     await startRepl({ workdir: process.cwd(), modeRef: 'default' });
 
-    expect(mocks.ensureHost).toHaveBeenCalledWith(process.cwd(), { mode: 'default' });
+    expect(mocks.ensureHost).toHaveBeenCalledWith(process.cwd(), { mode: 'default', detach: true });
     expect(mocks.restartHost).not.toHaveBeenCalled();
     expect(mocks.send).toHaveBeenCalledWith(process.cwd(), {
       type: 'session.mode.select',
@@ -1545,10 +1614,12 @@ it.each(['TTY', 'piped'] as const)(
       await startRepl({ workdir: process.cwd(), modeRef: 'default' });
     }
 
+    const detach = kind === 'TTY' ? { detach: true } : {};
     expect(mocks.restartHost).toHaveBeenCalledExactlyOnceWith(process.cwd(), startupHost, {
       mode: 'alternate@1',
+      ...detach,
     });
-    expect(mocks.ensureHost).toHaveBeenNthCalledWith(2, process.cwd(), { mode: 'default' });
+    expect(mocks.ensureHost).toHaveBeenNthCalledWith(2, process.cwd(), { mode: 'default', ...detach });
     expect(mocks.attach).toHaveBeenCalledTimes(1);
   },
 );
@@ -2217,7 +2288,7 @@ it('discards a status response from the previous Host after reloading the connec
   submissions = ['/mcp trust', null];
   try {
     await startRepl({ workdir: process.cwd(), sessionId: 'restored-session' });
-    expect(mocks.restartHost).toHaveBeenCalledExactlyOnceWith(process.cwd(), startupHost, {});
+    expect(mocks.restartHost).toHaveBeenCalledExactlyOnceWith(process.cwd(), startupHost, { detach: true });
     expect.soft(model.activeMode).toEqual(nextMode);
     expect(model.sandbox?.activeContainers).toBe(0);
   } finally {
