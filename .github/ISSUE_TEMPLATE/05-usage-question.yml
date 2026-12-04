@@ -12,11 +12,14 @@ body:
     id: attempts
     attributes:
       label: What have you tried, and where are you stuck?
-      description: Include relevant commands or errors. Remove private values.
+      description: Include the relevant command or steps and what happened. Remove private values.
     validations:
       required: true
+      min_length: 15
   - type: input
     id: environment
     attributes:
       label: Saturn version and active Mode
       description: Run `saturn --version` and use `/mode` in Saturn to check the active Mode.
+    validations:
+      required: true

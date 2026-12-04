@@ -14,9 +14,10 @@ body:
     id: reproduction
     attributes:
       label: Steps to reproduce
-      description: Include the command and any relevant Mode or Provider.
+      description: List the steps in order, including the command you ran and any relevant Mode or Provider.
     validations:
       required: true
+      min_length: 15
   - type: textarea
     id: actual-behavior
     attributes:
@@ -34,6 +35,8 @@ body:
     attributes:
       label: Operating system and Node.js version
       placeholder: Windows 11, Node.js 26.13.1
+    validations:
+      required: true
   - type: textarea
     id: logs
     attributes:
