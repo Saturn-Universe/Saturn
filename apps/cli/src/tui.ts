@@ -1115,8 +1115,9 @@ function formatToolSummaryLines(plain: string, maxWidth: number, p: Painter, sof
   const tokenizeParagraph = (paragraph: string): { text: string; style: ToolSummaryStyle }[] => {
     const runs: { text: string; style: ToolSummaryStyle }[] = [];
     let body = paragraph;
-    if (body.startsWith('›')) {
-      runs.push({ text: '›', style: 'cyan' });
+    const lead = body[0];
+    if (lead === '›' || lead === '⊕' || lead === '◎' || lead === '•') {
+      runs.push({ text: lead, style: lead === '•' ? 'dim' : 'cyan' });
       body = body.slice(1);
     }
 
@@ -1251,7 +1252,7 @@ function formatEntryLines(
       : '✦ Thinking';
     const body = layout.body.map((line) => `${p.dim('│ ')}${p.thinkingItalic(line)}`);
     if (layout.fold) {
-      const fold = p.dim(`│ … ${layout.fold} · Ctrl+O 展开`);
+      const fold = p.dim(`│ … ${layout.fold}`);
       if (entry.streaming) body.unshift(fold);
       else body.push(fold);
     }
@@ -1352,7 +1353,7 @@ function formatEntryLines(
       return [paint('│ ' + line)];
     }
     case 'tool': {
-      if (!entry.tone && plain.startsWith('›')) {
+      if (!entry.tone && /^[›•⊕◎]/.test(plain)) {
         return formatToolSummaryLines(plain, Math.max(4, leftWidth - 2), p, soft);
       }
       const wrapped = wrapTextByWidth(plain, Math.max(4, leftWidth - 2), soft);
@@ -1484,7 +1485,13 @@ function renderFeedPane(
     if (layout.firstAnimated >= start) layout.firstAnimated = Infinity;
   }
   const counts = new Map<ToolActivity, number>();
+  const readFiles = new Set<string>();
   const modifiedFiles = new Set<string>();
+  const commandLabels: string[] = [];
+  const processLabels: string[] = [];
+  const mcpCalls = new Map<string, Map<string, number>>();
+  const teamControls: string[] = [];
+  const namedOtherTools = new Map<string, number>();
   const teamReporters: string[] = [];
   let activityStart = 0;
   let hasActivity = false;
@@ -1517,45 +1524,102 @@ function renderFeedPane(
   }
   function flushActivities() {
     if (!hasActivity) return;
-    const parts: string[] = [];
     const listCount = counts.get('list_dir') ?? 0;
     const readCount = counts.get('read_file') ?? 0;
-    const searchCount = (counts.get('search_files') ?? 0) + (counts.get('grep') ?? 0);
-    const globCount = counts.get('glob') ?? 0;
+    const searchCount =
+      (counts.get('search_files') ?? 0) + (counts.get('grep') ?? 0) + (counts.get('glob') ?? 0);
     const cmdOk = counts.get('command') ?? 0;
     const cmdFailed = counts.get('command_failed') ?? 0;
     const cmdTotal = cmdOk + cmdFailed;
-    const writeCount = (counts.get('write_file') ?? 0) + (counts.get('edit_file') ?? 0);
+    const editCount = counts.get('edit_file') ?? 0;
+    const writeOnlyCount = counts.get('write_file') ?? 0;
+    const writeCount = editCount + writeOnlyCount;
     const otherCount = counts.get('tool_other') ?? 0;
     const todoCount = counts.get('todo') ?? 0;
     const teamPlanCount = counts.get('team_plan') ?? 0;
+    let emitted = false;
 
-    if (listCount > 0) parts.push(`已列出 ${listCount} 个目录`);
-    if (readCount > 0) parts.push(`已读取 ${readCount} 个文件`);
-    if (globCount > 0) parts.push(`已按路径匹配 ${globCount} 次`);
-    if (searchCount > 0) parts.push(`已搜索 ${searchCount} 次`);
-    if (cmdTotal > 0) {
-      parts.push(
-        cmdFailed > 0 ? `已执行 ${cmdTotal} 条命令（${cmdFailed} 非零）` : `已执行 ${cmdTotal} 条命令`,
-      );
+    // Tier 1 (略): merge read-only exploration into one compact line
+    const exploreParts: string[] = [];
+    if (listCount === 0 && searchCount === 0 && readFiles.size > 0 && readFiles.size <= 2 && readCount <= 2) {
+      exploreParts.push(`读取 ${[...readFiles].join(', ')}`);
+    } else {
+      if (listCount > 0) exploreParts.push(`列 ${listCount} 目录`);
+      if (readCount > 0) exploreParts.push(`读 ${readCount} 文件`);
+      if (searchCount > 0) exploreParts.push(`搜 ${searchCount} 次`);
     }
-    if (writeCount > 0) {
-      if (modifiedFiles.size > 0) {
-        const names = [...modifiedFiles];
-        const preview = names.length <= 3 ? names.join(', ') : `${names.slice(0, 3).join(', ')} 等`;
-        parts.push(`修改 ${names.length} 个文件（${preview}）`);
-      } else {
-        parts.push(`修改文件 ${writeCount} 次`);
+    if (exploreParts.length > 0) {
+      append({ kind: 'tool', text: `• 探索 · ${exploreParts.join(' · ')}` }, activityStart);
+      emitted = true;
+    }
+
+    // Tier 2 (详): high-value mutations, commands, processes, MCP, team, named plugin tools
+    if (mcpCalls.size > 0) {
+      for (const [server, tools] of mcpCalls) {
+        const items = [...tools.entries()].map(([tool, count]) => (count > 1 ? `${tool} ×${count}` : tool));
+        const preview = items.length <= 3 ? items.join(', ') : `${items.slice(0, 3).join(', ')} 等`;
+        append({ kind: 'tool', text: `⊕ MCP · ${server}: ${preview}` }, activityStart);
+        emitted = true;
       }
     }
-    if (otherCount > 0) parts.push(`其他工具 ${otherCount} 次`);
-    if (parts.length === 0 && todoCount > 0 && teamPlanCount === 0 && teamReporters.length === 0) {
-      parts.push(`已更新待办 ${todoCount} 次`);
+
+    if (writeCount > 0) {
+      if (modifiedFiles.size === 1 && editCount === 0 && writeOnlyCount > 0) {
+        append({ kind: 'tool', text: `› 写入 ${[...modifiedFiles][0]}` }, activityStart);
+      } else if (modifiedFiles.size > 0) {
+        const names = [...modifiedFiles];
+        const text =
+          names.length <= 3
+            ? `› 修改 ${names.join(', ')}`
+            : `› 修改 ${names.length} 个文件（${names.slice(0, 3).join(', ')} 等）`;
+        append({ kind: 'tool', text }, activityStart);
+      } else {
+        append({ kind: 'tool', text: `› 修改 ${writeCount} 个文件` }, activityStart);
+      }
+      emitted = true;
     }
 
-    if (parts.length > 0) {
-      append({ kind: 'tool', text: `› ${parts.join(' · ')} · Ctrl+T 展开` }, activityStart);
+    if (cmdTotal > 0) {
+      const uniqueCmds = [...new Set(commandLabels)];
+      let text: string;
+      if (uniqueCmds.length > 0 && uniqueCmds.length <= 2 && cmdTotal <= 2) {
+        text = `› 运行 ${uniqueCmds.join(', ')}${cmdFailed > 0 ? ` · ${cmdFailed} 非零` : ' · ✓'}`;
+      } else if (uniqueCmds.length > 0) {
+        const preview = uniqueCmds.slice(0, 2).join(', ');
+        text = `› 运行 ${cmdTotal} 条命令（${preview} 等）${cmdFailed > 0 ? ` · ${cmdFailed} 非零` : ''}`;
+      } else {
+        text = cmdFailed > 0 ? `› 运行 ${cmdTotal} 条命令（${cmdFailed} 非零）` : `› 运行 ${cmdTotal} 条命令`;
+      }
+      append({ kind: 'tool', text }, activityStart);
+      emitted = true;
     }
+
+    if (processLabels.length > 0) {
+      const unique = [...new Set(processLabels)];
+      const preview = unique.length <= 3 ? unique.join(', ') : `${unique.slice(0, 3).join(', ')} 等`;
+      append({ kind: 'tool', text: `› 进程 · ${preview}` }, activityStart);
+      emitted = true;
+    }
+
+    if (namedOtherTools.size > 0) {
+      const items = [...namedOtherTools.entries()].map(([name, count]) =>
+        count > 1 ? `${name} ×${count}` : name,
+      );
+      const preview = items.length <= 3 ? items.join(', ') : `${items.slice(0, 3).join(', ')} 等`;
+      append({ kind: 'tool', text: `› ${preview}` }, activityStart);
+      emitted = true;
+    } else if (otherCount > 0) {
+      append({ kind: 'tool', text: `› 工具调用 ${otherCount} 次` }, activityStart);
+      emitted = true;
+    }
+
+    if (teamControls.length > 0) {
+      const unique = [...new Set(teamControls)];
+      const preview = unique.length <= 3 ? unique.join(' · ') : `${unique.slice(0, 3).join(' · ')} 等`;
+      append({ kind: 'tool', text: `◎ 调度 · ${preview}` }, activityStart);
+      emitted = true;
+    }
+
     if (teamReporters.length > 0) {
       const uniqueMembers = [...new Set(teamReporters)];
       const names =
@@ -1563,16 +1627,28 @@ function renderFeedPane(
       append(
         {
           kind: 'system',
-          text: `[Team] 已收到 ${teamReporters.length} 份卫星汇报（${names}） · Ctrl+T 展开`,
+          text: `◎ 团队 · 已收到 ${teamReporters.length} 份卫星汇报（${names}）`,
         },
         activityStart,
       );
+      emitted = true;
     } else if (teamPlanCount > 0) {
-      append({ kind: 'system', text: '[Team] 已启动卫星团队协作 · Ctrl+T 展开' }, activityStart);
+      append({ kind: 'system', text: '◎ 团队 · 已启动卫星团队协作' }, activityStart);
+      emitted = true;
+    }
+
+    if (!emitted && todoCount > 0) {
+      append({ kind: 'tool', text: `• 已更新待办 ${todoCount} 次` }, activityStart);
     }
 
     counts.clear();
+    readFiles.clear();
     modifiedFiles.clear();
+    commandLabels.length = 0;
+    processLabels.length = 0;
+    mcpCalls.clear();
+    teamControls.length = 0;
+    namedOtherTools.clear();
     teamReporters.length = 0;
     hasActivity = false;
   }
@@ -1582,10 +1658,29 @@ function renderFeedPane(
       if (!hasActivity) activityStart = index;
       hasActivity = true;
       counts.set(entry.activity, (counts.get(entry.activity) ?? 0) + 1);
-      if ((entry.activity === 'write_file' || entry.activity === 'edit_file') && entry.activityLabel) {
+      if (entry.activity === 'read_file' && entry.activityLabel) {
+        readFiles.add(entry.activityLabel);
+      } else if ((entry.activity === 'write_file' || entry.activity === 'edit_file') && entry.activityLabel) {
         modifiedFiles.add(entry.activityLabel);
-      }
-      if (entry.activity === 'team_report') {
+      } else if (
+        (entry.activity === 'command' || entry.activity === 'command_failed') &&
+        entry.activityLabel
+      ) {
+        commandLabels.push(entry.activityLabel);
+      } else if (entry.activity === 'process' && entry.activityLabel) {
+        processLabels.push(entry.activityLabel);
+      } else if (entry.activity === 'mcp' && entry.activityLabel) {
+        const sep = entry.activityLabel.indexOf(': ');
+        const server = sep > 0 ? entry.activityLabel.slice(0, sep) : 'mcp';
+        const tool = sep > 0 ? entry.activityLabel.slice(sep + 2) : entry.activityLabel;
+        const tools = mcpCalls.get(server) ?? new Map<string, number>();
+        tools.set(tool, (tools.get(tool) ?? 0) + 1);
+        mcpCalls.set(server, tools);
+      } else if (entry.activity === 'team_control' && entry.activityLabel) {
+        teamControls.push(entry.activityLabel);
+      } else if (entry.activity === 'tool_other' && entry.activityLabel) {
+        namedOtherTools.set(entry.activityLabel, (namedOtherTools.get(entry.activityLabel) ?? 0) + 1);
+      } else if (entry.activity === 'team_report') {
         teamReporters.push(entry.activityLabel || 'satellite');
       }
       continue;

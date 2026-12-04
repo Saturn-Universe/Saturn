@@ -157,8 +157,11 @@ export type ToolActivity =
   | 'grep'
   | 'command'
   | 'command_failed'
+  | 'process'
   | 'write_file'
   | 'edit_file'
+  | 'mcp'
+  | 'team_control'
   | 'todo'
   | 'team_plan'
   | 'team_report'
@@ -886,6 +889,19 @@ export function renderUnifiedToolBlock(input: UnifiedToolBlockInput): Conversati
   }
 }
 
+function parseMcpToolLabel(name: string): string | undefined {
+  if (!name.startsWith('mcp_')) return undefined;
+  const body = name.slice(4).replace(/__[a-f0-9]{10,}$/i, '');
+  const sep = body.indexOf('_');
+  if (sep <= 0 || sep >= body.length - 1) return body || name;
+  return `${body.slice(0, sep)}: ${body.slice(sep + 1)}`;
+}
+
+function compactCommandLabel(target: string | undefined, fallback: string): string {
+  const raw = (target ?? fallback).replace(/\s+/g, ' ').trim();
+  return raw.length > 48 ? `${raw.slice(0, 47)}…` : raw;
+}
+
 export function renderConversationEvent(event: RenderProgressEvent): ConversationEntry | undefined {
   if (isHiddenToolEvent(event)) return;
   const rendered = renderProgressEvent(event);
@@ -1006,7 +1022,12 @@ export function renderConversationEvent(event: RenderProgressEvent): Conversatio
         name === 'glob' ||
         name === 'grep'
       )
-        return { text: '', activity: name, detail };
+        return {
+          text: '',
+          activity: name,
+          ...(event.toolTarget ? { activityLabel: event.toolTarget } : {}),
+          detail,
+        };
       if (name === 'read_tool_result') return { text: '', activity: 'read_file', detail };
       if (name === 'edit_file' || name === 'apply_patch')
         return {
@@ -1026,10 +1047,12 @@ export function renderConversationEvent(event: RenderProgressEvent): Conversatio
           detail,
         };
       if (isCommand) {
-        const summary = `› ${event.toolTarget ?? name} · exit 0`;
+        const label = compactCommandLabel(event.toolTarget, name);
+        const summary = `› ${label} · exit 0`;
         return {
           text: '',
           activity: 'command',
+          activityLabel: label,
           detail: [summary, detail].join('\n'),
         };
       }
@@ -1039,7 +1062,16 @@ export function renderConversationEvent(event: RenderProgressEvent): Conversatio
         name === 'write_process' ||
         name === 'stop_process'
       ) {
-        return { text: '', activity: 'command', detail };
+        const verb =
+          name === 'start_process'
+            ? '启动'
+            : name === 'stop_process'
+              ? '停止'
+              : name === 'write_process'
+                ? '输入'
+                : '读取';
+        const target = event.toolTarget ? `${verb} ${event.toolTarget}` : `${verb}进程`;
+        return { text: '', activity: 'process', activityLabel: target, detail };
       }
       if (name === 'todo_write') {
         const todos = Array.isArray(event.todos) ? event.todos : [];
@@ -1049,7 +1081,28 @@ export function renderConversationEvent(event: RenderProgressEvent): Conversatio
       if (name === 'spawn_team') {
         return { text: '', activity: 'team_plan', detail };
       }
-      return { text: `› 已完成 ${name}`, activity: 'tool_other', activityLabel: name, detail };
+      if (
+        name === 'team_steer_member' ||
+        name === 'team_stop_member' ||
+        name === 'team_notify_parent' ||
+        name === 'submit_plan'
+      ) {
+        const label =
+          name === 'team_steer_member'
+            ? `转向 ${event.toolTarget ?? '成员'}`
+            : name === 'team_stop_member'
+              ? `停止 ${event.toolTarget ?? '成员'}`
+              : name === 'team_notify_parent'
+                ? '汇报进度'
+                : '提交计划';
+        return { text: '', activity: 'team_control', activityLabel: label, detail };
+      }
+      const mcpLabel = parseMcpToolLabel(name);
+      if (mcpLabel) {
+        return { text: `⊕ MCP · ${mcpLabel}`, activity: 'mcp', activityLabel: mcpLabel, detail };
+      }
+      const otherLabel = event.toolTarget ? `${name} (${event.toolTarget})` : name;
+      return { text: `› ${otherLabel}`, activity: 'tool_other', activityLabel: otherLabel, detail };
     }
     case 'tool.call.failed':
       return {

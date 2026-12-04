@@ -595,7 +595,7 @@ it('renders assistant Markdown and folds 50 ordinary tool results while keeping 
   const text = stripAnsi(frame.lines.join('\n'));
   expect(text).toContain('中文标题');
   expect(text).toContain('☑ 完成');
-  expect(text).toContain('已执行 50 条命令');
+  expect(text).toContain('运行 50 条命令');
   expect(text).toContain('**原文**');
   expect(frame.lines.join('\n')).toContain('\x1b[1;36m中文标题\x1b[0m');
 });
@@ -1105,13 +1105,13 @@ it('renders team messages with Markdown and folds tools, file edits, failed comm
 
   const collapsed = renderOrbitalFrame(model({ color: true, entries, showDetails: false }), 120, 20);
   const collapsedPlain = stripAnsi(collapsed.lines.join('\n'));
-  expect(collapsedPlain).toContain('已列出 1 个目录');
-  expect(collapsedPlain).toContain('已读取 1 个文件');
-  expect(collapsedPlain).toContain('已执行 2 条命令（1 非零）');
-  expect(collapsedPlain).toContain('修改 2 个文件（solve.py, gdbinput）');
-  expect(collapsedPlain).toContain('[Team] 已收到 1 份卫星汇报（static）');
+  expect(collapsedPlain).toContain('• 探索 · 列 1 目录 · 读 1 文件');
+  expect(collapsedPlain).toContain('› 修改 solve.py, gdbinput');
+  expect(collapsedPlain).toContain('› 运行 2 条命令（1 非零）');
+  expect(collapsedPlain).toContain('◎ 团队 · 已收到 1 份卫星汇报（static）');
   expect(collapsedPlain).toContain('主代理最终回复。');
   expect(collapsedPlain).not.toContain('发现 格式化字符串');
+  expect(collapsedPlain).not.toContain('Ctrl+T 展开');
 
   const expanded = renderOrbitalFrame(model({ color: true, entries, showDetails: true }), 100, 24);
   const expandedRaw = expanded.lines.join('\n');
@@ -1136,8 +1136,7 @@ it('summarizes discovery tools in the feed and expands their actual results', ()
     })!,
   }));
   const collapsed = renderOrbitalFrame(model({ entries, showDetails: false }), 100, 20).lines.join('\n');
-  expect(collapsed).toContain('已按路径匹配 1 次');
-  expect(collapsed).toContain('已搜索 1 次');
+  expect(collapsed).toContain('• 探索 · 搜 2 次');
   expect(collapsed).not.toContain(toolOutput[0]);
   const expanded = renderOrbitalFrame(model({ entries, showDetails: true }), 100, 20).lines.join('\n');
   for (const output of toolOutput) expect(expanded).toContain(output);
@@ -1209,7 +1208,8 @@ it('renders one status row per Ledger and Skill block and keeps full output in d
     '│ ◈ SKILL · 已读取 docs / references/spec.md',
     '│ ◈ SKILL · 已列出技能 (2)',
   ]);
-  expect(plain).toContain('已读取 1 个文件 · Ctrl+T 展开');
+  expect(plain).toContain('• 探索 · 读 1 文件');
+  expect(plain).not.toContain('Ctrl+T 展开');
   expect(plain).not.toContain('其他工具');
   expect(plain).not.toContain('观察结果');
   expect(plain).not.toContain('Hypothesis title');
@@ -1554,7 +1554,8 @@ it('supports keyboard focus navigation and SGR mouse click switching on SATELLIT
     expect(expanded).toContain('Sixth line of thinking');
     expect(expanded.indexOf('Sixth line of thinking')).toBeLessThan(expanded.indexOf('Final reply'));
     process.stdin.emit('data', '\x0f');
-    expect(writes.at(-1)).toContain('Ctrl+O 展开');
+    expect(writes.at(-1)).toContain('│ … +2 行');
+    expect(writes.at(-1)).not.toContain('Ctrl+O 展开');
     expect(writes.at(-1)).not.toContain('Sixth line of thinking');
 
     // Ctrl+O toggles detail expansion cleanly without inserting characters.
@@ -1588,7 +1589,8 @@ it('renders streaming thinking tail lines live and switches to collapsed head wh
     24,
   ).lines.join('\n');
   expect(streamingFrame).toContain('Thinking…');
-  expect(streamingFrame).toContain('… +2 行 · Ctrl+O 展开');
+  expect(streamingFrame).toContain('… +2 行');
+  expect(streamingFrame).not.toContain('Ctrl+O 展开');
   expect(streamingFrame).toContain('Latest Line 6');
   expect(streamingFrame).not.toContain('Line 1');
 
@@ -1618,7 +1620,8 @@ it('renders streaming thinking tail lines live and switches to collapsed head wh
   ).lines.join('\n');
   expect(finalizedFrame).toContain('✦ Thinking');
   expect(finalizedFrame).toContain('│ Line 1');
-  expect(finalizedFrame).toContain('│ … +2 行 · Ctrl+O 展开');
+  expect(finalizedFrame).toContain('│ … +2 行');
+  expect(finalizedFrame).not.toContain('Ctrl+O 展开');
   expect(finalizedFrame).not.toContain('Latest Line 6');
 });
 
@@ -1649,9 +1652,11 @@ it.each(['\n', ''])(
   },
 );
 
-it('colors tool activity summaries with cyan marker/paths, crisp light action text, and dim separators/hints', () => {
+it('colors tiered tool summaries separately for edits, commands, MCP, and named tools without Ctrl+T hints', () => {
   const entries = [
-    { kind: 'tool' as const, text: '', activity: 'command' as const },
+    { kind: 'tool' as const, text: '', activity: 'read_file' as const, activityLabel: 'provider.ts' },
+    { kind: 'tool' as const, text: '', activity: 'mcp' as const, activityLabel: 'github: get_issue' },
+    { kind: 'tool' as const, text: '', activity: 'command' as const, activityLabel: 'pnpm test' },
     {
       kind: 'tool' as const,
       text: '› 已写入 /workspace/gdb_leak.py',
@@ -1664,20 +1669,29 @@ it('colors tool activity summaries with cyan marker/paths, crisp light action te
       activity: 'edit_file' as const,
       activityLabel: '/workspace/in1.txt',
     },
+    {
+      kind: 'tool' as const,
+      text: '› security_scan',
+      activity: 'tool_other' as const,
+      activityLabel: 'security_scan',
+    },
   ];
-  const frame = renderOrbitalFrame(model({ color: true, entries, showDetails: false }), 120, 14);
-  const summaryLine = frame.lines.find((line) => stripAnsi(line).includes('已执行 1 条命令'))!;
-  expect(summaryLine).toContain('\x1b[36m›\x1b[0m');
-  expect(summaryLine).toContain('\x1b[38;2;226;232;240m 已执行 1 条命令 \x1b[0m');
-  expect(summaryLine).toContain('\x1b[2m·\x1b[0m');
-  expect(summaryLine).toContain('\x1b[38;2;226;232;240m 修改 2 个文件\x1b[0m');
-  expect(summaryLine).toContain('\x1b[2m（\x1b[0m\x1b[36m/workspace/gdb_leak.py\x1b[0m');
-  expect(summaryLine).toContain('\x1b[36m/workspace/in1.txt\x1b[0m\x1b[2m）\x1b[0m');
-  expect(summaryLine).toContain('\x1b[2m · Ctrl+T 展开\x1b[0m');
+  const frame = renderOrbitalFrame(model({ color: true, entries, showDetails: false }), 120, 20);
+  const allPlain = stripAnsi(frame.lines.join('\n'));
+  expect(allPlain).toContain('• 探索 · 读取 provider.ts');
+  expect(allPlain).toContain('⊕ MCP · github: get_issue');
+  expect(allPlain).toContain('› 修改 /workspace/gdb_leak.py, /workspace/in1.txt');
+  expect(allPlain).toContain('› 运行 pnpm test · ✓');
+  expect(allPlain).toContain('› security_scan');
+  expect(allPlain).not.toContain('其他工具');
+  expect(allPlain).not.toContain('Ctrl+T 展开');
 
-  const wrapped = renderOrbitalFrame(model({ color: true, entries, showDetails: false }), 42, 16);
+  const cmdLine = frame.lines.find((line) => stripAnsi(line).includes('运行 pnpm test'))!;
+  expect(cmdLine).toContain('\x1b[36m›\x1b[0m');
+
+  const wrapped = renderOrbitalFrame(model({ color: true, entries, showDetails: false }), 42, 20);
   for (const line of wrapped.lines) expect(stringDisplayWidth(line)).toBeLessThanOrEqual(42);
-  const plain = renderOrbitalFrame(model({ color: false, entries, showDetails: false }), 120, 14);
+  const plain = renderOrbitalFrame(model({ color: false, entries, showDetails: false }), 120, 20);
   expect(plain.lines.join('\n')).not.toContain('\x1b[');
 });
 
@@ -1694,7 +1708,7 @@ it('styles Thinking and Thinking… blocks with magenta header, dim guide bar, a
     20,
   ).lines.join('\n');
   expect(streaming).toContain('\x1b[35m⠸ Thinking…\x1b[0m');
-  expect(streaming).toContain('\x1b[2m│ … +2 行 · Ctrl+O 展开\x1b[0m');
+  expect(streaming).toContain('\x1b[2m│ … +2 行\x1b[0m');
   expect(streaming).toContain('\x1b[2m│ \x1b[0m\x1b[3;38;2;168;178;195mStep 6\x1b[0m');
   expect(streaming).not.toContain('\x1b[2;3m');
 
@@ -1709,7 +1723,7 @@ it('styles Thinking and Thinking… blocks with magenta header, dim guide bar, a
   ).lines.join('\n');
   expect(finalized).toContain('\x1b[35m✦ Thinking\x1b[0m');
   expect(finalized).toContain('\x1b[2m│ \x1b[0m\x1b[3;38;2;168;178;195mStep 1\x1b[0m');
-  expect(finalized).toContain('\x1b[2m│ … +2 行 · Ctrl+O 展开\x1b[0m');
+  expect(finalized).toContain('\x1b[2m│ … +2 行\x1b[0m');
   expect(finalized).not.toContain('\x1b[2;3m');
 });
 
@@ -1748,7 +1762,7 @@ it('renders standalone single-line web blocks without folding into tool aggregat
   ];
   const narrow = renderOrbitalFrame(model({ color: true, entries, showDetails: false }), 40, 14);
   const plain = stripAnsi(narrow.lines.join('\n'));
-  expect(plain).toContain('已执行 1 条命令');
+  expect(plain).toContain('› 运行 1 条命令');
   expect(plain).toContain('│ ⊕ SEARCH · undici proxy');
   expect(plain).toContain('…');
   expect(plain).toContain('│ ✕ FETCH · docs.example.com · HTTP 403');
