@@ -1,6 +1,7 @@
 import { Context, isConstructor, symbols } from '@deepseek-ai/cordis';
 import type { Disposable, Effect, Plugin } from '@deepseek-ai/cordis';
 import { RuntimeError } from '@saturn-universe/core';
+import type { RunId, RuntimeHooks, ToolHandler } from '@saturn-universe/core';
 import { validatePluginCompatibility } from '@saturn-universe/plugin-sdk';
 import type {
   PluginCompatibilityInput,
@@ -10,6 +11,7 @@ import type {
 } from '@saturn-universe/plugin-sdk';
 import { contributionScopeKey, globalScope, validateContributionScope } from './scoped-layers.js';
 import type { PluginContributions } from './plugin-contributions.js';
+import { createPluginRunScope } from './plugin-run-scope.js';
 
 // Allow for slow Windows PATH scans within the CLI's 15-second Host readiness budget.
 export const HOST_PLUGIN_STARTUP_TIMEOUT_MS = 12_000;
@@ -47,6 +49,7 @@ export function adaptSaturnPlugin<Config>(
       const startupSignal = hostStartupSignal ?? standaloneStartup.signal;
       const { saturnPluginHost, saturnTools, saturnModel, saturnContext, saturnHooks } = ctx;
       const { workspaceRoot, logger } = saturnPluginHost;
+      const runScope = createPluginRunScope();
       const cleanups: { stop: Cleanup; release?: () => void }[] = [];
       let ready = false;
       let disposal: Promise<void> | undefined;
@@ -113,8 +116,17 @@ export function adaptSaturnPlugin<Config>(
             if (snapshot.source?.kind !== 'plugin' || snapshot.source.sourceId !== id)
               throw new RuntimeError('INVALID_PLUGIN_TOOL_SOURCE', `Tool source must be plugin ${id}`);
             const validated = validateContributionScope(scope);
+            const scopedHandler: ToolHandler = {
+              ...(handler.resolveResources && { resolveResources: handler.resolveResources.bind(handler) }),
+              invoke: (input, context) =>
+                runScope.run(context.runId, () => handler.invoke(input, context), context.signal),
+              ...(handler.reconcile && {
+                reconcile: (key, context) =>
+                  runScope.run(context.runId, () => handler.reconcile!(key, context), context.signal),
+              }),
+            };
             return track(
-              saturnTools.registerTool(snapshot, handler, versions, { ...options, scope: validated }),
+              saturnTools.registerTool(snapshot, scopedHandler, versions, { ...options, scope: validated }),
               () => {
                 saturnTools.registry.release(
                   snapshot.name,
@@ -145,7 +157,7 @@ export function adaptSaturnPlugin<Config>(
                   priority,
                   required,
                   timeoutMs,
-                  collect: collect.bind(provider),
+                  collect: (input) => runScope.run(input.runId, () => collect.call(provider, input), input.signal),
                 },
                 { scope: validated },
               ),
@@ -171,7 +183,23 @@ export function adaptSaturnPlugin<Config>(
             const validated = validateContributionScope(scope);
             const scopeKey = contributionScopeKey(validated);
             const binding = { id: `plugin:${encodeURIComponent(id)}:${localId}`, version };
-            return track(saturnHooks.register(binding, callbacks, { scope: validated }), () => {
+            const { beforeModelRequest, evaluateToolPermission, formatToolResult } = callbacks;
+            const scoped: RuntimeHooks = {
+              ...(beforeModelRequest && {
+                beforeModelRequest: (request) => runScope.run(request.runId, () => beforeModelRequest(request)),
+              }),
+              ...(evaluateToolPermission && {
+                evaluateToolPermission: (request, permission) =>
+                  runScope.run(request.runId, () => evaluateToolPermission(request, permission)),
+              }),
+              ...(formatToolResult && {
+                formatToolResult: (result, text, context) =>
+                  context
+                    ? runScope.run(context.runId, () => formatToolResult(result, text, context), context.signal)
+                    : formatToolResult(result, text),
+              }),
+            };
+            return track(saturnHooks.register(binding, scoped, { scope: validated }), () => {
               saturnHooks.release({ ...binding, ...(scopeKey === undefined ? {} : { scopeKey }) });
             });
           },
@@ -211,12 +239,23 @@ export function adaptSaturnPlugin<Config>(
             value: (sessionId: string) => resolvePaths(id, sessionId),
           });
         }
+        if (saturnPluginHost.queryToolExecutions) {
+          const queryExecutions = saturnPluginHost.queryToolExecutions;
+          Object.defineProperty(registrar, 'queryToolExecutions', {
+            value: (async ({ runId: requestedRunId, ...query } = {}) => {
+              const runId = runScope.requireRun(requestedRunId);
+              const page = await queryExecutions(runId, query);
+              runScope.requireRun(runId);
+              return page;
+            }) satisfies NonNullable<SaturnPluginRegistrarV1['queryToolExecutions']>,
+          });
+        }
         if (saturnPluginHost.onWorkerLifecycle) {
           const subscribe = saturnPluginHost.onWorkerLifecycle;
           Object.defineProperty(registrar, 'onWorkerLifecycle', {
             value: (listener: Parameters<typeof subscribe>[0]) => {
               requireSetup();
-              const stop = subscribe(listener);
+              const stop = subscribe((event) => runScope.run(event.runId as RunId, () => listener(event)));
               if (contributions) contributions.onDispose(stop);
               return track(stop, () => {});
             },

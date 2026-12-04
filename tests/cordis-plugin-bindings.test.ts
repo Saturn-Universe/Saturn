@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, expect, it, vi } from 'vitest';
 import { slimModelRequest } from '@saturn-universe/core';
 import type {
+  AgentSessionId,
   CommandId,
   ContextProvider,
   EventPosition,
@@ -14,15 +15,17 @@ import type {
   RuntimeHooks,
   SessionId,
   ToolCallId,
+  ToolContext,
   ToolDefinition,
   ToolExecution,
   ToolHandler,
+  ToolPermissionRequest,
   TurnId,
   WorkspaceId,
 } from '@saturn-universe/core';
 import { ProviderRegistry } from '@saturn-universe/model';
 import { defineSaturnPlugin } from '@saturn-universe/plugin-sdk';
-import type { SaturnPluginRegistrarV1 } from '@saturn-universe/plugin-sdk';
+import type { SaturnPluginRegistrarV1, SettledToolExecution } from '@saturn-universe/plugin-sdk';
 import { createCommandHandler } from '@saturn-universe/runtime';
 import * as runtime from '@saturn-universe/runtime';
 import { openSqliteStore } from '@saturn-universe/storage';
@@ -45,6 +48,8 @@ import * as hostContext from '../apps/runtime-host/src/cordis/host-context.js';
 import { adaptSaturnPlugin } from '../apps/runtime-host/src/cordis/plugin-sdk-adapter.js';
 import * as envProbe from '../apps/runtime-host/src/env-probe.js';
 import { resolveRunDefaults } from '../apps/runtime-host/src/provider-catalog.js';
+import { createToolResultReader } from '../apps/runtime-host/src/tool-result.js';
+import * as webFetch from '../apps/runtime-host/src/cordis/tools/web-fetch.js';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -143,7 +148,11 @@ function captureTools(prepare?: (registry: Registry) => void) {
 
 async function setup(
   model: Parameters<typeof modelFixture>[0],
-  { metadata = false, maxActiveDepth1 }: { metadata?: boolean; maxActiveDepth1?: number } = {},
+  {
+    metadata = false,
+    maxActiveDepth1,
+    webTools = false,
+  }: { metadata?: boolean; maxActiveDepth1?: number; webTools?: boolean } = {},
 ) {
   const fixture = await modelFixture(model);
   const root = await mkdtemp(path.resolve('.tmp/cordis-bindings-'));
@@ -164,6 +173,7 @@ async function setup(
   vi.stubEnv('SATURN_HOME', path.join(root, 'home'));
   vi.stubEnv('SATURN_PROVIDER_PROFILE', undefined);
   vi.stubEnv('SATURN_PROVIDER_API_KEY', 'test-only-key');
+  if (webTools) vi.stubEnv('SATURN_TAVILY_API_KEY', 'fixture-web-search-key');
   const configFile = path.join(root, 'runtime.toml');
   const capabilities = fixture.profile.models.fixed!;
   function setProviderRevision(revision: string) {
@@ -173,6 +183,7 @@ async function setup(
         parseProviderCatalog({
           version: 1,
           workspace_tools: true,
+          ...(webTools ? { web_search: { provider: 'tavily' } } : {}),
           default_profile: 'fixture',
           ...(maxActiveDepth1 !== undefined
             ? {
@@ -667,6 +678,336 @@ it.each([
       expect(seen).toEqual(name === 'counter' ? ['allow', 'allow'] : ['deny']);
       if (expected === 'error') expect(f.diagnostics.join('')).toContain('TOOL_PERMISSION_HOOK_FAILED');
     }
+  } finally {
+    await f.close();
+  }
+});
+
+it('lets registrar hooks restrict shell and fetch using validated arguments and caller identity', async () => {
+  const fetchPage = vi.spyOn(webFetch, 'fetchPublicPage').mockResolvedValue('allowed fetch result');
+  const mainCommand = 'echo main-approved-prefix';
+  const workerCommand = 'echo requires-worker-review';
+  let mainStarted = false;
+  let spawned = false;
+  const f = await setup(
+    (body) => {
+      const input = requestInput(body);
+      const output = (id: string) =>
+        input.some(({ type, call_id }) => type === 'function_call_output' && call_id === id);
+      const worker = Array.isArray(body.tools) && requestToolNames(body).includes('scoped_worker');
+      if (worker && !output('worker-shell') && !output('worker-fetch'))
+        return {
+          response: nativeResponse([
+            callItem('shell', JSON.stringify({ command: workerCommand }), 'worker-shell'),
+            callItem('web_fetch', '{"url":"https://blocked.example/"}', 'worker-fetch'),
+          ]),
+        };
+      if (!worker && !mainStarted) {
+        mainStarted = true;
+        return {
+          response: nativeResponse([
+            callItem('shell', JSON.stringify({ command: mainCommand }), 'main-shell'),
+            callItem('web_fetch', '{"url":"https://allowed.example/"}', 'main-fetch'),
+            callItem('shell', '{"timeout_ms":500}', 'invalid-shell'),
+          ]),
+        };
+      }
+      if (!worker && !spawned && output('main-shell') && !output('spawn-permission')) {
+        spawned = true;
+        return {
+          response: nativeResponse([
+            callItem(
+              'spawn_team',
+              JSON.stringify({
+                reason: 'Check caller identity',
+                members: [{ id: 'permission-worker', parent: 'main', task: 'Check permissions' }],
+              }),
+              'spawn-permission',
+            ),
+          ]),
+        };
+      }
+      return { response: nativeResponse() };
+    },
+    { webTools: true },
+  );
+  try {
+    const requests: ToolPermissionRequest[] = [];
+    await mountScopedFixture(f, (api) => {
+      api.registerTool(scopeTool('scoped_worker'), oldHandler, forWorker);
+      api.registerHook({
+        id: 'a-try-mutation',
+        evaluateToolPermission(request) {
+          if (request.definition.name !== 'shell') return;
+          expect(Object.isFrozen(request.arguments)).toBe(true);
+          expect(Reflect.set(request.arguments as object, 'command', 'echo changed')).toBe(false);
+          expect(Reflect.set(request, 'arguments', { command: 'echo replaced' })).toBe(false);
+        },
+      });
+      api.registerHook({
+        id: 'b-restrict',
+        evaluateToolPermission(request) {
+          if (request.definition.name !== 'shell' && request.definition.name !== 'web_fetch') return;
+          requests.push(request);
+          if (request.role !== 'worker') return { decision: 'allow' };
+          const args = request.arguments as { command?: string; url?: string };
+          if (args.command?.startsWith('echo requires-worker-'))
+            return { decision: 'ask', reason: 'Review Worker command' };
+          if (args.url && new URL(args.url).hostname !== 'allowed.example')
+            return { decision: 'deny', reason: 'Blocked Worker URL' };
+        },
+      });
+    });
+    const { runId } = await f.submit(f.sessionId, 'full');
+    await expect.poll(async () => (await f.store.pendingApprovals(runId)).length, { timeout: 8000 }).toBe(1);
+    const [pending] = await f.store.pendingApprovals(runId);
+    expect(pending!.approval?.request).toMatchObject({
+      reason: 'Review Worker command',
+      argumentsHash: hash(pending!.call.arguments),
+    });
+    await f.approve(pending!);
+    await f.status(runId, 'completed');
+    const main = (await f.store.environmentReader.load(runId)).route.agentSessionId;
+    const shell = requests.filter(({ definition }) => definition.name === 'shell');
+    expect(shell).toHaveLength(2);
+    expect(shell[0]).toMatchObject({
+      runId,
+      agentSessionId: main,
+      role: 'main',
+      arguments: { command: mainCommand },
+    });
+    expect(shell[0]).not.toHaveProperty('memberId');
+    expect(shell[1]).toMatchObject({
+      runId,
+      agentSessionId: pending!.agentSessionId,
+      memberId: 'permission-worker',
+      role: 'worker',
+      arguments: { command: workerCommand },
+      argumentsHash: pending!.approval!.request.argumentsHash,
+    });
+    expect(fetchPage).toHaveBeenCalledExactlyOnceWith(
+      'https://allowed.example/',
+      expect.any(Number),
+      expect.any(AbortSignal),
+      expect.any(Function),
+      expect.any(Object),
+    );
+    const outcomes = await f.store.toolReader.readMany(requests.map(({ toolCallId }) => toolCallId));
+    expect(outcomes.find(({ call }) => call.providerCallId === 'main-shell')?.result?.outcome).toMatchObject({
+      status: 'success',
+      content: [expect.objectContaining({ text: expect.stringContaining('main-approved-prefix') })],
+    });
+    expect(
+      outcomes.find(({ call }) => call.providerCallId === 'worker-shell')?.result?.outcome,
+    ).toMatchObject({
+      status: 'success',
+      content: [expect.objectContaining({ text: expect.stringContaining('requires-worker-review') })],
+    });
+    expect(
+      outcomes.find(({ call }) => call.providerCallId === 'worker-fetch')?.result?.outcome,
+    ).toMatchObject({
+      status: 'denied',
+      error: { code: 'PERMISSION_DENIED', message: 'Blocked Worker URL' },
+    });
+  } finally {
+    await f.close();
+  }
+});
+
+it('queries redacted settled records across Worker sessions within the current Run', async () => {
+  const password = 'fixture-auth-password';
+  const secret = 'fixture-host-secret';
+  const largeOutput = '大'.repeat(90_000);
+  const output = (delta: number) =>
+    `${delta === 1 ? largeOutput : 'worker output'} ${delta} ${password} ${secret}`;
+  captureTools((registry) => {
+    registry.release('counter', '1');
+    registry.register(
+      {
+        ...counterVersion,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            delta: { type: 'integer' },
+            auth: { type: 'object', properties: { password: { type: 'string' } } },
+            labels: { type: 'array', items: { type: 'integer' } },
+          },
+          required: ['delta'],
+          additionalProperties: false,
+        },
+      },
+      {
+        async invoke(input) {
+          const { delta } = input as { delta: number };
+          return {
+            effect: 'none',
+            outcome: {
+              status: 'success',
+              content: [{ type: 'text', text: output(delta) }],
+              data: { token: 'fixture-result-token', value: delta },
+            },
+          };
+        },
+      },
+      currentWorkspaceVersions,
+    );
+  });
+  let spawned = false;
+  const f = await setup((body) => {
+    const input = requestInput(body);
+    const messages = JSON.stringify(input);
+    if (input.some(({ type }) => type === 'function_call_output')) return { response: nativeResponse() };
+    const delta = messages.includes('TOOL RECORD ALPHA')
+      ? 1
+      : messages.includes('TOOL RECORD BETA')
+        ? 2
+        : undefined;
+    if (delta !== undefined)
+      return {
+        response: nativeResponse([
+          callItem(
+            'counter',
+            JSON.stringify({ delta, auth: { password }, labels: [delta] }),
+            `record-worker-${delta}`,
+          ),
+        ]),
+      };
+    if (!spawned && messages.includes('Read both Worker records')) {
+      spawned = true;
+      return {
+        response: nativeResponse([
+          callItem(
+            'spawn_team',
+            JSON.stringify({
+              reason: 'Collect independently produced tool inputs and outputs',
+              members: [
+                { id: 'alpha', parent: 'main', task: 'TOOL RECORD ALPHA' },
+                { id: 'beta', parent: 'main', task: 'TOOL RECORD BETA' },
+              ],
+            }),
+            'spawn-records',
+          ),
+        ]),
+      };
+    }
+    return { response: nativeResponse() };
+  });
+  try {
+    let query!: NonNullable<SaturnPluginRegistrarV1['queryToolExecutions']>;
+    let otherRunId: RunId;
+    const observed = new Map<string, SettledToolExecution>();
+    const scoped = new Map<string, readonly SettledToolExecution[]>();
+    const attemptQuery = vi.fn(async () => {
+      await expect(query({ runId: otherRunId })).rejects.toMatchObject({ code: 'PLUGIN_RUN_SCOPE_REQUIRED' });
+      let after: EventPosition | undefined;
+      do {
+        const page = await query({ limit: 1, ...(after ? { after } : {}) });
+        expect(page.records).toHaveLength(1);
+        after = page.nextAfter;
+        for (const record of page.records.filter(({ toolName }) => toolName === 'counter')) {
+          const { agentSessionId, memberId, toolCallId } = record;
+          observed.set(memberId!, record);
+          const bySession = await query({ agentSessionId });
+          expect(bySession.records.every((item) => item.agentSessionId === agentSessionId)).toBe(true);
+          scoped.set(memberId!, bySession.records);
+          expect((await query({ toolCallId })).records).toEqual([record]);
+        }
+      } while (after);
+    });
+    await mountScopedFixture(f, (api) => {
+      query = api.queryToolExecutions!;
+      api.registerSecret!(secret);
+      api.registerHook({
+        id: 'a-probe-before-settlement',
+        async evaluateToolPermission(request) {
+          if (request.definition.name !== 'counter') return;
+          expect(await query({ toolCallId: request.toolCallId })).toEqual({ records: [] });
+          const { auth, labels } = request.arguments as { auth: { password: string }; labels: number[] };
+          expect(Object.isFrozen(auth)).toBe(true);
+          expect(Object.isFrozen(labels)).toBe(true);
+          expect(Reflect.set(auth, 'password', 'mutation')).toBe(false);
+          expect(Reflect.set(labels, '0', 999)).toBe(false);
+        },
+      });
+      api.registerHook({
+        id: 'b-verify-snapshot',
+        evaluateToolPermission(request) {
+          if (request.definition.name !== 'counter') return;
+          const { auth, delta, labels } = request.arguments as {
+            auth: { password: string };
+            delta: number;
+            labels: number[];
+          };
+          expect(auth.password).toBe(password);
+          expect(labels).toEqual([delta]);
+        },
+      });
+      api.onWorkerLifecycle!(async (event) => {
+        if (event.phase === 'completed') await attemptQuery();
+      });
+    });
+    await expect(query()).rejects.toMatchObject({ code: 'PLUGIN_RUN_SCOPE_REQUIRED' });
+    ({ runId: otherRunId } = await f.submit(await f.session(), 'full'));
+    await f.status(otherRunId, 'completed');
+    const { runId } = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        permissionMode: 'full',
+        content: [{ type: 'text', text: 'Read both Worker records' }],
+      },
+    })) as { runId: RunId };
+    await f.status(runId, 'completed');
+    expect(attemptQuery).toHaveBeenCalledTimes(2);
+    expect([...observed.keys()].sort()).toEqual(['alpha', 'beta']);
+    for (const [memberId, delta] of [
+      ['alpha', 1],
+      ['beta', 2],
+    ] as const) {
+      const record = observed.get(memberId)!;
+      expect(scoped.get(memberId)).toEqual([record]);
+      expect(record).toMatchObject({
+        runId,
+        memberId,
+        role: 'worker',
+        toolName: 'counter',
+        status: 'settled',
+        arguments: { kind: 'json', value: { delta, auth: { password: '[REDACTED]' }, labels: [delta] } },
+        result: {
+          toolCallId: record.toolCallId,
+          outcome: {
+            status: 'success',
+            content: [
+              {
+                type: 'text',
+                text: output(delta).replace(password, '[REDACTED]').replace(secret, '[REDACTED]'),
+              },
+            ],
+            data: { token: '[REDACTED]', value: delta },
+          },
+        },
+      });
+      expect(Object.isFrozen(record)).toBe(true);
+      expect(Object.isFrozen(record.arguments)).toBe(true);
+    }
+    const alpha = observed.get('alpha')!;
+    const beta = observed.get('beta')!;
+    expect(alpha.agentSessionId).not.toBe(beta.agentSessionId);
+    const verifyReadToolResult = (agentSessionId: AgentSessionId) =>
+      createToolResultReader(f.store.toolReader).handler.invoke(
+        { tool_call_id: alpha.toolCallId, byte_offset: Buffer.byteLength(largeOutput) },
+        { runId, agentSessionId, signal: new AbortController().signal } as ToolContext,
+      );
+    expect((await verifyReadToolResult(alpha.agentSessionId)).outcome).toMatchObject({
+      status: 'success',
+      content: [{ type: 'text', text: ` 1 ${password} ${secret}` }],
+    });
+    expect((await verifyReadToolResult(beta.agentSessionId)).outcome).toMatchObject({
+      status: 'error',
+      error: { code: 'NOT_FOUND' },
+    });
+    expect(f.diagnostics.join('')).not.toContain('PLUGIN_WORKER_LIFECYCLE_FAILED');
   } finally {
     await f.close();
   }

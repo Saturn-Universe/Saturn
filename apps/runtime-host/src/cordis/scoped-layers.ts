@@ -1,9 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { RuntimeError } from '@saturn-universe/core';
-import type { AgentSessionId, ExecutionEnvironment, RunConfig } from '@saturn-universe/core';
+import { agentExecutionRole, RuntimeError } from '@saturn-universe/core';
+import type { AgentExecutionRole, AgentSessionId, ExecutionEnvironment } from '@saturn-universe/core';
+
+export { primaryAgentRole as primaryRole } from '@saturn-universe/core';
 
 const roles = ['main', 'worker', 'planner', 'search'] as const;
-export type AgentScopeRole = (typeof roles)[number];
+export type AgentScopeRole = AgentExecutionRole;
 export type ContributionScope =
   | { readonly kind: 'global' }
   | { readonly kind: 'role'; readonly roles: readonly AgentScopeRole[] }
@@ -54,19 +56,12 @@ export function matchesScope(scope: ContributionScope, target: ContributionTarge
   }
 }
 
-export function primaryRole(config: RunConfig): 'planner' | 'main' {
-  return config.toolSetVersion === 'planner' || config.modeRef === 'planner@1' ? 'planner' : 'main';
-}
-
 export function executionTarget({
   route: { agentSessionId },
   config,
   membership,
 }: ExecutionEnvironment): ContributionTarget {
-  if (membership?.searchBranchId !== undefined) return { role: 'search', agentSessionId };
-  if (membership?.role === 'worker')
-    return { role: membership.teamMemberId === undefined ? 'planner' : 'worker', agentSessionId };
-  return { role: primaryRole(config), agentSessionId };
+  return { role: agentExecutionRole(config, membership), agentSessionId };
 }
 
 function layer<K, T>(layers: Map<K, Map<string, T>>, id: K): Map<string, T> {
