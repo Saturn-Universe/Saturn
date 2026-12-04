@@ -1,5 +1,3 @@
-name: Usage question
-description: Ask how to use Saturn for a specific task.
 labels: [question]
 body:
   - type: textarea
