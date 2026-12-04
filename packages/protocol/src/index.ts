@@ -21,6 +21,7 @@ import { memberActorSchema, eventPositionSchema as position } from './wire-shape
 import type { Assert, Equal, Wire } from './wire-shapes.js';
 
 export { encodeIpcFrame, IpcFrameReader, maxFrameBytes, maxReplyBodyBytes } from './ipc-framing.js';
+export * from './command-error.js';
 export {
   parseSessionExportResult,
   parseSessionListResult,

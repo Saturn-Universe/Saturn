@@ -1989,6 +1989,88 @@ it('passes promptResumeSession and paused-run state to /resume in TTY mode', asy
   await startRepl({ workdir: process.cwd() });
 });
 
+it('looks up sessions for /resume after a previously paused Run is cancelled', async () => {
+  const slash = await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
+  mocks.slash.mockImplementation(slash.handleSlashCommand);
+  let status = 'paused';
+  let finishCancelled: (() => void) | undefined;
+  mocks.send.mockImplementation(async (_root, command) => {
+    if (command.type === 'run.submit') return { runId: 'run-1' };
+    if (command.type === 'run.resume') {
+      if (status === 'cancelled') throw new CliError('INVALID_TRANSITION');
+      status = 'running';
+      return { runId: 'run-1' };
+    }
+    if (command.type === 'run.cancel') {
+      status = 'cancelled';
+      finishCancelled?.();
+      return { runId: 'run-1' };
+    }
+    if (command.type === 'session.list') return [];
+    if (command.type === 'session.query')
+      return { id: command.sessionId, runCount: 1, latestRun: { id: 'run-1', status } };
+    if (command.type === 'session.history') return { through: '0', messages: [] };
+    return { workspaceTools: true };
+  });
+  mocks.attach
+    .mockResolvedValueOnce({ cursor: '1', status: 'paused', pauseReason: 'approval' })
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishCancelled = () => resolve({ cursor: '2', status: 'cancelled' });
+        }),
+    );
+  submissions = ['task', '/resume', '/resume', null];
+  const replDone = startRepl({ workdir: process.cwd() });
+  await vi.waitFor(() => expect(finishCancelled).toBeTypeOf('function'));
+  interruptHandler!();
+  await replDone;
+  expect(mocks.send.mock.calls.filter(([, command]) => command.type === 'run.resume')).toHaveLength(1);
+  expect(mocks.send).toHaveBeenCalledWith(
+    expect.any(String),
+    expect.objectContaining({ type: 'session.list' }),
+  );
+  expect(appendEntry).not.toHaveBeenCalledWith('error', expect.stringContaining('INVALID_TRANSITION'));
+});
+
+it('shows the cancellation path for a Run blocked by unavailable plugin versions', async () => {
+  mocks.attach.mockResolvedValueOnce({
+    cursor: '1',
+    status: 'paused',
+    pauseReason: 'PLUGIN_VERSION_UNAVAILABLE',
+  });
+  await startRepl({ workdir: process.cwd() });
+  expect(setEntry).toHaveBeenCalledWith(
+    expect.objectContaining({ detail: expect.stringContaining('use /cancel to end this Run') }),
+  );
+  const frame = renderOrbitalFrame(model, 120, 25).lines.join('\n');
+  expect(frame).toContain('/cancel');
+  expect(frame).not.toContain('/reconcile');
+});
+
+it('stops offering Run resume once /cancel is accepted for a plugin-blocked Run', async () => {
+  const slash = await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
+  mocks.slash.mockImplementation(slash.handleSlashCommand);
+  mocks.send.mockImplementation(async (_root, command) => {
+    if (command.type === 'run.submit' || command.type === 'run.cancel') return { runId: 'run-1' };
+    if (command.type === 'session.list') return [];
+    if (command.type === 'session.query')
+      return { id: command.sessionId, runCount: 1, latestRun: { id: 'run-1', status: 'paused' } };
+    if (command.type === 'session.history') return { through: '0', messages: [] };
+    return { workspaceTools: true };
+  });
+  mocks.attach.mockResolvedValueOnce({
+    cursor: '1',
+    status: 'paused',
+    pauseReason: 'PLUGIN_VERSION_UNAVAILABLE',
+  });
+  submissions = ['task', '/cancel', '/resume', null];
+  await startRepl({ workdir: process.cwd() });
+  expect(model.pauseReason).toBeUndefined();
+  expect(mocks.send.mock.calls.some(([, command]) => command.type === 'run.resume')).toBe(false);
+  expect(mocks.send.mock.calls.some(([, command]) => command.type === 'session.list')).toBe(true);
+});
+
 it('auto-follows an active running Run when restoring a main session via --session', async () => {
   mocks.send.mockImplementation(async (_root, command) => {
     if (command.type === 'session.query') {

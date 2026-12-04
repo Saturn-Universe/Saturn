@@ -4,7 +4,14 @@ import http from 'node:http';
 import { parseArgs } from 'node:util';
 import { contextExtensionRefPattern, modeSelectorPattern } from '@saturn-universe/protocol';
 import { workspaceRoot } from './client.js';
-import { AuthError, CliError, UsageError, exitCode, formatDiagnosticReference } from './cli-diagnostics.js';
+import {
+  AuthError,
+  CliError,
+  UsageError,
+  exitCode,
+  formatCommandDiagnostic,
+  formatDiagnosticReference,
+} from './cli-diagnostics.js';
 import { argumentsFor, execute, knownSubcommands, settingsSubcommands } from './commands.js';
 import { helpTarget, requestedHelp } from './cli-help.js';
 import { attach } from './attach.js';
@@ -396,7 +403,7 @@ function output(value: CliOutput): void {
     return;
   }
   if (!value.ok) {
-    process.stderr.write(formatDiagnosticReference(value.error) + '\n');
+    process.stderr.write(formatCommandDiagnostic(value.error) + '\n');
     return;
   }
   const result = value.result;
@@ -465,7 +472,8 @@ function runExit(result: Pick<CliResult, 'status'>): void {
 }
 
 function errorValue(error: CliError) {
-  return { code: error.code, diagnosticId: error.diagnosticId, retryable: error.retryable };
+  const { code, diagnosticId, retryable, commandDetail } = error;
+  return { code, diagnosticId, retryable, ...(commandDetail ? { commandDetail } : {}) };
 }
 
 main()

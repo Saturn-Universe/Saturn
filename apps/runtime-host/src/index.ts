@@ -9,7 +9,13 @@ import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { RuntimeError, sameWorkspaceRootUri } from '@saturn-universe/core';
 import { openSqliteStore } from '@saturn-universe/storage';
-import { decodeCommand, decodeGatewayCommand, resolveHostEndpoint } from '@saturn-universe/protocol';
+import {
+  decodeCommand,
+  decodeGatewayCommand,
+  formatCommandErrorDetail,
+  parseCommandErrorDetail,
+  resolveHostEndpoint,
+} from '@saturn-universe/protocol';
 import type { HostStatusSnapshot, ProtocolReply } from '@saturn-universe/protocol';
 import { acquireOwnership } from './ownership.js';
 import { composeRuntime } from './composition.js';
@@ -267,15 +273,20 @@ function installCrashDiagnostics(logger: ReturnType<typeof createHostLogger>, cl
   };
 }
 function failure(requestId: string, error: unknown): ProtocolReply {
+  const runtimeError = error instanceof RuntimeError ? error : undefined;
+  const code = runtimeError?.code ?? 'INTERNAL';
+  const detail = runtimeError && parseCommandErrorDetail(code, runtimeError.message);
   return {
     requestId,
     ok: false,
     error: {
-      code: error instanceof RuntimeError ? error.code : 'INTERNAL',
-      message: `Command failed [diagnosticId: ${randomUUID()}]`,
-      retryable:
-        error instanceof RuntimeError &&
-        ['VERSION_CONFLICT', 'STORAGE_BUSY', 'HOST_BUSY', 'SESSION_BUSY'].includes(error.code),
+      code,
+      message:
+        (detail ? formatCommandErrorDetail(detail) : 'Command failed') +
+        ' [diagnosticId: ' +
+        randomUUID() +
+        ']',
+      retryable: ['VERSION_CONFLICT', 'STORAGE_BUSY', 'HOST_BUSY', 'SESSION_BUSY'].includes(code),
     },
   };
 }

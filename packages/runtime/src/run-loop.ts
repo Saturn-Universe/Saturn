@@ -5,6 +5,7 @@ import {
   RuntimeError,
   teamMemberIdPattern,
   teamRootId,
+  transitionRun,
   validateStartedRun,
   validateTeamConfig,
   maxTeamDepth,
@@ -888,8 +889,7 @@ export function createRunLoop(
     const command = { type: 'run.resume', runId };
     if (await d.journal.receipt(commandId, command)) return true;
     const state = await d.state.run(runId);
-    if (state.status !== 'paused')
-      throw new RuntimeError('INVALID_TRANSITION', 'Only a paused Run can resume');
+    transitionRun(state.status, 'run.resumed');
     await checkPluginVersions(runId);
     const { route } = await d.environment.load(runId);
     const turns = await d.state.turns(runId);
