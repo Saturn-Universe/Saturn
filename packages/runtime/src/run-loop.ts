@@ -27,6 +27,7 @@ import type {
   ExecutionEnvironmentReader,
   RunCompletionContext,
   RuntimeHooks,
+  MemberActor,
   RunCompletionGuardDecision,
   RunCompletionDecisionKind,
   RunCompletionPolicy,
@@ -123,7 +124,12 @@ export function createRunLoop(
   wakeCoordinator(runId: RunId): boolean;
   steer(commandId: CommandId, command: Extract<HostCommand, { type: 'run.steer' }>): Promise<void>;
   steerMember(caller: MemberToolCaller, memberId: string, message: string): Promise<TeamMemberActionResult>;
-  stopMember(caller: MemberToolCaller, memberId: string, reason: string): Promise<TeamMemberActionResult>;
+  stopMember(
+    caller: MemberToolCaller,
+    memberId: string,
+    reason: string,
+    actor?: MemberActor,
+  ): Promise<TeamMemberActionResult>;
   requestCancel(runId: RunId, commandId: CommandId, reason: string): Promise<{ work: Promise<void> }>;
   drain(): Promise<void>;
   stop(): Promise<void>;
@@ -155,9 +161,13 @@ export function createRunLoop(
   async function findTeamWorker(
     caller: MemberToolCaller,
     memberId: string,
+    actor?: MemberActor,
   ): Promise<TeamMemberState | TeamMemberActionResult> {
     const { route, config } = await d.environment.load(caller.runId);
-    if (route.agentSessionId !== caller.agentSessionId || !isAsyncCoordinatorConfig(config))
+    if (
+      route.agentSessionId !== caller.agentSessionId ||
+      (actor ? actor.role !== 'lead' : !isAsyncCoordinatorConfig(config))
+    )
       return {
         status: 'forbidden',
         message: 'Only the main coordinator of an asynchronous Run can control workers.',
@@ -241,8 +251,13 @@ export function createRunLoop(
     caller: MemberToolCaller,
     memberId: string,
     reason: string,
+    actor?: MemberActor,
   ): Promise<TeamMemberActionResult> {
-    const worker = await findTeamWorker(caller, memberId);
+    const key = actor ? caller.executionKey : `team-stop:${caller.runId}:${caller.executionKey}`;
+    const identity = { kind: 'stop_worker', runId: caller.runId, memberId, reason, member: actor?.memberId };
+    if (actor && (await d.journal.receipt(key, identity)))
+      return { status: 'accepted', message: `Stop already requested for worker "${memberId}".` };
+    const worker = await findTeamWorker(caller, memberId, actor);
     if (!('agentSessionId' in worker)) return worker;
     if (isFinishedWorker(worker)) return endedMember(memberId);
     const wake = teamWakes.get(caller.runId);
@@ -252,8 +267,11 @@ export function createRunLoop(
       message: `Worker "${memberId}" has no active turn to stop.`,
     };
     if (worker.stopRequest)
-      return { status: 'accepted', message: `Stop already requested for worker "${memberId}".` };
-    if (!wake || !worker.turnId) return inactive;
+      return {
+        status: actor ? 'inactive' : 'accepted',
+        message: `Stop already requested for worker "${memberId}".`,
+      };
+    if ((!wake && !actor) || !worker.turnId) return inactive;
     if (worker.status !== 'paused' && (worker.status !== 'running' || !controller)) return inactive;
 
     const { workspaceId, sessionId, runId } = await d.environment
@@ -268,7 +286,7 @@ export function createRunLoop(
     };
     try {
       await d.journal.append(
-        `team-stop:${runId}:${caller.executionKey}`,
+        key,
         [
           d.journal.event(
             'run.team.member.stop_requested',
@@ -277,7 +295,8 @@ export function createRunLoop(
           ),
         ],
         undefined,
-        request,
+        actor ? identity : request,
+        actor,
       );
     } catch (error) {
       if (
@@ -288,7 +307,10 @@ export function createRunLoop(
       const latest = (await d.state.team?.(runId))?.members.find(({ id }) => id === memberId);
       if (latest && isFinishedWorker(latest)) return endedMember(memberId);
       if (latest?.stopRequest)
-        return { status: 'accepted', message: `Stop already requested for worker "${memberId}".` };
+        return {
+          status: actor ? 'inactive' : 'accepted',
+          message: `Stop already requested for worker "${memberId}".`,
+        };
       if (
         !latest ||
         !['running', 'paused'].includes(latest.status) ||
@@ -298,7 +320,7 @@ export function createRunLoop(
       throw error;
     }
     controller?.abort(workerStopReason);
-    wake.target.dispatchEvent(new Event('wake'));
+    wake?.target.dispatchEvent(new Event('wake'));
     return {
       status: 'accepted',
       message: `Stop requested for worker "${memberId}". Cleanup is in progress.`,
