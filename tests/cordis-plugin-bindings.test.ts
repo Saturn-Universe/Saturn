@@ -687,8 +687,10 @@ it('lets registrar hooks restrict shell and fetch using validated arguments and 
   const fetchPage = vi.spyOn(webFetch, 'fetchPublicPage').mockResolvedValue('allowed fetch result');
   const mainCommand = 'echo main-approved-prefix';
   const workerCommand = 'echo requires-worker-review';
+  const teamRootCommand = 'echo dynamic-team-root';
   let mainStarted = false;
   let spawned = false;
+  let teamRootStarted = false;
   const f = await setup(
     (body) => {
       const input = requestInput(body);
@@ -724,6 +726,14 @@ it('lets registrar hooks restrict shell and fetch using validated arguments and 
               }),
               'spawn-permission',
             ),
+          ]),
+        };
+      }
+      if (!worker && !teamRootStarted && JSON.stringify(input).includes('All team workers have completed')) {
+        teamRootStarted = true;
+        return {
+          response: nativeResponse([
+            callItem('shell', JSON.stringify({ command: teamRootCommand }), 'team-root-shell'),
           ]),
         };
       }
@@ -769,7 +779,7 @@ it('lets registrar hooks restrict shell and fetch using validated arguments and 
     await f.status(runId, 'completed');
     const main = (await f.store.environmentReader.load(runId)).route.agentSessionId;
     const shell = requests.filter(({ definition }) => definition.name === 'shell');
-    expect(shell).toHaveLength(2);
+    expect(shell).toHaveLength(3);
     expect(shell[0]).toMatchObject({
       runId,
       agentSessionId: main,
@@ -784,6 +794,13 @@ it('lets registrar hooks restrict shell and fetch using validated arguments and 
       role: 'worker',
       arguments: { command: workerCommand },
       argumentsHash: pending!.approval!.request.argumentsHash,
+    });
+    expect(shell[2]).toMatchObject({
+      runId,
+      agentSessionId: main,
+      memberId: 'main',
+      role: 'main',
+      arguments: { command: teamRootCommand },
     });
     expect(fetchPage).toHaveBeenCalledExactlyOnceWith(
       'https://allowed.example/',
@@ -941,6 +958,9 @@ it('queries redacted settled records across Worker sessions within the current R
           expect(auth.password).toBe(password);
           expect(labels).toEqual([delta]);
         },
+      });
+      api.onWorkerLifecycle!((event) => {
+        if (event.phase === 'completed') Object.assign(event, { runId: otherRunId });
       });
       api.onWorkerLifecycle!(async (event) => {
         if (event.phase === 'completed') await attemptQuery();

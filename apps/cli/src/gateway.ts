@@ -20,6 +20,8 @@ function bearer(request: http.IncomingMessage) {
 }
 
 function commandTarget(command: ReturnType<typeof decodeRemoteCommand>['command']) {
+  if (command.type === 'operator.respond')
+    return JSON.stringify({ runId: command.runId, requestId: command.requestId });
   if (command.type === 'board.action') {
     const { runId, action } = command;
     const target =

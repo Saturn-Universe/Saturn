@@ -1798,7 +1798,21 @@ export interface ToolApprovalRequest {
   readonly resources: readonly string[];
   readonly reason: string;
   readonly expiresAt: ISODateTime;
+  readonly operator?: OperatorPrompt;
 }
+export type OperatorPrompt =
+  | { readonly kind: 'text'; readonly prompt: string }
+  | { readonly kind: 'external'; readonly prompt: string }
+  | {
+      readonly kind: 'choice';
+      readonly prompt: string;
+      readonly options: readonly { readonly id: string; readonly label: string }[];
+    };
+export type OperatorResponse =
+  | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'choice'; readonly optionId: string }
+  | { readonly kind: 'external_complete' }
+  | { readonly kind: 'cancel' };
 export interface ToolApprovalDecision {
   readonly approvalId: ApprovalId;
   readonly toolCallId: ToolCallId;
@@ -1806,6 +1820,7 @@ export interface ToolApprovalDecision {
   readonly decidedBy: string;
   readonly decidedAt: ISODateTime;
   readonly reason: string;
+  readonly operatorResponse?: OperatorResponse;
 }
 export interface ApprovalService {
   notifyPending(approvalId: ApprovalId): Promise<void>;
@@ -2293,9 +2308,15 @@ export type HostCommand =
   | { readonly type: 'team.inbox'; readonly runId: RunId; readonly memberId?: string }
   | {
       readonly type: 'tool.approval.resolve';
-      readonly decision: Omit<ToolApprovalDecision, 'decidedAt' | 'decidedBy'> &
+      readonly decision: Omit<ToolApprovalDecision, 'decidedAt' | 'decidedBy' | 'operatorResponse'> &
         Partial<Pick<ToolApprovalDecision, 'decidedAt' | 'decidedBy'>>;
       readonly resume?: boolean;
+    }
+  | {
+      readonly type: 'operator.respond';
+      readonly runId: RunId;
+      readonly requestId: ApprovalId;
+      readonly response: OperatorResponse;
     }
   | { readonly type: 'session.usage'; readonly sessionId: SessionId }
   | {
@@ -2420,6 +2441,7 @@ export type RunProgressLiveAgent = {
 };
 
 export type RunProgressApproval = Pick<ToolApprovalRequest, 'resources' | 'reason' | 'expiresAt'> & {
+  readonly operator?: OperatorPrompt | undefined;
   readonly approvalId: string;
   readonly toolCallId: string;
   readonly turnId: string;

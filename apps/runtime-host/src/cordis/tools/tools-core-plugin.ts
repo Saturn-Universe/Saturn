@@ -19,6 +19,7 @@ import {
   outsideWorkspacePrefix,
   plannerToolName,
   spawnTeamToolName,
+  askOperatorToolName,
   teamNotifyParentToolName,
   isTeamMemberControlTool,
   todoWriteToolName,
@@ -449,6 +450,7 @@ function createToolsService(
       )
         return { decision: 'allow' };
       if (definition.name === skillToolName) return { decision: 'allow' };
+      if (definition.name === askOperatorToolName) return { decision: 'allow' };
       if (webToolNames.has(definition.name)) return { decision: 'allow' };
       if (definition.name === agentDefinitions.reader?.name) return { decision: 'allow' };
       if (sandboxTargetToolNames.has(definition.name)) {
@@ -510,6 +512,10 @@ function createToolsService(
     runConfig: RunConfig,
     target: ContributionTarget = { role: primaryRole(runConfig) },
     legacyTeamTools = false,
+    {
+      admission = false,
+      operatorRequests = admission,
+    }: { readonly admission?: boolean; readonly operatorRequests?: boolean } = {},
   ): Pick<RunConfig, 'toolSnapshot'> & { pluginBindings: NonNullable<RunConfig['pluginBindings']> } => {
     const mcp = checkToolSet(runConfig);
     const overrides = new Map(
@@ -520,10 +526,21 @@ function createToolsService(
         )
         .map((entry) => [entry.name, entry]),
     );
+    const operatorToolSets = ['4', 'planner', workspaceToolSetVersion, currentMcpVersion];
+    if (
+      admission &&
+      operatorRequests &&
+      !legacyTeamTools &&
+      target.role !== 'search' &&
+      operatorToolSets.includes(runConfig.toolSetVersion) &&
+      registry.isActive(askOperatorToolName, '1')
+    )
+      overrides.set(askOperatorToolName, { name: askOperatorToolName, version: '1', toolSets: [] });
     const spawnVersion = legacyTeamTools
       ? '3'
       : (['7', '6', '5'].find((version) => registry.isActive(spawnTeamToolName, version)) ?? '5');
     if (
+      admission &&
       (!legacyTeamTools || runConfig.teamDefaultConcurrency !== undefined) &&
       (runConfig.toolSetVersion === '4' ||
         mcp ||
@@ -539,6 +556,7 @@ function createToolsService(
       overrides.set(spawnTeamToolName, { name: spawnTeamToolName, version: spawnVersion, toolSets: [] });
     }
     if (
+      admission &&
       !legacyTeamTools &&
       runConfig.toolSetVersion === 'planner' &&
       registry.isActive(plannerToolName, '2') &&

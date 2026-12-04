@@ -128,6 +128,7 @@ export class RemoteHostTransport implements HostTransport {
           'run.submit',
           'agent.followup',
           'tool.approval.resolve',
+          'operator.respond',
         ].includes(request.command.type) ||
         !(error instanceof CliError && ['HOST_TIMEOUT', 'HOST_DISCONNECTED'].includes(error.code))
       )

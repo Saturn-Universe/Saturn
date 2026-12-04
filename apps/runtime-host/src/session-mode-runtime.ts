@@ -8,10 +8,12 @@ import {
 } from '@saturn-universe/core';
 import type {
   AgentSessionId,
+  ApprovalId,
   RunConfig,
   TeamConfig,
   TeamMemberConfig,
   ToolDefinition,
+  ToolApprovalRequest,
   EventId,
   HostCommand,
   HostProtocolRequest,
@@ -52,6 +54,8 @@ export interface WorkerModeMounts {
   find(runId: RunId, agentSessionId: AgentSessionId): WorkerModeRuntime | undefined;
   release(runId: RunId, agentSessionId?: AgentSessionId): Promise<void>;
   wake(runId: RunId): Promise<void>;
+  watchOperatorRequest(runId: RunId, request: ToolApprovalRequest): void;
+  unwatchOperatorRequest(requestId: ApprovalId): void;
 }
 
 interface ModeRuntime {
@@ -71,6 +75,7 @@ interface ModeRuntime {
   close(): Promise<void>;
   stopRuns(): Promise<void>;
   wakeTeam(runId: RunId): Promise<void> | undefined;
+  expireOperatorRequest(runId: RunId, requestId: ApprovalId): Promise<void>;
   readonly worker: WorkerModeRuntime;
 }
 type ModeSelection = HostCommandResults['session.mode.select'];
@@ -102,6 +107,7 @@ export async function createSessionModeRuntime({
   const defaultRef = activeMode.ref;
   const mounts = new Map<string, Mount>();
   const workerMounts = new Map<RunId, Map<AgentSessionId, { ref: string; mount: Mount }>>();
+  const operatorTimers = new Map<ApprovalId, ReturnType<typeof setTimeout>>();
   let queue = Promise.resolve();
   let mountQueue = Promise.resolve();
   let closing = false;
@@ -124,6 +130,31 @@ export async function createSessionModeRuntime({
   }
 
   const workers: WorkerModeMounts = {
+    watchOperatorRequest(runId, request) {
+      if (closing || operatorTimers.has(request.approvalId)) return;
+      const requestId = request.approvalId;
+      const remaining = Math.min(2_147_483_647, Math.max(1, Date.parse(request.expiresAt) - Date.now()));
+      operatorTimers.set(
+        requestId,
+        setTimeout(() => {
+          operatorTimers.delete(requestId);
+          if (closing) return;
+          if (Date.now() < Date.parse(request.expiresAt)) {
+            workers.watchOperatorRequest(runId, request);
+            return;
+          }
+          void serialize(async () => {
+            if (!closing) await (await runRuntime(runId)).expireOperatorRequest(runId, requestId);
+          }).catch((error) =>
+            reportDiagnostic(logger, error, randomUUID(), 'OPERATOR_EXPIRY_FAILED', { runId, requestId }),
+          );
+        }, remaining).unref(),
+      );
+    },
+    unwatchOperatorRequest(requestId) {
+      clearTimeout(operatorTimers.get(requestId));
+      operatorTimers.delete(requestId);
+    },
     acquire: (ref, runId, agentSessionId) =>
       serializeMount(async () => {
         const entries = workerMounts.get(runId) ?? new Map();
@@ -339,6 +370,7 @@ export async function createSessionModeRuntime({
       case 'agent.followup':
       case 'run.steer':
       case 'board.action':
+      case 'operator.respond':
       case 'run.cancel':
       case 'surface.compact':
         return serialize(async () => {
@@ -414,6 +446,10 @@ export async function createSessionModeRuntime({
           };
           try {
             const runtime = await runRuntime(runId);
+            for (const { approval } of await store.pendingApprovals(runId)) {
+              if (approval?.status === 'pending' && approval.request.operator)
+                workers.watchOperatorRequest(runId, approval.request);
+            }
             if (!closing) await runtime.recoverRun(runId, release);
           } catch (error) {
             if (closing) return;
@@ -439,6 +475,8 @@ export async function createSessionModeRuntime({
       serialize(async () => (await serializeMount(() => open(defaultRef))).runtime.drainPlugins()),
     close() {
       closing = true;
+      for (const timer of operatorTimers.values()) clearTimeout(timer);
+      operatorTimers.clear();
       return (closeTask ??= (async () => {
         await queue;
         try {

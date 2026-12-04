@@ -381,6 +381,12 @@ Use `await api.queryToolExecutions?.({ agentSessionId, limit })` inside a regist
 
 Records include the caller, tool name, structured arguments, final outcome, and any retained artifact references. The Host redacts credentials and returns retained results, including large outputs. Invalid JSON inputs are represented as `{ kind: 'invalid' }`.
 
+### Operator requests
+
+`ask_operator` pauses the caller's Turn and releases its Worker slot. Use `kind: 'text'` for clarification, `kind: 'choice'` with `{ id, label }` options for a selection, and `kind: 'external'` for an action the operator performs outside Saturn. Each request has a prompt and an expiry. The Host restores pending requests on restart and continues the same Turn after a response.
+
+The local TUI and remote Leads can use `/respond <request-id> text <answer>`, `/respond <request-id> choice <option-id>`, `/respond <request-id> done`, or `/respond <request-id> cancel`. Remote clients can send `operator.respond` with `runId`, `requestId`, and a structured response. For external requests, send `{ kind: 'external_complete' }` after finishing the action.
+
 ### Completion guards
 
 Call `api.registerCompletionGuard(id, check)` during plugin setup. Saturn evaluates the guard when the Run is about to complete normally. The callback receives the Run, Agent Session and Turn IDs and an abort signal. Return one of these decisions:

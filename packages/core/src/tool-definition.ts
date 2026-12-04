@@ -1,4 +1,18 @@
-import type { ToolDefinition } from './contracts.js';
+import type { OperatorPrompt, OperatorResponse, ToolDefinition } from './contracts.js';
+
+export function matchesOperatorResponse(prompt: OperatorPrompt, response: OperatorResponse): boolean {
+  return (
+    response.kind === 'cancel' ||
+    (prompt.kind === 'external' && response.kind === 'external_complete') ||
+    (prompt.kind === 'text' &&
+      response.kind === 'text' &&
+      response.text.trim().length > 0 &&
+      response.text.length <= 8192) ||
+    (prompt.kind === 'choice' &&
+      response.kind === 'choice' &&
+      prompt.options.some(({ id }) => id === response.optionId))
+  );
+}
 
 const MAX_TOOL_ABORT_GRACE_MS = 5000;
 
