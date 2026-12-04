@@ -22,7 +22,7 @@ import type {
   WorkspaceId,
 } from '@saturn-universe/core';
 import { openSqliteStore } from '@saturn-universe/storage';
-import { teamNotifyParentToolName } from '@saturn-universe/tools';
+import { askOperatorToolName, teamNotifyParentToolName } from '@saturn-universe/tools';
 import { callItem, modelFixture, nativeResponse, textItem } from './fixtures/responses-fixtures.js';
 import { composeRuntime } from '../apps/runtime-host/src/composition.js';
 import * as envProbe from '../apps/runtime-host/src/env-probe.js';
@@ -435,7 +435,18 @@ type WireTools = {
       args?: { maxItems: number };
       wait_ms?: { maximum: number };
       concurrency?: { maximum?: number };
-      members?: { maxItems?: number; items?: { properties?: { task?: { maxLength: number } } } };
+      members?: {
+        maxItems?: number;
+        items?: {
+          required?: string[];
+          properties?: {
+            task?: { maxLength: number };
+            providerId?: unknown;
+            modelId?: unknown;
+            limits?: unknown;
+          };
+        };
+      };
     };
   };
 }[];
@@ -505,18 +516,18 @@ const hasOutput = (body: Record<string, unknown>, id: string) =>
 // SHA-256 of the instructions and tools JSON values captured over HTTP.
 const coreInstructions = '150df82393975982e2ddf1943bb6afa8a16df58bcff1478d1f7443cf61d4886c';
 const workerInstructions = 'a6bb05e035d211bbc897aad38aa55f20bd822dba2f909eeb5c49be2ff75645d7';
-// The main tool hashes include the worker Mode selector and Mode-managed team limits.
-const v6Tools = 'a61dcb58a8ff72650503742e363011a87cecbf867d2978f58f1deb7c9b68aa0d';
+// The workspace tool set includes the current spawn_team schema at admission.
+const workspaceTools = '7e67ef78d897ed1cf482d2c2c6ade793dd6d0acc9abed014915c5f6969bc941f';
 const workerTools = 'b22bb705ae2a79a0fed68be67496a958f5696838772aa23161e903d5f004f190';
 const normalizedV6Tools = {
   main: '3e172f64f473c882e09bb986701be62865de85fe40024a3eaa1e2cf74d78c7f9',
   worker: 'f5537fa19e501585309fea62ce5c721bc32f7bd2495d5b8a8d0bd7eb37a0cc12',
 };
 const plannerInstructions = 'e11e264d2e707b9923b1f21264622e4b9e2eea4f64c889882c653eca6be1634d';
-const plannerTools = '4f3d13ec84ab37468b08510128efa7e789ecb03a0af7d72cc6c4760698634187';
+const plannerTools = '97a5a786181788ff54484a3520178a4ee9e240290febcc4863524ec8bba9e817';
 const legacyPlannerTools = 'd4caea34281002ccc57a8a2aab4aac35a010d5a8ae344e2c71aa625783662172';
 const mcpInstructions = 'cd2c0efacd7f44d9247c993388205240d3ea848d4bb287cd1d3c8194068f6a3e';
-const mcpTools = '8e52127cbe88310e2becfdd540ae8ed5feec32734315f82316a2bd33fa97872b';
+const mcpTools = '24426bd4fd1f1bffa4da9a19831fc586c6edfff00e9c374b8f03a6898f74080a';
 const normalizedMcpTools = '7ae94e8119d0412e4029bd9af881e8c38860cec5bd3f52ccd890a2832d451048';
 const toolTurn = [
   'user',
@@ -524,13 +535,32 @@ const toolTurn = [
   'user function_call function_call_output assistant user',
 ];
 
-function restoreLegacyTeamLimits(tools: WireTools, name: 'spawn_team' | 'submit_plan') {
+function restoreLegacyTeamSchema(tools: WireTools, name: 'spawn_team' | 'submit_plan') {
   const properties = tools.find((tool) => tool.name === name)!.parameters!.properties!;
   const { concurrency, members } = properties;
   expect(concurrency).toBeDefined();
   expect(members).toBeDefined();
   expect(concurrency).not.toHaveProperty('maximum');
   expect(members).not.toHaveProperty('maxItems');
+  if (name === 'spawn_team') {
+    const member = members!.items!;
+    const { providerId, modelId, limits } = member.properties!;
+    expect(providerId).toMatchObject({ type: 'string', minLength: 1, maxLength: 200 });
+    expect(modelId).toMatchObject({ type: 'string', minLength: 1, maxLength: 200 });
+    expect(limits).toMatchObject({
+      type: 'object',
+      properties: {
+        maxTotalTokens: { type: 'integer', minimum: 0 },
+        maxTurns: { type: 'integer', minimum: 0 },
+      },
+      additionalProperties: false,
+    });
+    expect(limits).not.toHaveProperty('required');
+    expect(member.required).toEqual(['id', 'task']);
+    delete member.properties!.providerId;
+    delete member.properties!.modelId;
+    delete member.properties!.limits;
+  }
   concurrency!.maximum = 16;
   // The historical wire hash includes the position of maxItems before items.
   const { items, ...schema } = members!;
@@ -682,8 +712,23 @@ it.each(['single', 'team', 'planner', 'mcp'] as const)(
           : hasTool(body, 'spawn_team')
             ? 'main'
             : 'worker';
+        const currentTools = toolsOf(body);
+        const operator = currentTools.find(({ name }) => name === askOperatorToolName);
+        if (mode === 'planner' || mode === 'mcp') {
+          expect(operator?.parameters).toMatchObject({
+            type: 'object',
+            required: ['kind', 'prompt'],
+            additionalProperties: false,
+            properties: {
+              kind: { enum: ['text', 'external', 'choice'] },
+              prompt: { type: 'string', minLength: 1, maxLength: 4000 },
+              options: { type: 'array', minItems: 2, maxItems: 12 },
+            },
+          });
+        } else {
+          expect(operator).toBeUndefined();
+        }
         if ((mode === 'single' || mode === 'team') && role !== 'planner') {
-          const currentTools = toolsOf(body);
           // The older tool prefix predates the depth-one worker's notification tool.
           expect(hasTool(body, teamNotifyParentToolName)).toBe(role === 'worker');
           const restored = structuredClone(
@@ -695,11 +740,11 @@ it.each(['single', 'team', 'planner', 'mcp'] as const)(
             expect(args.maxItems).toBe(128);
             args.maxItems = 32;
           }
-          if (role === 'main') restoreLegacyTeamLimits(restored, 'spawn_team');
+          if (role === 'main') restoreLegacyTeamSchema(restored, 'spawn_team');
           expect(bytes(JSON.stringify(restored))).toBe(normalizedV6Tools[role]);
         }
         if (mode === 'mcp') {
-          const restored = structuredClone(toolsOf(body));
+          const restored = structuredClone(currentTools.filter(({ name }) => name !== askOperatorToolName));
           const wait = restored.find(({ name }) => name === 'read_process')!.parameters!.properties!.wait_ms!;
           const task = restored.find(({ name }) => name === 'spawn_team')!.parameters!.properties!.members!
             .items!.properties!.task!;
@@ -707,12 +752,12 @@ it.each(['single', 'team', 'planner', 'mcp'] as const)(
           expect(task.maxLength).toBe(8000);
           wait.maximum = 1000;
           task.maxLength = 4000;
-          restoreLegacyTeamLimits(restored, 'spawn_team');
+          restoreLegacyTeamSchema(restored, 'spawn_team');
           expect(bytes(JSON.stringify(restored))).toBe(normalizedMcpTools);
         }
         if (mode === 'planner') {
-          const restored = structuredClone(toolsOf(body));
-          restoreLegacyTeamLimits(restored, 'submit_plan');
+          const restored = structuredClone(currentTools.filter(({ name }) => name !== askOperatorToolName));
+          restoreLegacyTeamSchema(restored, 'submit_plan');
           expect(bytes(JSON.stringify(restored))).toBe(legacyPlannerTools);
         }
         const sections = String(body.instructions).split('\n\n');
@@ -756,15 +801,20 @@ it.each(['single', 'team', 'planner', 'mcp'] as const)(
           ? ['planner', plannerInstructions, plannerTools]
           : mode === 'mcp'
             ? ['main', mcpInstructions, mcpTools]
-            : ['main', coreInstructions, v6Tools];
+            : ['main', coreInstructions, workspaceTools];
       const expected = toolTurn.map((input) => [role, input, instructions, tools]);
       if (mode === 'team') {
         // Spawning ends the main turn. The worker report is the next main input.
         expect(signatures).toEqual([
           expected[0],
           ['worker', 'user', workerInstructions, workerTools],
-          ['main', 'user function_call function_call_output user', coreInstructions, v6Tools],
-          ['main', 'user function_call function_call_output user assistant user', coreInstructions, v6Tools],
+          ['main', 'user function_call function_call_output user', coreInstructions, workspaceTools],
+          [
+            'main',
+            'user function_call function_call_output user assistant user',
+            coreInstructions,
+            workspaceTools,
+          ],
         ]);
         const main = toolsOf(f.fixture.requests[0]!.body);
         const worker = toolsOf(f.fixture.requests.find(({ body }) => !hasTool(body, 'spawn_team'))!.body);
