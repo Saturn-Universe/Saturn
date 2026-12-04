@@ -2078,12 +2078,12 @@ it('renders a dim one-line preview directly above the active composer', () => {
     const line = frame.lines[border - 1]!;
     expect(line).toContain('\x1b[2m');
     expect(stripAnsi(line)).toContain(`↳ Queued (${count}): "First line `);
-    expect(stripAnsi(line)).toContain(`…"${count > 1 ? ' (+2)' : ''} · Alt+Enter / /steer 插队`);
+    expect(stripAnsi(line)).toContain(`…"${count > 1 ? ' (+2)' : ''} · 再按 Enter 插队发送`);
     expect(stringDisplayWidth(line)).toBeLessThanOrEqual(70);
   }
 });
 
-it('steers drafts with enhanced Enter and Alt+Enter, then promotes the first queued prompt', async () => {
+it('steers drafts with Ctrl+Enter and ignores Alt+Enter', async () => {
   const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
@@ -2098,14 +2098,11 @@ it('steers drafts with enhanced Enter and Alt+Enter, then promotes the first que
     type('kitty draft\x1b[13;5u');
     type('xterm draft\x1b[27;5;');
     type('13~');
-    type('fallback draft\x1b\r');
+    type('third draft\x1b\r\x1b[13;3u');
+    expect(steer.mock.calls).toEqual([['kitty draft'], ['xterm draft']]);
     type('\x1b[13;5u');
-    expect(steer.mock.calls).toEqual([
-      ['kitty draft'],
-      ['xterm draft'],
-      ['fallback draft'],
-      ['queued first'],
-    ]);
+    type('\x1b[13;5u');
+    expect(steer.mock.calls).toEqual([['kitty draft'], ['xterm draft'], ['third draft'], ['queued first']]);
     expect(await tui.waitForSubmission()).toBe('queued second');
   } finally {
     tui.leave();
@@ -2114,6 +2111,82 @@ it('steers drafts with enhanced Enter and Alt+Enter, then promotes the first que
     pause.mockRestore();
   }
 });
+
+it('queues nonempty drafts and steers only the first ordinary prompt on an empty Enter', async () => {
+  const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model({ activeRun: true }) });
+  const steer = vi.fn(async () => true);
+  tui.onSteer(steer);
+  const type = (value: string) => process.stdin.emit('data', value);
+  try {
+    tui.enter();
+    type('\r');
+    type('/he\rfirst prompt\r');
+    expect(stripAnsi(String(output.mock.calls.at(-1)?.[0]))).toContain('再按 Enter 插队发送');
+    type('second prompt\r');
+    const choice = tui.promptChoice({ title: 'Choose', options: [{ id: 'selected', label: 'Selected' }] });
+    type('\r');
+    await expect(choice).resolves.toBe('selected');
+    expect(steer).not.toHaveBeenCalled();
+    type('\r');
+    expect(steer).toHaveBeenCalledExactlyOnceWith('first prompt');
+
+    tui.updateTelemetry({ activeRun: false });
+    type('\r');
+    await expect(tui.waitForSubmission()).resolves.toBe('/help');
+    await expect(tui.waitForSubmission()).resolves.toBe('second prompt');
+    const next = tui.waitForSubmission();
+    type('\rthird prompt\r');
+    await expect(next).resolves.toBe('third prompt');
+    expect(steer).toHaveBeenCalledTimes(1);
+  } finally {
+    tui.leave();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
+it.each([true, false])(
+  'preserves queue order when the Run finishes with steer acceptance %s',
+  async (accepted) => {
+    const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+    const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+    const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model({ activeRun: true }) });
+    let finishSteer!: (accepted: boolean) => void;
+    const result = new Promise<boolean>((resolve) => {
+      finishSteer = resolve;
+    });
+    const steer = vi.fn(() => result);
+    tui.onSteer(steer);
+    try {
+      tui.enter();
+      process.stdin.emit('data', 'first\r/help\rlast\r\r\r');
+      expect(steer).toHaveBeenCalledExactlyOnceWith('first');
+
+      tui.updateTelemetry({ activeRun: false });
+      const submitted = vi.fn();
+      const next = tui.waitForSubmission().then(submitted);
+      process.stdin.emit('data', 'new draft\r');
+      await Promise.resolve();
+      expect(submitted).not.toHaveBeenCalled();
+      finishSteer(accepted);
+      await next;
+      expect(submitted).toHaveBeenCalledExactlyOnceWith(accepted ? '/help' : 'first');
+      if (!accepted) await expect(tui.waitForSubmission()).resolves.toBe('/help');
+      await expect(tui.waitForSubmission()).resolves.toBe('last');
+      await expect(tui.waitForSubmission()).resolves.toBe('new draft');
+    } finally {
+      tui.leave();
+      output.mockRestore();
+      resume.mockRestore();
+      pause.mockRestore();
+    }
+  },
+);
 
 it('opens a temporary /btw overlay during a run and consumes its close keys', async () => {
   const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);

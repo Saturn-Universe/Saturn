@@ -75,7 +75,7 @@ const profileHint: SlashCommandHint = {
 
 export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesArgs?: boolean })[] = [
   { command: '/btw', summary: '旁白问答（不写入历史）', takesArgs: true },
-  { command: '/steer', summary: '转向当前运行（Ctrl+Enter / Alt+Enter）', takesArgs: true },
+  { command: '/steer', summary: '转向当前运行（Ctrl+Enter）', takesArgs: true },
   { command: '/update', summary: '查看升级指引或忽略当前版本', takesArgs: true },
   {
     command: '/team',
