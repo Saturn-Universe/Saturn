@@ -19,7 +19,6 @@ import { sendHostCommand } from './host-command.js';
 import { buildHostSpawnEnv, ensureHost, resolveHostEntry, shouldEnableEnvProxy } from './host-launcher.js';
 import { renderModelFailure } from './renderer.js';
 import { runConfigCommand } from './config-cli.js';
-import { startRepl, startRemoteRepl } from './repl.js';
 import type { CliOutput, CliResult } from './results.js';
 import { inspectUserConfig } from './user-config.js';
 import { SATURN_CLI_VERSION } from './version.js';
@@ -189,6 +188,7 @@ async function runFlagFirst(args: string[]): Promise<void> {
       if (group === 'session' && tty && !action) {
         const { pickAction } = await import('./menu.js');
         const selected = await pickAction('打开对话', ['新建对话', ...sessions.map((s) => s.title), '返回']);
+        const { startRepl } = await import('./repl.js');
         if (selected === 0) return startRepl({ workdir: root });
         const session = sessions[selected - 1];
         if (session) return startRepl({ workdir: root, sessionId: session.id });
@@ -311,7 +311,8 @@ async function runFlagFirst(args: string[]): Promise<void> {
     )
       throw new CliError('USAGE');
     const { openRemote } = await import('./access-cli.js');
-    return startRemoteRepl(
+    const { runRemoteRepl } = await import('./remote-repl.js');
+    return runRemoteRepl(
       await openRemote(values.remote, !!values['token-stdin']),
       typeof values.session === 'string' ? values.session : undefined,
     );
@@ -339,6 +340,7 @@ async function runFlagFirst(args: string[]): Promise<void> {
       }
     }
   }
+  const { startRepl } = await import('./repl.js');
   await startRepl({
     workdir,
     ...(typeof values.config === 'string' ? { config: values.config } : {}),

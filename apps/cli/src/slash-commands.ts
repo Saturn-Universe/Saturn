@@ -170,6 +170,7 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
     command: '/resume',
     summary: 'Pick a recent session to resume, or resume a sessionId/runId',
     takesArgs: true,
+    submitWithoutArgs: true,
   },
   {
     command: '/export',
@@ -398,6 +399,7 @@ export interface ReplHooks {
   steer?(content: string): Promise<void>;
   showSideQuestion?(question: string, ask: (signal?: AbortSignal) => Promise<string>): void;
   isPausedOrCheckpointedRun?(): boolean;
+  prepareResume?(previewList: boolean): Promise<readonly SessionListItem[] | 'startup-failed' | undefined>;
   pickSession?(sessions: readonly SessionListItem[]): Promise<string | null>;
   promptChoice?(prompt: ChoicePrompt): Promise<string | null>;
   switchMode?(targetMode: string): Promise<HostStatusSnapshot>;
@@ -1038,20 +1040,28 @@ export async function handleSlashCommand(
 
     case '/resume': {
       const target = args[0]?.trim();
+      // An explicitly restored session may turn out to have a paused run once the Host is ready.
+      const preview = await hooks.prepareResume?.(
+        !target && !state.sessionId && !state.lastRunId && Boolean(hooks.pickSession),
+      );
+      if (preview === 'startup-failed') return 'continue';
       if (!target && hooks.pickSession && !hooks.isPausedOrCheckpointedRun?.()) {
-        await hooks.ensureConnected();
-        const workspaceId = await ensureWorkspaceId(state);
-        const sessions = await sendHostCommand(state.workdir, {
-          type: 'session.list',
-          workspaceId,
-          limit: DEFAULT_SESSION_LIST_LIMIT,
-        });
+        let sessions = preview;
+        if (!sessions) {
+          await hooks.ensureConnected();
+          sessions = await sendHostCommand(state.workdir, {
+            type: 'session.list',
+            workspaceId: await ensureWorkspaceId(state),
+            limit: DEFAULT_SESSION_LIST_LIMIT,
+          });
+        }
         if (!sessions.length) {
           hooks.writeLine('当前工作区没有可恢复的历史会话。');
           return 'continue';
         }
         const picked = await hooks.pickSession(sessions);
         if (!picked) return 'continue';
+        if (preview && (await hooks.prepareResume?.(false)) === 'startup-failed') return 'continue';
         return handleSlashCommand('/session ' + picked, state, hooks);
       }
       const runId = target || requireRunId(undefined, state);
