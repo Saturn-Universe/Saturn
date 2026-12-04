@@ -254,6 +254,7 @@ export async function runProgress(
     status: state.status,
     ...(state.pauseReason ? { pauseReason: state.pauseReason } : {}),
     ...(state.pluginBlock ? { pluginBlock: { ...state.pluginBlock } } : {}),
+    ...(state.completionGuardReason ? { completionGuardReason: state.completionGuardReason } : {}),
     cursor,
     through,
     pendingApprovals,
@@ -276,6 +277,7 @@ export async function runTimeline(
     runId,
     status: run.status,
     ...(run.pluginBlock ? { pluginBlock: { ...run.pluginBlock } } : {}),
+    ...(run.completionGuardReason ? { completionGuardReason: run.completionGuardReason } : {}),
     events: events.map((event) => {
       const row = progressEvent(event, new Map());
       if (event.type === 'tool.call.settled') {

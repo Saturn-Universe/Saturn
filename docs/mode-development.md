@@ -316,6 +316,16 @@ Use `await api.queryToolExecutions?.({ agentSessionId, limit })` inside a regist
 
 Records include the caller, tool name, structured arguments, final outcome, and any retained artifact references. The Host redacts credentials and returns retained results, including large outputs. Invalid JSON inputs are represented as `{ kind: 'invalid' }`.
 
+### Completion guards
+
+Call `api.registerCompletionGuard(id, check)` during plugin setup. Saturn evaluates the guard when the Run is about to complete normally. The callback receives the Run, Agent Session and Turn IDs and an abort signal. Return one of these decisions:
+
+- `{ kind: 'allow' }` lets normal completion proceed.
+- `{ kind: 'wait', reason }` waits for a change outside the Coordinator. `run.progress` reports `completionGuardReason` while the Run waits.
+- `{ kind: 'continue', reason, input }` admits a follow-up Turn for the Coordinator. It counts toward the configured continuation limit. If that limit is exhausted, the Run fails with `COMPLETION_GUARD_LIMIT`.
+
+Capture `api.bindCoordinatorWake()` during a callback for that Run. Call the returned handle when its external state changes. The handle wakes the existing Coordinator for that Run and returns `false` after the driver or plugin has stopped. A guard exception or timeout holds completion and reports a reason. The Run deadline and cancellation still apply.
+
 ### Offline jobs and durable outputs
 
 A trusted registrar plugin can bind an executable shipped in its image during setup.

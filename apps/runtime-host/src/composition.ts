@@ -277,6 +277,7 @@ async function assembleRuntime(
     },
   };
   let stopMemberImpl: import('@saturn-universe/tools').TeamMemberAction | undefined;
+  let wakeCoordinatorImpl: ((runId: RunId) => boolean) | undefined;
   let steerMemberImpl: import('@saturn-universe/tools').TeamMemberAction | undefined;
   let notifyParentImpl:
     | ((delivery: import('@saturn-universe/tools').TeamNotifyParentDelivery) => Promise<void>)
@@ -401,6 +402,19 @@ async function assembleRuntime(
         return () => {
           workerLifecycleListeners.delete(listener);
         };
+      },
+      async wakeCoordinator(pluginId, runId) {
+        if (!wakeCoordinatorImpl) return false;
+        try {
+          const { config } = await store.environmentReader.load(runId);
+          if (!matchesModeSelector(config.modeRef, activeMode.ref, availableModes)) return false;
+          const state = await store.stateReader.run(runId);
+          return state.status === 'running' && !state.pluginBlock && wakeCoordinatorImpl(runId);
+        } catch (error) {
+          if (error instanceof RuntimeError && error.code === 'NOT_FOUND') return false;
+          reportDiagnostic(logger, error, randomUUID(), 'COORDINATOR_WAKE_FAILED', { pluginId, runId });
+          throw error;
+        }
       },
     },
     model: {
@@ -879,6 +893,17 @@ async function assembleRuntime(
     freezeWorkerConfig: freezeWorker,
     verifyPluginVersions: verifyRunVersions,
     completionPolicy: createContinuationCompletionPolicy({ semanticJudge }),
+    completionGuard(config, agentSessionId) {
+      const guard = hookRegistry.forBindings(config.pluginBindings?.hooks ?? [], {
+        role: primaryRole(config),
+        agentSessionId,
+      }).guardCompletion;
+      if (!guard) return undefined;
+      return async (input) => {
+        const verdict = await guard(input);
+        return redactExportValue(verdict, secrets) as typeof verdict;
+      };
+    },
     createCheckpoint: (input, prior) => createRunCheckpoint(store.surfaceReader, input, prior),
     async onWorkerStart(input) {
       const { parentAgentSessionId, ...details } = input;
@@ -903,6 +928,7 @@ async function assembleRuntime(
   });
   steerMemberImpl = loop.steerMember;
   stopMemberImpl = loop.stopMember;
+  wakeCoordinatorImpl = loop.wakeCoordinator;
   notifyParentImpl = async ({ runId, from, to, messageId, text }) => {
     const { route } = await environment.load(runId);
     const scope = { kind: 'run' as const, workspaceId: route.workspaceId, sessionId: route.sessionId, runId };

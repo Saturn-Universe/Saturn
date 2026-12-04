@@ -31,7 +31,7 @@ it('recovers concurrent Runs from a long SQLite history and applies each survivi
   const f = await runtimeHarness({
     async model(body) {
       const inputs = body.input as ProviderInput[];
-      const prompt = inputs.findLast(({ role }) => role === 'user')?.content?.[0]?.text;
+      const prompt = [...inputs].reverse().find(({ role }) => role === 'user')?.content?.[0]?.text;
       const delta = prompt === undefined ? undefined : jobs.get(prompt);
       if (prompt !== undefined && delta !== undefined) {
         if (inputs.at(-1)?.type !== 'function_call_output') {

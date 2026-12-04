@@ -26,6 +26,7 @@ const position = z.custom<EventPosition>(isEventPosition);
 const runEventPage = {
   ...runResultIdentity,
   pluginBlock: runStopDetailsSchema.shape.pluginBlock,
+  completionGuardReason: z.string().optional(),
 };
 const runEvents = z.array(z.object({ type: z.string().min(1), position }));
 const id = z.string().min(1);
