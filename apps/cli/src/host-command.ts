@@ -3,7 +3,7 @@ import { pathToFileURL } from 'node:url';
 import type { HostCommandInput, HostCommandResults } from '@saturn-universe/protocol';
 import { CliError } from './cli-diagnostics.js';
 import { request, type HostTarget } from './client.js';
-import type { ReconciliationRequest } from './reconcile-command.js';
+import type { ReconciliationSelection } from './reconcile-command.js';
 
 interface HostCommandOptions {
   readonly commandId?: string | undefined;
@@ -40,10 +40,29 @@ export async function ensureHostWorkspace(
 export async function reconcileRunTool(
   root: string,
   runId: string,
-  command: ReconciliationRequest,
+  command: ReconciliationSelection,
   options?: HostCommandOptions,
 ) {
   const run = await sendHostCommand(root, { type: 'run.query', runId }, options);
+  if ('allUnknown' in command) {
+    const toolCallIds = [];
+    let cursor: HostCommandResults['tool.reconcile']['cursor'] | undefined;
+    for (const tool of run.tools ?? []) {
+      if (tool.status !== 'outcome_unknown') continue;
+      const toolCallId = tool.call.id;
+      const identity = createHash('sha256')
+        .update(JSON.stringify([options?.commandId ?? null, runId, toolCallId, command.decision]))
+        .digest('hex');
+      const receipt = await sendHostCommand(
+        root,
+        { type: 'tool.reconcile', toolCallId, decision: command.decision },
+        { ...options, commandId: `cli:reconcile:${identity}` },
+      );
+      toolCallIds.push(receipt.toolCallId);
+      cursor = receipt.cursor;
+    }
+    return { toolCallIds, ...(cursor === undefined ? {} : { cursor }) };
+  }
   if (!run.tools?.some((tool) => tool.call.id === command.toolCallId)) throw new CliError('INVALID_COMMAND');
   return sendHostCommand(root, command, options);
 }

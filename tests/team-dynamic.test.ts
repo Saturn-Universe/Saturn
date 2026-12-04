@@ -1314,6 +1314,98 @@ function deferred<T = void>() {
   return { promise, resolve };
 }
 
+it('pauses only the coordinator on approval while a dynamically spawned worker is running', async () => {
+  const slowStarted = deferred();
+  const releaseSlow = deferred();
+  let spawned = false;
+  const f = await setupTeamHost(
+    async (body) => {
+      const input = body.input as unknown[];
+      const first = JSON.stringify(input[0]);
+      if (first.includes('APPROVAL_FAST_WORKER')) {
+        await slowStarted.promise;
+        return final('APPROVAL_FAST_REPORT', 'approval_fast');
+      }
+      if (first.includes('APPROVAL_SLOW_WORKER')) {
+        slowStarted.resolve();
+        await releaseSlow.promise;
+        return final('APPROVAL_SLOW_REPORT', 'approval_slow');
+      }
+      if (!spawned) {
+        spawned = true;
+        return call(
+          'spawn_team',
+          {
+            reason: 'Check two inputs',
+            concurrency: 2,
+            members: [
+              { id: 'fast', parent: 'main', task: 'APPROVAL_FAST_WORKER' },
+              { id: 'slow', parent: 'main', task: 'APPROVAL_SLOW_WORKER' },
+            ],
+          },
+          'approval_spawn',
+        );
+      }
+      const log = JSON.stringify(input);
+      if (log.includes('"call_id":"approval_edit"') || log.includes('APPROVAL_SLOW_REPORT'))
+        return final('Coordinator done', 'approval_done');
+      if (log.includes('APPROVAL_FAST_REPORT'))
+        return call(
+          'edit_file',
+          { path: 'approval.txt', old_text: 'before', new_text: 'after' },
+          'approval_edit',
+        );
+      return final('Waiting for reports', 'approval_wait');
+    },
+    { workspaceTools: true, asyncCoordinator: true },
+  );
+
+  try {
+    await writeFile(path.join(f.root, 'approval.txt'), 'before\n');
+    const { runId } = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        content: [{ type: 'text', text: 'Edit after a report' }],
+      },
+    })) as { runId: RunId };
+    expect((await f.store.environmentReader.load(runId)).config.team).toBeUndefined();
+    await expect
+      .poll(async () => (await f.store.stateReader.team?.(runId))?.members, { timeout: 8000 })
+      .toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: 'main', status: 'paused' }),
+          expect.objectContaining({ id: 'slow', status: 'running' }),
+        ]),
+      );
+    expect((await f.store.stateReader.run(runId)).status).toBe('running');
+    releaseSlow.resolve();
+    await expect
+      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 8000 })
+      .toBe('paused');
+    const [pending] = await f.store.pendingApprovals(runId);
+    await f.send({
+      type: 'tool.approval.resolve',
+      decision: {
+        approvalId: pending!.approval!.request.approvalId,
+        toolCallId: pending!.call.id,
+        approved: false,
+        decidedBy: 'test',
+        decidedAt: new Date().toISOString(),
+        reason: 'Review complete',
+      },
+      resume: true,
+    });
+    await expect
+      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 8000 })
+      .toBe('completed');
+  } finally {
+    releaseSlow.resolve();
+    await f.close();
+  }
+}, 25000);
+
 it('keeps four async worker slots when an incremental spawn requests concurrency one', async () => {
   const releaseWorkers = deferred();
   const started = new Set<string>();

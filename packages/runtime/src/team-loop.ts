@@ -792,14 +792,20 @@ export async function driveTeam(
 
         for (const member of runnable) {
           const route = await routeFor(member);
-          const unreadReports = inbox.filter((message) => message.to === member.id && !message.readAt);
+          const needsNewTurn = !member.turnId || (member.id === teamRootId && member.status === 'completed');
+          // Reports arriving while the coordinator was blocked belong to a later input.
+          // Resuming this Turn must keep both its existing input and its original prepare receipt.
+          const resumingCoordinator =
+            asyncCoordinator && member.id === teamRootId && member.status === 'running';
+          const unreadReports = resumingCoordinator
+            ? []
+            : inbox.filter((message) => message.to === member.id && !message.readAt);
           const events: EventIntent[] = unreadReports.map((message) =>
             d.journal.event('run.team.message.read', scope, {
               messageId: message.messageId,
               memberId: member.id,
             }),
           );
-          const needsNewTurn = !member.turnId || (member.id === teamRootId && member.status === 'completed');
           const turn =
             !needsNewTurn && member.turnId
               ? await d.state.turn(member.turnId)

@@ -1171,8 +1171,12 @@ export async function handleSlashCommand(
       const command = reconciliationCommand(values);
       if ('error' in command) throw new Error(command.error);
       await hooks.ensureConnected();
-      const { toolCallId } = await reconcileRunTool(state.workdir, runId, command);
-      hooks.writeLine(`Reconciled tool call ${toolCallId}.`);
+      const result = await reconcileRunTool(state.workdir, runId, command);
+      hooks.writeLine(
+        'toolCallIds' in result
+          ? `Reconciled ${result.toolCallIds.length} unknown tool calls.`
+          : `Reconciled tool call ${result.toolCallId}.`,
+      );
       return 'continue';
     }
 

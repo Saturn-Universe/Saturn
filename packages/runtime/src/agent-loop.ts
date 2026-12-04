@@ -15,6 +15,7 @@ import {
   shouldTriggerCompaction,
   slimModelRequest,
   validateStartedRun,
+  waitForOperation,
 } from '@saturn-universe/core';
 import type {
   AgentLoop,
@@ -887,7 +888,9 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         };
       }
       if (hooks?.beforeModelRequest) {
-        const rewritten = await rewriteModelRequest(request, hooks.beforeModelRequest);
+        const hook = hooks.beforeModelRequest;
+        const hookSignal = AbortSignal.any([signal, AbortSignal.timeout(config.limits.modelTimeoutMs)]);
+        const rewritten = await waitForOperation(hookSignal, () => rewriteModelRequest(request, hook));
         if (rewritten !== request) {
           if (!d.gateway.validateRequest)
             throw new RuntimeError(

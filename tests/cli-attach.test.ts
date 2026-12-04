@@ -471,6 +471,94 @@ it('follows across an actual Host listener restart without resetting the durable
   }
 });
 
+it('lets local observation recover failed storage and retain the Run cursor', async () => {
+  const cursors: string[] = [];
+  let recovered = false;
+  const host = await serve((request, socket) => {
+    cursors.push(request.command.after);
+    if (cursors.length === 1) return void socket.end(page(request.requestId, '7'));
+    if (recovered) return void socket.end(page(request.requestId, '8', 'completed'));
+    socket.end(
+      encodeReply({
+        requestId: request.requestId,
+        ok: false,
+        error: { code: 'STORAGE_UNAVAILABLE', message: 'Storage fault', retryable: false },
+      }),
+    );
+  });
+  const recoverLocalHost = vi.fn(async () => {
+    recovered = true;
+  });
+  try {
+    await expect(
+      attach(
+        root,
+        { ...argumentsFor(['attach', 'run', '--reconnect', '--poll-ms', '1']), recoverLocalHost },
+        () => {},
+        new AbortController().signal,
+      ),
+    ).resolves.toEqual({ cursor: '8', status: 'completed' });
+    expect(recoverLocalHost).toHaveBeenCalledOnce();
+    expect(recoverLocalHost).toHaveBeenCalledWith('STORAGE_UNAVAILABLE', expect.any(AbortSignal));
+    expect(cursors).toEqual(['0', '7', '7']);
+  } finally {
+    await host.close();
+  }
+});
+
+it('returns the local Host startup failure instead of polling a failed restart', async () => {
+  const recoverLocalHost = vi.fn(async () => {
+    throw new Error('injected startup failure');
+  });
+  await expect(
+    attach(
+      root,
+      { ...argumentsFor(['attach', 'run', '--reconnect', '--poll-ms', '1']), recoverLocalHost },
+      () => {},
+      new AbortController().signal,
+    ),
+  ).rejects.toThrow('injected startup failure');
+  expect(recoverLocalHost).toHaveBeenCalledOnce();
+});
+
+it('skips calls already reconciled when a batch is repeated after losing a reply', async () => {
+  const recorded: string[] = [];
+  const host = await serve((request, socket) => {
+    const { command, requestId } = request;
+    if (command.type === 'run.query') {
+      const tools = ['call-a', 'call-b'].map((id) => ({
+        call: { id, toolName: 'fixture' },
+        status: recorded.includes(id) ? 'settled' : 'outcome_unknown',
+      }));
+      return void socket.end(
+        encodeReply({ requestId, ok: true, result: { runId: 'run', status: 'cancelled', tools } }),
+      );
+    }
+    expect(command.type).toBe('tool.reconcile');
+    const toolCallId = String(command.toolCallId);
+    expect(request.commandId).toMatch(/^cli:reconcile:/);
+    recorded.push(toolCallId);
+    if (toolCallId === 'call-a') return void socket.destroy();
+    socket.end(encodeReply({ requestId, ok: true, result: { toolCallId, cursor: '4' } }));
+  });
+  try {
+    const args = argumentsFor([
+      'reconcile',
+      'run',
+      '--all-unknown',
+      '--abandon-unknown',
+      '--reason',
+      'Unknown',
+    ]);
+    await expect(execute(root, args)).rejects.toMatchObject({ code: 'HOST_DISCONNECTED' });
+    await expect(execute(root, args)).resolves.toMatchObject({ toolCallIds: ['call-b'], cursor: '4' });
+    await expect(execute(root, args)).resolves.toMatchObject({ toolCallIds: [] });
+    expect(recorded).toEqual(['call-a', 'call-b']);
+  } finally {
+    await host.close();
+  }
+});
+
 it.each(['HOST_BUSY', 'STORAGE_BUSY'])('rejects nonretryable %s even with --reconnect', async (code) => {
   let calls = 0;
   const host = await serve((request, socket) => {
