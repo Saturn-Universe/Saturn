@@ -728,15 +728,22 @@ function reduceRunEvent(
       const m = e.payload.membership;
       if (!r || !['created', 'running'].includes(r.status)) invalid('run cannot attach stream');
       const a = s.agentSessions[m.agentSessionId];
-      if (
-        !a ||
-        a.status !== 'open' ||
-        a.agentId !== m.agentId ||
-        s.occupancy[a.id] ||
-        !ownerAllowsRoute(a.owner, e.scope)
-      )
+      if (!a || a.status !== 'open' || a.agentId !== m.agentId || !ownerAllowsRoute(a.owner, e.scope))
         invalid('agent stream unavailable');
-      if (someCalls(s, s.indexes.pendingCallIdsByAgentSession[a.id], (call) => call.status !== 'settled'))
+      const pendingCalls = s.indexes.pendingCallIdsByAgentSession[a.id];
+      if (m.role === 'main' && r.status === 'created') {
+        const unresolved = (pendingCalls ?? []).flatMap((id) => {
+          const call = s.calls[id];
+          return call?.status === 'outcome_unknown' ? [call.runId + '/' + call.call.id] : [];
+        });
+        if (unresolved.length)
+          throw new RuntimeError(
+            'SESSION_UNRESOLVED_TOOL_CALLS',
+            'Unresolved tool calls: ' + unresolved.join(', '),
+          );
+      }
+      if (s.occupancy[a.id]) invalid('agent stream unavailable');
+      if (someCalls(s, pendingCalls, (call) => call.status !== 'settled'))
         invalid('stream has unresolved calls');
       if (m.role === 'main' && s.indexes.mainMembershipByRun[m.runId] !== undefined)
         invalid('duplicate run main');

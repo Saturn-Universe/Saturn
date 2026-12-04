@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module';
 import { z } from 'zod';
 import { createOpenAI } from '@ai-sdk/openai';
 import { generateText, streamText, jsonSchema, stepCountIs, Output } from 'ai';
@@ -5,6 +6,7 @@ import { Agent, EnvHttpProxyAgent } from 'undici';
 import {
   canonicalJson,
   defaultModelTotalTimeoutMs,
+  isOpenCodeGoEndpoint,
   modelConfiguration,
   providerProtocols,
 } from '@saturn-universe/core';
@@ -29,6 +31,9 @@ import { sdkProviderFailure } from './provider-errors.js';
 import { createWireBridge, type WireCapture, type WireProgress } from './wire.js';
 export { GatewayError } from './errors.js';
 export { digest, responsesCodec, responsesCodecV2, responsesCodecs } from './codec.js';
+
+const { version } = createRequire(import.meta.url)('../package.json') as { version: string };
+const saturnUserAgent = `saturn/${version}`;
 
 export interface CredentialVault {
   resolve(ref: string): Promise<string>;
@@ -192,7 +197,15 @@ export function createModelGateway(
     const { signal } = timeouts;
     signal.throwIfAborted();
     const { profile, binding, capabilities } = registry.resolve(request.model);
-    const transport = fetchFor(profile.connectTimeoutMs);
+    const fetchProvider = fetchFor(profile.connectTimeoutMs);
+    const openCodeGo = isOpenCodeGoEndpoint(new URL(profile.baseURL));
+    const transport: typeof fetch = (input, init) => {
+      const headers = new Headers(init?.headers);
+      const userAgent = headers.get('user-agent');
+      headers.set('user-agent', userAgent ? `${saturnUserAgent} ${userAgent}` : saturnUserAgent);
+      if (openCodeGo) headers.set('x-opencode-session', request.agentSessionId);
+      return fetchProvider(input, { ...init, headers });
+    };
     validateRequest(request, binding, capabilities, profile.protocol);
     const { apiKey, headers, secrets } = await withAbort(signal, resolveAuthentication(profile, credentials));
     if (profile.protocol !== 'openai-responses')

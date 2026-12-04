@@ -9,6 +9,7 @@ import {
   encodeIpcFrame,
   IpcFrameReader,
   maxReplyBodyBytes,
+  parseCommandErrorDetail,
   resolveHostEndpoint,
   validHostCommandResult,
 } from '@saturn-universe/protocol';
@@ -64,12 +65,16 @@ export async function request(
       throw new Error();
     if (!reply.ok) {
       const { code, message, retryable } = reply.error;
+      const diagnostic = /\[diagnosticId: ([a-f0-9-]{36})\]/.exec(message);
       return {
         ...reply,
         error: new CliError(
           safeCode(code),
-          /\[diagnosticId: ([a-f0-9-]{36})\]/.exec(message)?.[1],
+          diagnostic?.[1],
           retryable,
+          diagnostic
+            ? parseCommandErrorDetail(code, message.slice(0, diagnostic.index).trimEnd())
+            : undefined,
         ),
       };
     }

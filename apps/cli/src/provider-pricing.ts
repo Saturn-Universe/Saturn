@@ -1,5 +1,6 @@
 import { normalizeProviderBaseUrl, providerPresets, type ModelPricing } from '@saturn-universe/protocol';
 import { textOutputFromModalities, type DiscoveredModel } from './provider-discovery.js';
+import { saturnUserAgent } from './version.js';
 
 function object(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -80,6 +81,7 @@ export async function enrichPrices(
   try {
     const timeout = AbortSignal.timeout(4000);
     const response = await request('https://models.dev/api.json', {
+      headers: { 'User-Agent': saturnUserAgent },
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       redirect: 'error',
     });
