@@ -44,6 +44,11 @@ type PluginHostServices = Pick<
   | 'syncWorkspaceSubpaths'
   | 'onWorkerLifecycle'
 > & {
+  createBoardActionGrant?: (
+    pluginId: string,
+    runId: Parameters<NonNullable<SaturnPluginRegistrarV1['createBoardActionGrant']>>[0],
+    isActive: () => boolean,
+  ) => ReturnType<NonNullable<SaturnPluginRegistrarV1['createBoardActionGrant']>>;
   queryToolExecutions?: (runId: RunId, query: ToolExecutionQuery) => Promise<SettledToolExecutionPage>;
   wakeCoordinator?: (pluginId: string, runId: import('@saturn-universe/core').RunId) => Promise<boolean>;
   defineSandboxJob?: (

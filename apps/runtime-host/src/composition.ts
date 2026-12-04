@@ -5,9 +5,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 import {
   RuntimeError,
+  agentExecutionRole,
   canonicalJson,
   configForDerivedAgent,
   earlierDeadline,
+  isAsyncCoordinatorConfig,
   isTerminalRunStatus,
   matchesModeSelector,
   resolveModeSelector,
@@ -63,6 +65,7 @@ import {
   compactSurface,
 } from '@saturn-universe/runtime';
 import { createHostLogger, redactExportValue } from './logger.js';
+import { createBoardGrants } from './board-grants.js';
 import { createSemanticCompletionJudge } from './completion-judge.js';
 import { loadHostConfiguration } from './host-configuration.js';
 import { freezeContextExtensions } from './context-extensions.js';
@@ -253,6 +256,7 @@ async function assembleRuntime(
     'Mode plugins imported',
   );
   const pluginStatuses = new Map<string, Readonly<Record<string, JsonValue>>>();
+  const boardGrants = createBoardGrants();
   const skillService = await createSkillRegistryService(root, activeMode, catalog, {
     packageRoot: hostConfiguration.modePackageDirectories.get(activeMode.ref),
   });
@@ -415,6 +419,14 @@ async function assembleRuntime(
           reportDiagnostic(logger, error, randomUUID(), 'COORDINATOR_WAKE_FAILED', { pluginId, runId });
           throw error;
         }
+      },
+      async createBoardActionGrant(_pluginId, runId, isActive) {
+        const { config } = await store.environmentReader.load(runId);
+        if (!matchesModeSelector(config.modeRef, activeMode.ref, availableModes) || !activeMode.remoteWrite)
+          throw new RuntimeError('MODE_READ_ONLY', 'This Mode cannot grant board actions for this Run');
+        if (isTerminalRunStatus((await store.stateReader.run(runId)).status))
+          throw new RuntimeError('INVALID_RUN_STATE', 'The Run has already ended');
+        return boardGrants.issue(runId, isActive);
       },
     },
     model: {
@@ -1452,6 +1464,91 @@ async function assembleRuntime(
     if (actor && command.type === 'session.create' && !activeMode.remoteWrite)
       throw new RuntimeError('MODE_READ_ONLY', 'Mode is read-only');
     switch (command.type) {
+      case 'board.action': {
+        const { runId, action } = command;
+        if (
+          !actor ||
+          actor.role === 'observer' ||
+          (action.kind !== 'planner_hint' && actor.role !== 'lead') ||
+          !boardGrants.allows(runId, command.grant)
+        )
+          throw new RuntimeError('REMOTE_FORBIDDEN', 'Board action is not authorized for this Run');
+        const delegated = { ...request, commandId: `board:${request.commandId}` as typeof request.commandId };
+        const key = `member:${hash([actor.memberId, delegated.commandId])}`;
+        if (action.kind === 'approval') {
+          const call = await store.toolReader.read(action.toolCallId);
+          if (call.runId !== runId)
+            throw new RuntimeError('REMOTE_FORBIDDEN', 'Approval is outside this Run');
+          if (
+            call.approval?.status === 'pending' &&
+            Date.parse(call.approval.request.expiresAt) <= Date.now()
+          )
+            throw new RuntimeError('APPROVAL_EXPIRED', 'Approval expired');
+          const { kind: _, ...decision } = action;
+          const result = (await handle(
+            { ...delegated, command: { type: 'tool.approval.resolve', decision } },
+            requestSignal,
+          )) as HostCommandResults['tool.approval.resolve'];
+          if (result.outcome === 'already_processed')
+            throw new RuntimeError('APPROVAL_CONFLICT', 'Approval already resolved');
+        } else if (action.kind === 'planner_hint') {
+          const main = await environment.load(runId);
+          const target = await environment.load(runId, action.agentSessionId);
+          if (
+            agentExecutionRole(target.config, target.membership) !== 'planner' &&
+            !(
+              target.route.agentSessionId === main.route.agentSessionId &&
+              isAsyncCoordinatorConfig(main.config)
+            )
+          )
+            throw new RuntimeError('INVALID_TARGET', 'Select the Planner or Coordinator for this Run');
+          if (!(await store.receipt(key))) {
+            const turns = await store.stateReader.turns(runId);
+            const activeTurn = turns.some(
+              (turn) =>
+                turn.agentSessionId === action.agentSessionId &&
+                ['queued', 'running', 'paused'].includes(turn.status),
+            );
+            const coordinating =
+              target.route.agentSessionId === main.route.agentSessionId &&
+              (await store.stateReader.team?.(runId))?.members.some(
+                (member) =>
+                  member.parent && ['waiting', 'queued', 'running', 'paused'].includes(member.status),
+              );
+            if (!activeTurn && !coordinating)
+              throw new RuntimeError('TARGET_ENDED', 'Planner has no work to steer');
+          }
+          await handle(
+            {
+              ...delegated,
+              command: {
+                type: 'run.steer',
+                runId,
+                agentSessionId: action.agentSessionId,
+                content: action.content,
+              },
+            },
+            requestSignal,
+          );
+        } else {
+          const { route } = await environment.load(runId);
+          const worker = (await store.stateReader.team?.(runId))?.members.find(
+            (member) => member.id === action.memberId && member.parent,
+          );
+          if (!worker) throw new RuntimeError('INVALID_TARGET', 'Worker is outside this Run');
+          if (!(await allowsRemoteInput(runId, worker.agentSessionId)))
+            throw new RuntimeError('MODE_READ_ONLY', 'Mode is read-only');
+          const result = await loop.stopMember(
+            { runId, agentSessionId: route.agentSessionId, executionKey: key },
+            action.memberId,
+            action.reason,
+            actor,
+          );
+          if (result.status !== 'accepted') throw new RuntimeError('INVALID_TARGET', result.message);
+          if ((await store.stateReader.run(runId)).status === 'paused') schedule(runId);
+        }
+        return { runId, accepted: true };
+      }
       case 'session.mode.select':
         throw new RuntimeError('UNSUPPORTED', 'Session Mode selection belongs to the Host');
       case 'run.submit': {
@@ -1781,6 +1878,15 @@ async function assembleRuntime(
           ? team?.members.find((m) => m.id === requestedMember)
           : team?.members.find((m) => m.agentSessionId === command.agentSessionId);
         const target = member?.agentSessionId ?? command.agentSessionId ?? main.route.agentSessionId;
+        const alternate =
+          command.type === 'run.steer' &&
+          !member &&
+          target !== main.route.agentSessionId &&
+          (await environment.load(runId, target).catch((error: unknown) => {
+            if (error instanceof RuntimeError && error.code === 'NOT_FOUND') return undefined;
+            throw error;
+          }));
+        const planner = alternate && agentExecutionRole(alternate.config, alternate.membership) === 'planner';
         const identity = {
           type: command.type,
           runId,
@@ -1795,8 +1901,16 @@ async function assembleRuntime(
         if (command.type === 'agent.message' && target === main.route.agentSessionId)
           throw new RuntimeError('INVALID_TARGET', 'Select a worker thread');
         if (!previous) {
-          if (target !== main.route.agentSessionId && !member)
+          if (target !== main.route.agentSessionId && !member && !planner)
             throw new RuntimeError('INVALID_TARGET', 'Target is not a member of this run');
+          if (
+            planner &&
+            !(await store.stateReader.turns(runId)).some(
+              (turn) =>
+                turn.agentSessionId === target && ['queued', 'running', 'paused'].includes(turn.status),
+            )
+          )
+            throw new RuntimeError('TARGET_ENDED', 'Planner has no active Turn');
           if (actor && !(await allowsRemoteInput(runId, target)))
             throw new RuntimeError('MODE_READ_ONLY', 'Mode is read-only');
           const { workspaceId, sessionId } = main.route;
@@ -1810,7 +1924,7 @@ async function assembleRuntime(
                   key: commandId,
                   commandId: request.commandId,
                   agentSessionId: target,
-                  memberId: member?.id ?? 'main',
+                  memberId: member?.id ?? (planner ? 'planner' : 'main'),
                   kind: command.type === 'run.steer' ? 'steer' : 'message',
                   content: command.content,
                 },

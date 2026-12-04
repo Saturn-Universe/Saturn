@@ -438,13 +438,13 @@ export function projectTeamStopRequest(
   const main = team?.members.find(({ id }) => id === teamRootId);
   const config = main && s.memberships[`${runId}:${main.agentSessionId}`]?.config;
   const worker = team?.members.find(({ id }) => id === memberId);
+  const actor = e.metadata.actor;
+  const lead = 'memberId' in actor && actor.role === 'lead';
   if (
     !team ||
-    run?.status !== 'running' ||
+    (run?.status !== 'running' && !(lead && run?.status === 'paused')) ||
     main?.agentSessionId !== requesterAgentSessionId ||
-    main.status !== 'running' ||
-    !config ||
-    !isAsyncCoordinatorConfig(config) ||
+    (!lead && (main.status !== 'running' || !config || !isAsyncCoordinatorConfig(config))) ||
     !worker?.parent ||
     !['running', 'paused'].includes(worker.status) ||
     worker.turnId !== turnId ||

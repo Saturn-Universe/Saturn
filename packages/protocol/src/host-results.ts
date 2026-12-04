@@ -50,6 +50,7 @@ export interface HostCommandResults {
   readonly 'agent.message': Readonly<z.output<typeof deliveryReceipt>>;
   readonly 'agent.followup': HostCommandResults['run.submit'];
   readonly 'run.steer': Readonly<z.output<typeof runSteering>>;
+  readonly 'board.action': Readonly<z.output<typeof boardActionReceipt>>;
   readonly 'run.query': RunQueryResult;
   readonly 'run.progress': RunProgressPage;
   readonly 'run.timeline': RunTimelinePage;
@@ -93,6 +94,7 @@ const deliveryFields = z.object({
   position: eventPosition,
 });
 const runSteering = deliveryFields.partial().extend({ runId, accepted: z.literal(true) });
+const boardActionReceipt = z.object({ runId, accepted: z.literal(true) });
 const deliveryReceipt = deliveryFields.extend({ runId, accepted: z.literal(true) });
 const sideQuestion = z.object({ answer: z.string().trim().min(1) });
 const surfaceCompaction = z.object({
@@ -200,6 +202,10 @@ export function validHostCommandResult(command: HostCommand, result: unknown): b
             receipt.data.decidedBy !== undefined &&
             receipt.data.decidedAt !== undefined))
       );
+    }
+    case 'board.action': {
+      const receipt = boardActionReceipt.safeParse(result);
+      return receipt.success && receipt.data.runId === command.runId;
     }
     case 'tool.reconcile': {
       const receipt = toolReconciliation.safeParse(result);

@@ -172,6 +172,8 @@ export interface SaturnPluginRegistrarV1 {
   registerCompletionGuard?(id: string, guard: NonNullable<RuntimeHooks['guardCompletion']>): () => void;
   /** From a Run callback, capture its Coordinator wake handle for later notifications. */
   bindCoordinatorWake?(runId?: RunId): () => Promise<boolean>;
+  /** Delegate this Run's board actions to an authenticated Saturn gateway request. */
+  createBoardActionGrant?(runId: RunId): Promise<{ readonly grant: string; readonly expiresAt: string }>;
   registerTool(
     definition: ToolDefinition,
     handler: ToolHandler,

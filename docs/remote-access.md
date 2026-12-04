@@ -127,4 +127,10 @@ Host 仅在专用网关管道上向网关 SID 授予读取、写入管道数据�
 
 正式消息和纠偏在 SQLite 提交后返回已接收，写入目标上下文后变为已送达，目标先结束则为未送达。断线后使用相同 commandId、目标和原文重试可查回原回执。同一成员复用 commandId 修改命令会收到 `IDEMPOTENCY_CONFLICT`。
 
+### 看板操作
+
+启用远端写入的 Mode 插件可在 Run 回调中调用 `api.createBoardActionGrant(runId)`。插件在服务端保管短期授权，并携带已认证用户的设备 Bearer 凭据向网关提交 `board.action`。看板地址通过 `reportStatus({ boardUrl })` 单独上报，授权由网关和 Host 校验。
+
+命令包含 `runId`、`grant` 和 `action`。Lead 可提交 `{ kind: "approval", approvalId, toolCallId, approved, reason }` 或 `{ kind: "stop_worker", memberId, reason }`。Collaborator 和 Lead 可提交 `{ kind: "planner_hint", agentSessionId, content }`。Host 校验当前 Run、会话和目标权限，并在事件中记录执行操作的用户。插件卸载或授权过期后，需要从有效的 Run 回调重新取得授权。
+
 请求体上限为 16 KiB，鉴权成功后每台设备每分钟最多 1200 次请求，邀请码兑换和鉴权失败按来源 IP 分桶。客户端应对 429 延迟重试。非回环监听需要 TLS，运维人员可通过 `--unsafe-http` 显式开启明文监听。官方 CLI 只向 HTTPS 或回环 HTTP 发送凭据。

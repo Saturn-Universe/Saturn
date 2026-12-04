@@ -1,5 +1,6 @@
 import {
   acceptsModelResponse,
+  agentExecutionRole,
   BudgetError,
   canonicalJson,
   emptyWorkerBudget,
@@ -473,11 +474,18 @@ function applyEvent(s: ProjectionState, e: RuntimeEvent, hash: Hash): void {
       const { key, agentSessionId, memberId } = e.payload;
       const member = s.teams[e.scope.runId]?.members.find((m) => m.agentSessionId === agentSessionId);
       const main = s.indexes.mainMembershipByRun[e.scope.runId] === agentSessionId;
+      const membership = s.memberships[`${e.scope.runId}:${agentSessionId}`];
+      const planner =
+        e.payload.kind === 'steer' &&
+        memberId === 'planner' &&
+        membership &&
+        agentExecutionRole(membership.config, membership) === 'planner';
       if (
         !r ||
         isTerminalRunStatus(r.status) ||
         r.status === 'cancelling' ||
         (!main &&
+          !planner &&
           (!member ||
             member.id !== memberId ||
             member.stopRequest ||

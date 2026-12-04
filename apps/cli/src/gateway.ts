@@ -20,6 +20,16 @@ function bearer(request: http.IncomingMessage) {
 }
 
 function commandTarget(command: ReturnType<typeof decodeRemoteCommand>['command']) {
+  if (command.type === 'board.action') {
+    const { runId, action } = command;
+    const target =
+      action.kind === 'approval'
+        ? { approvalId: action.approvalId, toolCallId: action.toolCallId }
+        : action.kind === 'stop_worker'
+          ? { memberId: action.memberId }
+          : { agentSessionId: action.agentSessionId };
+    return JSON.stringify({ runId, kind: action.kind, ...target });
+  }
   if (command.type === 'run.submit') return JSON.stringify({ sessionId: command.input.sessionId });
   if (command.type === 'tool.approval.resolve')
     return JSON.stringify({
