@@ -1686,7 +1686,7 @@ function renderInputDock(
   if ((model.activeRun || model.thinking) && model.queuedPrompt) {
     const { text, count } = model.queuedPrompt;
     const prefix = `↳ Queued (${count}): "`;
-    const suffix = `"${count > 1 ? ` (+${count - 1})` : ''} · Alt+Enter / /steer 插队`;
+    const suffix = `"${count > 1 ? ` (+${count - 1})` : ''} · 再按 Enter 插队发送`;
     const budget = Math.max(0, cols - stringDisplayWidth(prefix + suffix));
     const plain = terminalText(text).replace(/\s+/g, ' ').trim();
     const summary =
@@ -1957,6 +1957,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   const isPrompt = (value: string | null): value is string =>
     value !== null && value.trim().length > 0 && !value.trimStart().startsWith('/');
   let submissionWaiter: ((value: string | null) => void) | undefined;
+  let steeringQueuedPrompt = false;
   let approvalWaiter: ((value: 'y' | 'n' | 'd' | null) => void) | undefined;
   let choiceWaiter: ((id: string | null) => void) | undefined;
 
@@ -2449,7 +2450,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       draftBeforeHistory = '';
     }
     if (value !== null && navigationHandler?.(value)) return;
-    if (submissionWaiter) {
+    if (submissionWaiter && !steeringQueuedPrompt) {
       const resolve = submissionWaiter;
       submissionWaiter = undefined;
       resolve(value);
@@ -2476,26 +2477,42 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     if (!steerHandler) return;
     const draft = buffer;
     const queueIndex = draft.trim() ? -1 : submissionQueue.findIndex(isPrompt);
-    const text = draft.trim() || (queueIndex >= 0 ? submissionQueue[queueIndex]!.trim() : '');
+    if (queueIndex >= 0 && steeringQueuedPrompt) return;
+    const queued = submissionQueue[queueIndex];
+    const text = draft.trim() || queued?.trim();
     if (!text) return;
     resetFeedScroll();
-    if (queueIndex >= 0) submissionQueue.splice(queueIndex, 1);
-    else resetBuffer();
+    if (queueIndex >= 0) {
+      steeringQueuedPrompt = true;
+      submissionQueue.splice(queueIndex, 1);
+    } else resetBuffer();
     renderNow();
-    void steerHandler(text).then((accepted) => {
-      if (accepted || left) return;
-      if (queueIndex >= 0) {
-        if (submissionWaiter) emitSubmission(text);
-        else submissionQueue.splice(queueIndex, 0, text);
-      } else if (!buffer) {
-        insertText(draft);
-      } else {
-        history.push(draft);
-        if (history.length > 200) history.shift();
-        historyIndex = history.length;
-      }
-      renderNow();
-    });
+    void steerHandler(text)
+      .catch(() => false)
+      .then((accepted) => {
+        if (queueIndex >= 0) {
+          steeringQueuedPrompt = false;
+          if (left) return;
+          if (!accepted) submissionQueue.splice(queueIndex, 0, queued ?? text);
+          // A finished Run may already be waiting for the next submission.
+          if (submissionWaiter && submissionQueue.length > 0) {
+            const resolve = submissionWaiter;
+            submissionWaiter = undefined;
+            resolve(submissionQueue.shift()!);
+          }
+          renderNow();
+          return;
+        }
+        if (accepted || left) return;
+        if (!buffer) {
+          insertText(draft);
+        } else {
+          history.push(draft);
+          if (history.length > 200) history.shift();
+          historyIndex = history.length;
+        }
+        renderNow();
+      });
   }
 
   const composerInnerWidth = () => Math.max(4, Math.max(20, stdout.columns ?? 100) - 8);
@@ -2793,11 +2810,9 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       return;
     }
 
-    if (
-      (key.name === 'return' || key.name === 'enter') &&
-      (key.ctrl || key.meta) &&
-      (telemetry.activeRun || telemetry.thinking)
-    ) {
+    const enter = key.name === 'return' || key.name === 'enter';
+    if (enter && key.meta) return;
+    if (enter && key.ctrl && (telemetry.activeRun || telemetry.thinking)) {
       steerSubmission();
       return;
     }
@@ -2805,7 +2820,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       insertText('\n');
       return;
     }
-    if (key.name === 'return' || key.name === 'enter') {
+    if (enter) {
       if (cursor === buffer.length && buffer.endsWith('\\')) {
         buffer = buffer.slice(0, -1) + '\n';
         cursor = buffer.length;
@@ -2821,6 +2836,10 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         return;
       }
       const submitted = action?.text ?? buffer;
+      if (!submitted) {
+        if (!approvalWaiter && (telemetry.activeRun || telemetry.thinking)) steerSubmission();
+        return;
+      }
       resetBuffer();
       renderNow();
       emitSubmission(submitted);
@@ -3157,7 +3176,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
 
     waitForSubmission() {
       if (left) return Promise.resolve(null);
-      if (submissionQueue.length > 0) {
+      if (!steeringQueuedPrompt && submissionQueue.length > 0) {
         const next = submissionQueue.shift()!;
         queueRender();
         return Promise.resolve(next);
