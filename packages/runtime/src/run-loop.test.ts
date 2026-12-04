@@ -72,6 +72,8 @@ function createRunLoopHarness(options: {
   initialRunStatus?: RunState['status'];
   search?: RunConfig['search'];
   completionPolicy?: Parameters<typeof createRunLoop>[0]['completionPolicy'];
+  completionGuard?: Parameters<typeof createRunLoop>[0]['completionGuard'];
+  toolTimeoutMs?: number;
   onResumeTurn: (
     turn: Turn,
     index: number,
@@ -84,6 +86,9 @@ function createRunLoopHarness(options: {
   let resumeCount = 0;
   const config: RunConfig = {
     ...makeConfig(),
+    ...(options.toolTimeoutMs !== undefined
+      ? { limits: { ...makeConfig().limits, toolTimeoutMs: options.toolTimeoutMs } }
+      : {}),
     ...(options.teamMembers ? { teamAsyncCoordinator: true } : {}),
     ...(options.search ? { search: options.search } : {}),
   };
@@ -176,6 +181,7 @@ function createRunLoopHarness(options: {
     epoch: 1,
     rootUri: 'file:///w',
     ...(options.completionPolicy ? { completionPolicy: options.completionPolicy } : {}),
+    ...(options.completionGuard ? { completionGuard: options.completionGuard } : {}),
     environment: {
       async load(_runId, target = agentSessionId): Promise<ExecutionEnvironment> {
         return { route: { ...route, agentSessionId: target }, config, workingDirectory: 'file:///w' };
@@ -263,6 +269,16 @@ function createRunLoopHarness(options: {
             runState = { ...runState, status: 'completed' };
           } else if (event.type === 'run.failed') {
             runState = { ...runState, status: 'failed' };
+          } else if (event.type === 'run.cancel_requested') {
+            runState = { ...runState, status: 'cancelling' };
+          } else if (event.type === 'run.cancelled') {
+            runState = { ...runState, status: 'cancelled' };
+          } else if (event.type === 'run.completion_guard') {
+            const { completionGuardReason: _, ...rest } = runState;
+            runState = {
+              ...rest,
+              ...(event.payload.reason ? { completionGuardReason: event.payload.reason } : {}),
+            };
           } else if (event.type === 'turn.queued') {
             turns.push({
               id: event.payload.turnId,
@@ -294,6 +310,67 @@ function createRunLoopHarness(options: {
 
   return { loop, committed, turns, getRunState: () => runState };
 }
+
+it('waits for a guard wake and continues through the existing turn admission', async () => {
+  let ready = false;
+  const h = createRunLoopHarness({
+    completionGuard:
+      () =>
+      ({ turnId }) => {
+        if (!ready) return { kind: 'wait', reason: 'Waiting for an external result' };
+        return turnId === 't-1'
+          ? { kind: 'continue', reason: 'Result received', input: 'Review the result before completing.' }
+          : { kind: 'allow' };
+      },
+    onResumeTurn: (turn) => ({ items: [], finalMessageId: turn.id as string as MessageId }),
+  });
+  const drive = h.loop.drive(runId, new AbortController().signal);
+  await expect.poll(() => h.getRunState().completionGuardReason).toBe('Waiting for an external result');
+  expect(h.turns).toHaveLength(1);
+  ready = true;
+  expect(h.loop.wakeCoordinator(runId)).toBe(true);
+  h.loop.wakeCoordinator(runId);
+  await drive;
+  expect(h.getRunState().status).toBe('completed');
+  expect(h.turns).toHaveLength(2);
+  expect(h.loop.wakeCoordinator(runId)).toBe(false);
+});
+
+it('cancels a guarded Run even if its guard throws', async () => {
+  const h = createRunLoopHarness({
+    completionGuard: () => () => {
+      throw new Error('test guard failure');
+    },
+    onResumeTurn: (turn) => ({ items: [], finalMessageId: turn.id as string as MessageId }),
+  });
+  const drive = h.loop.drive(runId, new AbortController().signal);
+  await expect.poll(() => h.getRunState().completionGuardReason).toBe('Completion guard failed');
+  await h.loop.cancel(runId, 'test-guard-cancel' as CommitReceipt['commandId'], 'Cancelled by operator');
+  await drive;
+  expect(h.getRunState().status).toBe('cancelled');
+  expect(h.loop.wakeCoordinator(runId)).toBe(false);
+});
+
+it('reports a guard timeout and rechecks it after an explicit wake', async () => {
+  let blocked: AbortSignal | undefined;
+  const h = createRunLoopHarness({
+    toolTimeoutMs: 25,
+    completionGuard:
+      () =>
+      ({ signal }) => {
+        if (blocked) return { kind: 'allow' };
+        blocked = signal;
+        return new Promise<never>(() => {});
+      },
+    onResumeTurn: (turn) => ({ items: [], finalMessageId: turn.id as string as MessageId }),
+  });
+  const drive = h.loop.drive(runId, new AbortController().signal);
+  await expect.poll(() => h.getRunState().completionGuardReason).toBe('Completion guard timed out');
+  expect(blocked?.aborted).toBe(true);
+  h.loop.wakeCoordinator(runId);
+  await drive;
+  expect(h.getRunState().status).toBe('completed');
+});
 
 it('routes coordinator steering only to an active worker in the same Run', async () => {
   const activeWorker = 'as-active' as AgentSessionId;

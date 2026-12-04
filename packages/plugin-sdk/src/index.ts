@@ -146,6 +146,10 @@ export interface SaturnPluginRegistrarV1 {
   ): Promise<SettledToolExecutionPage>;
   /** Report non-sensitive plugin runtime status fields (such as a local board URL) to the Host. */
   reportStatus?(status: Readonly<Record<string, JsonValue>> | undefined): void;
+  /** Check whether this Mode can finish or needs more work. */
+  registerCompletionGuard?(id: string, guard: NonNullable<RuntimeHooks['guardCompletion']>): () => void;
+  /** From a Run callback, capture its Coordinator wake handle for later notifications. */
+  bindCoordinatorWake?(runId?: RunId): () => Promise<boolean>;
   registerTool(
     definition: ToolDefinition,
     handler: ToolHandler,

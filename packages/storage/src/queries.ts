@@ -310,7 +310,10 @@ export function createProjectionReaders(
       const { state } = current();
       return ids.map((id) => found(state.calls[id]));
     },
-    settledToolExecutions(runId: RunId, { agentSessionId, toolCallId, after, limit = 20 }: ToolExecutionQuery) {
+    settledToolExecutions(
+      runId: RunId,
+      { agentSessionId, toolCallId, after, limit = 20 }: ToolExecutionQuery,
+    ) {
       const { state, generation } = current();
       if (!Number.isInteger(limit) || limit < 1 || limit > 50)
         throw new RuntimeError('INVALID_ARGUMENTS', 'Tool execution page limit must be between 1 and 50');
@@ -337,23 +340,30 @@ export function createProjectionReaders(
           ...(toolCallId === undefined ? [] : [toolCallId]),
           limit + 1,
         );
-      const { entries: records, nextPosition } = collectSessionPage(rows, limit, (row): SettledToolExecution => {
-        const { agentSessionId, call, result } = found(state.calls[String(row.tool_call_id)]);
-        const member = found(state.memberships[`${runId}:${agentSessionId}`]);
-        return {
-          position: eventPositionCodec.fromDatabase(row.position as bigint),
-          runId,
-          agentSessionId,
-          ...(member.teamMemberId === undefined ? {} : { memberId: member.teamMemberId }),
-          role: agentExecutionRole(member.config, member),
-          toolCallId: call.id,
-          toolName: call.toolName,
-          arguments: call.arguments.kind === 'json' ? call.arguments : { kind: 'invalid' },
-          result: found(result),
-          status: 'settled',
-        };
-      });
-      const page: SettledToolExecutionPage = { records, ...(nextPosition ? { nextAfter: nextPosition } : {}) };
+      const { entries: records, nextPosition } = collectSessionPage(
+        rows,
+        limit,
+        (row): SettledToolExecution => {
+          const { agentSessionId, call, result } = found(state.calls[String(row.tool_call_id)]);
+          const member = found(state.memberships[`${runId}:${agentSessionId}`]);
+          return {
+            position: eventPositionCodec.fromDatabase(row.position as bigint),
+            runId,
+            agentSessionId,
+            ...(member.teamMemberId === undefined ? {} : { memberId: member.teamMemberId }),
+            role: agentExecutionRole(member.config, member),
+            toolCallId: call.id,
+            toolName: call.toolName,
+            arguments: call.arguments.kind === 'json' ? call.arguments : { kind: 'invalid' },
+            result: found(result),
+            status: 'settled',
+          };
+        },
+      );
+      const page: SettledToolExecutionPage = {
+        records,
+        ...(nextPosition ? { nextAfter: nextPosition } : {}),
+      };
       return { page, toolCredentials: records.length ? readToolCredentials(db, 'run_id', runId) : [] };
     },
     pending: (id: TurnId) => calls(id, true),

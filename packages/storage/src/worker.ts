@@ -317,7 +317,7 @@ const commands = {
     return db
       .prepare(
         `SELECT * FROM events_decoded WHERE run_id=? AND position>? AND position<=? AND (
-        event_type IN ('run.started','run.paused','run.resumed',${terminalEventParameters},'run.plugin.availability',
+        event_type IN ('run.started','run.paused','run.resumed',${terminalEventParameters},'run.plugin.availability','run.completion_guard',
           'run.team.planned','run.team.member.stop_requested','run.team.message.sent','run.search.started','run.search.branch.created',
           'run.search.branch.evaluated','run.search.converged','model.failed')
         OR (event_type='tool.call.settled' AND json_extract(payload_json,'$.message.result.outcome.data.kind') IN ('todo_write','review_numeric_data'))
