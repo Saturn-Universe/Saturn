@@ -10,6 +10,8 @@ import type {
   ProviderProfile,
   RunId,
   RuntimeHooks,
+  SandboxLaunchConfig,
+  SessionId,
   SettledToolExecutionPage,
   ToolContext,
   ToolDefinition,
@@ -20,6 +22,7 @@ import type {
 
 export type { ContextProviderInput, ToolContext };
 export type {
+  SandboxLaunchConfig,
   SettledToolExecution,
   SettledToolExecutionPage,
   ToolExecutionQuery,
@@ -80,6 +83,23 @@ export interface SandboxJobDefinition {
   readonly outputs: readonly { readonly path: string; readonly maxBytes: number }[];
 }
 
+type SandboxProviderResult = SandboxLaunchConfig | undefined | Promise<SandboxLaunchConfig | undefined>;
+
+export type SandboxConfigProvider = { readonly id: string } & (
+  | {
+      readonly scope: 'run';
+      resolve(input: {
+        readonly runId: RunId;
+        readonly sessionId?: SessionId;
+        readonly signal: AbortSignal;
+      }): SandboxProviderResult;
+    }
+  | {
+      readonly scope: 'session';
+      resolve(input: { readonly sessionId: SessionId; readonly signal: AbortSignal }): SandboxProviderResult;
+    }
+);
+
 export interface SandboxJobState {
   readonly status: 'starting' | 'running' | 'exited' | 'unknown';
   readonly exitCode: number | null;
@@ -120,6 +140,8 @@ export interface SaturnPluginRegistrarV1 {
   readonly logger: LoggerPort;
   /** Bind a fixed program during setup. The Host scopes its handles to this plugin and agent. */
   defineSandboxJob?(definition: SandboxJobDefinition): SandboxJob;
+  /** Configure future sandbox launches within this Mode. Run values take precedence over Session values. */
+  registerSandboxConfigProvider?(provider: SandboxConfigProvider): () => void;
   /** Host-scoped credential redaction for diagnostics and exports. */
   registerSecret?(value: string): void;
   redactValue?(value: JsonValue): JsonValue;

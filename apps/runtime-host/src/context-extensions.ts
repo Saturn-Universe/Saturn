@@ -168,9 +168,17 @@ export const modeSandboxSchema = z.strictObject({
   backend: z.enum(['host', 'docker', 'gvisor', 'sysbox']).optional(),
   scope: z.enum(['none', 'per_run_and_worker']).optional(),
   image: z.string().trim().min(1).max(512).optional(),
-  network: z.enum(['none', 'internal', 'proxy', 'bridge']).optional(),
+  network: z.enum(['none', 'internal', 'proxy', 'strict_proxy', 'bridge']).optional(),
   network_name: z.string().trim().min(1).max(128).optional(),
   proxy_url: z.string().trim().min(1).max(1024).optional(),
+  env: z.record(z.string(), z.string()).optional(),
+  extra_hosts: z.record(z.string(), z.string()).optional(),
+  strict_proxy: z
+    .strictObject({
+      image: z.string().trim().min(1).max(512).optional(),
+      allowed_destinations: z.array(z.string().trim().min(1).max(260)).min(1).max(128),
+    })
+    .optional(),
   cap_add: z
     .array(z.string().regex(/^[A-Z0-9_]+$/))
     .max(32)
