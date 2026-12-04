@@ -338,6 +338,7 @@ export async function createSessionModeRuntime({
       case 'agent.message':
       case 'agent.followup':
       case 'run.steer':
+      case 'board.action':
       case 'run.cancel':
       case 'surface.compact':
         return serialize(async () => {

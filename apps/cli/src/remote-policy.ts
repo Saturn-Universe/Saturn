@@ -14,6 +14,7 @@ const fields = {
   'agent.message': ['runId', 'agentSessionId', 'content'],
   'agent.followup': ['runId', 'agentSessionId', 'content'],
   'run.steer': ['runId', 'agentSessionId', 'memberId', 'content'],
+  'board.action': ['runId', 'grant', 'action'],
   'run.cancel': ['runId', 'reason'],
   'run.resume': ['runId'],
   'tool.approval.resolve': ['decision', 'resume'],

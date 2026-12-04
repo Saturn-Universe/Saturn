@@ -320,6 +320,10 @@ function progressEvent(event: RuntimeEvent, memberBySession: ReadonlyMap<string,
     summary.memberId = event.payload.memberId;
     summary.agentSessionId = event.payload.agentSessionId;
   }
+  if (event.type === 'run.team.member.stop_requested') {
+    summary.actor = { ...event.metadata.actor };
+    summary.memberId = event.payload.memberId;
+  }
   if (event.type === 'message.user.added' && event.payload.deliveryKey) summary.deliveryStatus = 'delivered';
   if ('turnId' in event.payload) summary.turnId = event.payload.turnId;
   if ('stepId' in event.payload) summary.stepId = event.payload.stepId;

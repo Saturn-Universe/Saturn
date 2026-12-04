@@ -2226,6 +2226,17 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
   readonly teamPreset?: string;
   readonly permissionMode?: PermissionMode;
 };
+export type BoardAction =
+  | {
+      readonly kind: 'approval';
+      readonly approvalId: ApprovalId;
+      readonly toolCallId: ToolCallId;
+      readonly approved: boolean;
+      readonly reason: string;
+    }
+  | { readonly kind: 'planner_hint'; readonly agentSessionId: AgentSessionId; readonly content: string }
+  | { readonly kind: 'stop_worker'; readonly memberId: string; readonly reason: string };
+
 export type HostCommand =
   | Exclude<RuntimeCommand, { readonly type: 'run.submit' | 'tool.approval.resolve' }>
   | {
@@ -2271,6 +2282,12 @@ export type HostCommand =
     }
   | { readonly type: 'run.model'; readonly runId: RunId }
   | { readonly type: 'run.timeline'; readonly runId: RunId; readonly after: EventPosition }
+  | {
+      readonly type: 'board.action';
+      readonly runId: RunId;
+      readonly grant: string;
+      readonly action: BoardAction;
+    }
   | { readonly type: 'run.submit'; readonly input: HostSubmitInput }
   | { readonly type: 'team.query'; readonly runId: RunId }
   | { readonly type: 'team.inbox'; readonly runId: RunId; readonly memberId?: string }

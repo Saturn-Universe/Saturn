@@ -918,8 +918,7 @@ export async function driveTeam(
           } else if (!workerStartedAt.has(member.id)) {
             workerStartedAt.set(member.id, Date.now());
           }
-          const workerController =
-            asyncCoordinator && member.parent !== null ? new AbortController() : undefined;
+          const workerController = member.parent !== null ? new AbortController() : undefined;
           if (workerController) wake.workers.set(member.id, workerController);
           const memberSignal = workerController ? AbortSignal.any([signal, workerController.signal]) : signal;
           const work = runMember(member, route, turn, memberSignal, latestTeam.members)

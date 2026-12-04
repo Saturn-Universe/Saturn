@@ -310,6 +310,16 @@ export function adaptSaturnPlugin<Config>(
             },
           });
         }
+        if (saturnPluginHost.createBoardActionGrant) {
+          const issueGrant = saturnPluginHost.createBoardActionGrant;
+          Object.defineProperty(registrar, 'createBoardActionGrant', {
+            value: (runId: Parameters<typeof issueGrant>[1]) => {
+              if (!isActive())
+                throw new RuntimeError('PLUGIN_REGISTRAR_CLOSED', `Plugin ${id} is not active`);
+              return issueGrant(id, runScope.requireRun(runId), isActive);
+            },
+          });
+        }
         if (saturnPluginHost.reportPluginStatus) {
           const report = saturnPluginHost.reportPluginStatus;
           Object.defineProperty(registrar, 'reportStatus', {

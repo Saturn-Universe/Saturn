@@ -13,6 +13,11 @@ async function agentOwner(store: SqliteStore, id: AgentSessionId) {
 
 export async function authorizeMemberScope(store: SqliteStore, request: HostProtocolRequest) {
   const { actor, memberScope, command } = request;
+  if (
+    command.type === 'board.action' &&
+    (!actor || actor.role === 'observer' || (command.action.kind !== 'planner_hint' && actor.role !== 'lead'))
+  )
+    forbidden();
   if (!actor || !memberScope) return;
   const { sessionIds, agentTargets } = memberScope;
   if (sessionIds) {
@@ -42,6 +47,14 @@ export async function authorizeMemberScope(store: SqliteStore, request: HostProt
     if (!sessionId || !sessionIds.includes(sessionId)) forbidden();
   }
   if (actor.role !== 'collaborator' || !agentTargets) return;
+  if (command.type === 'board.action' && command.action.kind === 'planner_hint') {
+    const { route } = await store.environmentReader.load(command.runId);
+    if (
+      command.action.agentSessionId !== route.agentSessionId &&
+      !agentTargets.includes(command.action.agentSessionId)
+    )
+      forbidden();
+  }
   if (command.type === 'agent.message' || command.type === 'agent.followup' || command.type === 'run.steer') {
     if (command.type === 'run.steer' && command.agentSessionId && command.memberId) forbidden();
     const memberId = command.type === 'run.steer' ? command.memberId : undefined;
