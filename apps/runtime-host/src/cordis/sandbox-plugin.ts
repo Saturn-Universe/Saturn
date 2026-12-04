@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { ModeDefinition } from '@saturn-universe/core';
 import type { ContainerRunner } from '@saturn-universe/tools';
 import { createSandboxManager } from '../sandbox-manager.js';
-import type { SandboxManager } from '../sandbox-manager.js';
+import type { SandboxManager, WorkspaceSandboxCleanup } from '../sandbox-manager.js';
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -13,7 +13,7 @@ declare module '@deepseek-ai/cordis' {
 export interface SandboxPluginOptions {
   readonly allowUnsafeFallback?: boolean;
   readonly runner?: ContainerRunner;
-  readonly cleanupOrphans?: (cleanup: () => Promise<void>) => Promise<void>;
+  readonly cleanupOrphans?: WorkspaceSandboxCleanup;
 }
 
 export function createSandboxPlugin(

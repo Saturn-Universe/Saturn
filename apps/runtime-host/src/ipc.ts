@@ -1,6 +1,13 @@
 import { RuntimeError } from '@saturn-universe/core';
 import type { Socket } from 'node:net';
-import { decodeCommand, encodeReply, IpcFrameReader, maxFrameBytes } from '@saturn-universe/protocol';
+import {
+  decodeCommand,
+  encodeReply,
+  formatCommandErrorDetail,
+  IpcFrameReader,
+  maxFrameBytes,
+  parseCommandErrorDetail,
+} from '@saturn-universe/protocol';
 import type { ProtocolReply } from '@saturn-universe/protocol';
 
 export class CommandQueue {
@@ -172,4 +179,27 @@ export function receiveCommands(
       }),
     );
   }
+}
+
+export function commandFailure(
+  requestId: string,
+  error: unknown,
+  diagnosticId: string,
+): Extract<ProtocolReply, { ok: false }> {
+  const runtimeError = error instanceof RuntimeError ? error : undefined;
+  const code = runtimeError?.code ?? 'INTERNAL';
+  const detail = runtimeError && parseCommandErrorDetail(code, runtimeError.message);
+  return {
+    requestId,
+    ok: false,
+    error: {
+      code,
+      message:
+        (detail ? formatCommandErrorDetail(detail) : 'Command failed') +
+        ' [diagnosticId: ' +
+        diagnosticId +
+        ']',
+      retryable: ['VERSION_CONFLICT', 'STORAGE_BUSY', 'HOST_BUSY', 'SESSION_BUSY'].includes(code),
+    },
+  };
 }

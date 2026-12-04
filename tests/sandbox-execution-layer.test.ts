@@ -585,13 +585,20 @@ allowed_tools = ["device_report"]
   );
 
   it('enforces fail-closed onActivate preflight, cleans orphan containers, and supports explicit unsafe fallback', async () => {
-    const missingDaemon = createMockRunner({ runtimeOk: false, runtimeReason: 'No Docker daemon' });
+    const missingDaemon = createMockRunner({
+      runtimeOk: false,
+      runtimeReason: 'No Docker daemon',
+      orphans: [{ id: 'old-container', name: 'old-container', labels: {} }],
+      orphanNetworks: [{ id: 'old-network', name: 'old-network', labels: {} }],
+    });
     const f1 = await createSandboxHarness(() => ({ response: nativeResponse() }), {
       mode: 'container@1',
       runner: missingDaemon.runner,
     });
     try {
       await expect(f1.start()).rejects.toMatchObject({ code: 'SANDBOX_UNAVAILABLE' });
+      expect(missingDaemon.removed).toEqual([]);
+      expect(missingDaemon.removedNetworks).toEqual([]);
     } finally {
       await f1.close();
     }

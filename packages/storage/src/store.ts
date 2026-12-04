@@ -1,5 +1,4 @@
 import { Worker } from 'node:worker_threads';
-import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { RuntimeError, eventPositionCodec } from '@saturn-universe/core';
 import type {
@@ -139,7 +138,6 @@ export interface SqliteWorkerStore extends SqliteStore {
 }
 
 export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promise<SqliteWorkerStore> {
-  await mkdir(path.dirname(options.filename), { recursive: true });
   const artifactRoot = options.artifactRoot ?? path.join(path.dirname(options.filename), 'artifacts');
   const checkpointInterval = options.checkpointInterval ?? 2048;
   if (!Number.isSafeInteger(checkpointInterval) || checkpointInterval < 1)

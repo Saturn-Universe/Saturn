@@ -1,6 +1,7 @@
 export {
   projectBatch,
   projectBatchWithChanges,
+  createProjectionReplay,
   createCoreProjections,
   sessionHasActiveRun,
 } from './project.js';

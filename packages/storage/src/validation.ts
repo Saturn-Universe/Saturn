@@ -175,6 +175,23 @@ function validatePayloadNumbers(
   }
 }
 
+// Stored events are a tagged union. Select its schema once per event and still
+// validate every field of that branch, including the tag itself.
+function eventSchemasByType() {
+  const result = new Map<unknown, number>();
+  for (const branch of schemas[roots.V1RuntimeEvent]!.union ?? []) {
+    const tag = schemas[branch]!.object?.type;
+    if (!tag || tag.optional) return undefined;
+    const literal = schemas[tag.type]!.literal;
+    if (typeof literal !== 'string' || result.has(literal)) return undefined;
+    result.set(literal, branch);
+  }
+  return result.size ? result : undefined;
+}
+
+const eventSchemas = eventSchemasByType();
+const properties = schemas.map((shape) => shape.object && Object.entries(shape.object));
+
 function matches(value: unknown, id: number): boolean {
   const shape = schemas[id]!;
   if ('literal' in shape) return value === shape.literal;
@@ -189,7 +206,7 @@ function matches(value: unknown, id: number): boolean {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
     const object = value as Record<string, unknown>;
     if (
-      !Object.entries(shape.object).every(
+      !properties[id]!.every(
         ([key, property]) =>
           (property.optional && (!Object.hasOwn(object, key) || object[key] === undefined)) ||
           (Object.hasOwn(object, key) && matches(object[key], property.type)),
@@ -205,7 +222,11 @@ function matches(value: unknown, id: number): boolean {
 }
 
 export function decodeStoredRuntimeEvent(value: unknown): import('@saturn-universe/core').RuntimeEvent {
-  if (!matches(value, roots.V1RuntimeEvent))
+  const schema =
+    eventSchemas && value && typeof value === 'object' && 'type' in value
+      ? eventSchemas.get(value.type)
+      : roots.V1RuntimeEvent;
+  if (schema === undefined || !matches(value, schema))
     throw new RuntimeError('MIGRATION_REQUIRED', 'unknown or invalid event schema');
   const event = value as import('@saturn-universe/core').RuntimeEvent;
   validatePayloadNumbers(event);

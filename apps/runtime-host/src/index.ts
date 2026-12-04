@@ -8,22 +8,13 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { RuntimeError, sameWorkspaceRootUri, waitForOperation } from '@saturn-universe/core';
-import { openSqliteStore } from '@saturn-universe/storage';
-import {
-  decodeCommand,
-  decodeGatewayCommand,
-  formatCommandErrorDetail,
-  parseCommandErrorDetail,
-  resolveHostEndpoint,
-} from '@saturn-universe/protocol';
-import type { HostStatusSnapshot, ProtocolReply } from '@saturn-universe/protocol';
+import { openSqliteStore } from '@saturn-universe/storage/open';
+import { resolveHostEndpoint } from '@saturn-universe/protocol/host-bootstrap';
+import type { HostStatusSnapshot } from '@saturn-universe/protocol';
 import { acquireOwnership } from './ownership.js';
-import { composeRuntime } from './composition.js';
-import { ReplyWriter, receiveCommands } from './ipc.js';
-import { createCommandDispatch } from './command-dispatch.js';
-import { loadHostConfiguration, parseHostArguments } from './host-configuration.js';
+import type { ReplyWriter as HostReplyWriter } from './ipc.js';
+import { parseHostArguments } from './host-arguments.js';
 import { createHostLogger, openHostDiagnostics } from './logger.js';
-import { resolveActiveMode } from './modes.js';
 import { authorizeMemberScope } from './remote-access.js';
 
 async function main(): Promise<void> {
@@ -31,6 +22,10 @@ async function main(): Promise<void> {
   const args = parseHostArguments(process.argv.slice(2));
   const root = await realpath(path.resolve(args.root));
   if (args.inspectModes) {
+    const [{ loadHostConfiguration }, { resolveActiveMode }] = await Promise.all([
+      import('./host-configuration.js'),
+      import('./modes.js'),
+    ]);
     const { catalog } = await loadHostConfiguration(root, args.configFile);
     const { availableModes } = resolveActiveMode(catalog, args.mode);
     process.stdout.write(
@@ -63,17 +58,22 @@ async function main(): Promise<void> {
   let closeRuntime: (() => Promise<void>) | undefined;
   try {
     const opening = performance.now();
-    store = await openSqliteStore({
+    const storage = openSqliteStore({
       filename: path.join(dataDir, 'runtime.sqlite'),
       artifactRoot: path.join(dataDir, 'artifacts'),
       instanceId: randomUUID(),
       stallTimeoutMs: 30_000,
-    });
-    const storageMs = Math.round(performance.now() - opening);
+    }).then((store) => ({ store, storageMs: Math.round(performance.now() - opening) }));
+    // Both must settle so that a successful store open is always paired with close on failure.
+    const [opened, composition] = await Promise.allSettled([storage, import('./composition.js')]);
+    if (opened.status === 'rejected') throw opened.reason;
+    store = opened.value.store;
+    const { storageMs } = opened.value;
+    if (composition.status === 'rejected') throw composition.reason;
     const rootUri = pathToFileURL(root).href;
     if ((await store.workspaceRoots()).some((uri) => !sameWorkspaceRootUri(uri, rootUri)))
       throw new RuntimeError('WORKSPACE_MISMATCH', 'database belongs to another root');
-    const runtime = await composeRuntime(store, root, args, diagnostics.destination);
+    const runtime = await composition.value.composeRuntime(store, root, args, diagnostics.destination);
     closeRuntime = runtime.close;
     const recoveryStarted = performance.now();
     await runtime.recover();
@@ -90,6 +90,15 @@ async function main(): Promise<void> {
         cursor: latestCursor,
         ...runtime.status,
       }) satisfies HostStatusSnapshot;
+    const [
+      { ReplyWriter, receiveCommands, commandFailure },
+      { createCommandDispatch },
+      { decodeCommand, decodeGatewayCommand },
+    ] = await Promise.all([
+      import('./ipc.js'),
+      import('./command-dispatch.js'),
+      import('@saturn-universe/protocol'),
+    ]);
     const sockets = new Set<import('node:net').Socket>();
     const commands = createCommandDispatch({
       async execute(request, signal) {
@@ -102,7 +111,7 @@ async function main(): Promise<void> {
       },
       shutdown: requestShutdown,
     });
-    const writers = new Map<import('node:net').Socket, ReplyWriter>();
+    const writers = new Map<import('node:net').Socket, HostReplyWriter>();
     let closing = false;
     let accepting = false;
     const servers: ReturnType<typeof createServer>[] = [];
@@ -140,7 +149,7 @@ async function main(): Promise<void> {
           commands.submit,
           (requestId, error) => {
             const diagnosticId = randomUUID();
-            const reply = failure(requestId, error, diagnosticId);
+            const reply = commandFailure(requestId, error, diagnosticId);
             startupLogger.error(
               { requestId, diagnosticId, code: reply.error.code, epoch: store!.epoch },
               'Host command failed',
@@ -185,12 +194,13 @@ async function main(): Promise<void> {
           if (previous !== undefined) process.umask(previous);
         }
       });
-      await grantGatewayAccess(address, gateway ? args.gatewayIdentity : undefined);
     }
     const ipcStarted = performance.now();
     try {
       await listen(endpoint, false);
-      await listen(resolveHostEndpoint(root, { gateway: true }).endpoint, true);
+      const gateway = resolveHostEndpoint(root, { gateway: true }).endpoint;
+      await listen(gateway, true);
+      await grantGatewayAccess(endpoint, gateway, args.gatewayIdentity, ownership.applyWindowsGrant);
       accepting = true;
     } catch (error) {
       stopListening();
@@ -319,28 +329,6 @@ function installCrashDiagnostics(logger: ReturnType<typeof createHostLogger>, cl
     process.off('uncaughtExceptionMonitor', monitor);
     process.off('unhandledRejection', rejection);
     process.off('exit', cleanup);
-  };
-}
-function failure(
-  requestId: string,
-  error: unknown,
-  diagnosticId: string,
-): Extract<ProtocolReply, { ok: false }> {
-  const runtimeError = error instanceof RuntimeError ? error : undefined;
-  const code = runtimeError?.code ?? 'INTERNAL';
-  const detail = runtimeError && parseCommandErrorDetail(code, runtimeError.message);
-  return {
-    requestId,
-    ok: false,
-    error: {
-      code,
-      message:
-        (detail ? formatCommandErrorDetail(detail) : 'Command failed') +
-        ' [diagnosticId: ' +
-        diagnosticId +
-        ']',
-      retryable: ['VERSION_CONFLICT', 'STORAGE_BUSY', 'HOST_BUSY', 'SESSION_BUSY'].includes(code),
-    },
   };
 }
 

@@ -3,11 +3,10 @@ import { Sqlite } from './driver.js';
 import { databaseHead, replayTail } from './event-log.js';
 import {
   readCheckpoint,
-  snapshotDigest,
+  encodeProjectionCheckpoint,
   type CheckpointData,
   type CheckpointTarget,
 } from './projection-checkpoint.js';
-import { compressStoredJson } from './stored-json.js';
 
 export type CheckpointReply = { data: CheckpointData } | { error: string };
 
@@ -26,13 +25,9 @@ port.on('message', (target: CheckpointTarget) => {
       db.close();
     }
     // The WAL read transaction is already released before encoding the snapshot.
-    const serialized = Buffer.from(JSON.stringify(state));
-    const digest = snapshotDigest(serialized);
-    const compressed = Uint8Array.from(compressStoredJson(serialized));
-    port.postMessage(
-      { data: { ...target, compressed, digest, bytes: serialized.length } } satisfies CheckpointReply,
-      [compressed.buffer],
-    );
+    const data = encodeProjectionCheckpoint(state, target.generation);
+    const compressed = Uint8Array.from(data.compressed);
+    port.postMessage({ data: { ...data, compressed } } satisfies CheckpointReply, [compressed.buffer]);
   } catch (error) {
     port.postMessage({
       error: error instanceof Error ? error.message : String(error),
