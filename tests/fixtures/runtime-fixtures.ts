@@ -27,6 +27,7 @@ import type {
   RunConfig,
   RuntimeClock,
   ModelGateway,
+  RuntimeHooks,
 } from '@saturn-universe/core';
 import { modelFixture } from './responses-fixtures.js';
 import { config, hash } from './event-fixtures.js';
@@ -38,6 +39,7 @@ export async function runtimeHarness(
     config?: RunConfig;
     clock?: RuntimeClock;
     gateway?: (gateway: ModelGateway) => ModelGateway;
+    hooks?: RuntimeHooks;
   } = {},
 ) {
   const root = await mkdtemp(path.resolve('.tmp/m2-runtime-'));
@@ -109,6 +111,7 @@ export async function runtimeHarness(
       state: store.stateReader,
       environment,
       journal,
+      ...(options.hooks && { hooks: () => options.hooks! }),
       policy: options.policy ?? {
         async evaluate() {
           return { decision: 'allow' };
@@ -128,6 +131,7 @@ export async function runtimeHarness(
       journal,
       clock,
       composer,
+      ...(options.hooks && { hooks: () => options.hooks! }),
       gateway: options.gateway?.(fixture.gateway) ?? fixture.gateway,
       executor,
       registry,

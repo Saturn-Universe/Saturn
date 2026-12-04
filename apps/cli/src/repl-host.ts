@@ -59,6 +59,18 @@ export function createReplHostConnection(state: ReplHostState, initialOptions: H
   return {
     launch: () => ensureHost(state.workdir, launchOptions),
     accept,
+    async recover(code: string, signal: AbortSignal): Promise<void> {
+      const previous = state.host;
+      const host =
+        code === 'STORAGE_UNAVAILABLE' || code === 'HOST_UNAVAILABLE'
+          ? await restartHost(state.workdir, previous, launchOptions, signal)
+          : await ensureHost(state.workdir, launchOptions, signal);
+      if (previous?.owned && previous.status.epoch === host.status.epoch && !host.owned) {
+        accept({ ...previous, status: host.status });
+      } else {
+        accept(host);
+      }
+    },
     refreshStatus,
     async refreshSnapshot(): Promise<HostStatusSnapshot | undefined> {
       await refreshStatus({ merge: true });

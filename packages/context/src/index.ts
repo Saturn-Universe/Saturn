@@ -4,6 +4,7 @@ import {
   modelTokenBudget,
   RuntimeError,
   settledModelTokens,
+  waitForOperation,
 } from '@saturn-universe/core';
 import { ContinuationBudgetError } from './history.js';
 import { extensionProviders } from './extensions.js';
@@ -318,7 +319,14 @@ export function createContextComposer(
           ),
         )
       : (staticProviders ?? (d.listProviders ? await d.listProviders(input) : d.providerRegistry!.list()));
-    const formatToolResult = (await d.hooks?.(input.config, input))?.formatToolResult;
+    const format = (await d.hooks?.(input.config, input))?.formatToolResult;
+    const formatToolResult: RuntimeHooks['formatToolResult'] =
+      format &&
+      ((result, text) =>
+        waitForOperation(
+          AbortSignal.any([input.signal, AbortSignal.timeout(input.config.limits.modelTimeoutMs)]),
+          () => format(result, text),
+        ));
     const state = side?.snapshot ?? (await d.reader.read(input.agentSessionId, input.runId));
     if (
       state.surface.agentSessionId !== input.agentSessionId ||

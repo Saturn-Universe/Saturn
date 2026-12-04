@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { attach } from './attach.js';
-import { safeCode } from './cli-diagnostics.js';
+import { CliError, safeCode } from './cli-diagnostics.js';
 import type { RenderProgressEvent } from './renderer.js';
 import type { CliResult } from './results.js';
 
@@ -19,7 +19,11 @@ interface FollowOptions {
   onPage(page: CliResult, events: readonly RenderProgressEvent[]): boolean;
 }
 
-export function createReplRunObserver(workdir: string, runCursors: Map<string, string>) {
+export function createReplRunObserver(
+  workdir: string,
+  runCursors: Map<string, string>,
+  recoverLocalHost?: (code: string, signal: AbortSignal) => Promise<void>,
+) {
   const lifetime = new AbortController();
   const { signal } = lifetime;
   let activeAttempt: AbortController | undefined;
@@ -42,6 +46,7 @@ export function createReplRunObserver(workdir: string, runCursors: Map<string, s
     async follow({ runId, after, interactiveProgress, approvals, onReconnect, onPage }: FollowOptions) {
       let cursor = after;
       let lastPosition = -1n;
+      let recovered = false;
       while (!signal.aborted) {
         const resolvedBeforeAttach = approvals.resolved;
         const attempt = new AbortController();
@@ -55,6 +60,13 @@ export function createReplRunObserver(workdir: string, runCursors: Map<string, s
               runId,
               ...(interactiveProgress ? { interactiveProgress } : {}),
               initialPollMs: 16,
+              ...(recoverLocalHost && {
+                async recoverLocalHost(code, recoverySignal) {
+                  if (recovered) throw new CliError(code);
+                  recovered = true;
+                  await recoverLocalHost(code, recoverySignal);
+                },
+              }),
               values: { after: cursor, 'poll-ms': '100', 'timeout-ms': '0', reconnect: true },
               commandId: randomUUID(),
             },

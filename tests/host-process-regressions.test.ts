@@ -25,6 +25,9 @@ const { invokeCli } = await import(
 const { hostCommand } = await import(
   pathToFileURL(path.resolve('tests/fixtures/host-process-fixture.mjs')).href
 );
+const { observeHost } = await import(
+  pathToFileURL(path.resolve('tests/fixtures/host-process-observer.mjs')).href
+);
 
 it.each(['exception', 'rejection'])(
   'records late IPC errors and a fatal %s before the Host exits',
@@ -762,6 +765,72 @@ describe('Host restart and recovery', () => {
     }
   }, 30000);
 });
+
+it.each(['exit', 'stall'] as const)(
+  'reports storage worker %s and bounds Host shutdown',
+  async (fault) => {
+    const root = await mkdtemp(path.resolve('.tmp/host-storage-fault-'));
+    const preload = path.join(root, 'worker-fault.cjs');
+    await writeFile(
+      preload,
+      `
+    const { Worker } = require('node:worker_threads');
+    const post = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (message, ...args) {
+      if (message?.method === ${JSON.stringify(fault === 'exit' ? 'sessionList' : 'commit')}) {
+        if (${fault === 'exit'}) return void this.terminate();
+        process.stderr.write('injected storage stall\\n');
+        return;
+      }
+      return post.call(this, message, ...args);
+    };
+  `,
+    );
+    const child = spawn(process.execPath, ['--require', preload, 'apps/runtime-host/dist/index.js', root], {
+      env: { ...fixtureProcessEnvironment(), SATURN_HOME: path.join(root, 'home') },
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const host = observeHost(child, new Set());
+    try {
+      await host.ready;
+      if (fault === 'exit') {
+        const query = await request(root, { type: 'session.list' }, randomUUID(), 3000);
+        expect(query).toMatchObject({ ok: false, error: { code: 'STORAGE_UNAVAILABLE' } });
+        const status = await request(root, { type: 'host.status' }, randomUUID(), 3000);
+        expect(status).toMatchObject({ ok: false, error: { code: 'STORAGE_UNAVAILABLE' } });
+        const log = await readFile(path.join(root, '.saturn/host-diagnostics.jsonl'), 'utf8');
+        if (!status.ok) expect(log).toContain(status.error.diagnosticId);
+      } else {
+        await expect(
+          request(root, { type: 'workspace.create', rootUri: pathToFileURL(root).href }, randomUUID(), 500),
+        ).rejects.toMatchObject({ code: 'HOST_TIMEOUT' });
+        expect(host.stderr).toContain('injected storage stall');
+      }
+      expect(await request(root, { type: 'host.shutdown' }, randomUUID(), 3000)).toMatchObject({ ok: true });
+      let watchdog: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await expect(
+          Promise.race([
+            host.exited,
+            new Promise((resolve) => {
+              watchdog = setTimeout(() => resolve('still running'), 13_000);
+            }),
+          ]),
+        ).resolves.toBe(1);
+      } finally {
+        clearTimeout(watchdog);
+      }
+      const log = await readFile(path.join(root, '.saturn/host-diagnostics.jsonl'), 'utf8');
+      expect(log).toContain('Host shutdown stage failed');
+      expect(log).not.toContain('Unhandled Host rejection');
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await host.exited;
+    }
+  },
+  20000,
+);
 
 describe('Frozen Provider profiles across restart', () => {
   const env = { ...fixtureProcessEnvironment(), M4C_PROCESS_KEY: 'process-fixture-only' };

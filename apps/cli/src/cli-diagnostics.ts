@@ -50,6 +50,8 @@ export function formatCommandDiagnostic(error: CliDiagnostic, reconcile = 'satur
 
   const calls = detail?.kind === 'unresolved_tool_calls' ? detail.calls : [];
   const targets = calls.length ? calls : [{ runId: 'RUN_ID', toolCallId: 'CALL_ID' }];
+  const blockedRuns = new Map<string, number>();
+  for (const { runId } of calls) blockedRuns.set(runId, (blockedRuns.get(runId) ?? 0) + 1);
   return [
     reference,
     'Reconcile the previous tool calls before submitting a new task. If an outcome cannot be verified, record that explicitly.',
@@ -57,6 +59,12 @@ export function formatCommandDiagnostic(error: CliDiagnostic, reconcile = 'satur
       ({ runId, toolCallId }) =>
         `${reconcile} ${runId} --tool-call ${toolCallId} --abandon-unknown --reason "Outcome could not be verified"`,
     ),
+    ...[...blockedRuns]
+      .filter(([, count]) => count > 1)
+      .map(
+        ([runId]) =>
+          `${reconcile} ${runId} --all-unknown --abandon-unknown --reason "Outcomes could not be verified"`,
+      ),
   ].join('\n');
 }
 
