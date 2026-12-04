@@ -6,6 +6,7 @@ body:
     id: environment
     attributes:
       label: Operating system and Node.js version
+      description: Include the Node.js version if Node.js is installed.
       placeholder: Ubuntu 24.04, Node.js 26.13.1
     validations:
       required: true
@@ -25,9 +26,10 @@ body:
     id: failure
     attributes:
       label: Failing command and error
-      description: Include the command you ran and the relevant error. Remove private values.
+      description: Include the command you ran and the exact error or unexpected output. Remove private values.
     validations:
       required: true
+      min_length: 10
   - type: textarea
     id: diagnostics
     attributes:
