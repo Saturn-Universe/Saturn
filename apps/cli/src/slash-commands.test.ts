@@ -1091,17 +1091,17 @@ describe('/model', () => {
     },
   );
 
-  it('accepts an explicit profile directly and removes the /provider slash command', async () => {
+  it('accepts an explicit profile directly and opens the interactive wizard for /provider', async () => {
     const state = createState();
-    const { hooks, lines } = createHooks();
+    const { hooks } = createHooks();
     const promptChoice = vi.fn();
-    await handleSlashCommand('/model direct', state, { ...hooks, promptChoice });
-    await handleSlashCommand('/provider removed', state, { ...hooks, promptChoice });
+    const openProviderWizard = vi.fn().mockResolvedValue({ saved: false });
+    await handleSlashCommand('/model direct', state, { ...hooks, promptChoice, openProviderWizard });
+    await handleSlashCommand('/provider', state, { ...hooks, promptChoice, openProviderWizard });
     expect(state.profile).toBe('direct');
     expect(promptChoice).not.toHaveBeenCalled();
-    expect(lines.at(-1)).toContain('Unknown command: /provider');
-    expect(SLASH_COMMAND_HINTS.some(({ command }) => command === '/provider')).toBe(false);
-    expect(renderReplHelp()).not.toMatch(/\/provider\b/);
+    expect(openProviderWizard).toHaveBeenCalledTimes(1);
+    expect(SLASH_COMMAND_HINTS.some(({ command }) => command === '/provider')).toBe(true);
   });
 });
 

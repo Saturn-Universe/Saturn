@@ -2013,6 +2013,17 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       tui.updateTelemetry({ pauseReason: undefined });
     },
     promptChoice: (prompt) => tui.promptChoice(prompt),
+    openProviderWizard: () =>
+      tui.openProviderWizard({
+        workdir: state.workdir,
+        isRunActive: () => Boolean(followingRun),
+        onSavedReload: async ({ defaultProfile }) => {
+          state.profile = defaultProfile;
+          state.reasoningEffort = undefined;
+          state.profileDefaultReasoningEffort = undefined;
+          await restartConnection();
+        },
+      }),
     switchMode: restartConnection,
     restartHost: restartConnection,
     getNavigationSignal: () => navigationAbort?.signal,

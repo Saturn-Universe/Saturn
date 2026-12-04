@@ -55,6 +55,7 @@ import {
   setWorkspaceMcpTrust,
 } from './mcp-cli.js';
 import { exportSessionToJsonl, formatByteSize } from './export.js';
+import type { ProviderWizardResult } from './tui-provider-wizard.js';
 import { formatTokenCompact } from './usage.js';
 
 const profileHint: SlashCommandHint = {
@@ -185,6 +186,12 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
     ...profileHint,
     command: '/model',
     summary: '选择模型和思考强度',
+    takesArgs: false,
+    submitWithoutArgs: true,
+  },
+  {
+    command: '/provider',
+    summary: '添加或更新 AI Provider',
     takesArgs: false,
     submitWithoutArgs: true,
   },
@@ -401,6 +408,7 @@ export interface ReplHooks {
   prepareResume?(previewList: boolean): Promise<readonly SessionListItem[] | 'startup-failed' | undefined>;
   pickSession?(sessions: readonly SessionListItem[]): Promise<string | null>;
   promptChoice?(prompt: ChoicePrompt): Promise<string | null>;
+  openProviderWizard?(): Promise<ProviderWizardResult>;
   switchMode?(targetMode: string): Promise<HostStatusSnapshot>;
   restartHost?(): Promise<HostStatusSnapshot>;
   promptMcpSecret?(label: string): Promise<string | null>;
@@ -1222,6 +1230,24 @@ export async function handleSlashCommand(
       return 'continue';
     }
 
+    case '/provider': {
+      if (args.length > 1 || (args.length === 1 && args[0]!.toLowerCase() !== 'add')) {
+        throw new UsageError('Usage: /provider');
+      }
+      if (!hooks.openProviderWizard) {
+        throw new UsageError('添加 Provider 需要交互式终端，请运行 saturn provider add。');
+      }
+      const result = await hooks.openProviderWizard();
+      if (result.saved && result.defaultProfile) {
+        hooks.writeLine(
+          result.deferredReload
+            ? `已保存 Provider ${result.provider ?? ''}（默认：${result.defaultProfile}） · 当前任务结束后生效。`
+            : `已保存 Provider ${result.provider ?? ''}（当前默认：${result.defaultProfile}） · 使用 /model 随时切换。`,
+        );
+      }
+      return 'continue';
+    }
+
     case '/model':
     case '/profile': {
       if (args.length > 1) throw new UsageError(`Usage: ${cmd} [profile]`);
@@ -1241,20 +1267,53 @@ export async function handleSlashCommand(
             );
           return 'continue';
         }
+        const addProviderId = '__saturn_add_provider__';
         const available = profiles.filter((profile) => profile.ready !== false);
         if (!available.length) {
-          hooks.writeLine('没有可用模型。使用 saturn provider add 添加模型，或用 /config check 查看配置。');
+          if (!hooks.openProviderWizard) {
+            hooks.writeLine('没有可用模型。使用 /provider 或 saturn provider add 添加模型。');
+            return 'continue';
+          }
+          const picked = await hooks.promptChoice({
+            title: '选择模型',
+            subtitle: '当前没有可用模型',
+            options: [{ id: addProviderId, label: '+ 添加 Provider' }],
+          });
+          if (picked === addProviderId) {
+            const result = await hooks.openProviderWizard();
+            if (result.saved && result.defaultProfile) {
+              hooks.writeLine(
+                result.deferredReload
+                  ? `已保存 Provider ${result.provider ?? ''}（默认：${result.defaultProfile}） · 当前任务结束后生效。`
+                  : `已保存 Provider ${result.provider ?? ''}（当前默认：${result.defaultProfile}） · 使用 /model 随时切换。`,
+              );
+            }
+          }
           return 'continue';
         }
         const selected = await hooks.promptChoice({
           title: '选择模型',
-          options: available.map((profile) => ({
-            id: profile.name,
-            label: profile.name,
-            meta: profileSummary(profile),
-            current: profile.name === active?.name,
-          })),
+          options: [
+            ...available.map((profile) => ({
+              id: profile.name,
+              label: profile.name,
+              meta: profileSummary(profile),
+              current: profile.name === active?.name,
+            })),
+            ...(hooks.openProviderWizard ? [{ id: addProviderId, label: '+ 添加 Provider' }] : []),
+          ],
         });
+        if (selected === addProviderId && hooks.openProviderWizard) {
+          const result = await hooks.openProviderWizard();
+          if (result.saved && result.defaultProfile) {
+            hooks.writeLine(
+              result.deferredReload
+                ? `已保存 Provider ${result.provider ?? ''}（默认：${result.defaultProfile}） · 当前任务结束后生效。`
+                : `已保存 Provider ${result.provider ?? ''}（当前默认：${result.defaultProfile}） · 使用 /model 随时切换。`,
+            );
+          }
+          return 'continue';
+        }
         const profile = available.find((item) => item.name === selected);
         if (!profile) return 'continue';
         target = profile.name;
