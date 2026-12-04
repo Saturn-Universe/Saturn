@@ -34,6 +34,13 @@ export interface Database {
   backup(destination: string): Promise<unknown>;
   close(): void;
 }
+// Both SQLite drivers support positional read statements. BLOBs use Uint8Array in node:sqlite.
+export interface ReadDatabase {
+  prepare(sql: string): {
+    get(...values: SqlValue[]): Record<string, Row[string] | Uint8Array> | undefined;
+    all(...values: SqlValue[]): Record<string, Row[string] | Uint8Array>[];
+  };
+}
 const NativeSqlite = createRequire(import.meta.url)('better-sqlite3') as new (
   path: string,
   options?: { readonly?: boolean; fileMustExist?: boolean },

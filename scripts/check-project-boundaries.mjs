@@ -18,7 +18,7 @@ const allowed = {
   runtime: ['core'],
   protocol: ['core'],
   'plugin-sdk': ['core'],
-  cli: ['protocol', 'runtime-host'],
+  cli: ['protocol', 'runtime-host', 'storage'],
   'runtime-host': [
     'core',
     'projections',

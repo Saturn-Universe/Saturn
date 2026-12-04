@@ -33,7 +33,12 @@ export function createSandboxPlugin(
         ...(options.runner ? { runner: options.runner } : {}),
         ...(options.cleanupOrphans ? { cleanupOrphans: options.cleanupOrphans } : {}),
       });
+      const started = performance.now();
       await manager.activate(startupSignal);
+      ctx.saturnPluginHost.logger.info(
+        { mode: activeMode.ref, sandboxActivationMs: Math.round(performance.now() - started) },
+        'Sandbox activated',
+      );
       ctx.effect(() => async () => {
         await manager.dispose();
       });

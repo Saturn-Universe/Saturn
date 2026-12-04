@@ -10,6 +10,7 @@ export type {
   SessionUsageSummary,
 } from '@saturn-universe/core';
 export { restoreSqliteBackup } from './restore.js';
+export { readWorkspaceSessionPreview } from './session-preview.js';
 export {
   LocalArtifactStore,
   createArtifactStore,

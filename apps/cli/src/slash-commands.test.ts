@@ -1286,6 +1286,38 @@ describe('global config sync, /skill, and /mcp slash commands', () => {
 });
 
 describe('/export and interactive /resume slash commands', () => {
+  it('opens a cold preview without IPC and revalidates the selection with the Host', async () => {
+    const state = createState();
+    const { hooks } = createHooks();
+    const item = {
+      id: 'saved',
+      workspaceId: 'workspace',
+      title: 'Saved',
+      status: 'open',
+      runCount: 0,
+      createdAt: '2026-11-26T00:00:00Z',
+      updatedAt: '2026-11-26T00:00:00Z',
+    };
+    hooks.prepareResume = vi.fn(async (previewList) => (previewList ? [item] : undefined));
+    hooks.pickSession = vi.fn(async (sessions) => {
+      expect(sessions).toEqual([item]);
+      expect(client.request).not.toHaveBeenCalled();
+      expect(hooks.ensureConnected).not.toHaveBeenCalled();
+      return item.id;
+    });
+    vi.mocked(client.request).mockResolvedValueOnce({
+      requestId: 'read',
+      ok: true,
+      result: { id: 'saved', runCount: 0 },
+    });
+    await handleSlashCommand('/resume', state, hooks);
+    expect(hooks.prepareResume).toHaveBeenNthCalledWith(2, false);
+    expect(vi.mocked(client.request).mock.calls.map(([, command]) => command)).toEqual([
+      { type: 'session.query', sessionId: 'saved' },
+    ]);
+    expect(state.sessionId).toBe('saved');
+  });
+
   it('leaves the session picker unopened when the IPC list request fails', async () => {
     vi.mocked(client.request).mockRejectedValueOnce(new CliError('INVALID_REPLY'));
     const state = { ...createState(), workspaceId: 'ws-1' };

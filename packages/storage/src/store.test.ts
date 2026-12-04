@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { copyFile, mkdtemp, readFile, readdir } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
@@ -26,6 +26,7 @@ import type {
 import { openSqliteStore, restoreSqliteBackup } from '../dist/index.js';
 import { writeFixtureBackupManifest } from '../test/backup-fixtures.js';
 import { Sqlite } from './driver.js';
+import { readWorkspaceSessionPreview } from './session-preview.js';
 import { storeEventPayload } from './event-payload.js';
 import { decompressStoredJson, packStoredJson } from './stored-json.js';
 import { migration } from './migration.js';
@@ -58,6 +59,33 @@ function request(epoch: number, events: readonly EventIntent[], seq = 0): Commit
 }
 
 describe('real worker SQLite commits', () => {
+  it('defers a foreign, stale, or unsupported session index to Host recovery', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/session-preview-'));
+    const data = path.join(root, '.saturn');
+    await mkdir(data);
+    const filename = path.join(data, 'runtime.sqlite');
+    const store = await openSqliteStore({ filename, instanceId: 'owner' });
+    try {
+      await store.commit(request(store.epoch, [workspace(pathToFileURL(root).href)]));
+      expect(readWorkspaceSessionPreview(root)).toEqual([]);
+    } finally {
+      await store.close();
+    }
+    const db = new Sqlite(filename);
+    try {
+      db.prepare('UPDATE workspaces SET root_uri=?').run(pathToFileURL(data).href);
+      expect(readWorkspaceSessionPreview(root)).toBeUndefined();
+      db.prepare('UPDATE workspaces SET root_uri=?').run(pathToFileURL(root).href);
+      db.exec('UPDATE projection_generations SET through_position=0');
+      expect(readWorkspaceSessionPreview(root)).toBeUndefined();
+      db.exec(
+        "UPDATE projection_generations SET through_position=1; UPDATE schema_migrations SET checksum='old' WHERE version=1",
+      );
+      expect(readWorkspaceSessionPreview(root)).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
   it('reports a stable storage error when SQLite cannot open during worker startup', async () => {
     const root = await mkdtemp(path.resolve('.tmp/storage-worker-startup-error-'));
     await expect(openSqliteStore({ filename: root, instanceId: 'owner' })).rejects.toMatchObject({
@@ -987,7 +1015,10 @@ it.each(legacyBackupManifestVariations)(
 
 it.each(['todo_write', 'skill'] as const)('reads session pages with %s', async (toolName) => {
   const dir = await mkdtemp(path.resolve('.tmp/session-details-'));
-  const filename = path.join(dir, 'runtime.sqlite');
+  expect(readWorkspaceSessionPreview(dir)).toEqual([]);
+  const dataDir = path.join(dir, '.saturn');
+  await mkdir(dataDir);
+  const filename = path.join(dataDir, 'runtime.sqlite');
   const store = await openSqliteStore({
     filename,
     instanceId: randomUUID(),
@@ -1174,7 +1205,7 @@ it.each(['todo_write', 'skill'] as const)('reads session pages with %s', async (
         { stream: { kind: 'agent_session', id: agentSessionId }, lastSeq: 0 },
       ],
       events: [
-        workspace(dir),
+        workspace(pathToFileURL(dir).href),
         makeEvent(
           'agent.created',
           { kind: 'workspace', workspaceId },
@@ -1487,6 +1518,7 @@ it.each(['todo_write', 'skill'] as const)('reads session pages with %s', async (
     });
 
     const sessions = await store.sessionList({ type: 'session.list', workspaceId, limit: 10 });
+    expect(readWorkspaceSessionPreview(dir)).toEqual(sessions);
     expect(sessions).toMatchObject([
       {
         id: sessionId,
