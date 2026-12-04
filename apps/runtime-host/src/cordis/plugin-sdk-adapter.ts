@@ -24,7 +24,12 @@ type PluginStartup = {
   contributions?: PluginContributions;
 };
 const reservedProviders = new Set(['core', 'tools', 'session']);
-const hookNames = ['beforeModelRequest', 'evaluateToolPermission', 'formatToolResult'] as const;
+const hookNames = [
+  'beforeModelRequest',
+  'evaluateToolPermission',
+  'formatToolResult',
+  'guardCompletion',
+] as const;
 
 function requireCompatibility(plugin: PluginCompatibilityInput): void {
   const result = validatePluginCompatibility(plugin);
@@ -53,6 +58,7 @@ export function adaptSaturnPlugin<Config>(
       const cleanups: { stop: Cleanup; release?: () => void }[] = [];
       let ready = false;
       let disposal: Promise<void> | undefined;
+      const isActive = () => ready && !disposal;
 
       function dispose(rollback: boolean): Promise<void> {
         // Cordis may dispose the fiber while apply() is unwinding from a startup timeout.
@@ -157,7 +163,8 @@ export function adaptSaturnPlugin<Config>(
                   priority,
                   required,
                   timeoutMs,
-                  collect: (input) => runScope.run(input.runId, () => collect.call(provider, input), input.signal),
+                  collect: (input) =>
+                    runScope.run(input.runId, () => collect.call(provider, input), input.signal),
                 },
                 { scope: validated },
               ),
@@ -183,10 +190,12 @@ export function adaptSaturnPlugin<Config>(
             const validated = validateContributionScope(scope);
             const scopeKey = contributionScopeKey(validated);
             const binding = { id: `plugin:${encodeURIComponent(id)}:${localId}`, version };
-            const { beforeModelRequest, evaluateToolPermission, formatToolResult } = callbacks;
+            const { beforeModelRequest, evaluateToolPermission, formatToolResult, guardCompletion } =
+              callbacks;
             const scoped: RuntimeHooks = {
               ...(beforeModelRequest && {
-                beforeModelRequest: (request) => runScope.run(request.runId, () => beforeModelRequest(request)),
+                beforeModelRequest: (request) =>
+                  runScope.run(request.runId, () => beforeModelRequest(request)),
               }),
               ...(evaluateToolPermission && {
                 evaluateToolPermission: (request, permission) =>
@@ -195,8 +204,16 @@ export function adaptSaturnPlugin<Config>(
               ...(formatToolResult && {
                 formatToolResult: (result, text, context) =>
                   context
-                    ? runScope.run(context.runId, () => formatToolResult(result, text, context), context.signal)
+                    ? runScope.run(
+                        context.runId,
+                        () => formatToolResult(result, text, context),
+                        context.signal,
+                      )
                     : formatToolResult(result, text),
+              }),
+              ...(guardCompletion && {
+                guardCompletion: (input) =>
+                  runScope.run(input.runId, () => guardCompletion(input), input.signal),
               }),
             };
             return track(saturnHooks.register(binding, scoped, { scope: validated }), () => {
@@ -258,6 +275,22 @@ export function adaptSaturnPlugin<Config>(
               const stop = subscribe((event) => runScope.run(event.runId as RunId, () => listener(event)));
               if (contributions) contributions.onDispose(stop);
               return track(stop, () => {});
+            },
+          });
+        }
+        Object.defineProperty(registrar, 'registerCompletionGuard', {
+          value: (localId: string, guard: NonNullable<RuntimeHooks['guardCompletion']>) =>
+            registrar.registerHook(
+              { id: localId, guardCompletion: guard },
+              { scope: { kind: 'role', roles: ['main', 'planner'] } },
+            ),
+        });
+        if (saturnPluginHost.wakeCoordinator) {
+          const wake = saturnPluginHost.wakeCoordinator;
+          Object.defineProperty(registrar, 'bindCoordinatorWake', {
+            value: (requestedRunId?: RunId) => {
+              const runId = runScope.requireRun(requestedRunId);
+              return () => (isActive() ? wake(id, runId) : Promise.resolve(false));
             },
           });
         }

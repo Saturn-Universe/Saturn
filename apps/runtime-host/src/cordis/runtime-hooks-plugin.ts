@@ -4,8 +4,9 @@ import {
   rewriteModelRequest,
   snapshotToolPermissionRequest,
   tightenToolPermission,
+  waitForOperation,
 } from '@saturn-universe/core';
-import type { HookBinding, HookRegistry, RuntimeHooks } from '@saturn-universe/core';
+import type { HookBinding, HookRegistry, RunCompletionGuardInput, RuntimeHooks } from '@saturn-universe/core';
 import {
   contributionScopeKey,
   globalScope,
@@ -51,8 +52,8 @@ export const runtimeHooksPlugin = {
         if (disposed) throw new RuntimeError('HOST_DISPOSED', 'Runtime hooks are disposed');
         if (!id.trim() || !version.trim())
           throw new RuntimeError('INVALID_HOOK_BINDING', 'Hooks require an id and version');
-        const { beforeModelRequest, evaluateToolPermission, formatToolResult } = hooks;
-        if (!beforeModelRequest && !evaluateToolPermission && !formatToolResult)
+        const { beforeModelRequest, evaluateToolPermission, formatToolResult, guardCompletion } = hooks;
+        if (!beforeModelRequest && !evaluateToolPermission && !formatToolResult && !guardCompletion)
           throw new RuntimeError('INVALID_HOOK_BINDING', 'Register at least one Runtime hook');
         const validated = validateContributionScope(scope);
         const scopeKey = contributionScopeKey(validated);
@@ -66,6 +67,11 @@ export const runtimeHooksPlugin = {
                 evaluateToolPermission: trackPluginWork(evaluateToolPermission),
               }),
               ...(formatToolResult && { formatToolResult: trackPluginWork(formatToolResult) }),
+              ...(guardCompletion && {
+                guardCompletion: trackPluginWork((input: RunCompletionGuardInput) =>
+                  waitForOperation(input.signal, () => guardCompletion(input)),
+                ),
+              }),
             }),
             validated,
             active,
@@ -102,7 +108,18 @@ export const runtimeHooksPlugin = {
           hook.evaluateToolPermission ? [hook.evaluateToolPermission] : [],
         );
         const formats = hooks.flatMap((hook) => (hook.formatToolResult ? [hook.formatToolResult] : []));
+        const guards = hooks.flatMap((hook) => (hook.guardCompletion ? [hook.guardCompletion] : []));
         return {
+          ...(guards.length && {
+            async guardCompletion(input) {
+              for (const guard of guards) {
+                input.signal.throwIfAborted();
+                const decision = await guard(Object.freeze({ ...input }));
+                if (decision?.kind !== 'allow') return decision;
+              }
+              return { kind: 'allow' as const };
+            },
+          }),
           ...(rewrites.length && {
             async beforeModelRequest(request) {
               let current = request;
