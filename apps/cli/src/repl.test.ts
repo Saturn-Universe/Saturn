@@ -179,6 +179,11 @@ beforeEach(() => {
         immediateHandler = handler;
       },
       onSteer() {},
+      showSideQuestion() {},
+      showInfoOverlay: vi.fn((_title: string, load: (signal: AbortSignal) => Promise<string>) => {
+        void load(new AbortController().signal).then((text) => appendEntry('system', text));
+      }),
+      openProviderWizard: vi.fn(async () => ({ saved: false })),
       closeSideQuestion() {},
       onInterrupt(handler: () => void) {
         interruptHandler = handler;
@@ -1362,7 +1367,7 @@ it('keeps usage telemetry with its own member across navigation and partial prog
   const footers: string[] = [];
   const captureFooter = () => {
     const { lines } = renderOrbitalFrame(model, 120, 18);
-    footers.push(lines.find((line) => line.includes('CTX ') && line.includes('TPS ')) ?? '');
+    footers.push(lines.find((line) => line.includes('CTX ') && line.includes('CACHE ')) ?? '');
   };
   const main = {
     memberId: 'main',
@@ -1418,11 +1423,11 @@ it('keeps usage telemetry with its own member across navigation and partial prog
   await startRepl({ workdir: process.cwd() });
   expect(footers).toHaveLength(4);
   expect(footers[0]).toContain('50%');
-  expect(footers[0]).toContain('TPS 37');
-  expect(footers[1]).toContain('[TPS --]');
+  expect(footers[0]).toContain('37 t/s');
+  expect(footers[1]).toContain('TPS --');
   expect(footers[1]).not.toContain('CACHE ▓');
   expect(footers[2]).toContain('20%');
-  expect(footers[2]).toContain('TPS 11');
+  expect(footers[2]).toContain('11 t/s');
   expect(footers[3]).toBe(footers[2]);
 });
 

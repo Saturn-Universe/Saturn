@@ -58,75 +58,31 @@ import { exportSessionToJsonl, formatByteSize } from './export.js';
 import type { ProviderWizardResult } from './tui-provider-wizard.js';
 import { formatTokenCompact } from './usage.js';
 
-const profileHint: SlashCommandHint = {
-  command: '/profile',
-  summary: 'Alias for /model',
-  takesArgs: true,
-  currentValue: (ctx) => ctx.profileName,
-  argOptions: (_args, ctx) => [
-    ...(ctx.availableProfiles ?? []).map((profile) => ({
-      value: profile.name,
-      summary: profileSummary(profile),
-      current: profile.name === ctx.profileName,
-    })),
-    { value: 'default', summary: '恢复使用 Host 默认 profile' },
-  ],
-};
-
 export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesArgs?: boolean })[] = [
-  { command: '/btw', summary: '旁白问答（不写入历史）', takesArgs: true },
-  { command: '/steer', summary: '转向当前运行（Ctrl+Enter）', takesArgs: true },
-  { command: '/update', summary: '检查并安装 Saturn 更新', takesArgs: false },
   {
-    command: '/team',
-    summary: 'Launch an Agent Team (or inspect team board)',
-    takesArgs: true,
-    argOptions: (args, ctx) => {
-      const last = args[args.length - 1];
-      if (last === '--preset') {
-        return (ctx.availableTeamPresets ?? []).map((preset) => ({
-          value: preset,
-          summary: '使用该团队预设',
-          appendSpace: true,
-        }));
-      }
-      if (last === '--concurrency' || last === '--max-members' || last === '--file') {
-        return [];
-      }
-      return [
-        { value: '--concurrency', summary: '最大并发卫星数 (1-16)', appendSpace: true },
-        { value: '--max-members', summary: '最大团队成员数 (1-15)', appendSpace: true },
-        { value: '--preset', summary: '使用预置团队模板', appendSpace: true },
-        { value: '--file', summary: '从 JSON 配置文件加载团队', appendSpace: true },
-      ];
-    },
+    command: '/provider',
+    summary: '添加或更新 AI Provider',
+    takesArgs: false,
+    submitWithoutArgs: true,
   },
   {
-    command: '/permission',
-    summary: 'Set tool approval mode (strict|default|full)',
-    takesArgs: true,
-    currentValue: (ctx) => ctx.permissionMode ?? 'default',
+    command: '/model',
+    summary: '选择模型和思考强度',
+    takesArgs: false,
+    submitWithoutArgs: true,
+    currentValue: (ctx) => ctx.profileName,
     argOptions: (_args, ctx) => [
-      {
-        value: 'strict',
-        summary: '工作区内仅只读与只读插件自动放行，写入/命令/越界路径与插件写工具需审批',
-        current: ctx.permissionMode === 'strict',
-      },
-      {
-        value: 'default',
-        summary: '工作区内读写/命令及白名单插件自动放行，越界路径与外部写工具需审批',
-        current: (ctx.permissionMode ?? 'default') === 'default',
-      },
-      {
-        value: 'full',
-        summary: '全自动放行工作区内外普通操作与已授权 MCP/插件（保留安全硬防线）',
-        current: ctx.permissionMode === 'full',
-      },
+      ...(ctx.availableProfiles ?? []).map((profile) => ({
+        value: profile.name,
+        summary: profileSummary(profile),
+        current: profile.name === ctx.profileName,
+      })),
+      { value: 'default', summary: '恢复使用 Host 默认模型' },
     ],
   },
   {
     command: '/effort',
-    summary: 'Show or switch reasoning effort (or /effort worker <level>)',
+    summary: '切换思考强度 (/effort worker <level>)',
     takesArgs: true,
     currentValue: (ctx) => ctx.reasoningEffort ?? '(default)',
     argOptions: (args, ctx) => {
@@ -160,45 +116,9 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
       return [];
     },
   },
-  { command: '/usage', summary: 'Show session context, tokens, speed, and estimated cost', takesArgs: false },
-  { command: '/sandbox', summary: '查看隔离环境' },
-  { command: '/run', summary: '查看当前任务状态' },
-  { command: '/new', summary: 'Create and switch to a new session', takesArgs: true },
-  { command: '/session', summary: 'Show or switch current session', takesArgs: true },
-  { command: '/attach', summary: 'Follow Run progress (Ctrl+C detaches)', takesArgs: true },
-  {
-    command: '/resume',
-    summary: 'Pick a recent session to resume, or resume a sessionId/runId',
-    takesArgs: true,
-    submitWithoutArgs: true,
-  },
-  {
-    command: '/export',
-    summary: 'Export full session (main + workers) to JSONL',
-    takesArgs: true,
-  },
-  { command: '/cancel', summary: 'Cancel an active Run', takesArgs: true },
-  { command: '/approve', summary: 'Approve pending tool call and resume', takesArgs: true },
-  { command: '/deny', summary: 'Deny pending tool call', takesArgs: true },
-  { command: '/reconcile', summary: 'Reconcile an unknown tool outcome', takesArgs: true },
-  { command: '/compact', summary: 'Auto-compact context, or compact through a turn', takesArgs: true },
-  {
-    ...profileHint,
-    command: '/model',
-    summary: '选择模型和思考强度',
-    takesArgs: false,
-    submitWithoutArgs: true,
-  },
-  {
-    command: '/provider',
-    summary: '添加或更新 AI Provider',
-    takesArgs: false,
-    submitWithoutArgs: true,
-  },
-  profileHint,
   {
     command: '/mode',
-    summary: 'Show or switch Host Mode (restarts Host)',
+    summary: '切换 Host Mode（重启 Host）',
     takesArgs: true,
     currentValue: (ctx) =>
       ctx.activeMode
@@ -212,8 +132,64 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
       })),
   },
   {
+    command: '/permission',
+    summary: '设置工具审批模式 (strict|default|full)',
+    takesArgs: true,
+    currentValue: (ctx) => ctx.permissionMode ?? 'default',
+    argOptions: (_args, ctx) => [
+      {
+        value: 'strict',
+        summary: '工作区内仅只读与只读插件自动放行，写入/命令/越界路径与插件写工具需审批',
+        current: ctx.permissionMode === 'strict',
+      },
+      {
+        value: 'default',
+        summary: '工作区内读写/命令及白名单插件自动放行，越界路径与外部写工具需审批',
+        current: (ctx.permissionMode ?? 'default') === 'default',
+      },
+      {
+        value: 'full',
+        summary: '全自动放行工作区内外普通操作与已授权 MCP/插件（保留安全硬防线）',
+        current: ctx.permissionMode === 'full',
+      },
+    ],
+  },
+  { command: '/new', summary: '新建并切换到新会话', takesArgs: true },
+  {
+    command: '/resume',
+    summary: '恢复最近会话或指定 sessionId/runId',
+    takesArgs: true,
+    submitWithoutArgs: true,
+  },
+  { command: '/compact', summary: '压缩上下文', takesArgs: true },
+  { command: '/usage', summary: '查看上下文占用、Token、速率与花费', takesArgs: false },
+  {
+    command: '/team',
+    summary: '启动 Agent Team 或查看团队状态',
+    takesArgs: true,
+    argOptions: (args, ctx) => {
+      const last = args[args.length - 1];
+      if (last === '--preset') {
+        return (ctx.availableTeamPresets ?? []).map((preset) => ({
+          value: preset,
+          summary: '使用该团队预设',
+          appendSpace: true,
+        }));
+      }
+      if (last === '--concurrency' || last === '--max-members' || last === '--file') {
+        return [];
+      }
+      return [
+        { value: '--concurrency', summary: '最大并发卫星数 (1-16)', appendSpace: true },
+        { value: '--max-members', summary: '最大团队成员数 (1-15)', appendSpace: true },
+        { value: '--preset', summary: '使用预置团队模板', appendSpace: true },
+        { value: '--file', summary: '从 JSON 配置文件加载团队', appendSpace: true },
+      ];
+    },
+  },
+  {
     command: '/skill',
-    summary: 'Inspect or toggle auto-discovered and versioned Skills',
+    summary: '查看或开关 Skills',
     takesArgs: true,
     currentValue: (ctx) => {
       const discovered = ctx.discoveredSkills ?? [];
@@ -302,7 +278,7 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
   },
   {
     command: '/mcp',
-    summary: 'Inspect MCP servers and manage credentials or project trust',
+    summary: '管理 MCP 服务、凭据与项目信任',
     takesArgs: true,
     currentValue: (ctx) => {
       const servers = ctx.mcpServers ?? [];
@@ -335,9 +311,10 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
       return [];
     },
   },
+  { command: '/btw', summary: '旁白问答（不写入历史）', takesArgs: true },
   {
     command: '/config',
-    summary: 'Inspect or initialize ~/.saturn/ config',
+    summary: '查看或初始化 ~/.saturn/ 配置',
     takesArgs: true,
     currentValue: (ctx) => ctx.configSource ?? 'none',
     argOptions: () => [
@@ -346,19 +323,12 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
       { value: 'init', summary: '初始化 ~/.saturn/ 配置目录' },
     ],
   },
-  {
-    command: '/board',
-    summary: 'Show the active Mode plugin WebUI board URL',
-    takesArgs: false,
-    currentValue: (ctx) => ctx.boardUrl,
-  },
-  { command: '/pwd', summary: 'Print current workspace path', takesArgs: false },
-  { command: '/help', summary: 'Show slash command reference', takesArgs: false },
-  { command: '/shortcuts', summary: '查看全屏终端快捷键', takesArgs: false },
-  { command: '/clear', summary: 'Clear terminal screen and redraw banner', takesArgs: false },
-  { command: '/shutdown', summary: 'Shut down local Host', takesArgs: false },
-  { command: '/exit', summary: 'Exit Saturn CLI', takesArgs: false },
-  { command: '/quit', summary: 'Alias for /exit', takesArgs: false },
+  { command: '/export', summary: '导出完整会话为 JSONL', takesArgs: true },
+  { command: '/cancel', summary: '取消当前 Run', takesArgs: true },
+  { command: '/clear', summary: '清屏', takesArgs: false },
+  { command: '/update', summary: '检查并安装 Saturn 更新', takesArgs: false },
+  { command: '/help', summary: '命令与快捷键速查', takesArgs: false },
+  { command: '/exit', summary: '退出 Saturn', takesArgs: false },
 ];
 
 export const SLASH_COMMAND_NAMES = SLASH_COMMAND_HINTS.map((item) => item.command);
@@ -404,6 +374,7 @@ export interface ReplHooks {
   isRunActive?(): boolean;
   steer?(content: string): Promise<void>;
   showSideQuestion?(question: string, ask: (signal?: AbortSignal) => Promise<string>): void;
+  showInfoOverlay?(title: string, load: (signal?: AbortSignal) => Promise<string>, subtitle?: string): void;
   isPausedOrCheckpointedRun?(): boolean;
   prepareResume?(previewList: boolean): Promise<readonly SessionListItem[] | 'startup-failed' | undefined>;
   pickSession?(sessions: readonly SessionListItem[]): Promise<string | null>;
@@ -595,9 +566,57 @@ async function persistGlobalDefaults(
 
 const immediateSlash = /^\/(btw|steer)(?:\s+([\s\S]*))?$/i;
 
+function isReadOnlyImmediateSlash(trimmed: string): boolean {
+  if (!trimmed.startsWith('/')) return false;
+  let tokens: string[];
+  try {
+    tokens = tokenizeCommandLine(trimmed);
+  } catch {
+    return false;
+  }
+  const [rawCmd, sub, extra] = tokens;
+  if (!rawCmd) return false;
+  const cmd = rawCmd.toLowerCase();
+  if (cmd === '/usage' || cmd === '/help' || cmd === '/shortcuts' || cmd === '/sandbox' || cmd === '/board') {
+    return tokens.length === 1;
+  }
+  if (cmd === '/config') {
+    const action = (sub ?? 'show').toLowerCase();
+    return tokens.length <= 2 && (action === 'show' || action === 'check');
+  }
+  if (cmd === '/mcp') {
+    const action = (sub ?? 'list').toLowerCase();
+    if (action === 'list' || action === 'status') return tokens.length <= 2;
+    if (action === 'show' || action === 'get') return Boolean(extra) && tokens.length === 3;
+    return false;
+  }
+  if (cmd === '/skill') {
+    const action = (sub ?? 'list').toLowerCase();
+    if (action === 'list') return tokens.length <= 2;
+    if (action === 'show' || action === 'info') return Boolean(extra) && tokens.length === 3;
+    return false;
+  }
+  return false;
+}
+
 export function isImmediateSlashCommand(line: string): boolean {
   const trimmed = line.trim();
-  return immediateSlash.test(trimmed) || /^\/update(?:\s|$)/i.test(trimmed);
+  return (
+    immediateSlash.test(trimmed) || /^\/update(?:\s|$)/i.test(trimmed) || isReadOnlyImmediateSlash(trimmed)
+  );
+}
+
+async function presentReadOnly(
+  hooks: ReplHooks,
+  title: string,
+  load: (signal?: AbortSignal) => Promise<string>,
+): Promise<'continue'> {
+  if (hooks.showInfoOverlay) {
+    hooks.showInfoOverlay(title, load);
+    return 'continue';
+  }
+  hooks.writeLine(await load());
+  return 'continue';
 }
 
 export async function handleSlashCommand(
@@ -678,12 +697,10 @@ export async function handleSlashCommand(
       return 'exit';
 
     case '/help':
-      hooks.writeLine(renderReplHelp());
-      return 'continue';
+      return presentReadOnly(hooks, '命令与快捷键', async () => renderReplHelp());
 
     case '/shortcuts':
-      hooks.writeLine(renderShortcutHelp());
-      return 'continue';
+      return presentReadOnly(hooks, '快捷键', async () => renderShortcutHelp());
 
     case '/clear':
       if (hooks.clearScreen) {
@@ -692,10 +709,6 @@ export async function handleSlashCommand(
         hooks.write('\x1b[2J\x1b[H');
         if (hooks.renderBanner) hooks.write(hooks.renderBanner());
       }
-      return 'continue';
-
-    case '/pwd':
-      hooks.writeLine(state.workdir);
       return 'continue';
 
     case '/board': {
@@ -941,13 +954,13 @@ export async function handleSlashCommand(
     }
 
     case '/usage': {
-      const host = await hooks.ensureConnected();
-      const status = host?.status ?? state.host?.status;
-      const activeProfile = resolveActiveProfileStatus(state, status);
-      if (!state.sessionId) {
-        const emptyBucket = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0 };
-        hooks.writeLine(
-          renderUsageCard({
+      return presentReadOnly(hooks, '用量统计', async (signal) => {
+        const host = state.host ?? (await hooks.ensureConnected());
+        const status = host?.status ?? state.host?.status;
+        const activeProfile = resolveActiveProfileStatus(state, status);
+        if (!state.sessionId) {
+          const emptyBucket = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0 };
+          return renderUsageCard({
             ...((activeProfile?.modelId ?? status?.modelId)
               ? { modelId: activeProfile?.modelId ?? status?.modelId }
               : {}),
@@ -959,18 +972,19 @@ export async function handleSlashCommand(
             main: emptyBucket,
             subagent: emptyBucket,
             total: emptyBucket,
-          }),
+          });
+        }
+        const usage = await sendHostCommand(
+          state.workdir,
+          {
+            type: 'session.usage',
+            sessionId: state.sessionId,
+          },
+          signal ? { signal } : undefined,
         );
-        return 'continue';
-      }
-      const usage = await sendHostCommand(state.workdir, {
-        type: 'session.usage',
-        sessionId: state.sessionId,
-      });
-      const resolvedModelId =
-        usage.modelId ?? usage.model?.modelId ?? activeProfile?.modelId ?? status?.modelId;
-      hooks.writeLine(
-        renderUsageCard({
+        const resolvedModelId =
+          usage.modelId ?? usage.model?.modelId ?? activeProfile?.modelId ?? status?.modelId;
+        return renderUsageCard({
           ...usage,
           ...(resolvedModelId ? { modelId: resolvedModelId } : {}),
           ...(usage.contextWindow !== undefined
@@ -982,9 +996,8 @@ export async function handleSlashCommand(
           ...(!usage.pricing && activeProfile?.pricingSource
             ? { pricingSource: activeProfile.pricingSource }
             : {}),
-        }),
-      );
-      return 'continue';
+        });
+      });
     }
 
     case '/new': {
@@ -1248,8 +1261,7 @@ export async function handleSlashCommand(
       return 'continue';
     }
 
-    case '/model':
-    case '/profile': {
+    case '/model': {
       if (args.length > 1) throw new UsageError(`Usage: ${cmd} [profile]`);
       let target = args[0];
       let effort: string | null | undefined;
@@ -1259,7 +1271,7 @@ export async function handleSlashCommand(
         const status = host?.status;
         const active = resolveActiveProfileStatus(state, status);
         const profiles = status?.profiles ?? [];
-        if (!hooks.promptChoice || cmd === '/profile') {
+        if (!hooks.promptChoice) {
           hooks.writeLine(`Active profile: ${active?.name ?? state.profile ?? '(host default)'}`);
           if (profiles.length)
             hooks.writeLine(
@@ -1329,7 +1341,7 @@ export async function handleSlashCommand(
               : profileDefault) ?? undefined;
           effort = await hooks.promptChoice({
             title: '选择思考强度',
-            subtitle: `${profile.name} · Esc 使用模型默认值`,
+            subtitle: profile.name,
             options: [...levels, 'off'].map((level) => ({
               id: level,
               label: level,
@@ -1502,8 +1514,7 @@ export async function handleSlashCommand(
         if (state.skillRefs.length) {
           lines.push(`Pinned versioned skills: ${state.skillRefs.join(', ')}`);
         }
-        hooks.writeLine(lines.join('\n'));
-        return 'continue';
+        return presentReadOnly(hooks, 'Skills', async () => lines.join('\n'));
       }
 
       if (action === 'show' || action === 'info') {
@@ -1519,8 +1530,7 @@ export async function handleSlashCommand(
           ...(found.compatibility ? [`Compatibility: ${found.compatibility}`] : []),
           `Resources (${found.resources.length}): ${found.resources.length ? found.resources.join(', ') : '(none)'}`,
         ];
-        hooks.writeLine(lines.join('\n'));
-        return 'continue';
+        return presentReadOnly(hooks, `Skill · ${found.name}`, async () => lines.join('\n'));
       }
 
       if (action === 'toggle' || action === 'enable' || action === 'disable') {
@@ -1643,22 +1653,23 @@ export async function handleSlashCommand(
         if (!target) throw new Error('Usage: /mcp show <name>');
         const srv = info.servers.find((item) => item.id === target);
         if (!srv) throw new Error(`MCP server "${target}" not found.`);
-        hooks.writeLine(
-          [
-            `MCP ${srv.id} [${srv.scope}] (${srv.config.transport})`,
-            `  status: ${srv.status}${srv.status === 'ready' && srv.toolCount !== undefined ? ` (${srv.toolCount} tools)` : ''}`,
-            `  source: ${srv.source}`,
-            `  config: ${JSON.stringify(srv.config)}`,
-            ...(srv.error ? [`  error:  ${srv.error}`] : []),
-          ].join('\n'),
-        );
-        return 'continue';
+        const text = [
+          `MCP ${srv.id} [${srv.scope}] (${srv.config.transport})`,
+          `  status: ${srv.status}${srv.status === 'ready' && srv.toolCount !== undefined ? ` (${srv.toolCount} tools)` : ''}`,
+          `  source: ${srv.source}`,
+          `  config: ${JSON.stringify(srv.config)}`,
+          ...(srv.error ? [`  error:  ${srv.error}`] : []),
+        ].join('\n');
+        return presentReadOnly(hooks, `MCP · ${srv.id}`, async () => text);
       }
 
       if (action === 'list' || action === 'status') {
         if (!info.servers.length && !info.mcpJsonError) {
-          hooks.writeLine('MCP servers: (none configured). Use `saturn mcp add` or add `.mcp.json`.');
-          return 'continue';
+          return presentReadOnly(
+            hooks,
+            'MCP',
+            async () => 'MCP servers: (none configured). Use `saturn mcp add` or add `.mcp.json`.',
+          );
         }
         const lines = ['MCP servers:'];
         let hasPendingTrust = false;
@@ -1672,8 +1683,7 @@ export async function handleSlashCommand(
         if (hasPendingTrust) {
           lines.push('提示: 检测到未信任工作区的 .mcp.json 服务，输入 `/mcp trust` 可信任并启用它们。');
         }
-        hooks.writeLine(lines.join('\n'));
-        return 'continue';
+        return presentReadOnly(hooks, 'MCP', async () => lines.join('\n'));
       }
 
       throw new Error('Usage: /mcp [list|status|trust|untrust|show <name>|auth <name> [--header NAME]]');
@@ -1695,17 +1705,22 @@ export async function handleSlashCommand(
         return 'continue';
       }
       if (sub === 'show' || sub === 'check') {
-        const inspection = await inspectUserConfig(state.workdir);
-        let status: HostStatusSnapshot | undefined;
-        try {
-          status = await sendHostCommand(state.workdir, { type: 'host.status' });
-        } catch {
-          // Host may be stopped; still show file existence inspection.
-        }
-        hooks.writeLine(
-          sub === 'check' ? renderConfigCheck(inspection, status) : renderConfigSummary(inspection, status),
-        );
-        return 'continue';
+        return presentReadOnly(hooks, sub === 'check' ? '配置检查' : '当前配置', async (signal) => {
+          const inspection = await inspectUserConfig(state.workdir);
+          let status: HostStatusSnapshot | undefined;
+          try {
+            status = await sendHostCommand(
+              state.workdir,
+              { type: 'host.status' },
+              signal ? { signal } : undefined,
+            );
+          } catch {
+            // Host may be stopped; still show file existence inspection.
+          }
+          return sub === 'check'
+            ? renderConfigCheck(inspection, status)
+            : renderConfigSummary(inspection, status);
+        });
       }
       throw new Error('Usage: /config [show|check|init] [--force]');
     }

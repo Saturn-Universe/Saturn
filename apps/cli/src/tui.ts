@@ -110,11 +110,7 @@ function isTerminalSatelliteStatus(status: string): boolean {
   return TERMINAL_SATELLITE_STATUSES.has(status);
 }
 
-function formatSatelliteHeader(
-  visibleCount: number,
-  satellites: readonly OrbitalSatellite[],
-  sidebarFocused: boolean,
-): string {
+function formatSatelliteHeader(visibleCount: number, satellites: readonly OrbitalSatellite[]): string {
   let doneWorkers = 0;
   let failedWorkers = 0;
   for (const sat of satellites) {
@@ -130,8 +126,7 @@ function formatSatelliteHeader(
         : failedWorkers > 0
           ? ` · ${failedWorkers} failed`
           : '';
-  const base = `SATELLITES (${visibleCount}${suffix})`;
-  return sidebarFocused ? `${base} [↑↓ Enter]` : base;
+  return `SATELLITES (${visibleCount}${suffix})`;
 }
 
 function satelliteTree(satellites: readonly OrbitalSatellite[]) {
@@ -268,7 +263,9 @@ interface ChoicePicker extends ChoicePrompt {
 }
 
 interface SideQuestion {
-  readonly question: string;
+  readonly title: string;
+  readonly question?: string | undefined;
+  readonly loadingLabel?: string | undefined;
   readonly result?: string;
   readonly scroll: number;
 }
@@ -354,6 +351,7 @@ export interface OrbitalTui {
   onImmediateSubmission(fn: (value: string) => void): void;
   onSteer(fn: (text: string) => Promise<boolean>): void;
   showSideQuestion(question: string, ask: (signal: AbortSignal) => Promise<string>): void;
+  showInfoOverlay(title: string, load: (signal: AbortSignal) => Promise<string>, subtitle?: string): void;
   closeSideQuestion(): void;
   onNavigation?(fn: (value: string) => boolean): void;
   onSelectSatellite?(fn: (memberId: string) => void): void;
@@ -399,47 +397,70 @@ function renderDockMetadata(model: OrbitalViewModel, cols: number, p: Painter): 
     return `${filled ? paint('▓'.repeat(filled)) : ''}${filled < cells ? p.dim('░'.repeat(cells - filled)) : ''}`;
   }
 
-  function segments(ctxCells: number, cacheCells: number, showTokens: boolean) {
+  function telemetryString(ctxCells: number, showTokens: boolean, includeCache = true): string {
     const ctx = ctxPct === undefined ? p.dim('--') : ctxColor(`${ctxPct}%`);
-    const speed = tpsVal === undefined ? p.dim('--') : p.gold(String(tpsVal));
-    const cache = cachePct === undefined ? p.dim('--') : cacheColor(`${cachePct}%`);
-    if (ctxCells === 0) {
-      return [
-        `CTX ${ctx}`,
-        tpsVal === undefined ? `TPS ${speed}` : `TPS ${speed}${p.dim('t/s')}`,
-        `CACHE ${cache}`,
-      ];
-    }
-    const pill = (value: string) => `${p.dim('[')}${value}${p.dim(']')}`;
     const detail = showTokens && context ? ` ${p.dim(context.tokens)}` : '';
-    const tpsText = tpsVal === undefined ? speed : `${speed} ${p.dim('t/s')}`;
-    return [
-      pill(`CTX ${bar(ctxCells, ctxPct ?? 0, ctxColor)} ${ctx}${detail}`),
-      pill(`TPS ${tpsText}`),
-      pill(`CACHE ${bar(cacheCells, cachePct ?? 0, cacheColor)} ${cache}`),
-    ];
+    const ctxPart =
+      ctxCells > 0 ? `CTX ${bar(ctxCells, ctxPct ?? 0, ctxColor)} ${ctx}${detail}` : `CTX ${ctx}`;
+    const speed = tpsVal === undefined ? p.dim('--') : p.gold(String(tpsVal));
+    const tpsPart = tpsVal === undefined ? `TPS ${speed}` : `${speed} ${p.dim('t/s')}`;
+    const cache = cachePct === undefined ? p.dim('--') : cacheColor(`${cachePct}%`);
+    const cachePart = `CACHE ${cache}`;
+    return includeCache
+      ? `${ctxPart} ${p.dim('·')} ${tpsPart} ${p.dim('·')} ${cachePart}`
+      : `${ctxPart} ${p.dim('·')} ${tpsPart}`;
+  }
+
+  const rawModel = terminalText(model.modelId || model.profileLabel)
+    .replace(/\s+/g, ' ')
+    .trim();
+  const hasModel = Boolean(rawModel && rawModel !== '—');
+  const effort =
+    model.modelId && model.reasoningEffort
+      ? ` · ${terminalText(model.reasoningEffort).replace(/\s+/g, ' ').trim()}`
+      : '';
+  const modelPlain = hasModel ? `${rawModel}${effort}` : '';
+  const leftLabel = hasModel
+    ? model.credReady
+      ? modelPlain
+      : `⚠ ${modelPlain}`
+    : !model.credReady
+      ? '⚠ 未配置 Provider · /provider'
+      : '';
+  const styleLeft = (text: string) => (!text ? '' : model.credReady ? p.whiteBold(text) : p.yellow(text));
+
+  const candidates = [
+    telemetryString(8, true, true),
+    telemetryString(8, false, true),
+    telemetryString(5, false, true),
+    telemetryString(0, false, true),
+    telemetryString(0, false, false),
+  ];
+
+  if (leftLabel) {
+    const leftW = stringDisplayWidth(leftLabel);
+    for (const right of candidates) {
+      const rightW = stringDisplayWidth(right);
+      if (leftW + 2 + rightW <= cols) {
+        const gap = cols - leftW - rightW;
+        return [fitCell(`${styleLeft(leftLabel)}${' '.repeat(gap)}${right}`, cols)];
+      }
+    }
+    const right = candidates[2]!;
+    const rightW = stringDisplayWidth(right);
+    if (cols - rightW - 2 >= 12) {
+      const fittedLeft = truncateMiddle(leftLabel, cols - rightW - 2);
+      const gap = cols - stringDisplayWidth(fittedLeft) - rightW;
+      return [fitCell(`${styleLeft(fittedLeft)}${' '.repeat(gap)}${right}`, cols)];
+    }
   }
 
   const warnPrefix = model.credReady ? '' : `${p.yellow('⚠')} `;
-  const budget = Math.max(4, cols - (model.credReady ? 0 : 2));
-  const compact = segments(0, 0, false);
-  let text = compact.join(' ');
-  for (const [ctxCells, cacheCells, showTokens] of [
-    [8, 6, true],
-    [8, 6, false],
-    [5, 4, false],
-  ] as const) {
-    const candidate = segments(ctxCells, cacheCells, showTokens).join(' ');
-    if (stringDisplayWidth(candidate) <= budget) {
-      text = candidate;
-      break;
-    }
+  const fallbackBudget = Math.max(4, cols - (model.credReady ? 0 : 2));
+  for (const right of candidates) {
+    if (stringDisplayWidth(right) <= fallbackBudget) return [fitCell(`${warnPrefix}${right}`, cols)];
   }
-  while (compact.length > 1 && stringDisplayWidth(text) > budget) {
-    compact.pop();
-    text = compact.join(' ');
-  }
-  return [fitCell(`${warnPrefix}${text}`, cols)];
+  return [fitCell(`${warnPrefix}${truncateDisplay(candidates.at(-1)!, fallbackBudget)}`, cols)];
 }
 
 function formatCoordinatorIdleLabel(activeWorkers: number): string {
@@ -518,12 +539,11 @@ function renderActivityLine(model: OrbitalViewModel, cols: number, p: Painter): 
 
   const leftRaw = ` ${spinnerColor(spinner)} ${shimmerLabel}`;
   const leftW = stringDisplayWidth(leftRaw);
-  const elapsedPrefix = live && runElapsed ? `${runElapsed} · ` : '';
-  const rightCandidates = [`${elapsedPrefix}Esc 中断 · Ctrl+C 分离`, `${elapsedPrefix}Esc 中断`, 'Esc 中断'];
+  const rightPlain = live && runElapsed ? runElapsed : undefined;
 
-  for (const rightPlain of rightCandidates) {
+  if (rightPlain) {
     const rightW = stringDisplayWidth(rightPlain);
-    if (leftW + rightW + 1 <= cols) {
+    if (leftW + rightW + 2 <= cols) {
       const gap = cols - leftW - rightW;
       return fitCell(`${leftRaw}${' '.repeat(gap)}${p.dim(rightPlain)}`, cols);
     }
@@ -665,6 +685,16 @@ function satelliteStatus(
   }
 }
 
+function splitWorkspacePath(workdir: string): { readonly name: string; readonly parent?: string } {
+  const cleaned = workdir.replace(/[\\/]+$/, '');
+  if (!cleaned) return { name: workdir || '.' };
+  const idx = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
+  if (idx < 0) return { name: cleaned };
+  const name = cleaned.slice(idx + 1);
+  const parent = cleaned.slice(0, idx) || cleaned.slice(0, 1);
+  return name ? { name, parent } : { name: cleaned };
+}
+
 function renderSidebarLines(
   model: OrbitalViewModel,
   tree: ReturnType<typeof satelliteTree>,
@@ -684,27 +714,16 @@ function renderSidebarLines(
 
   lines.push(` ${p.gold('SESSION')}`);
   const workdir = terminalText(model.workdir).replace(/\s+/g, ' ').trim();
-  const workdirText = truncateDisplayPath(workdir, Math.max(4, width - 12));
-  lines.push(`  ${p.dim('工作目录')} ${p.cyan(workdirText)}`);
-  const modelId = terminalText(model.modelId || model.profileLabel).replace(/\s+/g, ' ');
-  const effort =
-    model.modelId && model.reasoningEffort
-      ? ` (${terminalText(model.reasoningEffort).replace(/\s+/g, ' ')})`
-      : '';
-  const modelBudget = Math.max(4, width - 12);
-  const effortWidth = stringDisplayWidth(effort);
-  const fittedModel =
-    effort && modelBudget >= effortWidth + 4
-      ? truncateMiddle(modelId, modelBudget - effortWidth) + effort
-      : truncateMiddle(modelId + effort, modelBudget);
-  const styledModel = model.credReady ? p.whiteBold(fittedModel) : p.yellow(fittedModel);
-  lines.push(`  ${p.dim('当前模型')} ${styledModel}`);
+  const ws = splitWorkspacePath(workdir);
+  lines.push(`  ${p.cyan(truncateDisplay(ws.name, Math.max(4, width - 3)))}`);
+  if (ws.parent) {
+    lines.push(`  ${p.dim(truncateDisplayPath(ws.parent, Math.max(4, width - 3)))}`);
+  }
   const turn = model.mainTurn;
-  const activeTurn = turn?.status === 'running' || turn?.status === 'paused';
   const paused =
     turn?.status === 'paused' ? (model.pauseReason === 'approval' ? '（待审批）' : '（已暂停）') : '';
-  lines.push(`  ${p.dim(turn && !activeTurn ? '最近轮次' : '当前轮次')} ${turn?.ordinal ?? '—'}${paused}`);
-  lines.push(`  ${p.dim('累计步数')} ${model.stepCount ?? (model.sessionId ? '—' : 0)}`);
+  const steps = model.stepCount ?? (model.sessionId ? '—' : 0);
+  lines.push(`  ${p.dim('轮次')} ${turn?.ordinal ?? '—'}${paused}  ${p.dim('步数')} ${steps}`);
   if (model.sandbox && model.sandbox.backend !== 'host') {
     const sb = model.sandbox;
     const stateLabel = sb.fallbackActive
@@ -712,7 +731,7 @@ function renderSidebarLines(
       : sb.state === 'ready'
         ? p.green(`${sb.backend} · ${sb.activeContainers} container${sb.activeContainers === 1 ? '' : 's'}`)
         : p.red(`${sb.backend} (${sb.state})`);
-    lines.push(`  ${p.dim('沙箱状态')} ${stateLabel}`);
+    lines.push(`  ${p.dim('Sandbox')} ${stateLabel}`);
   }
   if (model.boardUrl && !model.collaboration) {
     lines.push(`  ${p.dim('Board:')} ${p.cyan(terminalText(model.boardUrl))}`);
@@ -790,7 +809,7 @@ function renderSidebarLines(
 
   if (lines.length < height) {
     const sidebarFocused = model.focusArea === 'sidebar' && sats.length > 0 && lines.length + 1 < height;
-    const satHeader = formatSatelliteHeader(sats.length, model.satellites, sidebarFocused);
+    const satHeader = formatSatelliteHeader(sats.length, model.satellites);
     lines.push(` ${sidebarFocused ? p.brightCyan(truncateDisplay(satHeader, inner)) : p.gold(satHeader)}`);
     const now = model.nowMs ?? Date.now();
     const frame = Math.max(0, Math.floor(model.spinnerFrame ?? 0));
@@ -891,10 +910,7 @@ function renderPaletteOverlay(
       : `─ ${palette.command} `;
     const topBorder = choiceHeader(rawHeader, boxWidth, selectedIndex, count, p);
 
-    const footerText = '── ↑↓ 选择  Tab 补全  Enter 执行  Esc 收起 ';
-    const footerTrunc = truncateDisplay(footerText, Math.max(0, boxWidth - 2));
-    const botFill = Math.max(0, boxWidth - 2 - stringDisplayWidth(footerTrunc));
-    const botBorder = p.cyan(`╰${footerTrunc}${'─'.repeat(botFill)}╯`);
+    const botBorder = p.cyan(`╰${'─'.repeat(Math.max(0, boxWidth - 2))}╯`);
 
     const rows: string[] = [topBorder];
     const options = palette.options.slice(start, start + visibleCount);
@@ -930,10 +946,7 @@ function renderPaletteOverlay(
   const items = palette.items.slice(start, start + visibleCount);
   const topBorder = choiceHeader(`─ Commands (${palette.token}) `, boxWidth, selectedIndex, count, p);
 
-  const footerText = '── ↑↓ 选择  Tab 补全  Esc 收起 ';
-  const footerTrunc = truncateDisplay(footerText, Math.max(0, boxWidth - 2));
-  const botFill = Math.max(0, boxWidth - 2 - stringDisplayWidth(footerTrunc));
-  const botBorder = p.cyan(`╰${footerTrunc}${'─'.repeat(botFill)}╯`);
+  const botBorder = p.cyan(`╰${'─'.repeat(Math.max(0, boxWidth - 2))}╯`);
 
   const rows: string[] = [topBorder];
   if (!items.length) {
@@ -1004,10 +1017,7 @@ function renderChoiceOverlay(picker: ChoicePicker, leftWidth: number, p: Painter
     rows.push(row(right ? fitCell(left, innerWidth - rightWidth) + right : left));
     targets.push({ id: option.id, row: rows.length, colEnd: boxWidth });
   }
-  const footerText = '── ↑↓ 选择  Enter 确认  Esc 取消 ';
-  const footerTrunc = truncateDisplay(footerText, Math.max(0, boxWidth - 2));
-  const botFill = Math.max(0, boxWidth - 2 - stringDisplayWidth(footerTrunc));
-  const botBorder = p.cyan(`╰${footerTrunc}${'─'.repeat(botFill)}╯`);
+  const botBorder = p.cyan(`╰${'─'.repeat(Math.max(0, boxWidth - 2))}╯`);
 
   rows.push(botBorder);
   return { lines: rows, targets };
@@ -1021,11 +1031,10 @@ function renderSecretOverlay(
   const width = Math.min(82, cols);
   const inner = width - 4;
   const mask = '•'.repeat(Math.min(prompt.maskLength, inner - 2));
-  const footer = truncateDisplay('── Enter 提交  Esc 取消 ', width - 2);
   return [
     choiceHeader(`─ ${terminalText(prompt.label).trim()} `, width, 0, 0, p),
     `${p.cyan('│')} ${fitCell('› ' + mask, inner)} ${p.cyan('│')}`,
-    p.cyan(`╰${footer}${'─'.repeat(width - 2 - stringDisplayWidth(footer))}╯`),
+    p.cyan(`╰${'─'.repeat(Math.max(0, width - 2))}╯`),
   ];
 }
 
@@ -1040,25 +1049,36 @@ function renderSideQuestionOverlay(
   const inner = width - 4;
   const border = (left: string, title: string, right: string) => {
     const label = truncateDisplay(title, width - 2);
-    return p.cyan(left + label + '─'.repeat(width - 2 - stringDisplayWidth(label)) + right);
+    return p.cyan(left + label + '─'.repeat(Math.max(0, width - 2 - stringDisplayWidth(label))) + right);
   };
   const visibleCount = Math.max(1, maxRows - 2);
-  const prompt = wrapTextByWidth(terminalText(question.question), inner).map((line) => p.dim(line));
+  const prompt = question.question
+    ? wrapTextByWidth(terminalText(question.question), inner).map((line) => p.dim(line))
+    : [];
   const content =
     question.result === undefined
       ? [
           ...prompt.slice(0, Math.max(0, visibleCount - 1)),
-          p.cyan(`${THINKING_SPINNER[frame % THINKING_SPINNER.length]} 正在回答…`),
+          p.cyan(
+            `${THINKING_SPINNER[frame % THINKING_SPINNER.length]} ${question.loadingLabel ?? '正在加载…'}`,
+          ),
         ]
       : [...prompt, ...wrapTextByWidth(terminalText(question.result), inner)];
   const maxScroll = Math.max(0, content.length - visibleCount);
   const start = Math.min(question.scroll, maxScroll);
+  const scrollIndicator = maxScroll > 0 ? ` ${start > 0 ? '▲' : ''}${start < maxScroll ? '▼' : ''} ` : '';
+  const topTitle = `─ ${terminalText(question.title)} `;
+  const topTitleTrunc = truncateDisplay(
+    topTitle,
+    Math.max(0, width - 2 - stringDisplayWidth(scrollIndicator)),
+  );
+  const topFill = Math.max(0, width - 2 - stringDisplayWidth(topTitleTrunc + scrollIndicator));
   const lines = [
-    border('╭', '─ BTW · Side Question（不写入历史） ', '╮'),
+    p.cyan(`╭${topTitleTrunc}${'─'.repeat(topFill)}${scrollIndicator}╮`),
     ...content
       .slice(start, start + visibleCount)
       .map((line) => p.cyan('│') + ' ' + fitCell(line, inner) + ' ' + p.cyan('│')),
-    border('╰', maxScroll ? '─ Esc / Enter 关闭 · ↑↓ ' : '─ Esc / Enter 关闭 ', '╯'),
+    border('╰', '', '╯'),
   ];
   return { lines: lines.slice(0, maxRows), maxScroll };
 }
@@ -1794,7 +1814,7 @@ function renderInputDock(
   if ((model.activeRun || model.thinking) && model.queuedPrompt) {
     const { text, count } = model.queuedPrompt;
     const prefix = `↳ Queued (${count}): "`;
-    const suffix = `"${count > 1 ? ` (+${count - 1})` : ''} · 再按 Enter 插队发送`;
+    const suffix = `"${count > 1 ? ` (+${count - 1})` : ''} · Enter 插队`;
     const budget = Math.max(0, cols - stringDisplayWidth(prefix + suffix));
     const plain = terminalText(text).replace(/\s+/g, ' ').trim();
     const summary =
@@ -2610,6 +2630,37 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     renderNow();
   }
 
+  function showInfoOverlayImpl(
+    title: string,
+    load: (signal: AbortSignal) => Promise<string>,
+    subtitle?: string,
+    loadingLabel?: string,
+  ) {
+    sideRequest?.abort();
+    clearDragScroll();
+    selection = undefined;
+    const request = new AbortController();
+    sideRequest = request;
+    sideQuestion = {
+      title,
+      ...(subtitle ? { question: subtitle } : {}),
+      ...(loadingLabel ? { loadingLabel } : {}),
+      scroll: 0,
+    };
+    syncSpinner();
+    renderNow();
+    void load(request.signal).then(
+      (answer) => finish(answer),
+      (error: unknown) => finish(error instanceof Error ? error.message : String(error)),
+    );
+    function finish(result: string) {
+      if (sideRequest !== request || !sideQuestion) return;
+      sideQuestion = { ...sideQuestion, result };
+      syncSpinner();
+      renderNow();
+    }
+  }
+
   function steerSubmission() {
     if (!steerHandler) return;
     const draft = buffer;
@@ -2791,10 +2842,11 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         closeSideQuestion();
         return;
       }
-      if (key.name === 'up' || key.name === 'down') {
+      if (key.name === 'up' || key.name === 'down' || key.name === 'pageup' || key.name === 'pagedown') {
+        const delta = key.name === 'up' ? -1 : key.name === 'down' ? 1 : key.name === 'pageup' ? -6 : 6;
         const scroll = Math.max(
           0,
-          Math.min(lastFrame?.sideQuestionMaxScroll ?? 0, sideQuestion.scroll + (key.name === 'up' ? -1 : 1)),
+          Math.min(lastFrame?.sideQuestionMaxScroll ?? 0, sideQuestion.scroll + delta),
         );
         sideQuestion = { ...sideQuestion, scroll };
         renderNow();
@@ -3425,24 +3477,11 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     },
 
     showSideQuestion(question, ask) {
-      sideRequest?.abort();
-      clearDragScroll();
-      selection = undefined;
-      const request = new AbortController();
-      sideRequest = request;
-      sideQuestion = { question, scroll: 0 };
-      syncSpinner();
-      renderNow();
-      void ask(request.signal).then(
-        (answer) => finish(answer),
-        (error: unknown) => finish(error instanceof Error ? error.message : String(error)),
-      );
-      function finish(result: string) {
-        if (sideRequest !== request || !sideQuestion) return;
-        sideQuestion = { ...sideQuestion, result };
-        syncSpinner();
-        renderNow();
-      }
+      showInfoOverlayImpl('BTW · Side Question（不写入历史）', ask, question, '正在回答…');
+    },
+
+    showInfoOverlay(title, load, subtitle) {
+      showInfoOverlayImpl(title, load, subtitle, '正在加载…');
     },
 
     closeSideQuestion,
