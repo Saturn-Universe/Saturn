@@ -136,7 +136,9 @@ export function buildEnvironmentContext(env: HostEnvironmentInfo): string {
               ? ['internal container network only (network=internal, no external internet)']
               : env.sandbox.network === 'proxy'
                 ? ['outbound network via configured proxy (network=proxy)']
-                : [];
+                : env.sandbox.network === 'strict_proxy'
+                  ? ['isolated workload network with allowlisted outbound proxy (network=strict_proxy)']
+                  : [];
       const boundaryParts = [
         'unprivileged user with no privileged Linux capabilities (CapEff=0, no CAP_SYS_CHROOT, no unshare, no-new-privileges)',
         ...networkBoundary,

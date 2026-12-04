@@ -67,6 +67,7 @@ export {
   validateTargetName,
   validateTargetSeedFilePath,
 } from './container-sandbox.js';
+export { egressDestinations } from './container-egress.js';
 export type {
   ContainerBackendKind,
   ContainerCaptureResult,

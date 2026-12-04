@@ -48,7 +48,14 @@ export function adaptSaturnPlugin<Config>(
 
   return {
     name: `saturn-plugin:${id}`,
-    inject: ['saturnPluginHost', 'saturnTools', 'saturnModel', 'saturnContext', 'saturnHooks'],
+    inject: [
+      'saturnPluginHost',
+      'saturnTools',
+      'saturnModel',
+      'saturnContext',
+      'saturnHooks',
+      'saturnSandbox',
+    ],
     async apply(ctx: Context, hostStartupSignal?: AbortSignal) {
       const standaloneStartup = new AbortController();
       const startupSignal = hostStartupSignal ?? standaloneStartup.signal;
@@ -248,6 +255,15 @@ export function adaptSaturnPlugin<Config>(
               jobs.add(definition.id);
               return job;
             },
+          });
+        }
+        const sandbox = ctx.saturnSandbox;
+        if (sandbox) {
+          Object.defineProperty(registrar, 'registerSandboxConfigProvider', {
+            value: ((provider) => {
+              requireSetup();
+              return track(sandbox.registerConfigProvider(id, version, provider), () => {});
+            }) satisfies NonNullable<SaturnPluginRegistrarV1['registerSandboxConfigProvider']>,
           });
         }
         if (saturnPluginHost.resolveSessionPaths) {

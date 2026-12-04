@@ -160,7 +160,7 @@ export interface ModePluginBinding {
 
 export type SandboxBackendKind = 'host' | 'docker' | 'gvisor' | 'sysbox';
 export type SandboxScopeKind = 'none' | 'per_run_and_worker';
-export type SandboxNetworkMode = 'none' | 'internal' | 'proxy' | 'bridge';
+export type SandboxNetworkMode = 'none' | 'internal' | 'proxy' | 'strict_proxy' | 'bridge';
 export type SandboxFallbackPolicy = 'fail_closed' | 'allow_host_fallback';
 export type SandboxRetentionMode = 'always' | 'on_success' | 'ttl';
 export type WorkerSandboxProfile = 'default' | 'readonly' | 'build';
@@ -168,6 +168,13 @@ export type WorkerSandboxProfile = 'default' | 'readonly' | 'build';
 export interface SandboxReadonlyMount {
   readonly hostPath: string;
   readonly containerPath: string;
+}
+
+export interface SandboxLaunchConfig {
+  readonly proxyUrl?: string;
+  readonly env?: Readonly<Record<string, string>>;
+  readonly readonlyMounts?: readonly SandboxReadonlyMount[];
+  readonly extraHosts?: Readonly<Record<string, string>>;
 }
 
 export interface SandboxResourceLimits {
@@ -184,15 +191,17 @@ export interface SandboxRetentionPolicy {
   readonly ttlHours?: number;
 }
 
-export interface SandboxConfig {
+export interface SandboxConfig extends SandboxLaunchConfig {
   readonly backend: SandboxBackendKind;
   readonly scope: SandboxScopeKind;
   readonly image?: string;
   readonly network?: SandboxNetworkMode;
   readonly networkName?: string;
-  readonly proxyUrl?: string;
+  readonly strictProxy?: {
+    readonly image?: string;
+    readonly allowedDestinations: readonly string[];
+  };
   readonly capAdd?: readonly string[];
-  readonly readonlyMounts?: readonly SandboxReadonlyMount[];
   readonly kvm?: boolean;
   readonly tmpfsSizeMb?: number;
   readonly resources?: SandboxResourceLimits;
