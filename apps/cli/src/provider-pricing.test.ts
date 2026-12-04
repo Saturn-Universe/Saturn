@@ -1,4 +1,5 @@
 import { expect, it, vi } from 'vitest';
+import { saturnUserAgent } from './version.js';
 import { enrichPrices } from './provider-pricing.js';
 
 it('matches by provider and exact model without changing discovery order', async () => {
@@ -17,6 +18,7 @@ it('matches by provider and exact model without changing discovery order', async
     { id: 'a' },
   ]);
   expect(request).toHaveBeenCalledExactlyOnceWith('https://models.dev/api.json', {
+    headers: { 'User-Agent': saturnUserAgent },
     signal: expect.any(AbortSignal),
     redirect: 'error',
   });

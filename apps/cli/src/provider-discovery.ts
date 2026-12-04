@@ -6,6 +6,7 @@ import {
   type ModelPricing,
   type ProviderProtocol,
 } from '@saturn-universe/protocol';
+import { saturnUserAgent } from './version.js';
 
 export interface DiscoveredModel {
   readonly id: string;
@@ -274,7 +275,11 @@ export async function probeProviderEndpoint(
   if (preset?.openCodeModelsUrl) {
     try {
       const response = await request(preset?.openCodeModelsUrl, {
-        headers: { Authorization: 'Bearer ' + apiKey, ...openCodeClientHeaders },
+        headers: {
+          Authorization: 'Bearer ' + apiKey,
+          'User-Agent': saturnUserAgent,
+          ...openCodeClientHeaders,
+        },
         signal,
         redirect: 'error',
       });
@@ -300,7 +305,7 @@ export async function probeProviderEndpoint(
     let models: DiscoveredModel[] | undefined;
     try {
       const response = await request(endpoint + suffix, {
-        headers: headersFor[format],
+        headers: { ...headersFor[format], 'User-Agent': saturnUserAgent },
         signal,
         redirect: 'error',
       });

@@ -434,7 +434,8 @@ type WireTools = {
     properties?: {
       args?: { maxItems: number };
       wait_ms?: { maximum: number };
-      members?: { items?: { properties?: { task?: { maxLength: number } } } };
+      concurrency?: { maximum?: number };
+      members?: { maxItems?: number; items?: { properties?: { task?: { maxLength: number } } } };
     };
   };
 }[];
@@ -504,23 +505,37 @@ const hasOutput = (body: Record<string, unknown>, id: string) =>
 // SHA-256 of the instructions and tools JSON values captured over HTTP.
 const coreInstructions = '150df82393975982e2ddf1943bb6afa8a16df58bcff1478d1f7443cf61d4886c';
 const workerInstructions = 'a6bb05e035d211bbc897aad38aa55f20bd822dba2f909eeb5c49be2ff75645d7';
-// The main tool hashes include the worker Mode selector and the generic workSubpath description.
-const v6Tools = '18f3c013514b8131d9210c2e9e8f11f224ce7e347c75ac60803664c1daea5049';
+// The main tool hashes include the worker Mode selector and Mode-managed team limits.
+const v6Tools = 'a61dcb58a8ff72650503742e363011a87cecbf867d2978f58f1deb7c9b68aa0d';
 const workerTools = 'b22bb705ae2a79a0fed68be67496a958f5696838772aa23161e903d5f004f190';
 const normalizedV6Tools = {
   main: '3e172f64f473c882e09bb986701be62865de85fe40024a3eaa1e2cf74d78c7f9',
   worker: 'f5537fa19e501585309fea62ce5c721bc32f7bd2495d5b8a8d0bd7eb37a0cc12',
 };
 const plannerInstructions = 'e11e264d2e707b9923b1f21264622e4b9e2eea4f64c889882c653eca6be1634d';
-const plannerTools = 'd4caea34281002ccc57a8a2aab4aac35a010d5a8ae344e2c71aa625783662172';
+const plannerTools = '4f3d13ec84ab37468b08510128efa7e789ecb03a0af7d72cc6c4760698634187';
+const legacyPlannerTools = 'd4caea34281002ccc57a8a2aab4aac35a010d5a8ae344e2c71aa625783662172';
 const mcpInstructions = 'cd2c0efacd7f44d9247c993388205240d3ea848d4bb287cd1d3c8194068f6a3e';
-const mcpTools = '3c14502d56feb28b82623a757f15435c7047f796fa38f1544b04bba34bd98adb';
+const mcpTools = '8e52127cbe88310e2becfdd540ae8ed5feec32734315f82316a2bd33fa97872b';
 const normalizedMcpTools = '7ae94e8119d0412e4029bd9af881e8c38860cec5bd3f52ccd890a2832d451048';
 const toolTurn = [
   'user',
   'user function_call function_call_output',
   'user function_call function_call_output assistant user',
 ];
+
+function restoreLegacyTeamLimits(tools: WireTools, name: 'spawn_team' | 'submit_plan') {
+  const properties = tools.find((tool) => tool.name === name)!.parameters!.properties!;
+  const { concurrency, members } = properties;
+  expect(concurrency).toBeDefined();
+  expect(members).toBeDefined();
+  expect(concurrency).not.toHaveProperty('maximum');
+  expect(members).not.toHaveProperty('maxItems');
+  concurrency!.maximum = 16;
+  // The historical wire hash includes the position of maxItems before items.
+  const { items, ...schema } = members!;
+  properties.members = { ...schema, maxItems: 15, items: items! };
+}
 
 it.each([
   {
@@ -680,6 +695,7 @@ it.each(['single', 'team', 'planner', 'mcp'] as const)(
             expect(args.maxItems).toBe(128);
             args.maxItems = 32;
           }
+          if (role === 'main') restoreLegacyTeamLimits(restored, 'spawn_team');
           expect(bytes(JSON.stringify(restored))).toBe(normalizedV6Tools[role]);
         }
         if (mode === 'mcp') {
@@ -691,7 +707,13 @@ it.each(['single', 'team', 'planner', 'mcp'] as const)(
           expect(task.maxLength).toBe(8000);
           wait.maximum = 1000;
           task.maxLength = 4000;
+          restoreLegacyTeamLimits(restored, 'spawn_team');
           expect(bytes(JSON.stringify(restored))).toBe(normalizedMcpTools);
+        }
+        if (mode === 'planner') {
+          const restored = structuredClone(toolsOf(body));
+          restoreLegacyTeamLimits(restored, 'submit_plan');
+          expect(bytes(JSON.stringify(restored))).toBe(legacyPlannerTools);
         }
         const sections = String(body.instructions).split('\n\n');
         expect(sections.slice(0, 2)).toEqual(staticCore);

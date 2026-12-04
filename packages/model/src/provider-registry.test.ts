@@ -210,6 +210,9 @@ async function streamingFixture({
   })();
   await vi.advanceTimersByTimeAsync(0);
   expect(fetch).toHaveBeenCalledTimes(1);
+  const headers = new Headers(fetch.mock.calls[0]?.[1]?.headers);
+  expect(headers.get('user-agent')).toMatch(/^saturn\//);
+  expect(headers.has('x-opencode-session')).toBe(false);
   return {
     events,
     completion,

@@ -12,6 +12,7 @@ import { promisify } from 'node:util';
 import { parse } from 'smol-toml';
 import * as clack from '@clack/prompts';
 import { resolveCredentialMap } from '@saturn-universe/protocol';
+import { saturnUserAgent } from './version.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runProviderCommand, testModel } from './provider.js';
 import { probeProviderEndpoint } from './provider-discovery.js';
@@ -577,6 +578,27 @@ output_per_million = 1.25
     }
   });
 
+  it('gives each standalone OpenCode Go model test its own session', async () => {
+    const request = vi.fn<typeof fetch>(async () =>
+      Response.json({ choices: [{ message: { content: 'OK' } }] }),
+    );
+    const url = 'https://opencode.ai/inference/go/openai/v1';
+    vi.stubGlobal('fetch', request);
+    try {
+      await testModel(url, secret, 'deepseek-v4.1-flash', 'openai-chat');
+      await testModel(url, secret, 'deepseek-v4.1-flash', 'openai-chat');
+      const [first, second] = request.mock.calls.map(([, init]) => new Headers(init?.headers));
+      expect(first?.get('user-agent')).toBe(saturnUserAgent);
+      expect(first?.get('x-opencode-client')).toBe('saturn');
+      expect(first?.get('x-opencode-session')).toMatch(
+        /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[\da-f]{4}-[\da-f]{12}$/,
+      );
+      expect(second?.get('x-opencode-session')).not.toBe(first?.get('x-opencode-session'));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each([
     {
       protocol: 'openai-chat',
@@ -638,6 +660,8 @@ output_per_million = 1.25
         expect(url).toBe('https://relay.example/v1' + path);
         expect(sent).toMatchObject({ method: 'POST', redirect: 'error' });
         const actualHeaders = new Headers(sent?.headers);
+        expect(actualHeaders.get('user-agent')).toBe(saturnUserAgent);
+        expect(actualHeaders.has('x-opencode-session')).toBe(false);
         for (const [name, value] of Object.entries(headers)) expect(actualHeaders.get(name)).toBe(value);
         expect(JSON.parse(String(sent?.body))).toMatchObject(body);
       } finally {
@@ -953,7 +977,11 @@ describe('provider add TTY wizard', () => {
       expect(fetch).toHaveBeenCalledExactlyOnceWith(
         catalog,
         expect.objectContaining({
-          headers: { Authorization: `Bearer ${secret}`, 'x-opencode-client': 'saturn' },
+          headers: {
+            Authorization: `Bearer ${secret}`,
+            'User-Agent': saturnUserAgent,
+            'x-opencode-client': 'saturn',
+          },
         }),
       );
       expect(clack.password).not.toHaveBeenCalled();

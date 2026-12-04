@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { saturnUserAgent } from './version.js';
 import { probeProviderEndpoint } from './provider-discovery.js';
 
 const key = 'fixture-key';
@@ -93,7 +94,11 @@ describe('provider endpoint discovery', () => {
     expect(fetch).toHaveBeenCalledExactlyOnceWith(
       modelsUrl,
       expect.objectContaining({
-        headers: { Authorization: 'Bearer ' + key, 'x-opencode-client': 'saturn' },
+        headers: {
+          Authorization: 'Bearer ' + key,
+          'User-Agent': saturnUserAgent,
+          'x-opencode-client': 'saturn',
+        },
         redirect: 'error',
       }),
     );
@@ -125,7 +130,7 @@ describe('provider endpoint discovery', () => {
     expect(fetch).toHaveBeenCalledExactlyOnceWith(
       'https://relay.example/v1/models',
       expect.objectContaining({
-        headers: { Authorization: `Bearer ${key}` },
+        headers: { Authorization: `Bearer ${key}`, 'User-Agent': saturnUserAgent },
         signal: expect.any(AbortSignal),
         redirect: 'error',
       }),
@@ -160,7 +165,7 @@ describe('provider endpoint discovery', () => {
     expect(fetch).toHaveBeenCalledExactlyOnceWith(
       'https://api.anthropic.com/v1/models',
       expect.objectContaining({
-        headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+        headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'User-Agent': saturnUserAgent },
       }),
     );
   });
@@ -198,7 +203,7 @@ describe('provider endpoint discovery', () => {
     expect(fetch).toHaveBeenCalledExactlyOnceWith(
       'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000',
       expect.objectContaining({
-        headers: { 'x-goog-api-key': key },
+        headers: { 'x-goog-api-key': key, 'User-Agent': saturnUserAgent },
       }),
     );
   });

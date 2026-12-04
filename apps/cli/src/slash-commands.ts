@@ -406,6 +406,7 @@ export interface ReplHooks {
   persistDefaults?(patch: UserConfigDefaultsPatch): Promise<SaveUserConfigResult>;
   getLiveMemberSession?(sessionId: string): SessionSummary | undefined;
   onSessionChanged?(info: SessionSummary): void;
+  onRunCancelRequested?(runId: string): void;
   checkSessionSwitch?(info: SessionSummary): void;
   getNavigationSignal?(): AbortSignal | undefined;
   renderBanner?(): string;
@@ -1113,6 +1114,7 @@ export async function handleSlashCommand(
         runId,
         reason,
       });
+      hooks.onRunCancelRequested?.(result.runId);
       hooks.writeLine(`Run ${result.runId} ${result.status ?? 'cancel_requested'}`);
       return 'continue';
     }

@@ -92,6 +92,31 @@ it('decodes a Host error once and preserves only the safe diagnostic', async () 
   }
 });
 
+it('does not expose arbitrary Host messages for an invalid transition', async () => {
+  const { socket, received, requestId, close } = openRequest({ type: 'run.resume', runId: 'run-1' });
+  try {
+    const diagnosticId = '12345678-1234-1234-1234-123456789abc';
+    socket.emit(
+      'data',
+      encodeReply({
+        requestId,
+        ok: false,
+        error: {
+          code: 'INVALID_TRANSITION',
+          message: `invalid run transition: cancelled -> run.resumed, private detail [diagnosticId: ${diagnosticId}]`,
+          retryable: false,
+        },
+      }),
+    );
+    const reply = await received;
+    if (reply.ok) throw new Error('expected an IPC error');
+    expect(reply.error).toMatchObject({ code: 'INVALID_TRANSITION', diagnosticId });
+    expect(reply.error.commandDetail).toBeUndefined();
+  } finally {
+    close();
+  }
+});
+
 const workspaceQueries: Extract<ProtocolReply, { ok: true }>['result'][] = [
   {},
   null,

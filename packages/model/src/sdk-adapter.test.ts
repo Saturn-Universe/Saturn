@@ -194,6 +194,7 @@ async function fixture(
   baseURL: string,
   supportedEfforts: readonly string[] = ['low'],
   requestedEffort = 'low',
+  transport?: typeof fetch,
 ) {
   const model = { providerId: 'fixture', modelId: modelIds[protocol], profileRef: 'fixture@1' };
   const registry = new ProviderRegistry();
@@ -235,7 +236,7 @@ async function fixture(
     },
   };
   registry.register(profile);
-  const gateway = createModelGateway(registry, { resolve: async () => apiKey });
+  const gateway = createModelGateway(registry, { resolve: async () => apiKey }, transport);
   const { binding } = await gateway.describe(model);
   const instructions = 'Answer with local weather.';
   const reasoning = { effort: requestedEffort };
@@ -275,6 +276,36 @@ async function fixture(
   });
   return { gateway, makeRequest, options: { signal: new AbortController().signal, timeoutMs: 3000 } };
 }
+
+it.each(['inference/go/openai', 'zen/go'])('keeps the OpenCode Go session stable on %s', async (route) => {
+  const sent: Headers[] = [];
+  const transport: typeof fetch = async (_input, init) => {
+    sent.push(new Headers(init?.headers));
+    return Response.json(responses['openai-chat'].text);
+  };
+  const { gateway, makeRequest, options } = await fixture(
+    'openai-chat',
+    `https://opencode.ai/${route}/v1`,
+    undefined,
+    undefined,
+    transport,
+  );
+  const first = makeRequest();
+  const next = { ...makeRequest(), agentSessionId: 'other-agent' as ModelRequest['agentSessionId'] };
+  await gateway.generate(first, options);
+  await gateway.generate({ ...first, attempt: 2 }, { ...options, promptCacheOnly: true });
+  await gateway.generate(next, options);
+  expect(sent.map((headers) => headers.get('x-opencode-session'))).toEqual([
+    first.agentSessionId,
+    first.agentSessionId,
+    next.agentSessionId,
+  ]);
+  expect(sent.map((headers) => headers.get('user-agent'))).toEqual([
+    expect.stringMatching(/^saturn\//),
+    expect.stringMatching(/^saturn\//),
+    expect.stringMatching(/^saturn\//),
+  ]);
+});
 
 it.each([
   { name: 'unlisted', raw: '{}', toolName: 'unlisted', arguments: { kind: 'json', value: {} } },
@@ -505,6 +536,10 @@ describe.each(['openai-chat', 'anthropic', 'gemini'] as const)('%s adapter over 
     expect(server.requests).toHaveLength(2);
     const [first, replay] = server.requests;
     expect(first!.headers['x-custom']).toBe('saturn');
+    for (const { headers } of server.requests) {
+      expect(headers['user-agent']).toMatch(/^saturn\//);
+      expect(headers['x-opencode-session']).toBeUndefined();
+    }
     switch (protocol) {
       case 'openai-chat':
         expect(first).toMatchObject({

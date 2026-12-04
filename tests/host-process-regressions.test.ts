@@ -224,6 +224,7 @@ describe('Host restart and recovery', () => {
       root,
       fixture,
       submit,
+      sessionId: String(s.result.sessionId),
       get owner() {
         return owner;
       },
@@ -585,6 +586,84 @@ describe('Host restart and recovery', () => {
     }
   }, 30000);
 
+  it('identifies the unknown call blocking a new turn after cancelling and restarting the Host', async () => {
+    const f = await harness(
+      (_body, index) => ({
+        response: index === 0 ? nativeResponse([callItem('counter', '{"delta":1}')]) : nativeResponse(),
+      }),
+      { approval: 'allow', holdAfterApply: true },
+    );
+    try {
+      const {
+        result: { runId },
+      } = await f.submit();
+      const ledger = path.join(f.root, '.saturn/counter/effects.jsonl');
+      await until(
+        () => readFile(ledger, 'utf8').catch(() => ''),
+        (text) => text.includes('executionKey'),
+      );
+      await f.crash();
+      await f.restart();
+      const paused = await until(
+        () => f.query(runId),
+        ({ result }) =>
+          result.status === 'paused' &&
+          (result.tools as { status: string }[])[0]?.status === 'outcome_unknown',
+      );
+      const toolCallId = (paused.result.tools as { call: { id: string } }[])[0]!.call.id;
+      const blocked = {
+        code: 'SESSION_UNRESOLVED_TOOL_CALLS',
+        commandDetail: { kind: 'unresolved_tool_calls', calls: [{ runId, toolCallId }] },
+      };
+      await expect(f.submit()).rejects.toMatchObject(blocked);
+      await ipc(f.root, { type: 'run.cancel', runId, reason: 'Cancel the interrupted Run' });
+      const cancelled = await until(
+        () => f.query(runId),
+        ({ result }) => result.status === 'cancelled',
+      );
+      expect(cancelled.result.unresolvedCallIds).toContain(toolCallId);
+      await f.crash();
+      await f.restart();
+      await expect(f.submit()).rejects.toMatchObject(blocked);
+
+      const env = fixtureProcessEnvironment();
+      const submit = await invokeCli(
+        f.root,
+        ['submit', '--session', f.sessionId, '--text', 'new turn'],
+        env,
+        false,
+      );
+      expect(submit.exitCode).toBe(1);
+      expect(submit.stderr).toMatch(/SESSION_UNRESOLVED_TOOL_CALLS diagnosticId=/);
+      expect(submit.stderr).toContain(
+        `saturn reconcile ${runId} --tool-call ${toolCallId} --abandon-unknown`,
+      );
+      const reconcile = await invokeCli(
+        f.root,
+        [
+          'reconcile',
+          runId,
+          '--tool-call',
+          toolCallId,
+          '--abandon-unknown',
+          '--reason',
+          'Unknown in fixture',
+        ],
+        env,
+      );
+      expect(reconcile.exitCode).toBe(0);
+      const next = await f.submit();
+      await until(
+        () => f.query(next.result.runId),
+        ({ result }) => result.status === 'completed',
+      );
+      expect((await readFile(ledger, 'utf8')).trim().split('\n')).toHaveLength(1);
+      await f.shutdown();
+    } finally {
+      await f.close();
+    }
+  }, 45000);
+
   it('recovers a pending model POST after a real Host crash as a new accounted attempt', async () => {
     const f = await harness((_body, index) => ({
       response: nativeResponse(),
@@ -631,6 +710,15 @@ describe('Host restart and recovery', () => {
         ({ result }) => result.status === 'cancelled',
       );
       expect(state.result).toMatchObject({ status: 'cancelled', toolCallsStarted: 0 });
+      const resume = await invokeCli(
+        f.root,
+        ['resume', task.result.runId],
+        fixtureProcessEnvironment(),
+        false,
+      );
+      expect(resume.exitCode).toBe(1);
+      expect(resume.stderr).toContain('INVALID_TRANSITION diagnosticId=');
+      expect(resume.stderr).toContain('invalid run transition: cancelled -> run.resumed');
       await ipc(f.root, { type: 'run.cancel', runId: task.result.runId, reason: 'test' }, commandId);
       expect(
         (state.result.tools as { result: { outcome: { status: string } } }[])[0]!.result.outcome.status,

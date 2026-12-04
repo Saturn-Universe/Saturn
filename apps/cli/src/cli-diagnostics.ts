@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import type { CommandErrorDetail } from '@saturn-universe/protocol';
 
 export interface CliDiagnostic {
   readonly code: string;
   readonly diagnosticId: string;
   readonly retryable?: boolean;
+  readonly commandDetail?: CommandErrorDetail | undefined;
 }
 
 export class CliError extends Error implements CliDiagnostic {
@@ -11,6 +13,7 @@ export class CliError extends Error implements CliDiagnostic {
     readonly code: string,
     readonly diagnosticId: string = randomUUID(),
     readonly retryable = false,
+    readonly commandDetail?: CommandErrorDetail,
   ) {
     super(code);
   }
@@ -37,6 +40,24 @@ export function safeCode(value: string): string {
 
 export function formatDiagnosticReference(error: CliDiagnostic): string {
   return `${safeCode(error.code)} diagnosticId=${error.diagnosticId}`;
+}
+
+export function formatCommandDiagnostic(error: CliDiagnostic, reconcile = 'saturn reconcile'): string {
+  const reference = formatDiagnosticReference(error);
+  const detail = error.commandDetail;
+  if (detail?.kind === 'run_transition') return reference + '\n' + detail.reason;
+  if (error.code !== 'SESSION_UNRESOLVED_TOOL_CALLS') return reference;
+
+  const calls = detail?.kind === 'unresolved_tool_calls' ? detail.calls : [];
+  const targets = calls.length ? calls : [{ runId: 'RUN_ID', toolCallId: 'CALL_ID' }];
+  return [
+    reference,
+    'Reconcile the previous tool calls before submitting a new task. If an outcome cannot be verified, record that explicitly.',
+    ...targets.map(
+      ({ runId, toolCallId }) =>
+        `${reconcile} ${runId} --tool-call ${toolCallId} --abandon-unknown --reason "Outcome could not be verified"`,
+    ),
+  ].join('\n');
 }
 
 export function isHostConnectionError(code: string): boolean {
