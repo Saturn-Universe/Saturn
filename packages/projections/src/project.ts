@@ -88,10 +88,30 @@ export function projectBatchWithChanges(
   }
   // Nested facts are replaced before writes. A top-level dictionary is copied only
   // when an event actually changes one of its keys, so failed batches remain isolated.
+  applyBatch(state, events, hash, edits, changes);
+  for (const key of projectionCollections)
+    Object.assign(state, { [key]: lazyCollections.get(key)!.materialize() });
+  state.indexes = indexDraft.finish();
+  return { state, changes };
+}
+
+/** The caller owns this unpublished checkpoint and must discard it if replay fails. */
+export function createProjectionReplay(state: ProjectionState, hash: Hash) {
+  const edits = createIndexEdits();
+  return (events: readonly RuntimeEvent[]) => applyBatch(state, events, hash, edits);
+}
+
+function applyBatch(
+  state: ProjectionState,
+  events: readonly RuntimeEvent[],
+  hash: Hash,
+  edits: ReturnType<typeof createIndexEdits>,
+  changes?: ProjectionChanges,
+) {
   for (const event of events) {
     applyEvent(state, event, hash);
-    refreshIndexesForEvent(state, indexes, event, edits);
-    if (event.scope.kind !== 'agent_session') continue;
+    refreshIndexesForEvent(state, state.indexes, event, edits);
+    if (!changes || event.scope.kind !== 'agent_session') continue;
     if (event.type === 'message.user.added' || event.type === 'message.assistant.added') {
       changes.messages.set(
         event.payload.message.id,
@@ -111,10 +131,6 @@ export function projectBatchWithChanges(
       }
   }
   validateBatch(state, events);
-  for (const key of projectionCollections)
-    Object.assign(state, { [key]: lazyCollections.get(key)!.materialize() });
-  state.indexes = indexDraft.finish();
-  return { state, changes };
 }
 
 function createIndexDraft(source: ProjectionIndexes) {

@@ -219,3 +219,19 @@ it('rejects a runtime source cycle listed in an old baseline', async () => {
   expect(rejected.stderr).toContain('feature.ts');
   expect(rejected.stderr).toContain('index.ts');
 });
+
+it('accepts an exported entry point and rejects a private file in the same dependency', async () => {
+  const { root, file, check } = await createBoundaryFixture();
+  await writeFile(
+    path.join(root, 'packages/core/package.json'),
+    JSON.stringify({
+      name: '@saturn-universe/core',
+      exports: { './entry': './dist/entry.js' },
+    }),
+  );
+  await writeFile(file, "import '@saturn-universe/core/entry';\n");
+  const allowed = check();
+  expect(allowed.status, allowed.stderr).toBe(0);
+  await writeFile(file, "import '@saturn-universe/core/dist/entry.js';\n");
+  expect(check().stderr).toContain('private or unknown package import');
+});

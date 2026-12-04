@@ -124,9 +124,19 @@ for (const [name, pkg] of packages) {
               );
               relativeImports?.push(specifier);
             } else if (specifier.startsWith(workspaceScope)) {
-              assert.ok(packages.has(specifier), `${file}: private or unknown package import ${specifier}`);
+              const [scope, name, ...segments] = specifier.split('/');
+              const dependency = scope + '/' + name;
+              const imported = packages.get(dependency);
+              const subpath = './' + segments.join('/');
               assert.ok(
-                edges.includes(specifier),
+                imported &&
+                  (!segments.length ||
+                    (Object.hasOwn(imported.manifest.exports ?? {}, subpath) &&
+                      imported.manifest.exports[subpath] !== null)),
+                `${file}: private or unknown package import ${specifier}`,
+              );
+              assert.ok(
+                edges.includes(dependency),
                 `${file}: undeclared or forbidden dependency ${specifier}`,
               );
             } else if (['core', 'projections', 'runtime', 'context'].includes(pkg.name) && !testFile) {

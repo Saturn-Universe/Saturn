@@ -1,7 +1,7 @@
 import pino from 'pino';
 import type { DestinationStream } from 'pino';
 import type { JsonValue, LoggerPort } from '@saturn-universe/core';
-import { redactExportValue } from '@saturn-universe/protocol';
+import { redactExportValue } from '@saturn-universe/protocol/host-bootstrap';
 import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, openSync, writeSync } from 'node:fs';
 import path from 'node:path';
 

@@ -33,6 +33,40 @@ function pruneCompilerOutputs(dist, emitted) {
   }
 }
 
+// Combine package-local modules on the cold path. Bare imports stay external
+// so plugins, the Host, and the storage worker use the installed dependencies.
+const startupEntries = new Map([
+  ['@saturn-universe/protocol', 'index.js'],
+  ['@saturn-universe/storage', 'worker.js'],
+  ['@saturn-universe/runtime-host', 'composition.js'],
+]);
+
+async function bundleStartupEntry(directory, filename) {
+  const { build } = await import('vite');
+  const result = await build({
+    root: directory,
+    configFile: false,
+    publicDir: false,
+    logLevel: 'error',
+    build: {
+      ssr: true,
+      target: 'node26',
+      minify: false,
+      write: false,
+      rollupOptions: {
+        input: filename,
+        external: (id) => !path.isAbsolute(id) && !id.startsWith('.'),
+        preserveEntrySignatures: 'strict',
+        output: { format: 'es', inlineDynamicImports: true },
+      },
+    },
+  });
+  const [entry] = result.output;
+  if (result.output.length !== 1 || entry.type !== 'chunk' || !entry.isEntry)
+    throw new Error(`Unexpected build output for ${filename}`);
+  writeFileSync(filename, entry.code);
+}
+
 function releaseFiles(dist) {
   const files = new Map();
   const directories = [dist];
@@ -106,7 +140,11 @@ for (const name of dependencyOrder(graph)) {
   const builtDist =
     [...emitted].some((filename) => filename.startsWith(prefix)) &&
     lstatSync(dist, { throwIfNoEntry: false })?.isDirectory();
-  if (builtDist) pruneCompilerOutputs(dist, emitted);
+  if (builtDist) {
+    pruneCompilerOutputs(dist, emitted);
+    const entry = startupEntries.get(name);
+    if (entry) await bundleStartupEntry(dir, path.join(dist, entry));
+  }
   if (name === '@saturn-universe/runtime-host') {
     // Remove assets left by builds from before plugins were distributed separately.
     const builtinTarget = path.join(dist, 'builtin-plugins');

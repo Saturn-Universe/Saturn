@@ -93,10 +93,10 @@ export function readCheckpoint(db: Database, generation: number, head: EventPosi
     throw new RuntimeError('REBUILD_REQUIRED', 'missing or outdated checkpoint');
   if (!row.command_boundary)
     throw new RuntimeError('REBUILD_REQUIRED', 'checkpoint cursor is not a committed command boundary');
-  let serialized: string;
+  let serialized: string | Buffer;
   try {
     serialized = Buffer.isBuffer(row.snapshot_json)
-      ? decompressStoredJson(row.snapshot_json).toString('utf8')
+      ? decompressStoredJson(row.snapshot_json)
       : unpackStoredJson(String(row.snapshot_json));
   } catch {
     throw new RuntimeError('REBUILD_REQUIRED', 'invalid checkpoint encoding');
@@ -106,10 +106,10 @@ export function readCheckpoint(db: Database, generation: number, head: EventPosi
   // The generation digest is populated only for a checkpoint at the head.
   if (active.digest !== null && (row.cursor !== head || active.digest !== digest))
     throw new RuntimeError('REBUILD_REQUIRED', 'checkpoint does not match the projection generation digest');
-  const state = decodeCheckpoint(serialized);
+  const state = decodeCheckpoint(typeof serialized === 'string' ? serialized : serialized.toString('utf8'));
   if (state.through !== row.cursor || BigInt(state.through) > BigInt(head))
     throw new RuntimeError('REBUILD_REQUIRED', 'invalid checkpoint cursor');
-  return { state, bytes: Buffer.byteLength(serialized) };
+  return { state, bytes: typeof serialized === 'string' ? Buffer.byteLength(serialized) : serialized.length };
 }
 
 export interface CheckpointTarget {
@@ -121,6 +121,17 @@ export interface CheckpointData extends CheckpointTarget {
   compressed: Uint8Array;
   digest: string;
   bytes: number;
+}
+
+export function encodeProjectionCheckpoint(state: ProjectionState, generation: number): CheckpointData {
+  const serialized = Buffer.from(JSON.stringify(state));
+  return {
+    generation,
+    position: state.through,
+    compressed: compressStoredJson(serialized),
+    digest: snapshotDigest(serialized),
+    bytes: serialized.length,
+  };
 }
 
 // A newly built generation can always recover by replaying from the empty projection.

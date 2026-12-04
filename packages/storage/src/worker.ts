@@ -1,7 +1,7 @@
 import { storeEventPayload } from './event-payload.js';
 import { createProjectionPayloadWriter } from './projection-payload.js';
 import { parentPort, Worker, workerData } from 'node:worker_threads';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { copyFile, mkdtemp, mkdir, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -43,6 +43,7 @@ import {
   readCheckpoint,
   seedCheckpoint,
   installCheckpoint,
+  encodeProjectionCheckpoint,
   type CheckpointTarget,
   type CheckpointData,
 } from './projection-checkpoint.js';
@@ -87,6 +88,7 @@ const LARGE_CHECKPOINT_BYTES = 4_000_000;
 const LARGE_CHECKPOINT_COOLDOWN_MS = 180_000;
 const DATABASE_BUSY_TIMEOUT_MS = 5000;
 const WAL_CHECKPOINT_BYTES = 2 * 1024 * 1024;
+mkdirSync(path.dirname(options.filename), { recursive: true });
 const db = new Sqlite(options.filename);
 const artifactStore = new LocalArtifactStore(options.artifactRoot);
 let epoch = 0;
@@ -119,6 +121,8 @@ function scheduleCheckpoint(force = false): void {
 }
 
 async function encodeCheckpoint(target: CheckpointTarget): Promise<CheckpointData> {
+  // During close all prior writes have drained. This worker already owns the exact final state.
+  if (closingCheckpoints) return encodeProjectionCheckpoint(state, target.generation);
   const worker = (checkpointWorker ??= new Worker(new URL('./checkpoint-worker.js', import.meta.url), {
     workerData: options.filename,
   }));
@@ -488,6 +492,9 @@ async function open() {
   db.pragma('page_size=4096');
   db.pragma('auto_vacuum=INCREMENTAL');
   await enableWriteAheadLog();
+  // Reuse OS-backed pages for integrity scans and recovery reads. SQLite caps
+  // the mapping at the database size and falls back to ordinary reads.
+  db.pragma('mmap_size=268435456');
   db.pragma('synchronous=FULL');
   const pageBytes = Number(db.prepare('PRAGMA page_size').get()!.page_size);
   db.pragma('wal_autocheckpoint=' + Math.max(1, Math.floor(WAL_CHECKPOINT_BYTES / pageBytes)));
