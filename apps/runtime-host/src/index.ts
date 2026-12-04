@@ -114,13 +114,13 @@ async function main(): Promise<void> {
     }
     async function listen(address: string, gateway: boolean) {
       const server = createServer((socket) => {
+        socket.on('error', () => {});
         if (closing) {
           socket.end();
           return;
         }
         if (!accepting) {
           // The Windows ACL helper opens a handle during startup. No command is accepted yet.
-          socket.on('error', () => {});
           socket.setTimeout(5000, () => socket.destroy());
           socket.resume();
           return;
@@ -128,7 +128,6 @@ async function main(): Promise<void> {
         sockets.add(socket);
         const writer = new ReplyWriter(socket);
         writers.set(socket, writer);
-        socket.on('error', () => {});
         socket.on('close', () => {
           sockets.delete(socket);
           writers.delete(socket);
@@ -238,7 +237,7 @@ async function main(): Promise<void> {
         Promise.all([...writers.values()].map((writer) => writer.drain())),
       );
       for (const socket of sockets) {
-        if (repliesDrained) socket.end();
+        if (repliesDrained) socket.destroySoon();
         else socket.destroy();
       }
       await stage('runtime', 3000, () => runtime.close());

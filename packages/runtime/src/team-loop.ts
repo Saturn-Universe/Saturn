@@ -795,10 +795,11 @@ export async function driveTeam(
           const needsNewTurn = !member.turnId || (member.id === teamRootId && member.status === 'completed');
           // Reports arriving while the coordinator was blocked belong to a later input.
           // Resuming this Turn must keep both its existing input and its original prepare receipt.
-          const unreadReports =
-            needsNewTurn || member.id !== teamRootId
-              ? inbox.filter((message) => message.to === member.id && !message.readAt)
-              : [];
+          const resumingCoordinator =
+            asyncCoordinator && member.id === teamRootId && member.status === 'running';
+          const unreadReports = resumingCoordinator
+            ? []
+            : inbox.filter((message) => message.to === member.id && !message.readAt);
           const events: EventIntent[] = unreadReports.map((message) =>
             d.journal.event('run.team.message.read', scope, {
               messageId: message.messageId,
