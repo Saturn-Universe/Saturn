@@ -316,7 +316,15 @@ export function acceptSdkResponse(
         });
         break;
       case 'tool-call':
-        if (part.invalid && !part.providerExecuted) invalidClientCalls.set(part.toolCallId, part.toolName);
+        if (part.providerExecuted)
+          throw new GatewayError(
+            'unsupported_item',
+            false,
+            false,
+            undefined,
+            'Unsupported SDK response part: part.type=tool-call (providerExecuted=true)',
+          );
+        if (part.invalid) invalidClientCalls.set(part.toolCallId, part.toolName);
         outputItems.push({
           kind: 'function_call',
           value: {
