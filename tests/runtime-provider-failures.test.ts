@@ -13,6 +13,7 @@ import {
   textItem,
   reasoningItem,
   callItem,
+  sseResponse,
 } from './fixtures/responses-fixtures.js';
 import { runtimeHarness } from './fixtures/runtime-fixtures.js';
 import { config } from './fixtures/event-fixtures.js';
@@ -56,6 +57,45 @@ it('records each bounded retry before POST, freezes the request, and never commi
     expect(facts.filter((e) => e.type === 'message.assistant.added')).toHaveLength(1);
     expect(f.fixture.requests).toHaveLength(2);
     expect(JSON.stringify(facts)).not.toMatch(/test-only-key|test-only-header|private stack|authorization/i);
+  } finally {
+    await f.close();
+  }
+});
+
+it('never invokes a tool from a disconnected response stream with no terminal frame', async () => {
+  const response = nativeResponse([callItem('counter', '{"delta":1}')]);
+  const f = await runtimeHarness({
+    model: (_body, index) =>
+      index === 0
+        ? { sse: true, chunks: [sseResponse(response, { truncate: true })], disconnect: true }
+        : { response: nativeResponse() },
+  });
+  try {
+    await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+    const facts = await f.store.readGlobal('0' as EventPosition, await f.store.head(), 1000);
+    expect(facts.some(({ type }) => type === 'model.failed')).toBe(true);
+    expect(facts.some(({ type }) => type === 'tool.call.requested')).toBe(false);
+    expect(facts.some(({ type }) => type === 'tool.call.started')).toBe(false);
+    expect((await f.store.stateReader.run(f.task.runId)).status).toBe('completed');
+  } finally {
+    await f.close();
+  }
+});
+
+it('denies a tool when a permission hook never settles', async () => {
+  const f = await runtimeHarness({
+    config: { ...config, limits: { ...config.limits, toolTimeoutMs: 50 } },
+    hooks: { evaluateToolPermission: () => new Promise<never>(() => {}) },
+    model: (_body, index) => ({
+      response: index === 0 ? nativeResponse([callItem('counter', '{"delta":1}')]) : nativeResponse(),
+    }),
+  });
+  try {
+    await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+    const facts = await f.store.readGlobal('0' as EventPosition, await f.store.head(), 1000);
+    expect(facts.some(({ type }) => type === 'tool.call.denied')).toBe(true);
+    expect(facts.some(({ type }) => type === 'tool.call.started')).toBe(false);
+    expect((await f.store.stateReader.run(f.task.runId)).status).toBe('completed');
   } finally {
     await f.close();
   }

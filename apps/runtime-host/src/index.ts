@@ -7,7 +7,7 @@ import { mkdir, realpath, lstat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { RuntimeError, sameWorkspaceRootUri } from '@saturn-universe/core';
+import { RuntimeError, sameWorkspaceRootUri, waitForOperation } from '@saturn-universe/core';
 import { openSqliteStore } from '@saturn-universe/storage';
 import {
   decodeCommand,
@@ -67,6 +67,7 @@ async function main(): Promise<void> {
       filename: path.join(dataDir, 'runtime.sqlite'),
       artifactRoot: path.join(dataDir, 'artifacts'),
       instanceId: randomUUID(),
+      stallTimeoutMs: 30_000,
     });
     const storageMs = Math.round(performance.now() - opening);
     const rootUri = pathToFileURL(root).href;
@@ -93,8 +94,11 @@ async function main(): Promise<void> {
         await authorizeMemberScope(store!, request);
         return runtime.handle(request, signal);
       },
-      status: statusSnapshot,
-      shutdown,
+      status() {
+        if (store!.failure) throw store!.failure;
+        return statusSnapshot();
+      },
+      shutdown: requestShutdown,
     });
     const writers = new Map<import('node:net').Socket, ReplyWriter>();
     let closing = false;
@@ -110,13 +114,13 @@ async function main(): Promise<void> {
     }
     async function listen(address: string, gateway: boolean) {
       const server = createServer((socket) => {
+        socket.on('error', () => {});
         if (closing) {
           socket.end();
           return;
         }
         if (!accepting) {
           // The Windows ACL helper opens a handle during startup. No command is accepted yet.
-          socket.on('error', () => {});
           socket.setTimeout(5000, () => socket.destroy());
           socket.resume();
           return;
@@ -124,7 +128,6 @@ async function main(): Promise<void> {
         sockets.add(socket);
         const writer = new ReplyWriter(socket);
         writers.set(socket, writer);
-        socket.on('error', () => {});
         socket.on('close', () => {
           sockets.delete(socket);
           writers.delete(socket);
@@ -133,7 +136,15 @@ async function main(): Promise<void> {
           socket,
           writer,
           commands.submit,
-          failure,
+          (requestId, error) => {
+            const diagnosticId = randomUUID();
+            const reply = failure(requestId, error, diagnosticId);
+            startupLogger.error(
+              { requestId, diagnosticId, code: reply.error.code, epoch: store!.epoch },
+              'Host command failed',
+            );
+            return reply;
+          },
           gateway ? decodeGatewayCommand : decodeCommand,
         );
       });
@@ -196,23 +207,52 @@ async function main(): Promise<void> {
         status: statusSnapshot(),
       }) + '\n',
     );
-    void ownership.lost.then(() => shutdown());
+    function requestShutdown() {
+      void shutdown().catch((error: unknown) => {
+        startupLogger.error(errorFields(error, { stage: 'shutdown' }), 'Host shutdown failed');
+        cleanupSockets();
+        process.exit(1);
+      });
+    }
+    void ownership.lost.then(requestShutdown);
     async function shutdown() {
       if (closing) return;
       closing = true;
+      let timedOut = false;
+      async function stage(name: string, timeoutMs: number, operation: () => Promise<unknown>) {
+        const deadline = AbortSignal.timeout(timeoutMs);
+        try {
+          await waitForOperation(deadline, operation);
+        } catch (error) {
+          timedOut ||= deadline.aborted;
+          process.exitCode = 1;
+          startupLogger.error(errorFields(error, { stage: name }), 'Host shutdown stage failed');
+        }
+        return !deadline.aborted;
+      }
       unsubscribeCursor();
       stopListening();
-      await commands.close();
-      await Promise.all([...writers.values()].map((writer) => writer.drain()));
-      for (const socket of sockets) socket.end();
-      await runtime.close();
-      await store!.close();
+      await stage('commands', 2500, () => commands.close());
+      const repliesDrained = await stage('replies', 1000, () =>
+        Promise.all([...writers.values()].map((writer) => writer.drain())),
+      );
+      for (const socket of sockets) {
+        if (repliesDrained) socket.destroySoon();
+        else socket.destroy();
+      }
+      await stage('runtime', 3000, () => runtime.close());
+      const storageClosed = await stage('storage', 1500, () => store!.close());
+      cleanupSockets();
+      // Keep the lease until process exit when a still-running worker could hold a transaction.
+      if (storageClosed) await stage('ownership', 5000, () => ownership.release());
+      if (timedOut) process.exit(1);
+      process.off('SIGINT', requestShutdown);
+      process.off('SIGTERM', requestShutdown);
       stopCrashDiagnostics();
       diagnostics.close();
-      await ownership.release();
     }
-    process.once('SIGINT', () => void shutdown());
-    process.once('SIGTERM', () => void shutdown());
+    process.once('SIGINT', requestShutdown);
+    process.once('SIGTERM', requestShutdown);
   } catch (error) {
     try {
       try {
@@ -272,7 +312,11 @@ function installCrashDiagnostics(logger: ReturnType<typeof createHostLogger>, cl
     process.off('exit', cleanup);
   };
 }
-function failure(requestId: string, error: unknown): ProtocolReply {
+function failure(
+  requestId: string,
+  error: unknown,
+  diagnosticId: string,
+): Extract<ProtocolReply, { ok: false }> {
   const runtimeError = error instanceof RuntimeError ? error : undefined;
   const code = runtimeError?.code ?? 'INTERNAL';
   const detail = runtimeError && parseCommandErrorDetail(code, runtimeError.message);
@@ -284,7 +328,7 @@ function failure(requestId: string, error: unknown): ProtocolReply {
       message:
         (detail ? formatCommandErrorDetail(detail) : 'Command failed') +
         ' [diagnosticId: ' +
-        randomUUID() +
+        diagnosticId +
         ']',
       retryable: ['VERSION_CONFLICT', 'STORAGE_BUSY', 'HOST_BUSY', 'SESSION_BUSY'].includes(code),
     },

@@ -51,6 +51,7 @@ type WorkerResult<Method extends keyof SqliteWorkerMethods> = Awaited<
 
 export interface SqliteStore extends RuntimeCommit, EventReader, JournalWriter {
   readonly epoch: number;
+  readonly failure: RuntimeError | undefined;
   readonly startupTimings: { readonly checkpointMs: number; readonly replayMs: number };
   snapshot(): Promise<{
     generation: number;
@@ -130,6 +131,7 @@ export interface SqliteStoreOptions {
   maxQueue?: number;
   artifactRoot?: string;
   checkpointInterval?: number;
+  stallTimeoutMs?: number;
 }
 
 export interface SqliteWorkerStore extends SqliteStore {
@@ -164,10 +166,22 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
   let closed = false;
   let closing: Promise<void> | undefined;
   let failure: RuntimeError | undefined;
+  let stallTimer: ReturnType<typeof setTimeout> | undefined;
+  const stallTimeoutMs = options.stallTimeoutMs;
+  function watchProgress() {
+    clearTimeout(stallTimer);
+    stallTimer = undefined;
+    if (stallTimeoutMs === undefined || !pending.size) return;
+    stallTimer = setTimeout(() => {
+      fail('storage worker stopped responding');
+      void worker.terminate().catch(() => undefined);
+    }, stallTimeoutMs).unref();
+  }
   worker.on('message', ({ id, value, error }: SqliteWorkerReply) => {
     const request = pending.get(id);
     if (!request) return;
     pending.delete(id);
+    watchProgress();
     if (error) request.reject(new RuntimeError(error.code, error.message));
     else request.resolve(value);
   });
@@ -178,6 +192,7 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
     failure = error;
     for (const request of pending.values()) request.reject(error);
     pending.clear();
+    watchProgress();
   };
   worker.on('error', (cause) => fail(cause.message, cause));
   worker.on('exit', (code) => fail(`storage worker exited ${code}`));
@@ -194,10 +209,12 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
     const id = ++nextId;
     return new Promise<WorkerResult<Method>>((resolve, reject) => {
       pending.set(id, { resolve: (value) => resolve(value as WorkerResult<Method>), reject });
+      if (method !== 'open' && pending.size === 1) watchProgress();
       try {
         worker.postMessage({ id, method, args } satisfies SqliteWorkerRequest<Method>);
       } catch (error) {
         pending.delete(id);
+        if (!pending.size) watchProgress();
         reject(error);
       }
     });
@@ -244,6 +261,9 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
   };
   return {
     epoch: opened.epoch,
+    get failure() {
+      return failure;
+    },
     startupTimings: opened.startupTimings,
     commit: (request: CommitRequest) => notifyCommit(call('commit', request)),
     appendJournal: (request: JournalAppendRequest) => notifyCommit(call('appendJournal', request)),

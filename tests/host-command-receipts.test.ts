@@ -125,7 +125,11 @@ it('rolls back v2 identity with events, heads, checkpoint and receipt and preser
     }
     if (!preparedConfig) throw new Error('Missing the resolved configuration for the legacy receipt');
     // Version-one Hosts stored complete caller limits and did not record per-field override intent.
-    const { runtimeOverrides: _overrides, ...legacyPreparedConfig } = preparedConfig;
+    const {
+      runtimeOverrides: _overrides,
+      teamMaxConcurrency: _teamCap,
+      ...legacyPreparedConfig
+    } = preparedConfig;
     const legacyCommand = {
       ...command,
       input: { ...command.input, config: { ...legacyPreparedConfig, limits: legacyConfig.limits } },

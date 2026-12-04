@@ -447,7 +447,7 @@ async function runPipedRepl(options: ReplOptions, hostOptions: HostLaunchOptions
 
   let inputClosed = false;
   let exitRequested = false;
-  const runObserver = createReplRunObserver(state.workdir, state.runCursors);
+  const runObserver = createReplRunObserver(state.workdir, state.runCursors, connection.recover);
   let sigintArmed = false;
   let sigintTimer: ReturnType<typeof setTimeout> | undefined;
   const lineQueue: string[] = [];
@@ -715,7 +715,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   let retainedContextTelemetry: AgentContextMetrics | undefined;
   let todos: TodoItem[] = [];
   let exiting = false;
-  const runObserver = createReplRunObserver(state.workdir, state.runCursors);
+  const runObserver = createReplRunObserver(state.workdir, state.runCursors, connection.recover);
   let followingRun: string | undefined;
   let pendingRun: Promise<HostCommandResults['run.submit']> | undefined;
   const runStarts = new Map<string, number>();

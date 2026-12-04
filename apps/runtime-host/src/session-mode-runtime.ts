@@ -58,7 +58,7 @@ interface ModeRuntime {
     readonly driverFailures: readonly { runId: string; code: string; diagnosticId: string }[];
   };
   handle(request: HostProtocolRequest, signal?: AbortSignal): Promise<JsonValue>;
-  recoverRuns(runIds: readonly RunId[]): Promise<void>;
+  recoverRun(runId: RunId, onPrepared: () => void): Promise<void>;
   activePlugins(): readonly LoadedHostPlugin[];
   reloadPlugins(): Promise<PluginStatus>;
   reloadPlugin(id: string): Promise<PluginStatus>;
@@ -103,6 +103,7 @@ export async function createSessionModeRuntime({
   let mountQueue = Promise.resolve();
   let closing = false;
   let closeTask: Promise<void> | undefined;
+  const recoveryFailures: ModeRuntime['status']['driverFailures'][number][] = [];
 
   function resolve(selector: string) {
     const mode = resolveModeSelector(selector, availableModes);
@@ -240,7 +241,10 @@ export async function createSessionModeRuntime({
     // Pre-Mode logs used a legacy non-versioned name. A removed versioned Mode cannot
     // safely execute its Run's frozen tools or sandbox settings on a different mount.
     const ref = canonical || (config.modeRef?.includes('@') ? config.modeRef : defaultRef);
-    return serializeMount(() => useMount(ref, route.sessionId));
+    return serializeMount(() => {
+      if (closing) throw new RuntimeError('HOST_CLOSING', 'Host is shutting down');
+      return useMount(ref, route.sessionId);
+    });
   }
 
   async function select(
@@ -368,7 +372,10 @@ export async function createSessionModeRuntime({
   return {
     get status(): ModeRuntime['status'] {
       const defaultStatus = mounts.get(defaultRef)?.runtime.status;
-      const driverFailures = [...mounts.values()].flatMap(({ runtime }) => runtime.status.driverFailures);
+      const driverFailures = [
+        ...recoveryFailures,
+        ...[...mounts.values()].flatMap(({ runtime }) => runtime.status.driverFailures),
+      ];
       if (defaultStatus) return { ...defaultStatus, driverFailures };
       const { sandbox: _sandbox, boardUrl: _board, ...status } = initialStatus;
       return { ...status, plugins: [], driverFailures };
@@ -388,10 +395,33 @@ export async function createSessionModeRuntime({
           }
           await processManager.stopRun(runId);
         }
-        for (const runId of await store.recoverableRuns()) {
-          const runtime = await runRuntime(runId);
-          await runtime.recoverRuns([runId]);
+        const runIds = await store.recoverableRuns();
+        let next = 0;
+        async function startNext(): Promise<void> {
+          if (closing || next >= runIds.length) return;
+          const runId = runIds[next++]!;
+          let released = false;
+          // The slot is for selecting the Mode and preparing the Run. Once prepared,
+          // a long-running model or tool request leaves the slot available to siblings.
+          const release = () => {
+            if (released) return;
+            released = true;
+            void startNext();
+          };
+          try {
+            const runtime = await runRuntime(runId);
+            if (!closing) await runtime.recoverRun(runId, release);
+          } catch (error) {
+            if (closing) return;
+            const diagnosticId = randomUUID();
+            const code = 'RUN_RECOVERY_INIT_FAILED';
+            recoveryFailures.push({ runId, code, diagnosticId });
+            if (recoveryFailures.length > 100) recoveryFailures.shift();
+            reportDiagnostic(logger, error, diagnosticId, code, { runId });
+            release();
+          }
         }
+        await Promise.all(runIds.slice(0, 8).map(() => startNext()));
       }),
     handle,
     reloadPlugins: () =>

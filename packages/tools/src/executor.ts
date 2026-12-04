@@ -8,6 +8,7 @@ import {
   tightenToolPermission,
   validateArtifactRef,
   validateStartedRun,
+  waitForOperation,
 } from '@saturn-universe/core';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
@@ -211,8 +212,9 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
         : isLimited(env.config.limits.wallTimeMs)
           ? env.config.limits.wallTimeMs
           : undefined;
+    const hasTeam = Boolean(env.config.team || (await d.state.team?.(input.runId)));
     if (calls.some((call) => call.status === 'outcome_unknown'))
-      return pause(d, env, input, 'tool_outcome_unknown', calls);
+      return pause(d, env, input, hasTeam, 'tool_outcome_unknown', calls);
     const validated = new Map<ToolCallId, import('@saturn-universe/core').JsonValue>();
     const approvals: EventIntent[] = [];
     for (const call of calls) {
@@ -293,8 +295,15 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
       if (!current.attempts.length && !current.approval) {
         let resources: readonly string[];
         try {
-          resources = await resolveResources(binding.handler, current.call.arguments.value, env);
+          resources = await resolveResources(
+            binding.handler,
+            current.call.arguments.value,
+            env,
+            input.signal,
+            current.definition.timeoutMs,
+          );
         } catch (error) {
+          if (input.signal.aborted) return executeBatch(input, stopReason);
           if (!(error instanceof RuntimeError)) throw error;
           await reject(d, env, current, error.code, error.message, true);
           continue;
@@ -318,9 +327,13 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
           try {
             permission = tightenToolPermission(
               permission,
-              await hook(structuredClone(request), structuredClone(permission)),
+              await waitForOperation(
+                AbortSignal.any([input.signal, AbortSignal.timeout(env.config.limits.toolTimeoutMs)]),
+                () => hook(structuredClone(request), structuredClone(permission)),
+              ),
             );
           } catch (error) {
+            if (input.signal.aborted) return executeBatch(input, stopReason);
             const diagnosticId = d.id();
             reportDiagnostic(d.logger, error, diagnosticId, 'TOOL_PERMISSION_HOOK_FAILED', {
               runId: input.runId,
@@ -419,7 +432,8 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
         callIds: calls.map((call) => call.call.id),
       };
     }
-    if (approvals.length || hasPendingApproval) return pause(d, env, input, 'approval', calls, approvals);
+    if (approvals.length || hasPendingApproval)
+      return pause(d, env, input, hasTeam, 'approval', calls, approvals);
     if (state.status === 'paused')
       return { status: 'paused', reason: state.pauseReason!, callIds: pending.map((call) => call.call.id) };
     let cursor = 0;
@@ -450,7 +464,7 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
             ['write_file', 'edit_file', 'apply_patch'].includes(definition.name);
           const serialKey = runControl
             ? ['control', input.runId, definition.name]
-            : ['scope', input.runId, scope?.key ?? (env.config.team ? input.runId : input.agentSessionId)];
+            : ['scope', input.runId, scope?.key ?? (hasTeam ? input.runId : input.agentSessionId)];
           const onWaiting = () => input.onToolWaiting?.(call.call.toolName, d.clock.now());
           const release =
             definition.concurrency === 'serial_per_run' && !outOfBand && !lockFiles
@@ -465,6 +479,7 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
               validated.get(call.call.id)!,
               deadlineAt,
               toolState,
+              hasTeam,
               lockFiles ? locks : undefined,
             );
           } finally {
@@ -474,7 +489,7 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
         }
       },
     );
-    if (env.config.team) {
+    if (hasTeam) {
       for (const result of await Promise.allSettled(workers))
         if (result.status === 'rejected') throw result.reason;
     } else await Promise.all(workers);
@@ -490,7 +505,7 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
       await reconcileUnknown(input, env, calls);
       calls = await reload(d, input, calls);
       if (calls.some((call) => call.status === 'outcome_unknown'))
-        return pause(d, env, input, 'tool_outcome_unknown', calls);
+        return pause(d, env, input, hasTeam, 'tool_outcome_unknown', calls);
       return executeBatch(input);
     }
     if (deadlineAt && Date.parse(d.clock.now()) >= Date.parse(deadlineAt))
@@ -699,6 +714,7 @@ async function invoke(
   value: import('@saturn-universe/core').JsonValue,
   deadlineAt: string | undefined,
   toolState: ToolBatchState,
+  hasTeam: boolean,
   fileLocks?: ToolLocks,
 ): Promise<void> {
   let call = original;
@@ -736,7 +752,7 @@ async function invoke(
     let resources: readonly string[] | undefined;
     if (handler.resolveResources) {
       try {
-        resources = await resolveResources(handler, value, env);
+        resources = await resolveResources(handler, value, env, input.signal, call.definition!.timeoutMs);
         const approved = call.approval?.request;
         if (
           resources.some((resource) => resource.startsWith(outsideWorkspacePrefix)) &&
@@ -754,6 +770,7 @@ async function invoke(
         )
           throw new RuntimeError('APPROVAL_SCOPE_CHANGED', 'Approved tool resources have changed');
       } catch (error) {
+        if (input.signal.aborted) continue;
         if (!(error instanceof RuntimeError)) throw error;
         if (!call.attempts.length) await reject(d, env, call, error.code, error.message);
         else
@@ -780,7 +797,7 @@ async function invoke(
           )
         : undefined;
     try {
-      const attempt = await startToolAttempt(d, env, input, call, deadlineAt);
+      const attempt = await startToolAttempt(d, env, input, call, deadlineAt, hasTeam);
       if (!attempt) return;
       call = await d.reader.read(call.call.id);
       const observation = await invokeObservation(
@@ -807,13 +824,23 @@ async function resolveResources(
   handler: ToolHandler,
   value: import('@saturn-universe/core').JsonValue,
   env: ExecutionEnvironment,
+  signal: AbortSignal,
+  timeoutMs: number,
 ): Promise<readonly string[]> {
-  return handler.resolveResources
-    ? handler.resolveResources(value, env.workingDirectory, {
+  if (!handler.resolveResources) return [env.workingDirectory];
+  const timeout = AbortSignal.timeout(Math.min(timeoutMs, env.config.limits.toolTimeoutMs));
+  try {
+    return await waitForOperation(AbortSignal.any([signal, timeout]), () =>
+      handler.resolveResources!(value, env.workingDirectory, {
         runId: env.route.runId,
         agentSessionId: env.route.agentSessionId,
-      })
-    : [env.workingDirectory];
+      }),
+    );
+  } catch (error) {
+    if (timeout.aborted && !signal.aborted)
+      throw new RuntimeError('TOOL_PREFLIGHT_TIMEOUT', 'Resolving tool resources timed out');
+    throw error;
+  }
 }
 
 async function waitForRetry(
@@ -854,6 +881,7 @@ async function startToolAttempt(
   input: ToolBatchInput,
   call: ToolExecution,
   deadlineAt: string | undefined,
+  hasTeam: boolean,
 ): Promise<ToolAttempt | undefined> {
   const stepId = d.id() as StepId;
   const attemptId = d.id() as AttemptId;
@@ -898,7 +926,7 @@ async function startToolAttempt(
     }
     if (
       current.status === 'paused' ||
-      (env.config.team
+      (hasTeam
         ? (await d.state.pendingTools(input.turnId)).some((item) => item.status === 'outcome_unknown')
         : current.unresolvedCallIds.length)
     )
@@ -1093,6 +1121,7 @@ async function pause(
   d: ExecutorDependencies,
   env: ExecutionEnvironment,
   input: ToolBatchInput,
+  hasTeam: boolean,
   reason: import('@saturn-universe/core').PauseReason,
   calls: readonly ToolExecution[],
   events: EventIntent[] = [],
@@ -1105,12 +1134,9 @@ async function pause(
         .filter((call) => call.status === 'outcome_unknown')
         .map((call) => call.call.id),
     };
-  if (
-    run.status === 'running' &&
-    (!env.config.team || (await d.state.turn(input.turnId)).status === 'running')
-  ) {
+  if (run.status === 'running' && (!hasTeam || (await d.state.turn(input.turnId)).status === 'running')) {
     events.push(d.journal.event('turn.paused', env.route, { turnId: input.turnId, reason }));
-    if (!env.config.team)
+    if (!hasTeam)
       events.push(
         d.journal.event(
           'run.paused',

@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { RuntimeError } from '@saturn-universe/core';
+import { RuntimeError, waitForOperation } from '@saturn-universe/core';
 import type { LoggerPort, ToolHandler } from '@saturn-universe/core';
 
 export type ContributionKey =
@@ -95,7 +95,7 @@ export class PluginContributions {
     return (this.disposal ??= Promise.resolve().then(async () => {
       for (const cleanup of this.cleanups.splice(0).reverse()) {
         try {
-          await cleanup(retired);
+          await waitForOperation(AbortSignal.timeout(3000), () => cleanup(retired));
         } catch {
           this.logger.error(
             { pluginId: this.pluginId, code: 'PLUGIN_CLEANUP_FAILED' },

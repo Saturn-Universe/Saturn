@@ -112,6 +112,28 @@ describe('real worker SQLite commits', () => {
     }
   });
 
+  it('marks storage unavailable when the worker stops replying to an admitted request', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/storage-worker-stall-'));
+    const store = await openSqliteStore({
+      filename: path.join(root, 'runtime.sqlite'),
+      instanceId: 'owner',
+      stallTimeoutMs: 100,
+    });
+    const post = vi.spyOn(Worker.prototype, 'postMessage').mockImplementationOnce(() => {});
+    try {
+      const failure = await store.head().catch((error: unknown) => error);
+      expect(failure).toMatchObject({
+        code: 'STORAGE_UNAVAILABLE',
+        message: 'storage worker stopped responding',
+      });
+      expect(store.failure).toBe(failure);
+      await expect(store.head()).rejects.toBe(failure);
+    } finally {
+      post.mockRestore();
+      await store.close().catch(() => undefined);
+    }
+  });
+
   it('drains admitted writes during concurrent close with a full queue', async () => {
     const root = await mkdtemp(path.resolve('.tmp/storage-close-queue-'));
     const filename = path.join(root, 'runtime.sqlite');
