@@ -12,7 +12,10 @@ import { CommandQueue } from '../apps/runtime-host/src/ipc.js';
 import { command, config, event, hash } from './fixtures/event-fixtures.js';
 
 const loop = vi.hoisted(() => ({
-  drive: vi.fn<(id: RunId, signal: AbortSignal) => Promise<void>>(),
+  drive:
+    vi.fn<
+      (id: RunId, signal: AbortSignal, prepare?: (signal: AbortSignal) => Promise<void>) => Promise<void>
+    >(),
   requestCancel:
     vi.fn<(id: RunId, commandId: CommandId, reason: string) => Promise<{ work: Promise<void> }>>(),
   resume: vi.fn(),
@@ -136,6 +139,37 @@ it('returns a recovery initialization Promise while scheduling all Run drives in
   }
 });
 
+it('limits startup recovery preparation without waiting for prepared Runs to finish', async () => {
+  const f = await fixture();
+  const first = gate();
+  const remaining = gate();
+  const driving = gate();
+  try {
+    for (let index = 0; index < 10; index++) await f.seed();
+    let started = 0;
+    loop.drive.mockImplementation(async (_id, signal, prepare) => {
+      const position = started++;
+      await (position === 0 ? first.promise : remaining.promise);
+      await prepare?.(signal);
+      await driving.promise;
+    });
+    await f.host.recover();
+    expect(started).toBe(8);
+    expect(
+      await f.send({ type: 'session.create', workspaceId: f.workspaceId, title: 'concurrent' }),
+    ).toHaveProperty('sessionId');
+    first.resolve();
+    await vi.waitFor(() => expect(started).toBe(9));
+    remaining.resolve();
+    await vi.waitFor(() => expect(started).toBe(10));
+  } finally {
+    first.resolve();
+    remaining.resolve();
+    driving.resolve();
+    await f.close();
+  }
+});
+
 it('releases the mutation lane after cancellation acceptance and records a later driver failure', async () => {
   const f = await fixture();
   const completion = gate();
@@ -165,6 +199,31 @@ it('releases the mutation lane after cancellation acceptance and records a later
     await queue.close();
   } finally {
     completion.resolve();
+    await f.close();
+  }
+});
+
+it('retries terminal writes when storage is temporarily busy during driver failure', async () => {
+  const f = await fixture();
+  try {
+    const run = await f.seed();
+    let failures = 0;
+    const append = f.store.appendJournal.bind(f.store);
+    vi.spyOn(f.store, 'appendJournal').mockImplementation((request) => {
+      if (request.events.some(({ type }) => type === 'run.failed') && failures < 2) {
+        failures++;
+        return Promise.reject(new RuntimeError('STORAGE_BUSY', 'injected queue pressure'));
+      }
+      return append(request);
+    });
+    loop.drive.mockRejectedValueOnce(new Error('driver failure'));
+    await f.host.recover();
+    await vi.waitFor(async () => expect((await f.store.stateReader.run(run.runId)).status).toBe('failed'));
+    expect(failures).toBe(2);
+    expect(f.host.status.driverFailures).toEqual([
+      expect.objectContaining({ runId: run.runId, code: 'DRIVER_FAILED' }),
+    ]);
+  } finally {
     await f.close();
   }
 });

@@ -4,6 +4,7 @@ import { CliError } from './cli-diagnostics.js';
 
 export const reconciliationOptions = {
   'tool-call': { type: 'string' },
+  'all-unknown': { type: 'boolean' },
   'not-applied': { type: 'boolean' },
   completed: { type: 'boolean' },
   'abandon-unknown': { type: 'boolean' },
@@ -19,16 +20,24 @@ export function reconciliationUsage(invocation: string): string {
     `${prefix} --not-applied --evidence REF`,
     `${prefix} --completed --result-json JSON --evidence REF`,
     `${prefix} --abandon-unknown --reason TEXT [--decided-by ID]`,
+    `  ${invocation} --all-unknown --abandon-unknown --reason TEXT [--decided-by ID]`,
   ].join('\n');
 }
 
 export type ReconciliationRequest = Extract<HostCommandInput, { type: 'tool.reconcile' }>;
+export type ReconciliationSelection =
+  | ReconciliationRequest
+  | {
+      readonly allUnknown: true;
+      readonly decision: Extract<ReconciliationRequest['decision'], { kind: 'abandon_unknown' }>;
+    };
 
 type Values = Partial<Record<keyof typeof reconciliationOptions, string | boolean | undefined>>;
 
-export function reconciliationCommand(values: Values): ReconciliationRequest | { readonly error: string } {
+export function reconciliationCommand(values: Values): ReconciliationSelection | { readonly error: string } {
   const {
     'tool-call': toolCallId,
+    'all-unknown': allUnknown,
     'not-applied': notApplied,
     completed,
     'abandon-unknown': abandonUnknown,
@@ -38,22 +47,24 @@ export function reconciliationCommand(values: Values): ReconciliationRequest | {
     'decided-by': decidedBy,
   } = values;
   if (
-    typeof toolCallId !== 'string' ||
-    !toolCallId ||
+    (allUnknown
+      ? toolCallId !== undefined || !abandonUnknown
+      : typeof toolCallId !== 'string' || !toolCallId) ||
     [notApplied, completed, abandonUnknown].filter(Boolean).length !== 1
   ) {
     return {
-      error: 'Provide --tool-call and exactly one of --not-applied, --completed, or --abandon-unknown',
+      error: 'Provide --tool-call and one reconciliation decision, or --all-unknown with --abandon-unknown',
     };
   }
-  const target = { type: 'tool.reconcile' as const, toolCallId };
+  const target = { type: 'tool.reconcile' as const, toolCallId: toolCallId as string };
   if (abandonUnknown) {
     if (typeof reason !== 'string' || !reason) return { error: '--abandon-unknown requires --reason' };
     if (evidence !== undefined || resultJson !== undefined)
       return { error: '--abandon-unknown cannot be combined with --evidence or --result-json' };
     const acceptedBy = decidedBy ?? 'cli';
     if (typeof acceptedBy !== 'string' || !acceptedBy) return { error: '--decided-by requires an actor ID' };
-    return { ...target, decision: { kind: 'abandon_unknown', acceptedBy, reason } };
+    const decision = { kind: 'abandon_unknown' as const, acceptedBy, reason };
+    return allUnknown ? { allUnknown: true, decision } : { ...target, decision };
   }
   const mode = completed ? '--completed' : '--not-applied';
   if (typeof evidence !== 'string' || !evidence) return { error: `${mode} requires --evidence` };

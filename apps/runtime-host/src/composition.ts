@@ -1,5 +1,6 @@
 import { realpath, stat } from 'node:fs/promises';
 import { randomUUID, createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 import {
@@ -1010,7 +1011,8 @@ async function assembleRuntime(
       .catch(async (error: unknown) => {
         const diagnosticId = randomUUID();
         const code = error instanceof RuntimeError ? error.code : 'DRIVER_FAILED';
-        failures.push({ runId, code, diagnosticId });
+        const driverFailure = { runId, code, diagnosticId };
+        failures.push(driverFailure);
         if (failures.length > 100) failures.shift();
         reportDiagnostic(logger, error, diagnosticId, 'DRIVER_FAILED', { runId });
         clearTimeout(deadlines.get(runId));
@@ -1032,11 +1034,16 @@ async function assembleRuntime(
             break;
           } catch (failureError) {
             if (
-              attempt < 2 &&
+              attempt < 4 &&
               failureError instanceof RuntimeError &&
-              ['INVALID_TRANSITION', 'VERSION_CONFLICT', 'PROJECTION_FAILED'].includes(failureError.code)
-            )
+              ['INVALID_TRANSITION', 'VERSION_CONFLICT', 'PROJECTION_FAILED', 'STORAGE_BUSY'].includes(
+                failureError.code,
+              )
+            ) {
+              await delay(25 * 2 ** attempt);
               continue;
+            }
+            driverFailure.code = 'DRIVER_FAILURE_PERSIST_FAILED';
             reportDiagnostic(logger, failureError, diagnosticId, 'DRIVER_FAILURE_PERSIST_FAILED', { runId });
             break;
           }
@@ -1147,7 +1154,7 @@ async function assembleRuntime(
     }
     schedule(runId);
   }
-  function recoverRuns(runIds?: readonly RunId[]) {
+  function recoverRun(runId: RunId, onPrepared?: () => void) {
     return recoverRuntime(
       {
         reader: store,
@@ -1167,8 +1174,22 @@ async function assembleRuntime(
         loop,
         signal: stop.signal,
       },
-      schedule,
-      runIds,
+      (id, prepare) => {
+        if (!onPrepared) {
+          schedule(id, prepare);
+          return;
+        }
+        const work = schedule(id, async (signal) => {
+          try {
+            await prepare(signal);
+          } finally {
+            onPrepared();
+          }
+        });
+        if (work) void work.then(onPrepared, onPrepared);
+        else onPrepared();
+      },
+      [runId],
     );
   }
   let stopRunsTask: Promise<void> | undefined;
@@ -1267,7 +1288,7 @@ async function assembleRuntime(
           : {}),
       };
     },
-    recoverRuns,
+    recoverRun,
     stopRuns,
     wakeTeam: loop.wakeTeam,
     worker,
@@ -1780,7 +1801,7 @@ async function assembleRuntime(
                   !state.unresolvedCallIds.length
                 )
                   throw error;
-                await recoverRuns([runId]);
+                await recoverRun(runId);
                 return { runId, cursor: await store.head() };
               }
             }

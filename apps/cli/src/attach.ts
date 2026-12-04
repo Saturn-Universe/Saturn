@@ -10,7 +10,11 @@ import type { CliOutput } from './results.js';
 
 export async function attach(
   root: HostTarget,
-  args: RunProgressArguments & { readonly initialPollMs?: number; readonly followPaused?: boolean },
+  args: RunProgressArguments & {
+    readonly initialPollMs?: number;
+    readonly followPaused?: boolean;
+    readonly recoverLocalHost?: (code: string, signal: AbortSignal) => Promise<void>;
+  },
   output: (frame: CliOutput) => void,
   signal: AbortSignal,
 ): Promise<{
@@ -29,6 +33,7 @@ export async function attach(
   const finished = () => observation.aborted || performance.now() >= deadline;
   let cursor = String(args.values.after ?? '0');
   let last = '';
+  let connectionFailures = 0;
   while (!finished()) {
     const requestTimeout = Math.min(
       MAX_HOST_REQUEST_TIMEOUT_MS,
@@ -41,6 +46,7 @@ export async function attach(
         signal: observation,
       });
       if (finished()) break;
+      connectionFailures = 0;
       cursor = page.cursor;
       const marker = JSON.stringify([
         cursor,
@@ -69,7 +75,9 @@ export async function attach(
       if (page.hasMore) continue;
     } catch (error) {
       if (finished()) break;
-      if (!(args.values.reconnect && reconnectable(error))) throw error;
+      const recover = args.recoverLocalHost;
+      const storageFailed = error instanceof CliError && error.code === 'STORAGE_UNAVAILABLE';
+      if (!(args.values.reconnect && (reconnectable(error) || (recover && storageFailed)))) throw error;
       nextPollMs = pollMs;
       if (last !== error.code)
         output({
@@ -79,6 +87,17 @@ export async function attach(
           error: { code: error.code, diagnosticId: error.diagnosticId, retryable: error.retryable },
         });
       last = error.code;
+      if (recover && (storageFailed || isHostConnectionError(error.code))) {
+        connectionFailures++;
+        if (storageFailed || error.code === 'HOST_UNAVAILABLE' || connectionFailures >= 3) {
+          try {
+            await recover(error.code, observation);
+          } catch (recoveryError) {
+            if (finished()) break;
+            throw recoveryError;
+          }
+        }
+      }
     }
     const remaining = deadline - performance.now();
     if (remaining <= 0) break;

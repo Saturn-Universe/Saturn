@@ -28,7 +28,7 @@ export interface ManagedHost {
 }
 
 export const DEFAULT_HOST_READY_TIMEOUT_MS = 60_000;
-const HOST_SHUTDOWN_TIMEOUT_MS = 2500;
+const HOST_SHUTDOWN_TIMEOUT_MS = 14_000;
 const HOST_STOP_OBSERVATION_MS = 3000;
 const HOST_RESTART_OWNERSHIP_MS = 5000;
 
@@ -119,9 +119,13 @@ export function buildHostSpawnEnv(baseEnv: NodeJS.ProcessEnv = process.env): Nod
   return baseEnv;
 }
 
-export async function ensureHost(root: string, options: HostLaunchOptions = {}): Promise<ManagedHost> {
+export async function ensureHost(
+  root: string,
+  options: HostLaunchOptions = {},
+  signal?: AbortSignal,
+): Promise<ManagedHost> {
   try {
-    const status = await sendHostCommand(root, { type: 'host.status' }, { timeoutMs: 8000 });
+    const status = await sendHostCommand(root, { type: 'host.status' }, { timeoutMs: 8000, signal });
     if (options.mode && !matchesModeSelector(options.mode, status.activeMode.ref, status.availableModes)) {
       throw new CliError('MODE_MISMATCH');
     }
@@ -131,6 +135,7 @@ export async function ensureHost(root: string, options: HostLaunchOptions = {}):
   }
 
   const hostEntry = await resolveHostEntry();
+  signal?.throwIfAborted();
   const flags: string[] = [];
   if (options.config) flags.push('--config', options.config);
   if (options.profile) flags.push('--profile', options.profile);
@@ -202,6 +207,13 @@ export async function ensureHost(root: string, options: HostLaunchOptions = {}):
       cleanup();
       reject(parseHostStartupError(stderrBuffer) ?? new CliError('HOST_UNAVAILABLE'));
     };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      child.kill();
+      reject(signal?.reason);
+    };
 
     const cleanup = () => {
       clearTimeout(timer);
@@ -209,12 +221,15 @@ export async function ensureHost(root: string, options: HostLaunchOptions = {}):
       child.stderr.off('data', onStderr);
       child.off('error', onError);
       child.off('close', onClose);
+      signal?.removeEventListener('abort', onAbort);
     };
 
     child.stdout.on('data', onStdout);
     child.stderr.on('data', onStderr);
     child.once('error', onError);
     child.once('close', onClose);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) onAbort();
   });
 
   // Drain remaining stdio streams so child buffers never block.
@@ -319,6 +334,7 @@ export async function restartHost(
   root: string,
   currentHost: ManagedHost | undefined,
   options: HostLaunchOptions,
+  signal?: AbortSignal,
 ): Promise<ManagedHost> {
   try {
     await stopHost(root, currentHost);
@@ -327,13 +343,14 @@ export async function restartHost(
   }
   const deadline = performance.now() + HOST_RESTART_OWNERSHIP_MS;
   for (;;) {
+    signal?.throwIfAborted();
     try {
-      return await ensureHost(root, options);
+      return await ensureHost(root, options, signal);
     } catch (error) {
       const remaining = deadline - performance.now();
       if (!(error instanceof CliError) || error.code !== 'WORKSPACE_OWNED' || remaining <= 0) throw error;
       // The listener may be gone while the previous process is still releasing its workspace lock.
-      await delay(Math.min(100, remaining));
+      await delay(Math.min(100, remaining), undefined, { signal });
       if (performance.now() >= deadline) throw error;
     }
   }
