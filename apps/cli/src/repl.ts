@@ -17,7 +17,7 @@ import type {
   TodoItem,
 } from '@saturn-universe/protocol';
 import { formatDuration } from './duration.js';
-import { CliError, formatDiagnosticReference } from './cli-diagnostics.js';
+import { CliError, formatCommandDiagnostic, formatDiagnosticReference } from './cli-diagnostics.js';
 import { approvalCommand, sendHostCommand } from './host-command.js';
 import type { HostLaunchOptions, ManagedHost } from './host-launcher.js';
 import { applyReplSessionMode, createReplHostConnection } from './repl-host.js';
@@ -134,10 +134,18 @@ function formatCliError(error: unknown): string {
     if (error.code === 'SANDBOX_UNAVAILABLE' || error.code === 'SANDBOX_IMAGE_MISSING') {
       return `Error: ${error.code} (diagnosticId=${error.diagnosticId}). Sandbox runtime or image is unavailable; build images via docker/sandboxes/build.sh or pass --allow-unsafe-sandbox-fallback for local debugging.`;
     }
-    return `Error: ${formatDiagnosticReference(error)}`;
+    return `Error: ${formatCommandDiagnostic(error, '/reconcile')}`;
   }
   if (error instanceof Error) return `Error: ${error.message}`;
   return 'Error: Command failed';
+}
+
+function pausedRunDetail(runId: string, reason: string): string {
+  const actions =
+    reason === 'PLUGIN_VERSION_UNAVAILABLE'
+      ? 'Restore the original plugin version and use /resume, or use /cancel to end this Run.'
+      : 'Use /reconcile or /resume after verification.';
+  return `[Paused] Run ${runId} reason=${reason}. ${actions}`;
 }
 
 function activeRestartMessage(targetMode?: string): string {
@@ -606,9 +614,7 @@ async function runPipedRepl(options: ReplOptions, hostOptions: HostLaunchOptions
         return;
       }
       if (result.status === 'paused') {
-        writeLine(
-          `[Paused] Run ${runId} reason=${result.pauseReason ?? 'unknown'}. Use /resume or /reconcile.`,
-        );
+        writeLine(pausedRunDetail(runId, result.pauseReason ?? 'unknown'));
         return;
       }
 
@@ -725,7 +731,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   // Keep only a small tail of the first history page for recently viewed sessions.
   const recentPages = new Map<string, readonly (OrbitalEntry & { readonly key: string })[]>();
   let interruptingRun: string | undefined;
-  let latestRunPausedOrCheckpoint = false;
+  let observedResumeState: { runId: string; state: 'paused' | 'checkpoint' | 'finished' } | undefined;
 
   const tui: OrbitalTui = createOrbitalTui({
     hints: SLASH_COMMAND_HINTS,
@@ -1183,6 +1189,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     let renderedViewGeneration = viewGeneration;
     let pauseReason: string | undefined;
     let terminalStatus: TerminalRunStatus | undefined;
+    let resumableCheckpoint =
+      observedResumeState?.runId === runId && observedResumeState.state === 'checkpoint';
     const toolEntries = new Map<string, OrbitalEntry>();
     const approvals = createApprovalQueue(
       state.workdir,
@@ -1316,7 +1324,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
 
           for (const event of newEvents) {
             if (event.type === 'run.failed' && event.error) reportedError = true;
-            if (event.type === 'run.failed' && event.checkpoint) latestRunPausedOrCheckpoint = true;
+            if (event.type === 'run.failed') resumableCheckpoint = Boolean(event.checkpoint);
             if (event.occurredAt) {
               if (event.type === 'run.started') {
                 const startedAt = Date.parse(event.occurredAt);
@@ -1741,17 +1749,26 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
 
       if (result.status === 'paused') {
         pauseReason = result.pauseReason ?? 'unknown';
-        latestRunPausedOrCheckpoint = true;
+        observedResumeState = { runId, state: 'paused' };
+        const actions =
+          pauseReason === 'PLUGIN_VERSION_UNAVAILABLE'
+            ? '恢复原插件版本后使用 /resume，或使用 /cancel 结束任务'
+            : '核对后使用 /reconcile 或 /resume 继续';
         tui.setEntry({
           kind: 'system',
-          text: `[已暂停] 原因：${pauseReason}，核对后使用 /reconcile 或 /resume 继续`,
-          detail: `[Paused] Run ${runId} reason=${pauseReason}. Use /reconcile or /resume after verification.`,
+          text: `[已暂停] 原因：${pauseReason}，${actions}`,
+          detail: pausedRunDetail(runId, pauseReason),
         });
         return;
       }
 
       const { status } = result;
       terminalStatus = status;
+      if (status)
+        observedResumeState = {
+          runId,
+          state: status === 'failed' && resumableCheckpoint ? 'checkpoint' : 'finished',
+        };
       if (status === 'failed' && !result.reportedError) {
         const details = await sendHostCommand(state.workdir, {
           type: 'run.query',
@@ -1839,7 +1856,6 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       pauseReason: undefined,
       thinking: { label: 'Saturn Orbiting', startedAt: Date.now(), tone: 'thinking' },
     });
-    latestRunPausedOrCheckpoint = false;
     let result: HostCommandResults['run.submit'];
     pendingRun = sendHostCommand(state.workdir, { type: 'run.submit', input });
     try {
@@ -1889,11 +1905,19 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
           return formatCliError(error);
         }
       }),
-    isPausedOrCheckpointedRun: () =>
-      Boolean(
-        state.lastRunId && (latestRunPausedOrCheckpoint || sessionSummary?.latestRun?.status === 'paused'),
-      ),
+    isPausedOrCheckpointedRun() {
+      const runId = state.lastRunId;
+      if (!runId) return false;
+      if (observedResumeState?.runId === runId) return observedResumeState.state !== 'finished';
+      const latest = sessionSummary?.latestRun;
+      return latest?.id === runId && latest.status === 'paused';
+    },
     pickSession: (sessions) => tui.promptResumeSession?.(sessions) ?? Promise.resolve(null),
+    onRunCancelRequested(runId) {
+      if (state.lastRunId !== runId) return;
+      observedResumeState = { runId, state: 'finished' };
+      tui.updateTelemetry({ pauseReason: undefined });
+    },
     promptChoice: (prompt) => tui.promptChoice(prompt),
     switchMode: restartConnection,
     restartHost: restartConnection,
@@ -1919,7 +1943,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         liveParentSessionId = info.member?.parentSessionId ?? info.id;
         if (info.member) liveMemberSessions.set(info.member.id, info.member.agentSessionId);
       }
-      latestRunPausedOrCheckpoint = info.latestRun?.status === 'paused';
+      observedResumeState = undefined;
       if (restoredSessionId !== info.id) {
         viewGeneration += 1;
         tui.closeSideQuestion();
