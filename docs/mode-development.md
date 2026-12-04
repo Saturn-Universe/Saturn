@@ -139,7 +139,7 @@ strict_evidence = true
 backend = "docker"                # "host" | "docker" | "gvisor" | "sysbox"
 scope = "per_run_and_worker"      # "none" | "per_run_and_worker"
 image = "saturn-sandbox:latest"   # Local tag; set this to the image actually installed
-network = "none"                  # "none" | "internal" | "proxy"
+network = "none"                  # "none" | "internal" | "proxy" | "strict_proxy" | "bridge"
 # network_name = "my-internal-net"
 # proxy_url = "http://127.0.0.1:8888"
 # cap_add = ["SYS_PTRACE"]
@@ -161,6 +161,59 @@ disk_soft_limit_mb = 2048
 mode = "ttl"                      # "always" | "on_success" | "ttl"
 ttl_hours = 24
 ```
+
+### Container proxies and CA mounts
+
+Use `network = "proxy"` for ordinary proxy configuration. The sandbox keeps its configured Docker network, which defaults to `bridge`. Saturn sets both cases of the HTTP and HTTPS proxy variables from `proxy_url`. To reach a proxy on a Linux Docker host, opt in to Docker's host gateway mapping.
+
+```toml
+[modes."code-audit@1".sandbox]
+backend = "docker"
+scope = "per_run_and_worker"
+network = "proxy"
+proxy_url = "http://host.docker.internal:8888"
+
+[modes."code-audit@1".sandbox.extra_hosts]
+"host.docker.internal" = "host-gateway"
+```
+
+Trusted Mode plugins can register a resolver during setup. The same resolved configuration is used for the Run's main and worker sandboxes. Use `scope: 'run'` to allocate a different proxy port for each Run, or `scope: 'session'` to reuse the contribution within a Session. Run contributions take precedence over Session contributions, which take precedence over static Mode values. The plugin owns the lifetime of files and proxy processes it supplies. Mount destinations must be under `/readonly/`.
+
+```ts
+api.registerSandboxConfigProvider?.({
+  id: 'service-proxy',
+  scope: 'run',
+  async resolve({ runId, signal }) {
+    const { port, certificatePath } = await proxyForRun(runId, signal);
+    const certificate = '/readonly/internal-ca.pem';
+    return {
+      proxyUrl: `http://host.docker.internal:${port}`,
+      readonlyMounts: [{ hostPath: certificatePath, containerPath: certificate }],
+      env: {
+        SSL_CERT_FILE: certificate,
+        NODE_EXTRA_CA_CERTS: certificate,
+        REQUESTS_CA_BUNDLE: certificate,
+        NO_PROXY: 'localhost,127.0.0.1',
+      },
+    };
+  },
+});
+```
+
+Use `network = "strict_proxy"` when workload containers must have restricted egress. Docker Engine 28 or later must support internal bridge networks with isolated gateway mode. Each workload starts on its own internal bridge without a host gateway or default route. A Saturn-managed proxy is the only container on that bridge that also joins the outbound bridge. The proxy permits HTTP and HTTPS CONNECT requests to the configured exact destination hosts and ports. If the proxy exits, direct access remains blocked. The Host removes both containers and the isolated bridge when the workload ends.
+
+```toml
+[modes."code-audit@1".sandbox]
+backend = "docker"
+scope = "per_run_and_worker"
+network = "strict_proxy"
+
+[modes."code-audit@1".sandbox.strict_proxy]
+allowed_destinations = ["packages.example.com:443", "status.example.com:80"]
+# image = "saturn-sandbox:latest"
+```
+
+The proxy image must be installed locally and provide Python 3.11 or later. In strict mode, the Host owns proxy variables and network attachment. CA mounts and other application environment variables remain configurable.
 
 ### Role tool access and reasoning
 

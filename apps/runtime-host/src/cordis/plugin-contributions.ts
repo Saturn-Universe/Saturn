@@ -4,7 +4,7 @@ import type { LoggerPort, ToolHandler } from '@saturn-universe/core';
 
 export type ContributionKey =
   | { kind: 'model'; ref: string }
-  | { kind: 'tool' | 'context' | 'hook'; id: string; version: string; scopeKey?: string };
+  | { kind: 'tool' | 'context' | 'hook' | 'sandbox'; id: string; version: string; scopeKey?: string };
 type Cleanup = () => void | Promise<void>;
 type Registration = {
   deactivate: () => void;

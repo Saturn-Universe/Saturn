@@ -176,6 +176,14 @@ function mergeSandbox(
   const network = raw?.network ?? base?.network;
   const networkName = raw?.network_name ?? base?.networkName;
   const proxyUrl = raw?.proxy_url ?? base?.proxyUrl;
+  const env = raw?.env ?? base?.env;
+  const extraHosts = raw?.extra_hosts ?? base?.extraHosts;
+  const strictProxy = raw?.strict_proxy
+    ? {
+        allowedDestinations: raw.strict_proxy.allowed_destinations,
+        ...(raw.strict_proxy.image !== undefined ? { image: raw.strict_proxy.image } : {}),
+      }
+    : base?.strictProxy;
   const capAdd = raw?.cap_add ?? base?.capAdd;
   const readonlyMounts =
     raw?.readonly_mounts !== undefined
@@ -222,6 +230,9 @@ function mergeSandbox(
     ...(network !== undefined ? { network } : {}),
     ...(networkName !== undefined ? { networkName } : {}),
     ...(proxyUrl !== undefined ? { proxyUrl } : {}),
+    ...(env !== undefined ? { env } : {}),
+    ...(extraHosts !== undefined ? { extraHosts } : {}),
+    ...(strictProxy !== undefined ? { strictProxy } : {}),
     ...(capAdd !== undefined ? { capAdd: [...capAdd] } : {}),
     ...(readonlyMounts !== undefined ? { readonlyMounts: [...readonlyMounts] } : {}),
     ...(kvm !== undefined ? { kvm } : {}),

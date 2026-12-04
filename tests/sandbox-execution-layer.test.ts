@@ -16,6 +16,7 @@ import type {
   WorkspaceId,
 } from '@saturn-universe/core';
 import { openSqliteStore } from '@saturn-universe/storage';
+import { SATURN_PLUGIN_SDK_VERSION } from '@saturn-universe/plugin-sdk';
 import type {
   ContainerInspectState,
   ContainerRunner,
@@ -499,6 +500,64 @@ fallback_policy = "fail_closed"
     } finally {
       await manager.dispose();
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves a trusted Mode plugin’s sandbox settings separately for each Run', async () => {
+    const stub = createMockRunner();
+    const f = await createSandboxHarness(() => ({ response: nativeResponse() }), { runner: stub.runner });
+    try {
+      const config = (await readFile(f.configFile, 'utf8')).split('[modes."container@1".sandbox]')[0]!;
+      await writeFile(
+        f.configFile,
+        config +
+          `
+[modes."container@1".sandbox]
+backend = "docker"
+network = "proxy"
+proxy_url = "http://host.docker.internal:8888"
+extra_hosts = { "host.docker.internal" = "host-gateway" }
+[modes."container@1".plugins.proxy]
+entry = "./proxy.mjs"
+`,
+      );
+      await writeFile(
+        path.join(f.home, 'package.json'),
+        JSON.stringify({
+          name: 'proxy-fixture',
+          type: 'module',
+          private: true,
+          peerDependencies: { '@saturn-universe/plugin-sdk': SATURN_PLUGIN_SDK_VERSION },
+        }),
+      );
+      await writeFile(
+        path.join(f.home, 'proxy.mjs'),
+        `
+export default { id: 'proxy', kind: 'saturn-registrar', apiVersion: 1, version: '1',
+  setup(api) {
+    api.registerSandboxConfigProvider({
+      id: 'network', scope: 'run',
+      resolve({ runId }) { return { env: { ACTIVE_SANDBOX_RUN: runId } }; }
+    });
+  }
+};`,
+      );
+      await f.start();
+      const { workspaceId, sessionId } = await f.createWorkspaceAndSession();
+      for (const request of ['first run', 'next run']) {
+        const { runId } = (await f.send({
+          type: 'run.submit',
+          input: { workspaceId, sessionId, content: [{ type: 'text', text: request }] },
+        })) as { runId: RunId };
+        await f.waitFor(runId, 'completed');
+        expect(stub.started.find(({ spec }) => spec.runId === runId)?.spec).toMatchObject({
+          proxyUrl: 'http://host.docker.internal:8888',
+          extraHosts: { 'host.docker.internal': 'host-gateway' },
+          env: { ACTIVE_SANDBOX_RUN: runId },
+        });
+      }
+    } finally {
+      await f.close();
     }
   });
 
