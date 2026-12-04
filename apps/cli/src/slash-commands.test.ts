@@ -452,10 +452,20 @@ it('registers and validates /btw and /steer and passes literal text through thei
   hooks.isRunActive = () => true;
   for (const command of ['/btw', '/steer']) {
     expect(isImmediateSlashCommand(command)).toBe(true);
-    expect(SLASH_COMMAND_HINTS.find((hint) => hint.command === command)?.takesArgs).toBe(true);
-    expect(renderReplHelp()).toContain(command);
     await handleSlashCommand(command + '   ', state, hooks);
   }
+  expect(SLASH_COMMAND_HINTS.find((hint) => hint.command === '/btw')?.takesArgs).toBe(true);
+  expect(SLASH_COMMAND_HINTS.some((hint) => hint.command === '/steer')).toBe(false);
+  expect(renderReplHelp()).toContain('/btw');
+  expect(isImmediateSlashCommand('/usage')).toBe(true);
+  expect(isImmediateSlashCommand('/help')).toBe(true);
+  expect(isImmediateSlashCommand('/config check')).toBe(true);
+  expect(isImmediateSlashCommand('/config init')).toBe(false);
+  expect(isImmediateSlashCommand('/mcp list')).toBe(true);
+  expect(isImmediateSlashCommand('/mcp trust')).toBe(false);
+  expect(isImmediateSlashCommand('/skill list')).toBe(true);
+  expect(isImmediateSlashCommand('/skill toggle demo')).toBe(false);
+  expect(isImmediateSlashCommand('/update')).toBe(true);
   expect(lines).toEqual(['Usage: /btw <question>', 'Usage: /steer <message>']);
   expect(show).not.toHaveBeenCalled();
   expect(steer).not.toHaveBeenCalled();
@@ -1155,7 +1165,7 @@ describe('global config sync, /skill, and /mcp slash commands', () => {
       await handleSlashCommand('/permission strict', state, hooks);
       await handleSlashCommand('/effort high', state, hooks);
       await handleSlashCommand('/effort worker low', state, hooks);
-      await handleSlashCommand('/profile p2', state, hooks);
+      await handleSlashCommand('/model p2', state, hooks);
       await handleSlashCommand('/mode security', state, hooks);
 
       const { parse } = await import('smol-toml');
@@ -1174,7 +1184,7 @@ describe('global config sync, /skill, and /mcp slash commands', () => {
       // Resetting with default/clear removes override keys cleanly
       await handleSlashCommand('/effort default', state, hooks);
       await handleSlashCommand('/effort worker default', state, hooks);
-      await handleSlashCommand('/profile default', state, hooks);
+      await handleSlashCommand('/model default', state, hooks);
       const afterReset = parse(await readFile(userCfgPath, 'utf8')) as {
         default_profile?: string;
         run_defaults?: Record<string, unknown>;
@@ -1527,7 +1537,37 @@ describe('/board slash command', () => {
     expect(await handleSlashCommand('/board', state, hooks)).toBe('continue');
     expect(lines.at(-1)).toContain('没有可用的插件看板 WebUI 地址');
 
-    expect(SLASH_COMMAND_HINTS.some((item) => item.command === '/board')).toBe(true);
-    expect(renderReplHelp()).toContain('/board');
+    expect(SLASH_COMMAND_HINTS.some((item) => item.command === '/board')).toBe(false);
+    expect(SLASH_COMMAND_HINTS.some((item) => item.command === '/profile')).toBe(false);
+    expect(SLASH_COMMAND_HINTS.some((item) => item.command === '/pwd')).toBe(false);
+  });
+
+  it('routes read-only /usage through showInfoOverlay immediately without polluting the timeline', async () => {
+    const state: ReplState = {
+      ...createState(),
+      sessionId: 'sess-live',
+      host: { owned: true, status: hostStatusFixture({ modelId: 'gpt-5', contextWindow: 128_000 }) },
+    };
+    const { hooks, lines } = createHooks();
+    const overlays: { title: string; text: string }[] = [];
+    hooks.showInfoOverlay = (title, load) => {
+      void load().then((text) => overlays.push({ title, text }));
+    };
+    vi.mocked(client.request).mockResolvedValueOnce({
+      requestId: 'req-usage-1',
+      ok: true,
+      result: {
+        modelId: 'gpt-5',
+        contextWindow: 128_000,
+        main: { inputTokens: 1000, cachedInputTokens: 500, outputTokens: 200, reasoningTokens: 0 },
+        subagent: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0 },
+        total: { inputTokens: 1000, cachedInputTokens: 500, outputTokens: 200, reasoningTokens: 0 },
+      },
+    });
+    expect(await handleSlashCommand('/usage', state, hooks)).toBe('continue');
+    await vi.waitFor(() => expect(overlays).toHaveLength(1));
+    expect(overlays[0]?.title).toBe('用量统计');
+    expect(overlays[0]?.text).toContain('gpt-5');
+    expect(lines).toEqual([]);
   });
 });

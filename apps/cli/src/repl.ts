@@ -321,9 +321,9 @@ function resolveProfileTelemetry(state: ReplState, status?: HostStatusSnapshot, 
     if (status.sandbox?.fallbackActive) {
       warning = `UNSAFE SANDBOX FALLBACK (${status.sandbox.backend} → host)`;
     } else if (!profiles.length && !status.modelId) {
-      warning = 'No profile configured · run /config init';
+      warning = '未配置 Provider · /provider';
     } else if (active && active.ready === false) {
-      warning = `Missing credential for ${active.name} · /config check`;
+      warning = `缺少 ${active.name} 凭据 · /provider`;
     }
   }
   return {
@@ -1979,6 +1979,18 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
           return formatCliError(error);
         }
       }),
+    showInfoOverlay: (title, load, subtitle) =>
+      tui.showInfoOverlay(
+        title,
+        async (signal) => {
+          try {
+            return await load(signal);
+          } catch (error) {
+            return formatCliError(error);
+          }
+        },
+        subtitle,
+      ),
     isPausedOrCheckpointedRun() {
       const runId = state.lastRunId;
       if (!runId) return false;
