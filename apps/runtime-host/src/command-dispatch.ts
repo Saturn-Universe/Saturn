@@ -33,6 +33,7 @@ const commandLanes = {
   'session.mode.select': 'mutations',
   'surface.compact': 'mutations',
   'tool.approval.resolve': 'mutations',
+  'operator.respond': 'mutations',
   'tool.reconcile': 'mutations',
   'workspace.create': 'mutations',
   'session.btw': 'sideQuestions',

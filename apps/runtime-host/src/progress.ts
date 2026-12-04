@@ -183,7 +183,7 @@ export async function runProgress(
   }
   const pendingApprovals = (await store.pendingApprovals(command.runId)).flatMap((tool) => {
     if (tool.approval?.status !== 'pending') return [];
-    const { approvalId, toolCallId, resources, reason, expiresAt } = tool.approval.request;
+    const { approvalId, toolCallId, resources, reason, expiresAt, operator } = tool.approval.request;
     return [
       {
         approvalId,
@@ -194,6 +194,7 @@ export async function runProgress(
         resources: [...resources],
         reason,
         expiresAt,
+        ...(operator ? { operator } : {}),
       },
     ];
   });
@@ -306,7 +307,12 @@ function progressEvent(event: RuntimeEvent, memberBySession: ReadonlyMap<string,
   const summary: ProgressEventRow = {
     id: event.id,
     position: event.position,
-    type: event.type,
+    type:
+      event.type === 'tool.approval.requested' && event.payload.request.operator
+        ? 'operator.requested'
+        : event.type === 'tool.approval.resolved' && event.payload.decision.operatorResponse
+          ? 'operator.resolved'
+          : event.type,
     occurredAt: event.occurredAt,
   };
   if (event.scope.kind === 'agent_session') {
@@ -337,8 +343,9 @@ function progressEvent(event: RuntimeEvent, memberBySession: ReadonlyMap<string,
     summary.toolCallId = event.payload.attempt.toolCallId;
     summary.stepId = event.payload.attempt.stepId;
   }
-  if (event.type === 'tool.approval.requested')
+  if (event.type === 'tool.approval.requested') {
     summary.approval = JSON.parse(JSON.stringify(event.payload.request)) as JsonValue;
+  }
   if (event.type === 'tool.approval.resolved') {
     summary.approvalId = event.payload.decision.approvalId;
     summary.approved = event.payload.decision.approved;

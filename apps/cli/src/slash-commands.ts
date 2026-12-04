@@ -57,8 +57,10 @@ import {
 import { exportSessionToJsonl, formatByteSize } from './export.js';
 import type { ProviderWizardResult } from './tui-provider-wizard.js';
 import { formatTokenCompact } from './usage.js';
+import { operatorCommand } from './operator-command.js';
 
 export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesArgs?: boolean })[] = [
+  { command: '/respond', summary: '回应或取消当前运行的人工请求', takesArgs: true },
   {
     command: '/provider',
     summary: '添加或更新 AI Provider',
@@ -1147,6 +1149,19 @@ export async function handleSlashCommand(
       });
       hooks.onRunCancelRequested?.(result.runId);
       hooks.writeLine(`Run ${result.runId} ${result.status ?? 'cancel_requested'}`);
+      return 'continue';
+    }
+
+    case '/respond': {
+      const runId = requireRunId(undefined, state);
+      await hooks.ensureConnected();
+      const result = await sendHostCommand(state.workdir, operatorCommand(runId, args));
+      hooks.writeLine(
+        result.outcome === 'resolved'
+          ? `Operator response sent · ${result.requestId}`
+          : `Operator request already resolved · ${result.requestId}`,
+      );
+      await hooks.followRun(runId, state.runCursors.get(runId) ?? '0');
       return 'continue';
     }
 

@@ -109,6 +109,7 @@ export async function resolveRunApproval(
   const selected = run.tools?.find(
     ({ call, approval }) =>
       approval &&
+      !approval.request.operator &&
       (explicitPair || approval.status === 'pending') &&
       (approvalId === undefined || approval.request.approvalId === approvalId) &&
       (toolCallId === undefined || call.id === toolCallId),

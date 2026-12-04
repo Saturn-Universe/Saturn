@@ -81,6 +81,7 @@ it('allows only a Lead to control a run and keeps approval identity on the Host'
   };
   for (const command of [
     approval,
+    { type: 'operator.respond', runId: 'run', requestId: 'request', response: { kind: 'external_complete' } },
     { type: 'run.cancel', runId: 'run', reason: 'Done' },
     { type: 'run.resume', runId: 'run' },
   ]) {
@@ -93,6 +94,17 @@ it('allows only a Lead to control a run and keeps approval identity on the Host'
       );
     }
   }
+  expect(() =>
+    decodeRemoteCommand(
+      envelope({
+        type: 'operator.respond',
+        runId: 'run',
+        requestId: 'request',
+        response: { kind: 'external_complete', code: '123456' },
+      }),
+      'lead',
+    ),
+  ).toThrow('INVALID_COMMAND');
   for (const field of [{ decidedAt: new Date().toISOString() }, { decidedBy: 'spoofed' }]) {
     const command = { ...approval, decision: { ...approval.decision, ...field } };
     expect(() => decodeRemoteCommand(envelope(command), 'lead')).toThrow('INVALID_COMMAND');

@@ -18,6 +18,7 @@ const fields = {
   'run.cancel': ['runId', 'reason'],
   'run.resume': ['runId'],
   'tool.approval.resolve': ['decision', 'resume'],
+  'operator.respond': ['runId', 'requestId', 'response'],
   'session.create': ['workspaceId', 'title'],
   'session.btw': ['sessionId', 'agentSessionId', 'question'],
   'workspace.query': [],

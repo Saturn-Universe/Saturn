@@ -253,7 +253,17 @@ it('preserves historical snapshot bytes across all six tool plugin mount orders'
           expect.objectContaining({ name: 'grep', version: '1' }),
         ]),
       );
-      const admitted = tools.freeze({ modeRef: 'default@1', toolSetVersion: current } as RunConfig);
+      const currentConfig = { modeRef: 'default@1', toolSetVersion: current } as RunConfig;
+      const admitted = tools.freeze(currentConfig, undefined, false, { admission: true });
+      expect(currentSnapshot.definitions).not.toContainEqual(
+        expect.objectContaining({ name: 'ask_operator' }),
+      );
+      expect(tools.freeze(currentConfig).pluginBindings.tools).not.toContainEqual(
+        expect.objectContaining({ name: 'ask_operator' }),
+      );
+      expect(admitted.toolSnapshot?.definitions).toContainEqual(
+        expect.objectContaining({ name: 'ask_operator', version: '1' }),
+      );
       const spawn = admitted.toolSnapshot?.definitions.find(({ name }) => name === 'spawn_team');
       expect(spawn).toMatchObject({ version: '5' });
       expect(spawn?.inputSchema).not.toHaveProperty('properties.members.maxItems');

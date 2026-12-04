@@ -23,6 +23,7 @@ import {
 } from '@saturn-universe/core';
 import type {
   AgentSessionId,
+  ApprovalId,
   RequestId,
   SessionId,
   HostProtocolRequest,
@@ -48,6 +49,7 @@ import type {
 } from '@saturn-universe/protocol';
 import type { SqliteStore } from '@saturn-universe/storage';
 import {
+  askOperatorToolName,
   createProcessManager,
   createToolExecutor,
   dataReviewToolSet,
@@ -299,7 +301,7 @@ async function assembleRuntime(
   async function emitWorkerLifecycle(event: import('@saturn-universe/plugin-sdk').WorkerLifecycleEvent) {
     for (const listener of [...workerLifecycleListeners]) {
       try {
-        await listener(event);
+        await listener(structuredClone(event));
       } catch (error) {
         logger.error(
           {
@@ -523,8 +525,16 @@ async function assembleRuntime(
   };
   const hooks = (config: RunConfig, env: ExecutionEnvironment) =>
     hookRegistry.forBindings(config.pluginBindings?.hooks ?? [], executionTarget(env));
-  function freezeContributions(config: RunConfig, target: ContributionTarget, legacyTeamTools: boolean) {
-    const { toolSnapshot, pluginBindings } = tools.freeze(config, target, legacyTeamTools);
+  function freezeContributions(
+    config: RunConfig,
+    target: ContributionTarget,
+    legacyTeamTools: boolean,
+    operatorRequests = !legacyTeamTools,
+  ) {
+    const { toolSnapshot, pluginBindings } = tools.freeze(config, target, legacyTeamTools, {
+      admission: true,
+      operatorRequests,
+    });
     const bindings: RunPluginContributionBindings = {
       tools: pluginBindings.tools,
       contextProviders: saturnContext.listBindings(target),
@@ -568,6 +578,7 @@ async function assembleRuntime(
     journal,
     policy: tools.policy,
     hooks,
+    onOperatorRequest: workers.watchOperatorRequest,
     async toolPermitScope(env) {
       const { runId, agentSessionId } = env.route;
       if (saturnSandbox?.isAgentIsolated(runId, agentSessionId)) return { key: `${runId}:${agentSessionId}` };
@@ -831,7 +842,17 @@ async function assembleRuntime(
               ? { contextExtensions: parent.contextExtensions }
               : {}),
         };
-        const { bindings } = freezeContributions(config, { role: 'worker', agentSessionId }, legacyTeamTools);
+        const parentWorker = configForDerivedAgent(parent, 'worker', agentSessionId);
+        const operatorRequests =
+          (parentWorker.pluginBindings?.tools ?? parentWorker.toolSnapshot?.definitions)?.some(
+            ({ name }) => name === askOperatorToolName,
+          ) ?? false;
+        const { bindings } = freezeContributions(
+          config,
+          { role: 'worker', agentSessionId },
+          legacyTeamTools,
+          operatorRequests,
+        );
         config = {
           ...config,
           pluginBindings: {
@@ -1439,6 +1460,12 @@ async function assembleRuntime(
     recoverRun,
     stopRuns,
     wakeTeam: loop.wakeTeam,
+    async expireOperatorRequest(runId: RunId, requestId: ApprovalId) {
+      const { status } = await store.stateReader.run(runId);
+      if (isTerminalRunStatus(status) || status === 'cancelling') return;
+      if (await executor.expireOperatorRequest(requestId))
+        await maybeResume(runId, `operator:${requestId}:expired:resume`);
+    },
     worker,
     activePlugins: () => lifecycle.activePlugins(),
     handle(request: HostProtocolRequest, requestSignal?: AbortSignal): Promise<JsonValue> {
@@ -2068,6 +2095,39 @@ async function assembleRuntime(
           } else await loop.resume(runId, commandId);
           schedule(runId);
           return { runId: command.runId, cursor: await store.head() };
+        });
+      }
+      case 'operator.respond': {
+        const { runId, requestId, response } = command;
+        if (actor && actor.role !== 'lead')
+          throw new RuntimeError('REMOTE_FORBIDDEN', 'Member cannot respond to operator requests');
+        return withRun(runId, async () => {
+          const { request } = await store.toolReader.approval(requestId);
+          const call = await store.toolReader.read(request.toolCallId);
+          if (!request.operator || call.runId !== runId)
+            throw new RuntimeError(
+              'OPERATOR_REQUEST_NOT_FOUND',
+              'Operator request is outside the selected Run',
+            );
+          if (actor && !(await allowsRemoteInput(runId, call.agentSessionId)))
+            throw new RuntimeError('MODE_READ_ONLY', 'Mode is read-only');
+          const { executor } = await workerRuntime(runId, call.agentSessionId);
+          const outcome = await executor.resolveOperatorResponse(
+            runId,
+            requestId,
+            response,
+            commandId,
+            actor,
+          );
+          workers.unwatchOperatorRequest(requestId);
+          if (outcome === 'resolved') await maybeResume(runId, `operator:${requestId}:resume`);
+          const event = await store.approvalResolution(runId, requestId);
+          return {
+            runId,
+            requestId,
+            outcome,
+            cursor: event.position,
+          } satisfies HostCommandResults['operator.respond'];
         });
       }
       case 'tool.approval.resolve': {

@@ -9,6 +9,7 @@ import {
   isLimited,
   isTerminalRunEventType,
   isTerminalRunStatus,
+  matchesOperatorResponse,
   modelTokenBudget,
   ownerAllowsRoute,
   resolveSubagentWallTimeMs,
@@ -1421,6 +1422,9 @@ function reduceToolEvent(
       const request = e.payload.request;
       const call = required(s.calls, request.toolCallId);
       if (call.status !== 'requested') invalid('call cannot request approval');
+      const asksOperator =
+        call.definition?.source.kind === 'builtin' && call.definition.name === 'ask_operator';
+      if (Boolean(request.operator) !== asksOperator) invalid('operator request does not match tool');
       const membership = s.memberships[`${call.runId}:${call.agentSessionId}`];
       const teamWorker = membership?.role === 'worker' && membership.teamMemberId !== undefined;
       const effectiveDeadline = teamWorker
@@ -1446,6 +1450,17 @@ function reduceToolEvent(
       const approval = { ...required(s.approvals, decision.approvalId) };
       if (approval.decision || approval.request.toolCallId !== decision.toolCallId)
         invalid('approval already resolved or mismatched');
+      const { operator } = approval.request;
+      const { operatorResponse } = decision;
+      if (
+        operatorResponse &&
+        (!operator ||
+          !matchesOperatorResponse(operator, operatorResponse) ||
+          decision.approved !== (operatorResponse.kind !== 'cancel'))
+      )
+        invalid('operator response does not match request');
+      if (operator && !operatorResponse && (decision.approved || decision.decidedBy !== 'runtime'))
+        invalid('operator request requires a response');
       if (decision.approved && Date.parse(e.occurredAt) >= Date.parse(approval.request.expiresAt))
         invalid('approval expired');
       const call = s.calls[decision.toolCallId]!;

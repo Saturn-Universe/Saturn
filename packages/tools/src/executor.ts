@@ -3,6 +3,7 @@ import {
   canonicalJson,
   earlierDeadline,
   isLimited,
+  matchesOperatorResponse,
   reportDiagnostic,
   resolveSubagentWallTimeMs,
   RuntimeError,
@@ -51,9 +52,11 @@ import type {
   RunConfig,
   RuntimeHooks,
   ToolPermissionPolicyRequest,
+  OperatorResponse,
 } from '@saturn-universe/core';
 import type { Registry } from './registry.js';
 import { dataReviewToolName } from './data-review.js';
+import { askOperatorToolName, readOperatorPrompt } from './operator.js';
 import { isTeamMemberControlTool, spawnTeamToolName, teamNotifyParentToolName } from './team.js';
 import { normalizedWritePath, outsideWorkspacePrefix, processTimeoutMs } from './workspace.js';
 
@@ -78,6 +81,7 @@ export interface ExecutorDependencies {
   policy: ToolPermissionPolicy;
   hooks?: (config: RunConfig, environment: ExecutionEnvironment) => RuntimeHooks;
   toolPermitScope?: (env: ExecutionEnvironment) => Promise<ToolPermitScope | undefined>;
+  onOperatorRequest?(runId: RunId, request: import('@saturn-universe/core').ToolApprovalRequest): void;
   isAgentIsolated?: (runId: RunId, agentSessionId: AgentSessionId) => boolean;
   clock: RuntimeClock;
   hash: Hash;
@@ -95,6 +99,14 @@ export interface Executor extends ToolExecutor {
     automatic?: boolean,
     actor?: MemberActor,
   ): Promise<'resolved' | 'already_processed'>;
+  resolveOperatorResponse(
+    runId: RunId,
+    requestId: ApprovalId,
+    response: OperatorResponse,
+    commandId: CommandId,
+    actor?: MemberActor,
+  ): Promise<'resolved' | 'already_processed'>;
+  expireOperatorRequest(requestId: ApprovalId): Promise<boolean>;
   reconcile(callId: ToolCallId, decision: ReconciliationDecision, commandId: CommandId): Promise<void>;
 }
 const artifact = z.unknown().refine((value) => value !== undefined, 'artifact is required');
@@ -175,8 +187,24 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
               },
             }),
           ]);
-        if (pending && expired)
-          await reject(d, env, call, 'APPROVAL_EXPIRED', 'Approval expired', true, pending.approvalId);
+        const expiredRequest = expired
+          ? pending
+          : call.approval?.status === 'denied' &&
+              call.approval.request.operator &&
+              call.approval.decision.decidedBy === 'runtime' &&
+              call.approval.decision.reason === 'Approval expired'
+            ? call.approval.request
+            : undefined;
+        if (expiredRequest)
+          await reject(
+            d,
+            env,
+            call,
+            expiredRequest.operator ? 'OPERATOR_REQUEST_EXPIRED' : 'APPROVAL_EXPIRED',
+            expiredRequest.operator ? 'Operator request expired' : 'Approval expired',
+            true,
+            expiredRequest.approvalId,
+          );
         else if (stopped !== 'cancelled') await exhausted(d, env, call);
         else
           await settle(
@@ -214,7 +242,8 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
         : isLimited(env.config.limits.wallTimeMs)
           ? env.config.limits.wallTimeMs
           : undefined;
-    const hasTeam = Boolean(env.config.team || (await d.state.team?.(input.runId)));
+    const dynamicTeam = env.config.team ? undefined : await d.state.team?.(input.runId);
+    const hasTeam = Boolean(env.config.team || dynamicTeam);
     if (calls.some((call) => call.status === 'outcome_unknown'))
       return pause(d, env, input, hasTeam, 'tool_outcome_unknown', calls);
     const validated = new Map<ToolCallId, import('@saturn-universe/core').JsonValue>();
@@ -240,6 +269,7 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
       const current = await d.reader.read(call.call.id);
       if (current.approval?.status === 'pending') continue;
       if (current.approval?.status === 'denied') {
+        const operator = current.approval.request.operator;
         const expired =
           current.approval.decision.decidedBy === 'runtime' &&
           current.approval.decision.reason === 'Approval expired';
@@ -247,7 +277,13 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
           d,
           env,
           current,
-          expired ? 'APPROVAL_EXPIRED' : 'APPROVAL_DENIED',
+          expired
+            ? operator
+              ? 'OPERATOR_REQUEST_EXPIRED'
+              : 'APPROVAL_EXPIRED'
+            : operator
+              ? 'OPERATOR_REQUEST_CANCELLED'
+              : 'APPROVAL_DENIED',
           current.approval.decision.reason,
           true,
           current.approval.request.approvalId,
@@ -327,13 +363,18 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
         const hook = d.hooks?.(env.config, env).evaluateToolPermission;
         if (hook) {
           try {
+            const memberId =
+              env.membership?.teamMemberId ??
+              (dynamicTeam && dynamicTeam.members.length > 1
+                ? dynamicTeam.members.find(
+                    ({ agentSessionId }) => agentSessionId === env.route.agentSessionId,
+                  )?.id
+                : undefined);
             const snapshot = snapshotToolPermissionRequest({
               ...request,
               arguments: current.call.arguments.value,
               agentSessionId: env.route.agentSessionId,
-              ...(env.membership?.teamMemberId === undefined
-                ? {}
-                : { memberId: env.membership.teamMemberId }),
+              ...(memberId === undefined ? {} : { memberId }),
               role: agentExecutionRole(env.config, env.membership),
             });
             permission = tightenToolPermission(
@@ -362,7 +403,14 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
           await reject(d, env, current, code, permission.reason, true);
           continue;
         }
-        if (permission.decision === 'ask') {
+        const asksOperator =
+          current.definition.source.kind === 'builtin' && current.definition.name === askOperatorToolName;
+        const operator = asksOperator ? readOperatorPrompt(current.call.arguments.value) : undefined;
+        if (asksOperator && !operator) {
+          await reject(d, env, current, 'INVALID_ARGUMENTS', 'Invalid operator request');
+          continue;
+        }
+        if (operator || permission.decision === 'ask') {
           const approvalId = d.id() as ApprovalId;
           const teamWorker = env.membership?.role === 'worker' && env.membership.teamMemberId !== undefined;
           const approvalDeadline = teamWorker ? startedRun.deadlineAt : deadlineAt;
@@ -377,8 +425,10 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
                 toolVersion: current.call.toolVersion,
                 policyVersion: env.config.policyVersion,
                 resources,
-                reason: permission.reason,
+                reason:
+                  permission.decision === 'ask' ? permission.reason : 'Waiting for an operator response',
                 expiresAt,
+                ...(operator ? { operator } : {}),
               },
             }),
           );
@@ -443,8 +493,14 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
         callIds: calls.map((call) => call.call.id),
       };
     }
-    if (approvals.length || hasPendingApproval)
-      return pause(d, env, input, hasTeam, 'approval', calls, approvals);
+    if (approvals.length || hasPendingApproval) {
+      const paused = await pause(d, env, input, hasTeam, 'approval', calls, approvals);
+      for (const event of approvals) {
+        if (event.type === 'tool.approval.requested' && event.payload.request.operator)
+          d.onOperatorRequest?.(input.runId, event.payload.request);
+      }
+      return paused;
+    }
     if (state.status === 'paused')
       return { status: 'paused', reason: state.pauseReason!, callIds: pending.map((call) => call.call.id) };
     let cursor = 0;
@@ -565,30 +621,35 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
     actor?: MemberActor,
   ): Promise<'resolved' | 'already_processed'> {
     const { decidedAt, decidedBy, ...identity } = decision;
-    const command = actor
-      ? {
-          memberId: actor.memberId,
-          approvalId: decision.approvalId,
-          approved: decision.approved,
-          reason: decision.reason,
-          resume,
-        }
-      : {
-          type: 'tool.approval.resolve',
-          decision: automatic ? { ...identity, decidedBy } : decision,
-          ...(resume ? {} : { resume: false }),
-        };
-    const approval = actor ? await d.reader.approval(decision.approvalId) : undefined;
+    const { operatorResponse } = identity;
+    const command = operatorResponse
+      ? { type: 'operator.respond', ...identity, ...(actor ? { memberId: actor.memberId } : {}) }
+      : actor
+        ? {
+            memberId: actor.memberId,
+            approvalId: decision.approvalId,
+            approved: decision.approved,
+            reason: decision.reason,
+            resume,
+          }
+        : {
+            type: 'tool.approval.resolve',
+            decision: automatic ? { ...identity, decidedBy } : decision,
+            ...(resume ? {} : { resume: false }),
+          };
+    const approval = await d.reader.approval(decision.approvalId);
+    if (!automatic && Boolean(approval.request.operator) !== Boolean(operatorResponse))
+      throw new RuntimeError('OPERATOR_RESPONSE_REQUIRED', 'Use the response operation matching the request');
     if (approval && approval.request.toolCallId !== decision.toolCallId)
       throw new RuntimeError('APPROVAL_CONFLICT', 'Approval does not belong to the selected call');
     if (await d.journal.receipt(commandId, command)) return 'resolved';
-    if (approval && approval.status !== 'pending') return 'already_processed';
+    if ((actor || operatorResponse) && approval.status !== 'pending') return 'already_processed';
     const recorded = actor
       ? { ...identity, decidedAt: d.clock.now(), decidedBy: actor.name }
       : decidedAt && decidedBy && { ...identity, decidedAt, decidedBy };
     if (!recorded)
       throw new RuntimeError('INVALID_COMMAND', 'Approval requires a decision identity and timestamp');
-    const current = approval ?? (await d.reader.approval(decision.approvalId));
+    const current = approval;
     const call = await d.reader.read(decision.toolCallId);
     const turn = await d.state.turn(call.turnId);
     const env = await d.environment.load(turn.runId, turn.agentSessionId);
@@ -600,8 +661,14 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
       throw new RuntimeError('APPROVAL_CONFLICT', 'Approval is no longer actionable');
     if (current.status !== 'pending')
       throw new RuntimeError('APPROVAL_CONFLICT', 'Approval already resolved');
-    if (decision.approved && Date.parse(d.clock.now()) >= Date.parse(current.request.expiresAt))
-      throw new RuntimeError('APPROVAL_EXPIRED', 'Approval expired');
+    if (
+      (decision.approved || operatorResponse) &&
+      Date.parse(d.clock.now()) >= Date.parse(current.request.expiresAt)
+    )
+      throw new RuntimeError(
+        operatorResponse ? 'OPERATOR_REQUEST_EXPIRED' : 'APPROVAL_EXPIRED',
+        operatorResponse ? 'Operator request expired' : 'Approval expired',
+      );
     await d.journal.append(
       commandId,
       [
@@ -615,6 +682,72 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
       actor,
     );
     return 'resolved';
+  }
+  async function resolveOperatorResponse(
+    runId: RunId,
+    requestId: ApprovalId,
+    response: OperatorResponse,
+    commandId: CommandId,
+    actor?: MemberActor,
+  ) {
+    const approval = await d.reader.approval(requestId);
+    const { request } = approval;
+    const { runId: actualRunId } = await d.reader.read(request.toolCallId);
+    const operator = request.operator;
+    if (actualRunId !== runId || !operator)
+      throw new RuntimeError('OPERATOR_REQUEST_NOT_FOUND', 'Operator request is outside the selected Run');
+    if (
+      approval.status === 'denied' &&
+      approval.decision.decidedBy === 'runtime' &&
+      approval.decision.reason === 'Approval expired'
+    )
+      throw new RuntimeError('OPERATOR_REQUEST_EXPIRED', 'Operator request expired');
+    if (!matchesOperatorResponse(operator, response))
+      throw new RuntimeError('OPERATOR_RESPONSE_INVALID', 'Response does not match the operator prompt');
+    const approved = response.kind !== 'cancel';
+    return resolveApproval(
+      {
+        approvalId: requestId,
+        toolCallId: request.toolCallId,
+        approved,
+        decidedAt: d.clock.now(),
+        decidedBy: 'operator',
+        reason: approved ? 'Operator responded' : 'Operator cancelled the request',
+        operatorResponse: response,
+      },
+      commandId,
+      true,
+      false,
+      actor,
+    );
+  }
+  async function expireOperatorRequest(requestId: ApprovalId): Promise<boolean> {
+    const { status, request } = await d.reader.approval(requestId);
+    if (
+      !request.operator ||
+      status !== 'pending' ||
+      Date.parse(d.clock.now()) < Date.parse(request.expiresAt)
+    )
+      return false;
+    try {
+      await resolveApproval(
+        {
+          approvalId: requestId,
+          toolCallId: request.toolCallId,
+          approved: false,
+          decidedAt: d.clock.now(),
+          decidedBy: 'runtime',
+          reason: 'Approval expired',
+        },
+        `operator:${requestId}:expired` as CommandId,
+        true,
+        true,
+      );
+      return true;
+    } catch (error) {
+      if ((await d.reader.approval(requestId)).status !== 'pending') return false;
+      throw error;
+    }
   }
   async function reconcile(
     callId: ToolCallId,
@@ -687,6 +820,8 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
     executeBatch,
     recover,
     resolveApproval,
+    resolveOperatorResponse,
+    expireOperatorRequest,
     reconcile,
     clearFileSnapshots: (runId) => fileSnapshotsByRun.delete(runId),
     clearRun(runId) {
@@ -984,6 +1119,21 @@ async function invokeObservation(
       },
     };
   const definition = call.definition!;
+  if (call.approval?.status === 'approved' && call.approval.request.operator) {
+    const answer = call.approval.decision.operatorResponse;
+    if (answer && answer.kind !== 'cancel') {
+      const text =
+        answer.kind === 'text'
+          ? answer.text
+          : answer.kind === 'choice'
+            ? answer.optionId
+            : 'Operator confirmed completion.';
+      return {
+        effect: 'none',
+        outcome: { status: 'success', content: [{ type: 'text', text }], data: answer },
+      };
+    }
+  }
   const { toolTimeoutMs, shellTimeoutMs } = env.config.limits;
   let invocationLimit = toolTimeoutMs;
   if (definition.name === 'shell' && definition.source.kind === 'builtin') {
