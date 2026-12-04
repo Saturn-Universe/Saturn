@@ -1,0 +1,23 @@
+labels: [question]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: What are you trying to do?
+    validations:
+      required: true
+  - type: textarea
+    id: attempts
+    attributes:
+      label: What have you tried, and where are you stuck?
+      description: Include the relevant command or steps and what happened. Remove private values.
+    validations:
+      required: true
+      min_length: 15
+  - type: input
+    id: environment
+    attributes:
+      label: Saturn version and active Mode
+      description: Run `saturn --version` and use `/mode` in Saturn to check the active Mode.
+    validations:
+      required: true
