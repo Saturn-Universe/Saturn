@@ -127,4 +127,42 @@ describe('unified tool block rendering', () => {
       text: '✕ FETCH · blocked.example.com · HTTP 403',
     });
   });
+
+  it('classifies MCP, process, team control, command, and custom plugin tools with explicit labels', () => {
+    const mcp = renderConversationEvent({
+      type: 'tool.call.settled',
+      position: '1',
+      toolName: 'mcp_github_get_issue',
+      toolStatus: 'success',
+    });
+    expect(mcp).toMatchObject({ activity: 'mcp', activityLabel: 'github: get_issue' });
+
+    const cmd = renderConversationEvent({
+      type: 'tool.call.settled',
+      position: '2',
+      toolName: 'shell',
+      toolTarget: 'pnpm test',
+      toolStatus: 'success',
+      exitCode: 0,
+    });
+    expect(cmd).toMatchObject({ activity: 'command', activityLabel: 'pnpm test' });
+
+    const proc = renderConversationEvent({
+      type: 'tool.call.settled',
+      position: '3',
+      toolName: 'start_process',
+      toolTarget: 'dev-server',
+      toolStatus: 'success',
+    });
+    expect(proc).toMatchObject({ activity: 'process', activityLabel: '启动 dev-server' });
+
+    const custom = renderConversationEvent({
+      type: 'tool.call.settled',
+      position: '4',
+      toolName: 'security_scan',
+      toolTarget: 'auth.ts',
+      toolStatus: 'success',
+    });
+    expect(custom).toMatchObject({ activity: 'tool_other', activityLabel: 'security_scan (auth.ts)' });
+  });
 });

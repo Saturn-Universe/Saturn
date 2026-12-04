@@ -336,7 +336,7 @@ function model(overrides: Partial<OrbitalViewModel> = {}): OrbitalViewModel {
 }
 
 it.each([120, 78, 40, 20])(
-  'places single-line telemetry metadata below the input and model in the sidebar at width %i',
+  'places model and telemetry metadata together on the bottom bar at width %i',
   (cols) => {
     const frame = renderOrbitalFrame(
       model({ showSidebar: cols >= 100, satellites: [{ id: 'main', role: 'main', status: 'idle' }] }),
@@ -351,10 +351,10 @@ it.each([120, 78, 40, 20])(
     const metadata = metadataLines.join('\n');
     expect(metadata).toContain('CTX');
     expect(metadata).toContain('TPS');
-    if (cols >= 40) expect(metadata).toContain('CACHE');
-    expect(metadata).not.toContain('luna (gpt-6-luna)');
+    if (cols >= 78) expect(metadata).toContain('CACHE');
+    if (cols >= 78) expect(metadata).toContain('luna (gpt-6-luna)');
     if (cols >= 100) {
-      expect(frame.lines.slice(0, bottom).join('\n')).toContain('当前模型 luna (gpt-6-luna)');
+      expect(frame.lines.slice(0, bottom).join('\n')).not.toContain('当前模型');
     }
     expect(frame.cursorRow).toBe(bottom - 1);
     expect(frame.lines[frame.cursorRow]).toContain('◎ >');
@@ -475,8 +475,8 @@ it('shows complete local shortcut help via /shortcuts', async () => {
     expect(writeLine.mock.calls[0]![0]).toContain(key);
   }
   expect(writeLine.mock.calls[0]![0]).not.toContain('Ctrl+D');
-  expect(SLASH_COMMAND_HINTS.find((hint) => hint.command === command)?.takesArgs).toBe(false);
-  expect(renderReplHelp()).toContain('/shortcuts');
+  expect(SLASH_COMMAND_HINTS.some((hint) => hint.command === '/shortcuts')).toBe(false);
+  expect(renderReplHelp()).toContain('全屏终端快捷键');
   expect(renderReplHelp()).not.toMatch(/\/shortcut\s/);
 });
 
@@ -595,7 +595,7 @@ it('renders assistant Markdown and folds 50 ordinary tool results while keeping 
   const text = stripAnsi(frame.lines.join('\n'));
   expect(text).toContain('中文标题');
   expect(text).toContain('☑ 完成');
-  expect(text).toContain('已执行 50 条命令');
+  expect(text).toContain('运行 50 条命令');
   expect(text).toContain('**原文**');
   expect(frame.lines.join('\n')).toContain('\x1b[1;36m中文标题\x1b[0m');
 });
@@ -730,7 +730,7 @@ it('keeps small-window palettes and approval controls above the dock', () => {
   const palette = renderOrbitalFrame(model({ buffer: '/', cursor: 1, paletteIndex: 6 }), 40, 10);
   expect(palette.lines[0]).toContain('Commands (/)');
   expect(palette.lines.join('\n')).toContain(`▸ ${SLASH_COMMAND_HINTS[6]!.command}`);
-  expect(palette.lines[5]).toContain('Tab');
+  expect(palette.lines[5]!.trimEnd()).toMatch(/^╰─+╯$/);
   const approval = renderOrbitalFrame(
     model({
       showDetails: true,
@@ -747,7 +747,7 @@ it('keeps small-window palettes and approval controls above the dock', () => {
   );
   expect(approval.lines.join('\n')).toContain('Approval Required');
   expect(approval.lines.join('\n')).toContain('[y]');
-  expect(approval.lines.at(-1)).toContain('[CTX ░░░░░ --]');
+  expect(approval.lines.at(-1)).toContain('CTX -- · TPS --');
 });
 
 it('scrolls a seven-row palette viewport through the full list with a position counter', () => {
@@ -808,10 +808,10 @@ it('renders streamlined sidebar with SESSION, TODO prioritization/truncation, an
   const emptyText = emptyFrame.lines.join('\n');
   expect(emptyText).toContain('ORBITAL TELEMETRY');
   expect(emptyText).toContain('SESSION');
-  expect(emptyText).toContain('工作目录 D:\\workspace');
-  expect(emptyText).toContain('当前模型 luna (gpt-6-luna)');
-  expect(emptyText).toContain('当前轮次 5（待审批）');
-  expect(emptyText).toContain('累计步数 116');
+  expect(emptyText).toContain('workspace');
+  expect(emptyText).toContain('D:');
+  expect(emptyText).toContain('轮次 5（待审批）  步数 116');
+  expect(emptyText).not.toContain('当前模型');
   expect(emptyText).not.toContain('TODO');
   expect(emptyText).not.toContain('(暂无待办)');
   expect(emptyText).toContain('SATELLITES (1)');
@@ -819,7 +819,7 @@ it('renders streamlined sidebar with SESSION, TODO prioritization/truncation, an
   expect(emptyText).not.toContain('EXTENSIONS');
   expect(emptyText).not.toContain('ID:');
   expect(emptyText).not.toContain('sess-should-not-display');
-  const emptyStepIdx = emptyFrame.lines.findIndex((line) => line.includes('累计步数 116'));
+  const emptyStepIdx = emptyFrame.lines.findIndex((line) => line.includes('步数 116'));
   const emptySatIdx = emptyFrame.lines.findIndex((line) => line.includes('SATELLITES (1)'));
   expect(emptySatIdx - emptyStepIdx).toBe(2);
 
@@ -840,7 +840,7 @@ it('renders streamlined sidebar with SESSION, TODO prioritization/truncation, an
       ],
     }),
     120,
-    20,
+    19,
   );
   const todoText = todoFrame.lines.join('\n');
   expect(todoText).toContain('TODO (1/4)');
@@ -1105,13 +1105,13 @@ it('renders team messages with Markdown and folds tools, file edits, failed comm
 
   const collapsed = renderOrbitalFrame(model({ color: true, entries, showDetails: false }), 120, 20);
   const collapsedPlain = stripAnsi(collapsed.lines.join('\n'));
-  expect(collapsedPlain).toContain('已列出 1 个目录');
-  expect(collapsedPlain).toContain('已读取 1 个文件');
-  expect(collapsedPlain).toContain('已执行 2 条命令（1 非零）');
-  expect(collapsedPlain).toContain('修改 2 个文件（solve.py, gdbinput）');
-  expect(collapsedPlain).toContain('[Team] 已收到 1 份卫星汇报（static）');
+  expect(collapsedPlain).toContain('• 探索 · 列 1 目录 · 读 1 文件');
+  expect(collapsedPlain).toContain('› 修改 solve.py, gdbinput');
+  expect(collapsedPlain).toContain('› 运行 2 条命令（1 非零）');
+  expect(collapsedPlain).toContain('◎ 团队 · 已收到 1 份卫星汇报（static）');
   expect(collapsedPlain).toContain('主代理最终回复。');
   expect(collapsedPlain).not.toContain('发现 格式化字符串');
+  expect(collapsedPlain).not.toContain('Ctrl+T 展开');
 
   const expanded = renderOrbitalFrame(model({ color: true, entries, showDetails: true }), 100, 24);
   const expandedRaw = expanded.lines.join('\n');
@@ -1136,8 +1136,7 @@ it('summarizes discovery tools in the feed and expands their actual results', ()
     })!,
   }));
   const collapsed = renderOrbitalFrame(model({ entries, showDetails: false }), 100, 20).lines.join('\n');
-  expect(collapsed).toContain('已按路径匹配 1 次');
-  expect(collapsed).toContain('已搜索 1 次');
+  expect(collapsed).toContain('• 探索 · 搜 2 次');
   expect(collapsed).not.toContain(toolOutput[0]);
   const expanded = renderOrbitalFrame(model({ entries, showDetails: true }), 100, 20).lines.join('\n');
   for (const output of toolOutput) expect(expanded).toContain(output);
@@ -1209,7 +1208,8 @@ it('renders one status row per Ledger and Skill block and keeps full output in d
     '│ ◈ SKILL · 已读取 docs / references/spec.md',
     '│ ◈ SKILL · 已列出技能 (2)',
   ]);
-  expect(plain).toContain('已读取 1 个文件 · Ctrl+T 展开');
+  expect(plain).toContain('• 探索 · 读 1 文件');
+  expect(plain).not.toContain('Ctrl+T 展开');
   expect(plain).not.toContain('其他工具');
   expect(plain).not.toContain('观察结果');
   expect(plain).not.toContain('Hypothesis title');
@@ -1267,10 +1267,12 @@ it('fits Scheme B telemetry through each width tier and shows permission only in
   const footer = (frame: ReturnType<typeof renderOrbitalFrame>) =>
     frame.lines[frame.lines.findIndex((line) => line.startsWith('╰')) + 1]!.trimEnd();
   for (const [cols, expectedFooter] of [
-    [120, '[CTX ▓▓▓▓░░░░ 45% 123k/275k] [TPS 72 t/s] [CACHE ▓▓▓▓▓░ 90%]'],
-    [56, '[CTX ▓▓▓▓░░░░ 45%] [TPS 72 t/s] [CACHE ▓▓▓▓▓░ 90%]'],
-    [48, '[CTX ▓▓░░░ 45%] [TPS 72 t/s] [CACHE ▓▓▓▓ 90%]'],
-    [37, 'CTX 45% TPS 72t/s CACHE 90%'],
+    [
+      120,
+      'gpt-5 · high                                                             CTX ▓▓▓▓░░░░ 45% 123k/275k · 72 t/s · CACHE 90%',
+    ],
+    [56, 'gpt-5 · high       CTX ▓▓▓▓░░░░ 45% · 72 t/s · CACHE 90%'],
+    [37, 'gpt-5 · high         CTX 45% · 72 t/s'],
   ] as const) {
     const frame = renderOrbitalFrame(view, cols, 14);
     expect(footer(frame)).toBe(expectedFooter);
@@ -1281,12 +1283,14 @@ it('fits Scheme B telemetry through each width tier and shows permission only in
     120,
     14,
   );
-  expect(withSidebar.lines.join('\n')).toContain('当前模型 gpt-5 (high)');
+  expect(footer(withSidebar)).toContain('gpt-5 · high');
+  expect(withSidebar.lines.slice(0, -1).join('\n')).not.toContain('当前模型');
   const tiny = renderOrbitalFrame(view, 20, 14);
-  expect(footer(tiny)).toBe('CTX 45% TPS 72t/s');
+  expect(footer(tiny)).toBe('CTX 45% · 72 t/s');
   for (const line of tiny.lines) expect(stringDisplayWidth(line)).toBeLessThanOrEqual(20);
   const pending = renderOrbitalFrame(model({ modelId: 'saturn', contextWindow: 100_000 }), 80, 14);
-  expect(footer(pending)).toBe('[CTX ░░░░░░░░ --] [TPS --] [CACHE ░░░░░░ --]');
+  expect(footer(pending)).toContain('saturn');
+  expect(footer(pending)).toContain('CTX ░░░░░░░░ -- · TPS -- · CACHE --');
 });
 
 it.each([
@@ -1294,7 +1298,7 @@ it.each([
   [60, 40, 33, 33],
   [84, 74, 33, 33],
   [85, 75, 31, 32],
-])('colors the CTX %i%% and CACHE %i%% bar thresholds', (ctx, cache, ctxCode, cacheCode) => {
+])('colors the CTX %i%% bar and CACHE %i%% numeric thresholds', (ctx, cache, ctxCode, cacheCode) => {
   const frame = renderOrbitalFrame(
     model({
       color: true,
@@ -1311,8 +1315,8 @@ it.each([
   );
   const footer = frame.lines.at(-1)!;
   expect(footer).toContain(`CTX \x1b[${ctxCode}m▓`);
-  expect(footer).toContain(`CACHE \x1b[${cacheCode}m▓`);
-  expect(footer).toContain('\x1b[2m[\x1b[0mTPS \x1b[1;33m72\x1b[0m \x1b[2mt/s');
+  expect(footer).toContain(`CACHE \x1b[${cacheCode}m${cache}%`);
+  expect(footer).toContain('\x1b[1;33m72\x1b[0m \x1b[2mt/s');
   expect(stringDisplayWidth(footer)).toBe(110);
 });
 
@@ -1554,7 +1558,8 @@ it('supports keyboard focus navigation and SGR mouse click switching on SATELLIT
     expect(expanded).toContain('Sixth line of thinking');
     expect(expanded.indexOf('Sixth line of thinking')).toBeLessThan(expanded.indexOf('Final reply'));
     process.stdin.emit('data', '\x0f');
-    expect(writes.at(-1)).toContain('Ctrl+O 展开');
+    expect(writes.at(-1)).toContain('│ … +2 行');
+    expect(writes.at(-1)).not.toContain('Ctrl+O 展开');
     expect(writes.at(-1)).not.toContain('Sixth line of thinking');
 
     // Ctrl+O toggles detail expansion cleanly without inserting characters.
@@ -1588,7 +1593,8 @@ it('renders streaming thinking tail lines live and switches to collapsed head wh
     24,
   ).lines.join('\n');
   expect(streamingFrame).toContain('Thinking…');
-  expect(streamingFrame).toContain('… +2 行 · Ctrl+O 展开');
+  expect(streamingFrame).toContain('… +2 行');
+  expect(streamingFrame).not.toContain('Ctrl+O 展开');
   expect(streamingFrame).toContain('Latest Line 6');
   expect(streamingFrame).not.toContain('Line 1');
 
@@ -1618,7 +1624,8 @@ it('renders streaming thinking tail lines live and switches to collapsed head wh
   ).lines.join('\n');
   expect(finalizedFrame).toContain('✦ Thinking');
   expect(finalizedFrame).toContain('│ Line 1');
-  expect(finalizedFrame).toContain('│ … +2 行 · Ctrl+O 展开');
+  expect(finalizedFrame).toContain('│ … +2 行');
+  expect(finalizedFrame).not.toContain('Ctrl+O 展开');
   expect(finalizedFrame).not.toContain('Latest Line 6');
 });
 
@@ -1649,9 +1656,11 @@ it.each(['\n', ''])(
   },
 );
 
-it('colors tool activity summaries with cyan marker/paths, crisp light action text, and dim separators/hints', () => {
+it('colors tiered tool summaries separately for edits, commands, MCP, and named tools without Ctrl+T hints', () => {
   const entries = [
-    { kind: 'tool' as const, text: '', activity: 'command' as const },
+    { kind: 'tool' as const, text: '', activity: 'read_file' as const, activityLabel: 'provider.ts' },
+    { kind: 'tool' as const, text: '', activity: 'mcp' as const, activityLabel: 'github: get_issue' },
+    { kind: 'tool' as const, text: '', activity: 'command' as const, activityLabel: 'pnpm test' },
     {
       kind: 'tool' as const,
       text: '› 已写入 /workspace/gdb_leak.py',
@@ -1664,20 +1673,29 @@ it('colors tool activity summaries with cyan marker/paths, crisp light action te
       activity: 'edit_file' as const,
       activityLabel: '/workspace/in1.txt',
     },
+    {
+      kind: 'tool' as const,
+      text: '› security_scan',
+      activity: 'tool_other' as const,
+      activityLabel: 'security_scan',
+    },
   ];
-  const frame = renderOrbitalFrame(model({ color: true, entries, showDetails: false }), 120, 14);
-  const summaryLine = frame.lines.find((line) => stripAnsi(line).includes('已执行 1 条命令'))!;
-  expect(summaryLine).toContain('\x1b[36m›\x1b[0m');
-  expect(summaryLine).toContain('\x1b[38;2;226;232;240m 已执行 1 条命令 \x1b[0m');
-  expect(summaryLine).toContain('\x1b[2m·\x1b[0m');
-  expect(summaryLine).toContain('\x1b[38;2;226;232;240m 修改 2 个文件\x1b[0m');
-  expect(summaryLine).toContain('\x1b[2m（\x1b[0m\x1b[36m/workspace/gdb_leak.py\x1b[0m');
-  expect(summaryLine).toContain('\x1b[36m/workspace/in1.txt\x1b[0m\x1b[2m）\x1b[0m');
-  expect(summaryLine).toContain('\x1b[2m · Ctrl+T 展开\x1b[0m');
+  const frame = renderOrbitalFrame(model({ color: true, entries, showDetails: false }), 120, 20);
+  const allPlain = stripAnsi(frame.lines.join('\n'));
+  expect(allPlain).toContain('• 探索 · 读取 provider.ts');
+  expect(allPlain).toContain('⊕ MCP · github: get_issue');
+  expect(allPlain).toContain('› 修改 /workspace/gdb_leak.py, /workspace/in1.txt');
+  expect(allPlain).toContain('› 运行 pnpm test · ✓');
+  expect(allPlain).toContain('› security_scan');
+  expect(allPlain).not.toContain('其他工具');
+  expect(allPlain).not.toContain('Ctrl+T 展开');
 
-  const wrapped = renderOrbitalFrame(model({ color: true, entries, showDetails: false }), 42, 16);
+  const cmdLine = frame.lines.find((line) => stripAnsi(line).includes('运行 pnpm test'))!;
+  expect(cmdLine).toContain('\x1b[36m›\x1b[0m');
+
+  const wrapped = renderOrbitalFrame(model({ color: true, entries, showDetails: false }), 42, 20);
   for (const line of wrapped.lines) expect(stringDisplayWidth(line)).toBeLessThanOrEqual(42);
-  const plain = renderOrbitalFrame(model({ color: false, entries, showDetails: false }), 120, 14);
+  const plain = renderOrbitalFrame(model({ color: false, entries, showDetails: false }), 120, 20);
   expect(plain.lines.join('\n')).not.toContain('\x1b[');
 });
 
@@ -1694,7 +1712,7 @@ it('styles Thinking and Thinking… blocks with magenta header, dim guide bar, a
     20,
   ).lines.join('\n');
   expect(streaming).toContain('\x1b[35m⠸ Thinking…\x1b[0m');
-  expect(streaming).toContain('\x1b[2m│ … +2 行 · Ctrl+O 展开\x1b[0m');
+  expect(streaming).toContain('\x1b[2m│ … +2 行\x1b[0m');
   expect(streaming).toContain('\x1b[2m│ \x1b[0m\x1b[3;38;2;168;178;195mStep 6\x1b[0m');
   expect(streaming).not.toContain('\x1b[2;3m');
 
@@ -1709,11 +1727,11 @@ it('styles Thinking and Thinking… blocks with magenta header, dim guide bar, a
   ).lines.join('\n');
   expect(finalized).toContain('\x1b[35m✦ Thinking\x1b[0m');
   expect(finalized).toContain('\x1b[2m│ \x1b[0m\x1b[3;38;2;168;178;195mStep 1\x1b[0m');
-  expect(finalized).toContain('\x1b[2m│ … +2 行 · Ctrl+O 展开\x1b[0m');
+  expect(finalized).toContain('\x1b[2m│ … +2 行\x1b[0m');
   expect(finalized).not.toContain('\x1b[2;3m');
 });
 
-it('displays middle-truncated 工作目录 in the SESSION sidebar', () => {
+it('displays workspace folder name and compact parent path in the SESSION sidebar', () => {
   const frame = renderOrbitalFrame(
     model({
       color: true,
@@ -1724,11 +1742,12 @@ it('displays middle-truncated 工作目录 in the SESSION sidebar', () => {
     120,
     20,
   );
-  const row = frame.lines.find((line) => stripAnsi(line).includes('工作目录'))!;
-  expect(row).toContain('\x1b[2m工作目录\x1b[0m \x1b[36m/mnt/d/');
-  const plainRow = stripAnsi(row);
-  expect(plainRow).toContain('…/app');
-  expect(stringDisplayWidth(row)).toBe(120);
+  const nameRow = frame.lines.find((line) => stripAnsi(line).includes('  app'))!;
+  expect(nameRow).toContain('\x1b[36mapp\x1b[0m');
+  const parentRow = frame.lines.find((line) => stripAnsi(line).includes('/mnt/d/'))!;
+  expect(stripAnsi(parentRow)).toContain('…/project');
+  expect(stringDisplayWidth(nameRow)).toBe(120);
+  expect(stringDisplayWidth(parentRow)).toBe(120);
 });
 
 it('renders standalone single-line web blocks without folding into tool aggregation and expands detail on Ctrl+T', () => {
@@ -1748,7 +1767,7 @@ it('renders standalone single-line web blocks without folding into tool aggregat
   ];
   const narrow = renderOrbitalFrame(model({ color: true, entries, showDetails: false }), 40, 14);
   const plain = stripAnsi(narrow.lines.join('\n'));
-  expect(plain).toContain('已执行 1 条命令');
+  expect(plain).toContain('› 运行 1 条命令');
   expect(plain).toContain('│ ⊕ SEARCH · undici proxy');
   expect(plain).toContain('…');
   expect(plain).toContain('│ ✕ FETCH · docs.example.com · HTTP 403');
@@ -2116,7 +2135,7 @@ it('renders a dim one-line preview directly above the active composer', () => {
     const line = frame.lines[border - 1]!;
     expect(line).toContain('\x1b[2m');
     expect(stripAnsi(line)).toContain(`↳ Queued (${count}): "First line `);
-    expect(stripAnsi(line)).toContain(`…"${count > 1 ? ' (+2)' : ''} · 再按 Enter 插队发送`);
+    expect(stripAnsi(line)).toContain(`…"${count > 1 ? ' (+2)' : ''} · Enter 插队`);
     expect(stringDisplayWidth(line)).toBeLessThanOrEqual(70);
   }
 });
@@ -2162,7 +2181,7 @@ it('queues nonempty drafts and steers only the first ordinary prompt on an empty
     tui.enter();
     type('\r');
     type('/he\rfirst prompt\r');
-    expect(stripAnsi(String(output.mock.calls.at(-1)?.[0]))).toContain('再按 Enter 插队发送');
+    expect(stripAnsi(String(output.mock.calls.at(-1)?.[0]))).toContain('Enter 插队');
     type('second prompt\r');
     const choice = tui.promptChoice({ title: 'Choose', options: [{ id: 'selected', label: 'Selected' }] });
     type('\r');
@@ -2250,7 +2269,7 @@ it('opens a temporary /btw overlay during a run and consumes its close keys', as
     expect(screen()).toContain('正在回答…');
     resolve('Side answer');
     await vi.waitFor(() => expect(screen()).toContain('Side answer'));
-    expect(screen()).toContain('Esc / Enter 关闭');
+    expect(screen()).not.toContain('Esc / Enter 关闭');
     type('\r');
     expect(screen()).not.toContain(overlayTitle);
     for (const key of ['\x1b[27u', ' ']) {

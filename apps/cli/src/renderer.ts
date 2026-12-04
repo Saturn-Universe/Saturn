@@ -9,7 +9,6 @@ import type {
 import { formatDiagnosticReference, safeCode } from './cli-diagnostics.js';
 import type { CliDiagnostic } from './cli-diagnostics.js';
 import { compactionOptionUsage } from './compaction-command.js';
-import { reconciliationUsage } from './reconcile-command.js';
 import {
   createTerminalPainter,
   padEndDisplay,
@@ -157,8 +156,11 @@ export type ToolActivity =
   | 'grep'
   | 'command'
   | 'command_failed'
+  | 'process'
   | 'write_file'
   | 'edit_file'
+  | 'mcp'
+  | 'team_control'
   | 'todo'
   | 'team_plan'
   | 'team_report'
@@ -886,6 +888,19 @@ export function renderUnifiedToolBlock(input: UnifiedToolBlockInput): Conversati
   }
 }
 
+function parseMcpToolLabel(name: string): string | undefined {
+  if (!name.startsWith('mcp_')) return undefined;
+  const body = name.slice(4).replace(/__[a-f0-9]{10,}$/i, '');
+  const sep = body.indexOf('_');
+  if (sep <= 0 || sep >= body.length - 1) return body || name;
+  return `${body.slice(0, sep)}: ${body.slice(sep + 1)}`;
+}
+
+function compactCommandLabel(target: string | undefined, fallback: string): string {
+  const raw = (target ?? fallback).replace(/\s+/g, ' ').trim();
+  return raw.length > 48 ? `${raw.slice(0, 47)}…` : raw;
+}
+
 export function renderConversationEvent(event: RenderProgressEvent): ConversationEntry | undefined {
   if (isHiddenToolEvent(event)) return;
   const rendered = renderProgressEvent(event);
@@ -1006,7 +1021,12 @@ export function renderConversationEvent(event: RenderProgressEvent): Conversatio
         name === 'glob' ||
         name === 'grep'
       )
-        return { text: '', activity: name, detail };
+        return {
+          text: '',
+          activity: name,
+          ...(event.toolTarget ? { activityLabel: event.toolTarget } : {}),
+          detail,
+        };
       if (name === 'read_tool_result') return { text: '', activity: 'read_file', detail };
       if (name === 'edit_file' || name === 'apply_patch')
         return {
@@ -1026,10 +1046,12 @@ export function renderConversationEvent(event: RenderProgressEvent): Conversatio
           detail,
         };
       if (isCommand) {
-        const summary = `› ${event.toolTarget ?? name} · exit 0`;
+        const label = compactCommandLabel(event.toolTarget, name);
+        const summary = `› ${label} · exit 0`;
         return {
           text: '',
           activity: 'command',
+          activityLabel: label,
           detail: [summary, detail].join('\n'),
         };
       }
@@ -1039,7 +1061,16 @@ export function renderConversationEvent(event: RenderProgressEvent): Conversatio
         name === 'write_process' ||
         name === 'stop_process'
       ) {
-        return { text: '', activity: 'command', detail };
+        const verb =
+          name === 'start_process'
+            ? '启动'
+            : name === 'stop_process'
+              ? '停止'
+              : name === 'write_process'
+                ? '输入'
+                : '读取';
+        const target = event.toolTarget ? `${verb} ${event.toolTarget}` : `${verb}进程`;
+        return { text: '', activity: 'process', activityLabel: target, detail };
       }
       if (name === 'todo_write') {
         const todos = Array.isArray(event.todos) ? event.todos : [];
@@ -1049,7 +1080,28 @@ export function renderConversationEvent(event: RenderProgressEvent): Conversatio
       if (name === 'spawn_team') {
         return { text: '', activity: 'team_plan', detail };
       }
-      return { text: `› 已完成 ${name}`, activity: 'tool_other', activityLabel: name, detail };
+      if (
+        name === 'team_steer_member' ||
+        name === 'team_stop_member' ||
+        name === 'team_notify_parent' ||
+        name === 'submit_plan'
+      ) {
+        const label =
+          name === 'team_steer_member'
+            ? `转向 ${event.toolTarget ?? '成员'}`
+            : name === 'team_stop_member'
+              ? `停止 ${event.toolTarget ?? '成员'}`
+              : name === 'team_notify_parent'
+                ? '汇报进度'
+                : '提交计划';
+        return { text: '', activity: 'team_control', activityLabel: label, detail };
+      }
+      const mcpLabel = parseMcpToolLabel(name);
+      if (mcpLabel) {
+        return { text: `⊕ MCP · ${mcpLabel}`, activity: 'mcp', activityLabel: mcpLabel, detail };
+      }
+      const otherLabel = event.toolTarget ? `${name} (${event.toolTarget})` : name;
+      return { text: `› ${otherLabel}`, activity: 'tool_other', activityLabel: otherLabel, detail };
     }
     case 'tool.call.failed':
       return {
@@ -1345,43 +1397,29 @@ export function renderUsageCard(usage: SessionUsageView): string {
 
 export function renderReplHelp(): string {
   return [
-    bold('工作台命令'),
-    '  /model        选择模型和思考强度',
-    '  /sandbox      查看隔离环境',
-    '  /run          查看当前任务状态',
-    '  /update       检查并安装 Saturn 更新',
-    '  <prompt>                               Run prompt',
-    '  /steer <message>                       转向当前运行',
-    '  /btw <question>                        即时旁白问答，不写入历史',
-    '  /team [--concurrency N] [--max-members N] [--preset NAME] [--file FILE] <prompt>',
-    '                                         Launch an agent team, or bare `/team [runId]` to view board',
-    '  /permission [strict|default|full]      审批模式：strict(写/命令需审批)、default(工作区内免确认)、full(全自动)',
-    '  /effort [level] | /effort worker <lv>  查看或切换当前模型 / 子代理思考强度',
-    '  /usage                                 查看当前会话上下文占用、Token 拆解、速率与估算花费',
-    '  /new [title]                           Create and switch to a new session',
-    '  /session [id]                          Show or switch current session',
-    '  /attach [runId]                        Follow Run progress (Ctrl+C detaches)',
-    '  /resume [sessionId|runId]              选择最近 10 个历史会话恢复，或恢复指定会话 / 暂停 Run',
-    '  /export [path]                         导出当前会话（主代理 + 全部子代理）为 JSONL',
-    '  /cancel [runId] [reason]               Cancel a Run',
-    '  /approve [runId] [options]             Approve pending tool call and resume',
-    '  /deny [runId] [options]                Deny pending tool call',
-    reconciliationUsage('/reconcile [RUN]'),
+    bold('常用命令'),
+    '  /provider                              添加或更新 AI Provider',
+    '  /model [profile]                       选择模型和思考强度',
+    '  /effort [level] | /effort worker <lv>  切换当前模型 / 子代理思考强度',
+    '  /mode [name|ref]                       切换 Host Mode（重启 Host）',
+    '  /permission [strict|default|full]      审批模式：strict / default / full',
+    '  /new [title]                           新建并切换到新会话',
+    '  /resume [sessionId|runId]              恢复最近会话或指定会话 / 暂停 Run',
     `  /compact [RUN] ${compactionOptionUsage}  压缩上下文`,
-    '  /compact throughTurnId summary         压缩当前运行至指定 Turn',
-    '  /model [profile]                       Pick model and effort, or switch directly',
-    '  /profile [name]                        Show active profile or switch directly',
-    '  /mode [name|ref]                       Show or switch Host Mode (restarts Host)',
-    '  /skill [list|show|toggle|clear] [name] Inspect or toggle discovered/versioned skills',
-    '  /mcp [list|trust|untrust|show] [name]  Inspect MCP servers and manage workspace .mcp.json trust',
-    '  /config [show|check|init] [--force]    Inspect or initialize ~/.saturn/ config',
-    '  /board                                 查看当前模式插件的看板 WebUI 地址',
-    '  /pwd                                   Print current workspace path',
-    '  /shortcuts                             查看全屏终端快捷键',
-    '  /clear                                 Clear terminal screen',
-    '  /help                                  Show this help',
-    '  /shutdown                              Shut down local Host',
-    '  /exit | /quit                          Exit REPL (stops auto-started Host)',
+    '  /usage                                 查看上下文占用、Token、速率与花费（运行中可用）',
+    '  /team [--concurrency N] [--preset NAME] <prompt>  启动 Agent Team 或查看看板',
+    '  /skill [list|show|toggle|clear] [name] 管理 Skills',
+    '  /mcp [list|trust|untrust|show|auth]    管理 MCP 服务与凭据',
+    '  /btw <question>                        即时旁白问答（不写入历史）',
+    '  /config [show|check|init] [--force]    查看或初始化 ~/.saturn/ 配置',
+    '  /export [path]                         导出完整会话为 JSONL',
+    '  /cancel [runId] [reason]               取消当前 Run',
+    '  /clear                                 清屏',
+    '  /update                                检查并安装 Saturn 更新',
+    '  /help                                  命令与快捷键速查',
+    '  /exit                                  退出 Saturn',
+    '',
+    renderShortcutHelp(),
   ].join('\n');
 }
 

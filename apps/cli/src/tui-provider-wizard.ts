@@ -1,0 +1,1298 @@
+import type readline from 'node:readline';
+import { normalizeProviderBaseUrl, providerIdSchema, type ProviderProtocol } from '@saturn-universe/protocol';
+import { configuredEndpoint, saveProviderLogin } from './auth-config.js';
+import { prevCharOffset } from './composer.js';
+import type { DiscoveredModel } from './provider-discovery.js';
+import {
+  discoverProviderModels,
+  formatDiscoveredModelCost,
+  formatDiscoveredModelLabel,
+  inspectProviderPresets,
+  suggestCustomProviderName,
+  testModel,
+  validateProviderApiKey,
+  validateProviderModels,
+  type ProviderPresetStatus,
+} from './provider.js';
+import { customProtocols } from './provider-wizard.js';
+import {
+  padEndDisplay,
+  segmentGraphemes,
+  stringDisplayWidth,
+  stripAnsi,
+  truncateDisplay,
+  truncateMiddle,
+  type TerminalPainter as Painter,
+} from './terminal-text.js';
+import { formatTokenCompact } from './usage.js';
+
+export interface ProviderWizardResult {
+  readonly saved: boolean;
+  readonly provider?: string;
+  readonly models?: readonly string[];
+  readonly defaultModel?: string;
+  readonly defaultProfile?: string;
+  readonly deferredReload?: boolean;
+}
+
+export interface ProviderWizardDeps {
+  readonly workdir: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly isRunActive?: () => boolean;
+  readonly onSavedReload?: (result: {
+    readonly provider: string;
+    readonly defaultModel: string;
+    readonly defaultProfile: string;
+  }) => Promise<void>;
+  readonly inspectPresets?: typeof inspectProviderPresets;
+  readonly suggestName?: typeof suggestCustomProviderName;
+  readonly discoverModels?: typeof discoverProviderModels;
+  readonly saveLogin?: typeof saveProviderLogin;
+  readonly resolveEndpoint?: typeof configuredEndpoint;
+  readonly runModelTest?: typeof testModel;
+  readonly now?: () => number;
+}
+
+type WizardStep =
+  | 'loading-presets'
+  | 'provider'
+  | 'custom-protocol'
+  | 'custom-endpoint'
+  | 'custom-name'
+  | 'custom-overwrite'
+  | 'env-choice'
+  | 'api-key'
+  | 'probing'
+  | 'probe-fallback'
+  | 'model-select'
+  | 'model-manual'
+  | 'saving'
+  | 'done';
+
+type DoneButton = 'test' | 'finish';
+
+export interface ProviderWizardView {
+  readonly step: WizardStep;
+  readonly custom: boolean;
+  readonly presets: readonly ProviderPresetStatus[];
+  readonly providerQuery: string;
+  readonly selectedIndex: number;
+  readonly selectedPreset?: ProviderPresetStatus;
+  readonly protocol: ProviderProtocol;
+  readonly baseUrl: string;
+  readonly providerName: string;
+  readonly nameSuggestion: string;
+  readonly apiKeyLength: number;
+  readonly pastedTrimmed: boolean;
+  readonly credentialRef?: string;
+  readonly discovered: readonly DiscoveredModel[];
+  readonly candidates: readonly DiscoveredModel[];
+  readonly modelQuery: string;
+  readonly checkedModels: ReadonlySet<string>;
+  readonly manualModel: string;
+  readonly error?: string;
+  readonly savedSummary?: {
+    readonly provider: string;
+    readonly defaultModel: string;
+    readonly defaultProfile: string;
+    readonly modelCount: number;
+    readonly deferredReload: boolean;
+  };
+  readonly doneFocus: DoneButton;
+  readonly testState:
+    | { readonly kind: 'idle' }
+    | { readonly kind: 'testing' }
+    | { readonly kind: 'passed'; readonly elapsedMs: number }
+    | { readonly kind: 'failed'; readonly message: string };
+}
+
+export interface ProviderWizardController {
+  readonly isAnimating: () => boolean;
+  readonly view: () => ProviderWizardView;
+  readonly handleKey: (str: string | undefined, key: readline.Key) => void;
+  readonly handlePaste: (content: string) => void;
+  readonly cancel: () => void;
+}
+
+const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
+
+const PROBE_FALLBACK_OPTIONS = [
+  { id: 'retry', label: '重试' },
+  { id: 'manual', label: '手动输入模型 ID' },
+  { id: 'back', label: '返回修改' },
+] as const;
+
+const OVERWRITE_OPTIONS = [
+  { id: 'rename', label: '换一个名称' },
+  { id: 'overwrite', label: '更新现有 Provider' },
+] as const;
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function sanitizeLine(text: string): string {
+  return stripAnsi(text).replace(/[\x00-\x1f\x7f-\x9f]/g, '');
+}
+
+function fitCell(text: string, width: number): string {
+  const used = stringDisplayWidth(text);
+  return used <= width ? text + ' '.repeat(width - used) : padEndDisplay(truncateDisplay(text, width), width);
+}
+
+function viewportStart(index: number, count: number, visibleCount: number): number {
+  return Math.max(0, Math.min(index - Math.floor(visibleCount / 2), count - visibleCount));
+}
+
+function topBorder(title: string, width: number, counter: string, p: Painter): string {
+  const titleText = truncateDisplay(title, Math.max(0, width - 2 - stringDisplayWidth(counter)));
+  const fill = Math.max(0, width - 2 - stringDisplayWidth(titleText + counter));
+  return p.cyan(`╭${titleText}${'─'.repeat(fill)}${counter}╮`);
+}
+
+function plainBottomBorder(width: number, p: Painter): string {
+  return p.cyan(`╰${'─'.repeat(Math.max(0, width - 2))}╯`);
+}
+
+function modelSelectBottomBorder(width: number, p: Painter): string {
+  const innerBudget = Math.max(0, width - 2);
+  const plainHint = '── space 勾选  enter 确认 ';
+  if (stringDisplayWidth(plainHint) > innerBudget) return plainBottomBorder(width, p);
+  const styled =
+    p.cyan('── ') + p.whiteBold('space') + p.dim(' 勾选  ') + p.whiteBold('enter') + p.dim(' 确认 ');
+  const fill = Math.max(0, innerBudget - stringDisplayWidth(plainHint));
+  return `${p.cyan('╰')}${styled}${p.cyan(`${'─'.repeat(fill)}╯`)}`;
+}
+
+function paintMatch(value: string, query: string, p: Painter): string {
+  const needle = query.trim().toLowerCase();
+  const at = needle ? value.toLowerCase().indexOf(needle) : -1;
+  if (at < 0) return value;
+  return value.slice(0, at) + p.gold(value.slice(at, at + needle.length)) + value.slice(at + needle.length);
+}
+
+function filterPresets(
+  presets: readonly ProviderPresetStatus[],
+  query: string,
+): readonly ProviderPresetStatus[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return presets;
+  return presets.filter(({ preset }) =>
+    `${preset.id} ${preset.label} ${preset.defaultProtocol}`.toLowerCase().includes(needle),
+  );
+}
+
+function filterModels(models: readonly DiscoveredModel[], query: string): readonly DiscoveredModel[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return models;
+  return models.filter((model) =>
+    `${model.id} ${model.displayName ?? ''} ${model.protocol ?? ''}`.toLowerCase().includes(needle),
+  );
+}
+
+function stepMeta(view: ProviderWizardView): { title: string; counter?: string } {
+  const total = view.custom ? 4 : 3;
+  switch (view.step) {
+    case 'loading-presets':
+    case 'provider':
+      return { title: `─ 添加 Provider · 1/${total} ` };
+    case 'custom-protocol':
+    case 'custom-endpoint':
+    case 'custom-name':
+    case 'custom-overwrite':
+      return { title: `─ 添加 Provider · 2/${total} ` };
+    case 'env-choice':
+    case 'api-key':
+    case 'probing':
+    case 'probe-fallback':
+      return { title: `─ 添加 Provider · ${view.custom ? 3 : 2}/${total} ` };
+    case 'model-select':
+    case 'model-manual':
+    case 'saving':
+      return { title: `─ 添加 Provider · ${total}/${total} ` };
+    case 'done':
+      return { title: '─ Provider 已保存 ' };
+  }
+}
+
+function breadcrumb(view: ProviderWizardView): string | undefined {
+  if (view.step === 'provider' || view.step === 'loading-presets' || view.step === 'done') return undefined;
+  const name = view.custom
+    ? view.providerName || 'Custom'
+    : (view.selectedPreset?.preset.label ?? 'Provider');
+  if (view.step === 'custom-protocol') return 'Custom';
+  if (view.step === 'model-select') return `${name} · ${view.candidates.length} 个模型`;
+  return `${name} · ${view.protocol}`;
+}
+
+function modelMetadata(model: DiscoveredModel, widthBudget: number): string {
+  const ctx = model.contextWindow ? formatTokenCompact(model.contextWindow).toUpperCase() : undefined;
+  const reasoning = (model.reasoningModel ?? Boolean(model.reasoningEfforts?.length)) ? '✦' : undefined;
+  const cost = formatDiscoveredModelCost(model);
+  const tiers = [[ctx, reasoning, cost], [ctx, reasoning], [ctx]];
+  for (const tier of tiers) {
+    const text = tier.filter(Boolean).join(' · ');
+    if (text && stringDisplayWidth(text) <= widthBudget) return text;
+  }
+  return '';
+}
+
+export function renderProviderWizardOverlay(
+  view: ProviderWizardView,
+  leftWidth: number,
+  maxRows: number,
+  spinnerFrame: number,
+  p: Painter,
+): string[] {
+  const boxWidth = Math.min(leftWidth, Math.max(Math.min(leftWidth, 48), Math.min(82, leftWidth - 2)));
+  const innerWidth = Math.max(8, boxWidth - 4);
+  const spin = SPINNER[Math.max(0, Math.floor(spinnerFrame)) % SPINNER.length]!;
+  const row = (text: string) => `${p.cyan('│')} ${fitCell(text, innerWidth)} ${p.cyan('│')}`;
+  const { title } = stepMeta(view);
+  const body: string[] = [];
+  let counter = '';
+
+  const crumb = breadcrumb(view);
+  if (crumb && maxRows >= 6) {
+    if (view.step === 'model-select' && view.checkedModels.size > 0) {
+      const tag = `已选 ${view.checkedModels.size} 个`;
+      const tagW = stringDisplayWidth(tag);
+      const left = truncateDisplay(crumb, Math.max(4, innerWidth - tagW - 2));
+      body.push(fitCell(p.dim(left), innerWidth - tagW) + p.cyan(tag));
+    } else {
+      body.push(p.dim(truncateDisplay(crumb, innerWidth)));
+    }
+  }
+
+  switch (view.step) {
+    case 'loading-presets': {
+      body.push(p.cyan(`${spin} 正在读取 Provider 配置...`));
+      break;
+    }
+
+    case 'provider': {
+      const items = filterPresets(view.presets, view.providerQuery);
+      const selected = Math.min(view.selectedIndex, Math.max(0, items.length - 1));
+      if (items.length) {
+        const arrows = `${selected > 0 ? '▲' : ''}${selected + 1 < items.length ? '▼' : ''}`;
+        counter = ` ${selected + 1}/${items.length}${arrows ? ' ' + arrows : ''} `;
+      }
+      const queryText = view.providerQuery
+        ? `${p.cyan('›')} ${truncateDisplay(view.providerQuery, innerWidth - 2)}`
+        : `${p.dim('› 搜索...')}`;
+      body.push(queryText);
+
+      const listBudget = Math.max(1, Math.min(9, maxRows - 4 - body.length));
+      if (!items.length) {
+        body.push(p.dim('没有匹配的 Provider'));
+      } else {
+        const start = viewportStart(selected, items.length, listBudget);
+        const slice = items.slice(start, start + listBudget);
+        for (let i = 0; i < slice.length; i++) {
+          const item = slice[i]!;
+          const abs = start + i;
+          const isSelected = abs === selected;
+          const isCustom = item.preset.id === 'custom';
+          if (isCustom && !view.providerQuery && i > 0 && body.length + 1 < maxRows - 2) {
+            body.push(p.dim('─'.repeat(Math.max(4, innerWidth))));
+          }
+          const status = item.configured ? p.green('● 已配置') : item.envKey ? p.cyan('ENV 就绪') : '';
+          const statusW = stringDisplayWidth(status);
+          const hintText = isCustom ? '自定义端点与协议' : item.preset.defaultProtocol;
+          const labelBudget = Math.max(8, Math.min(26, innerWidth - statusW - 4));
+          const label = truncateDisplay(item.preset.label, labelBudget);
+          const matchedLabel = paintMatch(label, view.providerQuery, p);
+          const lead = isSelected ? p.brightCyan('▸ ') + p.whiteBold(matchedLabel) : '  ' + matchedLabel;
+          const leadW = stringDisplayWidth(lead);
+          const hintBudget = innerWidth - leadW - statusW - (statusW ? 4 : 2);
+          const hint = hintBudget >= 6 ? `  ${p.dim(truncateDisplay(hintText, hintBudget))}` : '';
+          const leftPart = `${lead}${hint}`;
+          body.push(status ? fitCell(leftPart, innerWidth - statusW) + status : leftPart);
+        }
+      }
+      break;
+    }
+
+    case 'custom-protocol': {
+      body.push(p.whiteBold('选择协议'));
+      const count = customProtocols.length;
+      const selected = Math.min(view.selectedIndex, count - 1);
+      counter = ` ${selected + 1}/${count} `;
+      for (let i = 0; i < count; i++) {
+        const proto = customProtocols[i]!;
+        const isSelected = i === selected;
+        const left = isSelected ? p.brightCyan('▸ ') + p.whiteBold(proto) : '  ' + proto;
+        const tag = proto === 'openai-chat' ? p.dim('推荐') : '';
+        const tagW = stringDisplayWidth(tag);
+        body.push(tag ? fitCell(left, innerWidth - tagW) + tag : left);
+      }
+      break;
+    }
+
+    case 'custom-endpoint': {
+      body.push(p.whiteBold('Endpoint URL'));
+      const placeholder =
+        view.protocol === 'gemini' ? 'https://api.example.com/v1beta' : 'https://api.example.com/v1';
+      const inputText = view.baseUrl
+        ? `${p.cyan('›')} ${truncateMiddle(view.baseUrl, Math.max(4, innerWidth - 3))}█`
+        : `${p.cyan('›')} ${p.dim(truncateDisplay(placeholder, Math.max(4, innerWidth - 2)))}`;
+      body.push(inputText);
+      if (view.error) body.push(p.red(`✕ ${truncateDisplay(view.error, Math.max(4, innerWidth - 2))}`));
+      break;
+    }
+
+    case 'custom-name': {
+      body.push(p.whiteBold('Provider 名称'));
+      const inputText = view.providerName
+        ? `${p.cyan('›')} ${truncateMiddle(view.providerName, Math.max(4, innerWidth - 3))}█`
+        : `${p.cyan('›')} ${p.dim(truncateDisplay(view.nameSuggestion, Math.max(4, innerWidth - 2)))}`;
+      body.push(inputText);
+      if (view.error) body.push(p.red(`✕ ${truncateDisplay(view.error, Math.max(4, innerWidth - 2))}`));
+      break;
+    }
+
+    case 'custom-overwrite': {
+      body.push(p.yellow(`${view.providerName} 已存在`));
+      const selected = Math.min(view.selectedIndex, OVERWRITE_OPTIONS.length - 1);
+      for (let i = 0; i < OVERWRITE_OPTIONS.length; i++) {
+        const option = OVERWRITE_OPTIONS[i]!;
+        const isSelected = i === selected;
+        body.push(isSelected ? p.brightCyan('▸ ') + p.whiteBold(option.label) : '  ' + option.label);
+      }
+      break;
+    }
+
+    case 'env-choice': {
+      const envKey = view.selectedPreset?.envKey ?? 'API_KEY';
+      const options = [`使用环境变量 $${envKey}`, '手动输入 API Key'];
+      const selected = Math.min(view.selectedIndex, options.length - 1);
+      body.push(p.whiteBold('凭据方式'));
+      for (let i = 0; i < options.length; i++) {
+        const label = options[i]!;
+        const isSelected = i === selected;
+        const left = isSelected ? p.brightCyan('▸ ') + p.whiteBold(label) : '  ' + label;
+        const badge = i === 0 ? p.dim('推荐') : '';
+        const badgeW = stringDisplayWidth(badge);
+        body.push(badge ? fitCell(left, innerWidth - badgeW) + badge : left);
+      }
+      break;
+    }
+
+    case 'api-key': {
+      body.push(p.whiteBold('API Key'));
+      const countText = view.apiKeyLength > 0 ? p.dim(`(${view.apiKeyLength} 字符)`) : '';
+      const countW = stringDisplayWidth(countText);
+      const maxMask = Math.max(4, innerWidth - 3 - (countW ? countW + 2 : 0));
+      const mask = '•'.repeat(Math.min(view.apiKeyLength, maxMask));
+      const inputLeft =
+        view.apiKeyLength > 0 ? `${p.cyan('›')} ${mask}` : `${p.cyan('›')} ${p.dim('粘贴或输入密钥...')}`;
+      body.push(countText ? fitCell(inputLeft, innerWidth - countW) + countText : inputLeft);
+      if (view.error) {
+        body.push(p.red(`✕ ${truncateDisplay(view.error, Math.max(4, innerWidth - 2))}`));
+      } else if (view.pastedTrimmed) {
+        body.push(p.dim('已自动清理首尾空白'));
+      }
+      break;
+    }
+
+    case 'probing': {
+      body.push(p.cyan(`${spin} 正在获取模型列表...`));
+      break;
+    }
+
+    case 'probe-fallback': {
+      body.push(p.yellow(truncateDisplay(view.error ?? '未能获取模型列表', innerWidth)));
+      const selected = Math.min(view.selectedIndex, PROBE_FALLBACK_OPTIONS.length - 1);
+      for (let i = 0; i < PROBE_FALLBACK_OPTIONS.length; i++) {
+        const option = PROBE_FALLBACK_OPTIONS[i]!;
+        const isSelected = i === selected;
+        body.push(isSelected ? p.brightCyan('▸ ') + p.whiteBold(option.label) : '  ' + option.label);
+      }
+      break;
+    }
+
+    case 'model-select': {
+      const items = filterModels(view.candidates, view.modelQuery);
+      const selected = Math.min(view.selectedIndex, Math.max(0, items.length - 1));
+      if (items.length) {
+        const arrows = `${selected > 0 ? '▲' : ''}${selected + 1 < items.length ? '▼' : ''}`;
+        counter = ` ${selected + 1}/${items.length}${arrows ? ' ' + arrows : ''} `;
+      }
+      const queryText = view.modelQuery
+        ? `${p.cyan('›')} ${truncateDisplay(view.modelQuery, Math.max(4, innerWidth - 3))}█`
+        : `${p.dim('› 搜索模型...')}`;
+      body.push(queryText);
+
+      const listBudget = Math.max(1, Math.min(10, maxRows - 3 - body.length));
+      if (!items.length) {
+        body.push(p.dim('没有匹配的模型'));
+      } else {
+        const start = viewportStart(selected, items.length, listBudget);
+        const slice = items.slice(start, start + listBudget);
+        for (let i = 0; i < slice.length; i++) {
+          const item = slice[i]!;
+          const abs = start + i;
+          const isSelected = abs === selected;
+          const isChecked = view.checkedModels.has(item.id);
+          const mark = isChecked ? p.green('[x]') : p.dim('[ ]');
+          const metaPlain = modelMetadata(item, Math.floor(innerWidth * 0.42));
+          const meta = metaPlain ? p.dim(metaPlain) : '';
+          const metaW = stringDisplayWidth(meta);
+          const labelBudget = Math.max(8, innerWidth - 6 - (metaW ? metaW + 2 : 0));
+          const label = truncateMiddle(formatDiscoveredModelLabel(item), labelBudget);
+          const matched = paintMatch(label, view.modelQuery, p);
+          const left = `${isSelected ? p.brightCyan('▸') : ' '} ${mark} ${isSelected ? p.whiteBold(matched) : matched}`;
+          body.push(meta ? fitCell(left, innerWidth - metaW) + meta : left);
+        }
+      }
+      if (view.error) body.push(p.red(`✕ ${truncateDisplay(view.error, Math.max(4, innerWidth - 2))}`));
+      break;
+    }
+
+    case 'model-manual': {
+      body.push(p.whiteBold('Model ID'));
+      const inputText = view.manualModel
+        ? `${p.cyan('›')} ${truncateMiddle(view.manualModel, Math.max(4, innerWidth - 3))}█`
+        : `${p.cyan('›')} ${p.dim('例如 gpt-5 或逗号分隔多个模型')}`;
+      body.push(inputText);
+      if (view.error) body.push(p.red(`✕ ${truncateDisplay(view.error, Math.max(4, innerWidth - 2))}`));
+      break;
+    }
+
+    case 'saving': {
+      body.push(p.cyan(`${spin} 正在保存配置...`));
+      break;
+    }
+
+    case 'done': {
+      const summary = view.savedSummary;
+      if (summary) {
+        body.push(
+          `${p.green('✓')} ${p.whiteBold(truncateMiddle(summary.defaultProfile, Math.max(4, innerWidth - 2)))}`,
+        );
+        const detail = summary.deferredReload
+          ? `已保存 ${summary.modelCount} 个模型 · 当前任务结束后生效`
+          : `已导入 ${summary.modelCount} 个模型，已设为当前默认`;
+        body.push(`  ${p.dim(truncateDisplay(detail, Math.max(4, innerWidth - 2)))}`);
+      }
+      if (view.testState.kind === 'testing') {
+        body.push(`${p.cyan(spin)} ${p.cyan('正在测试连接...')}`);
+      } else if (view.testState.kind === 'passed') {
+        body.push(`${p.green('✓')} ${p.green(`模型连接测试通过 · ${view.testState.elapsedMs}ms`)}`);
+      } else if (view.testState.kind === 'failed') {
+        body.push(
+          `${p.red('✕')} ${p.red(truncateDisplay(view.testState.message, Math.max(4, innerWidth - 2)))}`,
+        );
+      }
+      const testLabel =
+        view.testState.kind === 'passed' || view.testState.kind === 'failed' ? '重新测试' : '测试连接';
+      const testBtn =
+        view.doneFocus === 'test'
+          ? `${p.brightCyan('▸')} ${p.whiteBold(`[ ${testLabel} ]`)}`
+          : `  ${p.dim(`[ ${testLabel} ]`)}`;
+      const finishBtn =
+        view.doneFocus === 'finish'
+          ? `${p.brightCyan('▸')} ${p.whiteBold('[ 完成 ]')}`
+          : `  ${p.dim('[ 完成 ]')}`;
+      body.push('');
+      body.push(`  ${testBtn}    ${finishBtn}`);
+      break;
+    }
+  }
+
+  const maxBody = Math.max(1, maxRows - 2);
+  const clipped = body.slice(0, maxBody);
+  const bottom =
+    view.step === 'model-select' ? modelSelectBottomBorder(boxWidth, p) : plainBottomBorder(boxWidth, p);
+  return [topBorder(title, boxWidth, counter, p), ...clipped.map(row), bottom];
+}
+
+export function createProviderWizardSession(
+  deps: ProviderWizardDeps,
+  onChange: () => void,
+  onResolve: (result: ProviderWizardResult) => void,
+): ProviderWizardController {
+  const env = deps.env ?? process.env;
+  const inspectPresets = deps.inspectPresets ?? inspectProviderPresets;
+  const suggestName = deps.suggestName ?? suggestCustomProviderName;
+  const discover = deps.discoverModels ?? discoverProviderModels;
+  const saveLogin = deps.saveLogin ?? saveProviderLogin;
+  const resolveEndpoint = deps.resolveEndpoint ?? configuredEndpoint;
+  const runTest = deps.runModelTest ?? testModel;
+  const now = deps.now ?? Date.now;
+
+  let closed = false;
+  let activeAbort: AbortController | undefined;
+  let step: WizardStep = 'loading-presets';
+  let presets: readonly ProviderPresetStatus[] = [];
+  let providerQuery = '';
+  let selectedIndex = 0;
+  let selectedPreset: ProviderPresetStatus | undefined;
+  let custom = false;
+  let protocol: ProviderProtocol = 'openai-chat';
+  let explicitProtocol: ProviderProtocol | undefined;
+  let baseUrl = '';
+  let providerName = '';
+  let nameSuggestion = '';
+  let usedNames: ReadonlySet<string> = new Set();
+  let expectedExisting: boolean | undefined;
+  let apiKey = '';
+  let pastedTrimmed = false;
+  let credentialRef: string | undefined;
+  let discovered: readonly DiscoveredModel[] = [];
+  let candidates: readonly DiscoveredModel[] = [];
+  let modelQuery = '';
+  const checkedModels = new Set<string>();
+  let manualModel = '';
+  let error: string | undefined;
+  let savedSummary: ProviderWizardView['savedSummary'];
+  let doneFocus: DoneButton = 'finish';
+  let testState: ProviderWizardView['testState'] = { kind: 'idle' };
+
+  const notify = () => {
+    if (!closed) onChange();
+  };
+
+  const abortInFlight = () => {
+    activeAbort?.abort();
+    activeAbort = undefined;
+  };
+
+  const clearSecret = () => {
+    apiKey = '';
+    pastedTrimmed = false;
+  };
+
+  const finish = (result: ProviderWizardResult) => {
+    if (closed) return;
+    closed = true;
+    abortInFlight();
+    clearSecret();
+    onResolve(result);
+  };
+
+  void inspectPresets(deps.workdir, env)
+    .then((loaded) => {
+      if (closed) return;
+      presets = loaded;
+      step = 'provider';
+      selectedIndex = 0;
+      notify();
+    })
+    .catch((err) => {
+      if (closed) return;
+      error = errorMessage(err);
+      step = 'provider';
+      notify();
+    });
+
+  const resolvedProviderId = () => (custom ? providerName : (selectedPreset?.preset.id ?? ''));
+  const resolvedBaseUrl = () => (custom ? baseUrl : (selectedPreset?.preset.defaultBaseUrl ?? ''));
+
+  const goToCredential = () => {
+    error = undefined;
+    clearSecret();
+    credentialRef = undefined;
+    if (!custom && selectedPreset?.envKey && selectedPreset.envValue) {
+      step = 'env-choice';
+      selectedIndex = 0;
+    } else {
+      step = 'api-key';
+    }
+    notify();
+  };
+
+  const startProbing = (key: string, ref?: string) => {
+    abortInFlight();
+    const controller = new AbortController();
+    activeAbort = controller;
+    step = 'probing';
+    error = undefined;
+    credentialRef = ref;
+    discovered = [];
+    candidates = [];
+    checkedModels.clear();
+    modelQuery = '';
+    selectedIndex = 0;
+    notify();
+
+    void discover({
+      providerId: resolvedProviderId(),
+      baseUrl: resolvedBaseUrl(),
+      apiKey: key,
+      ...(explicitProtocol ? { explicitProtocol } : {}),
+      ...(selectedPreset ? { preset: selectedPreset.preset } : {}),
+      signal: controller.signal,
+    })
+      .then((result) => {
+        if (closed || activeAbort !== controller) return;
+        activeAbort = undefined;
+        discovered = result.discovered;
+        candidates = result.candidates;
+        protocol = explicitProtocol ?? result.protocol;
+        if (result.authFailed) {
+          credentialRef = undefined;
+          step = 'api-key';
+          error = '密钥无效或没有访问权限，请检查后重试。';
+          notify();
+          return;
+        }
+        if (candidates.length > 0) {
+          step = 'model-select';
+          selectedIndex = 0;
+          notify();
+          return;
+        }
+        step = 'probe-fallback';
+        selectedIndex = 0;
+        error = discovered.length ? '模型列表中没有可选的对话模型。' : '未能获取模型列表。';
+        notify();
+      })
+      .catch((err) => {
+        if (closed || activeAbort !== controller) return;
+        activeAbort = undefined;
+        if (controller.signal.aborted) return;
+        step = 'probe-fallback';
+        selectedIndex = 0;
+        error = errorMessage(err);
+        notify();
+      });
+  };
+
+  const commitModels = (models: readonly string[], defaultModel: string) => {
+    const id = resolvedProviderId();
+    const validationError = validateProviderModels(id, models, protocol, discovered, apiKey);
+    if (validationError) {
+      error = validationError;
+      notify();
+      return;
+    }
+    step = 'saving';
+    error = undefined;
+    notify();
+
+    const keyToSave = apiKey;
+    const refToSave = credentialRef;
+    void (async () => {
+      await saveLogin(
+        {
+          providerId: id,
+          baseUrl: resolvedBaseUrl(),
+          protocol,
+          apiKey: keyToSave,
+          ...(refToSave ? { credentialRef: refToSave } : {}),
+          models,
+          discovered,
+          ...(expectedExisting === undefined ? {} : { expectedExisting }),
+          defaultModel,
+        },
+        env,
+      );
+      clearSecret();
+      const defaultProfile = `${id}/${defaultModel}`;
+      const deferredReload = Boolean(deps.isRunActive?.());
+      if (!deferredReload && deps.onSavedReload) {
+        await deps.onSavedReload({ provider: id, defaultModel, defaultProfile });
+      }
+      if (closed) return;
+      savedSummary = {
+        provider: id,
+        defaultModel,
+        defaultProfile,
+        modelCount: models.length,
+        deferredReload,
+      };
+      doneFocus = 'finish';
+      testState = { kind: 'idle' };
+      step = 'done';
+      notify();
+    })().catch((err) => {
+      if (closed) return;
+      step = candidates.length > 0 ? 'model-select' : 'model-manual';
+      error = errorMessage(err);
+      notify();
+    });
+  };
+
+  const triggerConnectionTest = () => {
+    if (!savedSummary || testState.kind === 'testing') return;
+    testState = { kind: 'testing' };
+    notify();
+    const started = now();
+    const profile = savedSummary.defaultProfile;
+    void (async () => {
+      const entry = await resolveEndpoint(profile, deps.workdir, env);
+      await runTest(entry.baseUrl, entry.key, entry.model, entry.protocol);
+      if (closed) return;
+      testState = { kind: 'passed', elapsedMs: Math.max(1, Math.round(now() - started)) };
+      doneFocus = 'finish';
+      notify();
+    })().catch((err) => {
+      if (closed) return;
+      testState = { kind: 'failed', message: errorMessage(err) };
+      notify();
+    });
+  };
+
+  const appendSingleLine = (current: string, input: string, maxLen: number): string =>
+    (current + sanitizeLine(input)).slice(0, maxLen);
+
+  const handlePaste = (content: string) => {
+    if (closed) return;
+    const cleaned = sanitizeLine(content);
+    if (!cleaned) return;
+    if (step === 'api-key') {
+      const trimmed = cleaned.trim();
+      pastedTrimmed = trimmed.length !== cleaned.length;
+      apiKey = (apiKey + trimmed).slice(0, 512);
+      error = undefined;
+      notify();
+      return;
+    }
+    if (step === 'custom-endpoint') {
+      baseUrl = appendSingleLine(baseUrl, cleaned.trim(), 512);
+      error = undefined;
+      notify();
+      return;
+    }
+    if (step === 'custom-name') {
+      providerName = appendSingleLine(providerName, cleaned.trim(), 64);
+      error = undefined;
+      notify();
+      return;
+    }
+    if (step === 'model-manual') {
+      manualModel = appendSingleLine(manualModel, cleaned.trim(), 400);
+      error = undefined;
+      notify();
+      return;
+    }
+    if (step === 'model-select') {
+      modelQuery = appendSingleLine(modelQuery, cleaned.trim(), 120);
+      selectedIndex = 0;
+      notify();
+      return;
+    }
+    if (step === 'provider') {
+      providerQuery = appendSingleLine(providerQuery, cleaned.trim(), 64);
+      selectedIndex = 0;
+      notify();
+    }
+  };
+
+  const handleKey = (str: string | undefined, key: readline.Key) => {
+    if (closed) return;
+    if (key.ctrl && key.name === 'c') {
+      finish(
+        savedSummary
+          ? {
+              saved: true,
+              provider: savedSummary.provider,
+              defaultModel: savedSummary.defaultModel,
+              defaultProfile: savedSummary.defaultProfile,
+              deferredReload: savedSummary.deferredReload,
+            }
+          : { saved: false },
+      );
+      return;
+    }
+
+    const isEnter = key.name === 'return' || key.name === 'enter';
+    const isEsc = key.name === 'escape';
+    const printable = Boolean(str && !key.ctrl && !key.meta && !/[\x00-\x1f\x7f-\x9f]/.test(str));
+
+    switch (step) {
+      case 'loading-presets': {
+        if (isEsc) finish({ saved: false });
+        return;
+      }
+
+      case 'provider': {
+        const items = filterPresets(presets, providerQuery);
+        if (isEsc) {
+          if (providerQuery) {
+            providerQuery = '';
+            selectedIndex = 0;
+            notify();
+          } else {
+            finish({ saved: false });
+          }
+          return;
+        }
+        if (key.name === 'up' || key.name === 'down') {
+          if (!items.length) return;
+          selectedIndex = (selectedIndex + (key.name === 'up' ? -1 : 1) + items.length) % items.length;
+          notify();
+          return;
+        }
+        if (key.name === 'backspace') {
+          if (!providerQuery) return;
+          providerQuery = providerQuery.slice(0, prevCharOffset(providerQuery, providerQuery.length));
+          selectedIndex = 0;
+          notify();
+          return;
+        }
+        if (isEnter) {
+          const picked = items[selectedIndex];
+          if (!picked) return;
+          selectedPreset = picked;
+          custom = picked.preset.id === 'custom';
+          explicitProtocol = undefined;
+          protocol = picked.preset.defaultProtocol;
+          expectedExisting = undefined;
+          baseUrl = '';
+          providerName = '';
+          if (custom) {
+            step = 'custom-protocol';
+            selectedIndex = 0;
+            notify();
+          } else {
+            goToCredential();
+          }
+          return;
+        }
+        if (printable && str) {
+          providerQuery = appendSingleLine(providerQuery, str, 64);
+          selectedIndex = 0;
+          notify();
+        }
+        return;
+      }
+
+      case 'custom-protocol': {
+        if (isEsc) {
+          step = 'provider';
+          selectedIndex = 0;
+          notify();
+          return;
+        }
+        if (key.name === 'up' || key.name === 'down') {
+          selectedIndex =
+            (selectedIndex + (key.name === 'up' ? -1 : 1) + customProtocols.length) % customProtocols.length;
+          notify();
+          return;
+        }
+        if (isEnter) {
+          const chosen = customProtocols[selectedIndex] ?? 'openai-chat';
+          protocol = chosen;
+          explicitProtocol = chosen;
+          step = 'custom-endpoint';
+          error = undefined;
+          notify();
+        }
+        return;
+      }
+
+      case 'custom-endpoint': {
+        if (isEsc) {
+          step = 'custom-protocol';
+          selectedIndex = Math.max(0, customProtocols.indexOf(protocol));
+          error = undefined;
+          notify();
+          return;
+        }
+        if (key.name === 'backspace') {
+          if (!baseUrl) return;
+          baseUrl = baseUrl.slice(0, prevCharOffset(baseUrl, baseUrl.length));
+          error = undefined;
+          notify();
+          return;
+        }
+        if (isEnter) {
+          const normalized = normalizeProviderBaseUrl(baseUrl.trim());
+          if (!normalized) {
+            error = '需要完整的 HTTP 或 HTTPS URL。';
+            notify();
+            return;
+          }
+          baseUrl = normalized;
+          error = undefined;
+          void suggestName(normalized, env)
+            .then(({ suggestion, used }) => {
+              if (closed || step !== 'custom-endpoint') return;
+              nameSuggestion = suggestion;
+              usedNames = used;
+              providerName = '';
+              step = 'custom-name';
+              notify();
+            })
+            .catch((err) => {
+              if (closed) return;
+              error = errorMessage(err);
+              notify();
+            });
+          return;
+        }
+        if (printable && str) {
+          baseUrl = appendSingleLine(baseUrl, str, 512);
+          error = undefined;
+          notify();
+        }
+        return;
+      }
+
+      case 'custom-name': {
+        if (isEsc) {
+          step = 'custom-endpoint';
+          error = undefined;
+          notify();
+          return;
+        }
+        if (key.name === 'backspace') {
+          if (!providerName) return;
+          providerName = providerName.slice(0, prevCharOffset(providerName, providerName.length));
+          error = undefined;
+          notify();
+          return;
+        }
+        if (isEnter) {
+          const candidate = providerName.trim() || nameSuggestion;
+          if (!providerIdSchema.safeParse(candidate).success) {
+            error = '名称只能包含字母、数字、连字符。';
+            notify();
+            return;
+          }
+          providerName = candidate;
+          expectedExisting = usedNames.has(candidate);
+          if (expectedExisting) {
+            step = 'custom-overwrite';
+            selectedIndex = 0;
+            error = undefined;
+            notify();
+            return;
+          }
+          goToCredential();
+          return;
+        }
+        if (printable && str) {
+          providerName = appendSingleLine(providerName, str, 64);
+          error = undefined;
+          notify();
+        }
+        return;
+      }
+
+      case 'custom-overwrite': {
+        if (isEsc) {
+          step = 'custom-name';
+          notify();
+          return;
+        }
+        if (key.name === 'up' || key.name === 'down') {
+          selectedIndex = (selectedIndex + 1) % OVERWRITE_OPTIONS.length;
+          notify();
+          return;
+        }
+        if (isEnter) {
+          const choice = OVERWRITE_OPTIONS[selectedIndex]?.id;
+          if (choice === 'overwrite') {
+            expectedExisting = true;
+            goToCredential();
+          } else {
+            providerName = '';
+            step = 'custom-name';
+            notify();
+          }
+        }
+        return;
+      }
+
+      case 'env-choice': {
+        if (isEsc) {
+          step = 'provider';
+          selectedIndex = 0;
+          notify();
+          return;
+        }
+        if (key.name === 'up' || key.name === 'down') {
+          selectedIndex = (selectedIndex + 1) % 2;
+          notify();
+          return;
+        }
+        if (isEnter) {
+          if (selectedIndex === 0 && selectedPreset?.envKey && selectedPreset.envValue) {
+            apiKey = selectedPreset.envValue;
+            startProbing(apiKey, `env:${selectedPreset.envKey}`);
+          } else {
+            clearSecret();
+            credentialRef = undefined;
+            step = 'api-key';
+            error = undefined;
+            notify();
+          }
+        }
+        return;
+      }
+
+      case 'api-key': {
+        if (isEsc) {
+          clearSecret();
+          error = undefined;
+          if (!custom && selectedPreset?.envKey && selectedPreset.envValue) {
+            step = 'env-choice';
+            selectedIndex = 0;
+          } else if (custom) {
+            step = 'custom-name';
+          } else {
+            step = 'provider';
+            selectedIndex = 0;
+          }
+          notify();
+          return;
+        }
+        if (key.name === 'backspace') {
+          if (!apiKey) return;
+          apiKey = apiKey.slice(0, prevCharOffset(apiKey, apiKey.length));
+          pastedTrimmed = false;
+          error = undefined;
+          notify();
+          return;
+        }
+        if (isEnter) {
+          const trimmed = apiKey.trim();
+          const keyError = validateProviderApiKey(trimmed, resolvedProviderId(), resolvedBaseUrl());
+          if (keyError) {
+            error = keyError;
+            notify();
+            return;
+          }
+          apiKey = trimmed;
+          startProbing(apiKey);
+          return;
+        }
+        if (printable && str) {
+          apiKey = appendSingleLine(apiKey, str, 512);
+          pastedTrimmed = false;
+          error = undefined;
+          notify();
+        }
+        return;
+      }
+
+      case 'probing': {
+        if (isEsc) {
+          abortInFlight();
+          step = 'api-key';
+          error = undefined;
+          notify();
+        }
+        return;
+      }
+
+      case 'probe-fallback': {
+        if (isEsc) {
+          step = 'api-key';
+          error = undefined;
+          notify();
+          return;
+        }
+        if (key.name === 'up' || key.name === 'down') {
+          selectedIndex =
+            (selectedIndex + (key.name === 'up' ? -1 : 1) + PROBE_FALLBACK_OPTIONS.length) %
+            PROBE_FALLBACK_OPTIONS.length;
+          notify();
+          return;
+        }
+        if (isEnter) {
+          const option = PROBE_FALLBACK_OPTIONS[selectedIndex]?.id;
+          if (option === 'retry') {
+            startProbing(apiKey, credentialRef);
+          } else if (option === 'manual') {
+            manualModel = '';
+            error = undefined;
+            step = 'model-manual';
+            notify();
+          } else {
+            step = custom ? 'custom-endpoint' : 'api-key';
+            error = undefined;
+            notify();
+          }
+        }
+        return;
+      }
+
+      case 'model-select': {
+        const items = filterModels(candidates, modelQuery);
+        if (isEsc) {
+          if (modelQuery) {
+            modelQuery = '';
+            selectedIndex = 0;
+            notify();
+          } else {
+            step = 'api-key';
+            error = undefined;
+            notify();
+          }
+          return;
+        }
+        if (key.name === 'up' || key.name === 'down') {
+          if (!items.length) return;
+          selectedIndex = (selectedIndex + (key.name === 'up' ? -1 : 1) + items.length) % items.length;
+          error = undefined;
+          notify();
+          return;
+        }
+        if (key.name === 'pageup' || key.name === 'pagedown') {
+          if (!items.length) return;
+          const delta = key.name === 'pageup' ? -8 : 8;
+          selectedIndex = Math.max(0, Math.min(items.length - 1, selectedIndex + delta));
+          notify();
+          return;
+        }
+        if (key.name === 'backspace') {
+          if (!modelQuery) return;
+          modelQuery = modelQuery.slice(0, prevCharOffset(modelQuery, modelQuery.length));
+          selectedIndex = 0;
+          notify();
+          return;
+        }
+        if (str === ' ' && !key.ctrl && !key.meta) {
+          const current = items[selectedIndex];
+          if (!current) return;
+          if (checkedModels.has(current.id)) checkedModels.delete(current.id);
+          else checkedModels.add(current.id);
+          error = undefined;
+          notify();
+          return;
+        }
+        if (isEnter) {
+          const current = items[selectedIndex];
+          if (checkedModels.size > 0) {
+            const models = [...checkedModels];
+            const defaultModel = current && checkedModels.has(current.id) ? current.id : models[0]!;
+            commitModels(models, defaultModel);
+          } else if (current) {
+            commitModels([current.id], current.id);
+          }
+          return;
+        }
+        if (printable && str) {
+          modelQuery = appendSingleLine(modelQuery, str, 120);
+          selectedIndex = 0;
+          error = undefined;
+          notify();
+        }
+        return;
+      }
+
+      case 'model-manual': {
+        if (isEsc) {
+          step = 'probe-fallback';
+          selectedIndex = 0;
+          error = undefined;
+          notify();
+          return;
+        }
+        if (key.name === 'backspace') {
+          if (!manualModel) return;
+          manualModel = manualModel.slice(0, prevCharOffset(manualModel, manualModel.length));
+          error = undefined;
+          notify();
+          return;
+        }
+        if (isEnter) {
+          const models = [
+            ...new Set(
+              manualModel
+                .split(',')
+                .map((part) => part.trim())
+                .filter(Boolean),
+            ),
+          ];
+          if (!models.length) {
+            error = '请输入至少一个模型 ID。';
+            notify();
+            return;
+          }
+          commitModels(models, models[0]!);
+          return;
+        }
+        if (printable && str) {
+          manualModel = appendSingleLine(manualModel, str, 400);
+          error = undefined;
+          notify();
+        }
+        return;
+      }
+
+      case 'saving': {
+        return;
+      }
+
+      case 'done': {
+        if (isEsc) {
+          finish({
+            saved: true,
+            ...(savedSummary
+              ? {
+                  provider: savedSummary.provider,
+                  defaultModel: savedSummary.defaultModel,
+                  defaultProfile: savedSummary.defaultProfile,
+                  deferredReload: savedSummary.deferredReload,
+                }
+              : {}),
+          });
+          return;
+        }
+        if (key.name === 'left' || key.name === 'right' || key.name === 'tab') {
+          doneFocus = doneFocus === 'finish' ? 'test' : 'finish';
+          notify();
+          return;
+        }
+        if (isEnter) {
+          if (doneFocus === 'test') {
+            triggerConnectionTest();
+          } else {
+            finish({
+              saved: true,
+              ...(savedSummary
+                ? {
+                    provider: savedSummary.provider,
+                    defaultModel: savedSummary.defaultModel,
+                    defaultProfile: savedSummary.defaultProfile,
+                    deferredReload: savedSummary.deferredReload,
+                  }
+                : {}),
+            });
+          }
+        }
+        return;
+      }
+    }
+  };
+
+  return {
+    isAnimating: () =>
+      step === 'loading-presets' ||
+      step === 'probing' ||
+      step === 'saving' ||
+      (step === 'done' && testState.kind === 'testing'),
+    view: (): ProviderWizardView => ({
+      step,
+      custom,
+      presets,
+      providerQuery,
+      selectedIndex,
+      ...(selectedPreset ? { selectedPreset } : {}),
+      protocol,
+      baseUrl,
+      providerName,
+      nameSuggestion,
+      apiKeyLength: Array.from(segmentGraphemes(apiKey)).length,
+      pastedTrimmed,
+      ...(credentialRef ? { credentialRef } : {}),
+      discovered,
+      candidates,
+      modelQuery,
+      checkedModels: new Set(checkedModels),
+      manualModel,
+      ...(error ? { error } : {}),
+      ...(savedSummary ? { savedSummary } : {}),
+      doneFocus,
+      testState,
+    }),
+    handleKey,
+    handlePaste,
+    cancel: () => finish({ saved: false }),
+  };
+}

@@ -153,7 +153,7 @@ describe('saturn sandbox CLI & TUI status display', () => {
     const frame = renderOrbitalFrame(baseModel, 120, 30);
     const joined = frame.lines.join('\n');
     expect(joined).toContain('sandbox:docker(2)');
-    expect(joined).toContain('沙箱状态 docker · 2 containers');
+    expect(joined).toContain('Sandbox docker · 2 containers');
 
     const fallbackFrame = renderOrbitalFrame(
       {
