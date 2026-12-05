@@ -2228,6 +2228,12 @@ it('steers drafts with Ctrl+Enter and ignores Alt+Enter', async () => {
     type('\x1b[13;5u');
     expect(steer.mock.calls).toEqual([['kitty draft'], ['xterm draft'], ['third draft'], ['queued first']]);
     expect(await tui.waitForSubmission()).toBe('queued second');
+
+    expect(tui.restoreInput('recovered draft')).toBe(true);
+    expect(tui.restoreInput('would overwrite draft')).toBe(false);
+    expect(steer).toHaveBeenCalledTimes(4);
+    type('\x1b[13;5u');
+    expect(steer).toHaveBeenLastCalledWith('recovered draft');
   } finally {
     tui.leave();
     output.mockRestore();

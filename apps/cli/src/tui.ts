@@ -350,6 +350,7 @@ export interface OrbitalTui extends OrbitalTimeline {
   onOlderHistory(fn: () => void): void;
   updateTelemetry(patch: OrbitalTelemetryPatch): void;
   waitForSubmission(): Promise<string | null>;
+  restoreInput(text: string): boolean;
   promptApproval(pending: PendingApprovalView, signal?: AbortSignal): Promise<'y' | 'n' | 'd' | null>;
   promptChoice(prompt: ChoicePrompt): Promise<string | null>;
   promptSecret(label: string): Promise<string | null>;
@@ -3478,6 +3479,12 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       return new Promise<string | null>((resolve) => {
         submissionWaiter = resolve;
       });
+    },
+
+    restoreInput(text) {
+      if (left || buffer.length) return false;
+      insertText(text);
+      return true;
     },
 
     promptApproval(pending, signal) {

@@ -398,7 +398,10 @@ it('creates Session before Run, admits atomically, preserves main across Runs, a
       agentId: main.agentId,
       agentSessionId: main.agentSessionId,
     };
-    await expect(f.submit()).rejects.toMatchObject({ code: 'INVALID_TRANSITION' });
+    await expect(f.submit()).rejects.toMatchObject({
+      code: 'SESSION_BUSY',
+      message: `Active Run ${first.runId}`,
+    });
     expect(Object.keys((await store.snapshot()).state.runs)).toHaveLength(1);
     await command(store, [
       event(

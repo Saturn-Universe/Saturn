@@ -793,7 +793,12 @@ function reduceRunEvent(
             'Unresolved tool calls: ' + unresolved.join(', '),
           );
       }
-      if (s.occupancy[a.id]) invalid('agent stream unavailable');
+      const occupyingRunId = s.occupancy[a.id];
+      if (occupyingRunId) {
+        if (m.role === 'main' && r.status === 'created' && occupyingRunId !== m.runId)
+          throw new RuntimeError('SESSION_BUSY', `Active Run ${occupyingRunId}`);
+        invalid('agent stream unavailable');
+      }
       if (someCalls(s, pendingCalls, (call) => call.status !== 'settled'))
         invalid('stream has unresolved calls');
       if (m.role === 'main' && s.indexes.mainMembershipByRun[m.runId] !== undefined)
