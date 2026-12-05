@@ -550,8 +550,14 @@ function makeBranchVerifyItems(
             status: 'success',
             content: [{ type: 'text', text: opts.exitCode === 0 ? 'all tests passed' : '1 failed' }],
             data:
-              opts.toolName === 'read_process' || opts.toolName === 'start_process'
-                ? { status: opts.processStatus ?? 'exited', exit_code: opts.exitCode }
+              opts.toolName === 'read_process' ||
+              opts.toolName === 'start_process' ||
+              (opts.toolName === 'shell' && opts.processStatus)
+                ? {
+                    process_id: 'test-process',
+                    status: opts.processStatus ?? 'exited',
+                    exit_code: opts.exitCode,
+                  }
                 : { exitCode: opts.exitCode },
           },
         },
@@ -628,6 +634,9 @@ describe('driveSelectiveSearch', () => {
     { toolName: 'read_process', processStatus: 'running', exitCode: null, expectedScore: 0.65 },
     { toolName: 'read_process', processStatus: 'running', exitCode: 0, expectedScore: 0.65 },
     { toolName: 'start_process', processStatus: 'running', exitCode: 0, expectedScore: 0.35 },
+    { toolName: 'shell', processStatus: 'running', exitCode: 0, expectedScore: 0.35 },
+    { toolName: 'shell', processStatus: 'exited', exitCode: 0, expectedScore: 0.9 },
+    { toolName: 'shell', processStatus: 'exited', exitCode: 1, expectedScore: 0.15 },
   ])
     it(`scores ${observation.toolName} ${observation.processStatus}/${observation.exitCode} from observed process state`, async () => {
       const h = createSearchHarness({
@@ -665,7 +674,7 @@ describe('driveSelectiveSearch', () => {
         .find((event) => event.type === 'run.search.branch.evaluated');
       expect(evaluation?.payload).toMatchObject({ hardScore: observation.expectedScore });
       expect(result.outcome === 'solved').toBe(
-        observation.toolName === 'read_process' &&
+        (observation.toolName === 'read_process' || observation.toolName === 'shell') &&
           observation.processStatus === 'exited' &&
           observation.exitCode === 0,
       );

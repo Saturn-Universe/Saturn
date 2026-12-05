@@ -142,6 +142,20 @@ describe('workspace discovery and implicit revisions', () => {
       await expect(runTool(grep, { pattern: '[', path: 'src/test space.ts' }, root)).resolves.toMatchObject({
         outcome: { error: { code: 'INVALID_REGEX' } },
       });
+      const literalGrep = createWorkspaceTools(root, false, { streamlined: true }).find(
+        ({ definition }) => definition.name === 'grep',
+      )!;
+      await writeFile(path.join(root, 'src', 'literal.ts'), '[abc]+ $x?\nabc x\n');
+      await expect(
+        runTool(literalGrep, { pattern: '[ABC]+ $X?', literal: true, ignore_case: true }, root),
+      ).resolves.toMatchObject({
+        outcome: {
+          data: {
+            matchCount: 1,
+            lines: [{ path: 'src/literal.ts', line: 1, kind: 'match', text: '[abc]+ $x?' }],
+          },
+        },
+      });
       await expect(runTool(grep, { pattern: 'match', path: '../' }, root)).rejects.toMatchObject({
         code: 'WORKSPACE_PATH_INVALID',
       });
@@ -745,6 +759,114 @@ describe('workspace tools', () => {
       await manager.close();
     }
   });
+
+  it('uses shell for short commands and resumable background processes', async () => {
+    const { root } = await makeWorkspace();
+    const manager = createProcessManager({ directory: path.join(root, '.saturn/processes') });
+    const bindings = new Map(
+      createWorkspaceTools(root, false, { processManager: manager, streamlined: true }).map((b) => [
+        b.definition.name,
+        b,
+      ]),
+    );
+    const controller = new AbortController();
+    const scope = { workspaceId: 'workspace', runId: 'run', agentId: 'main' };
+    const invoke = async (
+      name: string,
+      input: Record<string, JsonValue>,
+      executionKey: string,
+      signal = new AbortController().signal,
+      agentId = scope.agentId,
+    ) => {
+      const tool = bindings.get(name)!;
+      return tool.handler.invoke(input, {
+        ...scope,
+        agentId,
+        executionKey,
+        workingDirectory: root,
+        signal,
+        resources: await tool.handler.resolveResources!(input, root),
+      } as unknown as ToolContext);
+    };
+    try {
+      await expect(
+        invoke('shell', { command: 'echo SUCCESS; exit 7', yield_ms: 1500 }, 'short'),
+      ).resolves.toMatchObject({
+        effect: 'applied',
+        outcome: {
+          status: 'success',
+          data: { status: 'exited', exit_code: 7, stdout: expect.stringContaining('SUCCESS') },
+        },
+      });
+      const command =
+        process.platform === 'win32' ? 'echo READY; Start-Sleep -Seconds 30' : 'echo READY; sleep 30';
+      const started = await invoke('shell', { command, yield_ms: 0 }, 'long', controller.signal);
+      expect(started).toMatchObject({
+        effect: 'applied',
+        outcome: {
+          status: 'success',
+          content: [{ text: expect.stringContaining('Read more with read_process') }],
+        },
+      });
+      const id = (started.outcome.data as { process_id: string }).process_id;
+      controller.abort();
+      await expect(
+        invoke('write_file', { path: 'after-yield.txt', content: 'continued' }, 'write'),
+      ).resolves.toMatchObject({
+        effect: 'applied',
+      });
+      await expect(invoke('read_process', { process_id: id, wait_ms: 1500 }, 'read')).resolves.toMatchObject({
+        outcome: {
+          status: 'success',
+          data: { stdout: expect.stringContaining('READY'), next_stdout_offset: expect.any(Number) },
+        },
+      });
+      await expect(invoke('stop_process', { process_id: id }, 'stop')).resolves.toMatchObject({
+        outcome: { status: 'success', data: { status: 'exited' } },
+      });
+
+      const read = vi.spyOn(manager, 'read');
+      const waitForOtherAgent =
+        process.platform === 'win32'
+          ? 'while (!(Test-Path parallel.txt)) { Start-Sleep -Milliseconds 25 }; echo CONTINUED'
+          : 'while [ ! -f parallel.txt ]; do sleep 0.025; done; echo CONTINUED';
+      const waiting = invoke('shell', { command: waitForOtherAgent, yield_ms: 2000 }, 'parallel');
+      await vi.waitFor(() => expect(read).toHaveBeenCalled());
+      await invoke(
+        'write_file',
+        { path: 'parallel.txt', content: 'updated' },
+        'parallel-write',
+        undefined,
+        'worker',
+      );
+      expect(await waiting).toMatchObject({
+        outcome: {
+          status: 'success',
+          data: { status: 'exited', stdout: expect.stringContaining('CONTINUED') },
+        },
+      });
+
+      read.mockClear();
+      const cancelled = new AbortController();
+      const wait = invoke('shell', { command, yield_ms: 2000 }, 'cancelled', cancelled.signal).catch(
+        (error: unknown) => error,
+      );
+      await vi.waitFor(() => expect(read).toHaveBeenCalled());
+      const reason = new Error('Stop waiting for the process');
+      cancelled.abort(reason);
+      expect(await wait).toBe(reason);
+      await expect(
+        bindings.get('shell')!.handler.reconcile!('cancelled', scope as unknown as ToolContext),
+      ).resolves.toMatchObject({
+        kind: 'completed',
+        result: {
+          outcome: { status: 'success', data: { status: 'running', process_id: expect.any(String) } },
+        },
+      });
+    } finally {
+      await manager.close();
+    }
+  }, 15000);
 
   it('distinguishes caller cancellation from a process timeout while preserving partial output', async () => {
     const { root, byName } = await makeWorkspace();

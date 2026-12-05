@@ -32,6 +32,7 @@ export interface ProcessReadOptions {
   readonly stderrOffset?: number;
   readonly maxBytes?: number;
   readonly waitMs?: number;
+  readonly waitForExit?: boolean;
 }
 export interface ProcessSnapshot {
   readonly processId: string;
@@ -338,7 +339,11 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
       for (;;) {
         signal?.throwIfAborted();
         const value = snapshot(await refresh(await scoped(id, scope)), input);
-        if (value.status !== 'running' || value.stdout || value.stderr || Date.now() >= deadline)
+        if (
+          value.status !== 'running' ||
+          (!input.waitForExit && (value.stdout || value.stderr)) ||
+          Date.now() >= deadline
+        )
           return value;
         await sleep(Math.min(25, deadline - Date.now()));
       }

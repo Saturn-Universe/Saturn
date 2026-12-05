@@ -2,6 +2,8 @@ import {
   McpError,
   decodeMessage,
   encode,
+  isImageToolResult,
+  maxImageResultMessageBytes,
   maxMessageBytes,
   modernVersion,
   object,
@@ -80,6 +82,7 @@ async function httpFailure(response: Response, stage: string): Promise<McpError>
 export function httpTransport(
   address: string,
   customHeaders?: Readonly<Record<string, string>>,
+  imageResults = false,
 ): McpTransport {
   const url = new URL(address);
   if (
@@ -183,11 +186,18 @@ export function httpTransport(
         const decoder = new TextDecoder('utf-8', { fatal: true });
         let size = 0;
         let buffer = '';
+        const receive = (reply: RpcMessage) => {
+          if (size > maxMessageBytes && !isImageToolResult(reply))
+            throw new McpError('Oversized MCP response');
+          return responseResult(reply, id);
+        };
+        const receiveLimit =
+          imageResults && method === 'tools/call' ? maxImageResultMessageBytes : maxMessageBytes;
         try {
           while (true) {
             const { done, value } = await reader.read();
             size += value?.length ?? 0;
-            if (size > maxMessageBytes) throw new McpError('Oversized MCP response');
+            if (size > receiveLimit) throw new McpError('Oversized MCP response');
             buffer += decoder.decode(value, { stream: !done });
             if (streamed) {
               for (let end; (end = /\r\n\r\n|\n\r\n|\r\n\n|\n\n|\r\r/.exec(buffer)); ) {
@@ -204,13 +214,13 @@ export function httpTransport(
                   if (reply.method === 'notifications/tools/list_changed') transport.changed = true;
                   const answer = serverReply(reply);
                   if (answer && transport.version !== modernVersion) await sendOneWay(answer, signal);
-                } else return responseResult(reply, id);
+                } else return receive(reply);
               }
             }
             if (done) break;
           }
           if (streamed) throw new McpError('MCP stream ended before its result');
-          return responseResult(decodeMessage(buffer), id);
+          return receive(decodeMessage(buffer));
         } catch (error) {
           if (error instanceof McpError)
             throw new McpError(error.message, error.rpcCode, response.status, method);

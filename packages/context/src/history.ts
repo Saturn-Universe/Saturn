@@ -22,6 +22,7 @@ import type {
   SurfaceItem,
   ResponsesInputItem,
   ResponsesHistoryPlan,
+  ResponsesFunctionOutputInput,
   TurnId,
   ContentPart,
   ToolCallId,
@@ -32,6 +33,23 @@ import { formatModelToolOutcome, modelToolOutcome } from './tool-output.js';
 import { projectRemovedToolHistory, type RemovedToolHistory } from './removed-tool-history.js';
 
 type BackgroundMessage = BackgroundHistoryMessage;
+type ToolImage = Extract<ContentPart, { type: 'image' }>;
+const noToolCalls: ReadonlySet<ToolCallId> = new Set();
+// Twelve MiB of raw tool images encodes to at most sixteen MiB before framing.
+const maxToolImageBytes = 12 * 1024 * 1024;
+
+type AttachmentEncoding = Parameters<typeof createHistoryBuilder>[0] & {
+  capabilities: HistoryBuildInput['capabilities'];
+  codec: ReturnType<ResponsesCodecRegistry['get']>;
+};
+
+type HistoryEncoding = AttachmentEncoding & {
+  surfaceItems: readonly SurfaceItem[];
+  present: (result: ToolResult) => ToolOutcome | Promise<ToolOutcome>;
+  // Undefined keeps the original text encoding when reconstructing older requests.
+  toolImages?: { prunedCallIds: ReadonlySet<ToolCallId> } | undefined;
+  toolImageBudget: { remainingBytes: number };
+};
 
 export class ContinuationBudgetError extends BudgetError {
   constructor(
@@ -145,13 +163,22 @@ export function createHistoryBuilder(d: {
         const omitted = active.filter((item) => !selected.has(item.message.turnId));
         const prunableCallIds: ReadonlySet<ToolCallId> = input.pruneToolResults
           ? selectPrunableToolCallIds(items, { contextWindow: input.capabilities.contextWindow })
-          : new Set<ToolCallId>();
+          : noToolCalls;
+        // Media has its own reservation. Keep recent steps and let image-only
+        // history shed older images even when its text fits in the protected tail.
+        const prunableImageCallIds =
+          input.pruneToolResults && input.capabilities.images
+            ? selectPrunableToolCallIds(items, { tailWindowRatio: 0 })
+            : noToolCalls;
         const prunedOutcomes = new Map<ToolResult, ToolOutcome>();
         let anyPruned = false;
-        if (prunableCallIds.size > 0) {
+        if (prunableCallIds.size > 0 || prunableImageCallIds.size > 0) {
           for (const item of items) {
-            if (item.message.role !== 'tool' || !prunableCallIds.has(item.message.result.toolCallId))
-              continue;
+            if (item.message.role !== 'tool') continue;
+            const { toolCallId } = item.message.result;
+            if (prunableImageCallIds.has(toolCallId) && resultImages(item.message.result).length)
+              anyPruned = true;
+            if (!prunableCallIds.has(toolCallId)) continue;
             const base = await basePresent(item.message.result);
             const pruned = pruneToolOutcome(base);
             if (pruned.prunedChars > 0) {
@@ -174,6 +201,7 @@ export function createHistoryBuilder(d: {
           omitted.length > 0,
           chain,
           anyPruned,
+          prunableImageCallIds,
           background,
           d,
           present,
@@ -184,12 +212,9 @@ export function createHistoryBuilder(d: {
         if (formatToolResult) {
           // An appended native prefix already contains the presentation that was sent.
           for (const item of responses.fullInput) {
-            if (
-              item.type === 'function_call_output' &&
-              typeof item.call_id === 'string' &&
-              typeof item.output === 'string'
-            )
-              replayed.set(item.call_id, item.output);
+            if (item.type !== 'function_call_output' || typeof item.call_id !== 'string') continue;
+            const text = typeof item.output === 'string' ? item.output : toolOutputText(item.output);
+            if (text !== undefined) replayed.set(item.call_id, text);
           }
         }
         const history = projected
@@ -277,6 +302,7 @@ async function plan(
   trimmed: boolean,
   chain: boolean,
   prunedToolResults: boolean,
+  prunableImageCallIds: ReadonlySet<ToolCallId>,
   background: readonly BackgroundMessage[],
   d: Parameters<typeof createHistoryBuilder>[0],
   present: (result: ToolResult) => ToolOutcome | Promise<ToolOutcome>,
@@ -336,6 +362,8 @@ async function plan(
     codec,
     present,
     basePresent,
+    toolImages: { prunedCallIds: prunableImageCallIds },
+    toolImageBudget: { remainingBytes: maxToolImageBytes },
   };
   let fullInput: ResponsesInputItem[] = [];
   let replaySources: ResponsesHistoryPlan['replaySources'] = [];
@@ -430,6 +458,9 @@ async function plan(
       : {}),
     ...(prunedToolResults && decision.kind === 'reset' ? { prunedToolResults: true } : {}),
     ...(projected ? { projectedToolHistory: true } : {}),
+    ...(items.some(({ message }) => message.role === 'tool' && resultImages(message.result).length)
+      ? { toolImageOutputs: true as const }
+      : {}),
     fullInput,
     fullInputDigest: d.hash(fullInput),
     configurationDigest,
@@ -498,11 +529,7 @@ async function reconstructPriorFullInput(
   blocks: readonly ResponsesContinuationBlock[],
   latest: ResponsesContinuationBlock,
   background: readonly BackgroundMessage[],
-  encode: Parameters<typeof createHistoryBuilder>[0] & {
-    surfaceItems: readonly SurfaceItem[];
-    capabilities: HistoryBuildInput['capabilities'];
-    codec: ReturnType<ResponsesCodecRegistry['get']>;
-    present: (result: ToolResult) => ToolOutcome | Promise<ToolOutcome>;
+  encode: HistoryEncoding & {
     basePresent: (result: ToolResult) => ToolOutcome | Promise<ToolOutcome>;
   },
   projected: RemovedToolHistory | undefined,
@@ -529,12 +556,22 @@ async function reconstructPriorFullInput(
   const firstItems = items.filter((item) => firstSelectedIds.has(item.message.id));
   const firstPrunableIds = first.requestPlan.prunedToolResults
     ? selectPrunableToolCallIds(firstItems, { contextWindow: input.capabilities.contextWindow })
-    : new Set<ToolCallId>();
+    : noToolCalls;
   const presentFirst = async (result: ToolResult) => {
     const base = await encode.basePresent(result);
     return firstPrunableIds.has(result.toolCallId) ? pruneToolOutcome(base).outcome : base;
   };
-  const encodeFirst = { ...encode, present: presentFirst };
+  const encodeFirst = {
+    ...encode,
+    present: presentFirst,
+    toolImages: first.requestPlan.toolImageOutputs
+      ? {
+          prunedCallIds: first.requestPlan.prunedToolResults
+            ? selectPrunableToolCallIds(firstItems, { tailWindowRatio: 0 })
+            : noToolCalls,
+        }
+      : undefined,
+  };
   if (first.requestPlan.decision.kind === 'reset') {
     const resetTurnId = first.requestPlan.decision.atTurnId;
     const resetReason = first.requestPlan.decision.reason;
@@ -566,7 +603,10 @@ async function reconstructPriorFullInput(
     const nextIdx = items.findIndex((item) => item.message.id === next.assistantMessageId);
     if (currentIdx < 0 || nextIdx <= currentIdx)
       throw new RuntimeError('CONTINUATION_MISMATCH', 'broken continuation item ordering');
-    await appendItems(reconstructed, items.slice(currentIdx + 1, nextIdx), encode);
+    await appendItems(reconstructed, items.slice(currentIdx + 1, nextIdx), {
+      ...encode,
+      toolImages: next.requestPlan.toolImageOutputs ? { prunedCallIds: noToolCalls } : undefined,
+    });
   }
   if (encode.hash(reconstructed) !== latest.requestPlan.fullInputDigest)
     throw new RuntimeError('CONTINUATION_MISMATCH', 'reconstructed continuation input digest mismatch');
@@ -576,12 +616,7 @@ async function reconstructPriorFullInput(
 async function appendItems(
   output: ResponsesInputItem[],
   items: readonly SurfaceItem[],
-  d: Parameters<typeof createHistoryBuilder>[0] & {
-    surfaceItems: readonly SurfaceItem[];
-    capabilities: HistoryBuildInput['capabilities'];
-    codec: ReturnType<ResponsesCodecRegistry['get']>;
-    present: (result: ToolResult) => ToolOutcome | Promise<ToolOutcome>;
-  },
+  d: HistoryEncoding,
   allowAssistants = false,
 ): Promise<void> {
   for (const item of items) {
@@ -605,7 +640,7 @@ async function appendItems(
       output.push({
         type: 'function_call_output',
         call_id: providerCallId,
-        output: canonicalJson(await d.present(m.result)),
+        output: await encodeToolOutput(m.result, d),
       });
     } else if (allowAssistants) {
       const textParts = m.content
@@ -639,10 +674,7 @@ async function appendItems(
 
 async function encodeUserContent(
   parts: readonly ContentPart[],
-  d: Parameters<typeof createHistoryBuilder>[0] & {
-    capabilities: HistoryBuildInput['capabilities'];
-    codec: ReturnType<ResponsesCodecRegistry['get']>;
-  },
+  d: AttachmentEncoding,
 ): Promise<ResponsesInputItem[]> {
   const content: ResponsesInputItem[] = [];
   for (const part of parts) {
@@ -659,6 +691,48 @@ async function encodeUserContent(
     }
   }
   return content;
+}
+
+function resultImages(result: ToolResult): readonly ToolImage[] {
+  const { outcome } = result;
+  return outcome.status === 'success' ? outcome.content.filter((part) => part.type === 'image') : [];
+}
+
+function toolOutputText(output: unknown): string | undefined {
+  const first = Array.isArray(output) ? output[0] : undefined;
+  return first?.type === 'input_text' && typeof first.text === 'string' ? first.text : undefined;
+}
+
+async function encodeToolOutput(
+  result: ToolResult,
+  d: HistoryEncoding,
+): Promise<ResponsesFunctionOutputInput['output']> {
+  const outcome = await d.present(result);
+  if (!d.toolImages || outcome.status !== 'success') return canonicalJson(outcome);
+  // The text preview can drop large tool output, including its artifact references.
+  const images = resultImages(result);
+  if (!images.length) return canonicalJson(outcome);
+  const byteLength = images.reduce((total, part) => total + part.artifact.byteLength, 0);
+  const omitted = !d.capabilities.images
+    ? 'Images omitted because the selected model does not support image input.'
+    : d.toolImages.prunedCallIds.has(result.toolCallId)
+      ? 'Older images omitted to fit the context window.'
+      : byteLength > d.toolImageBudget.remainingBytes
+        ? 'Images omitted because this request has reached its maximum tool image size.'
+        : undefined;
+  const descriptions = images.map(({ alt }, index) =>
+    alt ? `Image ${index + 1}: ${alt}` : `Image ${index + 1}`,
+  );
+  const text = canonicalJson({
+    ...outcome,
+    content: [
+      ...outcome.content.filter((part) => part.type !== 'image'),
+      { type: 'text', text: omitted ?? descriptions.join('\n') },
+    ],
+  });
+  if (omitted) return text;
+  d.toolImageBudget.remainingBytes -= byteLength;
+  return [{ type: 'input_text', text }, ...(await encodeUserContent(images, d))];
 }
 
 function historyMessages(

@@ -1,12 +1,23 @@
 import type { JsonValue } from '@saturn-universe/core';
+import { maxToolImageBytes } from './tool-image.js';
 
 export const modernVersion = '2026-07-28';
 export const maxMessageBytes = 512 * 1024;
+export const maxImageResultMessageBytes = Math.ceil(maxToolImageBytes / 3) * 4 + maxMessageBytes;
 export type Fields = Record<string, JsonValue>;
 export type RpcMessage = Fields & { jsonrpc: '2.0' };
 
 export function object(value: unknown): value is Fields {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function isImageToolResult(message: RpcMessage): boolean {
+  const result = message.result;
+  return (
+    object(result) &&
+    Array.isArray(result.content) &&
+    result.content.some((part) => object(part) && part.type === 'image')
+  );
 }
 
 export class McpError extends Error {

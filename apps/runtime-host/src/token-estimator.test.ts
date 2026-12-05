@@ -117,4 +117,36 @@ describe('responsesTokenCounter', () => {
       }),
     ).rejects.toMatchObject({ code: 'UNESTIMABLE_CONTINUATION' });
   });
+
+  it('reserves vision tokens independently of image encoding size', async () => {
+    const estimate = (encoded: string) =>
+      responsesTokenCounter.estimate({
+        model,
+        messages: [],
+        tools: [],
+        responses: {
+          version: 1,
+          binding: {} as never,
+          epochId: 'image-epoch',
+          decision: { kind: 'new' },
+          fullInput: [
+            {
+              type: 'function_call_output',
+              call_id: 'view',
+              output: [
+                { type: 'input_text', text: 'Image 1 from view_image' },
+                { type: 'input_image', image_url: `data:image/png;base64,${encoded}` },
+              ],
+            },
+          ],
+          fullInputDigest: 'd1',
+          configurationDigest: 'c1',
+          replaySources: [],
+          transport: { kind: 'local_replay' },
+        },
+      });
+    const short = await estimate('YQ==');
+    expect(short.inputTokens).toBeGreaterThan(4000);
+    expect(await estimate('A'.repeat(1_000_000))).toEqual(short);
+  });
 });

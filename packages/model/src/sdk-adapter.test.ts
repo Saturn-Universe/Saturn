@@ -205,8 +205,9 @@ async function fixture(
   supportedEfforts: readonly string[] = ['low'],
   requestedEffort = 'low',
   transport?: typeof fetch,
+  modelId: string = modelIds[protocol],
 ) {
-  const model = { providerId: 'fixture', modelId: modelIds[protocol], profileRef: 'fixture@1' };
+  const model = { providerId: 'fixture', modelId, profileRef: 'fixture@1' };
   const registry = new ProviderRegistry();
   const profile: ProviderProfile = {
     id: 'fixture',
@@ -226,7 +227,7 @@ async function fixture(
         parallelToolCalls: false,
         structuredOutput: true,
         streaming: true,
-        images: false,
+        images: true,
         files: false,
         responses: {
           store: 'unsupported',
@@ -776,4 +777,126 @@ describe.each(['openai-chat', 'anthropic', 'gemini'] as const)('%s adapter over 
         break;
     }
   });
+});
+
+it.each([
+  ['openai-chat', modelIds['openai-chat']],
+  ['anthropic', modelIds.anthropic],
+  ['gemini', modelIds.gemini],
+  ['gemini', 'gemini-3-flash-preview'],
+] as const)('sends %s %s tool images without splitting parallel tool replies', async (protocol, modelId) => {
+  await using server = await mockServer((_request, response) => {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(responses[protocol].text));
+  });
+  const { gateway, makeRequest, options } = await fixture(
+    protocol,
+    server.baseURL,
+    undefined,
+    undefined,
+    undefined,
+    modelId,
+  );
+  const imageData = 'aW1hZ2U=';
+  const imageUrl = `data:image/png;base64,${imageData}`;
+  const request = makeRequest([
+    user,
+    ...['call-image', 'call-text'].map((call_id) => ({
+      type: 'function_call',
+      id: 'fc-' + call_id,
+      call_id,
+      name: 'weather',
+      arguments: JSON.stringify(args),
+      ...(modelId.startsWith('gemini-3')
+        ? { provider_options: { google: { thoughtSignature: `signature-${call_id}` } } }
+        : {}),
+    })),
+    {
+      type: 'function_call_output',
+      call_id: 'call-image',
+      output: [
+        { type: 'input_text', text: 'Radar map' },
+        { type: 'input_image', image_url: imageUrl },
+      ],
+    },
+    { type: 'function_call_output', call_id: 'call-text', output: 'Regional bulletin' },
+  ]);
+  await gateway.generate(request, options);
+  const { body } = server.requests[0]!;
+  const inlineData = { mimeType: 'image/png', data: imageData };
+  if (protocol === 'openai-chat') {
+    expect(body).toMatchObject({
+      messages: [
+        { role: 'system' },
+        { role: 'user' },
+        { role: 'assistant', tool_calls: [{ id: 'call-image' }, { id: 'call-text' }] },
+        { role: 'tool', tool_call_id: 'call-image', content: 'Radar map' },
+        { role: 'tool', tool_call_id: 'call-text', content: 'Regional bulletin' },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: expect.stringContaining('call-image') },
+            { type: 'image_url', image_url: { url: imageUrl } },
+          ],
+        },
+      ],
+    });
+  } else if (protocol === 'anthropic') {
+    expect(body).toMatchObject({
+      messages: [
+        { role: 'user' },
+        { role: 'assistant' },
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'call-image',
+              content: [
+                { type: 'text', text: 'Radar map' },
+                { type: 'image', source: { type: 'base64', media_type: 'image/png', data: imageData } },
+              ],
+            },
+            { type: 'tool_result', tool_use_id: 'call-text' },
+          ],
+        },
+      ],
+    });
+  } else if (modelId.startsWith('gemini-3')) {
+    expect(body).toMatchObject({
+      contents: [
+        { role: 'user' },
+        { role: 'model' },
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: 'call-image',
+                response: { content: 'Radar map' },
+                parts: [{ inlineData }],
+              },
+            },
+            { functionResponse: { id: 'call-text' } },
+          ],
+        },
+      ],
+    });
+  } else {
+    expect(body).toMatchObject({
+      contents: [
+        { role: 'user' },
+        { role: 'model' },
+        {
+          role: 'user',
+          parts: [
+            { functionResponse: { response: { content: 'Radar map' } } },
+            { inlineData },
+            { text: expect.any(String) },
+            { functionResponse: { response: { content: 'Regional bulletin' } } },
+          ],
+        },
+      ],
+    });
+  }
 });

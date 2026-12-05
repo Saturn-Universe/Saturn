@@ -22,6 +22,7 @@ interface SearchScope {
 
 interface GrepOptions extends SearchScope {
   pattern: string;
+  literal?: boolean;
   include?: string;
   ignoreCase: boolean;
   contextLines: number;
@@ -245,6 +246,7 @@ async function runRipgrep(
     '--context',
     String(options.contextLines),
     ...(options.ignoreCase ? ['--ignore-case'] : []),
+    ...(options.literal ? ['--fixed-strings'] : []),
     '-e',
     options.pattern,
     '--',
@@ -338,7 +340,8 @@ async function ripgrep(
 async function nodeGrep(options: GrepOptions): Promise<GrepResult> {
   const signal = new AbortController().signal;
   const output = grepOutput(options.limit);
-  const regex = new RegExp(options.pattern, options.ignoreCase ? 'iu' : 'u');
+  const pattern = options.literal ? options.pattern.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&') : options.pattern;
+  const regex = new RegExp(pattern, options.ignoreCase ? 'iu' : 'u');
   for await (const { file } of filesBelow(
     options.target,
     signal,
@@ -451,7 +454,12 @@ async function grepInWorker(options: GrepOptions, signal: AbortSignal): Promise<
 
 export async function grepWorkspace(options: GrepOptions, signal: AbortSignal, program?: RipgrepProgram) {
   if (/[\0\r\n]/.test(options.pattern))
-    throw new RuntimeError('INVALID_REGEX', 'Use a single-line regular expression without NUL characters');
+    throw new RuntimeError(
+      options.literal ? 'INVALID_ARGUMENTS' : 'INVALID_REGEX',
+      options.literal
+        ? 'Use single-line text without NUL characters'
+        : 'Use a single-line regular expression without NUL characters',
+    );
   if (program) {
     try {
       return await ripgrep(program, options, signal);

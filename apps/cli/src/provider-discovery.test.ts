@@ -108,7 +108,12 @@ describe('provider endpoint discovery', () => {
     const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(
       json({
         data: [
-          { id: 'openai/gpt-5.4', context_length: 272000, top_provider: { max_completion_tokens: 32000 } },
+          {
+            id: 'openai/gpt-5.4',
+            context_length: 272000,
+            top_provider: { max_completion_tokens: 32000 },
+            architecture: { input_modalities: ['text', 'image'] },
+          },
           { id: key },
         ],
       }),
@@ -120,8 +125,11 @@ describe('provider endpoint discovery', () => {
       models: [
         {
           id: 'openai/gpt-5.4',
+          images: true,
           contextWindow: 272000,
+          contextSource: 'gateway',
           maxOutputTokens: 32000,
+          outputLimitSource: 'gateway',
           reasoningEfforts: expect.arrayContaining(['high']),
           pricing: { inputPerMillion: 2.5, cachedInputPerMillion: 0.25, outputPerMillion: 15 },
         },
@@ -231,6 +239,95 @@ describe('provider endpoint discovery', () => {
       models: [{ id: 'gateway/codex/gpt-5.3-codex', contextWindow: 400000, maxOutputTokens: 128000 }],
     });
     expect(JSON.stringify(result)).not.toContain(key);
+  });
+
+  it('supplements an OpenAI-compatible listing with same-route Codex metadata for exact slugs', async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(
+        json({
+          data: [
+            { id: 'deepseek-flash', display_name: 'Flash' },
+            { id: 'gateway/deepseek-flash' },
+            {
+              id: 'limited',
+              context_window: 32000,
+              input_modalities: ['text'],
+              pricing: { prompt: '0.000001', completion: '0.000004' },
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        json({
+          models: [
+            {
+              slug: 'deepseek-flash',
+              context_window: 1048576,
+              input_modalities: ['text', 'image'],
+              supports_parallel_tool_calls: true,
+              supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }],
+              default_reasoning_level: 'low',
+            },
+            { slug: 'limited', context_window: 1000000, input_modalities: ['text', 'image'] },
+            { slug: 'not-in-list', context_window: 65536 },
+          ],
+        }),
+      );
+    const result = await probeProviderEndpoint('https://relay.example/v1', key, { fetch });
+    expect(result).toMatchObject({
+      protocol: 'openai-responses',
+      models: [
+        {
+          id: 'deepseek-flash',
+          displayName: 'Flash',
+          contextWindow: 1048576,
+          contextSource: 'codex-catalog',
+          images: true,
+          parallelToolCalls: true,
+          reasoningModel: true,
+          reasoningEfforts: ['low', 'high'],
+          defaultReasoningEffort: 'low',
+        },
+        { id: 'gateway/deepseek-flash' },
+        {
+          id: 'limited',
+          contextWindow: 32000,
+          contextSource: 'gateway',
+          images: false,
+          priceSource: 'gateway',
+          pricing: { inputPerMillion: 1, outputPerMillion: 4 },
+        },
+      ],
+    });
+    const headers = { Authorization: `Bearer ${key}`, 'User-Agent': saturnUserAgent };
+    expect(fetch).toHaveBeenNthCalledWith(
+      1,
+      'https://relay.example/v1/models',
+      expect.objectContaining({ headers, redirect: 'error' }),
+    );
+    expect(fetch).toHaveBeenNthCalledWith(
+      2,
+      'https://relay.example/v1/models?client_version=0.162.1',
+      expect.objectContaining({ headers, redirect: 'error' }),
+    );
+    expect(result.models[1]?.images).toBeUndefined();
+    expect(result.models[0]?.maxOutputTokens).toBeUndefined();
+    expect(result.models[0]?.pricing).toBeUndefined();
+  });
+
+  it('supplements a missing output limit even when the gateway declares context and image support', async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(
+        json({ data: [{ id: 'alias', context_window: 32000, input_modalities: ['image'] }] }),
+      )
+      .mockResolvedValueOnce(json({ models: [{ slug: 'alias', max_output_tokens: 4096 }] }));
+    const result = await probeProviderEndpoint('https://relay.example/v1', key, { fetch });
+    expect(result.models).toMatchObject([
+      { contextWindow: 32000, maxOutputTokens: 4096, outputLimitSource: 'codex-catalog', images: true },
+    ]);
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it('degrades gracefully after a network failure', async () => {

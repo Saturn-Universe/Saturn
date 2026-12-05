@@ -1228,6 +1228,7 @@ export interface PersistedResponsesHistoryPlan {
   readonly initialBackground?: readonly BackgroundHistoryMessage[];
   readonly prunedToolResults?: boolean;
   readonly projectedToolHistory?: true;
+  readonly toolImageOutputs?: true;
   readonly fullInputDigest: string;
   readonly configurationDigest: string;
   readonly backgroundDigest?: string;

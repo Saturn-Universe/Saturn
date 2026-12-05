@@ -5,6 +5,7 @@ import { prevCharOffset } from './composer.js';
 import type { DiscoveredModel } from './provider-discovery.js';
 import {
   discoverProviderModels,
+  formatDiscoveredModelCapabilities,
   formatDiscoveredModelCost,
   formatDiscoveredModelLabel,
   inspectProviderPresets,
@@ -228,7 +229,7 @@ function breadcrumb(view: ProviderWizardView): string | undefined {
 function modelMetadata(model: DiscoveredModel, widthBudget: number): string {
   const ctx = model.contextWindow ? formatTokenCompact(model.contextWindow).toUpperCase() : undefined;
   const reasoning = (model.reasoningModel ?? Boolean(model.reasoningEfforts?.length)) ? '✦' : undefined;
-  const cost = formatDiscoveredModelCost(model);
+  const cost = model.referencePricing ? undefined : formatDiscoveredModelCost(model);
   const tiers = [[ctx, reasoning, cost], [ctx, reasoning], [ctx]];
   for (const tier of tiers) {
     const text = tier.filter(Boolean).join(' · ');
@@ -422,6 +423,14 @@ export function renderProviderWizardOverlay(
         ? `${p.cyan('›')} ${truncateDisplay(view.modelQuery, Math.max(4, innerWidth - 3))}█`
         : `${p.dim('› 搜索模型...')}`;
       body.push(queryText);
+
+      const selectedModel = items[selected];
+      if (selectedModel && maxRows >= 7) {
+        const capabilities = formatDiscoveredModelCapabilities(selectedModel);
+        body.push(p.dim(truncateDisplay(capabilities, innerWidth)));
+        const cost = selectedModel.referencePricing && formatDiscoveredModelCost(selectedModel);
+        if (cost && maxRows >= 8) body.push(p.dim(truncateDisplay(`${cost}（USD/1M）`, innerWidth)));
+      }
 
       const listBudget = Math.max(1, Math.min(10, maxRows - 3 - body.length));
       if (!items.length) {

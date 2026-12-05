@@ -59,7 +59,7 @@ vi.setConfig({ testTimeout: 20000 });
 
 const counterCall = () => nativeResponse([callItem('counter', '{"delta":1}')]);
 const counterVersion = createCounterTool('.', { reconcile: true }).definition;
-const currentWorkspaceVersions = ['8'];
+const currentWorkspaceVersions = ['8', '9'];
 const reply = { status: 'success', content: [{ type: 'text', text: 'old version executed' }] } as const;
 const oldHandler: ToolHandler = {
   async invoke() {
@@ -341,15 +341,14 @@ async function setup(
   }
 }
 
-it('recovers managed processes, executes start_process, and drains terminal cleanup before Host shutdown', async () => {
+it('recovers managed processes, executes a yielding shell, and drains terminal cleanup before Host shutdown', async () => {
   const start = vi.spyOn(hostContext, 'startHostContext');
   const args = ['-e', 'setInterval(() => {}, 1000)'];
+  const command = process.platform === 'win32' ? 'Start-Sleep -Seconds 60' : 'exec sleep 60';
   const f = await setup((_, index) => ({
     response:
       index === 0
-        ? nativeResponse([
-            callItem('start_process', JSON.stringify({ program: process.execPath, args, cwd: '.' })),
-          ])
+        ? nativeResponse([callItem('shell', JSON.stringify({ command, yield_ms: 0 }))])
         : nativeResponse(),
   }));
   const previous = createProcessManager({ directory: path.join(f.root, '.saturn', 'processes') });
@@ -386,7 +385,7 @@ it('recovers managed processes, executes start_process, and drains terminal clea
     const { tools } = await f.store.runDetails(runId);
     expect(tools).toContainEqual(
       expect.objectContaining({
-        call: expect.objectContaining({ toolName: 'start_process' }),
+        call: expect.objectContaining({ toolName: 'shell' }),
         result: expect.objectContaining({ outcome: expect.objectContaining({ status: 'success' }) }),
       }),
     );
