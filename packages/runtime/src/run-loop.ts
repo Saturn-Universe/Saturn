@@ -84,7 +84,12 @@ export function createRunLoop(
     state: RuntimeStateReader;
     environment: ExecutionEnvironmentReader;
     agent: AgentLoop &
-      Partial<Pick<ReturnType<typeof import('./agent-loop.js').createAgentLoop>, 'steer' | 'clearSteering'>>;
+      Partial<
+        Pick<
+          ReturnType<typeof import('./agent-loop.js').createAgentLoop>,
+          'steer' | 'clearSteering' | 'interruptForDelivery'
+        >
+      >;
     tools: ToolExecutionReader;
     surface?: SurfaceReader;
     freezeWorkerConfig?: (
@@ -137,18 +142,6 @@ export function createRunLoop(
   const handler = createCommandHandler(d);
   const teamWakes = new Map<RunId, TeamWake>();
   const completionWakes = new Map<RunId, AbortController>();
-  const pendingCoordinatorSteers = new Map<
-    RunId,
-    Map<CommandId, { readonly commandId: CommandId; readonly content: string }>
-  >();
-  const getPendingCoordinatorSteers = (runId: RunId) => {
-    let map = pendingCoordinatorSteers.get(runId);
-    if (!map) {
-      map = new Map();
-      pendingCoordinatorSteers.set(runId, map);
-    }
-    return map;
-  };
   const active = new Map<
     RunId,
     {
@@ -207,16 +200,36 @@ export function createRunLoop(
         isAsyncCoordinatorConfig(mainEnv.config) &&
         route.agentSessionId === mainEnv.route.agentSessionId;
       if (!isIdleAsyncMain) throw error;
-      if (await d.journal.receipt(`steer:${commandId}`, command)) return;
-      const runSteers = getPendingCoordinatorSteers(runId);
-      const existing = runSteers.get(commandId);
-      if (existing && existing.content !== command.content) {
-        throw new RuntimeError('COMMAND_CONFLICT', 'Steering command ID is already in use');
-      }
-      runSteers.set(commandId, { commandId, content: command.content });
-      const wake = teamWakes.get(runId);
-      if (wake) {
-        wake.target.dispatchEvent(new Event('wake'));
+      // Share the active Turn's receipt so a retry can safely cross the idle boundary.
+      const key = `steer:${commandId}`;
+      const { workspaceId, sessionId } = route;
+      const receipt = await d.journal.append(
+        key,
+        [
+          d.journal.event(
+            'run.delivery.accepted',
+            { kind: 'run', runId, workspaceId, sessionId },
+            {
+              key,
+              commandId,
+              agentSessionId: route.agentSessionId,
+              memberId: teamRootId,
+              kind: 'steer',
+              content: command.content,
+            },
+          ),
+        ],
+        undefined,
+        command,
+        { kind: 'user', id: 'local' },
+      );
+      if (
+        receipt.events.some(({ type }) => type === 'run.delivery.accepted') &&
+        (await d.state.run(runId)).deliveries?.some((d) => d.key === key && d.status === 'accepted')
+      ) {
+        // An active Turn may have started since the original steer attempt.
+        d.agent.interruptForDelivery?.(route.agentSessionId);
+        teamWakes.get(runId)?.target.dispatchEvent(new Event('wake'));
       }
     }
   }
@@ -347,10 +360,7 @@ export function createRunLoop(
       .finally(async () => {
         active.delete(runId);
         const state = await d.state.run(runId);
-        if (isTerminalRunStatus(state.status)) {
-          d.agent.clearSteering?.(runId);
-          pendingCoordinatorSteers.delete(runId);
-        }
+        if (isTerminalRunStatus(state.status)) d.agent.clearSteering?.(runId);
       });
     active.set(runId, { work, controller });
     return work;
@@ -533,7 +543,6 @@ export function createRunLoop(
             {
               ...d,
               resumeAutomatically,
-              pendingSteers: getPendingCoordinatorSteers(runId),
               ...(d.freezeWorkerConfig ? { freezeWorkerConfig: d.freezeWorkerConfig } : {}),
               ...(d.onWorkerStart ? { onWorkerStart: d.onWorkerStart } : {}),
               ...(d.onWorkerComplete ? { onWorkerComplete: d.onWorkerComplete } : {}),
