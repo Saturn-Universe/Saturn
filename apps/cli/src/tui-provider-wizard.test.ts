@@ -59,8 +59,7 @@ describe('TUI provider wizard', () => {
           id: 'anthropic/claude-sonnet-4',
           contextWindow: 200_000,
           reasoningModel: true,
-          pricing: { inputPerMillion: 3, outputPerMillion: 15 },
-          priceSource: 'models.dev' as const,
+          referencePricing: { source: 'anthropic', pricing: { inputPerMillion: 3, outputPerMillion: 15 } },
         },
         {
           id: 'openai/gpt-4o-mini',
@@ -79,8 +78,7 @@ describe('TUI provider wizard', () => {
           id: 'anthropic/claude-sonnet-4',
           contextWindow: 200_000,
           reasoningModel: true,
-          pricing: { inputPerMillion: 3, outputPerMillion: 15 },
-          priceSource: 'models.dev' as const,
+          referencePricing: { source: 'anthropic', pricing: { inputPerMillion: 3, outputPerMillion: 15 } },
         },
         {
           id: 'openai/gpt-4o-mini',
@@ -144,6 +142,7 @@ describe('TUI provider wizard', () => {
     );
     expect(modelView).toContain('space 勾选  enter 确认');
     expect(modelView).toContain('已选 2 个');
+    expect(modelView).toContain('上游参考价 $3/$15 · models.dev/anthropic');
 
     // Enter saves both models, default = currently highlighted checked model
     controller.handleKey('\r', key('return'));

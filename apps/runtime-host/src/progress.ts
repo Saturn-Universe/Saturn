@@ -648,7 +648,9 @@ function addInteractiveDetails(
           typeof data === 'object' &&
           !Array.isArray(data)
         ) {
-          if ('exitCode' in data && typeof data.exitCode === 'number') summary.exitCode = data.exitCode;
+          const exitCode =
+            'exitCode' in data ? data.exitCode : isShell && 'exit_code' in data ? data.exit_code : undefined;
+          if (typeof exitCode === 'number') summary.exitCode = exitCode;
           if ('signal' in data && typeof data.signal === 'string') summary.exitSignal = data.signal;
         }
         if (

@@ -459,17 +459,7 @@ it.each([
         const hasOutput = (id: string) =>
           input.some((item) => item.type === 'function_call_output' && item.call_id === id);
         const probe = (id: string, message: string) => ({
-          response: nativeResponse([
-            callItem(
-              'run_process',
-              JSON.stringify({
-                program: process.execPath,
-                args: ['-e', `console.log("${message}")`],
-                cwd: '.',
-              }),
-              id,
-            ),
-          ]),
+          response: nativeResponse([callItem('shell', JSON.stringify({ command: `echo ${message}` }), id)]),
         });
         if (joined.includes('Pivot protocol')) {
           usedLinearFallback = joined.includes('Your previous response reported a partial result');
@@ -564,7 +554,7 @@ it.each([
         const details = (await send({ type: 'run.query', runId })) as unknown as {
           tools: ToolExecution[];
         };
-        const probes = details.tools.filter(({ call }) => call.toolName === 'run_process');
+        const probes = details.tools.filter(({ call }) => call.toolName === 'shell');
         expect(probes.map(({ result }) => result?.outcome)).toEqual([
           expect.objectContaining({ status: 'success', data: expect.objectContaining({ exitCode: 0 }) }),
           expect.objectContaining({ status: 'success', data: expect.objectContaining({ exitCode: 0 }) }),
@@ -591,7 +581,7 @@ it.each([
         expect(branchToolNames.length).toBeGreaterThanOrEqual(2);
         for (const names of branchToolNames) {
           expect(names).toContain('read_file');
-          for (const name of ['spawn_team', 'apply_patch', 'run_process', 'write_file'])
+          for (const name of ['spawn_team', 'apply_patch', 'run_process', 'shell', 'write_file'])
             expect(names).not.toContain(name);
         }
       } else {

@@ -12,6 +12,16 @@ function rate(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
+function catalogPricing(entry: Record<string, unknown>): ModelPricing | undefined {
+  const cost = object(entry.cost);
+  if (!rate(cost.input) || !rate(cost.output)) return undefined;
+  return {
+    inputPerMillion: cost.input,
+    outputPerMillion: cost.output,
+    ...(rate(cost.cache_read) ? { cachedInputPerMillion: cost.cache_read } : {}),
+  };
+}
+
 function reasoningMetadata(entry: Record<string, unknown>, model: DiscoveredModel): Partial<DiscoveredModel> {
   if (typeof entry.reasoning !== 'boolean') return {};
   if (!entry.reasoning) return { reasoningModel: false };
@@ -100,10 +110,26 @@ export async function enrichPrices(
       .map(([id]) => id);
     const provider = preset ?? (matchingProviders.length === 1 ? matchingProviders[0] : undefined);
     const indexes = new Map<string, ReturnType<typeof priceIndex>>();
+    const providers = Object.entries(catalog).filter(([source]) => /^[a-z0-9_-]{1,60}$/i.test(source));
+    const unqualifiedReference = (modelId: string) => {
+      const matches = providers.flatMap(([source, value]) => {
+        const entry = object(object(value).models);
+        const pricing = Object.hasOwn(entry, modelId) && catalogPricing(object(entry[modelId]));
+        return pricing ? [{ pricing, source }] : [];
+      });
+      if (matches.length === 1) return matches[0];
+      // A publisher-named entry is a useful reference on a relay with a shared model ID.
+      const publisher = matches.filter(({ source }) => modelId.startsWith(source + '-'));
+      return publisher.length === 1 ? publisher[0] : undefined;
+    };
     return models.map((model) => {
       const slash = model.id.indexOf('/');
       const source = provider ?? (slash > 0 ? model.id.slice(0, slash) : undefined);
-      if (!source || !Object.hasOwn(catalog, source)) return model;
+      if (!source) {
+        const referencePricing = unqualifiedReference(model.id);
+        return referencePricing && model.priceSource !== 'gateway' ? { ...model, referencePricing } : model;
+      }
+      if (!Object.hasOwn(catalog, source)) return model;
       let lookup = indexes.get(source);
       if (!lookup) {
         lookup = priceIndex(object(object(catalog[source]).models));
@@ -119,20 +145,13 @@ export async function enrichPrices(
       const enriched = {
         ...model,
         ...(textOutput === undefined ? {} : { textOutput }),
-        ...reasoningMetadata(entry, model),
+        ...(model.reasoningModel === undefined ? reasoningMetadata(entry, model) : {}),
       };
-      const cost = object(entry.cost);
-      if (textOutput === false || !rate(cost.input) || !rate(cost.output)) return enriched;
-      const pricing: ModelPricing = {
-        inputPerMillion: cost.input,
-        outputPerMillion: cost.output,
-        ...(rate(cost.cache_read) ? { cachedInputPerMillion: cost.cache_read } : {}),
-      };
-      return {
-        ...enriched,
-        pricing,
-        priceSource: provider && exact ? 'models.dev' : 'models.dev-estimate',
-      };
+      const pricing = catalogPricing(entry);
+      if (!pricing || textOutput === false || model.priceSource === 'gateway') return enriched;
+      return provider && exact
+        ? { ...enriched, pricing, priceSource: 'models.dev' }
+        : { ...enriched, referencePricing: { pricing, source } };
     });
   } catch {
     return models;

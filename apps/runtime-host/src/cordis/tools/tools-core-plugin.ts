@@ -99,6 +99,7 @@ interface WorkspaceDefinitions {
   phaseOne: ToolDefinition[];
   phaseOneTeamRead: ToolDefinition;
   phaseTwo: ToolDefinition[];
+  streamlined: ToolDefinition[];
   patchTools: ToolDefinition[];
   teamFiles: ToolDefinition[];
   patchTeamFiles: ToolDefinition[];
@@ -132,13 +133,15 @@ export function isInteractiveToolPolicy(policyVersion: string): boolean {
   );
 }
 
-const workspaceToolSetVersion = '8';
+const workspaceToolSetVersion = '9';
+const phaseTwoToolSetVersion = '8';
 const phaseOneToolSetVersion = '7';
 const patchWorkspaceToolSetVersion = '6';
 const previousWorkspaceToolSetVersion = '5';
 const managedProcessTools = new Set(['start_process', 'read_process', 'write_process', 'stop_process']);
 export const synchronousProcessTools = new Set(['run_process', 'run_readonly_command']);
 export const plannerWorkspaceTools = ['list_dir', 'read_file', 'search_files', 'run_readonly_command'];
+const optInWorkspaceTools = new Set(['search_files', 'run_process', 'start_process']);
 
 // Shared registration blocks preserve the model-visible order of every historical tool set.
 export const sharedToolPriority = {
@@ -171,11 +174,21 @@ function createToolsService(
         previousWorkspaceToolSetVersion,
         patchWorkspaceToolSetVersion,
         phaseOneToolSetVersion,
+        phaseTwoToolSetVersion,
         workspaceToolSetVersion,
       ]
     : [];
   const supportedVersions = ['1', '4', ...workspaceVersions, 'planner', dataReviewToolSet];
-  const registry = new Registry('1', supportedVersions, hash);
+  let streamlinedMcpVersion: string | undefined;
+  const registry = new Registry(
+    '1',
+    supportedVersions,
+    hash,
+    (version, { name, source }) =>
+      source.kind !== 'builtin' ||
+      (version !== workspaceToolSetVersion && version !== streamlinedMcpVersion) ||
+      !optInWorkspaceTools.has(name),
+  );
   const registerRaw = registry.register.bind(registry);
   const scoped = new ScopedLayers<{
     name: string;
@@ -262,6 +275,7 @@ function createToolsService(
     legacyProcesses: [],
     phaseOne: [],
     phaseTwo: [],
+    streamlined: [],
     patchTools: [],
     teamFiles: [],
     patchTeamFiles: [],
@@ -270,6 +284,7 @@ function createToolsService(
   let mcpServers: McpDiscovery[] = [];
   let mcpVersions: string[] = [];
   let currentMcpVersion: string | undefined;
+  let phaseTwoMcpVersion: string | undefined;
   const workspaceNames = new Set<string>();
   const workspaceReady = readiness<void>();
   const agentReady = readiness<void>();
@@ -282,7 +297,8 @@ function createToolsService(
   // The version digest uses the historical hash input, independently of Registry display order.
   const toolSets = Promise.all([workspaceReady.promise, agentReady.promise, mcpReady.promise]).then(
     ([, , remote]) => {
-      const { workspace, legacyProcesses, phaseOne, phaseTwo } = workspaceDefinitions;
+      const { workspace, legacyProcesses, phaseOne, phaseTwo, streamlined, patchTools } =
+        workspaceDefinitions;
       const { counter, reader } = agentDefinitions;
       const definitionsFor = (local: ToolDefinition[]) => [
         ...(counter ? [counter] : []),
@@ -302,6 +318,10 @@ function createToolsService(
       const modernMcpVersion = hasActiveMcp ? mcpVersion(withReader(definitions)) : undefined;
       const phaseOneByName = new Map(phaseOne.map((definition) => [definition.name, definition]));
       const phaseTwoByName = new Map(phaseTwo.map((definition) => [definition.name, definition]));
+      const streamlinedByName = new Map(streamlined.map((definition) => [definition.name, definition]));
+      const streamlinedWithPatch = new Map(streamlinedByName);
+      const applyPatch = patchTools.find(({ name }) => name === 'apply_patch');
+      if (applyPatch) streamlinedWithPatch.set(applyPatch.name, applyPatch);
       const upgrade = (local: ToolDefinition[], replacements: Map<string, ToolDefinition>) => [
         ...local.map((definition) => replacements.get(definition.name) ?? definition),
         ...[...replacements.values()].filter(
@@ -312,17 +332,27 @@ function createToolsService(
       if (modernMcpVersion && phaseOne.length) {
         const upgraded = upgrade(workspace, phaseOneByName);
         phaseOneMcpVersion = mcpVersion(withReader(definitionsFor(upgraded)));
-        currentMcpVersion = mcpVersion(withReader(definitionsFor(upgrade(upgraded, phaseTwoByName))));
+        const phaseTwoWorkspace = upgrade(upgraded, phaseTwoByName);
+        phaseTwoMcpVersion = mcpVersion(withReader(definitionsFor(phaseTwoWorkspace)));
+        if (streamlined.length)
+          streamlinedMcpVersion = mcpVersion(
+            withReader(definitionsFor(upgrade(phaseTwoWorkspace, streamlinedWithPatch))),
+          );
       } else {
-        currentMcpVersion = modernMcpVersion;
+        phaseTwoMcpVersion = modernMcpVersion;
+        if (modernMcpVersion && streamlined.length)
+          streamlinedMcpVersion = mcpVersion(
+            withReader(definitionsFor(upgrade(workspace, streamlinedWithPatch))),
+          );
       }
+      currentMcpVersion = streamlinedMcpVersion ?? phaseTwoMcpVersion;
       const legacyMcpVersions = [
         ...new Set([legacyVersion, legacyReaderVersion].filter((value): value is string => Boolean(value))),
       ];
       mcpVersions = [
         ...new Set([
           ...legacyMcpVersions,
-          ...[modernMcpVersion, phaseOneMcpVersion, currentMcpVersion].filter(
+          ...[modernMcpVersion, phaseOneMcpVersion, phaseTwoMcpVersion, currentMcpVersion].filter(
             (value): value is string => value !== undefined,
           ),
         ]),
@@ -330,20 +360,40 @@ function createToolsService(
       supportedVersions.push(...mcpVersions);
       const legacyProcessVersions = ['2', '3', '4', ...legacyMcpVersions];
       const patchEditVersions = [patchWorkspaceToolSetVersion, phaseOneToolSetVersion];
-      const patchVersions = [...patchEditVersions, workspaceToolSetVersion];
-      const phaseTwoVersions = [
+      const patchVersions = [
+        ...patchEditVersions,
+        phaseTwoToolSetVersion,
         workspaceToolSetVersion,
-        ...(currentMcpVersion && phaseTwo.length ? [currentMcpVersion] : []),
+        ...(streamlinedMcpVersion ? [streamlinedMcpVersion] : []),
+      ];
+      const streamlinedVersions = [
+        workspaceToolSetVersion,
+        ...(streamlinedMcpVersion ? [streamlinedMcpVersion] : []),
+      ];
+      const phaseTwoVersions = [
+        phaseTwoToolSetVersion,
+        ...streamlinedVersions,
+        ...(phaseTwoMcpVersion && phaseTwo.length ? [phaseTwoMcpVersion] : []),
       ];
       const phaseOneVersions = [
         phaseOneToolSetVersion,
-        workspaceToolSetVersion,
+        phaseTwoToolSetVersion,
+        ...streamlinedVersions,
         ...(phaseOneMcpVersion && phaseOneMcpVersion !== modernMcpVersion ? [phaseOneMcpVersion] : []),
-        ...(currentMcpVersion && currentMcpVersion !== phaseOneMcpVersion ? [currentMcpVersion] : []),
+        ...(phaseTwoMcpVersion && phaseTwoMcpVersion !== phaseOneMcpVersion ? [phaseTwoMcpVersion] : []),
       ];
+      const replacedInStreamlined = (name: string, version: string) =>
+        streamlinedVersions.includes(version) && streamlinedByName.has(name);
       const defaultVersions = [
         '4',
-        ...(config.workspaceTools ? [previousWorkspaceToolSetVersion, ...patchVersions] : []),
+        ...(config.workspaceTools
+          ? [
+              previousWorkspaceToolSetVersion,
+              ...patchEditVersions,
+              phaseTwoToolSetVersion,
+              workspaceToolSetVersion,
+            ]
+          : []),
         ...mcpVersions,
       ];
       return {
@@ -354,13 +404,27 @@ function createToolsService(
         expandedProcessVersions: [patchWorkspaceToolSetVersion],
         phaseOneVersions: (name: string) =>
           phaseOneVersions.filter(
-            (version) => !phaseTwoVersions.includes(version) || !phaseTwoByName.has(name),
+            (version) =>
+              !replacedInStreamlined(name, version) &&
+              (!phaseTwoVersions.includes(version) || !phaseTwoByName.has(name)),
           ),
-        phaseTwoVersions,
+        phaseTwoVersions: (name: string) =>
+          phaseTwoVersions.filter(
+            (version) =>
+              !replacedInStreamlined(name, version) &&
+              (name !== 'read_process' ||
+                config.processManager !== false ||
+                !streamlinedVersions.includes(version)),
+          ),
+        streamlinedVersions,
         defaultVersions,
         spawnTeamV2Versions: defaultVersions.filter(
           (version) =>
-            version === '4' || version === workspaceToolSetVersion || version === currentMcpVersion,
+            version === '4' ||
+            version === phaseTwoToolSetVersion ||
+            version === workspaceToolSetVersion ||
+            version === phaseTwoMcpVersion ||
+            version === currentMcpVersion,
         ),
         counterVersions: supportedVersions.filter(
           (version) => version !== 'planner' && version !== dataReviewToolSet,
@@ -369,11 +433,14 @@ function createToolsService(
           ...new Set([
             '4',
             previousWorkspaceToolSetVersion,
-            ...patchVersions,
+            ...patchEditVersions,
+            phaseTwoToolSetVersion,
+            workspaceToolSetVersion,
             'planner',
             ...(legacyReaderVersion ? [legacyReaderVersion] : []),
             ...(modernMcpVersion ? [modernMcpVersion] : []),
             ...(phaseOneMcpVersion ? [phaseOneMcpVersion] : []),
+            ...(phaseTwoMcpVersion ? [phaseTwoMcpVersion] : []),
             ...(currentMcpVersion ? [currentMcpVersion] : []),
           ]),
         ],
@@ -382,6 +449,7 @@ function createToolsService(
             (version) =>
               version !== '1' &&
               version !== dataReviewToolSet &&
+              !replacedInStreamlined(name, version) &&
               (!patchVersions.includes(version) || name !== 'edit_file') &&
               (!synchronousProcessTools.has(name) || !legacyProcessVersions.includes(version)) &&
               (version !== patchWorkspaceToolSetVersion ||
@@ -393,6 +461,7 @@ function createToolsService(
                 patchVersions.includes(version) ||
                 version === modernMcpVersion ||
                 version === phaseOneMcpVersion ||
+                version === phaseTwoMcpVersion ||
                 version === currentMcpVersion) &&
               (version !== '2' || name !== 'list_dir') &&
               (version !== 'planner' || plannerWorkspaceTools.includes(name)),
@@ -495,9 +564,12 @@ function createToolsService(
     const current = [...workspace, ...patchTools, ...legacyProcesses].some(
       (original) => original.name === definition.name && original.version === definition.version,
     );
-    const variants = [patchWorkspaceToolSetVersion, phaseOneToolSetVersion, workspaceToolSetVersion].includes(
-      toolSetVersion,
-    )
+    const variants = [
+      patchWorkspaceToolSetVersion,
+      phaseOneToolSetVersion,
+      phaseTwoToolSetVersion,
+      workspaceToolSetVersion,
+    ].includes(toolSetVersion)
       ? patchTeamFiles
       : teamFiles;
     return current ? (variants.find(({ name }) => name === definition.name) ?? definition) : definition;
@@ -526,7 +598,14 @@ function createToolsService(
         )
         .map((entry) => [entry.name, entry]),
     );
-    const operatorToolSets = ['4', 'planner', workspaceToolSetVersion, currentMcpVersion];
+    const operatorToolSets = [
+      '4',
+      'planner',
+      phaseTwoToolSetVersion,
+      workspaceToolSetVersion,
+      phaseTwoMcpVersion,
+      currentMcpVersion,
+    ];
     if (
       admission &&
       operatorRequests &&
@@ -548,6 +627,7 @@ function createToolsService(
           previousWorkspaceToolSetVersion,
           patchWorkspaceToolSetVersion,
           phaseOneToolSetVersion,
+          phaseTwoToolSetVersion,
           workspaceToolSetVersion,
         ].includes(runConfig.toolSetVersion)) &&
       registry.isActive(spawnTeamToolName, spawnVersion) &&
@@ -653,6 +733,7 @@ function createToolsService(
         ...definitions.patchTools,
         ...definitions.phaseOne,
         ...definitions.phaseTwo,
+        ...definitions.streamlined,
       ])
         workspaceNames.add(name);
       workspaceReady.resolve();
@@ -672,6 +753,9 @@ function createToolsService(
       return capabilities.tools
         ? (currentMcpVersion ?? (config.workspaceTools ? workspaceToolSetVersion : '4'))
         : '1';
+    },
+    isStreamlinedVersion(version: string) {
+      return version === workspaceToolSetVersion || version === streamlinedMcpVersion;
     },
     plannerVersion(capabilities: ModelCapabilities) {
       return capabilities.tools ? 'planner' : '1';

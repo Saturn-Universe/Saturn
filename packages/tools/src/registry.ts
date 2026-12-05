@@ -33,6 +33,8 @@ export class Registry implements ToolRegistry {
     readonly version = '1',
     private readonly versions: readonly string[] = [version],
     private readonly hash: Hash = (value) => createHash('sha256').update(canonicalJson(value)).digest('hex'),
+    private readonly visibleByDefault: (toolSetVersion: string, definition: ToolDefinition) => boolean = () =>
+      true,
   ) {}
   register(
     definition: ToolDefinition,
@@ -116,18 +118,19 @@ export class Registry implements ToolRegistry {
       throw new RuntimeError('TOOL_CONFIG', 'Tool set version unavailable');
     const allowed = config.contextExtensions?.mode?.allowedTools;
     const denied = config.contextExtensions?.mode?.deniedTools;
-    const selected = [...this.bindings.values()].filter(
-      ({ definition: { name, version, scopeKey }, versions }) => {
-        const override = overrides?.get(name);
-        return (
-          (!allowed || allowed.includes(name)) &&
-          (!denied || !denied.includes(name)) &&
-          (override
-            ? override.version === version && override.scopeKey === scopeKey
-            : versions.includes(config.toolSetVersion))
-        );
-      },
-    );
+    const selected = [...this.bindings.values()].filter(({ definition, versions }) => {
+      const { name, version, scopeKey } = definition;
+      const override = overrides?.get(name);
+      return (
+        (allowed
+          ? allowed.includes(name)
+          : override || this.visibleByDefault(config.toolSetVersion, definition)) &&
+        (!denied || !denied.includes(name)) &&
+        (override
+          ? override.version === version && override.scopeKey === scopeKey
+          : versions.includes(config.toolSetVersion))
+      );
+    });
     const active = selected.filter((binding) => binding.active);
     if (admission) {
       const names = new Set(active.map(({ definition }) => definition.name));

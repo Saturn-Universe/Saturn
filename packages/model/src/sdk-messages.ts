@@ -27,6 +27,13 @@ type ReplayOptions =
   | { anthropic: { signature: string } }
   | { anthropic: { redactedData: string } };
 
+type UserPart = Exclude<UserContent, string>[number];
+type ToolResultPart = Extract<ToolModelMessage['content'][number], { type: 'tool-result' }>;
+type InlinePart = Extract<
+  Extract<ToolResultPart['output'], { type: 'content' }>['value'][number],
+  { type: 'text' | 'file' }
+>;
+
 export function replayOptions(protocol: SdkProtocol, metadata: unknown): ReplayOptions | undefined {
   if (protocol === 'openai-chat') return undefined;
   const key = protocol === 'gemini' ? 'google' : 'anthropic';
@@ -43,7 +50,7 @@ export function replayOptions(protocol: SdkProtocol, metadata: unknown): ReplayO
   return undefined;
 }
 
-function userPart(part: ProtocolJsonObject): Exclude<UserContent, string>[number] {
+function userPart(part: ProtocolJsonObject): InlinePart {
   if (part.type === 'input_text') return { type: 'text', text: requiredString(part.text) };
   if (part.type !== 'input_image' && part.type !== 'input_file') throw new GatewayError('unsupported_item');
   const source = requiredString(part.type === 'input_image' ? part.image_url : part.file_data);
@@ -57,10 +64,21 @@ function userPart(part: ProtocolJsonObject): Exclude<UserContent, string>[number
   };
 }
 
+function textResult(value: string): ToolResultPart['output'] {
+  const parsed = z.json().safeParse(parseJson(value));
+  return parsed.success ? { type: 'json', value: parsed.data } : { type: 'text', value };
+}
+
 export function sdkMessages(request: ModelRequest, protocol: SdkProtocol) {
   const system = [request.responses.instructions ?? ''];
   const messages: ModelMessage[] = [];
   const callNames = new Map<string, string>();
+  const pendingToolImages: UserPart[] = [];
+  const flushToolImages = () => {
+    if (!pendingToolImages.length) return;
+    if (callNames.size) throw new GatewayError('continuation_mismatch');
+    messages.push({ role: 'user', content: pendingToolImages.splice(0) });
+  };
   const assistant = (part: Exclude<AssistantContent, string>[number]) => {
     const last = messages.at(-1);
     if (last?.role === 'assistant' && Array.isArray(last.content)) last.content.push(part);
@@ -73,6 +91,7 @@ export function sdkMessages(request: ModelRequest, protocol: SdkProtocol) {
   };
 
   for (const item of request.responses.fullInput) {
+    if (item.type !== 'function_call_output') flushToolImages();
     switch (item.type) {
       case 'message': {
         const parts = messageContent.safeParse(item.content);
@@ -132,19 +151,37 @@ export function sdkMessages(request: ModelRequest, protocol: SdkProtocol) {
         const toolName = callNames.get(toolCallId);
         if (toolName === undefined) throw new GatewayError('continuation_mismatch');
         callNames.delete(toolCallId);
-        const value = requiredString(item.output);
-        const parsed = z.json().safeParse(parseJson(value));
-        result({
-          type: 'tool-result',
-          toolCallId,
-          toolName,
-          output: parsed.success ? { type: 'json', value: parsed.data } : { type: 'text', value },
+        const resultPart = { type: 'tool-result' as const, toolCallId, toolName };
+        if (typeof item.output === 'string') {
+          result({ ...resultPart, output: textResult(item.output) });
+          break;
+        }
+        const parts = messageContent.safeParse(item.output);
+        if (!parts.success) throw new GatewayError('invalid_request');
+        const content = parts.data.map((part) => {
+          if (part.type !== 'input_text' && part.type !== 'input_image')
+            throw new GatewayError('unsupported_item');
+          return userPart(part);
         });
+        if (protocol === 'openai-chat') {
+          const text = content.flatMap((part) => (part.type === 'text' ? [part.text] : []));
+          const images = content.filter((part) => part.type === 'file');
+          result({ ...resultPart, output: textResult(text.join('\n')) });
+          for (const [index, image] of images.entries()) {
+            pendingToolImages.push(
+              { type: 'text', text: `Image ${index + 1} from tool ${toolName} (call ${toolCallId}).` },
+              image,
+            );
+          }
+        } else {
+          result({ ...resultPart, output: { type: 'content', value: content } });
+        }
         break;
       }
       default:
         throw new GatewayError('unsupported_item');
     }
   }
+  flushToolImages();
   return { system: system.filter(Boolean).join('\n\n'), messages };
 }

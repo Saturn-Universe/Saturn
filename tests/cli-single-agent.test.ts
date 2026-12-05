@@ -37,6 +37,12 @@ type Handler = Parameters<typeof modelFixture>[0];
 const tool = (name: string, input: object, id = name) => callItem(name, JSON.stringify(input), id);
 const edit = { path: 'settings.txt', old_text: 'value=wrong', new_text: 'value=correct' };
 
+function hostNodeScript(filename: string): string {
+  return process.platform === 'win32'
+    ? `& '${process.execPath.replaceAll("'", "''")}' '${filename}'`
+    : `exec '${process.execPath.replaceAll("'", "'\\''")}' '${filename}'`;
+}
+
 async function setup(handler: Handler, defaults: Record<string, number | string> = {}) {
   const fixture = await modelFixture(handler);
   const root = await mkdtemp(path.resolve('.tmp/m5-b-workspace-'));
@@ -291,16 +297,19 @@ it('accepts 45 process arguments on tool set 6 and rejects 129', async () => {
     '--',
     ...Array(length - 3).fill('arg'),
   ];
-  const f = await setup((_body, index) => ({
-    response: nativeResponse(
-      index === 0
-        ? ['run_process', 'start_process'].flatMap((name) => [
-            tool(name, { ...base, args: args(45) }, name + '-valid'),
-            tool(name, { ...base, args: args(129) }, name + '-invalid'),
-          ])
-        : [textItem('Finished checking argument limits.')],
-    ),
-  }));
+  const f = await setup(
+    (_body, index) => ({
+      response: nativeResponse(
+        index === 0
+          ? ['run_process', 'start_process'].flatMap((name) => [
+              tool(name, { ...base, args: args(45) }, name + '-valid'),
+              tool(name, { ...base, args: args(129) }, name + '-invalid'),
+            ])
+          : [textItem('Finished checking argument limits.')],
+      ),
+    }),
+    { tool_set_version: '6' },
+  );
   try {
     const { runId } = await submitWithPermission(f, 'full');
     await attach(f, runId, 'completed');
@@ -726,7 +735,10 @@ it('contains reads, denies junction traversal, and bounds large files and search
     tool('read_file', { path: '.' }, 'read-directory'),
     tool('search_files', { path: '.', query: '' }, 'empty-query'),
   ];
-  const f = await setup(() => ({ response: nativeResponse(calls) }), { max_model_attempts: 1 });
+  const f = await setup(() => ({ response: nativeResponse(calls) }), {
+    max_model_attempts: 1,
+    tool_set_version: '8',
+  });
   try {
     await writeFile(path.join(outside, 'outside.txt'), 'NEEDLE OUTSIDE-SECRET');
     await symlink(outside, path.join(f.root, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
@@ -794,7 +806,7 @@ it('denies writes and processes without effects and rejects a retargeted approve
     response: nativeResponse([
       [
         tool('edit_file', edit),
-        tool('run_process', { program: process.execPath, cwd: '.', args: ['effect.cjs'] }),
+        tool('shell', { command: hostNodeScript('effect.cjs') }),
         textItem('Denied both'),
         tool('edit_file', { ...edit, path: 'alias/settings.txt' }),
         textItem('Scope changed'),
@@ -979,7 +991,7 @@ it('settles a confirmed process timeout with partial output and continues withou
     (_body, index) => ({
       response: nativeResponse([
         index === 0
-          ? tool('run_process', { program: process.execPath, cwd: '.', args: ['timeout.cjs'] })
+          ? tool('shell', { command: hostNodeScript('timeout.cjs') })
           : textItem('Observed the timeout; no retry was needed.'),
       ]),
     }),
@@ -993,7 +1005,7 @@ it('settles a confirmed process timeout with partial output and continues withou
     const run = await submit(f, 'Run the diagnostic once and report the observed outcome.');
     await attach(f, run.runId, 'paused');
     const waiting = (await query(f, run.runId)).tools[0];
-    expect(waiting.definition).toMatchObject({ version: '4', abortGraceMs: 5000 });
+    expect(waiting.definition).toMatchObject({ version: '2', abortGraceMs: 5000 });
     expect((await f.cli(...approval(run.runId, waiting))).exitCode).toBe(0);
     await attach(f, run.runId, 'completed');
     const result = (await query(f, run.runId)).tools[0];
@@ -1045,10 +1057,9 @@ it('recovers a managed process across Host restart and continues reading and wri
       return {
         response: nativeResponse([
           index === 0
-            ? tool('start_process', {
-                program: process.execPath,
-                cwd: '.',
-                args: ['managed.cjs'],
+            ? tool('shell', {
+                command: hostNodeScript('managed.cjs'),
+                yield_ms: 0,
                 timeout_ms: 20000,
               })
             : index === 1
@@ -1100,13 +1111,7 @@ it('recovers a managed process across Host restart and continues reading and wri
             .filter(({ type }) => type === 'function_call_output')
             .at(-1)?.call_id,
       );
-    expect(previousCallIds).toEqual([
-      undefined,
-      'start_process',
-      'write_process',
-      'read_process',
-      'stop_process',
-    ]);
+    expect(previousCallIds).toEqual([undefined, 'shell', 'write_process', 'read_process', 'stop_process']);
     expect(requests[5]?.instructions).toContain('strict completion verifier');
     expect(requests[5]?.tools ?? []).toEqual([]);
     expect(facts(f.root).some((event: any) => event.event_type === 'tool.call.outcome_unknown')).toBe(false);
@@ -1142,16 +1147,11 @@ it('recovers the Host when process journals refer to a Run absent from the resto
 }, 30000);
 
 it('stops a managed service automatically when its owning Run completes', async () => {
+  const command = process.platform === 'win32' ? 'Start-Sleep -Seconds 60' : 'exec sleep 60';
   const f = await setup(
     (_body, index) => ({
       response: nativeResponse([
-        index === 0
-          ? tool('start_process', {
-              program: process.execPath,
-              cwd: '.',
-              args: ['-e', "process.stdout.write('RUN_SERVICE_READY'); setInterval(() => {}, 1000);"],
-            })
-          : textItem('Service startup was observed.'),
+        index === 0 ? tool('shell', { command, yield_ms: 0 }) : textItem('Service startup was observed.'),
       ]),
     }),
     { search: 'off' },
@@ -1339,7 +1339,7 @@ it('resolves bare PATH commands for run_process, exposes PATH without leaking se
         index === 0 ? tool('run_process', { program: bareProgram, cwd: '.', args }) : textItem('PATH_OK'),
       ]),
     }),
-    { max_model_attempts: 3 },
+    { max_model_attempts: 3, tool_set_version: '8' },
   );
   try {
     const marker = path.join(f.root, args[1]!);
@@ -1378,7 +1378,10 @@ it('resolves bare PATH commands for run_process, exposes PATH without leaking se
         ]
       : []),
   ];
-  const fErrors = await setup(() => ({ response: nativeResponse(errorCalls) }), { max_model_attempts: 1 });
+  const fErrors = await setup(() => ({ response: nativeResponse(errorCalls) }), {
+    max_model_attempts: 1,
+    tool_set_version: '8',
+  });
   try {
     const run = await submit(fErrors, 'Reject missing and invalid programs.');
     await attach(fErrors, run.runId, 'failed');

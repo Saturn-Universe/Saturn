@@ -176,7 +176,7 @@ it('keeps legacy frozen process definitions available and exposes managed tools 
     ]);
     expect(current.definitions.some(({ name }) => name === 'review_numeric_data')).toBe(false);
     const latestVersion = tools.defaultVersion({ ...defaultCapabilities, tools: true });
-    expect(latestVersion).toBe('8');
+    expect(latestVersion).toBe('9');
     const latest = await snapshot(latestVersion);
     const phaseOne = await snapshot('7');
     const phaseOneVersions = {
@@ -198,16 +198,46 @@ it('keeps legacy frozen process definitions available and exposes managed tools 
       edit_file: '5',
       write_file: '2',
       glob: '1',
-      grep: '1',
+      grep: '2',
     })) {
       expect(latest.definitions.filter((definition) => definition.name === name)).toEqual([
         expect.objectContaining({ name, version }),
       ]);
     }
     expect(latest.definitions.find(({ name }) => name === 'shell')).toMatchObject({
+      version: '2',
       timeoutMs: 300_000,
-      inputSchema: { properties: { timeout_ms: { maximum: 300_000 } } },
+      inputSchema: { properties: { timeout_ms: { maximum: 300_000 }, yield_ms: { maximum: 30_000 } } },
     });
+    expect(
+      latest.definitions.filter(({ name }) =>
+        ['search_files', 'run_process', 'start_process'].includes(name),
+      ),
+    ).toEqual([]);
+    const historical = await snapshot('8');
+    expect(historical.definitions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'shell', version: '1' }),
+        expect.objectContaining({ name: 'grep', version: '1' }),
+        expect.objectContaining({ name: 'run_process', version: '4' }),
+      ]),
+    );
+    const optIn = await tools.registry.snapshot({
+      ...({ toolSetVersion: latestVersion } as RunConfig),
+      contextExtensions: {
+        mode: {
+          ref: 'fixture@1',
+          instructions: '',
+          allowedTools: ['search_files', 'run_process', 'start_process'],
+        },
+        skills: [],
+      },
+    });
+    expect(optIn.definitions.map(({ name }) => name).sort()).toEqual([
+      'run_process',
+      'search_files',
+      'start_process',
+    ]);
     expect((await snapshot('6')).definitions.some(({ name }) => name === 'shell')).toBe(false);
     expect(legacy.definitions.some(({ name }) => name === 'start_process')).toBe(false);
     expect(legacy.definitions.find(({ name }) => name === 'run_process')).toMatchObject({
