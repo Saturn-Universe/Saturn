@@ -134,6 +134,8 @@ function formatCliError(error: unknown): string {
     if (error.code === 'CREDENTIAL_UNAVAILABLE') {
       return `Error: ${error.code} (diagnosticId=${error.diagnosticId}). Configure credentials in ~/.saturn/credentials.toml or run \`/config check\`.`;
     }
+    if (error.commandDetail?.kind === 'session_busy')
+      return `当前会话已有任务。输入 /attach ${error.commandDetail.activeRunId} 查看进度。`;
     if (error.code === 'SESSION_BUSY')
       return '当前会话有正在执行的任务，请等待完成或先 /cancel 后再切换 Mode';
     if (error.code === 'MODE_MISMATCH') {
@@ -2023,7 +2025,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     }
   }
 
-  async function submitAndFollow(runOptions: SubmitRunOptions): Promise<void> {
+  async function submitAndFollow(runOptions: SubmitRunOptions, draft?: string): Promise<void> {
     if (state.member) throw new Error('请返回主会话提交任务（/team --member main）');
     await ensureConnected();
     const workspaceId = await ensureWorkspaceId(state);
@@ -2045,12 +2047,26 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     let result: HostCommandResults['run.submit'];
     pendingRun = sendHostCommand(state.workdir, { type: 'run.submit', input });
     try {
-      result = await pendingRun;
+      result = await pendingRun.finally(() => {
+        pendingRun = undefined;
+      });
     } catch (error) {
-      tui.updateTelemetry({ activeRun: false, thinking: undefined });
-      throw error;
-    } finally {
-      pendingRun = undefined;
+      if (!followingRun) tui.updateTelemetry({ activeRun: false, thinking: undefined });
+      if (draft === undefined || !(error instanceof CliError) || error.commandDetail?.kind !== 'session_busy')
+        throw error;
+      const { activeRunId } = error.commandDetail;
+      if (exiting || state.sessionId !== sessionId || (followingRun && followingRun !== activeRunId))
+        throw error;
+      const inputLocation = tui.restoreInput(draft) ? '输入已放回输入框' : '可从输入历史找回刚才的内容';
+      tui.appendEntry(
+        'system',
+        `当前会话已有任务 ${activeRunId}。${inputLocation}，跟随任务时可按 Ctrl+Enter 发送。`,
+      );
+      state.lastRunId = activeRunId;
+      state.hasRunHistory = true;
+      if (!followingRun)
+        await followRun(activeRunId, state.runCursors.get(activeRunId) ?? '0', undefined, sessionId);
+      return;
     }
     state.lastRunId = result.runId;
     state.hasRunHistory = true;
@@ -2346,7 +2362,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
           if (action === 'exit') break;
           syncTuiTelemetry(state.host ? (state.host.owned ? 'ready' : 'attached') : 'connecting');
         } else {
-          await submitAndFollow({ text: trimmed });
+          await submitAndFollow({ text: trimmed }, rawLine);
         }
       } catch (error) {
         if (!trimmed.startsWith('/')) tui.appendEntry('user', trimmed);

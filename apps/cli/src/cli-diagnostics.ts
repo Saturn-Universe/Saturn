@@ -46,6 +46,8 @@ export function formatCommandDiagnostic(error: CliDiagnostic, reconcile = 'satur
   const reference = formatDiagnosticReference(error);
   const detail = error.commandDetail;
   if (detail?.kind === 'run_transition') return reference + '\n' + detail.reason;
+  if (detail?.kind === 'session_busy')
+    return `${reference}\nThe session already has a Run. Follow it with saturn attach ${detail.activeRunId}.`;
   if (error.code !== 'SESSION_UNRESOLVED_TOOL_CALLS') return reference;
 
   const calls = detail?.kind === 'unresolved_tool_calls' ? detail.calls : [];
