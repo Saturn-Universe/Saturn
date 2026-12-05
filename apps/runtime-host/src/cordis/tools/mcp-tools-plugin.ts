@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
+import type { ArtifactStore } from '@saturn-universe/core';
 import { expandMcpServerConfig } from '@saturn-universe/protocol';
 import type { NormalizedMcpServerConfig } from '@saturn-universe/protocol';
 import { McpError, openMcpServer } from '@saturn-universe/tools';
@@ -42,7 +43,12 @@ function sanitizeMcpError(error: unknown, secrets: readonly string[]): string {
   return cleaned.length > 200 ? `${cleaned.slice(0, 199)}…` : cleaned;
 }
 
-export function createMcpToolsPlugin(root: string, config: ToolConfiguration, trustedConfig: boolean) {
+export function createMcpToolsPlugin(
+  root: string,
+  config: ToolConfiguration,
+  trustedConfig: boolean,
+  artifacts?: Pick<ArtifactStore, 'put'>,
+) {
   return {
     name: 'mcp-tools',
     // Cordis unloads siblings concurrently. Keep the manager alive until the MCP effect has drained.
@@ -82,12 +88,15 @@ export function createMcpToolsPlugin(root: string, config: ToolConfiguration, tr
             };
           }
           try {
-            const connection = await openMcpServer(
+            const connectionArgs = [
               id,
               adapterConfiguration(expanded.config as McpServer),
               root,
               startupSignal,
-            );
+            ] as const;
+            const connection = artifacts
+              ? await openMcpServer(...connectionArgs, artifacts)
+              : await openMcpServer(...connectionArgs);
             return {
               ...base,
               discovery: 'ready',

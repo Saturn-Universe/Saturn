@@ -4,6 +4,9 @@ import type { JsonValue, ResponsesInputItem, TokenCounter } from '@saturn-univer
 const CONSERVATIVE_MARGIN = 1.12;
 const ASCII_BYTES_PER_TOKEN = 3.4;
 const NON_ASCII_TOKENS_PER_CODEPOINT = 1.3;
+// Provider-specific vision tokenizers are unavailable here. The tool input size limit
+// acts on bytes separately; compressed image data has no relation to language tokens.
+const IMAGE_TOKEN_RESERVE = 4096;
 
 export function estimateStringTokens(text: string, padding = 0.5): number {
   let asciiBytes = 0;
@@ -25,15 +28,24 @@ export function estimateStringTokens(text: string, padding = 0.5): number {
 
 // Calibrated BPE-aware estimator with conservative margin. Charges logical fields and
 // framing without 1-byte-per-token inflation or charging opaque IDs / encrypted blobs.
-function visibleTokens(value: JsonValue): number {
+function visibleTokens(value: JsonValue, chargeImages = false): number {
   if (typeof value === 'string') return estimateStringTokens(value);
   if (value === null || typeof value !== 'object')
     return Math.max(1, Math.ceil((String(value).length / ASCII_BYTES_PER_TOKEN + 0.5) * CONSERVATIVE_MARGIN));
-  if (Array.isArray(value)) return 1 + value.reduce((sum, entry) => sum + visibleTokens(entry), 0);
+  if (Array.isArray(value))
+    return 1 + value.reduce((sum, entry) => sum + visibleTokens(entry, chargeImages), 0);
+  if (
+    chargeImages &&
+    'type' in value &&
+    value.type === 'input_image' &&
+    'image_url' in value &&
+    typeof value.image_url === 'string'
+  )
+    return IMAGE_TOKEN_RESERVE;
   return (
     1 +
     Object.entries(value).reduce(
-      (sum, [key, entry]) => sum + estimateStringTokens(key, 0) + visibleTokens(entry),
+      (sum, [key, entry]) => sum + estimateStringTokens(key, 0) + visibleTokens(entry, chargeImages),
       0,
     )
   );
@@ -41,7 +53,7 @@ function visibleTokens(value: JsonValue): number {
 
 function itemTokens(item: ResponsesInputItem): number {
   const { id: _id, call_id: _callId, encrypted_content: _encrypted, ...visible } = item;
-  return 10 + visibleTokens(visible);
+  return 10 + visibleTokens(visible, true);
 }
 
 export const responsesTokenCounter: TokenCounter = {

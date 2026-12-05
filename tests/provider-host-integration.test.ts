@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { it, expect } from 'vitest';
+import { it, expect, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
@@ -434,6 +434,90 @@ it('freezes Host selection at startup, persists actual binding and changes defau
     await fixture.close();
   }
 }, 15000);
+
+it.each([true, false])(
+  'delivers a built-in workspace image with vision capability %s',
+  async (images) => {
+    const root = await mkdtemp(path.resolve('.tmp/host-workspace-image-'));
+    const data = path.join(root, '.saturn');
+    await mkdir(data);
+    const image =
+      'iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAAFElEQVR4nGPUaDrBwMDAxMDAgKAAGyoBeJOJC8wAAAAASUVORK5CYII=';
+    await writeFile(path.join(root, 'sample.png'), Buffer.from(image, 'base64'));
+    await writeFile(path.join(root, '.env'), 'M4C_FIXTURE_KEY=synthetic-image-test\n');
+    const fixture = await modelFixture((_body, index) => ({
+      response: nativeResponse([
+        index === 0 ? callItem('view_image', '{"path":"sample.png"}') : textItem('Done'),
+      ]),
+    }));
+    const catalog = parseProviderCatalog({
+      version: 1,
+      workspace_tools: true,
+      default_profile: 'fixture',
+      profiles: {
+        fixture: {
+          ...base,
+          base_url: fixture.baseURL,
+          capabilities: { ...fixture.profile.models.fixed, images, streaming: false },
+        },
+      },
+    });
+    await writeFile(path.join(data, 'config.toml'), formatProviderCatalog(catalog));
+    const store = await openSqliteStore({
+      filename: path.join(data, 'runtime.sqlite'),
+      instanceId: randomUUID(),
+    });
+    const host = await composeRuntime(store, root);
+    const send = (command: HostCommand) =>
+      host.handle({
+        protocolVersion: 1,
+        requestId: randomUUID(),
+        commandId: randomUUID() as CommandId,
+        command,
+      });
+    try {
+      const { workspaceId } = (await send({
+        type: 'workspace.create',
+        rootUri: pathToFileURL(root).href,
+      })) as {
+        workspaceId: WorkspaceId;
+      };
+      const { sessionId } = (await send({
+        type: 'session.create',
+        workspaceId,
+        title: 'Workspace image',
+      })) as {
+        sessionId: SessionId;
+      };
+      const { runId } = (await send({
+        type: 'run.submit',
+        input: { workspaceId, sessionId, content: [{ type: 'text', text: 'Open sample.png' }] },
+      })) as { runId: RunId };
+      await vi.waitFor(async () => expect((await store.stateReader.run(runId)).status).toBe('completed'), {
+        timeout: 5000,
+      });
+      expect(fixture.requests).toHaveLength(2);
+      expect(fixture.requests[0]!.body.tools).toEqual(
+        expect.arrayContaining([expect.objectContaining({ name: 'view_image' })]),
+      );
+      const items = fixture.requests[1]!.body.input as { type: string; output: unknown }[];
+      const result = items.find(({ type }) => type === 'function_call_output');
+      if (images) {
+        expect(result?.output).toEqual(
+          expect.arrayContaining([{ type: 'input_image', image_url: `data:image/png;base64,${image}` }]),
+        );
+      } else {
+        expect(result?.output).toEqual(expect.stringMatching(/image input/i));
+        expect(fixture.requests[1]!.raw).not.toContain('data:image/png;base64,');
+      }
+    } finally {
+      await host.close();
+      await store.close();
+      await fixture.close();
+    }
+  },
+  20000,
+);
 
 const { observeHost, waitForRun } = await import(
   pathToFileURL(path.resolve('tests/fixtures/host-process-observer.mjs')).href

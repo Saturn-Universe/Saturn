@@ -245,21 +245,30 @@ export async function saveProviderLogin(input: LoginConfig, env: NodeJS.ProcessE
           ...(priorModels ? table(own(priorModels, id)) : {}),
         };
         const pricing =
-          model?.priceSource === 'models.dev' || model?.priceSource === 'opencode'
+          model?.priceSource === 'models.dev' ||
+          model?.priceSource === 'opencode' ||
+          model?.priceSource === 'gateway'
             ? model.pricing
             : undefined;
         const values = {
           ...(model?.protocol === undefined ? {} : { protocol: model.protocol }),
           ...(model?.baseUrl === undefined ? {} : { base_url: model.baseUrl }),
           ...(model?.tools === undefined ? {} : { tools: model.tools }),
+          ...(model?.parallelToolCalls === undefined ? {} : { parallel_tool_calls: model.parallelToolCalls }),
           ...(model?.structuredOutput === undefined ? {} : { structured_output: model.structuredOutput }),
           ...(model?.images === undefined ? {} : { images: model.images }),
           ...(model?.contextWindow !== undefined &&
-          (model.protocol || metadata?.contextWindow !== model.contextWindow)
+          (model.protocol ||
+            model.contextSource === 'gateway' ||
+            model.contextSource === 'codex-catalog' ||
+            metadata?.contextWindow !== model.contextWindow)
             ? { context_window: model.contextWindow }
             : {}),
           ...(model?.maxOutputTokens !== undefined &&
-          (model.protocol || metadata?.maxOutputTokens !== model.maxOutputTokens)
+          (model.protocol ||
+            model.outputLimitSource === 'gateway' ||
+            model.outputLimitSource === 'codex-catalog' ||
+            metadata?.maxOutputTokens !== model.maxOutputTokens)
             ? { max_output_tokens: model.maxOutputTokens }
             : {}),
           ...(model?.reasoningModel !== undefined ? { reasoning_model: model.reasoningModel } : {}),

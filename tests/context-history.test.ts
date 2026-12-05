@@ -19,8 +19,9 @@ import type {
   HistoryBuildInput,
   ToolSpec,
   ContextStateSnapshot,
+  HistoryBuildResult,
 } from '@saturn-universe/core';
-import { slimResponsesPlan } from '@saturn-universe/core';
+import { canonicalJson, slimModelRequest, slimResponsesPlan } from '@saturn-universe/core';
 import { binding, capabilities, config, hash, codec, modelPair } from './fixtures/event-fixtures.js';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -599,3 +600,164 @@ it('propagates artifact capability and real reader failures through History', as
   await writeFile(store.pathFor(ref), 'tampered');
   await expect(history.build(input)).rejects.toMatchObject({ code: 'ARTIFACT_CORRUPT' });
 });
+
+it.each(['vision', 'text-only', 'legacy', 'capped', 'pruned'] as const)(
+  'assembles and reconstructs %s tool image history',
+  async (mode) => {
+    const s = surface();
+    const input = historyInput(s);
+    input.binding = { ...input.binding, codecId: 'saturn-responses' };
+    input.capabilities = { ...input.capabilities, images: mode !== 'text-only' };
+    let reads = 0;
+    const history = createHistoryBuilder({
+      hash,
+      codecs: responsesCodecs,
+      artifactReader: {
+        async read() {
+          reads++;
+          return Buffer.from('image bytes');
+        },
+      },
+      counter,
+    });
+    const scope = { ...request, kind: 'agent_session' as const };
+    function record(built: Extract<HistoryBuildResult, { status: 'ready' }>, calls: boolean) {
+      const pair = modelPair(scope, turnId, built.responses, calls);
+      const sourceEventId = `resp-${s.items.length}` as EventId;
+      s.items = [
+        ...s.items,
+        { sourceEventId, orderSeq: s.items.length + 1, orderPart: 0, active: true, message: pair.assistant },
+      ];
+      s.continuations = [
+        ...s.continuations,
+        {
+          requestEventId: `req-${s.items.length}` as EventId,
+          responseEventId: sourceEventId,
+          assistantMessageId: pair.assistant.id,
+          requestPlan: slimResponsesPlan(built.responses, built.messages),
+          selectedMessageIds: built.selectedMessageIds,
+          state: { ...pair.response.continuation, binding: input.binding },
+          active: true,
+          callBindings: [],
+        },
+      ];
+      return pair;
+    }
+    const initial = await history.build(input);
+    if (initial.status !== 'ready') throw new Error('fixture failed');
+    const first = record(initial, true);
+    const imageOutcome = {
+      status: 'success',
+      content: [
+        { type: 'text', text: 'Screenshot' },
+        {
+          type: 'image',
+          artifact: { artifactId: 'test-image', mediaType: 'image/png', sha256: 'hash', byteLength: 11 },
+          alt: 'screenshot.png',
+        },
+      ],
+    } as const;
+    const cappedImageOutcome = {
+      ...imageOutcome,
+      content: ['first', 'second'].map((alt) => ({
+        ...imageOutcome.content[1],
+        alt,
+        artifact: { ...imageOutcome.content[1].artifact, byteLength: 4 * 1024 * 1024 },
+      })),
+    };
+    s.items = [
+      ...s.items,
+      ...first.assistant.toolCalls.map((call, index) => ({
+        sourceEventId: `tool-result-${index}` as EventId,
+        orderSeq: s.items.length + index + 1,
+        orderPart: 0,
+        active: true,
+        message: {
+          id: `tool-${index}` as MessageId,
+          agentSessionId,
+          runId,
+          turnId,
+          role: 'tool' as const,
+          result: {
+            toolCallId: call.id,
+            effect: 'none' as const,
+            outcome:
+              mode === 'capped'
+                ? cappedImageOutcome
+                : index === 0
+                  ? imageOutcome
+                  : {
+                      status: 'success' as const,
+                      content: [{ type: 'text' as const, text: 'Text result in the same batch' }],
+                    },
+          },
+        },
+      })),
+    ];
+    const frozen = { ...input, frozenRequest: slimModelRequest(first.request) };
+    const current = await history.build(frozen);
+    if (current.status !== 'ready') throw new Error('fixture failed');
+    let withResults = current;
+    if (mode === 'legacy') {
+      const { toolImageOutputs: _multimodal, ...responses } = current.responses;
+      const fullInput = responses.fullInput.map((item) =>
+        item.type === 'function_call_output' && item.call_id === 'call_0'
+          ? { ...item, output: canonicalJson(imageOutcome) }
+          : item,
+      );
+      withResults = { ...current, responses: { ...responses, fullInput, fullInputDigest: hash(fullInput) } };
+    }
+    if (withResults.status !== 'ready') throw new Error('fixture failed');
+    const output = withResults.responses.fullInput.find(
+      (item) => item.call_id === 'call_0' && item.type === 'function_call_output',
+    )?.output;
+    const textOutput = withResults.responses.fullInput.at(-1)?.output;
+    expect(textOutput).toContain(
+      mode === 'capped' ? 'reached its maximum tool image size' : 'Text result in the same batch',
+    );
+    if (mode === 'vision' || mode === 'pruned') {
+      expect(output).toEqual([
+        { type: 'input_text', text: expect.stringContaining('screenshot.png') },
+        {
+          type: 'input_image',
+          image_url: `data:image/png;base64,${Buffer.from('image bytes').toString('base64')}`,
+        },
+      ]);
+      expect(reads).toBe(1);
+    } else if (mode === 'text-only') {
+      expect(output).toContain('selected model does not support image input');
+      expect(reads).toBe(0);
+    } else if (mode === 'legacy') {
+      expect(output).toBe(canonicalJson(imageOutcome));
+      expect(withResults.responses.toolImageOutputs).toBeUndefined();
+    } else {
+      expect(output).toHaveLength(3);
+      expect(reads).toBe(2);
+    }
+    record(withResults, false);
+    const previousReads = reads;
+    const replay = await history.build(frozen);
+    if (replay.status !== 'ready') throw new Error('fixture failed');
+    expect(replay.responses.fullInput.slice(0, withResults.responses.fullInput.length)).toEqual(
+      withResults.responses.fullInput,
+    );
+    if (mode === 'legacy') expect(reads).toBe(previousReads);
+    if (mode === 'pruned') {
+      record(replay, false);
+      const beforePruning = reads;
+      const pruned = await history.build({ ...frozen, pruneToolResults: true });
+      if (pruned.status !== 'ready') throw new Error('fixture failed');
+      expect(pruned.responses.decision).toMatchObject({ kind: 'reset', reason: 'history_trimmed' });
+      expect(
+        pruned.responses.fullInput.find((item) => item.type === 'function_call_output')?.output,
+      ).toContain('Older images omitted to fit the context window');
+      record(pruned, false);
+      const prunedReplay = await history.build(frozen);
+      if (prunedReplay.status !== 'ready') throw new Error('fixture failed');
+      expect(prunedReplay.responses.fullInput.slice(0, pruned.responses.fullInput.length)).toEqual(
+        pruned.responses.fullInput,
+      );
+      expect(reads).toBe(beforePruning);
+    }
+  },
+);

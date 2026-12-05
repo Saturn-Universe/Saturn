@@ -192,13 +192,22 @@ function userItem(turnId: TurnId, seq: number, text: string): SessionSurface['it
 }
 
 describe('createContinuationCompletionPolicy', () => {
-  for (const processStatus of ['exited', 'running', 'starting', 'unknown'] as const)
-    it(`counts read_process as verification only after exit (${processStatus})`, async () => {
+  it.each([
+    ['read_process', 'exited'],
+    ['read_process', 'running'],
+    ['read_process', 'starting'],
+    ['read_process', 'unknown'],
+    ['shell', 'exited'],
+    ['shell', 'running'],
+  ] as const)(
+    'counts %s as managed-process verification only after exit (%s)',
+    async (toolName, processStatus) => {
       const surface = makeSurface([
         userItem(turn1, 1, 'Fix src/app.ts'),
         ...toolExchange(turn1, 2, 'edit_file', { path: 'src/app.ts' }),
         ...toolExchange(turn1, 3, 'start_process', {}, 'success', '', { status: 'running' }),
-        ...toolExchange(turn1, 4, 'read_process', { process_id: 'existing' }, 'success', '', {
+        ...toolExchange(turn1, 4, toolName, { process_id: 'existing' }, 'success', '', {
+          process_id: 'existing',
           status: processStatus,
           exit_code: processStatus === 'exited' ? 0 : null,
         }),
@@ -213,7 +222,8 @@ describe('createContinuationCompletionPolicy', () => {
           expect(decision.input).toContain('do not start a duplicate process');
         }
       }
-    });
+    },
+  );
 
   it('does not mistake start_process alone for verification', async () => {
     const surface = makeSurface([

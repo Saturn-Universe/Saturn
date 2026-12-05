@@ -1,4 +1,4 @@
-import type { RunId, ToolBinding } from '@saturn-universe/core';
+import type { ArtifactStore, RunId, ToolBinding } from '@saturn-universe/core';
 import type {
   ProcessManager,
   ProcessManagerOptions,
@@ -19,6 +19,7 @@ export interface HostToolOptions {
   trustedConfig: boolean;
   hash: (value: unknown) => string;
   resultReader?: ToolBinding;
+  artifactStore?: Pick<ArtifactStore, 'put'>;
   processManager?: Omit<ProcessManagerOptions, 'directory'>;
   sharedProcessManager?: ProcessManager;
   previousDataReview?: (runId: RunId) => Promise<boolean>;
@@ -41,6 +42,7 @@ export function createToolPlugins(
     trustedConfig,
     hash,
     resultReader,
+    artifactStore,
     processManager,
     sharedProcessManager,
     previousDataReview,
@@ -70,9 +72,13 @@ export function createToolPlugins(
       : []),
     ...(effectiveWorkspaceTools
       ? [
-          guidanceOwner(createWorkspaceToolsPlugin(root, { withProcessManager: effectiveProcessManager }), [
-            'saturnEnvProbe',
-          ]),
+          guidanceOwner(
+            createWorkspaceToolsPlugin(root, {
+              withProcessManager: effectiveProcessManager,
+              ...(artifactStore ? { artifactStore } : {}),
+            }),
+            ['saturnEnvProbe'],
+          ),
         ]
       : []),
     ...(effectiveBuiltinAgentTools
@@ -94,7 +100,7 @@ export function createToolPlugins(
         ]
       : []),
     ...(Object.keys(config.mcpServers ?? {}).length
-      ? [createMcpToolsPlugin(root, config, trustedConfig)]
+      ? [createMcpToolsPlugin(root, config, trustedConfig, artifactStore)]
       : []),
   ];
 }

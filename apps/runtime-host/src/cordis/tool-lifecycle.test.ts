@@ -97,7 +97,9 @@ it('soft-deactivates all registered tools and finishes MCP disposal before closi
   const base = { toolSetVersion: tools.defaultVersion({ ...defaultCapabilities, tools: true }) } as RunConfig;
   const frozen = tools.freeze(base);
   const remote = frozen.toolSnapshot!.definitions.find(({ source }) => source.kind === 'mcp')!;
-  expect(frozen.toolSnapshot?.definitions.map(({ name }) => name)).toContain('start_process');
+  expect(frozen.toolSnapshot?.definitions.map(({ name }) => name)).toEqual(
+    expect.arrayContaining(['shell', 'read_process']),
+  );
   expect(remote.name).toBe('mcp_local_echo');
   await host.dispose();
   expect(order).toEqual(['mcp', 'process-manager']);

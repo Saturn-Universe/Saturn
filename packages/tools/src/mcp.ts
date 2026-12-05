@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import { canonicalJson, RuntimeError } from '@saturn-universe/core';
-import type { ToolBinding, ToolObservation } from '@saturn-universe/core';
+import type { ArtifactStore, ContentPart, ToolBinding, ToolObservation } from '@saturn-universe/core';
 import { httpTransport } from './mcp-http.js';
 import { parameterHeaders } from './mcp-headers.js';
 import { stdioTransport } from './mcp-stdio.js';
 import { clientInfo, McpError, modernVersion, object } from './mcp-wire.js';
 import type { Fields, McpTransport } from './mcp-wire.js';
+import { inspectToolImage, maxToolImageBytes } from './tool-image.js';
 
 export type McpServerConfig = (
   | { transport: 'stdio'; command: string; args?: readonly string[]; env?: Readonly<Record<string, string>> }
@@ -136,7 +137,12 @@ function isExplicitRejection(error: McpError): boolean {
   );
 }
 
-function observation(reply: Fields, read: boolean): ToolObservation {
+async function observation(
+  reply: Fields,
+  read: boolean,
+  artifacts: Pick<ArtifactStore, 'put'> | undefined,
+  signal: AbortSignal,
+): Promise<ToolObservation> {
   if (
     (reply.resultType !== undefined && reply.resultType !== 'complete') ||
     !Array.isArray(reply.content) ||
@@ -145,11 +151,43 @@ function observation(reply: Fields, read: boolean): ToolObservation {
     return failure('MCP_INVALID_RESULT', read ? 'none' : 'unknown');
   if (reply.isError) return failure('MCP_TOOL_ERROR', 'none', toolErrorMessage(reply));
   const effect = read ? 'none' : 'applied';
-  const content: { type: 'text'; text: string }[] = [];
+  const parts: ({ type: 'text'; text: string } | { type: 'image'; bytes: Buffer; mediaType: string })[] = [];
+  let remainingImageBytes = maxToolImageBytes;
   for (const part of reply.content) {
-    if (!object(part) || part.type !== 'text' || typeof part.text !== 'string')
+    if (object(part) && part.type === 'text' && typeof part.text === 'string') {
+      parts.push({ type: 'text', text: part.text });
+      continue;
+    }
+    if (!artifacts || !object(part) || part.type !== 'image')
       return failure('MCP_UNSUPPORTED_CONTENT', effect);
-    content.push({ type: 'text', text: part.text });
+    if (typeof part.data !== 'string' || typeof part.mimeType !== 'string')
+      return failure('MCP_INVALID_IMAGE', effect, 'MCP image requires base64 data and a media type.');
+    if (part.data.length > Math.ceil(remainingImageBytes / 3) * 4)
+      return failure('MCP_IMAGE_TOO_LARGE', effect, 'MCP images exceed the 4 MiB result limit.');
+    const bytes = Buffer.from(part.data, 'base64');
+    if (!bytes.length || bytes.toString('base64') !== part.data)
+      return failure('MCP_INVALID_IMAGE', effect, 'MCP image data is not valid base64.');
+    const image = inspectToolImage(bytes);
+    if (image === 'oversized' || bytes.length > remainingImageBytes)
+      return failure('MCP_IMAGE_TOO_LARGE', effect, 'MCP images exceed 4 MiB or 4096 pixels per side.');
+    if (!image || image.mediaType !== part.mimeType.toLowerCase())
+      return failure('MCP_INVALID_IMAGE', effect, 'MCP image must match its PNG, JPEG, or WebP media type.');
+    parts.push({ type: 'image', bytes, mediaType: image.mediaType });
+    remainingImageBytes -= bytes.length;
+  }
+  const content: ContentPart[] = [];
+  for (const part of parts) {
+    if (part.type === 'text') {
+      content.push(part);
+      continue;
+    }
+    if (signal.aborted)
+      return failure('MCP_IMAGE_UNAVAILABLE', effect, 'MCP image processing was cancelled.');
+    try {
+      content.push({ type: 'image', artifact: await artifacts!.put(part.bytes, part.mediaType) });
+    } catch {
+      return failure('MCP_IMAGE_UNAVAILABLE', effect, 'Could not retain the image returned by the MCP tool.');
+    }
   }
   if (!content.length && reply.structuredContent !== undefined)
     content.push({ type: 'text', text: JSON.stringify(reply.structuredContent) });
@@ -168,6 +206,7 @@ async function discover(
   config: McpServerConfig,
   workspaceRoot: string,
   signal?: AbortSignal,
+  artifacts?: Pick<ArtifactStore, 'put'>,
 ) {
   const discoveryTimeoutMs = config.timeoutMs ?? 10000;
   const callTimeoutMs = config.timeoutMs ?? 60000;
@@ -182,8 +221,8 @@ async function discover(
   startup.throwIfAborted();
   const transport =
     config.transport === 'stdio'
-      ? stdioTransport(config.command, config.args ?? [], workspaceRoot, config.env)
-      : httpTransport(config.url, config.headers);
+      ? stdioTransport(config.command, config.args ?? [], workspaceRoot, config.env, artifacts !== undefined)
+      : httpTransport(config.url, config.headers, artifacts !== undefined);
   try {
     const serverInfo = await identify(transport, config.transport, startup, discoveryTimeoutMs);
     const identity = digest({
@@ -270,7 +309,7 @@ async function discover(
                   AbortSignal.any([context.signal, AbortSignal.timeout(callTimeoutMs)]),
                   extra,
                 );
-                return observation(result, read);
+                return observation(result, read, artifacts, context.signal);
               } catch (error) {
                 if (error instanceof McpError && isExplicitRejection(error))
                   return failure(
@@ -314,12 +353,13 @@ export async function openMcpServer(
   config: McpServerConfig,
   workspaceRoot: string,
   signal?: AbortSignal,
+  artifacts?: Pick<ArtifactStore, 'put'>,
 ): Promise<{
   bindings: ToolBinding[];
   close(): Promise<void>;
 }> {
   const lifetime = new AbortController();
-  const initial = await discover(serverId, config, workspaceRoot, signal);
+  const initial = await discover(serverId, config, workspaceRoot, signal, artifacts);
   let live = initial;
   const connections = new Set([initial]);
   let refresh: Promise<void> | undefined;
@@ -332,7 +372,7 @@ export async function openMcpServer(
   }
   async function reconnect() {
     const prior = live;
-    const next = await discover(serverId, config, workspaceRoot, lifetime.signal);
+    const next = await discover(serverId, config, workspaceRoot, lifetime.signal, artifacts);
     if (lifetime.signal.aborted) {
       await next.transport.close();
       return;

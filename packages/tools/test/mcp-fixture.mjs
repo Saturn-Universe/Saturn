@@ -1,7 +1,7 @@
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
-const [era, log] = process.argv.slice(2);
+const [era, log, imagePath] = process.argv.slice(2);
 const modern = era === 'modern';
 const info = { name: 'fixture', version: '1' };
 let initialized = false;
@@ -57,6 +57,7 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
                 { name: 'record', inputSchema: { type: 'object' } },
                 { name: 'wait', inputSchema: { type: 'object' } },
                 { name: 'error', inputSchema: { type: 'object' } },
+                ...(imagePath ? [{ name: 'image', inputSchema: { type: 'object' } }] : []),
               ],
             },
       });
@@ -68,6 +69,22 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
         send({
           id,
           result: { isError: true, content: [{ type: 'text', text: 'instance quota reached' }] },
+        });
+        break;
+      }
+      if (params.name === 'image' && imagePath) {
+        send({
+          id,
+          result: {
+            content: [
+              { type: 'text', text: 'Image attached' },
+              {
+                type: 'image',
+                mimeType: 'image/png',
+                data: params.arguments.invalid ? 'not-base64!' : readFileSync(imagePath, 'base64'),
+              },
+            ],
+          },
         });
         break;
       }
