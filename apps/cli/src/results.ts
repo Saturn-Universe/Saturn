@@ -9,7 +9,10 @@ import type { RenderProgressEvent } from './renderer.js';
 
 export interface CliResult
   extends Partial<RunQueryResult>,
-    Pick<RunProgressPage, 'draft' | 'liveAgents' | 'telemetry' | 'pendingApprovals'>,
+    Pick<
+      RunProgressPage,
+      'completionGuardReason' | 'draft' | 'liveAgents' | 'telemetry' | 'pendingApprovals'
+    >,
     Partial<Pick<TeamQueryResult, 'sessionId' | 'concurrency' | 'members' | 'tasks' | 'inbox' | 'plan'>>,
     Partial<Pick<HostCommandResults['surface.compact'], 'compactionId' | 'replacedCount'>> {
   help?: string;

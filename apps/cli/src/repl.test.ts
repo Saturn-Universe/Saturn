@@ -123,6 +123,7 @@ let model: OrbitalViewModel;
 let submissions: (string | null)[];
 let snapshots: OrbitalViewModel[];
 let selectSatelliteHandler: ((memberId: string) => void | Promise<void>) | undefined;
+let detachHandler: (() => void) | undefined;
 let interruptHandler: (() => void) | undefined;
 let immediateHandler: ((line: string) => void) | undefined;
 let olderHistoryHandler: (() => void) | undefined;
@@ -162,6 +163,7 @@ beforeEach(() => {
   mocks.createTui.mockImplementation((options: OrbitalTuiOptions) => {
     model = { ...options.initialModel, entries: [], scrollOffset: 0, buffer: '', cursor: 0, color: false };
     selectSatelliteHandler = undefined;
+    detachHandler = undefined;
     interruptHandler = undefined;
     immediateHandler = undefined;
     olderHistoryHandler = undefined;
@@ -184,7 +186,9 @@ beforeEach(() => {
       resetTimelines() {},
       clearEntries() {},
       showHistoryPreview,
-      onDetach() {},
+      onDetach(handler: () => void) {
+        detachHandler = handler;
+      },
       onImmediateSubmission(handler: (line: string) => void) {
         immediateHandler = handler;
       },
@@ -901,6 +905,55 @@ it('can read history in a session created by the first submission', async () => 
     .map(([, command]) => command)
     .filter(({ type }) => type === 'session.history');
   expect(pages).toEqual([expect.objectContaining({ sessionId: 'session' })]);
+});
+
+it('shows and clears the Mode completion guard reason while following a Run', async () => {
+  const render = () => renderOrbitalFrame(model, 80, 16).lines.join('\n');
+  mocks.attach.mockImplementationOnce(async (_root, _args, output) => {
+    const result = { runId: 'run-1', cursor: '1', status: 'running', events: [] } as const;
+    output({
+      ok: true,
+      type: 'progress',
+      result: { ...result, completionGuardReason: 'Waiting for\nexternal review' },
+    });
+    expect(render()).toContain('等待完成条件 · Waiting for external review');
+    output({ ok: true, type: 'progress', result });
+    expect(render()).not.toContain('等待完成条件');
+    return { cursor: '1', status: 'completed' };
+  });
+
+  await startRepl({ workdir: process.cwd() });
+});
+
+it('shows a blocked Worker request in the coordinator timeline', async () => {
+  mocks.attach.mockImplementationOnce(async (_root, _args, output) => {
+    output({
+      ok: true,
+      type: 'progress',
+      result: {
+        runId: 'run-1',
+        cursor: '1',
+        status: 'running',
+        events: [
+          {
+            type: 'turn.interrupted',
+            position: '1',
+            memberId: 'worker-a',
+            reason: 'limit',
+            limit: { resource: 'tokens', used: 0, max: 16000, required: 16385, scope: 'worker' },
+          },
+        ],
+      },
+    });
+    return { cursor: '1', status: 'completed' };
+  });
+
+  await startRepl({ workdir: process.cwd() });
+
+  expect(setEntry).toHaveBeenCalledWith(
+    expect.objectContaining({ text: expect.stringContaining('模型请求未发送') }),
+    'event:run-1:1',
+  );
 });
 
 it.each(['progress poll', 'legacy approval lookup'])(
@@ -2251,6 +2304,121 @@ it('auto-follows an active running Run when restoring a main session via --sessi
   submissions = ['/usage', null];
   await startRepl({ workdir: process.cwd(), sessionId: 'main-live' });
   expect(mocks.attach).toHaveBeenCalledTimes(1);
+});
+
+const pendingOperatorRequest = {
+  approvalId: 'operator-request-1',
+  toolCallId: 'operator-call-1',
+  turnId: 'operator-turn-1',
+  toolName: 'ask_operator',
+  memberId: 'main',
+  expiresAt: '2099-01-01T00:00:00.000Z',
+  reason: 'Await input',
+  resources: [],
+  operator: { kind: 'choice', prompt: 'Which fruit?', options: [{ id: 'pear', label: 'Pear' }] },
+} as const;
+
+it('restores the operator request and response instructions when reopening a paused main session', async () => {
+  mocks.send.mockImplementation(async (_root, command) => {
+    if (command.type === 'session.query')
+      return {
+        id: command.sessionId,
+        latestRun: { id: 'paused-run', status: 'paused', pauseReason: 'approval' },
+      };
+    if (command.type === 'session.history') return { through: '0', messages: [] };
+    if (command.type === 'run.progress')
+      return { status: 'paused', pauseReason: 'approval', pendingApprovals: [pendingOperatorRequest] };
+    return {};
+  });
+  submissions = ['/usage', null];
+  mocks.slash.mockImplementationOnce(async (_line, _state, hooks) => {
+    await hooks.ensureConnected();
+    await vi.waitFor(() => expect(model.pauseReason).toBe('operator'));
+    expect(model.operatorRequests).toEqual([
+      expect.objectContaining({ text: expect.stringContaining('Which fruit?\n  pear  Pear') }),
+    ]);
+    expect(model.operatorRequests?.[0]?.text).toContain('/respond operator-request-1 choice <option>');
+    return 'continue';
+  });
+
+  await startRepl({ workdir: process.cwd(), sessionId: 'saved-paused' });
+  expect(mocks.attach).not.toHaveBeenCalled();
+  expect(approval).not.toHaveBeenCalled();
+});
+
+it('keeps the original observer across a pause while an immediate operator response is in flight', async () => {
+  const original = await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
+  mocks.slash.mockImplementationOnce(original.handleSlashCommand);
+  const originalSend = mocks.send.getMockImplementation()!;
+  let releaseResponse!: () => void;
+  const responsePending = new Promise<void>((resolve) => (releaseResponse = resolve));
+  mocks.send.mockImplementation(async (...args) => {
+    if (args[1].type === 'operator.respond') {
+      await responsePending;
+      return {
+        runId: 'run-1',
+        requestId: pendingOperatorRequest.approvalId,
+        outcome: 'resolved',
+        cursor: '2',
+      };
+    }
+    return originalSend(...args);
+  });
+  mocks.attach
+    .mockImplementationOnce(async (_root, _args, output) => {
+      output({
+        ok: true,
+        type: 'progress',
+        result: { cursor: '1', pendingApprovals: [pendingOperatorRequest] },
+      });
+      expect(model.operatorRequests?.[0]?.text).toContain('operator-request-1');
+      immediateHandler!('/respond operator-request-1 choice pear');
+      setImmediate(releaseResponse);
+      return { cursor: '1', status: 'paused', pauseReason: 'approval' };
+    })
+    .mockImplementationOnce(async (_root, args, output) => {
+      expect(args.values.after).toBe('1');
+      expect(model.operatorRequests).toEqual([]);
+      output({ ok: true, type: 'progress', result: { cursor: '3', pendingApprovals: [] } });
+      return { cursor: '3', status: 'completed' };
+    });
+
+  await startRepl({ workdir: process.cwd() });
+  expect(mocks.attach).toHaveBeenCalledTimes(2);
+  expect(mocks.send.mock.calls.map(([, command]) => command)).toContainEqual({
+    type: 'operator.respond',
+    runId: 'run-1',
+    requestId: 'operator-request-1',
+    response: { kind: 'choice', optionId: 'pear' },
+  });
+  expect(appendEntry).toHaveBeenCalledWith('system', 'Operator response sent · operator-request-1');
+});
+
+it('shows detaching immediately and returns to input before background status refresh completes', async () => {
+  const originalSend = mocks.send.getMockImplementation()!;
+  let refreshOutstanding = false;
+  mocks.send.mockImplementation(async (...args) => {
+    if (args[1].type === 'session.query' && model.statusHint === undefined && model.activeRun === false) {
+      refreshOutstanding = true;
+      await new Promise<void>((resolve) =>
+        args[2]?.signal?.addEventListener('abort', () => resolve(), { once: true }),
+      );
+    }
+    return originalSend(...args);
+  });
+  mocks.attach.mockImplementationOnce(async (_root, _args, _output, signal: AbortSignal) => {
+    detachHandler!();
+    expect(model.detaching).toBe(true);
+    expect(signal.aborted).toBe(true);
+    return { cursor: '1', detached: true };
+  });
+
+  await startRepl({ workdir: process.cwd() });
+  expect(refreshOutstanding).toBe(true);
+  expect(setEntry).toHaveBeenCalledWith(
+    expect.objectContaining({ text: expect.stringContaining('[已分离]') }),
+  );
+  expect(model.detaching).toBe(false);
 });
 
 it('discards a status response from the previous Host after reloading the connection', async () => {
