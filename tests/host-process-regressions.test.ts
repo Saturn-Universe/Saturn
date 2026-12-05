@@ -589,6 +589,28 @@ describe('Host restart and recovery', () => {
     }
   }, 30000);
 
+  it('admits one concurrent submission and reports its Run ID to the other client', async () => {
+    const f = await harness(() => ({ response: nativeResponse([callItem('counter', '{"delta":1}')]) }));
+    try {
+      const submissions = await Promise.allSettled([f.submit(), f.submit()]);
+      const admitted = submissions.flatMap((submission) =>
+        submission.status === 'fulfilled' ? [submission.value.result.runId] : [],
+      );
+      expect(admitted).toHaveLength(1);
+      expect(submissions).toContainEqual({
+        status: 'rejected',
+        reason: expect.objectContaining({
+          code: 'SESSION_BUSY',
+          commandDetail: { kind: 'session_busy', activeRunId: admitted[0] },
+        }),
+      });
+      const session = await ipc(f.root, { type: 'session.query', sessionId: f.sessionId });
+      expect(session.result).toMatchObject({ runCount: 1, latestRun: { id: admitted[0] } });
+    } finally {
+      await f.close();
+    }
+  }, 30000);
+
   it('identifies the unknown call blocking a new turn after cancelling and restarting the Host', async () => {
     const f = await harness(
       (_body, index) => ({

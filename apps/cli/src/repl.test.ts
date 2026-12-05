@@ -133,6 +133,7 @@ const promptSecret = vi.fn();
 const enterTui = vi.fn();
 const leaveTui = vi.fn();
 const appendEntry = vi.fn();
+const restoreInput = vi.fn(() => true);
 const setEntry = vi.fn();
 const setBackgroundEntry = vi.fn();
 const prependHistory = vi.fn();
@@ -172,6 +173,7 @@ beforeEach(() => {
       leave: leaveTui,
       renderNow() {},
       appendEntry,
+      restoreInput,
       setEntry,
       rekeyEntry,
       removeEntry() {},
@@ -2304,6 +2306,37 @@ it('auto-follows an active running Run when restoring a main session via --sessi
   submissions = ['/usage', null];
   await startRepl({ workdir: process.cwd(), sessionId: 'main-live' });
   expect(mocks.attach).toHaveBeenCalledTimes(1);
+});
+
+it('reattaches to the same Run and restores input after a paused Run resumes in another client', async () => {
+  const originalSend = mocks.send.getMockImplementation()!;
+  let resumed = false;
+  mocks.send.mockImplementation(async (...args) => {
+    if (args[1].type === 'run.submit' && resumed)
+      throw new CliError('SESSION_BUSY', undefined, true, { kind: 'session_busy', activeRunId: 'run-1' });
+    return originalSend(...args);
+  });
+  mocks.attach
+    .mockResolvedValueOnce({ cursor: '5', status: 'paused', pauseReason: 'approval' })
+    .mockImplementationOnce(async (_root, args) => {
+      expect(args).toMatchObject({ runId: 'run-1', values: { after: '5' } });
+      expect(restoreInput).toHaveBeenCalledExactlyOnceWith('updated connection');
+      expect(model.activeRun).toBe(true);
+      return { cursor: '6', status: 'completed' };
+    });
+  mocks.slash.mockImplementationOnce(async () => {
+    resumed = true;
+    return 'continue';
+  });
+  submissions = ['task', '/usage', 'updated connection', null];
+
+  await startRepl({ workdir: process.cwd() });
+
+  expect(mocks.attach).toHaveBeenCalledTimes(2);
+  expect(mocks.send.mock.calls.map(([, command]) => command.type)).not.toContain('run.steer');
+  expect(mocks.send.mock.calls.map(([, command]) => command.type)).not.toContain('run.resume');
+  expect(appendEntry).toHaveBeenCalledWith('system', expect.stringContaining('Ctrl+Enter'));
+  expect(appendEntry).not.toHaveBeenCalledWith('error', expect.anything());
 });
 
 const pendingOperatorRequest = {
