@@ -31,7 +31,12 @@ const call = (name: string, args: object, id: string) => ({
 
 async function setup(
   handler: Parameters<typeof modelFixture>[0],
-  options: { workspaceTools?: boolean; modelLimit?: number; toolSetVersion?: string } = {},
+  options: {
+    workspaceTools?: boolean;
+    modelLimit?: number;
+    toolSetVersion?: string;
+    teamMaxConcurrency?: number;
+  } = {},
 ) {
   const fixture = await modelFixture(handler);
   const root = await mkdtemp(path.resolve('.tmp/m7-cli-'));
@@ -50,6 +55,9 @@ async function setup(
           max_model_attempts: options.modelLimit ?? 12,
           ...(options.toolSetVersion ? { tool_set_version: options.toolSetVersion } : {}),
         },
+        ...(options.teamMaxConcurrency !== undefined
+          ? { modes: { 'default@1': { team: { max_concurrency: options.teamMaxConcurrency } } } }
+          : {}),
         profiles: {
           fixture: {
             provider_id: 'fixture',
@@ -647,7 +655,7 @@ it.skipIf(!process.env.SATURN_TEAM_SWITCH_BENCH)(
           ]),
         };
       },
-      { workspaceTools: true, modelLimit: 300 },
+      { workspaceTools: true, modelLimit: 300, teamMaxConcurrency: ids.length },
     );
     const saved = new Map<object, Map<string, PropertyDescriptor | undefined>>();
     function setProp(obj: object, key: string, value: unknown) {
@@ -666,7 +674,6 @@ it.skipIf(!process.env.SATURN_TEAM_SWITCH_BENCH)(
           start: number;
           request: number;
           response: number;
-          applied: number;
           first: number;
           fresh: number;
         }
@@ -676,9 +683,9 @@ it.skipIf(!process.env.SATURN_TEAM_SWITCH_BENCH)(
       id: string;
       first: number;
       fresh: number;
-      queue: number;
-      ipc: number;
-      paint: number;
+      queue: number | null;
+      ipc: number | null;
+      paint: number | null;
       markdownMs: number;
       markdownCalls: number;
     }[] = [];
@@ -745,19 +752,7 @@ it.skipIf(!process.env.SATURN_TEAM_SWITCH_BENCH)(
       vi.spyOn(tui, 'createOrbitalTui').mockImplementation((options) => {
         const view = create(options);
         leave = () => view.leave();
-        return {
-          ...view,
-          prependHistory(entries) {
-            if (current) {
-              const marker = entries.flatMap((e) => e.text.match(/PAGE_w\d\d_\d+\b/)?.[0] ?? []).at(-1);
-              if (marker?.startsWith('PAGE_' + current.id + '_')) {
-                current.expected = marker + ' ';
-                current.applied = performance.now();
-              }
-            }
-            view.prependHistory(entries);
-          },
-        };
+        return view;
       });
       setProp(process.stdin, 'isTTY', true);
       setProp(process.stdin, 'setRawMode', () => {});
@@ -770,7 +765,7 @@ it.skipIf(!process.env.SATURN_TEAM_SWITCH_BENCH)(
         frame = s;
         if (current && s.includes('PAGE_' + current.id + '_')) {
           current.first ||= performance.now();
-          if (current.applied && s.includes(current.expected)) current.fresh ||= performance.now();
+          if (s.includes(current.expected)) current.fresh ||= performance.now();
         }
         return true;
       });
@@ -793,11 +788,10 @@ it.skipIf(!process.env.SATURN_TEAM_SWITCH_BENCH)(
           const s = {
             id,
             agent: routes.get(id)!,
-            expected: '',
+            expected: `PAGE_${id}_${warmup + pass} `,
             start: performance.now(),
             request: 0,
             response: 0,
-            applied: 0,
             first: 0,
             fresh: 0,
           };
@@ -805,16 +799,17 @@ it.skipIf(!process.env.SATURN_TEAM_SWITCH_BENCH)(
           markdownCalls = 0;
           current = s;
           process.stdin.emit('data', `\x1b[<0;120;${row}M\x1b[<0;120;${row}m`);
-          await until(() => s.fresh > 0, 'render ' + id, 10000);
-          expect(s.response).toBeGreaterThan(s.start);
+          await until(() => s.fresh > 0 && (pass > 0 || s.response > 0), 'render ' + id, 10000);
+          if (!pass) expect(s.response).toBeGreaterThan(s.start);
+          else expect(s.request).toBe(0);
           samples.push({
             pass,
             id,
             first: s.first - s.start,
             fresh: s.fresh - s.start,
-            queue: s.request - s.start,
-            ipc: s.response - s.request,
-            paint: s.fresh - s.response,
+            queue: s.request ? s.request - s.start : null,
+            ipc: s.response ? s.response - s.request : null,
+            paint: s.response ? Math.max(s.fresh - s.response, 0) : null,
             markdownMs,
             markdownCalls,
           });

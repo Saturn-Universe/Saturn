@@ -56,6 +56,7 @@ import type {
   OrbitalEntry,
   OrbitalEntryKind,
   OrbitalSatellite,
+  OrbitalTimeline,
   OrbitalTui,
   ThinkingPhase,
 } from './tui.js';
@@ -749,8 +750,6 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   let liveParentSessionId: string | undefined;
   let liveStatus: string | undefined;
   let liveAgents: CliResult['liveAgents'];
-  // Keep only a small tail of the first history page for recently viewed sessions.
-  const recentPages = new Map<string, readonly (OrbitalEntry & { readonly key: string })[]>();
   let interruptingRun: string | undefined;
   let observedResumeState: { runId: string; state: 'paused' | 'checkpoint' | 'finished' } | undefined;
 
@@ -839,13 +838,33 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   let viewGeneration = 0;
   let restoredSessionId: string | undefined;
   let restoringSummary: ReturnType<typeof refreshSummary> | undefined;
-  let history:
-    | {
-        sessionId: string;
-        agentSessionId: string | undefined;
-        loader: ReturnType<typeof createSessionHistoryLoader>;
-      }
-    | undefined;
+  interface ViewHistory {
+    readonly loader: ReturnType<typeof createSessionHistoryLoader>;
+    firstLoad?: Promise<void>;
+  }
+  const viewHistory = new Map<string, ViewHistory>();
+  const viewedMembers = new Map<string, { member: ReplState['member']; runId?: string | undefined }>();
+  let history: ViewHistory | undefined;
+  let timelineRoot: string | undefined;
+  const currentViewKey = () => state.member?.agentSessionId ?? 'main';
+
+  function selectTimeline(targetId: string, runId = state.lastRunId) {
+    const root = state.member?.parentSessionId ?? targetId;
+    if (timelineRoot && timelineRoot !== root) {
+      for (const { loader } of viewHistory.values()) loader.close();
+      viewHistory.clear();
+      viewedMembers.clear();
+      tui.resetTimelines();
+    }
+    timelineRoot = root;
+    const key = currentViewKey();
+    viewedMembers.set(key, { member: state.member, runId });
+    tui.selectTimeline(key);
+    const nextHistory = viewHistory.get(key);
+    if (history !== nextHistory) history?.loader.pause();
+    history = nextHistory;
+    if (!navigationPausesHistory) history?.loader.resume();
+  }
   let lastSummaryRefresh = 0;
   let lastHostStatusRefresh = 0;
   let hostStatusRefreshInFlight: ReturnType<typeof connection.refreshStatus> | undefined;
@@ -901,7 +920,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       return;
     if (info.member) state.member = info.member;
     applyReplSessionMode(state, info.modeRef);
-    if (history) bindHistory(targetId);
+    selectTimeline(targetId, info.latestRun?.id);
     if ((info.runCount ?? 0) > 0 || info.latestRun?.id) state.hasRunHistory = true;
     sessionSummary = { ...info, id: targetId };
     todos = [...(info.todos ?? [])];
@@ -960,6 +979,18 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       if (unified) {
         return { kind: unified.block ?? 'tool', ...unified };
       }
+      if (message.toolName && message.toolStatus === 'success') {
+        const event: RenderProgressEvent = {
+          type: 'tool.call.settled',
+          position: message.position,
+          ...(memberId ? { memberId } : {}),
+          ...(message.toolCallId ? { toolCallId: message.toolCallId } : {}),
+          toolName: message.toolName,
+          toolStatus: message.toolStatus,
+        };
+        const entry = renderConversationEvent(event);
+        if (entry) return { kind: eventEntryKind(event), ...entry, detail };
+      }
       return {
         kind: 'tool',
         text: fullText ?? message.text,
@@ -976,16 +1007,14 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   }
 
   function bindHistory(targetId: string) {
+    selectTimeline(targetId);
+    if (history) return history;
     const { member } = state;
     const sessionId = member?.parentSessionId ?? targetId;
     const agentSessionId = member?.agentSessionId;
-    if (history?.sessionId === sessionId && history.agentSessionId === agentSessionId) return history.loader;
-    history?.loader.close();
     const route = agentSessionId === undefined ? { sessionId } : { sessionId, agentSessionId };
-    const cached = recentPages.get(targetId);
     const agent = member && liveAgents?.[member.id];
-    if (cached?.length) tui.showHistoryPreview(cached);
-    else if (agent?.agentSessionId && agent.agentSessionId === agentSessionId) {
+    if (agent?.agentSessionId && agent.agentSessionId === agentSessionId) {
       if (agent.reasoningSummary && (agent.phase === 'thinking' || agent.phase === 'streaming')) {
         tui.showHistoryPreview([
           { kind: 'thinking', text: agent.reasoningSummary, streaming: agent.phase === 'thinking' },
@@ -994,44 +1023,21 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         tui.showHistoryPreview([{ kind: 'tool', text: agent.currentTool }]);
       }
     }
-    let firstPage = true;
     const loader = createSessionHistoryLoader(
       state.workdir,
       route,
       {
-        onPage: (messages) => {
-          const entries = messages.map((message) => {
-            const key = historyEntryKey(message);
-            const entry = formatHistoryEntry(message, member?.id);
-            // The TUI caches Markdown layouts by entry identity. Tools have additional mutable fields.
-            if (firstPage && message.role !== 'tool') {
-              const previous = cached?.find((item) => item.key === key);
-              if (previous && previous.kind === entry.kind && previous.text === entry.text) return previous;
-            }
-            return { ...entry, key };
-          });
-          if (firstPage) {
-            firstPage = false;
-            recentPages.delete(targetId);
-            if (entries.length) {
-              if (recentPages.size >= 16) recentPages.delete(recentPages.keys().next().value!);
-              recentPages.set(
-                targetId,
-                entries
-                  .slice(-8)
-                  .map((entry) =>
-                    entry.text.length + (entry.detail?.length ?? 0) + (entry.header?.length ?? 0) <= 6144
-                      ? entry
-                      : { kind: entry.kind, key: entry.key, text: entry.text.slice(0, 2048) },
-                  ),
-              );
-            }
-          }
-          tui.prependHistory(entries);
-        },
+        onPage: (messages) =>
+          tui.prependHistory(
+            messages.map((message) => ({
+              ...formatHistoryEntry(message, member?.id),
+              key: historyEntryKey(message),
+            })),
+          ),
         onMessage: (message, text) =>
           tui.setEntry(formatHistoryEntry(message, member?.id, text), historyEntryKey(message)),
         onError: (error) => {
+          delete selectedHistory.firstLoad;
           tui.showHistoryPreview([]);
           tui.appendEntry('error', `历史加载失败 · ${formatCliError(error)}`);
         },
@@ -1039,8 +1045,10 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       navigationPausesHistory ? 8 : MAX_SESSION_HISTORY_PAGE_SIZE,
     );
     if (navigationPausesHistory) loader.pause();
-    history = { sessionId, agentSessionId, loader };
-    return loader;
+    const selectedHistory: ViewHistory = { loader };
+    history = selectedHistory;
+    viewHistory.set(currentViewKey(), history);
+    return history;
   }
 
   function restoreSession() {
@@ -1054,7 +1062,9 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       const info = await restoringSummary;
       if (signal.aborted || exiting || state.sessionId !== targetId) return;
       const hadFollowingRun = Boolean(followingRun);
-      await bindHistory(targetId).load();
+      const selectedHistory = bindHistory(targetId);
+      selectedHistory.firstLoad ??= selectedHistory.loader.load();
+      await selectedHistory.firstLoad;
       if (signal.aborted || exiting) return;
       // Live membership identifies the route; only the Host summary carries a storage cursor.
       if (hadFollowingRun && info?.member && !info.cursor) void refreshSummary();
@@ -1197,6 +1207,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   ): Promise<void> {
     if (followingRun) throw new Error('当前正在跟随一个任务');
     followingRun = runId;
+    if (!viewedMembers.has('main')) viewedMembers.set('main', { member: undefined });
+    viewedMembers.set(currentViewKey(), { member: state.member, runId });
     liveParentSessionId =
       submittedSessionId ??
       (sessionSummary?.latestRun?.id === runId
@@ -1209,16 +1221,17 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     let searchActive = false;
     let searchRollouts = 0;
     let searchMaxRollouts = 0;
-    const currentViewKey = () => state.member?.agentSessionId ?? 'main';
     let activeViewKey = currentViewKey();
-    let activeDraft: { requestId: string; revision: number; memberKey: string } | undefined;
-    let liveThinking: { requestId: string; text: string; streaming: boolean; memberKey: string } | undefined;
+    let activeDraft: { requestId: string; revision: number } | undefined;
+    const liveThinking = new Map<string, { requestId: string; text: string; streaming: boolean }>();
     let renderedViewGeneration = viewGeneration;
     let pauseReason: string | undefined;
     let terminalStatus: TerminalRunStatus | undefined;
     let resumableCheckpoint =
       observedResumeState?.runId === runId && observedResumeState.state === 'checkpoint';
     const toolEntries = new Map<string, OrbitalEntry>();
+    const timelineFor = (key: string): OrbitalTimeline =>
+      key === currentViewKey() ? tui : tui.timelineFor(key);
     const approvals = createApprovalQueue(
       state.workdir,
       (pending, signal) => tui.promptApproval(pending, signal),
@@ -1257,26 +1270,95 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     }
 
     function clearDraft() {
-      if (activeDraft && activeDraft.memberKey === currentViewKey()) {
-        tui.removeEntry(`assistant:${activeDraft.requestId}`);
-      }
+      if (activeDraft) timelineFor('main').removeEntry(`assistant:${activeDraft.requestId}`);
       activeDraft = undefined;
     }
 
-    function finalizeThinking(requestId?: string) {
-      if (!liveThinking) return;
-      if (liveThinking.memberKey !== currentViewKey()) {
-        liveThinking = undefined;
+    function finalizeThinking(key: string, requestId?: string) {
+      const thinking = liveThinking.get(key);
+      if (!thinking?.streaming || (requestId && thinking.requestId !== requestId)) return;
+      liveThinking.set(key, { ...thinking, streaming: false });
+      timelineFor(key).setEntry(
+        { kind: 'thinking', text: thinking.text, streaming: false },
+        `thinking:${thinking.requestId}`,
+        `assistant:${thinking.requestId}`,
+      );
+    }
+
+    function renderProgressForView(
+      viewKey: string,
+      memberView: ReplState['member'],
+      event: RenderProgressEvent,
+    ) {
+      const timeline = timelineFor(viewKey);
+      if (event.type === 'message.assistant.added' || event.type === 'tool.call.requested') {
+        finalizeThinking(viewKey, event.type === 'message.assistant.added' ? event.requestId : undefined);
+      }
+      if (event.requestId && (event.type === 'model.responded' || event.type === 'model.failed')) {
+        const summary = event.type === 'model.responded' ? event.text : event.reasoningSummary;
+        if (summary?.trim()) {
+          timeline.setEntry(
+            { kind: 'thinking', text: summary, streaming: false },
+            `thinking:${event.requestId}`,
+            `assistant:${event.requestId}`,
+          );
+        } else if (event.error?.code === 'steered') {
+          timeline.removeEntry(`thinking:${event.requestId}`);
+        } else {
+          finalizeThinking(viewKey, event.requestId);
+        }
+        if (liveThinking.get(viewKey)?.requestId === event.requestId) liveThinking.delete(viewKey);
+        if (event.type === 'model.responded' && summary?.trim()) return;
+      }
+      if (event.type === 'message.user.added') {
+        if (!event.messageId) return;
+        const key = messageEntryKey(event.messageId);
+        if (memberView || event.steering) {
+          if (event.text)
+            timeline.setEntry({ kind: 'user', text: renderUserText(event.text, event.steering) }, key);
+        } else if (pendingInputKey && (!event.memberId || event.memberId === 'main')) {
+          timeline.rekeyEntry(pendingInputKey, key);
+          pendingInputKey = undefined;
+        }
         return;
       }
-      if (!liveThinking.streaming) return;
-      if (requestId && liveThinking.requestId !== requestId) return;
-      liveThinking = { ...liveThinking, streaming: false };
-      tui.setEntry(
-        { kind: 'thinking', text: liveThinking.text, streaming: false },
-        `thinking:${liveThinking.requestId}`,
-        `assistant:${liveThinking.requestId}`,
-      );
+      const isMemberReply = memberView && event.type === 'message.assistant.added';
+      const entry: ConversationEntry | undefined = isMemberReply
+        ? event.text
+          ? { text: renderAssistantText(event.text) }
+          : undefined
+        : renderConversationEvent(event);
+      const messageKey = event.messageId
+        ? messageEntryKey(event.messageId)
+        : event.type === 'message.assistant.added' && event.requestId
+          ? `assistant:${event.requestId}`
+          : undefined;
+      if (!memberView && activeDraft && event.requestId === activeDraft.requestId) {
+        if (event.type === 'model.failed' || (messageKey && (!entry || event.messageId))) clearDraft();
+        else if (messageKey) activeDraft = undefined;
+      }
+      if (entry) {
+        const next = {
+          kind: entry.block ?? (isMemberReply ? ('assistant' as const) : eventEntryKind(event)),
+          ...entry,
+        };
+        if (event.toolCallId && event.type.startsWith('tool.call.')) {
+          const groupedKey = viewKey + ':' + event.toolCallId;
+          const previous = toolEntries.get(groupedKey);
+          const detailParts = [previous?.detail, next.detail].filter(
+            (part, idx, arr): part is string => Boolean(part) && arr.indexOf(part) === idx,
+          );
+          const grouped: OrbitalEntry = {
+            ...next,
+            text: event.type === 'tool.call.settled' ? next.text : next.text || previous?.text || '',
+            ...(detailParts.length ? { detail: detailParts.join('\n') } : {}),
+          };
+          toolEntries.set(groupedKey, grouped);
+          timeline.setEntry(grouped, `tool:${runId}:${event.toolCallId}`);
+        } else {
+          timeline.setEntry(next, messageKey ?? `event:${runId}:${event.position}`);
+        }
+      }
     }
 
     const upsertSatellite = (next: OrbitalSatellite) => {
@@ -1333,12 +1415,6 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
           if (viewChanged) {
             renderedViewGeneration = viewGeneration;
             activeViewKey = viewKey;
-            activeDraft = undefined;
-            liveThinking = undefined;
-            toolEntries.clear();
-            searchActive = false;
-            searchRollouts = 0;
-            searchMaxRollouts = 0;
             currentThinking = {
               label: 'Saturn Orbiting',
               startedAt: Date.now(),
@@ -1346,6 +1422,17 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
             };
           }
           const events = page.events ?? [];
+          const runViews = [...viewedMembers].filter(
+            ([key, view]) => !view.member || view.runId === runId || key === viewKey,
+          );
+          const workerBySession = new Map<string, string>();
+          for (const [key, { member }] of runViews) {
+            if (member) workerBySession.set(key, member.id);
+          }
+          for (const [memberId, agent] of Object.entries(page.liveAgents ?? {})) {
+            if (memberId !== 'main' && memberId !== 'planner' && agent.agentSessionId)
+              workerBySession.set(agent.agentSessionId, memberId);
+          }
           let telemetryDirty = viewChanged;
           let reportedError = false;
 
@@ -1528,7 +1615,6 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
               telemetryDirty = true;
             }
 
-            const memberView = state.member;
             if (
               event.type === 'message.user.added' &&
               event.steering &&
@@ -1550,73 +1636,10 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
                 telemetryDirty = true;
               }
             }
-            if (!showTeamEvent(event, memberView)) continue;
-            if (event.type === 'message.assistant.added' || event.type === 'tool.call.requested') {
-              finalizeThinking(event.type === 'message.assistant.added' ? event.requestId : undefined);
-            }
-            if (event.requestId && (event.type === 'model.responded' || event.type === 'model.failed')) {
-              const summary = event.type === 'model.responded' ? event.text : event.reasoningSummary;
-              if (summary?.trim()) {
-                tui.setEntry(
-                  { kind: 'thinking', text: summary, streaming: false },
-                  `thinking:${event.requestId}`,
-                  `assistant:${event.requestId}`,
-                );
-              } else if (event.error?.code === 'steered') {
-                tui.removeEntry(`thinking:${event.requestId}`);
-              } else {
-                finalizeThinking(event.requestId);
-              }
-              if (liveThinking?.requestId === event.requestId) liveThinking = undefined;
-              if (event.type === 'model.responded' && summary?.trim()) continue;
-            }
-            if (event.type === 'message.user.added') {
-              if (!event.messageId) continue;
-              const key = messageEntryKey(event.messageId);
-              if (memberView || event.steering) {
-                if (event.text)
-                  tui.setEntry({ kind: 'user', text: renderUserText(event.text, event.steering) }, key);
-              } else if (pendingInputKey && (!event.memberId || event.memberId === 'main')) {
-                tui.rekeyEntry(pendingInputKey, key);
-                pendingInputKey = undefined;
-              }
-              continue;
-            }
-            const isMemberReply = memberView && event.type === 'message.assistant.added';
-            const entry: ConversationEntry | undefined = isMemberReply
-              ? event.text
-                ? { text: renderAssistantText(event.text) }
-                : undefined
-              : renderConversationEvent(event);
-            const messageKey = event.messageId
-              ? messageEntryKey(event.messageId)
-              : event.type === 'message.assistant.added' && event.requestId
-                ? `assistant:${event.requestId}`
-                : undefined;
-            if (activeDraft && event.requestId === activeDraft.requestId) {
-              if (event.type === 'model.failed' || (messageKey && (!entry || event.messageId))) clearDraft();
-              else if (messageKey) activeDraft = undefined;
-            }
-            if (entry) {
-              const next = {
-                kind: entry.block ?? (isMemberReply ? ('assistant' as const) : eventEntryKind(event)),
-                ...entry,
-              };
-              if (event.toolCallId && event.type.startsWith('tool.call.')) {
-                const previous = toolEntries.get(event.toolCallId);
-                const detailParts = [previous?.detail, next.detail].filter(
-                  (part, idx, arr): part is string => Boolean(part) && arr.indexOf(part) === idx,
-                );
-                const grouped: OrbitalEntry = {
-                  ...next,
-                  text: event.type === 'tool.call.settled' ? next.text : next.text || previous?.text || '',
-                  ...(detailParts.length ? { detail: detailParts.join('\n') } : {}),
-                };
-                toolEntries.set(event.toolCallId, grouped);
-                tui.setEntry(grouped, `tool:${runId}:${event.toolCallId}`);
-              } else {
-                tui.setEntry(next, messageKey ?? `event:${runId}:${event.position}`);
-              }
+            const knownMember = event.agentSessionId && workerBySession.get(event.agentSessionId);
+            const routedEvent = !event.memberId && knownMember ? { ...event, memberId: knownMember } : event;
+            for (const [key, { member }] of runViews) {
+              if (showTeamEvent(routedEvent, member)) renderProgressForView(key, member, routedEvent);
             }
           }
           for (const { memberId } of page.pendingApprovals ?? []) {
@@ -1654,51 +1677,44 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
             void refreshHostStatus(modelRead.signal);
           }
 
-          const draft = state.member ? undefined : page.draft;
-          const rawLiveAgent = page.liveAgents?.[state.member?.id ?? 'main'];
-          const liveAgent =
-            state.member &&
-            rawLiveAgent?.agentSessionId &&
-            rawLiveAgent.agentSessionId !== state.member.agentSessionId
-              ? undefined
-              : rawLiveAgent;
-          const assistantStarted = Boolean(
-            draft && liveAgent?.requestId && draft.requestId === liveAgent.requestId && draft.text.length > 0,
-          );
-          if (
-            !page.hasMore &&
-            liveAgent?.requestId &&
-            liveAgent.reasoningSummary?.trim() &&
-            (liveAgent.phase === 'thinking' || liveAgent.phase === 'streaming')
-          ) {
-            if (liveThinking && liveThinking.requestId !== liveAgent.requestId) {
-              finalizeThinking();
-            }
-            const { requestId, reasoningSummary } = liveAgent;
-            const isStreaming = liveAgent.phase === 'thinking' && !assistantStarted;
+          const draft = page.draft;
+          for (const [key, { member }] of runViews) {
+            const agent = page.liveAgents?.[member?.id ?? 'main'];
+            const liveAgent =
+              member && agent?.agentSessionId && agent.agentSessionId !== member.agentSessionId
+                ? undefined
+                : agent;
+            const assistantStarted = Boolean(
+              !member && draft && draft.requestId === liveAgent?.requestId && draft.text.length > 0,
+            );
+            const thinking = liveThinking.get(key);
             if (
-              liveThinking?.memberKey !== viewKey ||
-              liveThinking?.requestId !== requestId ||
-              liveThinking.text !== reasoningSummary ||
-              liveThinking.streaming !== isStreaming
+              !page.hasMore &&
+              liveAgent?.requestId &&
+              liveAgent.reasoningSummary?.trim() &&
+              (liveAgent.phase === 'thinking' || liveAgent.phase === 'streaming')
             ) {
-              liveThinking = {
-                requestId,
-                text: reasoningSummary,
-                streaming: isStreaming,
-                memberKey: viewKey,
-              };
-              tui.setEntry(
-                { kind: 'thinking', text: reasoningSummary, streaming: isStreaming },
-                `thinking:${requestId}`,
-                `assistant:${requestId}`,
-              );
+              const { requestId, reasoningSummary } = liveAgent;
+              if (thinking?.requestId !== requestId) finalizeThinking(key);
+              const streaming = liveAgent.phase === 'thinking' && !assistantStarted;
+              if (
+                thinking?.requestId !== requestId ||
+                thinking.text !== reasoningSummary ||
+                thinking.streaming !== streaming
+              ) {
+                liveThinking.set(key, { requestId, text: reasoningSummary, streaming });
+                timelineFor(key).setEntry(
+                  { kind: 'thinking', text: reasoningSummary, streaming },
+                  'thinking:' + requestId,
+                  'assistant:' + requestId,
+                );
+              }
+            } else if (
+              thinking?.streaming &&
+              (!liveAgent || liveAgent.phase !== 'thinking' || assistantStarted)
+            ) {
+              finalizeThinking(key);
             }
-          } else if (
-            liveThinking?.streaming &&
-            (!liveAgent || liveAgent.phase !== 'thinking' || assistantStarted)
-          ) {
-            finalizeThinking();
           }
           const draftStreaming = Boolean(
             draft &&
@@ -1706,13 +1722,15 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
               (draft.requestId !== activeDraft?.requestId || draft.revision !== activeDraft.revision),
           );
           if (draft && draftStreaming) {
-            finalizeThinking(draft.requestId);
+            finalizeThinking('main', draft.requestId);
             if (draft.requestId !== activeDraft?.requestId) clearDraft();
-            tui.setEntry(
+            timelineFor('main').setEntry(
               { kind: 'assistant', text: renderAssistantText(draft.text) },
-              `assistant:${draft.requestId}`,
+              'assistant:' + draft.requestId,
             );
-            activeDraft = { requestId: draft.requestId, revision: draft.revision, memberKey: viewKey };
+            activeDraft = { requestId: draft.requestId, revision: draft.revision };
+          }
+          if (!state.member && draftStreaming) {
             if (currentThinking?.label !== 'Saturn Transmitting') {
               currentThinking = {
                 label: 'Saturn Transmitting',
@@ -1838,7 +1856,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
           );
         }
         syncTuiTelemetry();
-        finalizeThinking();
+        for (const key of liveThinking.keys()) finalizeThinking(key);
         clearDraft();
         for (let i = 0; i < satellites.length; i++) {
           const sat = satellites[i]!;
@@ -2083,9 +2101,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         sessionToken = new AbortController();
         sessionSummary = undefined;
         retainedContextTelemetry = undefined;
-        history?.loader.close();
-        history = undefined;
-        tui.clearEntries();
+        history?.loader.pause();
         tui.updateTelemetry({ thinking: undefined, liveAgents: undefined });
       }
       applySummary(info, info.id, true);
@@ -2202,7 +2218,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     runObserver.close();
     navigationAbort?.abort();
     sessionToken.abort();
-    history?.loader.close();
+    for (const { loader } of viewHistory.values()) loader.close();
     tui.leave();
     let hostToStop = state.host;
     if (!hostToStop && hostBootPromise) {

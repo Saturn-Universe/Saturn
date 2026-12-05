@@ -133,6 +133,7 @@ const enterTui = vi.fn();
 const leaveTui = vi.fn();
 const appendEntry = vi.fn();
 const setEntry = vi.fn();
+const setBackgroundEntry = vi.fn();
 const prependHistory = vi.fn();
 const showHistoryPreview = vi.fn();
 const rekeyEntry = vi.fn();
@@ -172,6 +173,15 @@ beforeEach(() => {
       setEntry,
       rekeyEntry,
       removeEntry() {},
+      selectTimeline() {},
+      timelineFor(key: string) {
+        return {
+          setEntry: (...args: unknown[]) => setBackgroundEntry(key, ...args),
+          rekeyEntry() {},
+          removeEntry() {},
+        };
+      },
+      resetTimelines() {},
       clearEntries() {},
       showHistoryPreview,
       onDetach() {},
@@ -2643,6 +2653,12 @@ it('drops live worker thinking entries when switching to main or another worker 
     expect(updatesOnB.some(([, key]) => key === 'thinking:req-worker-a')).toBe(false);
     expect(updatesOnB.some(([entry]) => entry.text === 'Worker A secret thinking')).toBe(false);
     expect(updatesOnB.some(([entry]) => entry.text === 'Unattributed main thinking')).toBe(false);
+    expect(setBackgroundEntry).toHaveBeenCalledWith(
+      'main',
+      { kind: 'thinking', text: 'Unattributed main thinking', streaming: false },
+      'thinking:req-anon',
+      'assistant:req-anon',
+    );
     expect(updatesOnB).toContainEqual([
       { kind: 'thinking', text: 'Worker B own thinking', streaming: true },
       'thinking:req-worker-b',
@@ -2653,7 +2669,22 @@ it('drops live worker thinking entries when switching to main or another worker 
     selectSatelliteHandler!('main');
     await vi.waitFor(() => expect(currentView).toBe('main'));
     afterSwitchToMain = setEntry.mock.calls.length;
-    return { cursor: '2', status: 'completed' };
+    emitAgents({}, [
+      {
+        position: '3',
+        type: 'model.responded',
+        agentSessionId: workerB.agentSessionId,
+        requestId: 'req-worker-b',
+        text: 'Worker B finished thinking',
+      },
+    ]);
+    expect(setBackgroundEntry).toHaveBeenCalledWith(
+      workerB.agentSessionId,
+      { kind: 'thinking', text: 'Worker B finished thinking', streaming: false },
+      'thinking:req-worker-b',
+      'assistant:req-worker-b',
+    );
+    return { cursor: '3', status: 'completed' };
   });
 
   await startRepl({ workdir: process.cwd() });
@@ -2663,7 +2694,7 @@ it('drops live worker thinking entries when switching to main or another worker 
   expect(finalThinkingOnMain).toEqual([]);
 });
 
-it('opens a live member before history, restores its preview, and discards superseded pages', async () => {
+it('opens a live member before history, retains its loaded pages, and pauses superseded reads', async () => {
   const commands = await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
   mocks.slash.mockImplementation(commands.handleSlashCommand);
   let releaseHistory!: () => void;
@@ -2752,22 +2783,15 @@ it('opens a live member before history, restores its preview, and discards super
     expect(finalMember).toBe('a');
     expect(bSignal?.aborted).toBe(true);
     expect(earlySummary).toBe(false);
-    expect(pageCalls).toMatchObject([{ limit: 8 }, { limit: 40, before: '50', through: '90' }, { limit: 8 }]);
-    expect(showHistoryPreview.mock.calls.map(([page]) => page[0]?.text)).toEqual([
-      'Live A',
-      'read_file',
-      'as-a-visit-1',
-    ]);
+    expect(pageCalls).toMatchObject([{ limit: 8 }, { limit: 40, before: '50', through: '90' }]);
+    expect(showHistoryPreview.mock.calls.map(([page]) => page[0]?.text)).toEqual(['Live A', 'read_file']);
     expect(
       prependHistory.mock.calls.flatMap(([page]) => page.map((entry: { text: string }) => entry.text)),
     ).not.toContain('as-b-visit-2');
-    expect(prependHistory.mock.lastCall?.[0][0].text).toBe('as-a-visit-2');
+    expect(visits).toBe(1);
     const firstPage = prependHistory.mock.calls.find(([page]) => page[0]?.text === 'as-a-visit-1')?.[0];
     expect(firstPage?.[1].text).toBe(stableText);
-    expect(showHistoryPreview.mock.lastCall?.[0][1]).toBe(firstPage?.[1]);
-    expect(prependHistory.mock.lastCall?.[0][1]).toBe(firstPage?.[1]);
-    expect(showHistoryPreview.mock.lastCall?.[0][2].text).toBe(stableText.slice(0, 2048));
-    expect(prependHistory.mock.lastCall?.[0][2].text).toBe(stableText.repeat(3));
+    expect(firstPage?.[2].text).toBe(stableText.repeat(3));
   } finally {
     releaseHistory();
   }
@@ -2781,14 +2805,14 @@ it.skipIf(!process.env.SATURN_NAV_BENCH)(
     mocks.slash.mockImplementation(realSlash.handleSlashCommand);
     const latency = Number(process.env.SATURN_NAV_BENCH_DELAY ?? 0);
     const ids = Array.from({ length: 10 }, (_, index) => 'worker-' + index);
-    const samples: { kind: string; first: number; fresh: number }[] = [];
+    const samples: { kind: string; first: number; history: number }[] = [];
     let target = '';
     let stamp = '';
     let started = 0;
     let first = 0;
-    let fresh = 0;
+    let history = 0;
     let lastFrame = '';
-    let generation = 0;
+    let workerHistoryReads = 0;
     const descriptors = ['columns', 'rows'].map((key) =>
       Object.getOwnPropertyDescriptor(process.stdout, key),
     );
@@ -2800,7 +2824,7 @@ it.skipIf(!process.env.SATURN_NAV_BENCH)(
       lastFrame = String(chunk);
       if (target && (lastFrame.includes('LIVE-' + target) || lastFrame.includes('HISTORY-' + target))) {
         first ||= performance.now() - started;
-        if (stamp && lastFrame.includes(stamp)) fresh ||= performance.now() - started;
+        if (stamp && lastFrame.includes(stamp)) history ||= performance.now() - started;
       }
       return true;
     });
@@ -2827,6 +2851,7 @@ it.skipIf(!process.env.SATURN_NAV_BENCH)(
       }
       if (command.type === 'session.history') {
         const id = command.agentSessionId?.slice(3);
+        if (id) workerHistoryReads++;
         return {
           through: '100',
           messages: id
@@ -2843,7 +2868,7 @@ it.skipIf(!process.env.SATURN_NAV_BENCH)(
                   runId: 'run-1',
                   position: '40',
                   role: 'user',
-                  text: 'HISTORY-' + id + '-visit-' + generation + '.',
+                  text: 'HISTORY-' + id + '.',
                 },
               ].slice(-command.limit)
             : [],
@@ -2889,10 +2914,9 @@ it.skipIf(!process.env.SATURN_NAV_BENCH)(
       try {
         for (const kind of ['cold', 'warm', 'warm']) {
           for (const id of ids) {
-            generation++;
             target = id;
-            stamp = 'HISTORY-' + id + '-visit-' + generation + '.';
-            first = fresh = 0;
+            stamp = 'HISTORY-' + id + '.';
+            first = history = 0;
             const row =
               lastFrame
                 .split(/\x1b\[\d+;1H/)
@@ -2901,10 +2925,10 @@ it.skipIf(!process.env.SATURN_NAV_BENCH)(
             expect(row, 'visible satellite ' + id).toBeGreaterThan(0);
             started = performance.now();
             process.stdin.emit('data', `\x1b[<0;120;${row}M\x1b[<0;120;${row}m`);
-            while (!fresh && performance.now() - started < 2000)
+            while (!history && performance.now() - started < 2000)
               await new Promise((resolve) => setTimeout(resolve, 1));
-            expect(fresh, lastFrame).toBeGreaterThan(0);
-            samples.push({ kind, first, fresh });
+            expect(history, lastFrame).toBeGreaterThan(0);
+            samples.push({ kind, first, history });
           }
         }
       } catch (error) {
@@ -2918,6 +2942,7 @@ it.skipIf(!process.env.SATURN_NAV_BENCH)(
       await startRepl({ workdir: process.cwd() });
       if (failure) throw failure;
       expect(samples).toHaveLength(30);
+      expect(workerHistoryReads).toBe(ids.length);
     } finally {
       stdout.mockRestore();
       for (const [i, key] of ['columns', 'rows'].entries()) {
@@ -2928,7 +2953,7 @@ it.skipIf(!process.env.SATURN_NAV_BENCH)(
       else Reflect.deleteProperty(process.stdin, 'setRawMode');
     }
     for (const kind of ['cold', 'warm']) {
-      for (const metric of ['first', 'fresh'] as const) {
+      for (const metric of ['first', 'history'] as const) {
         const times = samples
           .filter((s) => s.kind === kind)
           .map((s) => s[metric])

@@ -809,12 +809,11 @@ const visibleHistory = `(
     SELECT 1 FROM json_each(e.payload_json,'$.message.content') p
     WHERE json_extract(p.value,'$.type')='text' AND trim(json_extract(p.value,'$.text'), char(9,10,13,32))!=''
   )) OR
-  (e.event_type='tool.call.settled' AND EXISTS (
-    SELECT 1 FROM tool_calls_decoded tc WHERE tc.generation=? AND tc.tool_call_id=json_extract(e.payload_json,'$.message.result.toolCallId')
-      AND json_extract(tc.call_json,'$.toolName') IN (${[...blockHistoryTools].map((name) => `'${name}'`).join(',')})
-  )) OR
+  e.event_type='tool.call.settled' OR
   (e.event_type IN ('model.responded', 'model.failed') AND (
-    trim(json_extract(e.payload_json, '$.reasoningSummary'), char(9,10,13,32))!='' OR EXISTS (
+    trim(json_extract(e.payload_json, '$.reasoningSummary'), char(9,10,13,32))!='' OR
+    (json_type(e.payload_json, '$.response.continuation.providerMetadata.reasoningSummary')='text' AND
+      trim(json_extract(e.payload_json, '$.response.continuation.providerMetadata.reasoningSummary'), char(9,10,13,32))!='') OR EXISTS (
       SELECT 1 FROM json_each(e.payload_json, '$.response.continuation.outputItems') i,
         json_each(i.value, '$.value.summary') p
       WHERE json_extract(i.value, '$.kind')='reasoning' AND json_extract(p.value, '$.type')='summary_text'
@@ -962,14 +961,14 @@ export function readSessionHistory(
     throw new RuntimeError('NOT_FOUND', 'Team member unavailable in this session');
   const agent = agentSessionId ?? mainSession(db, generation, sessionId);
   const visible = agentSessionId
-    ? "(e.event_type IN ('message.user.added', 'tool.call.settled') OR " + visibleHistory + ')'
+    ? "(e.event_type='message.user.added' OR " + visibleHistory + ')'
     : visibleHistory;
   if (command.type === 'session.history.message') {
     const row = db
       .prepare(
         `SELECT payload_json, run_id, actor_json FROM events_decoded e WHERE e.position=? AND e.session_id=? AND e.agent_session_id=? AND ${visible}`,
       )
-      .get(eventPositionCodec.toDatabase(command.position), sessionId, agent ?? null, generation, generation);
+      .get(eventPositionCodec.toDatabase(command.position), sessionId, agent ?? null, generation);
     return historyMessage(
       found(row) as { payload_json: string; run_id: string; actor_json: string },
       command.position,
@@ -990,7 +989,7 @@ export function readSessionHistory(
        ORDER BY e.position DESC LIMIT ?`,
         )
         .safeIntegers()
-        .iterate(agent, sessionId, pageEnd, generation, generation, command.limit + 1)
+        .iterate(agent, sessionId, pageEnd, generation, command.limit + 1)
     : [];
   const { entries: messages, nextPosition: nextBefore } = collectSessionPage(rows, command.limit, (row) => {
     return historyMessage(

@@ -2040,7 +2040,15 @@ describe('createRunLoop multi-turn continuation', () => {
             await workerGate;
             workerDone = true;
           } else if (input.agentSessionId === agentSessionId && !workerDone) {
-            mainSawSteerDuringWorker = true;
+            const delivery = runState.deliveries?.find(({ status }) => status === 'accepted');
+            mainSawSteerDuringWorker =
+              delivery?.kind === 'steer' && delivery.agentSessionId === agentSessionId;
+            runState = {
+              ...runState,
+              deliveries: (runState.deliveries ?? []).map((entry) =>
+                entry === delivery ? { ...entry, status: 'delivered' } : entry,
+              ),
+            };
             releaseWorker();
           }
           const finalId = `m-final-${input.turnId}` as MessageId;
@@ -2106,7 +2114,20 @@ describe('createRunLoop multi-turn continuation', () => {
         async append(key: string, events: readonly EventIntent[]) {
           committed.push({ key, events });
           for (const event of events) {
-            if (event.type === 'run.completed') {
+            if (event.type === 'run.delivery.accepted') {
+              runState = {
+                ...runState,
+                deliveries: [
+                  ...(runState.deliveries ?? []),
+                  {
+                    ...event.payload,
+                    actor: { kind: 'user', id: 'local' },
+                    position: '20' as EventPosition,
+                    status: 'accepted',
+                  },
+                ],
+              };
+            } else if (event.type === 'run.completed') {
               runState = { ...runState, status: 'completed' };
             } else if (event.type === 'turn.queued') {
               const asId = (event.scope as AgentExecutionScope).agentSessionId;
@@ -2158,17 +2179,17 @@ describe('createRunLoop multi-turn continuation', () => {
     await driving;
     expect(mainSawSteerDuringWorker).toBe(true);
     expect(runState.status).toBe('completed');
-    const mainSteerMsg = committed
-      .flatMap((c) => c.events)
-      .find(
-        (e) =>
-          e.type === 'message.user.added' &&
-          JSON.stringify(e.payload.message.content).includes('Use concurrency: 5 now'),
-      );
-    expect(mainSteerMsg).toBeDefined();
-    if (mainSteerMsg?.type === 'message.user.added') {
-      expect(mainSteerMsg.payload.steering).toBeUndefined();
-    }
+    expect(runState.deliveries).toMatchObject([
+      {
+        commandId: 'cmd-idle-steer',
+        agentSessionId,
+        kind: 'steer',
+        content: 'Use concurrency: 5 now',
+        status: 'delivered',
+      },
+    ]);
+    const wakeInputs = committed.flatMap((c) => c.events).filter((e) => e.type === 'message.user.added');
+    expect(JSON.stringify(wakeInputs)).not.toContain('Use concurrency: 5 now');
   });
 
   it('cleans up active worker resources via onWorkerComplete when team driver exits with an unhandled error', async () => {

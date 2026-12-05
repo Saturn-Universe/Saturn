@@ -139,6 +139,52 @@ it.each([false, true])('keeps one prompt when history arrives before rekeying: %
   }
 });
 
+it('keeps each timeline and its scroll position when progress arrives in a background timeline', () => {
+  const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const tui = createOrbitalTui({ hints: [], initialModel: model() });
+  const frame = () => {
+    tui.renderNow();
+    return stripAnsi(String(output.mock.calls.at(-1)?.[0]));
+  };
+  try {
+    tui.enter();
+    tui.prependHistory(
+      Array.from({ length: 60 }, (_, index) => ({
+        kind: 'system',
+        text: 'Main history ' + index,
+        key: 'main:' + index,
+      })),
+    );
+    expect(frame()).toContain('Main history 59');
+    process.stdin.emit('data', '\x1b[<64;2;1M');
+    expect(frame()).toContain('↓ 回到最新 (3行)');
+
+    tui.selectTimeline('worker');
+    tui.setEntry({ kind: 'assistant', text: 'Worker answer' }, 'answer');
+    const main = tui.timelineFor('main');
+    main.setEntry({ kind: 'assistant', text: 'Main incomplete' }, 'answer');
+    main.setEntry({ kind: 'assistant', text: 'Main complete' }, 'answer');
+    expect(frame()).toContain('Worker answer');
+    expect(frame()).not.toContain('Main history');
+
+    tui.selectTimeline('main');
+    expect(frame()).toContain('↓ 有新输出');
+    expect(frame()).toContain('Main history 57');
+    process.stdin.emit('data', '\x1b[F');
+    const latest = frame();
+    expect(latest.match(/Main complete/g)).toHaveLength(1);
+    expect(latest).not.toContain('Main incomplete');
+    expect(latest).not.toContain('Worker answer');
+  } finally {
+    tui.leave();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
 it('reuses unchanged transcript rows and matches a fresh layout across edits and view changes', () => {
   const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);

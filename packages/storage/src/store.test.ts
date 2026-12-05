@@ -1167,7 +1167,7 @@ it.each(['todo_write', 'skill'] as const)('reads session pages with %s', async (
         configurationDigest: 'cfg',
         outputItems: [fcItem],
         outputDigest: hash([fcItem.value]),
-        providerMetadata: {},
+        providerMetadata: { reasoningSummary: 'Check the requested tool' },
         capture: { source: 'wire_json' as const, complete: true as const },
       },
     };
@@ -1419,8 +1419,21 @@ it.each(['todo_write', 'skill'] as const)('reads session pages with %s', async (
       through: newest.through,
       before: newest.nextBefore as EventPosition,
     });
+    const toolHistory = {
+      id: tool1Id,
+      role: 'tool',
+      toolCallId: call1Id,
+      toolName,
+      toolStatus: 'success',
+      toolArguments: JSON.stringify(toolArguments),
+      toolOutput: 'updated',
+    };
+    const beforeTool = [
+      { id: msg1Id, role: 'user', text: 'hi' },
+      { id: reqId, role: 'thinking', text: 'Check the requested tool' },
+    ];
     if (toolName === 'skill') {
-      expect(older).toMatchObject({ messages: [{ id: tool1Id, role: 'tool', toolName }] });
+      expect(older).toMatchObject({ messages: [toolHistory] });
       if (!('messages' in older) || !older.nextBefore) throw new Error('Expected continuation after tool');
       expect(older.nextBefore).toBe(older.messages[0]?.position);
       expect(older.messages[0]?.toolData).toEqual({ document });
@@ -1432,10 +1445,19 @@ it.each(['todo_write', 'skill'] as const)('reads session pages with %s', async (
           through: older.through,
           before: older.nextBefore as EventPosition,
         }),
-      ).toMatchObject({ messages: [{ id: msg1Id, role: 'user', text: 'hi' }] });
+      ).toMatchObject({ messages: beforeTool });
     } else {
-      expect(older).toMatchObject({ messages: [{ id: msg1Id, role: 'user', text: 'hi' }] });
+      expect(older).toMatchObject({ messages: [...beforeTool, toolHistory] });
     }
+    if (!('messages' in older)) throw new Error('Expected history page');
+    expect(
+      await store.sessionHistory({
+        type: 'session.history.message',
+        sessionId,
+        position: older.messages.at(-1)!.position as EventPosition,
+        offset: 0,
+      }),
+    ).toMatchObject(toolHistory);
 
     const exportThrough = await store.head();
     const firstExportPage = await store.sessionExport({ type: 'session.export', sessionId, limit: 1 });
