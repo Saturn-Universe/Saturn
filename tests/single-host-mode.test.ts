@@ -351,7 +351,10 @@ read_only_tools = ["wait_tool"]
       expect(mainHeaders['x-codex-turn-state']).toBe(mainProviderState);
       expect(JSON.stringify(beforeSteer.input)).toContain('settled tool result');
       await askWhileRunning(beforeSteer, true);
-      expect(await steer(secondSteer)).toEqual({ runId, accepted: true });
+      const defaultSteer = { type: 'run.steer', runId, content: secondSteer } as const;
+      const defaultSteerReply = await f.send(defaultSteer);
+      expect(validHostCommandResult(defaultSteer, defaultSteerReply)).toBe(true);
+      expect(defaultSteerReply).toEqual({ runId, accepted: true });
       await f.waitFor(runId, 'completed');
 
       const finalInput = f.fixture.requests.at(-1)!.body.input as unknown[];

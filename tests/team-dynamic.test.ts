@@ -11,7 +11,9 @@ import type {
   HostCommand,
   MemberActor,
   RunId,
+  RunProgressPage,
   RuntimeEvent,
+  SessionHistoryPage,
   SessionId,
   TeamState,
   TodoItem,
@@ -152,11 +154,11 @@ async function setupTeamHost(
     : undefined;
   let host = await composeRuntime(store, root, {}, diagnosticDestination);
 
-  const send = (command: HostCommand) =>
+  const send = (command: HostCommand, commandId = randomUUID() as CommandId) =>
     host.handle({
       protocolVersion: 1,
       requestId: randomUUID(),
-      commandId: randomUUID() as CommandId,
+      commandId,
       command,
     });
   const ws = (await send({ type: 'workspace.create', rootUri: pathToFileURL(root).href })) as {
@@ -2049,7 +2051,16 @@ it('keeps four async worker slots when an incremental spawn requests concurrency
     })) as { runId: RunId };
     await expect.poll(() => started.size, { timeout: 5000 }).toBe(3);
     expect((await f.store.stateReader.team?.(runId))?.concurrency).toBe(4);
-    await f.send({ type: 'run.steer', runId, content: 'Fill the fourth slot' });
+    await expect
+      .poll(async () => (await f.store.stateReader.team?.(runId))?.members.find(({ id }) => id === 'main'))
+      .toMatchObject({ status: 'waiting' });
+    const beforeSteer = (await f.store.stateReader.run(runId)).throughPosition;
+    const steer = { type: 'run.steer', runId, content: 'Fill the fourth slot' } as const;
+    const steerId = randomUUID() as CommandId;
+    expect(await Promise.all([f.send(steer, steerId), f.send(steer, steerId)])).toEqual([
+      { runId, accepted: true },
+      { runId, accepted: true },
+    ]);
     await expect
       .poll(async () => (await f.store.stateReader.team?.(runId))?.members.find(({ id }) => id === 'w4'))
       .toBeDefined();
@@ -2060,12 +2071,41 @@ it('keeps four async worker slots when an incremental spawn requests concurrency
       team?.members.filter(({ parent, status }) => parent === 'main' && status === 'running'),
     ).toHaveLength(4);
 
+    expect(await f.send(steer, steerId)).toEqual({ runId, accepted: true });
+    await expect(
+      f.send({ ...steer, content: 'Reuse a command ID with different content' }, steerId),
+    ).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    const progress = (await f.send({
+      type: 'run.progress',
+      runId,
+      after: beforeSteer,
+      limit: 128,
+      interactive: true,
+    })) as unknown as RunProgressPage;
+    expect(
+      progress.events.filter(
+        (event) =>
+          event.type === 'message.user.added' &&
+          'text' in event &&
+          typeof event.text === 'string' &&
+          event.text.includes(steer.content),
+      ),
+    ).toMatchObject([{ memberId: 'main', steering: true, text: steer.content }]);
+
     releaseWorkers.resolve();
     await expect
       .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 5000 })
       .toBe('completed');
     await f.store.rebuild();
     expect((await f.store.stateReader.team?.(runId))?.concurrency).toBe(4);
+    const history = (await f.send({
+      type: 'session.history',
+      sessionId: f.sessionId,
+      limit: 40,
+    })) as unknown as SessionHistoryPage;
+    expect(history.messages.filter(({ steering }) => steering)).toMatchObject([
+      { role: 'user', text: steer.content },
+    ]);
   } finally {
     releaseWorkers.resolve();
     await f.close();
