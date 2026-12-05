@@ -15,14 +15,18 @@ export interface DiscoveredModel {
   readonly tools?: boolean;
   readonly structuredOutput?: boolean;
   readonly images?: boolean;
+  readonly parallelToolCalls?: boolean;
   readonly displayName?: string;
   readonly contextWindow?: number;
+  readonly contextSource?: 'gateway' | 'codex-catalog' | 'builtin';
   readonly maxOutputTokens?: number;
+  readonly outputLimitSource?: 'gateway' | 'codex-catalog' | 'builtin';
   readonly reasoningModel?: boolean;
   readonly reasoningEfforts?: readonly string[];
   readonly defaultReasoningEffort?: string;
   readonly pricing?: ModelPricing;
-  readonly priceSource?: 'models.dev' | 'models.dev-estimate' | 'opencode';
+  readonly priceSource?: 'gateway' | 'models.dev' | 'models.dev-estimate' | 'opencode';
+  readonly referencePricing?: { readonly pricing: ModelPricing; readonly source: string };
   readonly textOutput?: boolean;
 }
 
@@ -61,6 +65,16 @@ export function textOutputFromModalities(value: unknown): boolean | undefined {
   if (value.length && value.every((item) => ['image', 'video', 'audio', 'embedding', '3d'].includes(item)))
     return false;
   return undefined;
+}
+
+function imageInputFromModalities(value: unknown): boolean | undefined {
+  if (!Array.isArray(value) || !value.length || !value.every((type) => typeof type === 'string'))
+    return undefined;
+  return value.some((type: string) => type === 'image' || type.startsWith('image/'));
+}
+
+function declaredBoolean(...values: unknown[]): boolean | undefined {
+  return values.find((value): value is boolean => typeof value === 'boolean');
 }
 
 export function supportsTextModel(model: DiscoveredModel): boolean {
@@ -121,40 +135,169 @@ function modelList(
     if (!safeModelId(id, apiKey) || models.has(id)) continue;
     const metadata = lookupModelMetadata(id);
     const topProvider = record(row.top_provider);
-    const contextWindow =
-      tokenLimit(
-        row.context_length,
-        row.context_window,
-        row.max_input_tokens,
-        row.inputTokenLimit,
-        topProvider?.context_length,
-      ) ?? metadata?.contextWindow;
-    const maxOutputTokens =
-      tokenLimit(
-        row.max_output_tokens,
-        row.max_tokens,
-        row.outputTokenLimit,
-        row.max_completion_tokens,
-        topProvider?.max_completion_tokens,
-      ) ?? metadata?.maxOutputTokens;
-    const architecture = record(row.architecture);
-    const textOutput = textOutputFromModalities(
-      row.output_modalities ?? architecture?.output_modalities ?? record(row.modalities)?.output,
+    const gatewayContext = tokenLimit(
+      row.context_length,
+      row.context_window,
+      row.max_input_tokens,
+      row.inputTokenLimit,
+      topProvider?.context_length,
     );
+    const gatewayOutput = tokenLimit(
+      row.max_output_tokens,
+      row.max_tokens,
+      row.outputTokenLimit,
+      row.max_completion_tokens,
+      topProvider?.max_completion_tokens,
+    );
+    const contextWindow = gatewayContext ?? metadata?.contextWindow;
+    const maxOutputTokens = gatewayOutput ?? metadata?.maxOutputTokens;
+    const architecture = record(row.architecture);
+    const modalities = record(row.modalities);
+    const capabilities = record(row.capabilities);
+    const images = declaredBoolean(
+      record(capabilities?.image_input)?.supported,
+      capabilities?.images,
+      imageInputFromModalities(row.input_modalities ?? architecture?.input_modalities ?? modalities?.input),
+    );
+    const parallelToolCalls = declaredBoolean(
+      row.supports_parallel_tool_calls,
+      capabilities?.parallel_tool_calls,
+    );
+    const textOutput = textOutputFromModalities(
+      row.output_modalities ?? architecture?.output_modalities ?? modalities?.output,
+    );
+    const pricing = gatewayPricing(row.pricing);
     const displayName = safeDisplayName(row.display_name ?? row.displayName ?? row.name, apiKey);
     models.set(id, {
       id,
       ...(displayName ? { displayName } : {}),
       ...(textOutput === undefined ? {} : { textOutput }),
-      ...(contextWindow === undefined ? {} : { contextWindow }),
-      ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+      ...(images === undefined ? {} : { images }),
+      ...(parallelToolCalls === undefined ? {} : { parallelToolCalls }),
+      ...(contextWindow === undefined
+        ? {}
+        : { contextWindow, contextSource: gatewayContext === undefined ? 'builtin' : 'gateway' }),
+      ...(maxOutputTokens === undefined
+        ? {}
+        : { maxOutputTokens, outputLimitSource: gatewayOutput === undefined ? 'builtin' : 'gateway' }),
       ...(metadata ? { reasoningEfforts: metadata.reasoningEfforts, pricing: metadata.pricing } : {}),
+      ...(pricing ? { pricing, priceSource: 'gateway' } : {}),
     });
   }
   // An array with entries in a different protocol's shape is not evidence.
   if (items.length && protocol === 'openai' && !items.some((item) => typeof record(item)?.id === 'string'))
     return undefined;
   return [...models.values()];
+}
+
+// Codex gateways can serve a different representation for the very same authenticated route.
+const codexCatalogQuery = '/models?client_version=0.162.1';
+
+function codexModels(value: unknown, apiKey: string): DiscoveredModel[] | undefined {
+  const rows = record(value)?.models;
+  if (!Array.isArray(rows)) return undefined;
+  const models = new Map<string, DiscoveredModel>();
+  const seen = new Set<string>();
+  for (const item of rows) {
+    const row = record(item);
+    const id = row?.slug;
+    if (!row || typeof id !== 'string' || id.trim() !== id || !safeModelId(id, apiKey)) continue;
+    if (seen.has(id)) {
+      models.delete(id);
+      continue;
+    }
+    seen.add(id);
+    if (row.supported_in_api === false || row.visibility === 'hide') continue;
+    const contextWindow = tokenLimit(row.context_window, row.max_context_window);
+    const maxOutputTokens = tokenLimit(row.max_output_tokens, row.max_completion_tokens);
+    const images = imageInputFromModalities(row.input_modalities);
+    const displayName = safeDisplayName(row.display_name, apiKey);
+    const parallelToolCalls = declaredBoolean(row.supports_parallel_tool_calls);
+    const reasoningEfforts = Array.isArray(row.supported_reasoning_levels)
+      ? [
+          ...new Set(
+            row.supported_reasoning_levels.flatMap((level) => {
+              const effort = record(level)?.effort;
+              return typeof effort === 'string' &&
+                /^[a-z][a-z0-9_-]{0,39}$/.test(effort) &&
+                !effort.includes(apiKey)
+                ? [effort]
+                : [];
+            }),
+          ),
+        ]
+      : undefined;
+    const defaultReasoningEffort =
+      typeof row.default_reasoning_level === 'string' &&
+      reasoningEfforts?.includes(row.default_reasoning_level)
+        ? row.default_reasoning_level
+        : undefined;
+    const pricing = gatewayPricing(row.pricing);
+    models.set(id, {
+      id,
+      ...(displayName ? { displayName } : {}),
+      ...(contextWindow === undefined ? {} : { contextWindow, contextSource: 'codex-catalog' }),
+      ...(maxOutputTokens === undefined ? {} : { maxOutputTokens, outputLimitSource: 'codex-catalog' }),
+      ...(images === undefined ? {} : { images }),
+      ...(parallelToolCalls === undefined ? {} : { parallelToolCalls }),
+      ...(reasoningEfforts?.length ? { reasoningModel: true, reasoningEfforts } : {}),
+      ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+      ...(pricing ? { pricing, priceSource: 'gateway' } : {}),
+    });
+  }
+  return seen.size ? [...models.values()] : undefined;
+}
+
+function supplementModels(models: readonly DiscoveredModel[], catalog: readonly DiscoveredModel[]) {
+  const byId = new Map(catalog.map((model) => [model.id, model]));
+  return models.map((model) => {
+    const extra = byId.get(model.id);
+    if (!extra) return model;
+    return {
+      ...extra,
+      ...model,
+      ...(model.contextSource !== 'gateway' && extra.contextWindow !== undefined
+        ? { contextWindow: extra.contextWindow, contextSource: extra.contextSource }
+        : {}),
+      ...(model.outputLimitSource !== 'gateway' && extra.maxOutputTokens !== undefined
+        ? { maxOutputTokens: extra.maxOutputTokens, outputLimitSource: extra.outputLimitSource }
+        : {}),
+      ...(model.priceSource !== 'gateway' && extra.pricing
+        ? { pricing: extra.pricing, priceSource: extra.priceSource }
+        : {}),
+      ...(model.reasoningModel === undefined && extra.reasoningEfforts?.length
+        ? { reasoningEfforts: extra.reasoningEfforts }
+        : {}),
+    };
+  });
+}
+
+function gatewayPricing(value: unknown): ModelPricing | undefined {
+  const pricing = record(value);
+  if (!pricing) return undefined;
+  if (
+    pricing.currency !== undefined &&
+    (typeof pricing.currency !== 'string' || pricing.currency.toUpperCase() !== 'USD')
+  )
+    return undefined;
+  // OpenRouter-style model lists report USD per token, unless explicit per-million fields are present.
+  const amount = (perMillion: unknown, perToken: unknown) => {
+    const numeric = (part: unknown) =>
+      typeof part === 'number' || (typeof part === 'string' && /^\d+(?:\.\d+)?(?:e[-+]?\d+)?$/i.test(part))
+        ? Number(part)
+        : NaN;
+    const rate = perMillion === undefined ? numeric(perToken) * 1_000_000 : numeric(perMillion);
+    return Number.isFinite(rate) && rate >= 0 ? rate : undefined;
+  };
+  const inputPerMillion = amount(pricing.input_per_million, pricing.prompt);
+  const outputPerMillion = amount(pricing.output_per_million, pricing.completion);
+  if (inputPerMillion === undefined || outputPerMillion === undefined) return undefined;
+  const cachedInputPerMillion = amount(pricing.cached_input_per_million, pricing.input_cache_read);
+  return {
+    inputPerMillion,
+    outputPerMillion,
+    ...(cachedInputPerMillion === undefined ? {} : { cachedInputPerMillion }),
+  };
 }
 
 const openCodeProtocols = {
@@ -217,7 +360,7 @@ function openCodeModels(value: unknown, catalogUrl: string, apiKey: string): Dis
     const tools = record(capabilities?.tools)?.supported;
     const reasoningModel = reasoning?.supported;
     const structuredOutput = capabilities?.structured_output;
-    const input = record(row.modalities)?.input;
+    const images = imageInputFromModalities(record(row.modalities)?.input);
     const contextWindow = tokenLimit(limit?.context);
     const maxOutputTokens = tokenLimit(limit?.output);
     const pricing = openCodePricing(row.cost);
@@ -228,18 +371,12 @@ function openCodeModels(value: unknown, catalogUrl: string, apiKey: string): Dis
       baseUrl: route.baseUrl,
       textOutput: true,
       ...(displayName ? { displayName } : {}),
-      ...(contextWindow === undefined ? {} : { contextWindow }),
-      ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+      ...(contextWindow === undefined ? {} : { contextWindow, contextSource: 'gateway' }),
+      ...(maxOutputTokens === undefined ? {} : { maxOutputTokens, outputLimitSource: 'gateway' }),
       ...(typeof tools === 'boolean' ? { tools } : {}),
       ...(typeof reasoningModel === 'boolean' ? { reasoningModel, reasoningEfforts } : {}),
       ...(typeof structuredOutput === 'boolean' ? { structuredOutput } : {}),
-      ...(Array.isArray(input)
-        ? {
-            images: input.some(
-              (type) => typeof type === 'string' && (type === 'image' || type.startsWith('image/')),
-            ),
-          }
-        : {}),
+      ...(images === undefined ? {} : { images }),
       ...(pricing ? { pricing, priceSource: 'opencode' } : {}),
     });
   }
@@ -302,27 +439,50 @@ export async function probeProviderEndpoint(
   };
   const formats = new Set<ModelListProtocol>([modelListProtocol(fallback), 'openai', 'anthropic', 'gemini']);
   let sawAuthError = false;
-  for (const format of formats) {
-    if (signal.aborted) break;
-    const suffix = format === 'gemini' ? '/models?pageSize=1000' : '/models';
-    let models: DiscoveredModel[] | undefined;
+  let lastReadAuthError = false;
+  const readList = async (suffix: string, format: ModelListProtocol): Promise<unknown> => {
+    lastReadAuthError = false;
     try {
       const response = await request(endpoint + suffix, {
         headers: { ...headersFor[format], 'User-Agent': saturnUserAgent },
         signal,
         redirect: 'error',
       });
-      if (!response.ok) {
-        if (response.status === 401 || response.status === 403) sawAuthError = true;
-        await response.body?.cancel();
-        continue;
-      }
-      models = modelList(await response.json(), format, apiKey);
+      if (response.ok) return await response.json();
+      if (response.status === 401 || response.status === 403) lastReadAuthError = sawAuthError = true;
+      await response.body?.cancel();
     } catch {
+      // Some providers lack a catalog. A failed supplement need not block a successful list.
+    }
+  };
+  for (const format of formats) {
+    if (signal.aborted) break;
+    const suffix = format === 'gemini' ? '/models?pageSize=1000' : '/models';
+    const data = await readList(suffix, format);
+    let models = modelList(data, format, apiKey);
+    if (format !== 'openai') {
+      if (models) return { protocol: format, confidence: 'detected', models };
       continue;
     }
+    const catalog = codexModels(data, apiKey);
+    if (!models) models = catalog;
+    if (
+      !catalog &&
+      !lastReadAuthError &&
+      !signal.aborted &&
+      (!models ||
+        models.some(
+          (model) =>
+            supportsTextModel(model) &&
+            (model.contextSource !== 'gateway' ||
+              model.outputLimitSource !== 'gateway' ||
+              model.images === undefined),
+        ))
+    ) {
+      const supplement = codexModels(await readList(codexCatalogQuery, format), apiKey);
+      if (supplement) models = models ? supplementModels(models, supplement) : supplement;
+    }
     if (!models) continue;
-    if (format !== 'openai') return { protocol: format, confidence: 'detected', models };
     const openaiFallback = fallback === 'openai-chat' ? fallback : 'openai-responses';
     return { protocol: openaiFallback, confidence: 'inferred', models };
   }

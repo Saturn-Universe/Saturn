@@ -51,7 +51,10 @@ const topics: Readonly<Record<string, HelpTopic>> = {
       ],
       list: ['[--json]', '列出已配置的服务和模型。'],
       use: ['[<provider/model>]', '设置默认模型。'],
-      test: ['[<provider/model>]', '发送一条短消息测试模型。'],
+      test: [
+        '[<provider/model>] [--vision] [--json]',
+        '测试模型连接。使用 --vision 发送合成图片验证视觉输入。',
+      ],
       remove: ['<provider> [--keep-config]', '移除服务或只移除密钥。'],
       rename: ['<old> <new>', '重命名服务并保留密钥引用。'],
     },

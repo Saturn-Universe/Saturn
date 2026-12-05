@@ -107,8 +107,7 @@ it('matches an Ark endpoint before aliases and leaves ambiguous or distinct vari
     {
       id: ids[2],
       textOutput: true,
-      priceSource: 'models.dev-estimate',
-      pricing: { inputPerMillion: 0.3, outputPerMillion: 1.2 },
+      referencePricing: { source: 'volcengine', pricing: { inputPerMillion: 0.3, outputPerMillion: 1.2 } },
     },
     { id: ids[3] },
     { id: ids[4], textOutput: false },
@@ -126,9 +125,37 @@ it('treats an upstream model rate on an unidentified relay as an estimate', asyn
   ).toEqual([
     {
       id: 'openai/gpt-5.4',
-      priceSource: 'models.dev-estimate',
-      pricing: { inputPerMillion: 1, outputPerMillion: 2 },
+      referencePricing: { source: 'openai', pricing: { inputPerMillion: 1, outputPerMillion: 2 } },
     },
-    { id: 'gpt-5.4' },
+    {
+      id: 'gpt-5.4',
+      referencePricing: { source: 'openai', pricing: { inputPerMillion: 1, outputPerMillion: 2 } },
+    },
+  ]);
+});
+
+it('adds a named publisher reference on a shared model ID without importing its capabilities or marked-up price', async () => {
+  const request = vi.fn<typeof fetch>().mockResolvedValue(
+    Response.json({
+      deepseek: {
+        models: {
+          'deepseek-flash': {
+            cost: { input: 0.14, output: 0.28 },
+            reasoning: true,
+            modalities: { input: ['text', 'image'] },
+          },
+        },
+      },
+      other: { models: { 'deepseek-flash': { cost: { input: 1, output: 2 } } } },
+    }),
+  );
+  expect(
+    await enrichPrices('https://relay.example/v1', [{ id: 'deepseek-flash', images: false }], request),
+  ).toEqual([
+    {
+      id: 'deepseek-flash',
+      images: false,
+      referencePricing: { source: 'deepseek', pricing: { inputPerMillion: 0.14, outputPerMillion: 0.28 } },
+    },
   ]);
 });

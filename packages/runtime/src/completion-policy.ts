@@ -333,18 +333,20 @@ function analyzeRunSurface(surface: SessionSurface, runId: RunCompletionContext[
             !Array.isArray(outcome.data)
               ? (outcome.data as Record<string, unknown>)
               : undefined;
-          const processRead = prev.toolName === 'read_process';
-          const exitedProcess = processRead && data?.status === 'exited';
-          const exitCode = processRead ? data?.exit_code : data?.exitCode;
+          const managedProcess =
+            prev.toolName === 'read_process' ||
+            (prev.toolName === 'shell' && typeof data?.process_id === 'string');
+          const exitedProcess = managedProcess && data?.status === 'exited';
+          const exitCode = managedProcess ? data?.exit_code : data?.exitCode;
           const failed =
             outcome.status === 'error' ||
             (verificationToolNames.has(prev.toolName) &&
-              (!processRead || exitedProcess) &&
+              (!managedProcess || exitedProcess) &&
               typeof exitCode === 'number' &&
               exitCode !== 0);
           const verificationObserved =
             verificationToolNames.has(prev.toolName) &&
-            (processRead
+            (managedProcess
               ? outcome.status === 'success' && exitedProcess && typeof exitCode === 'number'
               : outcome.status !== 'denied');
           const errorCode = outcome.status === 'success' ? undefined : outcome.error.code;

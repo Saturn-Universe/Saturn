@@ -1,8 +1,9 @@
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { crc32 } from 'node:zlib';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { ToolContext } from '@saturn-universe/core';
 import { openMcpServer } from '../src/mcp.js';
@@ -99,6 +100,94 @@ it('preserves MCP tool error messages without marking non-read tools as unknown'
     },
   });
 });
+
+it.each(['stdio', 'http'] as const)(
+  'retains a mixed %s image result above the usual transport limit',
+  async (transport) => {
+    const dir = await mkdtemp(path.resolve('.tmp/mcp-image-'));
+    const filename = path.join(dir, 'picture.png');
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAAFElEQVR4nGPUaDrBwMDAxMDAgKAAGyoBeJOJC8wAAAAASUVORK5CYII=',
+      'base64',
+    );
+    const annotation = Buffer.alloc(512 * 1024 + 12, 97);
+    annotation.writeUInt32BE(annotation.length - 12);
+    annotation.write('tEXt', 4);
+    annotation.write('Description\0', 8);
+    annotation.writeUInt32BE(crc32(annotation.subarray(4, -4)), annotation.length - 4);
+    const image = Buffer.concat([png.subarray(0, 33), annotation, png.subarray(33)]);
+    const artifact = {
+      artifactId: 'picture',
+      sha256: 'a'.repeat(64),
+      byteLength: image.length,
+      mediaType: 'image/png',
+    };
+    const put = vi.fn(async () => artifact);
+    const config = await (async () => {
+      if (transport === 'stdio') {
+        await writeFile(filename, image);
+        return {
+          transport,
+          command: process.execPath,
+          args: [program, 'legacy', path.join(dir, 'ops.log'), filename],
+          tools: ['image'],
+        };
+      }
+      const server = createServer(async (req, res) => {
+        let incoming = '';
+        for await (const part of req) incoming += part;
+        const { id, method, params } = JSON.parse(incoming);
+        const result =
+          method === 'server/discover'
+            ? { supportedVersions: ['2026-07-28'], capabilities: { tools: {} } }
+            : method === 'tools/list'
+              ? { tools: [{ name: 'image', inputSchema: { type: 'object' } }] }
+              : {
+                  content: [
+                    { type: 'text', text: 'Image attached' },
+                    {
+                      type: 'image',
+                      mimeType: 'image/png',
+                      data: params.arguments.invalid ? 'not-base64!' : image.toString('base64'),
+                    },
+                  ],
+                };
+        const payload = JSON.stringify({ jsonrpc: '2.0', id, result });
+        if (method === 'tools/call')
+          res.writeHead(200, { 'content-type': 'text/event-stream' }).end(`data: ${payload}\n\n`);
+        else res.writeHead(200, { 'content-type': 'application/json' }).end(payload);
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      cleanups.push(async () => {
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      });
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Missing test listener');
+      return { transport, url: `http://127.0.0.1:${address.port}/mcp` };
+    })();
+    const mcp = await openMcpServer('demo', config, dir, undefined, { put });
+    cleanups.push(mcp.close);
+    const binding = mcp.bindings[0]!;
+    expect(await binding.handler.invoke({}, context())).toEqual({
+      effect: 'applied',
+      outcome: {
+        status: 'success',
+        content: [
+          { type: 'text', text: 'Image attached' },
+          { type: 'image', artifact },
+        ],
+      },
+    });
+    expect(put).toHaveBeenCalledWith(image, 'image/png');
+    expect(await binding.handler.invoke({ invalid: true }, context())).toMatchObject({
+      effect: 'applied',
+      outcome: { status: 'error', error: { code: 'MCP_INVALID_IMAGE' } },
+    });
+    expect(put).toHaveBeenCalledTimes(1);
+  },
+);
 
 it('cancels pending stdio requests and records uncertain writes without sending them again', async () => {
   const cwd = await mkdtemp(path.resolve('.tmp/mcp-cancel-'));

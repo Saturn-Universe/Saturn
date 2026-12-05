@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
-import type { ToolRegistrationOptions } from '@saturn-universe/core';
+import type { ArtifactStore, ToolRegistrationOptions } from '@saturn-universe/core';
 import { createWorkspaceTools } from '@saturn-universe/tools';
 import { registerToolGuidance } from './tool-guidance.js';
 import { sharedToolPriority, synchronousProcessTools } from './tools-core-plugin.js';
@@ -21,16 +21,22 @@ const sharedPriorities = new Map(
 );
 sharedPriorities.set('glob', sharedToolPriority.discovery);
 sharedPriorities.set('grep', sharedToolPriority.discovery + 1);
+sharedPriorities.set('view_image', sharedToolPriority.discovery + 2);
 const teamOrder = (name: string): NonNullable<ToolRegistrationOptions['order']> => ({
   tier: 'team-variant',
   priority: name === 'read_file' ? 0 : 1,
 });
 
-function workspaceGuidance(visible: ReadonlySet<string>, platform: NodeJS.Platform): string {
+function workspaceGuidance(
+  visible: ReadonlySet<string>,
+  platform: NodeJS.Platform,
+  streamlined: boolean,
+): string {
   const files = [
     'list_dir',
     'glob',
     'read_file',
+    'view_image',
     'grep',
     'search_files',
     'write_file',
@@ -50,7 +56,9 @@ function workspaceGuidance(visible: ReadonlySet<string>, platform: NodeJS.Platfo
     );
   if (visible.has('shell'))
     lines.push(
-      'Use shell for short command strings, including pipelines. If output spills to a file, use read_file with the reported path.',
+      streamlined && visible.has('read_process') && visible.has('stop_process')
+        ? 'Use shell for command strings, including pipelines. For commands that may outlast the first wait, set yield_ms and continue with the returned process_id. If output spills to a file, use read_file with the reported path.'
+        : 'Use shell for short command strings, including pipelines. If output spills to a file, use read_file with the reported path.',
     );
   if (platform === 'win32' && (readonly || visible.has('run_process') || visible.has('start_process')))
     lines.push(
@@ -71,7 +79,10 @@ const processToolNames = new Set([
 
 export function createWorkspaceToolsPlugin(
   root: string,
-  { withProcessManager = true }: { readonly withProcessManager?: boolean } = {},
+  {
+    withProcessManager = true,
+    artifactStore,
+  }: { readonly withProcessManager?: boolean; readonly artifactStore?: Pick<ArtifactStore, 'put'> } = {},
 ) {
   return {
     name: 'workspace-tools',
@@ -124,12 +135,24 @@ export function createWorkspaceToolsPlugin(
         ({ definition: { name } }) =>
           ['read_file', 'edit_file', 'write_file', 'glob', 'grep', 'read_process'].includes(name),
       );
+      const streamlined = createWorkspaceTools(root, false, {
+        ...options,
+        ...(artifactStore ? { artifactStore } : {}),
+        streamlined: true,
+      }).filter(
+        (entry) =>
+          allowTool(entry) &&
+          ['shell', 'run_readonly_command', 'start_process', 'read_process', 'grep', 'view_image'].includes(
+            entry.definition.name,
+          ),
+      );
       const sets = await tools.setWorkspaceDefinitions({
         workspace: workspace.map(({ definition }) => definition),
         legacyProcesses: legacyProcesses.map(({ definition }) => definition),
         phaseOne: phaseOne.map(({ definition }) => definition),
         phaseOneTeamRead: phaseOneTeamRead.definition,
         phaseTwo: phaseTwo.map(({ definition }) => definition),
+        streamlined: streamlined.map(({ definition }) => definition),
         patchTools: patchTools.map(({ definition }) => definition),
         teamFiles: teamFiles.map(({ definition }) => definition),
         patchTeamFiles: patchTeamFiles.map(({ definition }) => definition),
@@ -172,7 +195,8 @@ export function createWorkspaceToolsPlugin(
       for (const [bindings, versionsFor] of [
         [expandedProcesses, () => sets.expandedProcessVersions],
         [phaseOne, sets.phaseOneVersions],
-        [phaseTwo, () => sets.phaseTwoVersions],
+        [phaseTwo, sets.phaseTwoVersions],
+        [streamlined, () => sets.streamlinedVersions],
       ] as const) {
         for (const { definition, handler } of bindings) {
           const priority = sharedPriorities.get(definition.name);
@@ -185,8 +209,8 @@ export function createWorkspaceToolsPlugin(
       }
       const environment = ctx.get('saturnEnvProbe') as Context['saturnEnvProbe'] | undefined;
       const platform = environment?.staticEnvInfo.platform ?? process.platform;
-      registerToolGuidance(ctx, 'workspace-tool-guidance', -10, (visible) =>
-        workspaceGuidance(visible, platform),
+      registerToolGuidance(ctx, 'workspace-tool-guidance', -10, (visible, config) =>
+        workspaceGuidance(visible, platform, tools.isStreamlinedVersion(config.toolSetVersion)),
       );
     },
   };

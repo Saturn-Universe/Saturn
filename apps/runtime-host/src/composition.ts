@@ -459,6 +459,7 @@ async function assembleRuntime(
       trustedConfig: trustedMcp,
       hash,
       resultReader: createToolResultReader(store.toolReader),
+      artifactStore: store.artifactStore,
       suppressedGuidanceRoles,
       sharedProcessManager: shared.processManager,
       resolveWorkerModeRef: (selector) => resolveModeSelector(selector, availableModes)?.ref,

@@ -246,11 +246,21 @@ it('preserves historical snapshot bytes across all six tool plugin mount orders'
       const currentSnapshot = await tools.registry.snapshot({ toolSetVersion: current } as RunConfig);
       expect(currentSnapshot.definitions).toEqual(
         expect.arrayContaining([
-          expect.objectContaining({ name: 'shell', version: '1' }),
+          expect.objectContaining({ name: 'shell', version: '2' }),
           expect.objectContaining({ name: 'read_file', version: '5' }),
           expect.objectContaining({ name: 'edit_file', version: '5' }),
           expect.objectContaining({ name: 'glob', version: '1' }),
+          expect.objectContaining({ name: 'grep', version: '2' }),
+          expect.objectContaining({ name: 'apply_patch', version: '1' }),
+        ]),
+      );
+      const mcpVersions = (await tools.pluginToolVersions()).filter((version) => version.startsWith('mcp-'));
+      const phaseTwo = await tools.registry.snapshot({ toolSetVersion: mcpVersions.at(-2)! } as RunConfig);
+      expect(phaseTwo.definitions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ name: 'shell', version: '1' }),
           expect.objectContaining({ name: 'grep', version: '1' }),
+          expect.objectContaining({ name: 'start_process', version: '3' }),
         ]),
       );
       const currentConfig = { modeRef: 'default@1', toolSetVersion: current } as RunConfig;

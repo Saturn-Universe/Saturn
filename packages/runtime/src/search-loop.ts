@@ -104,13 +104,14 @@ interface ActiveBranch {
 const readonlyDisallowedTools = new Set([
   'edit_file',
   'write_file',
+  'shell',
   'run_process',
   'start_process',
   'write_process',
   'stop_process',
 ]);
 const searchMetaTools = new Set(['submit_plan', 'explore_hypotheses']);
-const verificationTools = new Set(['run_process', 'run_readonly_command', 'read_process']);
+const verificationTools = new Set(['shell', 'run_process', 'run_readonly_command', 'read_process']);
 const inspectionTools = new Set([
   'list_dir',
   'read_file',
@@ -807,15 +808,16 @@ function evaluateBranchResult(
         const outcome = item.message.result.outcome;
         if (outcome.status === 'success') {
           successCalls += 1;
-          const processRead = name === 'read_process';
           const processData =
             outcome.data && typeof outcome.data === 'object' && !Array.isArray(outcome.data)
               ? (outcome.data as Record<string, unknown>)
               : undefined;
-          const exitedProcess = processRead && processData?.status === 'exited';
-          const exitCode = processRead ? processData?.exit_code : readExitCode(outcome.data);
-          if (verificationTools.has(name) && (!processRead || exitedProcess)) {
-            if ((processRead && exitCode !== 0) || (exitCode !== undefined && exitCode !== 0)) {
+          const managedProcess =
+            name === 'read_process' || (name === 'shell' && typeof processData?.process_id === 'string');
+          const exitedProcess = managedProcess && processData?.status === 'exited';
+          const exitCode = managedProcess ? processData?.exit_code : readExitCode(outcome.data);
+          if (verificationTools.has(name) && (!managedProcess || exitedProcess)) {
+            if ((managedProcess && exitCode !== 0) || (exitCode !== undefined && exitCode !== 0)) {
               verifyFailed = true;
               verifySuccess = false;
             } else {

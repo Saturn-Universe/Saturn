@@ -5,8 +5,11 @@ import { access, link, lstat, mkdir, open, opendir, realpath, rename, stat, unli
 import path from 'node:path';
 import { RuntimeError } from '@saturn-universe/core';
 import type {
+  ArtifactStore,
   JsonValue,
+  ReconciliationDecision,
   ToolBinding,
+  ToolCallId,
   ToolContext,
   ToolHandler,
   ToolObservation,
@@ -28,12 +31,14 @@ import {
   maxContextLines,
   maxDiscoveryResults,
 } from './workspace-discovery.js';
+import { createWorkspaceImageTool, maxToolImageBytes } from './workspace-image.js';
 
 const maxFileBytes = 256 * 1024;
 const maxReadBytes = 8 * 1024;
 const maxReadPageBytes = 32 * 1024;
 export const processTimeoutMs = 30_000;
 export const maxShellTimeoutMs = 300_000;
+const maxManagedYieldMs = 30_000;
 const defaultReadLines = 200;
 const maxSearchBytes = 4 * 1024;
 const maxMatches = 40;
@@ -97,11 +102,22 @@ type ReadPageInput = ReadInput & { offset?: number; limit?: number };
 type WriteInput = FileInput & { content: string };
 type SearchInput = { path: string; query: string };
 type GlobInput = { path?: string; pattern: string; limit?: number };
-type GrepInput = GlobInput & { include?: string; ignore_case?: boolean; context_lines?: number };
+type GrepInput = GlobInput & {
+  include?: string;
+  ignore_case?: boolean;
+  context_lines?: number;
+  literal?: boolean;
+};
 type EditInput = FileInput & { old_text: string; new_text: string; expected_sha256?: string };
 type ProcessInput = { program: string; args: string[]; cwd: string };
 type RunProcessInput = ProcessInput & { stdin?: string };
-type ShellInput = { command: string; cwd?: string; timeout_ms?: number; description?: string };
+type ShellInput = {
+  command: string;
+  cwd?: string;
+  timeout_ms?: number;
+  description?: string;
+  yield_ms?: number;
+};
 type StartProcessInput = ProcessInput & { timeout_ms?: number };
 type ProcessHandleInput = { process_id: string };
 type ReadProcessInput = ProcessHandleInput & {
@@ -113,6 +129,7 @@ type ReadProcessInput = ProcessHandleInput & {
 type WriteProcessInput = ProcessHandleInput & { input?: string; eof?: boolean };
 
 export interface WorkspaceToolsOptions {
+  readonly artifactStore?: Pick<ArtifactStore, 'put'>;
   readonly processManager?: ProcessManager;
   readonly executionBackend?: ExecutionBackend;
   readonly patchTools?: boolean;
@@ -124,6 +141,8 @@ export interface WorkspaceToolsOptions {
   readonly phase1?: boolean;
   /** Register the current discovery and implicit revision definitions. */
   readonly phase2?: boolean;
+  /** Register definitions for the streamlined default tool set. */
+  readonly streamlined?: boolean;
 }
 
 // Approved processes and file changes share a queue for overlapping paths.
@@ -183,7 +202,8 @@ export function createWorkspaceTools(
   versionedFiles = false,
   options: WorkspaceToolsOptions = {},
 ): ToolBinding[] {
-  const phase2 = options.phase2 === true;
+  const streamlined = options.streamlined === true;
+  const phase2 = streamlined || options.phase2 === true;
   const phase1 = phase2 || (options.phase1 ?? (!options.legacyProcessTools && !options.expandedProcessArgs));
   let processManager = options.processManager;
   const processes = () =>
@@ -629,7 +649,7 @@ export function createWorkspaceTools(
     );
 
   const shellResources = async (
-    { command, cwd = '.', timeout_ms }: ShellInput,
+    { command, cwd = '.', timeout_ms, yield_ms }: ShellInput,
     workingDirectory: string,
     target?: ExecutionTarget,
   ) => {
@@ -645,6 +665,15 @@ export function createWorkspaceTools(
       throw new RuntimeError(
         'INVALID_ARGUMENTS',
         `timeout_ms must be an integer between 1 and ${maxShellTimeoutMs}`,
+      );
+    if (
+      streamlined &&
+      yield_ms !== undefined &&
+      (!Number.isInteger(yield_ms) || yield_ms < 0 || yield_ms > maxManagedYieldMs)
+    )
+      throw new RuntimeError(
+        'INVALID_ARGUMENTS',
+        `yield_ms must be an integer between 0 and ${maxManagedYieldMs}`,
       );
     const ctx = executionContext(workingDirectory, target);
     const effectiveRoot = ctx.effectiveRoot;
@@ -952,15 +981,39 @@ export function createWorkspaceTools(
       async (_input, context, [resource]) => listDirectory(resolvedWorkspacePath(resource!), context.signal),
     ),
   ];
+  if (streamlined && !versionedFiles && options.artifactStore) {
+    bindings.push(
+      createWorkspaceImageTool({
+        artifacts: options.artifactStore,
+        async resolveResources(input, cwd, target) {
+          const supplied = (input as FileInput).path;
+          const ctx = executionContext(cwd, target);
+          if (!isContainedPath(ctx.effectiveRoot, resolveInputPath(cwd, supplied, ctx))) throw invalidPath();
+          const file = await workspacePath(cwd, supplied, 'file', false, false, target);
+          if (!isContainedPath(await realpath(ctx.effectiveRoot), file)) throw invalidPath();
+          return [file];
+        },
+        async readImage(file, signal) {
+          signal.throwIfAborted();
+          const image = await readBytes(file, 0, maxToolImageBytes, true);
+          signal.throwIfAborted();
+          return image;
+        },
+      }),
+    );
+  }
   if (phase1 && !versionedFiles) {
     const shell = binding<ShellInput>(
       'shell',
-      'Run a command string with PowerShell on Windows or sh on POSIX. cwd defaults to the current workspace directory. The timeout defaults to 30 seconds and can be set up to 300,000 ms with timeout_ms. Large output retains the first 8 KiB and last 56 KiB with a full output file for read_file.',
+      streamlined
+        ? 'Run a command with PowerShell on Windows or sh on POSIX. cwd defaults to the workspace. Short commands finish synchronously and retain large output for read_file. Set yield_ms (0–30000) to return after a brief wait, with a process_id for read_process, write_process or stop_process if still running. timeout_ms sets the hard lifetime.'
+        : 'Run a command string with PowerShell on Windows or sh on POSIX. cwd defaults to the current workspace directory. The timeout defaults to 30 seconds and can be set up to 300,000 ms with timeout_ms. Large output retains the first 8 KiB and last 56 KiB with a full output file for read_file.',
       {
         command: { type: 'string', minLength: 1 },
         cwd: pathSchema,
         timeout_ms: { type: 'integer', minimum: 1, maximum: maxShellTimeoutMs },
         description: { type: 'string' },
+        ...(streamlined ? { yield_ms: { type: 'integer', minimum: 0, maximum: maxManagedYieldMs } } : {}),
       },
       ['command'],
       'non_idempotent_write',
@@ -977,6 +1030,34 @@ export function createWorkspaceTools(
           input.cwd === undefined && context.workspaceWriteDirectory
             ? [context.workspaceWriteDirectory]
             : [cwd!];
+        if (streamlined && input.yield_ms !== undefined) {
+          const scope = processScope(context);
+          const waitUntil = Date.now() + input.yield_ms;
+          const started = await withWorkspaceWrite(ctx.effectiveRoot, context, lockTargets, async () => {
+            if ((await shellResources(input, context.workingDirectory, target))[0] !== cwd)
+              throw new RuntimeError('APPROVAL_SCOPE_CHANGED', 'Resolved shell cwd has changed');
+            const command = {
+              ...ctx.backend.shellInvocation(input.command, target),
+              cwd: cwd!,
+              ...(input.timeout_ms === undefined ? {} : { timeoutMs: input.timeout_ms }),
+            };
+            const startInput = ctx.backend.wrapStartProcess
+              ? ctx.backend.wrapStartProcess(command, target, context.executionKey)
+              : command;
+            return processes().start(startInput, scope, context.executionKey, context.signal);
+          });
+          const waitMs = waitUntil - Date.now();
+          const value =
+            started.status === 'running' && waitMs > 0
+              ? await processes().read(
+                  started.processId,
+                  scope,
+                  { waitMs, waitForExit: true },
+                  context.signal,
+                )
+              : started;
+          return processObservation(value, processStartEffect(value), true);
+        }
         return withWorkspaceWrite(ctx.effectiveRoot, context, lockTargets, async () => {
           if ((await shellResources(input, context.workingDirectory, target))[0] !== cwd)
             return failure('APPROVAL_SCOPE_CHANGED', 'Resolved shell cwd has changed');
@@ -997,7 +1078,25 @@ export function createWorkspaceTools(
       },
       maxShellTimeoutMs,
     );
-    bindings.push({ ...shell, definition: { ...shell.definition, abortGraceMs: 5000 } });
+    if (streamlined) {
+      shell.handler.reconcile = async (key, context) => {
+        const value = await processes().reconcile(key, processScope(context));
+        if (!value)
+          throw new RuntimeError(
+            'PROCESS_OUTCOME_UNKNOWN',
+            'A synchronous shell outcome cannot be recovered',
+          );
+        return reconcileProcessStart(value, key, true);
+      };
+    }
+    bindings.push({
+      ...shell,
+      definition: {
+        ...shell.definition,
+        ...(streamlined ? { version: '2', supportsReconcile: true } : {}),
+        abortGraceMs: 5000,
+      },
+    });
   }
   if (phase1) {
     bindings[0] = binding<ReadPageInput>(
@@ -1091,7 +1190,10 @@ export function createWorkspaceTools(
             },
             description: isRunProcess
               ? 'Run an approved short command directly with argv and workspace cwd (supports python3, bash/sh on Linux/WSL, gcc, gdb, node, docker, builds, or tests). Optional stdin (up to 64 KiB) is piped then closed; otherwise stdin is closed. Output is bounded to 64 KiB; a 30-second hard wait stops the process tree and returns TIMEOUT with partial output. Use start_process for servers, interactive input and long-running work.'
-              : 'Run an allowlisted read-only diagnostic command (strings, objdump, readelf, nm, file, size, ldd, checksec, rg, grep, findstr, wc, head, tail, stat, ls, tree, where, which, or read-only git subcommands) with argv and workspace cwd, closed stdin and bounded 64 KiB output (30-second wait limit). For commands outside this allowlist (such as python, node, docker, wsl, builds, or tests), use run_process (<=30s) or start_process (>30s/interactive).',
+              : 'Run an allowlisted read-only diagnostic command (strings, objdump, readelf, nm, file, size, ldd, checksec, rg, grep, findstr, wc, head, tail, stat, ls, tree, where, which, or read-only git subcommands) with argv and workspace cwd, closed stdin and bounded 64 KiB output (30-second wait limit). For commands outside this allowlist (such as python, node, docker, wsl, builds, or tests), ' +
+                (streamlined
+                  ? 'use shell if available.'
+                  : 'use run_process (<=30s) or start_process (>30s/interactive).'),
           },
         };
       }
@@ -1127,14 +1229,7 @@ export function createWorkspaceTools(
             context.executionKey,
             context.signal,
           );
-          return processObservation(
-            value,
-            value.status === 'unknown' || value.status === 'starting'
-              ? 'unknown'
-              : value.startError
-                ? 'none'
-                : 'applied',
-          );
+          return processObservation(value, processStartEffect(value), streamlined);
         }),
     );
     const start = {
@@ -1150,20 +1245,7 @@ export function createWorkspaceTools(
       const value = await processes().reconcile(key, processScope(context));
       const evidenceRef = `process:${value?.processId ?? key}`;
       if (!value) return { kind: 'not_applied', evidenceRef };
-      if (value.status === 'starting' || value.status === 'unknown')
-        throw new RuntimeError(
-          'PROCESS_OUTCOME_UNKNOWN',
-          'Supervisor identity could not be verified; process will not be restarted',
-        );
-      const observation = processObservation(value, value.startError ? 'none' : 'applied');
-      return {
-        kind: 'completed',
-        evidenceRef,
-        result: {
-          toolCallId: key.split(':').at(-1)! as import('@saturn-universe/core').ToolCallId,
-          ...observation,
-        },
-      };
+      return reconcileProcessStart(value, key, streamlined);
     };
     const handleResources = async ({ process_id }: ProcessHandleInput) => [`process:${process_id}`];
     const handleSchema = { type: 'string', pattern: '^[a-f0-9]{64}$' } as const;
@@ -1196,6 +1278,7 @@ export function createWorkspaceTools(
               context.signal,
             ),
             'none',
+            streamlined,
           ),
         phase2 ? 35000 : 10000,
       ),
@@ -1416,7 +1499,9 @@ export function createWorkspaceTools(
       ),
       binding<GrepInput>(
         'grep',
-        'Search UTF-8 files by line using a regular expression. Path defaults to the workspace root. An include glob without a slash matches basenames at every depth. Case-sensitive by default, with 0 context lines and a limit of 100 matching lines.',
+        streamlined
+          ? 'Search UTF-8 files by line. Use literal:true to match exact text or omit it for a regular expression. Path defaults to the workspace root. An include glob without a slash matches basenames at every depth. Case-sensitive by default, with 0 context lines and a limit of 100 matching lines.'
+          : 'Search UTF-8 files by line using a regular expression. Path defaults to the workspace root. An include glob without a slash matches basenames at every depth. Case-sensitive by default, with 0 context lines and a limit of 100 matching lines.',
         {
           pattern,
           path: pathSchema,
@@ -1424,12 +1509,20 @@ export function createWorkspaceTools(
           ignore_case: { type: 'boolean' },
           context_lines: { type: 'integer', minimum: 0, maximum: maxContextLines },
           limit,
+          ...(streamlined ? { literal: { type: 'boolean' } } : {}),
         },
         ['pattern'],
         'read',
         (input, cwd, target) => discoveryResources(input.path, cwd, 'either', target),
         async (
-          { pattern, include, ignore_case: ignoreCase = false, context_lines: contextLines = 0, limit = 100 },
+          {
+            pattern,
+            include,
+            ignore_case: ignoreCase = false,
+            context_lines: contextLines = 0,
+            limit = 100,
+            literal,
+          },
           context,
           [target],
         ) => {
@@ -1465,6 +1558,7 @@ export function createWorkspaceTools(
               target: target!,
               strictSymlinks: ctx.kind === 'container',
               pattern,
+              ...(streamlined && literal ? { literal } : {}),
               ...(include === undefined ? {} : { include }),
               ignoreCase,
               contextLines,
@@ -1484,12 +1578,26 @@ export function createWorkspaceTools(
       ['read_file', '5'],
       ['edit_file', '5'],
       ['write_file', '2'],
-      ['read_process', '2'],
+      ['read_process', streamlined ? '3' : '2'],
     ]);
+    if (streamlined) {
+      versions.set('grep', '2');
+      versions.set('run_readonly_command', '5');
+      versions.set('start_process', '4');
+    }
     return bindings.map((item) => {
       const version = versions.get(item.definition.name);
       return version
-        ? { ...item, definition: { ...item.definition, version } }
+        ? {
+            ...item,
+            definition: {
+              ...item.definition,
+              ...(streamlined && ['run_readonly_command', 'start_process'].includes(item.definition.name)
+                ? { inputSchema: expandProcessArgs(item, true).definition.inputSchema }
+                : {}),
+              version,
+            },
+          }
         : expandProcessArgs(item, true);
     });
   }
@@ -2288,7 +2396,37 @@ function processScope(context: ToolContext): ProcessScope {
   return { workspaceId: context.workspaceId, runId: context.runId, agentId: context.agentId };
 }
 
-function processObservation(value: ProcessSnapshot, effect: ToolObservation['effect']): ToolObservation {
+function processStartEffect(value: ProcessSnapshot): ToolObservation['effect'] {
+  if (value.status === 'unknown' || value.status === 'starting') return 'unknown';
+  return value.startError ? 'none' : 'applied';
+}
+
+function reconcileProcessStart(
+  value: ProcessSnapshot,
+  key: string,
+  actionable = false,
+): ReconciliationDecision {
+  const effect = processStartEffect(value);
+  if (effect === 'unknown')
+    throw new RuntimeError(
+      'PROCESS_OUTCOME_UNKNOWN',
+      'Supervisor identity could not be verified; process will not be restarted',
+    );
+  return {
+    kind: 'completed',
+    evidenceRef: `process:${value.processId}`,
+    result: {
+      toolCallId: key.split(':').at(-1)! as ToolCallId,
+      ...processObservation(value, effect, actionable),
+    },
+  };
+}
+
+function processObservation(
+  value: ProcessSnapshot,
+  effect: ToolObservation['effect'],
+  actionable = false,
+): ToolObservation {
   if (value.startError)
     return {
       outcome: {
@@ -2298,13 +2436,28 @@ function processObservation(value: ProcessSnapshot, effect: ToolObservation['eff
       },
       effect,
     };
+  const status = `Process ${value.processId}: ${value.status}`;
+  const details = actionable
+    ? [
+        value.exitCode === null ? '' : `exit code ${value.exitCode}`,
+        value.signal ? `signal ${value.signal}` : '',
+        value.stopReason ? `stop reason: ${value.stopReason}` : '',
+      ]
+        .filter(Boolean)
+        .join(', ')
+    : '';
+  const truncation = actionable && value.truncated ? '\nOutput truncated.' : '';
+  const continuation =
+    actionable && (value.status === 'running' || value.truncated)
+      ? `\nRead more with read_process (process_id=${value.processId}, stdout_offset=${value.nextStdoutOffset}, stderr_offset=${value.nextStderrOffset}).`
+      : '';
   return {
     outcome: {
       status: 'success',
       content: [
         {
           type: 'text',
-          text: `Process ${value.processId}: ${value.status}\nstdout:\n${value.stdout}\nstderr:\n${value.stderr}`,
+          text: `${status}${details ? ` (${details})` : ''}\nstdout:\n${value.stdout}\nstderr:\n${value.stderr}${truncation}${continuation}`,
         },
       ],
       data: processData(value),

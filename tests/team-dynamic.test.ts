@@ -46,6 +46,12 @@ const call = (name: string, args: object, id: string) => ({
   response: nativeResponse([callItem(name, JSON.stringify(args), id)]),
 });
 
+function hostNodeScript(filename: string): string {
+  return process.platform === 'win32'
+    ? `& '${process.execPath.replaceAll("'", "''")}' '${filename}'`
+    : `exec '${process.execPath.replaceAll("'", "'\\''")}' '${filename}'`;
+}
+
 async function setupTeamHost(
   handler: Parameters<typeof modelFixture>[0],
   options: {
@@ -1551,7 +1557,7 @@ it('recovers cleanly across Host restarts mid-worker after dynamic spawn_team', 
   }
 }, 45000);
 
-it('pages large run_process output as plain text and filters with query via read_tool_result', async () => {
+it('pages large shell output as plain text and filters with query via read_tool_result', async () => {
   const seenOutputs: Record<string, string> = {};
   const f = await setupTeamHost(
     (body) => {
@@ -1562,11 +1568,7 @@ it('pages large run_process output as plain text and filters with query via read
         }
       }
       if (!seenOutputs['proc_big']) {
-        return call(
-          'run_process',
-          { program: process.execPath, args: ['big_output.cjs'], cwd: '.' },
-          'proc_big',
-        );
+        return call('shell', { command: hostNodeScript('big_output.cjs') }, 'proc_big');
       }
       if (!seenOutputs['page_0']) {
         const toolCallId = /tool_call_id=([^,]+)/.exec(seenOutputs['proc_big'])?.[1];
@@ -2186,11 +2188,7 @@ it('lets distinct Host workSubpaths write in parallel and queues an inherited su
         input.some((item) => item.type === 'function_call_output' && item.call_id === id);
       if (task.includes('SUBPATH_HOLDER_TASK')) {
         if (toolReturned('subpath_hold')) return final('Released sub-a', 'subpath_holder_done');
-        return call(
-          'run_process',
-          { program: process.execPath, args: ['hold.cjs'], cwd: 'sub-a' },
-          'subpath_hold',
-        );
+        return call('shell', { command: hostNodeScript('hold.cjs'), cwd: 'sub-a' }, 'subpath_hold');
       }
       if (task.includes('SUBPATH_WRITE_B') || task.includes('SUBPATH_WRITE_C')) {
         const id = task.includes('SUBPATH_WRITE_B') ? 'b' : 'c';
@@ -2305,11 +2303,7 @@ it('stops one worker after progress, waits for tool cleanup, and backfills while
         workerTools = names;
         if (returned('a_run')) return final('A unexpectedly resumed', 'a_unexpected');
         if (returned('a_notify'))
-          return call(
-            'run_process',
-            { program: process.execPath, args: ['wait-for-abort.cjs'], cwd: '.' },
-            'a_run',
-          );
+          return call('shell', { command: hostNodeScript('wait-for-abort.cjs') }, 'a_run');
         return call('team_notify_parent', { message: 'A is ready for a decision' }, 'a_notify');
       }
       if (task.includes('STOP_TEST_B')) {

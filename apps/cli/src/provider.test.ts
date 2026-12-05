@@ -9,12 +9,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { inflateSync } from 'node:zlib';
 import { parse } from 'smol-toml';
 import * as clack from '@clack/prompts';
 import { resolveCredentialMap } from '@saturn-universe/protocol';
 import { saturnUserAgent } from './version.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { runProviderCommand, testModel } from './provider.js';
+import { runProviderCommand, testModel, testModelVision } from './provider.js';
 import { probeProviderEndpoint } from './provider-discovery.js';
 import { syncUserConfigDefaults } from './user-config.js';
 
@@ -292,8 +293,7 @@ describe('saturn provider', () => {
           reasoningModel: true,
           reasoningEfforts: ['low', 'medium', 'high'],
           defaultReasoningEffort: 'medium',
-          pricing: { inputPerMillion: 0.3, outputPerMillion: 1.2 },
-          priceSource: 'models.dev-estimate',
+          referencePricing: { source: 'upstream', pricing: { inputPerMillion: 0.3, outputPerMillion: 1.2 } },
         },
       ],
     });
@@ -332,7 +332,7 @@ describe('saturn provider', () => {
     expect(output).toContain('gpt-5.4');
     expect(output).toContain('custom/model');
     expect(output).toContain('1M');
-    expect(output).toContain('272k  ≈$0.3/$1.2');
+    expect(output).toContain('上游参考价 $0.3/$1.2 · models.dev/upstream');
     expect(output).not.toMatch(/seedream|fixture-vector|暂不支持|视觉输入/);
     expect(output).not.toContain(secret);
     expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
@@ -402,6 +402,18 @@ protocol = "anthropic"
       writeLine: vi.fn(),
     });
     expect(testModel).toHaveBeenCalledWith('https://messages.example/v1', secret, 'fast', 'anthropic');
+    const testVision = vi.fn<typeof testModelVision>().mockResolvedValue({ status: 'verified' });
+    const writeLine = vi.fn();
+    await runProviderCommand(['test', 'relay/fast', '--vision', '--json'], {
+      env: { ...env, RELAY_KEY: secret },
+      root,
+      testVision,
+      writeLine,
+    });
+    expect(testVision).toHaveBeenCalledWith('https://messages.example/v1', secret, 'fast', 'anthropic');
+    expect(JSON.parse(writeLine.mock.calls[0]![0])).toMatchObject({
+      result: { vision: { status: 'verified' } },
+    });
   });
 
   it('saves native OpenCode metadata and preserves manual model overrides on rediscovery', async () => {
@@ -476,13 +488,15 @@ output_per_million = 1.25
     await expect(stat(credentialPath)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  it('preserves manually configured reasoning options when provider add rediscovers the model', async () => {
+  it('preserves manual capabilities, limits and prices when provider add rediscovers a model', async () => {
     await run(...loginArgs('relay'));
     await writeFile(
       configPath,
       (await readFile(configPath, 'utf8')) +
         '\n[providers.relay.model_overrides."gpt-5.4"]\nreasoning_model = true\n' +
-        'reasoning_efforts = ["low", "max"]\ndefault_reasoning_effort = "max"\n',
+        'reasoning_efforts = ["low", "max"]\ndefault_reasoning_effort = "max"\n' +
+        'context_window = 42000\nimages = false\n' +
+        '[providers.relay.model_overrides."gpt-5.4".pricing]\ninput_per_million = 1\noutput_per_million = 2\n',
     );
     const probe = vi.fn<typeof probeProviderEndpoint>().mockResolvedValue({
       protocol: 'openai-responses',
@@ -490,6 +504,11 @@ output_per_million = 1.25
       models: [
         {
           id: 'gpt-5.4',
+          contextWindow: 1048576,
+          contextSource: 'codex-catalog',
+          images: true,
+          parallelToolCalls: true,
+          referencePricing: { source: 'openai', pricing: { inputPerMillion: 3, outputPerMillion: 4 } },
           reasoningModel: true,
           reasoningEfforts: ['low', 'medium', 'high'],
           defaultReasoningEffort: 'medium',
@@ -509,6 +528,10 @@ output_per_million = 1.25
         relay: {
           model_overrides: {
             'gpt-5.4': {
+              context_window: 42000,
+              images: false,
+              parallel_tool_calls: true,
+              pricing: { input_per_million: 1, output_per_million: 2 },
               reasoning_model: true,
               reasoning_efforts: ['low', 'max'],
               default_reasoning_effort: 'max',
@@ -594,6 +617,60 @@ output_per_million = 1.25
         /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[\da-f]{4}-[\da-f]{12}$/,
       );
       expect(second?.get('x-opencode-session')).not.toBe(first?.get('x-opencode-session'));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('verifies the actual visual answer instead of accepting any successful reply', async () => {
+    const colors = new Map([
+      ['225,30,40', 'red'],
+      ['25,162,67', 'green'],
+      ['20,95,230', 'blue'],
+      ['248,216,36', 'yellow'],
+      ['152,55,192', 'purple'],
+      ['253,131,25', 'orange'],
+    ]);
+    const request = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      const png = Buffer.from(body.input[0].content[1].image_url.split(',')[1], 'base64');
+      expect(png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+      const width = png.readUInt32BE(16);
+      const bytes = inflateSync(png.subarray(41, 41 + png.readUInt32BE(33)));
+      const answer = Array.from({ length: 6 }, (_, index) => {
+        const offset = (18 + 72 * Math.floor(index / 3)) * (width * 3 + 1) + (19 + 72 * (index % 3)) * 3 + 1;
+        return colors.get(bytes.subarray(offset, offset + 3).join(','));
+      }).join(' ');
+      return Response.json({
+        status: 'completed',
+        output: [{ type: 'message', content: [{ type: 'output_text', text: answer }] }],
+      });
+    });
+    vi.stubGlobal('fetch', request);
+    try {
+      await expect(testModelVision('https://fixture.invalid/v1', secret, 'demo')).resolves.toEqual({
+        status: 'verified',
+      });
+      request.mockResolvedValueOnce(
+        Response.json({ error: { message: 'This model does not support image inputs.' } }, { status: 400 }),
+      );
+      await expect(testModelVision('https://fixture.invalid/v1', secret, 'demo')).resolves.toEqual({
+        status: 'unsupported',
+      });
+      request.mockResolvedValueOnce(
+        Response.json({ error: { message: 'Invalid request' } }, { status: 400 }),
+      );
+      await expect(testModelVision('https://fixture.invalid/v1', secret, 'demo')).resolves.toEqual({
+        status: 'unknown',
+        reason: 'rejected',
+      });
+      request.mockResolvedValueOnce(
+        Response.json({ error: { message: 'This model does not support image inputs.' } }, { status: 403 }),
+      );
+      await expect(testModelVision('https://fixture.invalid/v1', secret, 'demo')).resolves.toEqual({
+        status: 'unknown',
+        reason: 'authentication',
+      });
     } finally {
       vi.unstubAllGlobals();
     }
@@ -868,7 +945,9 @@ describe('provider add TTY wizard', () => {
     expect(autocomplete).toHaveBeenCalledWith({
       message: 'Select default model',
       placeholder: 'Search models',
-      options: [{ value: 'demo', label: 'demo', hint: 'gemini · 128K · reasoning' }],
+      options: [
+        { value: 'demo', label: 'demo', hint: 'gemini · 128k 上下文 · 视觉未知 · reasoning · 价格未知' },
+      ],
     });
     const order = [
       select.mock.invocationCallOrder[0],
@@ -987,7 +1066,13 @@ describe('provider add TTY wizard', () => {
       expect(clack.password).not.toHaveBeenCalled();
       expect(clack.autocomplete).toHaveBeenCalledWith(
         expect.objectContaining({
-          options: [{ value: 'fixture-model', label: 'fixture-model', hint: protocol }],
+          options: [
+            {
+              value: 'fixture-model',
+              label: 'fixture-model',
+              hint: `${protocol} · 上下文未知 · 视觉未知 · 价格未知`,
+            },
+          ],
         }),
       );
       expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({

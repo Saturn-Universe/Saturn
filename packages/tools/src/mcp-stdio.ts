@@ -3,6 +3,8 @@ import {
   McpError,
   decodeMessage,
   encode,
+  isImageToolResult,
+  maxImageResultMessageBytes,
   maxMessageBytes,
   modernVersion,
   requestMessage,
@@ -16,6 +18,7 @@ export function stdioTransport(
   args: readonly string[],
   cwd: string,
   customEnv?: Readonly<Record<string, string>>,
+  imageResults = false,
 ): McpTransport {
   const env: NodeJS.ProcessEnv = {};
   for (const key of ['PATH', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR', 'LANG'])
@@ -34,7 +37,10 @@ export function stdioTransport(
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'ignore'],
   });
-  const pending = new Map<number, { receive(reply: RpcMessage): void; reject(error: unknown): void }>();
+  const pending = new Map<
+    number,
+    { imageResult: boolean; receive(reply: RpcMessage): void; reject(error: unknown): void }
+  >();
   let nextId = 0;
   let failed = false;
   let closePromise: Promise<void> | undefined;
@@ -70,10 +76,21 @@ export function stdioTransport(
         const end = chunk.indexOf(10, offset);
         const part = chunk.subarray(offset, end < 0 ? chunk.length : end);
         size += part.length;
-        if (size > maxMessageBytes) throw new McpError('Oversized MCP line');
+        if (
+          size > maxMessageBytes &&
+          (size > maxImageResultMessageBytes || ![...pending.values()].some((waiter) => waiter.imageResult))
+        )
+          throw new McpError('Oversized MCP line');
         fragments.push(part);
         if (end < 0) break;
         const message = decodeMessage(decoder.decode(Buffer.concat(fragments, size)));
+        if (
+          size > maxMessageBytes &&
+          (typeof message.id !== 'number' ||
+            !pending.get(message.id)?.imageResult ||
+            !isImageToolResult(message))
+        )
+          throw new McpError('Oversized MCP line');
         fragments = [];
         size = 0;
         offset = end + 1;
@@ -111,6 +128,7 @@ export function stdioTransport(
         };
         signal.addEventListener('abort', abort, { once: true });
         pending.set(id, {
+          imageResult: imageResults && method === 'tools/call',
           receive(message) {
             signal.removeEventListener('abort', abort);
             resolve(message);

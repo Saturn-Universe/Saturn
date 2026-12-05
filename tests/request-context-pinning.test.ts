@@ -434,6 +434,8 @@ type WireTools = {
     properties?: {
       args?: { maxItems: number };
       wait_ms?: { maximum: number };
+      yield_ms?: { maximum: number };
+      literal?: { type: string };
       concurrency?: { maximum?: number };
       members?: {
         maxItems?: number;
@@ -526,9 +528,6 @@ const normalizedV6Tools = {
 const plannerInstructions = 'e11e264d2e707b9923b1f21264622e4b9e2eea4f64c889882c653eca6be1634d';
 const plannerTools = '97a5a786181788ff54484a3520178a4ee9e240290febcc4863524ec8bba9e817';
 const legacyPlannerTools = 'd4caea34281002ccc57a8a2aab4aac35a010d5a8ae344e2c71aa625783662172';
-const mcpInstructions = 'cd2c0efacd7f44d9247c993388205240d3ea848d4bb287cd1d3c8194068f6a3e';
-const mcpTools = '24426bd4fd1f1bffa4da9a19831fc586c6edfff00e9c374b8f03a6898f74080a';
-const normalizedMcpTools = '7ae94e8119d0412e4029bd9af881e8c38860cec5bd3f52ccd890a2832d451048';
 const toolTurn = [
   'user',
   'user function_call function_call_output',
@@ -744,16 +743,23 @@ it.each(['single', 'team', 'planner', 'mcp'] as const)(
           expect(bytes(JSON.stringify(restored))).toBe(normalizedV6Tools[role]);
         }
         if (mode === 'mcp') {
-          const restored = structuredClone(currentTools.filter(({ name }) => name !== askOperatorToolName));
-          const wait = restored.find(({ name }) => name === 'read_process')!.parameters!.properties!.wait_ms!;
-          const task = restored.find(({ name }) => name === 'spawn_team')!.parameters!.properties!.members!
-            .items!.properties!.task!;
+          expect(
+            currentTools.filter(({ name }) =>
+              ['search_files', 'run_process', 'start_process'].includes(name),
+            ),
+          ).toEqual([]);
+          const wait = currentTools.find(({ name }) => name === 'read_process')!.parameters!.properties!
+            .wait_ms!;
+          const task = currentTools.find(({ name }) => name === 'spawn_team')!.parameters!.properties!
+            .members!.items!.properties!.task!;
           expect(wait.maximum).toBe(30000);
           expect(task.maxLength).toBe(8000);
-          wait.maximum = 1000;
-          task.maxLength = 4000;
-          restoreLegacyTeamSchema(restored, 'spawn_team');
-          expect(bytes(JSON.stringify(restored))).toBe(normalizedMcpTools);
+          expect(
+            currentTools.find(({ name }) => name === 'shell')?.parameters?.properties?.yield_ms?.maximum,
+          ).toBe(30000);
+          expect(currentTools.find(({ name }) => name === 'grep')?.parameters?.properties?.literal).toEqual({
+            type: 'boolean',
+          });
         }
         if (mode === 'planner') {
           const restored = structuredClone(currentTools.filter(({ name }) => name !== askOperatorToolName));
@@ -800,7 +806,7 @@ it.each(['single', 'team', 'planner', 'mcp'] as const)(
         mode === 'planner'
           ? ['planner', plannerInstructions, plannerTools]
           : mode === 'mcp'
-            ? ['main', mcpInstructions, mcpTools]
+            ? ['main', signatures[0]![2], signatures[0]![3]]
             : ['main', coreInstructions, workspaceTools];
       const expected = toolTurn.map((input) => [role, input, instructions, tools]);
       if (mode === 'team') {

@@ -39,6 +39,7 @@ import {
   type DiscoveredModel,
 } from './provider-discovery.js';
 import { customProtocols, providerWizard } from './provider-wizard.js';
+import { createVisionProbe } from './provider-vision.js';
 
 export const addPresets: readonly ProviderPreset[] = providerPresets.filter(
   ({ id }) => id !== 'anthropic' && id !== 'google',
@@ -173,9 +174,20 @@ export function formatDiscoveredModelCost(model: DiscoveredModel): string | unde
   return modelCost(model);
 }
 
+export function formatDiscoveredModelCapabilities(model: DiscoveredModel): string {
+  const context =
+    model.contextWindow === undefined
+      ? '上下文未知'
+      : `${formatTokenCompact(model.contextWindow)} 上下文${model.contextSource === 'builtin' ? '（内置参考）' : model.contextSource ? '（网关）' : ''}`;
+  const vision =
+    model.images === undefined ? '视觉未知' : model.images ? '视觉（网关支持）' : '视觉（网关不支持）';
+  return `${context} · ${vision}`;
+}
+
 interface ProviderOptions {
   readonly prices?: typeof enrichPrices;
   readonly testModel?: typeof testModel;
+  readonly testVision?: typeof testModelVision;
   readonly env?: NodeJS.ProcessEnv;
   readonly root?: string;
   readonly probe?: typeof probeProviderEndpoint;
@@ -196,8 +208,16 @@ function parseProviderArgs(args: string[]) {
     if (['help', '--help', '-h'].includes(action) && !rest.length) return { action: 'help' } as const;
     if (action === 'list' && !rest.length) return { action } as const;
     if (action === 'rename' && rest.length === 2) return { action, old: rest[0], next: rest[1] } as const;
-    if ((action === 'test' || action === 'use') && rest.length <= 1)
-      return { action, profile: rest[0] } as const;
+    if (action === 'use' && rest.length <= 1) return { action, profile: rest[0] } as const;
+    if (action === 'test') {
+      const { positionals, values } = parseArgs({
+        args: rest,
+        allowPositionals: true,
+        options: { vision: { type: 'boolean' } },
+      });
+      if (positionals.length <= 1)
+        return { action, profile: positionals[0], vision: !!values.vision } as const;
+    }
     if (action === 'remove') {
       const { positionals, values } = parseArgs({
         args: rest,
@@ -327,6 +347,30 @@ export async function runProviderCommand(args: string[], options: ProviderOption
           return result({ profile }, '已设置默认模型。');
         }
         const entry = await configuredEndpoint(profile, root, env);
+        if (command.vision) {
+          const vision = await (options.testVision ?? testModelVision)(
+            entry.baseUrl,
+            entry.key,
+            entry.model,
+            entry.protocol,
+          );
+          const outcome = {
+            verified: '视觉测试通过，模型正确识别了测试图。',
+            unsupported: '当前模型路由明确拒绝图片输入。',
+            unknown: '未能确认当前模型路由的视觉能力。',
+          }[vision.status];
+          const reason =
+            vision.status === 'unknown'
+              ? {
+                  connection: '服务连接失败。',
+                  authentication: '请检查密钥及模型权限。',
+                  rate_limit: '服务限流或额度不足。',
+                  rejected: '服务拒绝了测试请求。',
+                  incorrect_answer: '模型未正确识别测试图。',
+                }[vision.reason]
+              : '';
+          return result({ profile, tested: true, vision }, outcome + reason);
+        }
         await (options.testModel ?? testModel)(entry.baseUrl, entry.key, entry.model, entry.protocol);
         return result({ profile, tested: true }, '模型连接测试通过。');
       }
@@ -376,24 +420,72 @@ function modelTestRequest(
   protocol: ProviderProtocol,
   key: string,
   model: string,
+  vision?: ReturnType<typeof createVisionProbe>,
 ): { path: string; headers: Record<string, string>; body: object } {
-  const prompt = 'Reply OK.';
-  const messages = [{ role: 'user', content: prompt }];
+  const prompt = vision?.prompt ?? 'Reply OK.';
+  const picture = vision ? `data:image/png;base64,${vision.image}` : undefined;
+  const text = { type: 'text', text: prompt };
+  const maxTokens = vision ? 768 : 32;
   const bearer = { Authorization: 'Bearer ' + key };
   switch (protocol) {
     case 'openai-responses':
       return {
         path: '/responses',
         headers: bearer,
-        body: { model, input: prompt, max_output_tokens: 32, store: false },
+        body: {
+          model,
+          input: picture
+            ? [
+                {
+                  role: 'user',
+                  content: [
+                    { type: 'input_text', text: prompt },
+                    { type: 'input_image', image_url: picture },
+                  ],
+                },
+              ]
+            : prompt,
+          max_output_tokens: maxTokens,
+          store: false,
+        },
       };
     case 'openai-chat':
-      return { path: '/chat/completions', headers: bearer, body: { model, messages, max_tokens: 32 } };
+      return {
+        path: '/chat/completions',
+        headers: bearer,
+        body: {
+          model,
+          messages: [
+            {
+              role: 'user',
+              content: picture ? [text, { type: 'image_url', image_url: { url: picture } }] : prompt,
+            },
+          ],
+          max_tokens: maxTokens,
+        },
+      };
     case 'anthropic':
       return {
         path: '/messages',
         headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
-        body: { model, messages, max_tokens: 32 },
+        body: {
+          model,
+          messages: [
+            {
+              role: 'user',
+              content: vision
+                ? [
+                    text,
+                    {
+                      type: 'image',
+                      source: { type: 'base64', media_type: 'image/png', data: vision.image },
+                    },
+                  ]
+                : prompt,
+            },
+          ],
+          max_tokens: maxTokens,
+        },
       };
     case 'gemini': {
       const path = geminiModelPath(model);
@@ -402,67 +494,81 @@ function modelTestRequest(
         path: '/' + path + ':generateContent',
         headers: { 'x-goog-api-key': key },
         body: {
-          contents: [{ role: 'user', parts: [{ text: prompt }] }],
-          generationConfig: { maxOutputTokens: 64 },
+          contents: [
+            {
+              role: 'user',
+              parts: vision
+                ? [{ text: prompt }, { inline_data: { mime_type: 'image/png', data: vision.image } }]
+                : [{ text: prompt }],
+            },
+          ],
+          generationConfig: { maxOutputTokens: vision ? maxTokens : 64 },
         },
       };
     }
   }
 }
 
-function hasReply(protocol: ProviderProtocol, value: unknown): boolean {
-  if (!value || typeof value !== 'object') return false;
+function modelReply(protocol: ProviderProtocol, value: unknown): string {
+  if (!value || typeof value !== 'object') return '';
   const body = value as Record<string, unknown>;
-  const text = (part: unknown) => typeof part === 'string' && Boolean(part.trim());
+  const text = (part: unknown): string => (typeof part === 'string' ? part.trim() : '');
   switch (protocol) {
     case 'openai-responses':
-      return (
-        (body.status === 'completed' || body.status === 'incomplete') &&
-        Array.isArray(body.output) &&
-        body.output.some(
-          (item) =>
-            item?.type === 'message' &&
-            Array.isArray(item.content) &&
-            item.content.some(
-              (part: { type?: string; text?: unknown } | null) =>
-                part?.type === 'output_text' && text(part.text),
-            ),
+      if ((body.status !== 'completed' && body.status !== 'incomplete') || !Array.isArray(body.output))
+        return '';
+      return body.output
+        .flatMap((item) =>
+          item?.type === 'message' && Array.isArray(item.content)
+            ? item.content.map((part: { type?: string; text?: unknown } | null) =>
+                part?.type === 'output_text' ? text(part.text) : '',
+              )
+            : [],
         )
-      );
+        .filter(Boolean)
+        .join('\n');
     case 'openai-chat':
-      return Array.isArray(body.choices) && body.choices.some((choice) => text(choice?.message?.content));
+      return Array.isArray(body.choices)
+        ? (body.choices.map((choice) => text(choice?.message?.content)).find(Boolean) ?? '')
+        : '';
     case 'anthropic':
-      return (
-        Array.isArray(body.content) && body.content.some((part) => part?.type === 'text' && text(part.text))
-      );
+      return Array.isArray(body.content)
+        ? body.content
+            .map((part) => (part?.type === 'text' ? text(part.text) : ''))
+            .filter(Boolean)
+            .join('\n')
+        : '';
     case 'gemini':
-      return (
-        Array.isArray(body.candidates) &&
-        body.candidates.some(
-          (candidate) =>
-            Array.isArray(candidate?.content?.parts) &&
-            candidate.content.parts.some(
-              (part: { thought?: boolean; text?: unknown } | null) =>
-                part?.thought !== true && text(part?.text),
-            ),
-        )
-      );
+      return Array.isArray(body.candidates)
+        ? (body.candidates
+            .map((candidate) =>
+              Array.isArray(candidate?.content?.parts)
+                ? candidate.content.parts
+                    .map((part: { thought?: boolean; text?: unknown } | null) =>
+                      part?.thought !== true ? text(part?.text) : '',
+                    )
+                    .filter(Boolean)
+                    .join('\n')
+                : '',
+            )
+            .find(Boolean) ?? '')
+        : '';
   }
 }
 
-export async function testModel(
+async function requestModelTest(
   baseUrl: string,
   key: string,
   model: string,
-  protocol: ProviderProtocol = 'openai-responses',
+  protocol: ProviderProtocol,
+  vision?: ReturnType<typeof createVisionProbe>,
 ) {
   const endpoint = normalizeProviderBaseUrl(baseUrl);
   if (!endpoint) throw new AuthError('EndPoint 需要完整的 HTTP 或 HTTPS URL。', 'USAGE');
   const url = new URL(endpoint);
-  const { path, headers, body } = modelTestRequest(protocol, key, model);
-  let response: Response;
+  const { path, headers, body } = modelTestRequest(protocol, key, model, vision);
   try {
-    response = await fetch(endpoint + path, {
+    return await fetch(endpoint + path, {
       method: 'POST',
       redirect: 'error',
       signal: AbortSignal.timeout(15000),
@@ -478,14 +584,73 @@ export async function testModel(
   } catch {
     throw new AuthError('服务连接超时或地址不可达，请检查地址后重试。');
   }
+}
+
+export async function testModel(
+  baseUrl: string,
+  key: string,
+  model: string,
+  protocol: ProviderProtocol = 'openai-responses',
+) {
+  const response = await requestModelTest(baseUrl, key, model, protocol);
   if (!response.ok) {
     await response.body?.cancel();
     if ([401, 403].includes(response.status)) throw new AuthError('密钥无效或没有使用此模型的权限。');
     if (response.status === 429) throw new AuthError('服务限流或额度不足，请稍后重试。');
     throw new AuthError('模型测试失败，请检查所选模型与服务地址。');
   }
-  if (!hasReply(protocol, await response.json().catch(() => null)))
+  if (!modelReply(protocol, await response.json().catch(() => null)))
     throw new AuthError('模型没有返回有效的对话响应，请更换模型或检查服务地址。');
+}
+
+type VisionTestResult =
+  | { status: 'verified' | 'unsupported' }
+  | {
+      status: 'unknown';
+      reason: 'connection' | 'authentication' | 'rate_limit' | 'rejected' | 'incorrect_answer';
+    };
+
+function rejectsImageInput(value: unknown) {
+  if (typeof value !== 'object' || value === null || !('error' in value)) return false;
+  const error = value.error;
+  if (typeof error !== 'object' || error === null) return false;
+  if (
+    'code' in error &&
+    typeof error.code === 'string' &&
+    /^(?:image_input_not_supported|unsupported_image_input|vision_not_supported)$/.test(error.code)
+  )
+    return true;
+  return (
+    'message' in error &&
+    typeof error.message === 'string' &&
+    /(?:not support|doesn't support|no support for|unsupported) (?:for )?(?:image inputs?|vision)|(?:image input|vision) (?:is )?not supported|不支持(?:图片|图像|视觉)输入/i.test(
+      error.message,
+    )
+  );
+}
+
+export async function testModelVision(
+  baseUrl: string,
+  key: string,
+  model: string,
+  protocol: ProviderProtocol = 'openai-responses',
+): Promise<VisionTestResult> {
+  const probe = createVisionProbe();
+  const response = await requestModelTest(baseUrl, key, model, protocol, probe).catch(() => undefined);
+  if (!response) return { status: 'unknown', reason: 'connection' };
+  if (response.status === 401 || response.status === 403 || response.status === 429) {
+    await response.body?.cancel();
+    return { status: 'unknown', reason: response.status === 429 ? 'rate_limit' : 'authentication' };
+  }
+  const body: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    if ([400, 415, 422].includes(response.status) && rejectsImageInput(body))
+      return { status: 'unsupported' };
+    return { status: 'unknown', reason: 'rejected' };
+  }
+  return probe.matches(modelReply(protocol, body))
+    ? { status: 'verified' }
+    : { status: 'unknown', reason: 'incorrect_answer' };
 }
 
 function parseProtocol(value: string): ProviderProtocol {
@@ -717,7 +882,7 @@ async function login(
   return { provider: id, models, tested: false, defaultModel };
 }
 
-const modelPickerTitle = 'Model · 上下文 / USD/1M（入/出，≈估算）';
+const modelPickerTitle = 'Model · 上下文 / USD/1M（入/出）';
 
 function modelChoice(model: DiscoveredModel): ChoiceItem {
   const shortId = model.id.split('/').at(-1) ?? model.id;
@@ -727,26 +892,31 @@ function modelChoice(model: DiscoveredModel): ChoiceItem {
     displayAlias && displayAlias !== modelAlias(model.id) && displayAlias !== modelAlias(shortId)
       ? `${model.id} · ${displayName}`
       : model.id;
-  const context = model.contextWindow === undefined ? '—' : formatTokenCompact(model.contextWindow);
   return {
     label,
-    detail: `${context}  ${modelCost(model) ?? '—'}`,
+    detail: `${formatDiscoveredModelCapabilities(model)} · ${modelCost(model) ?? '价格未知'}`,
     ...(model.displayName ? { search: model.displayName } : {}),
   };
 }
 
 function modelCost(model: DiscoveredModel): string | undefined {
-  const exactPrice = model.priceSource === 'models.dev' || model.priceSource === 'opencode';
-  if (model.pricing)
-    return `${exactPrice ? '' : '≈'}$${model.pricing.inputPerMillion}/$${model.pricing.outputPerMillion}`;
+  const reference = model.referencePricing;
+  if (reference)
+    return `上游参考价 $${reference.pricing.inputPerMillion}/$${reference.pricing.outputPerMillion} · models.dev/${reference.source}`;
+  if (model.pricing) {
+    const cost = `$${model.pricing.inputPerMillion}/$${model.pricing.outputPerMillion}`;
+    if (model.priceSource === 'models.dev-estimate') return `上游参考价 ${cost} · models.dev`;
+    if (model.priceSource === undefined) return `内置参考价 ${cost}`;
+    return cost;
+  }
 }
 
 function wizardModelChoice(model: DiscoveredModel, protocol: ProviderProtocol) {
   const metadata = [
     model.protocol ?? protocol,
-    model.contextWindow && formatTokenCompact(model.contextWindow).toUpperCase(),
+    formatDiscoveredModelCapabilities(model),
     (model.reasoningModel ?? !!model.reasoningEfforts?.length) && 'reasoning',
-    modelCost(model),
+    modelCost(model) ?? '价格未知',
   ];
   return { value: model.id, label: modelChoice(model).label, hint: metadata.filter(Boolean).join(' · ') };
 }
