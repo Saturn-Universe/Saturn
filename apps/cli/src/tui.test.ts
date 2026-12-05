@@ -1042,6 +1042,27 @@ it('renders one color-coded orbit-tree row and click target per active satellite
   expect(compactPlain).not.toContain('old-done-0');
 });
 
+it('keeps detaching visible on a narrow Worker view with pending approval', () => {
+  const frame = renderOrbitalFrame(
+    model({
+      activeRun: true,
+      detaching: true,
+      teamMember: 'worker',
+      boardUrl: 'http://127.0.0.1:45678',
+      approvalPrompt: {
+        approvalId: 'approval',
+        toolCallId: 'call',
+        toolName: 'shell',
+        resources: [],
+        reason: 'Await approval',
+      },
+    }),
+    22,
+    10,
+  );
+  expect(frame.lines.join('\n')).toContain('正在分离');
+});
+
 it('requires double Ctrl+C within 2000ms to exit and ignores Ctrl+D', async () => {
   vi.useFakeTimers();
   const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
@@ -2326,6 +2347,49 @@ it('opens a temporary /btw overlay during a run and consumes its close keys', as
     }
     expect(interrupt).not.toHaveBeenCalled();
     expect(await tui.waitForSubmission()).toBe('next main prompt');
+  } finally {
+    tui.leave();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
+it('shares pending operator requests across timelines and dispatches a response during a follow', async () => {
+  const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model({ activeRun: true }) });
+  const immediate = vi.fn();
+  tui.onImmediateSubmission(immediate);
+  const screen = () => stripAnsi(String(output.mock.calls.at(-1)?.[0]));
+
+  try {
+    tui.enter();
+    tui.setEntry({ kind: 'assistant', text: 'Main history' });
+    tui.timelineFor('worker').setEntry({ kind: 'assistant', text: 'Worker history' });
+    tui.updateTelemetry({
+      operatorRequests: [
+        { kind: 'approval', text: '[Operator · main] request-id\nWhich fruit?\n  pear  Pear' },
+      ],
+    });
+    tui.renderNow();
+    expect(screen()).toContain('Main history');
+    expect(screen()).toContain('[Operator · main] request-id');
+
+    tui.selectTimeline('worker');
+    tui.renderNow();
+    expect(screen()).toContain('Worker history');
+    expect(screen()).toContain('request-id');
+    expect(screen()).toContain('Which fruit?');
+    expect(screen()).not.toContain('Main history');
+
+    process.stdin.emit('data', 'queued prompt\r/respond request-id choice pear\r');
+    expect(immediate).toHaveBeenCalledExactlyOnceWith('/respond request-id choice pear');
+    expect(await tui.waitForSubmission()).toBe('queued prompt');
+    tui.updateTelemetry({ operatorRequests: [] });
+    tui.renderNow();
+    expect(screen()).not.toContain('request-id');
   } finally {
     tui.leave();
     output.mockRestore();

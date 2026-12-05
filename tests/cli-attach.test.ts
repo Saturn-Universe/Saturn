@@ -179,6 +179,47 @@ it('accepts a caught-up progress query when the global cursor is ahead of a comp
   }
 });
 
+it('publishes changes to the completion guard reason without new events', async () => {
+  const reasons = [undefined, 'Waiting for review', 'Waiting for review', undefined, undefined];
+  let calls = 0;
+  const displayed = vi.fn();
+  const host = await serve(({ requestId }, socket) => {
+    const completionGuardReason = reasons[calls++];
+    socket.end(
+      encodeReply({
+        requestId,
+        ok: true,
+        result: {
+          runId: 'run',
+          cursor: '7',
+          status: calls === reasons.length ? 'completed' : 'running',
+          hasMore: false,
+          events: [],
+          ...(completionGuardReason ? { completionGuardReason } : {}),
+        },
+      }),
+    );
+  });
+  try {
+    await attach(
+      root,
+      argumentsFor(['attach', 'run', '--after', '7', '--poll-ms', '1', '--timeout-ms', '1000']),
+      displayed,
+      new AbortController().signal,
+    );
+    expect(
+      displayed.mock.calls.map(([frame]) => [frame.result.status, frame.result.completionGuardReason]),
+    ).toEqual([
+      ['running', undefined],
+      ['running', 'Waiting for review'],
+      ['running', undefined],
+      ['completed', undefined],
+    ]);
+  } finally {
+    await host.close();
+  }
+});
+
 it.each([true, false])(
   'publishes retained metric changes only for interactive progress (%s)',
   async (interactiveProgress) => {

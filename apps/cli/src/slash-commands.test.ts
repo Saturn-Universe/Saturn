@@ -248,6 +248,32 @@ it.each([
   expect(hooks.followRun).toHaveBeenCalledExactlyOnceWith(runId, '19');
 });
 
+it('responds immediately to the followed Run without starting another observer', async () => {
+  const runId = 'attached-run';
+  const requestId = 'operator-request';
+  const state = { ...createState(), lastRunId: 'latest-run-in-session' };
+  const { hooks, lines } = createHooks();
+  hooks.getFollowedRunId = () => runId;
+  hooks.onOperatorResponse = vi.fn();
+  const request = vi.mocked(client.request);
+  request.mockResolvedValueOnce({
+    requestId,
+    ok: true,
+    result: { runId, requestId, cursor: '21', outcome: 'resolved' },
+  });
+
+  const command = `/respond ${requestId} cancel`;
+  expect(isImmediateSlashCommand(command, true)).toBe(true);
+  expect(isImmediateSlashCommand(command)).toBe(false);
+  await expect(handleSlashCommand(command, state, hooks)).resolves.toBe('continue');
+  expect(request.mock.calls.map(([, sent]) => sent)).toEqual([
+    { type: 'operator.respond', runId, requestId, response: { kind: 'cancel' } },
+  ]);
+  expect(hooks.followRun).not.toHaveBeenCalled();
+  expect(hooks.onOperatorResponse).toHaveBeenCalledExactlyOnceWith(runId, requestId);
+  expect(lines).toEqual([`Operator response sent · ${requestId}`]);
+});
+
 describe('selecting an approval within the current run', () => {
   const runId = 'run-approval';
   const pending = [

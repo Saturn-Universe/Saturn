@@ -47,6 +47,7 @@ import {
   ensureSessionId,
   ensureWorkspaceId,
   handleSlashCommand,
+  isOperatorResponseCommand,
 } from './slash-commands.js';
 import type { ReplHooks, ReplState, SubmitRunOptions } from './slash-commands.js';
 import type { CliResult } from './results.js';
@@ -160,10 +161,13 @@ function activeRestartMessage(targetMode?: string): string {
   return `当前有正在执行的任务，请等待完成或先 /cancel 后再${operation}`;
 }
 
+type PendingApprovalSnapshot = PendingApprovalView & { readonly expiresAt?: string | undefined };
+
 function createApprovalQueue(
   root: string,
   prompt: (pending: PendingApprovalView, signal: AbortSignal) => Promise<'y' | 'n' | 'd' | null>,
   report: (text: string) => void,
+  onPending?: (snapshot: readonly PendingApprovalSnapshot[]) => void,
 ) {
   let pending: readonly PendingApprovalView[] = [];
   let active: { approvalId: string; controller: AbortController } | undefined;
@@ -179,7 +183,7 @@ function createApprovalQueue(
       const { approvalId, toolCallId, toolName } = approval;
       if (approval.operator) {
         shown.add(approvalId);
-        report(renderOperatorRequest(approvalId, approval.operator, approval.memberId));
+        if (!onPending) report(renderOperatorRequest(approvalId, approval.operator, approval.memberId));
         continue;
       }
       const controller = new AbortController();
@@ -222,17 +226,21 @@ function createApprovalQueue(
     }
   }
 
+  function observe(snapshot: readonly PendingApprovalSnapshot[]) {
+    receivedSnapshot = true;
+    onPending?.(snapshot);
+    update(snapshot);
+  }
+
   return {
     observe(snapshot: readonly PendingApprovalView[] | undefined) {
-      if (!snapshot) return;
-      receivedSnapshot = true;
-      update(snapshot);
+      if (snapshot) observe(snapshot);
     },
     async finishPause(runId: string, reason: string | undefined, signal: AbortSignal) {
       if (!receivedSnapshot && reason === 'approval') {
         const details = await sendHostCommand(root, { type: 'run.query', runId }, { signal });
         if (signal.aborted) return;
-        update(
+        observe(
           (details.tools ?? []).flatMap(({ call, memberId, approval }) => {
             if (approval?.status !== 'pending') return [];
             return [
@@ -270,6 +278,7 @@ function isSessionScopedEvent(type: string): boolean {
 
 export function showTeamEvent(event: RenderProgressEvent, member: ReplState['member']): boolean {
   if (event.type.startsWith('tool.approval.')) return true;
+  if (!member && event.type === 'turn.interrupted' && event.limit?.scope === 'worker') return true;
   if (event.type === 'run.team.message.sent')
     return member ? event.to === member.id || event.from === member.id : event.to === 'main';
   if (member) {
@@ -751,6 +760,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   let liveStatus: string | undefined;
   let liveAgents: CliResult['liveAgents'];
   let interruptingRun: string | undefined;
+  let detachingRun: string | undefined;
   let observedResumeState: { runId: string; state: 'paused' | 'checkpoint' | 'finished' } | undefined;
 
   const tui: OrbitalTui = createOrbitalTui({
@@ -835,6 +845,70 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   };
 
   let sessionToken = new AbortController();
+  let operatorRequestRunId: string | undefined;
+  let operatorRequests: readonly PendingApprovalSnapshot[] = [];
+  let operatorRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+  const answeredOperatorRequests = new Set<string>();
+  const activeOperatorResponses = new Map<Promise<unknown>, string>();
+
+  function scheduleOperatorRefresh() {
+    clearTimeout(operatorRefreshTimer);
+    const runId = operatorRequestRunId;
+    if (exiting || followingRun || !runId || !operatorRequests.length) return;
+    operatorRefreshTimer = setTimeout(() => void refreshOperatorRequests(runId), 1000);
+    operatorRefreshTimer.unref();
+  }
+
+  function updateOperatorRequests(runId: string | undefined, pending: readonly PendingApprovalSnapshot[]) {
+    if (runId !== operatorRequestRunId) answeredOperatorRequests.clear();
+    operatorRequestRunId = runId;
+    const next = pending.filter(
+      ({ approvalId, operator, expiresAt }) =>
+        operator &&
+        !answeredOperatorRequests.has(approvalId) &&
+        !(expiresAt && Date.parse(expiresAt) <= Date.now()),
+    );
+    if (
+      next.length !== operatorRequests.length ||
+      next.some(({ approvalId }, index) => approvalId !== operatorRequests[index]?.approvalId)
+    ) {
+      tui.updateTelemetry({
+        operatorRequests: next.map(({ approvalId, operator, memberId }) => ({
+          kind: 'approval',
+          text: renderOperatorRequest(approvalId, operator!, memberId),
+        })),
+      });
+    }
+    operatorRequests = next;
+    scheduleOperatorRefresh();
+  }
+
+  async function refreshOperatorRequests(runId: string) {
+    const signal = sessionToken.signal;
+    const current = () => !exiting && !signal.aborted && !followingRun && operatorRequestRunId === runId;
+    try {
+      if (!current()) return;
+      const page = await sendHostCommand(
+        state.workdir,
+        { type: 'run.progress', runId, after: state.runCursors.get(runId) ?? '0', limit: 1 },
+        { signal },
+      );
+      if (!current()) return;
+      if (!page.pendingApprovals) {
+        updateOperatorRequests(runId, operatorRequests);
+        return;
+      }
+      updateOperatorRequests(runId, page.pendingApprovals);
+      const onlyOperator =
+        operatorRequests.length > 0 && page.pendingApprovals.every(({ operator }) => operator);
+      tui.updateTelemetry({
+        pauseReason: page.status === 'paused' ? (onlyOperator ? 'operator' : page.pauseReason) : undefined,
+      });
+    } catch {
+      if (current()) updateOperatorRequests(runId, operatorRequests);
+    }
+  }
+
   let viewGeneration = 0;
   let restoredSessionId: string | undefined;
   let restoringSummary: ReturnType<typeof refreshSummary> | undefined;
@@ -851,6 +925,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   function selectTimeline(targetId: string, runId = state.lastRunId) {
     const root = state.member?.parentSessionId ?? targetId;
     if (timelineRoot && timelineRoot !== root) {
+      updateOperatorRequests(undefined, []);
       for (const { loader } of viewHistory.values()) loader.close();
       viewHistory.clear();
       viewedMembers.clear();
@@ -1062,6 +1137,16 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       const info = await restoringSummary;
       if (signal.aborted || exiting || state.sessionId !== targetId) return;
       const hadFollowingRun = Boolean(followingRun);
+      if (
+        !hadFollowingRun &&
+        !state.member &&
+        info?.latestRun?.status === 'paused' &&
+        info.latestRun.pauseReason === 'approval'
+      ) {
+        const runId = info.latestRun.id;
+        if (operatorRequestRunId !== runId) updateOperatorRequests(runId, []);
+        void refreshOperatorRequests(runId);
+      }
       const selectedHistory = bindHistory(targetId);
       selectedHistory.firstLoad ??= selectedHistory.loader.load();
       await selectedHistory.firstLoad;
@@ -1105,7 +1190,14 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   gatewayTimer.unref();
   void refreshGatewayPresence();
   tui.onOlderHistory(() => void history?.loader.load());
-  tui.onDetach(runObserver.detach);
+  tui.onDetach(() => {
+    const runId = followingRun;
+    if (!runId || !runObserver.active || detachingRun === runId) return;
+    detachingRun = runId;
+    tui.updateTelemetry({ detaching: true });
+    tui.renderNow();
+    runObserver.detach();
+  });
   tui.onInterrupt?.(() => {
     const runId = followingRun;
     if (!runId || interruptingRun === runId) return;
@@ -1207,6 +1299,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   ): Promise<void> {
     if (followingRun) throw new Error('当前正在跟随一个任务');
     followingRun = runId;
+    if (operatorRequestRunId !== runId) updateOperatorRequests(runId, []);
+    else scheduleOperatorRefresh();
     if (!viewedMembers.has('main')) viewedMembers.set('main', { member: undefined });
     viewedMembers.set(currentViewKey(), { member: state.member, runId });
     liveParentSessionId =
@@ -1226,6 +1320,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     const liveThinking = new Map<string, { requestId: string; text: string; streaming: boolean }>();
     let renderedViewGeneration = viewGeneration;
     let pauseReason: string | undefined;
+    let detached = false;
     let terminalStatus: TerminalRunStatus | undefined;
     let resumableCheckpoint =
       observedResumeState?.runId === runId && observedResumeState.state === 'checkpoint';
@@ -1236,8 +1331,9 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       state.workdir,
       (pending, signal) => tui.promptApproval(pending, signal),
       (text) => {
-        if (!exiting) tui.appendEntry('approval', text);
+        if (!exiting && !detached) tui.appendEntry('approval', text);
       },
+      (pending) => updateOperatorRequests(runId, pending),
     );
     const modelRead = new AbortController();
     void sendHostCommand(state.workdir, { type: 'run.model', runId }, { signal: modelRead.signal })
@@ -1376,6 +1472,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     };
 
     const thinkingStartedAt = Date.now();
+    let completionGuardReason: string | undefined;
     let currentThinking: ThinkingPhase | undefined = {
       label: 'Saturn Orbiting',
       startedAt: thinkingStartedAt,
@@ -1393,6 +1490,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     tui.updateTelemetry({
       activeRun: true,
       pauseReason: undefined,
+      completionGuardReason: undefined,
       thinking: currentThinking,
       runStartedAt: runStarts.get(runId),
       satellites: [...satellites],
@@ -1404,7 +1502,18 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         runId,
         after: initialAfter,
         interactiveProgress: true,
-        approvals,
+        approvals: {
+          observe: approvals.observe,
+          get resolved() {
+            return approvals.resolved + answeredOperatorRequests.size;
+          },
+          async finishPause(id, reason, signal) {
+            await approvals.finishPause(id, reason, signal);
+            await Promise.all(
+              [...activeOperatorResponses].flatMap(([response, run]) => (run === id ? [response] : [])),
+            );
+          },
+        },
         onReconnect(message) {
           clearDraft();
           tui.appendEntry('system', message);
@@ -1762,7 +1871,14 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
           }
 
           const activeMemberKey = state.member?.id ?? 'main';
-          if (telemetryDirty || page.liveAgents || page.telemetry) {
+          const nextGuardReason = page.status === 'running' ? page.completionGuardReason : undefined;
+          if (
+            telemetryDirty ||
+            page.liveAgents ||
+            page.telemetry ||
+            nextGuardReason !== completionGuardReason
+          ) {
+            completionGuardReason = nextGuardReason;
             retainedContextTelemetry = mergeAgentContextMetrics(
               retainedContextTelemetry,
               page.telemetry?.[activeMemberKey],
@@ -1773,6 +1889,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
               inboxCount,
               todos: [...todos],
               thinking: currentThinking,
+              completionGuardReason,
               liveAgents: page.liveAgents,
               usage: retainedContextTelemetry,
             });
@@ -1784,6 +1901,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       if (exiting || !result) return;
 
       if (result.detached) {
+        detached = true;
         tui.setEntry({
           kind: 'system',
           text: '[已分离] 已暂停跟随当前任务，输入 /attach 可继续查看',
@@ -1830,12 +1948,17 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     } finally {
       if (sandboxTimer) clearInterval(sandboxTimer);
       modelRead.abort();
-      await approvals.close();
+      const closingApprovals = approvals.close();
+      if (detached) void closingApprovals;
+      else await closingApprovals;
       if (interruptingRun === runId) interruptingRun = undefined;
+      if (detachingRun === runId) detachingRun = undefined;
       followingRun = undefined;
       if (terminalStatus) {
+        updateOperatorRequests(undefined, []);
         if (unfinishedRun === runId) unfinishedRun = undefined;
       } else {
+        scheduleOperatorRefresh();
         unfinishedRun = runId;
         if (scheduledUpdate && !exiting) {
           scheduledUpdate = undefined;
@@ -1882,7 +2005,9 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         }
         tui.updateTelemetry({
           activeRun: false,
+          detaching: false,
           pauseReason,
+          completionGuardReason: undefined,
           statusHint: undefined,
           thinking: undefined,
           liveAgents: undefined,
@@ -1891,7 +2016,9 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
           inboxCount,
           todos: [...todos],
         });
-        await Promise.all([refreshSummary(), refreshHostStatus(sessionToken.signal, true)]);
+        const refreshed = Promise.all([refreshSummary(), refreshHostStatus(sessionToken.signal, true)]);
+        if (detached) void refreshed;
+        else await refreshed;
       }
     }
   }
@@ -1990,6 +2117,14 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     requestUpdate,
     submitAndFollow,
     followRun,
+    getFollowedRunId: () => followingRun,
+    getOperatorRequestRunId: (id) =>
+      operatorRequests.some(({ approvalId }) => approvalId === id) ? operatorRequestRunId : undefined,
+    onOperatorResponse(runId, requestId) {
+      if (runId !== operatorRequestRunId) return;
+      answeredOperatorRequests.add(requestId);
+      updateOperatorRequests(runId, operatorRequests);
+    },
     ensureConnected,
     refreshHostStatus: connection.refreshSnapshot,
     isRunActive: () => Boolean(followingRun),
@@ -2089,6 +2224,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       }
     },
     onSessionChanged(info) {
+      if (operatorRequestRunId !== info.latestRun?.id) updateOperatorRequests(undefined, []);
       if (followingRun && info.latestRun?.id === followingRun) {
         liveParentSessionId = info.member?.parentSessionId ?? info.id;
         if (info.member) liveMemberSessions.set(info.member.id, info.member.agentSessionId);
@@ -2173,9 +2309,16 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   });
 
   tui.onImmediateSubmission((value) => {
-    void handleSlashCommand(value, state, hooks).catch((error) => {
+    const runId = followingRun;
+    const respond = isOperatorResponseCommand(value);
+    if (respond && !runId) return false;
+    const submitted = handleSlashCommand(value, state, hooks).catch((error) => {
       if (!exiting) tui.appendEntry('error', formatCliError(error));
     });
+    if (respond && runId) {
+      activeOperatorResponses.set(submitted, runId);
+      void submitted.then(() => activeOperatorResponses.delete(submitted));
+    }
   });
   tui.onSteer(async (text) => {
     try {
@@ -2213,6 +2356,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     }
   } finally {
     exiting = true;
+    clearTimeout(operatorRefreshTimer);
     clearInterval(gatewayTimer);
     stopUpdateNotice();
     runObserver.close();

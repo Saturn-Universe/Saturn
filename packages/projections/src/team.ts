@@ -453,11 +453,16 @@ export function projectTeamStopRequest(
     reason.length > 4000
   )
     invalid('member stop requires a running or paused worker and the main coordinator');
+  const stopRequest = {
+    requestedBy,
+    reason,
+    ...(lead && {
+      requestedByActor: { kind: actor.kind, memberId: actor.memberId, name: actor.name, role: actor.role },
+    }),
+  };
   s.teams[runId] = {
     ...team,
-    members: team.members.map((member) =>
-      member === worker ? { ...member, stopRequest: { requestedBy, reason } } : member,
-    ),
+    members: team.members.map((member) => (member === worker ? { ...member, stopRequest } : member)),
   };
 }
 

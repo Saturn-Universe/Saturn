@@ -134,6 +134,7 @@ export interface RenderProgressEvent {
     readonly required?: number;
     readonly unknownUsageTokens?: number;
     readonly triggeredByUnknownUsage?: boolean;
+    readonly scope?: 'worker';
   };
   readonly checkpoint?: boolean;
   readonly dataReviewRounds?: readonly {
@@ -615,6 +616,21 @@ export function renderProgressEvent(event: RenderProgressEvent): string | undefi
         : undefined;
     case 'turn.resumed':
       return event.memberId ? `${green(`[${event.memberId}]`)} running` : undefined;
+    case 'turn.interrupted': {
+      const { limit } = event;
+      if (
+        event.reason !== 'limit' ||
+        limit?.resource !== 'tokens' ||
+        limit.scope !== 'worker' ||
+        limit.required === undefined ||
+        limit.required <= limit.max
+      ) {
+        return undefined;
+      }
+      const required = formatTokenExact(limit.required - limit.used);
+      const available = formatTokenExact(Math.max(0, limit.max - limit.used));
+      return `${yellow(`[Worker${actor}]`)} 模型请求未发送 · 至少需预留 ${required} token · 剩余 ${available} token`;
+    }
     case 'run.completed':
       return `${green('[Run]')} completed`;
     case 'run.cancelled':
@@ -1179,6 +1195,8 @@ export function renderConversationEvent(event: RenderProgressEvent): Conversatio
     }
     case 'run.cancelled':
       return { text: '运行已取消', ...(rendered ? { detail: rendered } : {}) };
+    case 'turn.interrupted':
+      return rendered ? { text: stripAnsi(rendered), tone: 'warn' } : undefined;
     case 'step.started':
       return { text: '', detail: `[Step${actor}] ${event.step?.kind ?? ''} started (${event.stepId ?? ''})` };
     case 'model.failed':
