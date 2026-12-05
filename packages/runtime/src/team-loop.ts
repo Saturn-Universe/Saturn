@@ -57,7 +57,6 @@ interface Dependencies {
     id: AgentSessionId,
     member: TeamMemberConfig,
   ) => Promise<RunConfig>;
-  pendingSteers?: Map<CommandId, { readonly commandId: CommandId; readonly content: string }>;
   onWorkerStart?: (input: {
     readonly runId: RunId;
     readonly memberId: string;
@@ -667,15 +666,19 @@ export async function driveTeam(
         );
         const unreadForMain = inbox.filter((message) => message.to === teamRootId && !message.readAt);
 
-        const waitingForInput = new Set(
-          run.deliveries?.filter((item) => item.status === 'accepted').map((item) => item.agentSessionId),
-        );
-        const hasPendingSteer = Boolean(
-          d.pendingSteers?.size || waitingForInput.has(latestMain.agentSessionId),
+        const pendingDeliveries = run.deliveries?.filter((item) => item.status === 'accepted') ?? [];
+        const waitingForInput = new Set(pendingDeliveries.map((item) => item.agentSessionId));
+        const mainHasPendingInput = waitingForInput.has(latestMain.agentSessionId);
+        // Use the coordinator wake prompt for steering routed through the idle local fallback.
+        const mainHasLocalIdleSteer = pendingDeliveries.some(
+          (item) =>
+            item.kind === 'steer' &&
+            item.agentSessionId === latestMain.agentSessionId &&
+            item.key === `steer:${item.commandId}`,
         );
         if (
           latestMain.status === 'completed' &&
-          !hasPendingSteer &&
+          !mainHasPendingInput &&
           (!asyncCoordinator ||
             (activeWorkers.length === 0 &&
               unreportedFinished.length === 0 &&
@@ -752,7 +755,7 @@ export async function driveTeam(
           !inFlight.has(teamRootId) &&
           latestMain.status !== 'running' &&
           latestMain.status !== 'paused' &&
-          (latestMain.status === 'queued' || unreadForMain.length > 0 || watchdogDue || hasPendingSteer);
+          (latestMain.status === 'queued' || unreadForMain.length > 0 || watchdogDue || mainHasPendingInput);
         const depth1Cap = mainEnv.config.teamMaxActiveDepth1;
         const activeDepth1Count =
           depth1Cap !== undefined
@@ -832,13 +835,6 @@ export async function driveTeam(
                 })
                 .join('\n');
             let taskText: string;
-            const drainedSteers =
-              member.id === teamRootId && d.pendingSteers && d.pendingSteers.size > 0
-                ? [...d.pendingSteers.values()]
-                : [];
-            const steerHeader = drainedSteers.length
-              ? `[User Steering Directive]\n${drainedSteers.map((entry) => entry.content).join('\n\n')}\n\n`
-              : '';
             if (member.id === teamRootId) {
               const hasFailureReport = directReports.some(
                 ({ text }) => text.includes('"status":"failed"') || text.includes('reached its'),
@@ -846,15 +842,15 @@ export async function driveTeam(
               const failureGuidance = hasFailureReport
                 ? 'One or more workers failed or terminated early above: inspect the error/tool evidence, fix any configuration/scope issue, and re-dispatch replacement worker(s) with new member IDs while respecting max_active_challenges.'
                 : undefined;
-              if (drainedSteers.length > 0 && activeWorkers.length > 0 && unreadReports.length === 0) {
-                taskText = `${steerHeader}${[
-                  `User steering directive received while ${activeWorkers.length} worker(s) remain active:`,
+              if (mainHasLocalIdleSteer && activeWorkers.length > 0 && unreadReports.length === 0) {
+                taskText = [
+                  `${BACKGROUND_CONTEXT_PREFIX}User steering received while ${activeWorkers.length} worker(s) remain active:`,
                   formatActiveWorkersList(),
                   '',
-                  'Act on the user directive above (including any `spawn_team` dispatch or reallocation), then end your turn to return to Idle / Watching mode.',
-                ].join('\n')}`;
+                  'Act on the user steering message, then end your turn to return to Idle / Watching mode.',
+                ].join('\n');
               } else if (asyncCoordinator && activeWorkers.length > 0 && unreadReports.length > 0) {
-                taskText = `${steerHeader}${reportsBlock}${[
+                taskText = `${reportsBlock}${[
                   `Incremental team update received while ${activeWorkers.length} worker(s) remain active:`,
                   formatActiveWorkersList(),
                   ...(failureGuidance ? [failureGuidance] : []),
@@ -870,7 +866,7 @@ export async function driveTeam(
                   'Review worker progress and fill open slots if needed via `spawn_team`, then end your turn to return to Idle / Watching mode.',
                 ].join('\n');
               } else {
-                taskText = `${steerHeader}${reportsBlock}${[
+                taskText = `${reportsBlock}${[
                   ...(failureGuidance
                     ? [failureGuidance]
                     : ['All team workers have completed their tasks and reported back to you above.']),
@@ -901,7 +897,6 @@ export async function driveTeam(
                 },
               }),
             );
-            for (const entry of drainedSteers) d.pendingSteers?.delete(entry.commandId);
           }
           const previousReports = inbox.some(({ to, readAt }) => to === member.id && readAt);
           // An incremental plan resets the main member's turnId, but the next wake starts a new turn.

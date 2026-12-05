@@ -328,13 +328,19 @@ export interface OrbitalTuiOptions {
   >;
 }
 
-export interface OrbitalTui {
-  enter(): void;
-  leave(): void;
-  appendEntry(kind: OrbitalEntryKind, text: string): void;
+export interface OrbitalTimeline {
   setEntry(entry: OrbitalEntry, key?: string, beforeKey?: string): void;
   rekeyEntry(from: string, to: string): void;
   removeEntry(key: string): void;
+}
+
+export interface OrbitalTui extends OrbitalTimeline {
+  enter(): void;
+  leave(): void;
+  appendEntry(kind: OrbitalEntryKind, text: string): void;
+  selectTimeline(key: string): void;
+  timelineFor(key: string): OrbitalTimeline;
+  resetTimelines(): void;
   clearEntries(): void;
   showHistoryPreview(entries: readonly OrbitalEntry[]): void;
   prependHistory(entries: readonly (OrbitalEntry & { readonly key: string })[]): void;
@@ -2044,12 +2050,24 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   const hints = options.hints;
 
   let telemetry: OrbitalTuiOptions['initialModel'] = { ...options.initialModel };
-  const entries: (OrbitalEntry & { readonly key?: string })[] = [];
+  interface TimelineFeed {
+    readonly entries: (OrbitalEntry & { readonly key?: string })[];
+    historyPreview: readonly OrbitalEntry[];
+    scrollOffset: number;
+    newFeedOutput: boolean;
+    scrollAnchor?: FeedAnchor | undefined;
+  }
+  const timelines = new Map<string, TimelineFeed>();
+  function timelineFeed(key: string) {
+    let timeline = timelines.get(key);
+    if (!timeline) {
+      timeline = { entries: [], historyPreview: [], scrollOffset: 0, newFeedOutput: false };
+      timelines.set(key, timeline);
+    }
+    return timeline;
+  }
+  let feed = timelineFeed('main');
   const feedLayout = new FeedLayout();
-  let historyPreview: readonly OrbitalEntry[] = [];
-  let scrollOffset = 0;
-  let newFeedOutput = false;
-  let scrollAnchor: FeedAnchor | undefined;
   let viewport: OrbitalFrame['viewport'] | undefined;
   let lastFrame: OrbitalFrame | undefined;
   type ActiveSelection = {
@@ -2120,14 +2138,15 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
 
   const buildViewModel = (): OrbitalViewModel => {
     const prompts = submissionQueue.filter(isPrompt);
-    const showPreview = historyPreview.length > 0 && entries.every((entry) => entry.kind === 'system');
+    const showPreview =
+      feed.historyPreview.length > 0 && feed.entries.every((entry) => entry.kind === 'system');
     return {
       ...telemetry,
       spinnerFrame,
-      entries: showPreview ? [...historyPreview, ...entries] : entries,
+      entries: showPreview ? [...feed.historyPreview, ...feed.entries] : feed.entries,
       ...(showPreview && !telemetry.statusHint ? { statusHint: '正在加载最新历史…' } : {}),
-      scrollOffset,
-      newFeedOutput,
+      scrollOffset: feed.scrollOffset,
+      newFeedOutput: feed.newFeedOutput,
       showDetails,
       focusArea,
       focusedSatelliteId,
@@ -2165,7 +2184,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       cols,
       rows,
       feedLayout,
-      scrollOffset > 0 ? scrollAnchor : undefined,
+      feed.scrollOffset > 0 ? feed.scrollAnchor : undefined,
     );
     lastFrame = frame;
     if (focusArea === 'sidebar') {
@@ -2176,9 +2195,9 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     viewport = frame.viewport;
     composerScrollOffset = frame.composerRegion.scrollOffset;
     if (viewport.rows > 0) {
-      scrollOffset = viewport.offset;
-      scrollAnchor = scrollOffset > 0 ? viewport.anchor : undefined;
-      if (!scrollOffset) newFeedOutput = false;
+      feed.scrollOffset = viewport.offset;
+      feed.scrollAnchor = feed.scrollOffset > 0 ? viewport.anchor : undefined;
+      if (!feed.scrollOffset) feed.newFeedOutput = false;
     }
     const body = frame.lines.map((line, i) => `\x1b[${i + 1};1H${line}`).join('');
     let overlay = '';
@@ -2233,35 +2252,63 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     });
   }
 
-  function setEntry(entry: OrbitalEntry, key?: string, beforeKey?: string) {
+  function setEntryIn(timeline: TimelineFeed, entry: OrbitalEntry, key?: string, beforeKey?: string) {
     const text = entry.text.replace(/\n+$/, '');
     if (!text && !entry.detail && !entry.activity) return;
+    const { entries } = timeline;
     const next = { ...entry, text, ...(key ? { key } : {}) };
     const index = key ? entries.findIndex((item) => item.key === key) : -1;
-    if (scrollOffset > 0 && text && text !== entries[index]?.text && !beforeKey) newFeedOutput = true;
+    if (timeline.scrollOffset > 0 && text && text !== entries[index]?.text && !beforeKey)
+      timeline.newFeedOutput = true;
     if (index >= 0) {
-      feedLayout.invalidate(historyPreview.length ? 0 : index);
+      if (timeline === feed) feedLayout.invalidate(timeline.historyPreview.length ? 0 : index);
       entries[index] = next;
     } else {
       const before = beforeKey ? entries.findIndex((item) => item.key === beforeKey) : -1;
-      feedLayout.invalidate(historyPreview.length ? 0 : before < 0 ? entries.length : before);
+      if (timeline === feed)
+        feedLayout.invalidate(timeline.historyPreview.length ? 0 : before < 0 ? entries.length : before);
       if (before < 0) entries.push(next);
       else {
         entries.splice(before, 0, next);
-        if (scrollAnchor && scrollAnchor.entry >= before)
-          scrollAnchor = { ...scrollAnchor, entry: scrollAnchor.entry + 1 };
+        if (timeline.scrollAnchor && timeline.scrollAnchor.entry >= before)
+          timeline.scrollAnchor = { ...timeline.scrollAnchor, entry: timeline.scrollAnchor.entry + 1 };
       }
     }
-    queueRender();
+    if (timeline === feed) queueRender();
   }
 
-  function removeEntry(key: string) {
-    const index = entries.findIndex((entry) => entry.key === key);
+  function removeEntryFrom(timeline: TimelineFeed, key: string) {
+    const index = timeline.entries.findIndex((entry) => entry.key === key);
     if (index < 0) return;
-    feedLayout.invalidate(historyPreview.length ? 0 : index);
-    entries.splice(index, 1);
-    if (scrollAnchor && scrollAnchor.entry > index)
-      scrollAnchor = { ...scrollAnchor, entry: scrollAnchor.entry - 1 };
+    if (timeline === feed) feedLayout.invalidate(timeline.historyPreview.length ? 0 : index);
+    timeline.entries.splice(index, 1);
+    if (timeline.scrollAnchor && timeline.scrollAnchor.entry > index)
+      timeline.scrollAnchor = { ...timeline.scrollAnchor, entry: timeline.scrollAnchor.entry - 1 };
+    if (timeline === feed) queueRender();
+  }
+
+  function rekeyEntryIn(timeline: TimelineFeed, from: string, to: string) {
+    if (from === to) return;
+    const { entries, scrollAnchor } = timeline;
+    const index = entries.findIndex((entry) => entry.key === from);
+    if (index < 0) return;
+    const existing = entries.findIndex((entry) => entry.key === to);
+    if (existing >= 0) {
+      if (scrollAnchor?.entry === index) timeline.scrollAnchor = { ...scrollAnchor, entry: existing };
+      removeEntryFrom(timeline, from);
+      return;
+    }
+    entries[index] = { ...entries[index]!, key: to };
+    if (timeline === feed) queueRender();
+  }
+
+  function showTimeline(timeline: TimelineFeed) {
+    if (timeline === feed) return;
+    feed = timeline;
+    feedLayout.invalidate(0);
+    clearDragScroll();
+    selection = undefined;
+    viewport = undefined;
     queueRender();
   }
 
@@ -2327,23 +2374,23 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   }
 
   function resetFeedScroll() {
-    scrollOffset = 0;
-    scrollAnchor = undefined;
-    newFeedOutput = false;
+    feed.scrollOffset = 0;
+    feed.scrollAnchor = undefined;
+    feed.newFeedOutput = false;
   }
 
   function scrollBy(delta: number) {
     if (!viewport?.rows) return;
-    const offset = Math.max(0, Math.min(viewport.maxOffset, scrollOffset + delta));
+    const offset = Math.max(0, Math.min(viewport.maxOffset, feed.scrollOffset + delta));
     if (delta > 0 && offset === viewport.maxOffset) {
-      if (!scrollOffset && viewport.maxOffset === 0) scrollAnchor = viewport.anchor;
+      if (!feed.scrollOffset && viewport.maxOffset === 0) feed.scrollAnchor = viewport.anchor;
       olderHistoryHandler?.();
     }
-    if (offset === scrollOffset) return;
+    if (offset === feed.scrollOffset) return;
     if (offset === 0) resetFeedScroll();
     else {
-      scrollOffset = offset;
-      scrollAnchor = undefined;
+      feed.scrollOffset = offset;
+      feed.scrollAnchor = undefined;
     }
     renderNow();
   }
@@ -2353,8 +2400,8 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       clearDragScroll();
       return;
     }
-    const atTopEdge = y <= 1 && scrollOffset < viewport.maxOffset;
-    const atBottomEdge = y >= viewport.rows && scrollOffset > 0;
+    const atTopEdge = y <= 1 && feed.scrollOffset < viewport.maxOffset;
+    const atBottomEdge = y >= viewport.rows && feed.scrollOffset > 0;
     if (!atTopEdge && !atBottomEdge) {
       clearDragScroll();
       return;
@@ -2367,11 +2414,11 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       }
       const px = selection.pointerX;
       const py = selection.pointerY;
-      if (py <= 1 && scrollOffset < viewport.maxOffset) {
+      if (py <= 1 && feed.scrollOffset < viewport.maxOffset) {
         scrollBy(1);
         if (lastFrame) updateFeedDragEnd(px, 1, lastFrame);
         renderNow();
-      } else if (py >= viewport.rows && scrollOffset > 0) {
+      } else if (py >= viewport.rows && feed.scrollOffset > 0) {
         scrollBy(-1);
         if (lastFrame) updateFeedDragEnd(px, lastFrame.viewport.rows, lastFrame);
         renderNow();
@@ -2577,7 +2624,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     const shouldAnimate =
       entered &&
       !left &&
-      (entries.length === 0 ||
+      (feed.entries.length === 0 ||
         telemetry.hostPhase === 'connecting' ||
         telemetry.activeRun ||
         Boolean(telemetry.thinking) ||
@@ -2596,7 +2643,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   };
 
   const emitSubmission = (value: string | null) => {
-    if (scrollOffset > 0 && (isPrompt(value) || /^\s*\/steer(?:\s|$)/i.test(value ?? ''))) {
+    if (feed.scrollOffset > 0 && (isPrompt(value) || /^\s*\/steer(?:\s|$)/i.test(value ?? ''))) {
       resetFeedScroll();
       renderNow();
     }
@@ -2991,7 +3038,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         renderNow();
       } else if (hadSelection) {
         renderNow();
-      } else if (buffer.length === 0 && scrollOffset > 0) {
+      } else if (buffer.length === 0 && feed.scrollOffset > 0) {
         resetFeedScroll();
         renderNow();
       } else if (telemetry.activeRun) {
@@ -3176,7 +3223,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     }
 
     if (key.name === 'end') {
-      if (!buffer.length && !palette && !hadSelection && scrollOffset > 0) resetFeedScroll();
+      if (!buffer.length && !palette && !hadSelection && feed.scrollOffset > 0) resetFeedScroll();
       cursor = buffer.length;
       syncComposerScrollToCursor();
       renderNow();
@@ -3316,46 +3363,55 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     },
 
     appendEntry(kind, text) {
-      setEntry({ kind, text });
+      setEntryIn(feed, { kind, text });
     },
 
-    setEntry,
+    setEntry(entry, key, beforeKey) {
+      setEntryIn(feed, entry, key, beforeKey);
+    },
     rekeyEntry(from, to) {
-      if (from === to) return;
-      const index = entries.findIndex((entry) => entry.key === from);
-      if (index < 0) return;
-      const existing = entries.findIndex((entry) => entry.key === to);
-      if (existing >= 0) {
-        if (scrollAnchor?.entry === index) scrollAnchor = { ...scrollAnchor, entry: existing };
-        removeEntry(from);
-        return;
-      }
-      entries[index] = { ...entries[index]!, key: to };
-      queueRender();
+      rekeyEntryIn(feed, from, to);
+    },
+    removeEntry(key) {
+      removeEntryFrom(feed, key);
+    },
+    selectTimeline(key) {
+      showTimeline(timelineFeed(key));
+    },
+    timelineFor(key) {
+      const timeline = timelineFeed(key);
+      return {
+        setEntry: (entry, entryKey, beforeKey) => setEntryIn(timeline, entry, entryKey, beforeKey),
+        removeEntry: (entryKey) => removeEntryFrom(timeline, entryKey),
+        rekeyEntry: (from, to) => rekeyEntryIn(timeline, from, to),
+      };
+    },
+    resetTimelines() {
+      timelines.clear();
+      showTimeline(timelineFeed('main'));
     },
     showHistoryPreview(preview) {
       feedLayout.invalidate(0);
-      historyPreview = preview;
+      feed.historyPreview = preview;
       queueRender();
     },
     prependHistory(history) {
-      if (historyPreview.length) {
+      if (feed.historyPreview.length) {
         feedLayout.invalidate(0);
-        historyPreview = [];
+        feed.historyPreview = [];
         clearDragScroll();
         selection = undefined;
-        scrollAnchor = undefined;
-        scrollOffset = 0;
+        feed.scrollAnchor = undefined;
+        feed.scrollOffset = 0;
         queueRender();
       }
-      const existing = new Set(entries.map((entry) => entry.key));
+      const existing = new Set(feed.entries.map((entry) => entry.key));
       const older = history.filter((entry) => !existing.has(entry.key));
       if (!older.length) return;
       feedLayout.invalidate(0);
-      entries.unshift(...older);
-      if (scrollAnchor && scrollOffset > 0) {
-        scrollAnchor = { ...scrollAnchor, entry: scrollAnchor.entry + older.length };
-      }
+      feed.entries.unshift(...older);
+      if (feed.scrollAnchor && feed.scrollOffset > 0)
+        feed.scrollAnchor = { ...feed.scrollAnchor, entry: feed.scrollAnchor.entry + older.length };
       queueRender();
     },
 
@@ -3363,14 +3419,12 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       olderHistoryHandler = fn;
     },
 
-    removeEntry,
-
     clearEntries() {
       feedLayout.invalidate(0);
       clearDragScroll();
       selection = undefined;
-      entries.length = 0;
-      historyPreview = [];
+      feed.entries.length = 0;
+      feed.historyPreview = [];
       resetFeedScroll();
       queueRender();
     },
