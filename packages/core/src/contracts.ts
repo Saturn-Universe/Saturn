@@ -497,7 +497,11 @@ export interface TeamMemberState {
   readonly agentSessionId: AgentSessionId;
   readonly turnId?: TurnId;
   readonly status: TeamMemberStatus;
-  readonly stopRequest?: { readonly requestedBy: 'main'; readonly reason: string };
+  readonly stopRequest?: {
+    readonly requestedBy: 'main';
+    readonly reason: string;
+    readonly requestedByActor?: Pick<MemberActor, 'kind' | 'memberId' | 'name' | 'role'>;
+  };
 }
 export type TeamMemberStatus = 'waiting' | 'stopped' | TurnStatus;
 export interface TeamTaskState {

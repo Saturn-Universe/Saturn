@@ -39,7 +39,7 @@ import {
 import type { TerminalPainter as Painter } from './terminal-text.js';
 import { renderCompactSaturnLogo, renderSaturnLogo } from './renderer.js';
 import type { ConversationEntry, PendingApprovalView, ToolActivity } from './renderer.js';
-import { isImmediateSlashCommand, SLASH_COMMAND_HINTS } from './slash-commands.js';
+import { isImmediateSlashCommand, isOperatorResponseCommand, SLASH_COMMAND_HINTS } from './slash-commands.js';
 import { createTerminalInput, decodeEnhancedKey } from './terminal-input.js';
 import { renderMarkdown } from './markdown.js';
 import { formatDuration, spinnerFrameMs } from './duration.js';
@@ -221,7 +221,9 @@ export interface OrbitalViewModel extends SlashCommandContext {
   readonly todos: readonly TodoItem[];
   readonly inboxCount: number;
   readonly activeRun: boolean;
+  readonly detaching?: boolean | undefined;
   readonly pauseReason?: string | undefined;
+  readonly completionGuardReason?: string | undefined;
   readonly thinking?: ThinkingPhase | undefined;
   readonly nowMs?: number | undefined;
   readonly runStartedAt?: number | undefined;
@@ -244,6 +246,7 @@ export interface OrbitalViewModel extends SlashCommandContext {
   readonly paletteState?: PaletteState | undefined;
   readonly paletteIndex?: number | undefined;
   readonly approvalPrompt?: PendingApprovalView | undefined;
+  readonly operatorRequests?: readonly OrbitalEntry[] | undefined;
   readonly choicePicker?: ChoicePicker | undefined;
   readonly secretPrompt?: { readonly label: string; readonly maskLength: number } | undefined;
   readonly providerWizard?: ProviderWizardView | undefined;
@@ -354,7 +357,7 @@ export interface OrbitalTui extends OrbitalTimeline {
   promptResumeSession?(items: readonly ResumeSessionChoice[]): Promise<string | null>;
   onDetach(fn: () => void): void;
   onInterrupt?(fn: () => void): void;
-  onImmediateSubmission(fn: (value: string) => void): void;
+  onImmediateSubmission(fn: (value: string) => boolean | void): void;
   onSteer(fn: (text: string) => Promise<boolean>): void;
   showSideQuestion(question: string, ask: (signal: AbortSignal) => Promise<string>): void;
   showInfoOverlay(title: string, load: (signal: AbortSignal) => Promise<string>, subtitle?: string): void;
@@ -476,6 +479,11 @@ function formatCoordinatorIdleLabel(activeWorkers: number): string {
 }
 
 function renderActivityLine(model: OrbitalViewModel, cols: number, p: Painter): string {
+  if (model.detaching) return fitCell(p.yellow(' 正在分离…'), cols);
+  if (model.activeRun && model.completionGuardReason) {
+    const reason = terminalText(model.completionGuardReason).replace(/\s+/g, ' ').trim();
+    return fitCell(p.yellow(` 等待完成条件 · ${reason}`), cols);
+  }
   const frame = Math.max(0, Math.floor(model.spinnerFrame ?? 0));
   const spinner = THINKING_SPINNER[frame % THINKING_SPINNER.length]!;
   const now = model.nowMs ?? Date.now();
@@ -1821,7 +1829,7 @@ function renderInputDock(
 
   const innerWidth = Math.max(4, cols - 8);
   const headerLines =
-    (model.activeRun || Boolean(model.thinking)) && !model.approvalPrompt && maxDockLines >= 4
+    maxDockLines >= 4 && (model.detaching || ((model.activeRun || model.thinking) && !model.approvalPrompt))
       ? [renderActivityLine(model, cols, p)]
       : [];
   if ((model.activeRun || model.thinking) && model.queuedPrompt) {
@@ -1980,8 +1988,13 @@ function renderFrame(
   const clippedOverlays = overlays.length > bodyHeight ? overlays.slice(-bodyHeight) : overlays;
   const baseHeight = Math.max(0, bodyHeight - clippedOverlays.length);
 
-  const feed = renderFeedPane(model, leftWidth, baseHeight, p, feedLayout, anchor);
-  const baseLeftRows = model.entries.length ? feed.lines : renderLandingPane(model, leftWidth, baseHeight, p);
+  const feedModel = model.operatorRequests?.length
+    ? { ...model, entries: [...model.entries, ...model.operatorRequests] }
+    : model;
+  const feed = renderFeedPane(feedModel, leftWidth, baseHeight, p, feedLayout, anchor);
+  const baseLeftRows = feedModel.entries.length
+    ? feed.lines
+    : renderLandingPane(model, leftWidth, baseHeight, p);
   const overlayRows = clippedOverlays.map((line) => fitCell(line, leftWidth));
   const leftRows =
     sideQuestion && !modal ? [...overlayRows, ...baseLeftRows] : [...baseLeftRows, ...overlayRows];
@@ -2116,7 +2129,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   let pendingRender: ReturnType<typeof setImmediate> | undefined;
   let detachHandler: (() => void) | undefined;
   let interruptHandler: (() => void) | undefined;
-  let immediateHandler: ((value: string) => void) | undefined;
+  let immediateHandler: ((value: string) => boolean | void) | undefined;
   let steerHandler: ((text: string) => Promise<boolean>) | undefined;
   let navigationHandler: ((value: string) => boolean) | undefined;
   let selectSatelliteHandler: ((memberId: string) => void) | undefined;
@@ -2647,10 +2660,13 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       resetFeedScroll();
       renderNow();
     }
-    if (value !== null && immediateHandler && isImmediateSlashCommand(value)) {
-      immediateHandler(value);
+    if (
+      value !== null &&
+      immediateHandler &&
+      isImmediateSlashCommand(value, telemetry.activeRun) &&
+      immediateHandler(value) !== false
+    )
       return;
-    }
     if (value !== null) {
       const trimmed = value.trim();
       if (trimmed && history[history.length - 1] !== trimmed) {
@@ -2836,7 +2852,14 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         paste = undefined;
         if (providerWizard) providerWizard.handlePaste(content);
         else if (secretPrompt) appendSecret(content);
-        else if (!approvalPrompt && !sideQuestion && !choicePicker) insertText(terminalText(content));
+        else if (
+          !sideQuestion &&
+          !choicePicker &&
+          (!approvalPrompt ||
+            (telemetry.operatorRequests?.length &&
+              (isSlashDraft(buffer) || isOperatorResponseCommand(content))))
+        )
+          insertText(terminalText(content));
       } else if (str) paste += str;
       return;
     }
@@ -2909,6 +2932,12 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       if (!(key.ctrl && ['c', 'b', 't', 'o'].includes(key.name ?? ''))) return;
     }
 
+    if (key.ctrl && key.name === 'c' && telemetry.activeRun && detachHandler) {
+      disarmCtrlC();
+      detachHandler();
+      return;
+    }
+
     if (approvalWaiter) {
       if (key.ctrl && key.name === 'c') {
         const resolve = approvalWaiter;
@@ -2964,12 +2993,12 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       return;
     }
 
-    if (approvalWaiter) return;
+    if (approvalWaiter && !(telemetry.operatorRequests?.length && (str === '/' || isSlashDraft(buffer))))
+      return;
 
     if (key.ctrl && key.name === 'c') {
       if (telemetry.activeRun) {
         disarmCtrlC();
-        detachHandler?.();
       } else if (buffer.length > 0) {
         disarmCtrlC();
         resetBuffer();
@@ -3073,7 +3102,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         return;
       }
       const action =
-        palette && !isImmediateSlashCommand(buffer)
+        palette && !isImmediateSlashCommand(buffer, telemetry.activeRun)
           ? resolvePaletteAction(palette, paletteIndex, 'enter', paletteNavigated)
           : undefined;
       if (action?.kind === 'edit') {
@@ -3430,6 +3459,10 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     },
 
     updateTelemetry(patch) {
+      if ('operatorRequests' in patch && patch.operatorRequests !== telemetry.operatorRequests) {
+        feedLayout.invalidate(feed.historyPreview.length ? 0 : feed.entries.length);
+        if (feed.scrollOffset > 0 && patch.operatorRequests?.length) feed.newFeedOutput = true;
+      }
       telemetry = { ...telemetry, ...patch };
       syncSpinner();
       queueRender();

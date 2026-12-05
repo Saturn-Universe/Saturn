@@ -371,6 +371,9 @@ export interface ReplHooks {
   writeLine(text: string): void;
   submitAndFollow(options: SubmitRunOptions): Promise<void>;
   followRun(runId: string, after?: string): Promise<void>;
+  getFollowedRunId?(): string | undefined;
+  getOperatorRequestRunId?(requestId: string): string | undefined;
+  onOperatorResponse?(runId: string, requestId: string): void;
   ensureConnected(): Promise<ManagedHost>;
   refreshHostStatus(): Promise<HostStatusSnapshot | undefined>;
   isRunActive?(): boolean;
@@ -601,10 +604,17 @@ function isReadOnlyImmediateSlash(trimmed: string): boolean {
   return false;
 }
 
-export function isImmediateSlashCommand(line: string): boolean {
+export function isOperatorResponseCommand(line: string): boolean {
+  return /^\/respond(?:\s|$)/i.test(line.trim());
+}
+
+export function isImmediateSlashCommand(line: string, canRespondImmediately = false): boolean {
   const trimmed = line.trim();
   return (
-    immediateSlash.test(trimmed) || /^\/update(?:\s|$)/i.test(trimmed) || isReadOnlyImmediateSlash(trimmed)
+    immediateSlash.test(trimmed) ||
+    (canRespondImmediately && isOperatorResponseCommand(trimmed)) ||
+    /^\/update(?:\s|$)/i.test(trimmed) ||
+    isReadOnlyImmediateSlash(trimmed)
   );
 }
 
@@ -1153,15 +1163,18 @@ export async function handleSlashCommand(
     }
 
     case '/respond': {
-      const runId = requireRunId(undefined, state);
+      const followedRunId = hooks.getFollowedRunId?.();
+      const requestRunId = args[0] && hooks.getOperatorRequestRunId?.(args[0]);
+      const runId = requireRunId(followedRunId ?? (requestRunId || undefined), state);
       await hooks.ensureConnected();
       const result = await sendHostCommand(state.workdir, operatorCommand(runId, args));
+      hooks.onOperatorResponse?.(runId, result.requestId);
       hooks.writeLine(
         result.outcome === 'resolved'
           ? `Operator response sent · ${result.requestId}`
           : `Operator request already resolved · ${result.requestId}`,
       );
-      await hooks.followRun(runId, state.runCursors.get(runId) ?? '0');
+      if (!followedRunId) await hooks.followRun(runId, state.runCursors.get(runId) ?? '0');
       return 'continue';
     }
 

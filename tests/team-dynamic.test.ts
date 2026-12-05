@@ -665,6 +665,70 @@ it('continues other dynamic members within the Run budget after a worker reaches
   }
 }, 25000);
 
+it('reports the required and available tokens when a Worker model request cannot be reserved', async () => {
+  const f = await setupTeamHost((_, index) => final('Finished.', 'reservation_' + index), {
+    workerRouting: true,
+  });
+  try {
+    const { runId } = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        content: [{ type: 'text', text: 'Collect the Worker findings.' }],
+        config: {
+          team: {
+            members: [
+              { id: 'limited', parent: 'main', task: 'Check one item.', limits: { maxTotalTokens: 1 } },
+              {
+                id: 'peer',
+                parent: 'main',
+                task: 'Check another item.',
+                providerId: 'main-provider',
+                modelId: 'fast',
+                limits: { maxTotalTokens: 0 },
+              },
+            ],
+          },
+        },
+      },
+    })) as { runId: RunId };
+    await expect
+      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 10000 })
+      .toBe('completed');
+
+    const team = (await f.store.stateReader.team!(runId))!;
+    const limited = team.members.find(({ id }) => id === 'limited')!;
+    const peer = team.members.find(({ id }) => id === 'peer')!;
+    const result = await f.store.stateReader.turnResult(limited.turnId!);
+    const budget = { resource: 'tokens', scope: 'worker', used: 0, max: 1, required: 1025 };
+    expect(result).toMatchObject({ status: 'interrupted', reason: 'limit', budget });
+    expect(await f.store.stateReader.turnResult(peer.turnId!)).toMatchObject({ status: 'completed' });
+    expect(f.fixture.requests.map(({ body }) => body.model).sort()).toEqual(['fast', 'fixed']);
+    expect(team.inbox).toContainEqual(
+      expect.objectContaining({
+        from: 'limited',
+        to: 'main',
+        text: expect.stringMatching(/before dispatch[\s\S]*1025 tokens required, 1 available/),
+      }),
+    );
+    expect(
+      await f.send({ type: 'run.progress', runId, after: '0' as EventPosition, limit: 100 }),
+    ).toMatchObject({
+      events: expect.arrayContaining([
+        expect.objectContaining({
+          type: 'turn.interrupted',
+          memberId: 'limited',
+          reason: 'limit',
+          limit: budget,
+        }),
+      ]),
+    });
+  } finally {
+    await f.close();
+  }
+}, 25000);
+
 it('enforces a worker Turn limit across delegated turns and lets the peer and coordinator continue', async () => {
   const f = await setupTeamHost(
     (body, index) => {

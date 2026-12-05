@@ -578,7 +578,7 @@ export async function driveTeam(
             const text = JSON.stringify({
               status: 'stopped',
               memberId: member.id,
-              requestedBy: member.stopRequest!.requestedBy,
+              requestedBy: member.stopRequest!.requestedByActor ?? member.stopRequest!.requestedBy,
               reason: member.stopRequest!.reason,
               cleanup: pending.length ? 'tool_outcome_unconfirmed' : 'complete',
               ...(pending.length ? { unresolvedToolCallIds: pending.map(({ call }) => call.id) } : {}),
@@ -1105,12 +1105,23 @@ async function limitReport(
   summary: string,
 ): Promise<string> {
   const tools = await recentTurnToolEvidence(surface, member.agentSessionId, interrupted.turnId);
-  const budgetText = interrupted.budget
-    ? `${interrupted.budget.resource} (${interrupted.budget.used}/${interrupted.budget.max})`
-    : 'execution limit';
-  const parts = [`[Subagent "${member.id}" reached its ${budgetText} limit]`];
+  const { budget } = interrupted;
+  const parts: string[] = [];
+  if (budget?.resource === 'tokens' && budget.required !== undefined && budget.required > budget.max) {
+    const scope = budget.scope === 'worker' ? 'Worker' : 'Run';
+    const required = budget.required - budget.used;
+    const available = Math.max(0, budget.max - budget.used);
+    parts.push(
+      `[Subagent "${member.id}" reached its ${scope} token budget while reserving a model request]`,
+      `Model request blocked before dispatch. At least ${required} tokens required, ${available} available (${budget.used}/${budget.max} used, required amount includes pending reservations).`,
+    );
+  } else {
+    const budgetText = budget ? `${budget.resource} (${budget.used}/${budget.max}) limit` : 'execution limit';
+    parts.push(`[Subagent "${member.id}" reached its ${budgetText}]`);
+    if (!summary.trim())
+      parts.push(`Subagent "${member.id}" reached its ${budgetText} before producing a summary.`);
+  }
   if (summary.trim()) parts.push(summary.trim());
-  else parts.push(`Subagent "${member.id}" reached its ${budgetText} limit before producing a summary.`);
   if (tools.length) parts.push(`Observed tool evidence:\n${JSON.stringify(tools)}`);
   return reportText(parts.join('\n'));
 }
