@@ -240,6 +240,25 @@ it('applies authenticated board actions in the granted Run and records their act
       accepted: true,
     });
 
+    await expect
+      .poll(async () => {
+        const { inbox } = await sendHostCommand(observer.transport, {
+          type: 'team.inbox',
+          runId: teamRun.runId,
+          memberId: 'main',
+        });
+        const report = inbox.find(
+          ({ from, messageId }) => from === 'worker' && messageId.includes(':stop-report:'),
+        );
+        return report && JSON.parse(report.text);
+      }, wait)
+      .toMatchObject({
+        status: 'stopped',
+        memberId: 'worker',
+        requestedBy: { kind: 'user', memberId: lead.memberId, name: 'Lead', role: 'lead' },
+        reason: 'Reviewed sufficient evidence',
+      });
+
     const progress = await sendHostCommand(observer.transport, {
       type: 'run.progress',
       runId: teamRun.runId,

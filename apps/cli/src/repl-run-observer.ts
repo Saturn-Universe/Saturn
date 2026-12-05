@@ -24,37 +24,40 @@ export function createReplRunObserver(
   runCursors: Map<string, string>,
   recoverLocalHost?: (code: string, signal: AbortSignal) => Promise<void>,
 ) {
-  const lifetime = new AbortController();
-  const { signal } = lifetime;
-  let activeAttempt: AbortController | undefined;
+  let closed = false;
+  let activeFollow: AbortController | undefined;
 
   function detach(): boolean {
-    if (!activeAttempt || activeAttempt.signal.aborted) return false;
-    activeAttempt.abort();
+    if (!activeFollow || activeFollow.signal.aborted) return false;
+    activeFollow.abort();
     return true;
   }
 
   return {
     get active() {
-      return activeAttempt !== undefined;
+      return activeFollow !== undefined;
     },
     detach,
     close() {
-      lifetime.abort();
+      closed = true;
       detach();
     },
     async follow({ runId, after, interactiveProgress, approvals, onReconnect, onPage }: FollowOptions) {
+      if (closed) return;
       let cursor = after;
       let lastPosition = -1n;
       let recovered = false;
-      while (!signal.aborted) {
-        const resolvedBeforeAttach = approvals.resolved;
-        const attempt = new AbortController();
-        activeAttempt = attempt;
-        let reportedError = false;
-        let result: Awaited<ReturnType<typeof attach>>;
-        try {
-          result = await attach(
+      const controller = new AbortController();
+      const { signal } = controller;
+      const aborted = new Promise<void>((resolve) =>
+        signal.addEventListener('abort', () => resolve(), { once: true }),
+      );
+      activeFollow = controller;
+      try {
+        while (!signal.aborted) {
+          const resolvedBeforeAttach = approvals.resolved;
+          let reportedError = false;
+          const result = await attach(
             workdir,
             {
               runId,
@@ -89,26 +92,27 @@ export function createReplRunObserver(
               if (page.cursor !== undefined) runCursors.set(runId, page.cursor);
               approvals.observe(page.pendingApprovals);
             },
-            attempt.signal,
+            signal,
           );
-        } finally {
-          activeAttempt = undefined;
-        }
 
-        cursor = result.cursor;
-        runCursors.set(runId, cursor);
-        const outcome = { ...result, reportedError };
-        if (result.detached || result.status !== 'paused') return outcome;
-        if (signal.aborted) return;
+          cursor = result.cursor;
+          runCursors.set(runId, cursor);
+          const outcome = { ...result, reportedError };
+          if (result.detached || result.status !== 'paused') return outcome;
+          if (signal.aborted) break;
 
-        try {
-          await approvals.finishPause(runId, result.pauseReason, signal);
-        } catch (error) {
-          if (!signal.aborted) throw error;
-          return;
+          try {
+            await Promise.race([approvals.finishPause(runId, result.pauseReason, signal), aborted]);
+          } catch (error) {
+            if (!signal.aborted) throw error;
+          }
+          if (signal.aborted) break;
+          if (approvals.resolved <= resolvedBeforeAttach) return outcome;
+          await Promise.race([delay(20), aborted]);
         }
-        if (approvals.resolved <= resolvedBeforeAttach) return outcome;
-        if (!signal.aborted) await delay(20);
+        return { cursor, detached: true, reportedError: false };
+      } finally {
+        if (activeFollow === controller) activeFollow = undefined;
       }
     },
   };

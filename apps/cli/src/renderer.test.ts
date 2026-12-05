@@ -33,6 +33,20 @@ it('shows the sanitized provider rejection in the conversation', () => {
   });
 });
 
+it('shows when a Worker lacks enough tokens to reserve the next model request', () => {
+  const event = {
+    type: 'turn.interrupted',
+    position: '1',
+    reason: 'limit',
+    memberId: 'limited',
+    limit: { resource: 'tokens', scope: 'worker', used: 400, max: 500, required: 551 },
+  } as const;
+  const text = '[Worker:limited] 模型请求未发送 · 至少需预留 151 token · 剩余 100 token';
+  expect(stripAnsi(renderProgressEvent(event) ?? '')).toBe(text);
+  expect(renderConversationEvent(event)).toEqual({ text, tone: 'warn' });
+  expect(renderConversationEvent({ ...event, limit: { ...event.limit, required: 500 } })).toBeUndefined();
+});
+
 describe('unified tool block rendering', () => {
   it('renders ledger, skill, web_search, and web_fetch uniformly across live events and history metadata', () => {
     const factLive = renderConversationEvent({

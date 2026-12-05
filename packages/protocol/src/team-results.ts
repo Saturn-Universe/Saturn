@@ -20,7 +20,20 @@ const member = z.object({
   agentSessionId: brandedId<'agent-session'>(),
   turnId: brandedId<'turn'>().optional(),
   status: workStatus,
-  stopRequest: z.object({ requestedBy: z.literal('main'), reason: z.string() }).optional(),
+  stopRequest: z
+    .object({
+      requestedBy: z.literal('main'),
+      reason: z.string(),
+      requestedByActor: z
+        .object({
+          kind: z.literal('user'),
+          memberId: id,
+          name: z.string(),
+          role: z.enum(['observer', 'collaborator', 'lead']),
+        })
+        .optional(),
+    })
+    .optional(),
 });
 const task = z.object({
   memberId: id,

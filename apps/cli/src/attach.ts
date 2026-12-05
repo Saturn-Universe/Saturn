@@ -52,6 +52,7 @@ export async function attach(
         cursor,
         page.status,
         page.pauseReason,
+        page.completionGuardReason,
         page.pluginBlock?.code,
         page.pluginBlock?.message,
         page.draft?.requestId,
