@@ -1,5 +1,6 @@
 import {
   BudgetError,
+  isCompactToolSet,
   modelTokenBudget,
   modelTokenBudgets,
   RuntimeError,
@@ -465,6 +466,7 @@ export function createContextComposer(
         .build(
           {
             surface,
+            ...(isCompactToolSet(input.config.toolSetVersion) ? { allowToolChanges: true } : {}),
             ...(input.config.modeRef ? { modeRef: input.config.modeRef } : {}),
             ...(state.historicalRunModes ? { historicalRunModes: state.historicalRunModes } : {}),
             model: input.config.model,

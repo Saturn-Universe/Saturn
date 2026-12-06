@@ -1,7 +1,7 @@
 import path from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { buildTeamHintPrompt } from '@saturn-universe/context';
-import { maxRunTeamWorkers } from '@saturn-universe/core';
+import { isCompactToolSet, maxRunTeamWorkers } from '@saturn-universe/core';
 import type {
   PromptSection,
   RunConfig,
@@ -241,7 +241,9 @@ export function createBuiltinAgentToolsPlugin(
         const lines: string[] = [];
         if (visible.has('read_tool_result'))
           lines.push(
-            'Truncated results: Use read_tool_result with the actual tool_call_id to retrieve missing output. Never guess what was omitted.',
+            isCompactToolSet(config.toolSetVersion)
+              ? 'When a result reports retained output, read_tool_result becomes available for its tool_call_id.'
+              : 'Truncated results: Use read_tool_result with the actual tool_call_id to retrieve missing output. Never guess what was omitted.',
           );
         if (visible.has('todo_write'))
           lines.push(

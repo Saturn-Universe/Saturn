@@ -14,6 +14,16 @@ type HelpTopic = {
 );
 
 const topics: Readonly<Record<string, HelpTopic>> = {
+  exec: {
+    summary: '在无人值守环境中执行任务并跟踪到结束',
+    options:
+      '--text "内容" [--mode MODE] [--profile PROFILE] [--permission-mode strict|default|full] [--timeout-ms MS] [--json]',
+  },
+  submit: {
+    summary: '提交任务并返回 Run ID',
+    options:
+      '--text "内容" [--mode MODE] [--permission-mode strict|default|full] [--non-interactive] [--start-host] [--json]',
+  },
   update: { summary: '检查并安装 Saturn 更新', options: '' },
   steer: {
     summary: '远程定向纠偏',
@@ -202,8 +212,9 @@ export const advancedHelp = [
   '工作区选项：-C 目录。查询结果可使用 --json。',
   '归档发行包：saturn backup --help / saturn restore --help。',
   '运行观察：progress、attach、wait。单次命令可指定 --start-host。',
+  '无人值守：saturn exec --text "任务"。默认不限观察时间，仅回收本次启动的 Host。',
   '幂等重试：--command-id ID。进度分页：--after CURSOR。',
-  '退出码：0 成功，1 请求被拒绝，2 参数错误，3 连接失败，4 任务失败，5 已取消，130 已退出观察。',
+  '退出码：0 成功，1 请求被拒绝，2 参数错误，3 连接失败，4 任务失败，5 已取消，6 已暂停（exec），124 超时（exec），130 已中断，143 已终止（exec）。',
   reconciliationUsage('reconcile RUN'),
   'compact RUN ' + compactionOptionUsage,
 ].join('\n');

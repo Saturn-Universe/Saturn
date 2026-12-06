@@ -8,6 +8,7 @@ export interface HostEnvironmentInfo {
   readonly availableRuntimes?: readonly string[];
   readonly workspaceRoot?: string;
   readonly workSubpath?: string;
+  readonly hostWorkspaceScoped?: boolean;
   readonly workspaceEntries?: readonly string[];
   readonly isGitRepo?: boolean;
   readonly gitBranch?: string;
@@ -85,7 +86,14 @@ export function buildEnvironmentContext(env: HostEnvironmentInfo): string {
     envDetails.push(`Workspace root: ${workspaceRoot}`);
   }
   if (env.workSubpath) {
-    if (activeContainerSandbox) {
+    if (env.hostWorkspaceScoped) {
+      envDetails.push(
+        `Bound workSubpath: ${env.workSubpath} (use paths relative to the Host directory shown above)`,
+      );
+      envDetails.push(
+        'Host directory scope applies to file tools and command working directories. Processes run with Host OS permissions.',
+      );
+    } else if (activeContainerSandbox) {
       const workDir = env.sandbox?.containerWorkDir ?? '/workspace';
       envDetails.push(
         `Bound workSubpath: ${env.workSubpath} (this challenge directory is mounted directly at container ${workDir} root — access files directly under ${workDir}, do NOT access ${workDir}/${env.workSubpath})`,

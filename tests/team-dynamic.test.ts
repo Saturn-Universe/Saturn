@@ -56,6 +56,7 @@ async function setupTeamHost(
   handler: Parameters<typeof modelFixture>[0],
   options: {
     workspaceTools?: boolean;
+    todoTools?: boolean;
     asyncCoordinator?: boolean;
     maxDepth?: number;
     attempts?: number;
@@ -83,6 +84,9 @@ async function setupTeamHost(
       ...(options.workerRouting ? { mode_ref: 'planner@1', max_total_tokens: 50000 } : {}),
     },
     modes: {
+      ...(options.todoTools
+        ? { 'default@1': { tools: { allowed_tools: ['read_file', 'todo_write'] } } }
+        : {}),
       ...(options.asyncCoordinator
         ? {
             'async@1': {
@@ -211,6 +215,36 @@ async function setupTeamHost(
   };
 }
 
+it.each([
+  ['strict', false, false],
+  ['default', false, true],
+  ['full', false, false],
+  ['default', true, false],
+] as const)(
+  'exposes ask_operator only with interactive default permissions (%s, non-interactive %s)',
+  async (permissionMode, nonInteractive, visible) => {
+    const f = await setupTeamHost(() => final('Completed.', 'operator_availability'), {
+      asyncCoordinator: true,
+    });
+    try {
+      const { runId } = (await f.send({
+        type: 'run.submit',
+        input: {
+          workspaceId: f.workspaceId,
+          sessionId: f.sessionId,
+          content: [{ type: 'text', text: 'Check tool availability.' }],
+          permissionMode,
+          nonInteractive,
+        },
+      })) as { runId: RunId };
+      await expect.poll(async () => (await f.store.stateReader.run(runId)).status).toBe('completed');
+      expect(JSON.stringify(f.fixture.requests[0]!.body.tools).includes('ask_operator')).toBe(visible);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
 it('restores a Worker operator request and resumes its Turn after a scoped external confirmation', async () => {
   let spawned = false;
   let workerSawConfirmation = false;
@@ -260,6 +294,7 @@ it('restores a Worker operator request and resumes its Turn after a scoped exter
         workspaceId: f.workspaceId,
         sessionId: f.sessionId,
         content: [{ type: 'text', text: 'Open external operator request' }],
+        permissionMode: 'default',
       },
     })) as { runId: RunId };
     await expect
@@ -411,6 +446,7 @@ it.each(['cancel', 'expire'] as const)(
           workspaceId: f.workspaceId,
           sessionId: f.sessionId,
           content: [{ type: 'text', text: 'Request a choice.' }],
+          permissionMode: 'default',
         },
       })) as { runId: RunId };
       await expect
@@ -840,7 +876,7 @@ it('injects host environment snapshot, updates todos via todo_write, and returns
       }
       return final('RUN2_DONE', 'r2_done');
     },
-    { workspaceTools: true },
+    { workspaceTools: true, todoTools: true },
   );
 
   try {
@@ -872,7 +908,7 @@ it('injects host environment snapshot, updates todos via todo_write, and returns
 
     expect(seenInstructions[0]).toContain('Host environment:');
     expect(seenInstructions[0]).toContain('<environment_context>');
-    expect(seenInstructions[0]).toContain('Workspace files:');
+    expect(seenInstructions[0]).toContain('Use read_file for a known path');
     expect(seenInstructions[0]).toContain('sample.txt');
 
     const progress = (await f.send({

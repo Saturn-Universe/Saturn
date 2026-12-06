@@ -110,7 +110,7 @@ it('interactive REPL auto-starts Host, handles multi-turn chat, team, inline app
       const mode = promptText.includes('LIST_DIRECTORY_FULL') ? 'full' : 'default';
       const callId = `call_list_${mode}`;
       if (!hasFunctionCallOutput(record, callId)) {
-        return { response: nativeResponse([callItem('list_dir', JSON.stringify({ path: '.' }), callId)]) };
+        return { response: nativeResponse([callItem('read_file', JSON.stringify({ path: '.' }), callId)]) };
       }
       return { response: nativeResponse([textItem(`LISTING_${mode.toUpperCase()}_DONE`)]) };
     }
@@ -138,15 +138,7 @@ it('interactive REPL auto-starts Host, handles multi-turn chat, team, inline app
       if (!hasFunctionCallOutput(record, 'call_verify_edit_1')) {
         return {
           response: nativeResponse([
-            callItem(
-              'run_readonly_command',
-              JSON.stringify({
-                program: process.platform === 'win32' ? 'findstr' : 'grep',
-                args: ['status=ready', 'notes.txt'],
-                cwd: '.',
-              }),
-              'call_verify_edit_1',
-            ),
+            callItem('read_file', JSON.stringify({ path: 'notes.txt' }), 'call_verify_edit_1'),
           ]),
         };
       }
@@ -167,15 +159,7 @@ it('interactive REPL auto-starts Host, handles multi-turn chat, team, inline app
       if (!hasFunctionCallOutput(record, 'call_verify_write_1')) {
         return {
           response: nativeResponse([
-            callItem(
-              'run_readonly_command',
-              JSON.stringify({
-                program: process.platform === 'win32' ? 'findstr' : 'grep',
-                args: ['written-ok', 'created.txt'],
-                cwd: '.',
-              }),
-              'call_verify_write_1',
-            ),
+            callItem('read_file', JSON.stringify({ path: 'created.txt' }), 'call_verify_write_1'),
           ]),
         };
       }
@@ -275,10 +259,8 @@ it('interactive REPL auto-starts Host, handles multi-turn chat, team, inline app
 
   try {
     let cursor = await waitForOutput('Workspace:', 0);
-    cursor = await waitForOutput('saturn> ', cursor);
-
-    child.stdin.write('/pwd\n');
     cursor = await waitForOutput(resolvedWorkspace, cursor);
+    cursor = await waitForOutput('saturn> ', cursor);
 
     child.stdin.write('/effort\n');
     cursor = await waitForOutput('思考强度', cursor);

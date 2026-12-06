@@ -38,6 +38,62 @@ const catalog = parseProviderCatalog({
 
 afterEach(() => vi.unstubAllEnvs());
 
+it('loads an explicit non-loopback model gateway from the environment without a TOML catalog', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/provider-env-route-'));
+  const env = {
+    SATURN_HOME: path.join(root, 'home'),
+    SATURN_PROVIDER_BASE_URL: 'http://model-gateway.internal/v1/',
+    SATURN_PROVIDER_PROTOCOL: 'openai-chat',
+    SATURN_PROVIDER_MODEL: 'fixture-model',
+    SATURN_PROVIDER_CREDENTIAL_REF: 'env:FIXTURE_GATEWAY_TOKEN',
+  };
+  const configured = await loadHostConfiguration(root, undefined, env);
+  expect(configured.configSource).toBe('environment');
+  expect(configured.catalog?.defaultProfile).toBe(configured.environmentProfile);
+  const selected = selectProfile(configured.catalog!, {});
+  expect(selected).toMatchObject({
+    baseURL: 'http://model-gateway.internal/v1',
+    modelId: 'fixture-model',
+    protocol: 'openai-chat',
+    credentialRef: 'env:FIXTURE_GATEWAY_TOKEN',
+  });
+  const changed = await loadHostConfiguration(root, undefined, {
+    ...env,
+    SATURN_PROVIDER_PROTOCOL: 'openai-responses',
+  });
+  expect(profileModel(selectProfile(changed.catalog!, {})).profileRef).not.toBe(
+    profileModel(selected).profileRef,
+  );
+  await expect(
+    loadHostConfiguration(root, undefined, { ...env, SATURN_PROVIDER_PROTOCOL: undefined }),
+  ).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
+});
+
+it('overlays the selected route while retaining the configured profiles for frozen Runs', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/provider-env-overlay-'));
+  const home = path.join(root, 'home');
+  await mkdir(path.join(root, '.saturn'));
+  await writeFile(path.join(root, '.saturn', 'config.toml'), formatProviderCatalog(catalog));
+  const configured = await loadHostConfiguration(root, undefined, {
+    SATURN_HOME: home,
+    SATURN_PROVIDER_PROFILE: 'host',
+    SATURN_PROVIDER_BASE_URL: 'http://new-gateway.internal/v1',
+  });
+  expect(configured.configSource).toBe('workspace');
+  expect(selectProfile(configured.catalog!, {})).toMatchObject({
+    baseURL: 'http://new-gateway.internal/v1',
+    modelId: 'fixture',
+    protocol: 'openai-responses',
+    credentialRef: 'env:AUDIT_HOST_SYNTHETIC_KEY',
+  });
+  expect(selectProfile(configured.catalog!, { profile: 'host' })).toEqual(
+    selectProfile(catalog, { profile: 'host' }),
+  );
+  expect(selectProfile(configured.catalog!, { taskProfile: 'review' })).toEqual(
+    selectProfile(catalog, { taskProfile: 'review' }),
+  );
+});
+
 async function modeBundleFixture(manifest: string) {
   const root = await mkdtemp(path.resolve('.tmp/mode-bundle-'));
   const home = path.join(root, 'home');

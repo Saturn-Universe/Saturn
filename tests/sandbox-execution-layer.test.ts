@@ -1,7 +1,18 @@
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type {
@@ -29,9 +40,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { composeRuntime } from '../apps/runtime-host/src/composition.js';
 import { createSandboxTargetToolBindings } from '../apps/runtime-host/src/cordis/tools/sandbox-target-tools-plugin.js';
 import * as envProbe from '../apps/runtime-host/src/env-probe.js';
+import { loadModeConfiguration } from '../apps/runtime-host/src/mode-configuration.js';
 import { BUILTIN_MODES, resolveActiveMode } from '../apps/runtime-host/src/modes.js';
 import { parseProviderToml } from '../apps/runtime-host/src/provider-catalog.js';
 import { createSandboxManager } from '../apps/runtime-host/src/sandbox-manager.js';
+import { resolveSessionPaths } from '../apps/runtime-host/src/session-paths.js';
 import { ProcessOutput } from '../packages/tools/src/process-output.js';
 import { callItem, modelFixture, nativeResponse } from './fixtures/responses-fixtures.js';
 
@@ -402,6 +415,212 @@ ${capsToml}
 }
 
 describe('Sandbox Execution Layer integration', () => {
+  it('uses the directory scope when a Mode overrides its container backend with Host', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/host-mode-override-'));
+    try {
+      const base = parseProviderToml(`version = 1
+[modes."managed@1".sandbox]
+backend = "docker"
+network = "strict_proxy"
+strict_proxy = { allowed_destinations = ["example.test:443"] }
+resources = { gpu_device = 0 }
+`);
+      const override = parseProviderToml(`version = 1
+[modes."managed@1".sandbox]
+backend = "host"
+`);
+      const { modes } = await loadModeConfiguration({ SATURN_HOME: root }, [
+        { modes: base.modes },
+        { modes: override.modes },
+      ]);
+      const { activeMode } = resolveActiveMode({ ...override, modes: modes ?? {} }, 'managed@1');
+      expect(activeMode.sandbox).toEqual({ backend: 'host', scope: 'per_run_and_worker' });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('binds Host workers to session assets first and rejects escaping assignments', async () => {
+    const directory = await mkdtemp(path.resolve('.tmp/host-scope-'));
+    const root = path.join(await realpath(directory), 'workspace');
+    const outside = path.join(path.dirname(root), 'outside');
+    const { assetsDir } = resolveSessionPaths(root, 'session-a');
+    const assetsTask = path.join(assetsDir, 'task-a');
+    const workspaceTask = path.join(root, 'task-b');
+    const workspaceShadow = path.join(root, 'task-a');
+    await Promise.all(
+      [assetsTask, workspaceTask, workspaceShadow, outside].map((item) => mkdir(item, { recursive: true })),
+    );
+    const runner = createMockRunner({ runtimeOk: false }).runner;
+    const runtimeCheck = vi.spyOn(runner, 'checkRuntime');
+    const manager = createSandboxManager({
+      root,
+      mode: { ...containerMode, sandbox: { ...containerMode.sandbox, backend: 'host' } },
+      runner,
+      logger: { info() {}, error() {} },
+    });
+    const runId = 'run-a' as RunId;
+    const parentId = 'agent-parent' as AgentSessionId;
+    const childId = 'agent-child' as AgentSessionId;
+    const bind = (
+      agentSessionId: AgentSessionId,
+      extras: { workSubpath?: string; parentAgentSessionId?: AgentSessionId },
+    ) =>
+      manager.ensureWorkerSandbox({
+        runId,
+        sessionId: 'session-a',
+        agentSessionId,
+        memberId: agentSessionId,
+        ...extras,
+      });
+    const resolve = (agentSessionId: AgentSessionId) =>
+      manager.executionBackend.resolveContext(root, { runId, agentSessionId });
+    try {
+      await manager.activate();
+      expect(runtimeCheck).not.toHaveBeenCalled();
+      expect(manager.isTargetServicesEnabled()).toBe(false);
+      await bind(parentId, { workSubpath: 'task-a' });
+      await bind(childId, { parentAgentSessionId: parentId });
+      const workerTwo = 'agent-two' as AgentSessionId;
+      await bind(workerTwo, { workSubpath: 'task-b' });
+      expect(resolve(parentId)).toMatchObject({
+        kind: 'host',
+        effectiveRoot: assetsTask,
+        hostWorkspaceRoot: root,
+      });
+      expect(resolve(childId).effectiveRoot).toBe(assetsTask);
+      expect(resolve(workerTwo).effectiveRoot).toBe(workspaceTask);
+      expect(resolve('agent-main' as AgentSessionId).effectiveRoot).toBe(root);
+      expect(manager.getProbeContext(runId, childId)).toEqual({
+        backend: 'host',
+        hostWorkspaceRoot: assetsTask,
+        workSubpath: 'task-a',
+      });
+
+      const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+      await symlink(outside, path.join(assetsDir, 'task-b'), linkType);
+      await expect(bind('agent-escape' as AgentSessionId, { workSubpath: 'task-b' })).rejects.toMatchObject({
+        code: 'SANDBOX_SYMLINK_ESCAPE',
+      });
+      await rename(assetsTask, path.join(assetsDir, 'old-task-a'));
+      await symlink(outside, assetsTask, linkType);
+      expect(() => resolve(childId)).toThrow('The assigned Host worker directory has moved');
+    } finally {
+      await manager.dispose();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('uses the resolved Host Worker directory for tool calls and the environment prompt', async () => {
+    let root = '';
+    const workerToolOutputs: string[] = [];
+    let didMainWrite = false;
+    const workerSteps = [
+      ['read_file', { path: 'input.txt' }],
+      ['write_file', { path: 'output.txt', content: 'worker output' }],
+      ['shell', { command: process.platform === 'win32' ? '(Get-Location).Path' : 'pwd' }],
+      ['read_file', { path: 'MAIN_FILE' }],
+      ['read_file', { path: 'redirect/input.txt' }],
+    ] as const;
+    const f = await createSandboxHarness(
+      (body) => {
+        const inputs = body.input as { type: string; call_id?: string; output?: string }[];
+        if (String(body.instructions).includes('Bound workSubpath: task-a')) {
+          const last = inputs
+            .filter(({ type, call_id }) => type === 'function_call_output' && call_id?.startsWith('scoped'))
+            .at(-1);
+          if (last?.output) workerToolOutputs.push(last.output);
+          const step = workerSteps[workerToolOutputs.length];
+          if (!step) return { response: nativeResponse() };
+          const args =
+            'path' in step[1] && step[1].path === 'MAIN_FILE'
+              ? { path: path.join(root, 'target.txt') }
+              : step[1];
+          return {
+            response: nativeResponse([
+              callItem(step[0], JSON.stringify(args), `scoped-${workerToolOutputs.length}`),
+            ]),
+          };
+        }
+        if (!didMainWrite) {
+          didMainWrite = true;
+          return {
+            response: nativeResponse([
+              callItem(
+                'write_file',
+                JSON.stringify({ path: 'main-output.txt', content: 'main output' }),
+                'main-write',
+              ),
+            ]),
+          };
+        }
+        return { response: nativeResponse() };
+      },
+      { mode: 'default@1' },
+    );
+    try {
+      const config = await readFile(f.configFile, 'utf8');
+      await writeFile(
+        f.configFile,
+        config +
+          `
+[modes."default@1".sandbox]
+backend = "host"
+scope = "per_run_and_worker"
+allow_target_services = true
+`,
+      );
+      await f.start();
+      root = await realpath(f.root);
+      const { workspaceId, sessionId } = await f.createWorkspaceAndSession();
+      const taskDir = path.join(resolveSessionPaths(root, sessionId).assetsDir, 'task-a');
+      const shadow = path.join(root, 'task-a');
+      await Promise.all([taskDir, shadow].map((item) => mkdir(item, { recursive: true })));
+      await writeFile(path.join(taskDir, 'input.txt'), 'session-only input');
+      await writeFile(path.join(shadow, 'input.txt'), 'workspace input');
+      await symlink(
+        shadow,
+        path.join(taskDir, 'redirect'),
+        process.platform === 'win32' ? 'junction' : 'dir',
+      );
+      const { runId } = (await f.send({
+        type: 'run.submit',
+        input: {
+          workspaceId,
+          sessionId,
+          permissionMode: 'full',
+          config: {
+            team: {
+              members: [
+                { id: 'worker', parent: 'main', task: 'Work in the scoped directory', workSubpath: 'task-a' },
+              ],
+            },
+          },
+          content: [{ type: 'text', text: 'Write in Main and Worker directories' }],
+        },
+      })) as { runId: RunId };
+      await f.waitFor(runId, 'completed');
+      expect(workerToolOutputs).toHaveLength(5);
+      expect(workerToolOutputs[0]).toContain('session-only input');
+      expect(workerToolOutputs[2]?.replaceAll('\\\\', '\\')).toContain(taskDir);
+      expect(workerToolOutputs[3]).toContain('WORKSPACE_PATH_INVALID');
+      expect(workerToolOutputs[4]).toContain('SANDBOX_SYMLINK_ESCAPE');
+      await expect(readFile(path.join(taskDir, 'output.txt'), 'utf8')).resolves.toBe('worker output');
+      await expect(readFile(path.join(root, 'main-output.txt'), 'utf8')).resolves.toBe('main output');
+      const scoped = f.fixture.requests.find(({ body }) =>
+        String(body.instructions).includes('Bound workSubpath: task-a'),
+      )!;
+      expect(String(scoped.body.instructions)).toContain(`Workspace root: ${taskDir}`);
+      expect(String(scoped.body.instructions)).not.toContain('UNSAFE HOST FALLBACK ACTIVE');
+      expect(vi.mocked(envProbe.collectWorkspaceSnapshot)).toHaveBeenCalledWith(taskDir);
+      expect(
+        (scoped.body.tools as { name: string }[]).some(({ name }) => name.startsWith('sandbox_target_')),
+      ).toBe(false);
+    } finally {
+      await f.close();
+    }
+  });
+
   it('defines only the built-in default@1 and parses container sandbox config', () => {
     const byRef = new Map(BUILTIN_MODES.map((m) => [m.ref, m]));
     expect([...byRef.keys()]).toEqual(['default@1']);
@@ -850,7 +1069,7 @@ text = "SANDBOX_WORKER_FIXTURE"
       const mainInstructions = String(f.fixture.requests[0]!.body.instructions);
       expect(mainInstructions).toContain('Workspace root: /workspace');
       expect(mainInstructions).not.toContain(`Workspace root: ${f.root}`);
-      expect(mainInstructions).toContain('Available read-only commands: (none)');
+      expect(mainInstructions).not.toContain('Available read-only commands:');
       expect(mainInstructions).toContain('Sandbox: backend=docker');
       expect(mainInstructions).toContain('Sandbox probe:');
       expect(mainInstructions).toContain('Sandbox boundaries:');

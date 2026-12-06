@@ -8,7 +8,7 @@ import {
   userConfigPath,
   workspaceConfigPath,
 } from '@saturn-universe/protocol';
-import { parseProviderToml } from './provider-catalog.js';
+import { environmentProvider, parseProviderToml } from './provider-catalog.js';
 import type { ProviderCatalog } from './provider-catalog.js';
 import { loadModeConfiguration } from './mode-configuration.js';
 
@@ -56,7 +56,8 @@ export async function loadHostConfiguration(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<{
   catalog: ProviderCatalog | undefined;
-  configSource: ConfigSource;
+  environmentProfile?: string;
+  configSource: ConfigSource | 'environment';
   configPath: string | undefined;
   trustedMcp: boolean;
   trustedPlugins: boolean;
@@ -176,9 +177,20 @@ export async function loadHostConfiguration(
   const hasMergedMcp = Object.keys(mergedMcpServers).length > 0;
   // A workspace-controlled TOML cannot select which Host secret to send to a remote endpoint.
   const webSearch = trusted ? resolvedCatalog?.webSearch : userCatalog?.webSearch;
+  const environment = environmentProvider(resolvedCatalog, env);
+  const catalog = modes
+    ? { ...(resolvedCatalog ?? { profiles: [], taskProfiles: {} }), modes }
+    : resolvedCatalog;
   return {
-    catalog: modes ? { ...(resolvedCatalog ?? { profiles: [], taskProfiles: {} }), modes } : resolvedCatalog,
-    configSource,
+    catalog: environment
+      ? {
+          ...(catalog ?? { taskProfiles: {} }),
+          defaultProfile: environment.name,
+          profiles: [...(catalog?.profiles ?? []), environment],
+        }
+      : catalog,
+    ...(environment ? { environmentProfile: environment.name } : {}),
+    configSource: environment && configSource === 'none' ? 'environment' : configSource,
     configPath,
     trustedMcp: trusted,
     trustedPlugins: trusted,

@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { RuntimeError } from '@saturn-universe/core';
+import { compactToolSetVersion, RuntimeError } from '@saturn-universe/core';
 import type {
   MessageId,
   RunConfig,
@@ -175,9 +175,15 @@ it('keeps legacy frozen process definitions available and exposes managed tools 
       'todo_write',
     ]);
     expect(current.definitions.some(({ name }) => name === 'review_numeric_data')).toBe(false);
-    const latestVersion = tools.defaultVersion({ ...defaultCapabilities, tools: true });
-    expect(latestVersion).toBe('9');
-    const latest = await snapshot(latestVersion);
+    expect(tools.defaultVersion({ ...defaultCapabilities, tools: true })).toBe(compactToolSetVersion);
+    const compact = await snapshot(compactToolSetVersion);
+    expect(compact.definitions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'read_file', version: '6' }),
+        expect.objectContaining({ name: 'write_file', version: '3' }),
+      ]),
+    );
+    const latest = await snapshot('9');
     const phaseOne = await snapshot('7');
     const phaseOneVersions = {
       shell: '1',
@@ -223,7 +229,7 @@ it('keeps legacy frozen process definitions available and exposes managed tools 
       ]),
     );
     const optIn = await tools.registry.snapshot({
-      ...({ toolSetVersion: latestVersion } as RunConfig),
+      ...({ toolSetVersion: '9' } as RunConfig),
       contextExtensions: {
         mode: {
           ref: 'fixture@1',
