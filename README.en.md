@@ -1,12 +1,12 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-pixel-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/saturn-pixel-light.svg">
-  <img src="docs/assets/saturn-pixel-light.svg" width="128" height="128" alt="Saturn Logo">
-</picture>
-
-<h1>Saturn</h1>
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-wordmark-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/saturn-wordmark-light.png">
+    <img src="docs/assets/saturn-wordmark-light.png" width="420" alt="Saturn">
+  </picture>
+</h1>
 
 <p><a href="README.md">中文</a> · <strong>English</strong></p>
 
