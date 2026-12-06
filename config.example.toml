@@ -5,6 +5,7 @@
 version = 1
 default_profile = "example/example-model"
 workspace_tools = true
+# check_updates = true             # Set to false to disable quiet startup update checks
 
 [run_defaults]
 mode_ref = "default@1"             # Built-in default or an installed Mode ref
@@ -80,12 +81,27 @@ models = ["example-model"]
 # permission_mode = "strict"
 # denied_tools = ["write_file", "edit_file", "apply_patch"]
 #
+# [modes."review@1".worker]
+# provider_id = "example"          # Optional: pin workers to a dedicated provider/model route
+# model_id = "example-model"
+# max_total_tokens = 120000        # Independent per-worker token budget (0 = unlimited within Run cap)
+# max_turns = 20                   # Independent per-worker turn budget (0 = unlimited within Run cap)
+#
 # [modes."review@1".sandbox]
 # backend = "docker"
 # scope = "per_run_and_worker"
 # image = "saturn-sandbox:latest"
-# network = "none"
+# network = "none"                 # "none" | "internal" | "proxy" | "strict_proxy" | "bridge"
 # fallback_policy = "fail_closed"
+#
+# Optional: strict allowlisted egress (requires Docker Engine 28+ and Python 3.11+ in proxy image)
+# [modes."review@1".sandbox.strict_proxy]
+# allowed_destinations = ["packages.example.com:443", "status.example.com:80"]
+# # image = "saturn-sandbox:latest"
+#
+# Optional: host gateway mapping when using `network = "proxy"` with a host-local proxy on Linux
+# [modes."review@1".sandbox.extra_hosts]
+# "host.docker.internal" = "host-gateway"
 
 # Optional: heavy sandbox mode for kernel/QEMU/multi-question workflows (`saturn --mode security-heavy@1`)
 # Build the sandbox image first: `./docker/sandboxes/build.sh`
