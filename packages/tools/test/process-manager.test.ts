@@ -1,16 +1,24 @@
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import net from 'node:net';
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CONTAINER_PROCESS_LAUNCH_SCRIPT, CONTAINER_PROCESS_STOP_SCRIPT } from '../src/container-sandbox.js';
-import { createProcessManager } from '../src/process-manager.js';
+import { createHostExecutionBackend } from '../src/execution-backend.js';
+import { createProcessManager, processEnvironment } from '../src/process-manager.js';
 import type { ProcessManager, ProcessScope, ProcessSnapshot } from '../src/process-manager.js';
+import { ProcessOutput } from '../src/process-output.js';
 
 const managers: ProcessManager[] = [];
 const directories: string[] = [];
 const scope: ProcessScope = { workspaceId: 'workspace', runId: 'run', agentId: 'main' };
+const windowsRoot = process.env.SystemRoot ?? process.env.SYSTEMROOT;
+const windowsSsh =
+  process.platform === 'win32' && windowsRoot
+    ? path.join(windowsRoot, 'System32', 'OpenSSH', 'ssh.exe')
+    : undefined;
 
 afterEach(async () => {
   vi.unstubAllEnvs();
@@ -52,6 +60,78 @@ async function poll(
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
 }
+
+describe('host process environment', () => {
+  it('canonicalizes PATH and excludes credentials and arbitrary variables', () => {
+    expect(
+      processEnvironment({ Path: 'fallback-path', OPENAI_API_KEY: 'fixture', CUSTOM_VARIABLE: 'fixture' }),
+    ).toEqual({ PATH: 'fallback-path' });
+    expect(processEnvironment({ PATH: 'canonical-path', Path: 'fallback-path' })).toEqual({
+      PATH: 'canonical-path',
+    });
+  });
+
+  it.runIf(process.platform === 'win32')('retains Windows startup variables regardless of key casing', () => {
+    expect(
+      processEnvironment({
+        pAtH: 'bin',
+        sYsTeMrOoT: 'windows',
+        PROGRAMDATA: 'program-data',
+        systemdrive: 'drive',
+        UserProfile: 'profile',
+        HomeDrive: 'home-drive',
+        HomePath: 'home-path',
+        AppData: 'app-data',
+        LocalAppData: 'local-app-data',
+        OpenAI_Api_Key: 'fixture',
+        SATURN_TEST_PROVIDER_API_KEY: 'fixture',
+      }),
+    ).toEqual({
+      PATH: 'bin',
+      SystemRoot: 'windows',
+      ProgramData: 'program-data',
+      SystemDrive: 'drive',
+      USERPROFILE: 'profile',
+      HOMEDRIVE: 'home-drive',
+      HOMEPATH: 'home-path',
+      APPDATA: 'app-data',
+      LOCALAPPDATA: 'local-app-data',
+    });
+  });
+
+  it.skipIf(!windowsSsh || !existsSync(windowsSsh))(
+    'starts Windows OpenSSH through the Host shell and managed process with filtered environments',
+    async () => {
+      const { root, directory, manager } = await fixture();
+      const program = windowsSsh!;
+      const credential = 'SATURN_TEST_PROVIDER_API_KEY';
+      vi.stubEnv(credential, 'fixture');
+      const host = createHostExecutionBackend((workingDirectory) => workingDirectory);
+      const shell = await host.runCommand({
+        ...host.shellInvocation(
+          `if (Test-Path Env:${credential}) { exit 77 }; & '${program.replaceAll("'", "''")}' -V`,
+        ),
+        cwd: root,
+        timeoutMs: 5000,
+        signal: new AbortController().signal,
+        output: new ProcessOutput(root, ['ssh-shell']),
+        effect: 'none',
+      });
+      expect(shell.outcome).toMatchObject({
+        status: 'success',
+        data: { exitCode: 0 },
+        content: [{ type: 'text', text: expect.stringContaining('OpenSSH_for_Windows') }],
+      });
+
+      const started = await manager.start({ program, args: ['-V'], cwd: root }, scope, 'ssh-managed');
+      const result = await poll(manager, started.processId, ({ status }) => status === 'exited');
+      expect(result).toMatchObject({ exitCode: 0, stderr: expect.stringContaining('OpenSSH_for_Windows') });
+      const { env } = JSON.parse(await readFile(path.join(directory, `${started.processId}.json`), 'utf8'));
+      expect(env).not.toHaveProperty(credential);
+    },
+    12000,
+  );
+});
 
 describe('durable process manager', () => {
   it('tolerates a delayed authenticated read without rewriting the journal, then stops without a read preflight', async () => {

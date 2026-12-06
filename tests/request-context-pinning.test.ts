@@ -516,7 +516,7 @@ const hasOutput = (body: Record<string, unknown>, id: string) =>
   inputOf(body).some(({ type, call_id }) => type === 'function_call_output' && call_id === id);
 
 // SHA-256 of the instructions and tools JSON values captured over HTTP.
-const coreInstructions = '150df82393975982e2ddf1943bb6afa8a16df58bcff1478d1f7443cf61d4886c';
+const coreInstructions = '2c9b1c64c312836591fac915e8093a5c622b442b66aff7b53f42606b00263dbc';
 const workerInstructions = 'a6bb05e035d211bbc897aad38aa55f20bd822dba2f909eeb5c49be2ff75645d7';
 // The workspace tool set includes the current spawn_team schema at admission.
 const workspaceTools = '7e67ef78d897ed1cf482d2c2c6ade793dd6d0acc9abed014915c5f6969bc941f';

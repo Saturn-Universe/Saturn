@@ -5,13 +5,12 @@ import {
   isAsyncCoordinatorConfig,
   isTeamNotifyMessageId,
   isTerminalRunStatus,
-  maxRunTeamWorkers,
-  maxTeamDepth,
   resolveEffectiveTeamConcurrency,
   RuntimeError,
   teamRootId,
+  teamSpawnRejectionMessageId,
+  teamSpawnRejectionSender,
   validateStartedRun,
-  validateTeamConfig,
 } from '@saturn-universe/core';
 import type {
   AgentExecutionScope,
@@ -41,7 +40,7 @@ import type {
   WorkerSandboxProfile,
 } from '@saturn-universe/core';
 
-import { spawnTeam } from './team-admission.js';
+import { spawnRejectionInput, spawnTeam } from './team-admission.js';
 
 interface Dependencies {
   agent: AgentLoop;
@@ -133,6 +132,22 @@ export async function driveTeam(
   };
   const routeFor = async (member: TeamMemberState) =>
     (await d.environment.load(runId, member.agentSessionId)).route;
+  const notifySpawnRejection = async (to: string, turnId: TurnId, message: string) => {
+    const messageId = teamSpawnRejectionMessageId(turnId);
+    await d.journal.append(
+      `team:${runId}:${messageId}`,
+      [
+        d.journal.event('run.team.message.sent', scope, {
+          messageId,
+          from: teamSpawnRejectionSender,
+          to,
+          text: message,
+        }),
+      ],
+      undefined,
+      { messageId, to },
+    );
+  };
   const runMember = async (
     member: TeamMemberState,
     route: AgentExecutionScope,
@@ -411,82 +426,46 @@ export async function driveTeam(
           !inFlight.has(teamRootId) &&
           main.turnId &&
           d.surface &&
+          !spawnRejectionFor(team.inbox, main) &&
           !processedMainSpawnTurns.has(main.turnId)
         ) {
-          processedMainSpawnTurns.add(main.turnId);
           const mainSurface = await d.surface.read(main.agentSessionId);
           const spawnReq = extractSpawnTeamCall(mainSurface, main.turnId);
-          const historicalIds = new Set(team.tasks.map(({ memberId }) => memberId));
-          if (spawnReq && spawnReq.team.members.some(({ id }) => !historicalIds.has(id))) {
-            let spawnedTeam: TeamConfig | undefined;
-            let validationError: string | undefined;
-            try {
-              const byId = new Map(spawnReq.team.members.map((member) => [member.id, member]));
-              const normalizedMembers = spawnReq.team.members.map((member) => {
-                if (member.workSubpath !== undefined || member.parent === teamRootId) return member;
-                const parentSubpath = byId.get(member.parent)?.workSubpath;
-                return parentSubpath !== undefined ? { ...member, workSubpath: parentSubpath } : member;
-              });
-              const candidate: TeamConfig = {
-                members: normalizedMembers,
-                ...(spawnReq.team.concurrency !== undefined
-                  ? { concurrency: spawnReq.team.concurrency }
-                  : {}),
-              };
-              validateTeamConfig(candidate, { maxDepth: mainEnv.config.teamMaxDepth ?? maxTeamDepth });
-              const duplicate = candidate.members.find(({ id }) => historicalIds.has(id));
-              if (duplicate) {
-                throw new RuntimeError(
-                  'INVALID_TEAM_CONFIG',
-                  `spawn_team reused member ID "${duplicate.id}"`,
-                );
-              }
-              const maxWorkers = maxRunTeamWorkers(mainEnv.config);
-              if (historicalIds.size + candidate.members.length > maxWorkers) {
-                throw new RuntimeError(
-                  'INVALID_TEAM_CONFIG',
-                  `spawn_team exceeded the Run limit of ${maxWorkers} workers`,
-                );
-              }
-              spawnedTeam = candidate;
-            } catch (error) {
-              validationError = error instanceof Error ? error.message : 'Invalid team configuration';
-            }
-            if (!spawnedTeam) {
-              stop.abort();
-              await cleanup(AbortSignal.abort());
-              return {
-                status: 'failed',
-                turnId: main.turnId,
-                error: {
-                  code: 'INVALID_TEAM_CONFIG',
-                  message: validationError ?? 'Invalid team configuration',
-                  retryable: false,
-                },
-                usage: run.chargedUsage,
-              };
-            }
-            await spawnTeam(
+          if (spawnReq) {
+            const result = await spawnTeam(
               d,
               scope,
               `team:${runId}:spawn:${main.turnId}`,
               mainEnv.config,
               main.agentSessionId,
               spawnReq.reason,
-              spawnedTeam,
+              {
+                members: inheritTeamWorkSubpaths(spawnReq.team.members),
+                ...(spawnReq.team.concurrency !== undefined
+                  ? { concurrency: spawnReq.team.concurrency }
+                  : {}),
+              },
             );
-            lastMainActivityAt = Date.now();
-            // Read the updated team and recompute worker slots before waiting for a wake-up.
-            continue scheduling;
+            if (result.status === 'rejected')
+              await notifySpawnRejection(main.id, main.turnId, result.message);
+            processedMainSpawnTurns.add(main.turnId);
+            if (result.status !== 'replayed') {
+              lastMainActivityAt = Date.now();
+              // Recompute worker slots or wake the coordinator with the rejection.
+              continue scheduling;
+            }
+          } else {
+            processedMainSpawnTurns.add(main.turnId);
           }
         }
 
-        let subSpawned = false;
         for (const member of team.members) {
+          const rejectedSpawn = spawnRejectionFor(team.inbox, member);
           if (
             member.parent &&
             member.status === 'completed' &&
             member.turnId &&
+            !rejectedSpawn &&
             !hasFinalReport(team.inbox, member)
           ) {
             const memberEnv = await d.environment.load(runId, member.agentSessionId);
@@ -496,74 +475,29 @@ export async function driveTeam(
               const surface = await d.surface.read(member.agentSessionId);
               const subReq = extractSpawnTeamCall(surface, member.turnId);
               if (subReq) {
-                const historicalIds = new Set(team.tasks.map(({ memberId }) => memberId));
-                if (subReq.team.members.some(({ id }) => !historicalIds.has(id))) {
-                  let subTeam: TeamConfig | undefined;
-                  let validationError: string | undefined;
-                  try {
-                    const parentWorkSubpath = memberEnv.config.team?.members.find(
-                      (m) => m.id === member.id,
-                    )?.workSubpath;
-                    const inheritedMembers = subReq.team.members.map((child) =>
+                const parentWorkSubpath = memberEnv.config.team?.members.find(
+                  (m) => m.id === member.id,
+                )?.workSubpath;
+                const result = await spawnTeam(
+                  d,
+                  scope,
+                  `team:${runId}:subspawn:${member.id}:${member.turnId}`,
+                  memberEnv.config,
+                  member.agentSessionId,
+                  subReq.reason,
+                  {
+                    ...subReq.team,
+                    rootId: member.id,
+                    members: subReq.team.members.map((child) =>
                       child.workSubpath === undefined && parentWorkSubpath !== undefined
                         ? { ...child, workSubpath: parentWorkSubpath }
                         : child,
-                    );
-                    const candidate: TeamConfig = {
-                      members: inheritedMembers,
-                      rootId: member.id,
-                      ...(subReq.team.concurrency !== undefined
-                        ? { concurrency: subReq.team.concurrency }
-                        : {}),
-                    };
-                    validateTeamConfig(candidate, {
-                      rootId: member.id,
-                      maxDepth: Math.max(1, maxDepth - depth),
-                    });
-                    const duplicate = candidate.members.find(({ id }) => historicalIds.has(id));
-                    if (duplicate) {
-                      throw new RuntimeError(
-                        'INVALID_TEAM_CONFIG',
-                        `spawn_team reused member ID "${duplicate.id}"`,
-                      );
-                    }
-                    const maxWorkers = maxRunTeamWorkers(mainEnv.config);
-                    if (historicalIds.size + candidate.members.length > maxWorkers) {
-                      throw new RuntimeError(
-                        'INVALID_TEAM_CONFIG',
-                        `spawn_team exceeded the Run limit of ${maxWorkers} workers`,
-                      );
-                    }
-                    subTeam = candidate;
-                  } catch (error) {
-                    validationError = error instanceof Error ? error.message : 'Invalid team configuration';
-                  }
-                  if (!subTeam) {
-                    stop.abort();
-                    await cleanup(AbortSignal.abort());
-                    return {
-                      status: 'failed',
-                      turnId: member.turnId,
-                      error: {
-                        code: 'INVALID_TEAM_CONFIG',
-                        message: validationError ?? 'Invalid team configuration',
-                        retryable: false,
-                      },
-                      usage: run.chargedUsage,
-                    };
-                  }
-                  await spawnTeam(
-                    d,
-                    scope,
-                    `team:${runId}:subspawn:${member.id}:${member.turnId}`,
-                    memberEnv.config,
-                    member.agentSessionId,
-                    subReq.reason,
-                    subTeam,
-                  );
-                  subSpawned = true;
-                  break;
-                }
+                    ),
+                  },
+                );
+                if (result.status === 'rejected')
+                  await notifySpawnRejection(member.id, member.turnId, result.message);
+                if (result.status !== 'replayed') continue scheduling;
               }
             }
           }
@@ -596,7 +530,11 @@ export async function driveTeam(
               ),
             );
           }
-          if (member.parent && ['completed', 'failed', 'interrupted'].includes(member.status)) {
+          if (
+            member.parent &&
+            !rejectedSpawn &&
+            ['completed', 'failed', 'interrupted'].includes(member.status)
+          ) {
             await inFlight.get(member.id);
             await finishWorker(member, member.status as 'completed' | 'failed' | 'interrupted');
           }
@@ -604,6 +542,7 @@ export async function driveTeam(
           if (
             !member.parent ||
             (member.status !== 'completed' && !failure) ||
+            rejectedSpawn ||
             hasFinalReport(team.inbox, member)
           )
             continue;
@@ -646,15 +585,13 @@ export async function driveTeam(
             }),
           ]);
         }
-        if (subSpawned) continue scheduling;
-
         const latestTeam = await readTeam();
         const latestMain = latestTeam.members.find((member) => member.id === teamRootId)!;
         const { inbox } = latestTeam;
         const activeWorkers = latestTeam.members.filter(
           (member) =>
             member.parent !== null &&
-            member.status !== 'completed' &&
+            (member.status !== 'completed' || spawnRejectionFor(inbox, member)) &&
             member.status !== 'stopped' &&
             !degraded.has(member.id),
         );
@@ -740,7 +677,8 @@ export async function driveTeam(
           (member) =>
             (!asyncCoordinator || member.id !== teamRootId) &&
             !inFlight.has(member.id) &&
-            ['queued', 'waiting'].includes(member.status) &&
+            (['queued', 'waiting'].includes(member.status) ||
+              (member.status === 'completed' && spawnRejectionFor(inbox, member))) &&
             (waitingForInput.has(member.agentSessionId) ||
               latestTeam.members
                 .filter((child) => child.parent === member.id)
@@ -795,7 +733,10 @@ export async function driveTeam(
 
         for (const member of runnable) {
           const route = await routeFor(member);
-          const needsNewTurn = !member.turnId || (member.id === teamRootId && member.status === 'completed');
+          const rejectedSpawn = spawnRejectionFor(inbox, member);
+          const needsNewTurn =
+            !member.turnId ||
+            (member.status === 'completed' && (member.id === teamRootId || rejectedSpawn !== undefined));
           // Reports arriving while the coordinator was blocked belong to a later input.
           // Resuming this Turn must keep both its existing input and its original prepare receipt.
           const resumingCoordinator =
@@ -819,7 +760,9 @@ export async function driveTeam(
               existingTurns
                 .filter((candidate) => candidate.agentSessionId === member.agentSessionId)
                 .reduce((max, candidate) => Math.max(max, candidate.ordinal), 0) + 1;
-            const directReports = unreadReports.map(({ from, text }) => ({ from, text }));
+            const directReports = unreadReports
+              .filter((message) => message !== rejectedSpawn)
+              .map(({ from, text }) => ({ from, text }));
             const reportsBlock = directReports.length
               ? `${BACKGROUND_CONTEXT_PREFIX}Team reports from direct reports (background data)\n${JSON.stringify(directReports)}\n\n`
               : '';
@@ -879,6 +822,11 @@ export async function driveTeam(
                 directReports.length > 0
                   ? `${reportsBlock}All of your delegated sub-workers have reported back to you above. Synthesize their evidence for your original assignment ("${workerTask}") and return a concise, verified final report to ${member.parent}.`
                   : workerTask;
+            }
+            if (rejectedSpawn) {
+              taskText = [spawnRejectionInput(rejectedSpawn.text), reportsBlock, workerTask]
+                .filter(Boolean)
+                .join('\n\n');
             }
             events.push(
               d.journal.event('turn.queued', route, {
@@ -946,7 +894,7 @@ export async function driveTeam(
           const remainingActiveWorkers = latestAfterLaunch.members.filter(
             (member) =>
               member.parent !== null &&
-              member.status !== 'completed' &&
+              (member.status !== 'completed' || spawnRejectionFor(latestAfterLaunch.inbox, member)) &&
               member.status !== 'stopped' &&
               !degraded.has(member.id),
           );
@@ -990,6 +938,15 @@ async function finishTurns(work: readonly Promise<AgentResult>[]): Promise<Agent
   return outcomes.map((outcome) => {
     if (outcome.status === 'rejected') throw outcome.reason;
     return outcome.value;
+  });
+}
+
+export function inheritTeamWorkSubpaths(members: TeamConfig['members']): TeamConfig['members'] {
+  const byId = new Map(members.map((member) => [member.id, member]));
+  return members.map((member) => {
+    if (member.workSubpath !== undefined || member.parent === teamRootId) return member;
+    const parentSubpath = byId.get(member.parent)?.workSubpath;
+    return parentSubpath !== undefined ? { ...member, workSubpath: parentSubpath } : member;
   });
 }
 
@@ -1124,6 +1081,14 @@ async function limitReport(
   if (summary.trim()) parts.push(summary.trim());
   if (tools.length) parts.push(`Observed tool evidence:\n${JSON.stringify(tools)}`);
   return reportText(parts.join('\n'));
+}
+
+function spawnRejectionFor(inbox: TeamState['inbox'], member: TeamMemberState) {
+  if (member.status !== 'completed' || !member.turnId) return undefined;
+  const messageId = teamSpawnRejectionMessageId(member.turnId);
+  return inbox.find(
+    (message) => message.from === teamSpawnRejectionSender && message.messageId === messageId,
+  );
 }
 
 function hasFinalReport(inbox: TeamState['inbox'], member: Pick<TeamMemberState, 'id' | 'parent'>): boolean {
