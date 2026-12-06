@@ -3,17 +3,17 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-pixel-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/saturn-pixel-light.svg">
-  <img src="docs/assets/saturn-pixel-light.svg" width="128" height="128" alt="">
+  <img src="docs/assets/saturn-pixel-light.svg" width="128" height="128" alt="Saturn Logo">
 </picture>
 
 <h1>Saturn</h1>
 
 <p><strong>中文</strong> · <a href="README.en.md">English</a></p>
 
-<p><strong>一切安全框架皆 Mode</strong></p>
+<h3>一切安全框架皆 Mode</h3>
 
 <p>
-  Saturn 是一个面向安全与工程工作流的本地多智能体运行时。你可以直接用内置 Mode 处理日常开发与团队远程协作，也可以基于 <a href="https://github.com/cordiverse/cordis">Cordis</a> 插件系统，把安全分析、CTF、知识库等工作流所需的提示词、工具、沙箱策略和看板打包成可安装的 Mode。
+  面向安全分析与工程工作流的本地多智能体运行时——基于 <a href="https://github.com/cordiverse/cordis">Cordis</a> 组装可热切换的 Mode，原生集成零凭据容器沙箱、多智能体事件溯源与多角色远程团队协作。
 </p>
 
 <p>
@@ -26,50 +26,119 @@
 
 <p>
   <a href="https://saturn-universe.github.io/Saturn-docs/">官方文档站</a> ·
-  <a href="#3-分钟快速开始">快速开始</a> ·
-  <a href="#mode-与扩展包">Mode 与扩展包</a> ·
-  <a href="#远程团队协作">远程协作</a> ·
-  <a href="#运行架构">运行架构</a> ·
-  <a href="#配置说明">配置说明</a> ·
-  <a href="docs/mode-development.md">开发自定义 Mode（英文）</a> ·
-  <a href="#安全隔离与信任边界">安全隔离</a> ·
-  <a href="#常见问题">FAQ</a> ·
-  <a href="#文档">文档</a>
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#mode-生态与热切换">Mode 生态</a> ·
+  <a href="#多角色远程团队协作">远程协作</a> ·
+  <a href="#零凭据容器沙箱">沙箱隔离</a> ·
+  <a href="#运行架构">运行架构</a>
 </p>
 
 </div>
 
+## 快速开始
+
+需要 **Node.js >= 26**，在任意项目目录安装并启动：
+
 ```bash
+npm install -g @saturn-universe/cli
 saturn
 ```
 
-默认以 `default@1` 在宿主机上运行，无需 Docker。需要容器隔离或特定领域工作流时，通过 `--mode` 选择对应 Mode；配置了 `per_run_and_worker` 时，每个 worker 独享一个容器。
+首次启动输入 `/provider` 交互配置模型（内置 OpenAI、Anthropic、Gemini、DeepSeek、OpenRouter、OpenCode Go / Zen 及自定义端点）。默认以 `default@1` 在宿主机直接运行，**无需 Docker**。
 
-<!-- TUI Demo Preview: 将终端录制文件保存为 docs/assets/tui-demo.gif 后取消下方注释即可展示 -->
-<!-- ![Saturn Braille 3D TUI Demo](docs/assets/tui-demo.gif) -->
+<details>
+<summary>其他安装方式（含沙箱镜像一键脚本 / 源码构建）</summary>
 
-## 为什么是 Saturn
+**一键安装 CLI 与容器镜像**（需先启动 Docker）：
 
-- **一切皆 Mode，基于 [Cordis](https://github.com/cordiverse/cordis) 自由组装**：把提示词、工具集、容器镜像、Worker 独立模型路由与预算、完成守卫（Completion Guards）、权限策略和 Web 看板打包成独立 Mode。不同领域的安全与工程工作流共享同一套本地运行时，并在隔离的 Cordis 作用域中按需热切换。
-- **可选容器隔离与严格出站控制**：Mode 可使用 Docker、gVisor 或 Sysbox，容器不可用时默认 `fail_closed` 阻止执行；支持 `strict_proxy` 隔离网桥白名单出站、插件级动态代理与 `/readonly/` CA 证书挂载、主容器单 GPU 透传及离线确定性沙箱作业。
-- **多模态交互、并行协作与持久恢复**：内置工作区读图工具（`view_image`）与 MCP 图像输入，主控可拆解任务并调度多个子智能体，会话事件经压缩去重写入本地 SQLite。支持只读快照快速 `/resume`、占用会话自动重连附着、运行中直接回车（或 `/steer`）实时纠偏、`/btw` 旁白提问，以及可跨重启恢复的 `ask_operator` / `/respond` 人机协同请求。
-- **多角色远程团队协作**：通过 `saturn serve` 发布工作区网关，支持 `observer` / `collaborator` / `lead` 三级角色、会话与子代理白名单授权、远程审批与人工请求响应、Run 级授权看板操作（`board.action`）及独立审计日志，模型配置与凭据始终留在 Host 侧。
+```bash
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.sh | bash
+```
 
-## Mode 与扩展包
+```powershell
+# Windows PowerShell
+irm https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.ps1 | iex
+```
 
-Saturn 核心内置 `default@1`，用于通用开发。Saturn Universe 以独立的 Mode Bundle v1 仓库分发领域工作流。
+**从源码构建**（需 Git 与 pnpm `12.18.0`）：
 
-- **[CTF Mode](https://github.com/Saturn-Universe/ctf-mode)**（`ctf@1`）是从核心迁出的竞赛扩展包。可以在实时看板上查看各题进度，按题归集记录与证据。它使用 Docker，并为每个 worker 分配独立容器。
-- **[Knowledge Wiki](https://github.com/Saturn-Universe/knowledge-wiki)** 用原始资料构建本地知识库，支持审核条目，并能从查询结果追溯到来源。
+```bash
+git clone https://github.com/Saturn-Universe/Saturn.git && cd Saturn
+pnpm install --frozen-lockfile && pnpm build && pnpm link:cli
+```
 
-通过 `saturn mode install <git-url>` 可从 Git 安装扩展包。以 Knowledge Wiki 为例，在项目目录安装后进入建库模式：
+</details>
+
+## 核心特色
+
+| 维度 | 核心能力 |
+| --- | --- |
+| **一切皆 Mode** | 把提示词、专用工具、容器镜像、Worker 独立模型与预算、完成守卫（Completion Guards）和实时 Web 看板打包成 **Mode Bundle v1**，隔离作用域按需热切换。 |
+| **多智能体与实时可控** | 主控拆解任务并调度多子代理并行；支持多模态读图（`view_image` / MCP 图像）、秒级快照 `/resume`、运行中直接回车 `/steer` 纠偏、`/btw` 零污染旁白与可跨重启恢复的 `ask_operator` 人机协同。 |
+| **多角色远程团队协作** | `saturn serve` 发布团队网关，`observer / collaborator / lead` 三级 RBAC 权限、会话/子代理作用域白名单、Run 级看板操作授权（`board.action`）与 OS 双账户隔离。 |
+| **零凭据容器沙箱** | Docker / gVisor / Sysbox 与 `per_run_and_worker` 独立容器，支持单 GPU 透传；`strict_proxy` 强制白名单出站，API Key 永不进容器，默认 `fail_closed`。 |
+
+## Mode 生态与热切换
+
+内置 `default@1` 覆盖日常开发；安全与领域工作流以独立 **Mode Bundle v1** 仓库分发，一行命令安装：
+
+| Mode | 适用场景 | 隔离策略 |
+| --- | --- | --- |
+| **`default@1`**（内置） | 日常代码开发、多模态分析与多智能体协作 | 宿主机直接运行 |
+| **[CTF Mode](https://github.com/Saturn-Universe/ctf-mode)**（`ctf@1`） | CTF 自动化解题、按题归档证据与实时 3D Web 看板 | Docker · 每 Worker 独立容器 |
+| **[Knowledge Wiki](https://github.com/Saturn-Universe/knowledge-wiki)** | 从原始资料构建可审核、可溯源的本地知识库 | 宿主机 / 可选沙箱 |
 
 ```bash
 saturn mode install https://github.com/Saturn-Universe/knowledge-wiki
 saturn --mode wiki-build@1
 ```
 
-请 Saturn 初始化知识库，把一份原始资料放入 `.saturn-wiki/raw/`，然后让它根据资料生成并审核条目。发布后，输入 `/mode wiki-query@1`，问一个能从这份资料中找到答案的问题。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-mode-bundle-lifecycle-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/saturn-mode-bundle-lifecycle-light.svg">
+  <img alt="Mode Bundle v1 生命周期与热切换" src="docs/assets/saturn-mode-bundle-lifecycle-light.svg" width="100%">
+</picture>
+
+> 想封装自己的安全或工程框架？查看 **[Mode Bundle v1 开发指南](https://saturn-universe.github.io/Saturn-docs/developer/mode-development)** 或 **[用 AI 写一个自定义 Mode](https://saturn-universe.github.io/Saturn-docs/developer/ai-mode-development)**。
+
+## 多角色远程团队协作
+
+一台宿主机跑 `saturn serve` 暴露受控网关，多人通过单次邀请码按角色接入同一工作区，模型配置与凭据始终留在 Host 侧：
+
+```bash
+# 服务端发布网关并签发邀请码
+saturn serve
+saturn access invite --name alice --role collaborator
+
+# 队员本地接入（支持 TUI 交互、实时纠偏与 Web 看板联动）
+saturn --remote team-box
+```
+
+| 角色 | 权限边界 |
+| --- | --- |
+| **`observer`** | 只读查看授权会话、子代理状态、游标进度流与审批结果 |
+| **`collaborator`** | 发起任务、向子代理发言、`/btw` 旁白、实时 `/steer` 纠偏与提交看板 `planner_hint` |
+| **`lead`** | 完整运行控制权：远程审批工具调用、`/respond` 回应人工请求、停用 Worker 与取消/恢复运行 |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-cli-architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/saturn-cli-architecture-light.svg">
+  <img alt="CLI 与远程协作网关架构" src="docs/assets/saturn-cli-architecture-light.svg" width="100%">
+</picture>
+
+## 零凭据容器沙箱
+
+面向不可信代码执行与安全分析场景，Saturn 将**执行环境**与**宿主凭据**彻底隔离：
+
+- **强隔离后端**：支持 Docker / gVisor / Sysbox，配置 `per_run_and_worker` 时每个 Worker 独享容器，容器不可用时默认 `fail_closed` 拒绝回退宿主机。
+- **`strict_proxy` 零密钥出站**：容器默认 `--network=none` 阻断直连公网，仅通过宿主侧代理放行白名单域名并由宿主侧注入凭据——代理退出即断网，容器内零真实 Token。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-sandbox-network-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/saturn-sandbox-network-light.svg">
+  <img alt="沙箱执行与 strict_proxy 网络隔离" src="docs/assets/saturn-sandbox-network-light.svg" width="100%">
+</picture>
 
 ## 运行架构
 
@@ -79,155 +148,46 @@ saturn --mode wiki-build@1
   <img alt="Saturn 运行架构图" src="docs/assets/saturn-architecture-light.svg" width="100%">
 </picture>
 
-## 3 分钟快速开始
-
-先安装 Node.js 26 或更高版本，然后在想了解的项目目录中安装并启动 Saturn：
-
-```bash
-npm install -g @saturn-universe/cli
-saturn
-```
-
-首次启动后，在 TUI 中输入 `/provider` 即可通过交互向导选择模型服务商（内置 OpenAI、Anthropic、Google Gemini、DeepSeek、OpenRouter、OpenCode Go / Zen 及自定义端点）、自动探测并测试模型；也可以在终端提前执行 `saturn provider add`。
-
-进入 Saturn 后，试着输入「列出这个项目的顶层目录，说明每个目录放了什么」。你会看到一份基于当前工作区的说明。
-
 <details>
-<summary>其他安装方式</summary>
+<summary>展开查看：事件溯源运行原理 &amp; 单次 Run 执行流程图（GB/T 1526）</summary>
 
-**安装 CLI 和容器镜像**。先启动 Docker。在 macOS 或 Linux 上运行：
+<br>
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.sh | bash
-```
+**事件溯源与游标进度流**（所有状态写入 SQLite Append-Only EventLog，支持 CAS 崩溃恢复与纯函数投影）：
 
-在 Windows PowerShell 中运行：
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-runtime-principles-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/saturn-runtime-principles-light.svg">
+  <img alt="Saturn 事件溯源运行原理" src="docs/assets/saturn-runtime-principles-light.svg" width="100%">
+</picture>
 
-```powershell
-irm https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.ps1 | iex
-```
+**单次 Run 执行流程图**（涵盖准入冻结、模型推理、工具沙箱子流程、完成守卫续跑与预算/中断退出）：
 
-**从源码构建**。先安装 Git 和 pnpm `12.18.0`，然后运行：
-
-```bash
-git clone https://github.com/Saturn-Universe/Saturn.git
-cd Saturn
-pnpm install --frozen-lockfile
-pnpm build
-pnpm link:cli
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-execution-flow-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/saturn-execution-flow-light.svg">
+  <img alt="Saturn 单次 Run 执行流程图" src="docs/assets/saturn-execution-flow-light.svg" width="100%">
+</picture>
 
 </details>
 
-用 `saturn --version` 确认版本，用 `saturn doctor` 检查环境和配置，用 `saturn provider test --vision` 验证模型的视觉输入能力，用 `saturn update`（或 TUI 内 `/update`）检查并升级 CLI。通过 Git 安装扩展包时还需要安装 Git。
+## 文档与参考
 
-## 远程团队协作
+完整中英文指南请访问 **[Saturn Docs](https://saturn-universe.github.io/Saturn-docs/)**：
 
-在服务器工作区运行 `saturn serve` 发布协作网关，通过 `saturn access invite --name <名称> --role <observer|collaborator|lead>` 签发单次邀请码。队员登录后使用 `saturn --remote ALIAS` 按角色接入：
-
-- **`observer`**：查看授权会话、代理状态、运行进度与审批结果；
-- **`collaborator`**：新建会话、派发任务、向子代理发言、`/btw` 旁白提问、定向纠偏（也支持 CLI `saturn --remote ALIAS steer`）及在授权看板提交 `planner_hint`；
-- **`lead`**：拥有完整运行控制权，可远程批准/拒绝工具审批、通过 `/respond` 回应 `ask_operator` 人工请求、经授权看板停用 Worker，以及取消或恢复运行。
-
-模型配置与凭据始终留在 Host 侧；网关支持按会话与子代理维度配置白名单作用域（`saturn access grant`）、独立审计日志（`saturn access audit`）、Mode 级 `remote_write` 门禁、Run 级短期看板授权（`board.action`）以及双低权限 OS 账户隔离部署。详见[远程协作与部署指南](docs/remote-access.md)或[在线文档](https://saturn-universe.github.io/Saturn-docs/guide/remote-collaboration)。
-
-## 配置说明
-
-通过 TUI `/provider`、`saturn provider add` 或 `saturn config init` 初始化后，核心配置保存在 `~/.saturn/config.toml`：
-
-```toml
-version = 1
-default_profile = "example/example-model"
-
-[providers.example]
-base_url = "https://api.example.com/v1"
-protocol = "openai-responses"
-credential_ref = "env:SATURN_PROVIDER_API_KEY"
-models = ["example-model"]
-
-[run_defaults]
-mode_ref = "default@1"
-permission_mode = "default"
-
-[modes."custom@1".plugins.my_plugin]
-enabled = true
-entry = "./plugins/my-plugin/index.mjs"
-allowed_tools = ["my_tool"]
-
-[modes."custom@1".sandbox]
-backend = "docker"
-scope = "per_run_and_worker"
-image = "ghcr.io/saturn-universe/saturn/saturn-sandbox:latest"
-network = "none"
-fallback_policy = "fail_closed"
-```
-
-<details>
-<summary>完整配置项与扩展说明（模型覆盖、MCP、Web Search、团队与沙箱限额、更新检查）</summary>
-
-完整模板见 [`config.example.toml`](config.example.toml)，包含：
-- `[providers.<id>.model_overrides."<model>"]`：自定义上下文窗口、输出上限、定价与推理强度档位；支持多实例命名与 `saturn provider rename`；
-- `[mcp_servers.<name>]`：配置全局 stdio / Streamable HTTP MCP 服务与只读工具白名单；
-- `[web_search]`：在 Host 侧开启在线检索与网页抓取（容器沙箱仍保持各自独立的网络策略）；
-- `[modes."<ref>".team]`、`[modes."<ref>".worker]` 与 `[modes."<ref>".sandbox]`：团队并发/深度上限、Worker 独立模型路由与 `max_total_tokens` / `max_turns` 预算、`per_run_and_worker` 容器生命周期、`strict_proxy` 严格出站白名单与 `extra_hosts`、`/readonly/...` 只读挂载、`gpu_device` 单 GPU 透传、资源配额与 `ttl` 保留策略；
-- `check_updates = false`：关闭启动时的静默更新提示。
-
-</details>
-
-## 安全隔离与信任边界
-
-| 安全机制 | 默认行为与保障 |
+| 主题 | 链接 |
 | --- | --- |
-| **容器隔离** | Mode 可使用 Docker、gVisor 或 Sysbox。配置 `per_run_and_worker` 时，每个 worker 独享容器；支持主容器单 GPU 透传与插件离线确定性作业。 |
-| **宿主机回退** | 容器不可用时默认阻止执行。Mode 可通过 `fallback_policy = "allow_host_fallback"` 允许回退；CLI 也可通过 `--allow-unsafe-sandbox-fallback` 显式放行。 |
-| **工作区快照** | 容器快照跳过 `.saturn`、名为 `.env` 或以 `.env.` 开头的文件以及符号链接。工作区中的 `.git` 可能进入快照。Saturn 管理的模型凭据保存在宿主机。 |
-| **配额、网络与 MCP** | Mode 可配置团队并发与 Worker 独立预算及 CPU、内存、PID、磁盘软限额；网络模式可选 `none`、`internal`、`proxy`、`strict_proxy`（隔离网桥 + 托管白名单代理，代理退出即断网）或 `bridge`。项目级 `.mcp.json` 服务须经 `saturn mcp trust` 放行。 |
-| **远程接入与治理** | 网关与 Host 支持双低权限账户隔离，设备令牌仅保存 SHA-256 摘要；外部 Mode 默认禁止远程写入（须显式声明 `remote_write = true`），并支持按会话/子代理白名单、Run 级短期看板操作授权（`board.action`）与独立审计。 |
+| **TUI 工作台与常用命令** | [TUI 与工作流指南](https://saturn-universe.github.io/Saturn-docs/guide/tui-and-workflow) · `/provider` `/mode` `/steer` `/team` `/resume` `/respond` |
+| **`config.toml` 全量配置** | [配置参考文档](https://saturn-universe.github.io/Saturn-docs/reference/configuration) · [仓库配置模板](config.example.toml) |
+| **架构与运行原理** | [架构与原理全景](https://saturn-universe.github.io/Saturn-docs/guide/architecture) · [Mode 与沙箱安全](https://saturn-universe.github.io/Saturn-docs/guide/modes-and-sandboxes) |
+| **远程团队协作与部署** | [远程协作在线指南](https://saturn-universe.github.io/Saturn-docs/guide/remote-collaboration) · [仓库部署文档](docs/remote-access.md) |
+| **自定义 Mode 开发** | [Mode 开发指南](https://saturn-universe.github.io/Saturn-docs/developer/mode-development) · [AI 辅助开发 Mode](https://saturn-universe.github.io/Saturn-docs/developer/ai-mode-development) · [快速入门](docs/mode-quickstart.zh-CN.md) |
 
-## 常用交互与管理命令
-
-- **配置与会话控制**：`/provider` 交互配置服务商与模型，`/model` 与 `/effort [worker]` 切换模型和思考强度，`/mode [名称]` 查看或热切换 Mode，`/resume` 快速打开历史会话或继续暂停的任务，`/permission [strict|default|full]` 调整审批级别。
-- **实时干预、团队与工具**：运行中直接输入并按 `Enter`（或 `/steer`）实时纠偏，`/respond` 回应或取消 Agent 发起的人工请求，`/btw` 零污染旁白提问，`/team` 调度多智能体团队，`/skill` 与 `/mcp` 管理技能与外部工具，`/board` 显示当前 Mode 看板地址，`/usage` 查看用量，`/export` 导出 JSONL，`/update` 检查并升级 Saturn。
-
-```bash
-# Provider · 视觉测试 · 自更新 · Skills · MCP · 沙箱生命周期管理
-saturn provider test --vision
-saturn provider rename old-name new-name
-saturn update
-saturn skill add github:owner/repo/path/to/skill --scope user
-saturn mcp trust
-saturn sandbox list && saturn sandbox clean --older-than 24
-```
-
-用 `saturn mode list` 列出 Mode，用 `saturn mode check <本地目录>` 校验本地扩展包。卸载时使用安装目录名，例如 `saturn mode remove knowledge-wiki`。
-
-## 常见问题
-
-1. **Mode、Plugin、Skill、MCP 这四个概念有什么区别？**
-   一句话分清：**Skill** 是教 Agent 干活的指令手册，**MCP** 是外部工具服务，**Plugin** 是挂载在 Host 里的 Cordis 扩展代码，而 **Mode** 是把提示词、Plugin、沙箱策略和看板打包在一起的工作流。日常使用只需要选 `--mode`，加零散能力用 Skill / MCP，封装整套工作流就写 Mode。
-2. **什么时候需要 Docker？**
-   `default@1` 可直接在宿主机上运行。使用 Docker Mode 时，请启动 Docker，拉取该 Mode 配置的镜像。安装脚本拉取的是 `ghcr.io/saturn-universe/saturn/saturn-sandbox:latest`。如果 Mode 使用运行时默认的短镜像名，执行 `docker tag ghcr.io/saturn-universe/saturn/saturn-sandbox:latest saturn-sandbox:latest` 即可使用已下载的镜像。
-3. **怎么把自己的工具、MCP 工具或完整工作流接进 Saturn？**
-   轻量场景可以直接把技能放进 `~/.saturn/skills/`，或用 `saturn mcp add` 挂载已有 MCP 服务；如果想把一整套领域工作流（提示词 + 专用工具 + 沙箱策略 + 看板）封装成独立 Mode，运行 `pnpm mode:create <name>` 生成 Bundle 模板，再用 `saturn mode install ./modes/<name>` 安装，详见 [Mode 开发指南（英文）](docs/mode-development.md)。
-
-## 负责任使用
-
-使用 Saturn 和外部 Mode 时，请遵守适用法律并取得所需授权。严禁任何未经授权的网络探测、攻击或数据窃取活动。使用本项目即表示你确认已获得目标系统的明确合法授权，并独立承担遵守所在司法辖区法律法规的全部责任。
-
-## 文档
-
-完整中英文在线文档请参阅 **[Saturn Docs（saturn-universe.github.io/Saturn-docs）](https://saturn-universe.github.io/Saturn-docs/)**；仓库内对应参考文档如下：
-
-- **[Saturn Docs 官方文档站](https://saturn-universe.github.io/Saturn-docs/)**：快速开始、TUI 工作台与多模态交互、容器沙箱与严格出站、远程协作、CLI/配置参考与 Mode 开发全套双语指南。
-- **[远程协作与部署指南](docs/remote-access.md)**：三角色协作流程、看板操作授权、成员作用域与审计、双账户隔离生产部署与 HTTP v1 接口。
-- **[Mode 快速入门](docs/mode-quickstart.zh-CN.md)**：使用 `pnpm mode:create` 从零生成并验证第一个只读 Mode。
-- **[Mode 开发指南（英文）](docs/mode-development.md)**：`ModeDefinition` Schema、`@saturn-universe/plugin-sdk` v1、严格出站代理与动态 CA 挂载、Worker 路由与预算、完成守卫、`ask_operator`、离线沙箱作业及测试规范。
-- **[配置模板](config.example.toml)**：Provider、权限默认项、MCP、Web Search、插件与自定义 Mode 完整配置示例。
-
-报告安全漏洞请参阅 [SECURITY.md](SECURITY.md)；参与代码贡献与边界校验请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。
+> [!IMPORTANT]
+> **负责任使用**：使用 Saturn 及外部 Mode 时须遵守适用法律法规并取得目标系统的明确合法授权，严禁任何未经授权的探测、攻击或数据窃取活动。漏洞报告请参阅 [SECURITY.md](SECURITY.md)，贡献代码请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 开源许可
 
-- **核心运行时与内置插件**：采用 `AGPL-3.0-only` 开源（见 [LICENSE](LICENSE)），修改后对外提供网络服务须遵循相应开源义务。
-- **插件开发包（`@saturn-universe/plugin-sdk`）**：采用 `Apache-2.0` 开源（见 [packages/plugin-sdk/LICENSE](packages/plugin-sdk/LICENSE)），允许自由编写与分发独立插件及自定义 Mode。
-- **署名与商业授权**：衍生分发须保留 [NOTICE](NOTICE) 中的版权与署名声明；闭源嵌入、OEM 分发或商业 SaaS 豁免请参阅 [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md)。
+- **核心运行时与内置插件**：`AGPL-3.0-only`（见 [LICENSE](LICENSE)）
+- **插件开发包（`@saturn-universe/plugin-sdk`）**：`Apache-2.0`（见 [packages/plugin-sdk/LICENSE](packages/plugin-sdk/LICENSE)），允许自由编写和分发独立插件与自定义 Mode
+- **署名与商业授权**：衍生分发须保留 [NOTICE](NOTICE) 声明；闭源嵌入、OEM 或商业 SaaS 豁免请见 [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md)
