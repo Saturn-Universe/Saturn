@@ -17,6 +17,7 @@
 </p>
 
 <p>
+  <a href="https://saturn-universe.github.io/Saturn-docs/en/"><img src="https://img.shields.io/badge/docs-Saturn%20Docs-d97706" alt="Saturn Docs"></a>
   <img src="https://img.shields.io/badge/license-AGPL--3.0%20%C2%B7%20SDK%20Apache--2.0-0284c7" alt="License">
   <img src="https://img.shields.io/badge/node-%3E%3D26-d97706" alt="Node 26+">
   <img src="https://img.shields.io/badge/sandboxes-Docker%20%C2%B7%20gVisor%20%C2%B7%20Sysbox-0891b2" alt="Sandboxes">
@@ -24,6 +25,7 @@
 </p>
 
 <p>
+  <a href="https://saturn-universe.github.io/Saturn-docs/en/">Docs Site</a> ·
   <a href="#3-minute-quickstart">Quickstart</a> ·
   <a href="#modes-and-bundles">Modes and Bundles</a> ·
   <a href="#remote-team-collaboration">Remote Collaboration</a> ·
@@ -48,10 +50,10 @@ By default, Saturn launches `default@1` on your host machine with no Docker requ
 
 ## Why Saturn
 
-- **Everything is a Mode, composable on [Cordis](https://github.com/cordiverse/cordis)**: Package prompts, toolsets, container images, team quotas, permission policies, and web boards into self-contained Modes. Security and engineering workflows share the same local runtime and switch cleanly inside isolated Cordis scopes.
-- **Container backends and offline sandboxes**: Modes can use Docker, gVisor, or Sysbox, with `fail_closed` stopping execution by default when a container is unavailable. Also supports single-GPU passthrough on the main container and deterministic offline plugin sandbox jobs.
-- **Parallel tasks and session recovery**: A coordinator delegates work across subagents while session history is compressed, deduplicated, and journaled in local SQLite. Open recent sessions quickly via `/resume` from read-only snapshots, steer ongoing runs by typing and pressing `Enter` (or `/steer`), and ask side questions with `/btw`.
-- **Role-based remote team collaboration**: Expose a workspace gateway with `saturn serve` supporting `observer`, `collaborator`, and `lead` roles, session/subagent allowlists, remote approvals, and independent audit logs — while keeping model configs and credentials strictly on the Host.
+- **Everything is a Mode, composable on [Cordis](https://github.com/cordiverse/cordis)**: Package prompts, toolsets, container images, per-worker model routes and independent budgets, completion guards, permission policies, and web boards into self-contained Modes. Security and engineering workflows share the same local runtime and switch cleanly inside isolated Cordis scopes.
+- **Container backends and strict egress control**: Modes can use Docker, gVisor, or Sysbox, with `fail_closed` stopping execution by default when a container is unavailable. Supports `strict_proxy` isolated-bridge allowlisted egress, dynamic plugin proxy and `/readonly/` CA mounts, single-GPU passthrough on the main container, and deterministic offline sandbox jobs.
+- **Multimodal workflows, parallel teams, and durable recovery**: Built-in `view_image` workspace vision and MCP image inputs pair with multi-agent orchestration backed by compressed, deduplicated SQLite EventLogs. Supports fast read-only snapshot `/resume`, automatic terminal reattach to occupied session runs, live `Enter` / `/steer` redirection, `/btw` side questions, and restart-safe `ask_operator` / `/respond` human-in-the-loop requests.
+- **Role-based remote team collaboration**: Expose a workspace gateway with `saturn serve` supporting `observer`, `collaborator`, and `lead` roles, session/subagent allowlists, remote approvals and operator responses, Run-scoped board actions (`board.action`), and independent audit logs — while keeping model configs and credentials strictly on the Host.
 
 ## Modes and Bundles
 
@@ -117,17 +119,17 @@ pnpm link:cli
 
 </details>
 
-Use `saturn --version` to check the installed version, `saturn doctor` to diagnose configuration issues, and `saturn update` (or `/update` in the TUI) to upgrade the CLI. Installing bundles from Git requires Git.
+Use `saturn --version` to check the installed version, `saturn doctor` to diagnose configuration issues, `saturn provider test --vision` to verify multimodal image input, and `saturn update` (or `/update` in the TUI) to upgrade the CLI. Installing bundles from Git requires Git.
 
 ## Remote Team Collaboration
 
 Run `saturn serve` in a server workspace to publish a collaboration gateway, and mint single-use invites with `saturn access invite --name <name> --role <observer|collaborator|lead>`. Invited members connect with `saturn --remote ALIAS`:
 
 - **`observer`**: inspect authorized sessions, agent state, live progress, and approval outcomes;
-- **`collaborator`**: create sessions, submit runs, message subagents, ask private `/btw` questions, and send targeted steering (also via `saturn --remote ALIAS steer`);
-- **`lead`**: full run control, including remote tool approvals/denials, cancellation, and resumption.
+- **`collaborator`**: create sessions, submit runs, message subagents, ask private `/btw` questions, send targeted steering (also via `saturn --remote ALIAS steer`), and submit `planner_hint` via authorized boards;
+- **`lead`**: full run control, including remote tool approvals/denials, answering `ask_operator` requests via `/respond`, stopping workers from authorized boards, cancellation, and resumption.
 
-Model credentials stay on the Host machine. Gateways support per-member session and subagent allowlists (`saturn access grant`), independent audit logs (`saturn access audit`), Mode-level `remote_write` gating, and two-account OS-isolated deployment. See the [remote collaboration and deployment guide (Chinese)](docs/remote-access.md).
+Model credentials stay on the Host machine. Gateways support per-member session and subagent allowlists (`saturn access grant`), independent audit logs (`saturn access audit`), Mode-level `remote_write` gating, Run-scoped board action grants (`board.action`), and two-account OS-isolated deployment. See the [remote collaboration guide](https://saturn-universe.github.io/Saturn-docs/en/guide/remote-collaboration) or the [in-repo guide (Chinese)](docs/remote-access.md).
 
 ## Configuration
 
@@ -167,7 +169,7 @@ See the full template in [`config.example.toml`](config.example.toml), which cov
 - `[providers.<id>.model_overrides."<model>"]`: custom context window, output token cap, pricing, and reasoning effort levels; named provider instances can also be renamed via `saturn provider rename`;
 - `[mcp_servers.<name>]`: global stdio / Streamable HTTP MCP servers with explicit read-only tool allowlists;
 - `[web_search]`: Host-side online search and page fetch (container sandboxes keep their own isolated network policy);
-- `[modes."<ref>".team]` and `[modes."<ref>".sandbox]`: team concurrency/depth caps, `per_run_and_worker` lifecycle, `/readonly/...` mounts, single-GPU `gpu_device` selection, CPU/memory/PID quotas, and `ttl` retention;
+- `[modes."<ref>".team]`, `[modes."<ref>".worker]`, and `[modes."<ref>".sandbox]`: team concurrency/depth caps, per-worker model routing and independent `max_total_tokens` / `max_turns` budgets, `per_run_and_worker` lifecycle, `strict_proxy` allowlisted egress and `extra_hosts`, `/readonly/...` mounts, single-GPU `gpu_device` selection, CPU/memory/PID quotas, and `ttl` retention;
 - `check_updates = false`: disable quiet startup update checks.
 
 </details>
@@ -179,16 +181,17 @@ See the full template in [`config.example.toml`](config.example.toml), which cov
 | **Container isolation** | Modes can use Docker, gVisor, or Sysbox. The `per_run_and_worker` scope gives each worker its own container; also supports single-GPU passthrough on the main container and offline deterministic plugin jobs. |
 | **Host fallback** | An unavailable container stops execution by default. A Mode can permit host fallback with `fallback_policy = "allow_host_fallback"`. The CLI can also permit it with `--allow-unsafe-sandbox-fallback`. |
 | **Workspace snapshots** | The container snapshot skips `.saturn`, files named `.env` or beginning with `.env.`, and symbolic links. A workspace snapshot can include `.git`. Saturn keeps its model credentials on the host. |
-| **Quotas, networking and MCP** | Modes can cap team concurrency and set CPU, memory, PID, and soft disk limits, with `none`, `internal`, `proxy`, or `bridge` networking. Project-level `.mcp.json` servers require `saturn mcp trust`. |
-| **Remote access & governance** | Gateway and Host can run under separate low-privilege OS accounts, storing only SHA-256 digests of device tokens. External Modes default to read-only remotely (`remote_write = true` opts in), with scoped session/subagent allowlists and independent audit logs. |
+| **Quotas, networking and MCP** | Modes can cap team concurrency, per-worker budgets, and CPU/memory/PID/soft disk limits, with `none`, `internal`, `proxy`, `strict_proxy` (isolated bridge + managed allowlist proxy; direct egress remains blocked if proxy exits), or `bridge` networking. Project-level `.mcp.json` servers require `saturn mcp trust`. |
+| **Remote access & governance** | Gateway and Host can run under separate low-privilege OS accounts, storing only SHA-256 digests of device tokens. External Modes default to read-only remotely (`remote_write = true` opts in), with scoped session/subagent allowlists, Run-scoped board action grants (`board.action`), and independent audit logs. |
 
 ## Common Interactive & Management Commands
 
 - **Setup and session controls**: `/provider` opens the interactive provider wizard, `/model` and `/effort [worker]` switch models and reasoning effort, `/mode [name]` lists or switches Modes, `/resume` quickly opens recent sessions or resumes paused runs, and `/permission [strict|default|full]` changes the approval policy.
-- **Live intervention, teams, and tools**: type and press `Enter` while a run is active (or use `/steer`) to steer live, `/btw` for side questions without polluting history, `/team` to orchestrate subagents, `/skill` and `/mcp` to manage skills and external tools, `/board` to show the active Mode’s web board URL, `/usage` to inspect token usage, `/export` to export JSONL, and `/update` to upgrade Saturn.
+- **Live intervention, teams, and tools**: type and press `Enter` while a run is active (or use `/steer`) to steer live, `/respond` to answer or cancel durable operator requests, `/btw` for side questions without polluting history, `/team` to orchestrate subagents, `/skill` and `/mcp` to manage skills and external tools, `/board` to show the active Mode’s web board URL, `/usage` to inspect token usage, `/export` to export JSONL, and `/update` to upgrade Saturn.
 
 ```bash
-# Providers · Self-Update · Skills · MCP · Sandbox Lifecycle
+# Providers · Vision Test · Self-Update · Skills · MCP · Sandbox Lifecycle
+saturn provider test --vision
 saturn provider rename old-name new-name
 saturn update
 saturn skill add github:owner/repo/path/to/skill --scope user
@@ -213,11 +216,12 @@ Use Saturn and its external Modes in accordance with applicable laws and with th
 
 ## Documentation
 
-For remote team deployment, Mode SDK APIs, and full configuration templates, see:
+Visit the full bilingual documentation site at **[Saturn Docs (saturn-universe.github.io/Saturn-docs/en/)](https://saturn-universe.github.io/Saturn-docs/en/)**, or browse the in-repo reference documents below:
 
-- **[Remote Collaboration & Deployment Guide (zh-CN)](docs/remote-access.md)** — role-based collaboration (`observer` / `collaborator` / `lead`), scoped grants and auditing, two-account production deployment, and HTTP v1 API.
+- **[Saturn Docs (Official Website)](https://saturn-universe.github.io/Saturn-docs/en/)** — quickstart, TUI & multimodal workflows, container sandboxes & strict egress, remote collaboration, CLI/config reference, and Mode development guides.
+- **[Remote Collaboration & Deployment Guide (zh-CN)](docs/remote-access.md)** — role-based collaboration (`observer` / `collaborator` / `lead`), board action grants, scoped grants and auditing, two-account production deployment, and HTTP v1 API.
 - **[Mode Quickstart (zh-CN)](docs/mode-quickstart.zh-CN.md)** — scaffold and verify your first read-only Mode with `pnpm mode:create`.
-- **[Mode Development Guide](docs/mode-development.md)** — `ModeDefinition` schema, `@saturn-universe/plugin-sdk` v1, offline sandbox jobs, Cordis plugin registration, and testing custom Modes.
+- **[Mode Development Guide](docs/mode-development.md)** — `ModeDefinition` schema, `@saturn-universe/plugin-sdk` v1, strict egress proxy & dynamic CA mounts, per-worker routing/budgets, completion guards, `ask_operator`, offline sandbox jobs, and testing custom Modes.
 - **[Configuration Template](config.example.toml)** — complete starter config for providers, defaults, MCP, Web Search, plugins, and custom Modes.
 
 To report a security vulnerability, see [SECURITY.md](SECURITY.md). To contribute code and verify workspace boundaries, see [CONTRIBUTING.md](CONTRIBUTING.md).
