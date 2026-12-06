@@ -32,41 +32,33 @@ export async function compactSqliteHistory(filename: string, destination?: strin
   const staged = path.join(staging, 'compact.sqlite');
   try {
     const source = openHistoryReader(filename);
-    let stateHash: string;
+    let history: ReturnType<typeof captureHistory>;
     let identity: ReturnType<typeof snapshotIdentity>;
     try {
-      const capture = source.transaction(() => {
-        const generation = source
-          .prepare('SELECT active_generation FROM projection_meta WHERE singleton=1')
-          .get()?.active_generation;
-        const runs = source.prepare('SELECT DISTINCT status FROM runs WHERE generation=?').all(generation!);
-        if (runs.some((row) => !isTerminalRunStatus(String(row.status))))
-          throw new Error('Active runs must finish before compacting history');
-        return { history: captureHistory(source), identity: snapshotIdentity(source) };
-      })();
-      identity = capture.identity;
-      const { history } = capture;
-      stateHash = history.stateHash;
-      const stagedDb = new Sqlite(staged);
-      try {
-        stagedDb.transaction(() => {
-          stagedDb.exec(packedSchema);
-          stagedDb.prepare('INSERT INTO saturn_archive VALUES(1,?)').run(history.encode());
-          savePreviewRows(stagedDb, history.preview, '');
-          stagedDb
-            .prepare('INSERT INTO saturn_archive_status VALUES(1,?,?,?,?)')
-            .run(
-              identity.epoch!,
-              BigInt(history.head),
-              JSON.stringify(history.rootUris),
-              identity.generation!,
-            );
-        })();
-      } finally {
-        stagedDb.close();
-      }
+      const generation = source
+        .prepare('SELECT active_generation FROM projection_meta WHERE singleton=1')
+        .get()?.active_generation;
+      const runs = source.prepare('SELECT DISTINCT status FROM runs WHERE generation=?').all(generation!);
+      if (runs.some((row) => !isTerminalRunStatus(String(row.status))))
+        throw new Error('Active runs must finish before compacting history');
+      history = captureHistory(source);
+      identity = snapshotIdentity(source);
     } finally {
       source.close();
+    }
+    const stateHash = history.stateHash;
+    const stagedDb = new Sqlite(staged);
+    try {
+      stagedDb.transaction(() => {
+        stagedDb.exec(packedSchema);
+        stagedDb.prepare('INSERT INTO saturn_archive VALUES(1,?)').run(history.encode());
+        savePreviewRows(stagedDb, history.preview, '');
+        stagedDb
+          .prepare('INSERT INTO saturn_archive_status VALUES(1,?,?,?,?)')
+          .run(identity.epoch!, BigInt(history.head), JSON.stringify(history.rootUris), identity.generation!);
+      })();
+    } finally {
+      stagedDb.close();
     }
     const check = openHistoryReader(staged);
     try {
