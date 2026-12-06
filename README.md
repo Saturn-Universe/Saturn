@@ -17,6 +17,7 @@
 </p>
 
 <p>
+  <a href="https://saturn-universe.github.io/Saturn-docs/"><img src="https://img.shields.io/badge/docs-Saturn%20Docs-d97706" alt="Saturn Docs"></a>
   <img src="https://img.shields.io/badge/license-AGPL--3.0%20%C2%B7%20SDK%20Apache--2.0-0284c7" alt="License">
   <img src="https://img.shields.io/badge/node-%3E%3D26-d97706" alt="Node 26+">
   <img src="https://img.shields.io/badge/sandboxes-Docker%20%C2%B7%20gVisor%20%C2%B7%20Sysbox-0891b2" alt="Sandboxes">
@@ -24,6 +25,7 @@
 </p>
 
 <p>
+  <a href="https://saturn-universe.github.io/Saturn-docs/">官方文档站</a> ·
   <a href="#3-分钟快速开始">快速开始</a> ·
   <a href="#mode-与扩展包">Mode 与扩展包</a> ·
   <a href="#远程团队协作">远程协作</a> ·
@@ -48,10 +50,10 @@ saturn
 
 ## 为什么是 Saturn
 
-- **一切皆 Mode，基于 [Cordis](https://github.com/cordiverse/cordis) 自由组装**：把提示词、工具集、容器镜像、团队配额、权限策略和 Web 看板打包成独立 Mode。不同领域的安全与工程工作流共享同一套本地运行时，并在隔离的 Cordis 作用域中按需热切换。
-- **可选容器隔离与离线沙箱**：Mode 可使用 Docker、gVisor 或 Sysbox，容器不可用时默认 `fail_closed` 阻止执行；同时支持主容器单 GPU 透传与插件级离线确定性沙箱作业。
-- **并行任务与会话恢复**：主控可拆解任务并调度多个子智能体，会话事件经压缩去重写入本地 SQLite。支持从只读快照快速打开 `/resume` 历史会话、运行中直接输入并回车（或 `/steer`）实时纠偏、`/btw` 零污染旁白提问。
-- **多角色远程团队协作**：通过 `saturn serve` 发布工作区网关，支持 `observer` / `collaborator` / `lead` 三级角色、会话与子代理白名单授权、远程审批与独立审计日志，模型配置与凭据始终留在 Host 侧。
+- **一切皆 Mode，基于 [Cordis](https://github.com/cordiverse/cordis) 自由组装**：把提示词、工具集、容器镜像、Worker 独立模型路由与预算、完成守卫（Completion Guards）、权限策略和 Web 看板打包成独立 Mode。不同领域的安全与工程工作流共享同一套本地运行时，并在隔离的 Cordis 作用域中按需热切换。
+- **可选容器隔离与严格出站控制**：Mode 可使用 Docker、gVisor 或 Sysbox，容器不可用时默认 `fail_closed` 阻止执行；支持 `strict_proxy` 隔离网桥白名单出站、插件级动态代理与 `/readonly/` CA 证书挂载、主容器单 GPU 透传及离线确定性沙箱作业。
+- **多模态交互、并行协作与持久恢复**：内置工作区读图工具（`view_image`）与 MCP 图像输入，主控可拆解任务并调度多个子智能体，会话事件经压缩去重写入本地 SQLite。支持只读快照快速 `/resume`、占用会话自动重连附着、运行中直接回车（或 `/steer`）实时纠偏、`/btw` 旁白提问，以及可跨重启恢复的 `ask_operator` / `/respond` 人机协同请求。
+- **多角色远程团队协作**：通过 `saturn serve` 发布工作区网关，支持 `observer` / `collaborator` / `lead` 三级角色、会话与子代理白名单授权、远程审批与人工请求响应、Run 级授权看板操作（`board.action`）及独立审计日志，模型配置与凭据始终留在 Host 侧。
 
 ## Mode 与扩展包
 
@@ -117,17 +119,17 @@ pnpm link:cli
 
 </details>
 
-用 `saturn --version` 确认版本，用 `saturn doctor` 检查环境和配置，用 `saturn update`（或 TUI 内 `/update`）检查并升级 CLI。通过 Git 安装扩展包时还需要安装 Git。
+用 `saturn --version` 确认版本，用 `saturn doctor` 检查环境和配置，用 `saturn provider test --vision` 验证模型的视觉输入能力，用 `saturn update`（或 TUI 内 `/update`）检查并升级 CLI。通过 Git 安装扩展包时还需要安装 Git。
 
 ## 远程团队协作
 
 在服务器工作区运行 `saturn serve` 发布协作网关，通过 `saturn access invite --name <名称> --role <observer|collaborator|lead>` 签发单次邀请码。队员登录后使用 `saturn --remote ALIAS` 按角色接入：
 
 - **`observer`**：查看授权会话、代理状态、运行进度与审批结果；
-- **`collaborator`**：新建会话、派发任务、向子代理发言、`/btw` 旁白提问及定向纠偏（也支持 CLI `saturn --remote ALIAS steer`）；
-- **`lead`**：拥有完整运行控制权，可远程批准/拒绝工具审批、取消或恢复运行。
+- **`collaborator`**：新建会话、派发任务、向子代理发言、`/btw` 旁白提问、定向纠偏（也支持 CLI `saturn --remote ALIAS steer`）及在授权看板提交 `planner_hint`；
+- **`lead`**：拥有完整运行控制权，可远程批准/拒绝工具审批、通过 `/respond` 回应 `ask_operator` 人工请求、经授权看板停用 Worker，以及取消或恢复运行。
 
-模型配置与凭据始终留在 Host 侧；网关支持按会话与子代理维度配置白名单作用域（`saturn access grant`）、独立审计日志（`saturn access audit`）、Mode 级 `remote_write` 门禁以及双低权限 OS 账户隔离部署。详见[远程协作与部署指南](docs/remote-access.md)。
+模型配置与凭据始终留在 Host 侧；网关支持按会话与子代理维度配置白名单作用域（`saturn access grant`）、独立审计日志（`saturn access audit`）、Mode 级 `remote_write` 门禁、Run 级短期看板授权（`board.action`）以及双低权限 OS 账户隔离部署。详见[远程协作与部署指南](docs/remote-access.md)或[在线文档](https://saturn-universe.github.io/Saturn-docs/guide/remote-collaboration)。
 
 ## 配置说明
 
@@ -167,7 +169,7 @@ fallback_policy = "fail_closed"
 - `[providers.<id>.model_overrides."<model>"]`：自定义上下文窗口、输出上限、定价与推理强度档位；支持多实例命名与 `saturn provider rename`；
 - `[mcp_servers.<name>]`：配置全局 stdio / Streamable HTTP MCP 服务与只读工具白名单；
 - `[web_search]`：在 Host 侧开启在线检索与网页抓取（容器沙箱仍保持各自独立的网络策略）；
-- `[modes."<ref>".team]` 与 `[modes."<ref>".sandbox]`：团队并发/深度上限、`per_run_and_worker` 容器生命周期、`/readonly/...` 只读挂载、`gpu_device` 单 GPU 透传、资源配额与 `ttl` 保留策略；
+- `[modes."<ref>".team]`、`[modes."<ref>".worker]` 与 `[modes."<ref>".sandbox]`：团队并发/深度上限、Worker 独立模型路由与 `max_total_tokens` / `max_turns` 预算、`per_run_and_worker` 容器生命周期、`strict_proxy` 严格出站白名单与 `extra_hosts`、`/readonly/...` 只读挂载、`gpu_device` 单 GPU 透传、资源配额与 `ttl` 保留策略；
 - `check_updates = false`：关闭启动时的静默更新提示。
 
 </details>
@@ -179,16 +181,17 @@ fallback_policy = "fail_closed"
 | **容器隔离** | Mode 可使用 Docker、gVisor 或 Sysbox。配置 `per_run_and_worker` 时，每个 worker 独享容器；支持主容器单 GPU 透传与插件离线确定性作业。 |
 | **宿主机回退** | 容器不可用时默认阻止执行。Mode 可通过 `fallback_policy = "allow_host_fallback"` 允许回退；CLI 也可通过 `--allow-unsafe-sandbox-fallback` 显式放行。 |
 | **工作区快照** | 容器快照跳过 `.saturn`、名为 `.env` 或以 `.env.` 开头的文件以及符号链接。工作区中的 `.git` 可能进入快照。Saturn 管理的模型凭据保存在宿主机。 |
-| **配额、网络与 MCP** | Mode 可配置团队并发上限及 CPU、内存、PID 和磁盘软限额，网络模式可选 `none`、`internal`、`proxy` 或 `bridge`。项目级 `.mcp.json` 服务须经 `saturn mcp trust` 放行。 |
-| **远程接入与治理** | 网关与 Host 支持双低权限账户隔离，设备令牌仅保存 SHA-256 摘要；外部 Mode 默认禁止远程写入（须显式声明 `remote_write = true`），并支持按会话/子代理白名单与独立审计。 |
+| **配额、网络与 MCP** | Mode 可配置团队并发与 Worker 独立预算及 CPU、内存、PID、磁盘软限额；网络模式可选 `none`、`internal`、`proxy`、`strict_proxy`（隔离网桥 + 托管白名单代理，代理退出即断网）或 `bridge`。项目级 `.mcp.json` 服务须经 `saturn mcp trust` 放行。 |
+| **远程接入与治理** | 网关与 Host 支持双低权限账户隔离，设备令牌仅保存 SHA-256 摘要；外部 Mode 默认禁止远程写入（须显式声明 `remote_write = true`），并支持按会话/子代理白名单、Run 级短期看板操作授权（`board.action`）与独立审计。 |
 
 ## 常用交互与管理命令
 
 - **配置与会话控制**：`/provider` 交互配置服务商与模型，`/model` 与 `/effort [worker]` 切换模型和思考强度，`/mode [名称]` 查看或热切换 Mode，`/resume` 快速打开历史会话或继续暂停的任务，`/permission [strict|default|full]` 调整审批级别。
-- **实时干预、团队与工具**：运行中直接输入并按 `Enter`（或 `/steer`）实时纠偏，`/btw` 零污染旁白提问，`/team` 调度多智能体团队，`/skill` 与 `/mcp` 管理技能与外部工具，`/board` 显示当前 Mode 看板地址，`/usage` 查看用量，`/export` 导出 JSONL，`/update` 检查并升级 Saturn。
+- **实时干预、团队与工具**：运行中直接输入并按 `Enter`（或 `/steer`）实时纠偏，`/respond` 回应或取消 Agent 发起的人工请求，`/btw` 零污染旁白提问，`/team` 调度多智能体团队，`/skill` 与 `/mcp` 管理技能与外部工具，`/board` 显示当前 Mode 看板地址，`/usage` 查看用量，`/export` 导出 JSONL，`/update` 检查并升级 Saturn。
 
 ```bash
-# Provider · 自更新 · Skills · MCP · 沙箱生命周期管理
+# Provider · 视觉测试 · 自更新 · Skills · MCP · 沙箱生命周期管理
+saturn provider test --vision
 saturn provider rename old-name new-name
 saturn update
 saturn skill add github:owner/repo/path/to/skill --scope user
@@ -213,11 +216,12 @@ saturn sandbox list && saturn sandbox clean --older-than 24
 
 ## 文档
 
-需要查阅远程团队部署、Mode 开发接口或完整配置模板，请参阅仓库内对应文档：
+完整中英文在线文档请参阅 **[Saturn Docs（saturn-universe.github.io/Saturn-docs）](https://saturn-universe.github.io/Saturn-docs/)**；仓库内对应参考文档如下：
 
-- **[远程协作与部署指南](docs/remote-access.md)**：三角色协作流程、成员作用域与审计、双账户隔离生产部署与 HTTP v1 接口。
+- **[Saturn Docs 官方文档站](https://saturn-universe.github.io/Saturn-docs/)**：快速开始、TUI 工作台与多模态交互、容器沙箱与严格出站、远程协作、CLI/配置参考与 Mode 开发全套双语指南。
+- **[远程协作与部署指南](docs/remote-access.md)**：三角色协作流程、看板操作授权、成员作用域与审计、双账户隔离生产部署与 HTTP v1 接口。
 - **[Mode 快速入门](docs/mode-quickstart.zh-CN.md)**：使用 `pnpm mode:create` 从零生成并验证第一个只读 Mode。
-- **[Mode 开发指南（英文）](docs/mode-development.md)**：`ModeDefinition` Schema、`@saturn-universe/plugin-sdk` v1、离线沙箱作业、Cordis 插件注册与自定义 Mode 测试。
+- **[Mode 开发指南（英文）](docs/mode-development.md)**：`ModeDefinition` Schema、`@saturn-universe/plugin-sdk` v1、严格出站代理与动态 CA 挂载、Worker 路由与预算、完成守卫、`ask_operator`、离线沙箱作业及测试规范。
 - **[配置模板](config.example.toml)**：Provider、权限默认项、MCP、Web Search、插件与自定义 Mode 完整配置示例。
 
 报告安全漏洞请参阅 [SECURITY.md](SECURITY.md)；参与代码贡献与边界校验请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。
