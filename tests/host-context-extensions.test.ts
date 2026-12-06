@@ -58,6 +58,31 @@ it('freezes only selected versioned definitions, with relative references resolv
   );
 });
 
+it('binds the Mode edit strategy and role allowlist to the saved tool context', async () => {
+  const patchCatalog = parseProviderToml(`
+version = 1
+profiles = {}
+
+[modes."patch@1".tools]
+edit_strategy = "patch"
+
+[modes."patch@1".tools.roles.worker]
+allowed_tools = ["read_file", "glob", "grep"]
+`);
+  const { activeMode } = resolveActiveMode(patchCatalog, 'patch');
+  expect(await freezeContextExtensions(path.resolve('.'), activeMode, undefined)).toEqual({
+    contextExtensions: {
+      mode: {
+        ref: 'patch@1',
+        instructions: '',
+        editStrategy: 'patch',
+        toolRoles: { worker: { allowedTools: ['read_file', 'glob', 'grep'] } },
+      },
+      skills: [],
+    },
+  });
+});
+
 it('rejects out-of-scope, malformed or oversized inputs before a skill becomes active', async () => {
   const root = await mkdtemp(path.resolve('.tmp/m6-skill-boundary-'));
   const directory = path.join(root, 'skill');

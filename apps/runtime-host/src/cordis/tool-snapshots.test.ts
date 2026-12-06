@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { expect, it, vi } from 'vitest';
-import { canonicalJson } from '@saturn-universe/core';
+import { canonicalJson, isCompactToolSet } from '@saturn-universe/core';
 import type { RunConfig, TeamConfig, ToolBinding } from '@saturn-universe/core';
 import { Registry, openMcpServer } from '@saturn-universe/tools';
 import { defaultCapabilities } from '../configuration.js';
@@ -247,14 +247,17 @@ it('preserves historical snapshot bytes across all six tool plugin mount orders'
       expect(currentSnapshot.definitions).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ name: 'shell', version: '2' }),
-          expect.objectContaining({ name: 'read_file', version: '5' }),
+          expect.objectContaining({ name: 'read_file', version: '6' }),
+          expect.objectContaining({ name: 'write_file', version: '3' }),
           expect.objectContaining({ name: 'edit_file', version: '5' }),
           expect.objectContaining({ name: 'glob', version: '1' }),
           expect.objectContaining({ name: 'grep', version: '2' }),
           expect.objectContaining({ name: 'apply_patch', version: '1' }),
         ]),
       );
-      const mcpVersions = (await tools.pluginToolVersions()).filter((version) => version.startsWith('mcp-'));
+      const mcpVersions = (await tools.pluginToolVersions()).filter(
+        (version) => version.startsWith('mcp-') && !isCompactToolSet(version),
+      );
       const phaseTwo = await tools.registry.snapshot({ toolSetVersion: mcpVersions.at(-2)! } as RunConfig);
       expect(phaseTwo.definitions).toEqual(
         expect.arrayContaining([
@@ -273,6 +276,9 @@ it('preserves historical snapshot bytes across all six tool plugin mount orders'
       );
       expect(admitted.toolSnapshot?.definitions).toContainEqual(
         expect.objectContaining({ name: 'ask_operator', version: '1' }),
+      );
+      expect(admitted.toolSnapshot?.definitions.map(({ name }) => name)).not.toEqual(
+        expect.arrayContaining(['apply_patch', 'edit_file']),
       );
       const spawn = admitted.toolSnapshot?.definitions.find(({ name }) => name === 'spawn_team');
       expect(spawn).toMatchObject({ version: '5' });
@@ -327,4 +333,72 @@ it('preserves historical snapshot bytes across all six tool plugin mount orders'
     }
   }
   registration.mockRestore();
+});
+
+it('pins compact role and edit choices while retaining old workspace bindings', async () => {
+  const host = await startRequiredPlugins(
+    createPluginContext(),
+    createToolPlugins(root, {
+      config: { workspaceTools: true },
+      trustedConfig: true,
+      hash,
+      resultReader: reader,
+    }),
+  );
+  try {
+    const tools = host.ctx.saturnTools;
+    const config = {
+      modeRef: 'default@1',
+      toolSetVersion: tools.defaultVersion(defaultCapabilities),
+    } as RunConfig;
+    const names = (selection: ReturnType<typeof tools.freeze>) =>
+      selection.pluginBindings.tools.map(({ name }) => name);
+    const main = tools.freeze(config, { role: 'main' }, false, { admission: true, operatorRequests: false });
+    expect(names(main)).toEqual(
+      expect.arrayContaining(['read_file', 'glob', 'grep', 'edit_file', 'write_file', 'shell', 'spawn_team']),
+    );
+    for (const name of [
+      'apply_patch',
+      'list_dir',
+      'run_process',
+      'start_process',
+      'run_readonly_command',
+      'todo_write',
+    ])
+      expect(names(main)).not.toContain(name);
+    await expect(tools.registry.verifyBound({ ...config, ...main })).resolves.toBeUndefined();
+
+    const patchConfig: RunConfig = {
+      ...config,
+      contextExtensions: {
+        skills: [],
+        mode: {
+          ref: config.modeRef,
+          instructions: '',
+          editStrategy: 'patch',
+          toolRoles: { worker: { allowedTools: ['read_file', 'glob', 'grep'] } },
+        },
+      },
+    };
+    const patch = names(tools.freeze(patchConfig));
+    expect(patch).toContain('apply_patch');
+    expect(patch).not.toContain('edit_file');
+    expect(patch).not.toContain('write_file');
+    expect(names(tools.freeze(patchConfig, { role: 'worker' })).sort()).toEqual([
+      'glob',
+      'grep',
+      'read_file',
+    ]);
+
+    expect((await tools.registry.snapshot({ ...config, toolSetVersion: '9' })).definitions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'read_file', version: '5' }),
+        expect.objectContaining({ name: 'write_file', version: '2' }),
+        expect.objectContaining({ name: 'list_dir', version: '1' }),
+        expect.objectContaining({ name: 'apply_patch', version: '1' }),
+      ]),
+    );
+  } finally {
+    await host.dispose();
+  }
 });

@@ -86,6 +86,7 @@ function mergeTools(base: ModeToolsConfig | undefined, raw: RawModeDefinition): 
   const workspaceTools = raw.tools?.workspace_tools ?? base?.workspaceTools;
   const processManager = raw.tools?.process_manager ?? base?.processManager;
   const builtinAgentTools = raw.tools?.builtin_agent_tools ?? base?.builtinAgentTools;
+  const editStrategy = raw.tools?.edit_strategy ?? base?.editStrategy;
   const rawAllowed = raw.tools?.allowed_tools ?? raw.allowed_tools;
   const allowedTools = rawAllowed ?? base?.allowedTools;
   const rawDenied = raw.tools?.denied_tools ?? raw.denied_tools;
@@ -112,6 +113,7 @@ function mergeTools(base: ModeToolsConfig | undefined, raw: RawModeDefinition): 
     workspaceTools === undefined &&
     processManager === undefined &&
     builtinAgentTools === undefined &&
+    editStrategy === undefined &&
     allowedTools === undefined &&
     deniedTools === undefined &&
     permissionMode === undefined &&
@@ -122,6 +124,7 @@ function mergeTools(base: ModeToolsConfig | undefined, raw: RawModeDefinition): 
     ...(workspaceTools !== undefined ? { workspaceTools } : {}),
     ...(processManager !== undefined ? { processManager } : {}),
     ...(builtinAgentTools !== undefined ? { builtinAgentTools } : {}),
+    ...(editStrategy !== undefined ? { editStrategy } : {}),
     ...(allowedTools !== undefined ? { allowedTools: [...allowedTools] } : {}),
     ...(deniedTools !== undefined ? { deniedTools: [...deniedTools] } : {}),
     ...(permissionMode !== undefined ? { permissionMode } : {}),

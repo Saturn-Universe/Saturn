@@ -373,6 +373,7 @@ const commandSchema = z.discriminatedUnion('type', [
       teamHint: teamHint.optional(),
       teamPreset: id.optional(),
       permissionMode: z.enum(['strict', 'default', 'full']).optional(),
+      nonInteractive: z.boolean().optional(),
     }),
   }),
   z.strictObject({ type: z.literal('run.cancel'), runId: brandedId<'run'>(), reason: z.string() }),

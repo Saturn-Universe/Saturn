@@ -313,13 +313,17 @@ async function plan(
     (block) => block.active && items.some((item) => item.message.id === block.assistantMessageId),
   );
   const latest = blocks.at(-1);
+  // Reference-driven tools can change after a tool result. Reuse the verified replay input,
+  // but validate each new wire request against the tools it actually sends.
+  const changingTools =
+    input.allowToolChanges && chain && input.frozenRequest?.turnId === input.selection.requiredTurnId;
   const backgroundDigest = input.frozenRequest
     ? input.frozenRequest.responses.backgroundDigest
     : background.length
       ? d.hash(background)
       : undefined;
   const configurationDigest =
-    input.frozenRequest?.responses.configurationDigest ??
+    (changingTools ? undefined : input.frozenRequest?.responses.configurationDigest) ??
     d.hash(
       modelConfiguration({
         binding: input.binding,
@@ -345,7 +349,7 @@ async function plan(
   else if (!latest && input.surface.continuations.some((block) => !block.active)) reason = 'compacted';
   else if (latest && canonicalJson(latest.state.binding) !== canonicalJson(input.binding))
     reason = 'binding_changed';
-  else if (latest && latest.requestPlan.configurationDigest !== configurationDigest)
+  else if (latest && !changingTools && latest.requestPlan.configurationDigest !== configurationDigest)
     reason = 'prefix_changed';
   else if (latest && latest.requestPlan.backgroundDigest !== backgroundDigest) reason = 'prefix_changed';
   else if (latest && !samePrefix) reason = 'prefix_changed';
