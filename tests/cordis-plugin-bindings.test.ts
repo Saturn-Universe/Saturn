@@ -1,3 +1,4 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -351,7 +352,7 @@ it('recovers managed processes, executes a yielding shell, and drains terminal c
         ? nativeResponse([callItem('shell', JSON.stringify({ command, yield_ms: 0 }))])
         : nativeResponse(),
   }));
-  const previous = createProcessManager({ directory: path.join(f.root, '.saturn', 'processes') });
+  const previous = createProcessManager({ directory: path.join(workspaceDataDir(f.root), 'processes') });
   const releaseCleanup = gate();
   let shutdown: Promise<void> | undefined;
   try {

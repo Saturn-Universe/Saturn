@@ -1,3 +1,5 @@
+import { saturnHomeDir } from '@saturn-universe/protocol';
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import {
@@ -250,6 +252,7 @@ async function snapshotWorkspaceToWorkDir(
   const canonicalRoot = await realpath(workspaceRoot);
   await rm(workDir, { recursive: true, force: true });
   await mkdir(workDir, { recursive: true });
+  const homeDir = await realpath(saturnHomeDir()).catch(() => saturnHomeDir());
   let totalBytes = 0;
 
   async function walk(srcDir: string, destDir: string): Promise<void> {
@@ -257,6 +260,7 @@ async function snapshotWorkspaceToWorkDir(
     for (const entry of entries) {
       if (isExcludedSnapshotName(entry.name)) continue;
       const srcPath = path.join(srcDir, entry.name);
+      if (srcPath === homeDir || srcPath === workDir) continue;
       const destPath = path.join(destDir, entry.name);
       let info: Awaited<ReturnType<typeof lstat>>;
       try {
@@ -441,8 +445,9 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
   const launchConfig = createSandboxLaunchConfig(sandboxConfig);
   const lifetime = new AbortController();
   const workspaceHash = computeWorkspaceHash(root);
-  const sandboxesRoot = path.join(root, '.saturn', 'sandboxes');
-  const sessionsRoot = path.join(root, '.saturn', 'sessions');
+  const dataDir = workspaceDataDir(root);
+  const sandboxesRoot = path.join(dataDir, 'sandboxes');
+  const sessionsRoot = path.join(dataDir, 'sessions');
   const resolveSandboxesBase = (sessionId?: string) =>
     sessionId ? resolveSessionPaths(root, sessionId).sandboxesDir : sandboxesRoot;
   const runner = options.runner ?? createDockerContainerRunner();

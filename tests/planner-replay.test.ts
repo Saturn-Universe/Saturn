@@ -1,3 +1,4 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -510,7 +511,7 @@ it.each([
     await writeFile(path.join(root, 'parser.txt'), 'Pipe-delimited parser fixture');
 
     const store = await openSqliteStore({
-      filename: path.join(root, '.saturn/runtime.sqlite'),
+      filename: path.join(workspaceDataDir(root), 'runtime.sqlite'),
       instanceId: randomUUID(),
     });
     const host = await composeRuntime(store, root);

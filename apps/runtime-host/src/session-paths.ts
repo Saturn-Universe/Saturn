@@ -1,3 +1,4 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import path from 'node:path';
 import { isContainedPath } from '@saturn-universe/tools';
 
@@ -28,8 +29,8 @@ export function sanitizeSessionSegment(value: string): string {
 
 export function resolveSessionPaths(workspaceRoot: string, sessionId: string): SessionPaths {
   const safeSession = sanitizeSessionSegment(sessionId);
-  const resolvedRoot = path.resolve(workspaceRoot);
-  const sessionDir = path.join(resolvedRoot, '.saturn', 'sessions', safeSession);
+  const resolvedRoot = workspaceDataDir(path.resolve(workspaceRoot));
+  const sessionDir = path.join(resolvedRoot, 'sessions', safeSession);
   if (!isContainedPath(resolvedRoot, sessionDir)) {
     throw new Error(`Session path escapes workspace root: "${sessionId}"`);
   }

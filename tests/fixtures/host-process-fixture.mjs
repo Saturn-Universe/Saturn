@@ -1,3 +1,4 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
@@ -46,8 +47,8 @@ export function startHost(root, config, env, children, extraArgs = []) {
   return observeHost(child, children);
 }
 
-export function facts(root) {
-  const db = new Database(path.join(root, '.saturn/runtime.sqlite'), { readonly: true });
+export function facts(root, env = process.env) {
+  const db = new Database(path.join(workspaceDataDir(root, env), 'runtime.sqlite'), { readonly: true });
   try {
     return db
       .prepare(

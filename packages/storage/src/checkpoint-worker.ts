@@ -1,5 +1,6 @@
 import { parentPort, workerData } from 'node:worker_threads';
-import { Sqlite } from './driver.js';
+import { openHistoryReader } from './archive-database.js';
+import { archiveContexts } from './archive-context.js';
 import { databaseHead, replayTail } from './event-log.js';
 import {
   readCheckpoint,
@@ -13,7 +14,7 @@ export type CheckpointReply = { data: CheckpointData } | { error: string };
 const port = parentPort!;
 port.on('message', (target: CheckpointTarget) => {
   try {
-    const db = new Sqlite(workerData as string, { readonly: true, fileMustExist: true });
+    const db = openHistoryReader(workerData as string);
     let state;
     try {
       db.pragma('busy_timeout=5000');
@@ -25,7 +26,7 @@ port.on('message', (target: CheckpointTarget) => {
       db.close();
     }
     // The WAL read transaction is already released before encoding the snapshot.
-    const data = encodeProjectionCheckpoint(state, target.generation);
+    const data = encodeProjectionCheckpoint(state, target.generation, archiveContexts.get(db));
     const compressed = Uint8Array.from(data.compressed);
     port.postMessage({ data: { ...data, compressed } } satisfies CheckpointReply, [compressed.buffer]);
   } catch (error) {

@@ -1,3 +1,4 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { randomUUID } from 'node:crypto';
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
@@ -29,7 +30,6 @@ it('serializes Lead approvals, retries the winning receipt, and restores credent
   const root = path.join(base, 'workspace');
   const dir = path.join(root, '.saturn');
   const vault = path.join(base, 'access.sqlite');
-  const database = path.join(dir, 'runtime.sqlite');
   const config = path.join(dir, 'config.toml');
   const ledger = path.join(base, 'ledger.txt');
   await mkdir(dir, { recursive: true });
@@ -70,6 +70,7 @@ it('serializes Lead approvals, retries the winning receipt, and restores credent
     ),
   );
   const env = { ...fixtureProcessEnvironment(), SATURN_GOVERNANCE_KEY: 'local-governance-fixture' };
+  const database = path.join(workspaceDataDir(root, env), 'runtime.sqlite');
   const children = new Set();
   const start = () => startHost(root, config, env, children, ['--mode', 'review@1']);
   let host = start();

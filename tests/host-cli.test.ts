@@ -1,4 +1,5 @@
 import { it, expect } from 'vitest';
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { spawn, execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
@@ -32,7 +33,8 @@ it('checks discovered Modes offline, selects a short name, and switches to a dis
   expect(JSON.parse(check.stdout).result.availableModes).toContainEqual(
     expect.objectContaining({ ref: 'example@1' }),
   );
-  await expect(readFile(path.join(root, '.saturn', 'runtime.sqlite'))).rejects.toMatchObject({
+  const runtimeFile = path.join(workspaceDataDir(root, env), 'runtime.sqlite');
+  await expect(readFile(runtimeFile)).rejects.toMatchObject({
     code: 'ENOENT',
   });
 
@@ -47,6 +49,10 @@ it('checks discovered Modes offline, selects a short name, and switches to a dis
   const owner = host(root, env, ['--mode', 'example']);
   try {
     await owner.ready;
+    expect((await readFile(runtimeFile)).subarray(0, 15).toString()).toBe('SQLite format 3');
+    await expect(readFile(path.join(root, '.saturn', 'runtime.sqlite'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
     const status = JSON.parse((await run('status', '--json')).stdout).result;
     expect(status.activeMode.ref).toBe('example@1');
     expect(status.availableModes).toContainEqual(status.activeMode);

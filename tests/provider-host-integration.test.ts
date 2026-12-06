@@ -1,3 +1,4 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import path from 'node:path';
 import { it, expect, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -650,7 +651,7 @@ it('isolates two credentials at two real HTTP endpoints and retains process prio
       title: 'transaction rejection',
     });
     const eventCount = facts(root).length;
-    const database = new Sqlite(path.join(root, '.saturn/runtime.sqlite'));
+    const database = new Sqlite(path.join(workspaceDataDir(root), 'runtime.sqlite'));
     const receiptsBefore = database.prepare('SELECT COUNT(*) n FROM command_receipts').get()!.n;
     database.exec(
       "CREATE TRIGGER reject_harness_receipt BEFORE INSERT ON command_receipts BEGIN SELECT RAISE(ABORT,'synthetic persistence failure'); END",

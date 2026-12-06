@@ -1,3 +1,4 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { mkdir, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -9,7 +10,7 @@ it('stops an isolated workspace writer before merging and removing its directory
   await mkdir('.tmp', { recursive: true });
   const root = await mkdtemp(path.resolve('.tmp/process-workspace-cleanup-'));
   await writeFile(path.join(root, 'base.txt'), 'base');
-  const manager = createProcessManager({ directory: path.join(root, '.saturn', 'processes') });
+  const manager = createProcessManager({ directory: path.join(workspaceDataDir(root), 'processes') });
   const workspace = withProcessWorkspaceCleanup(createWorkspaceSnapshotManager(), manager, vi.fn());
   const scope = { workspaceId: 'workspace', runId: 'run', agentId: 'branch-agent' };
   try {

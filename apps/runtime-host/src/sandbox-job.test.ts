@@ -1,3 +1,4 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -100,7 +101,9 @@ it('discards the entire staged export when a later file exceeds its limit', asyn
   const { handle } = await task.start(ctx);
   await expect.poll(async () => (await task.read(ctx, handle)).status).toBe('exited');
   await expect(task.publish(ctx, handle)).rejects.toMatchObject({ code: 'JOB_OUTPUT_LIMIT' });
-  expect(await readdir(path.join(root, '.saturn/sessions/session/plugins/reports/jobs'))).toEqual([]);
+  expect(await readdir(path.join(workspaceDataDir(root), 'sessions/session/plugins/reports/jobs'))).toEqual(
+    [],
+  );
 });
 
 it('cancels a running job and never publishes its output', async () => {
