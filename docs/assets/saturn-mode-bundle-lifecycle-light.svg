@@ -1,0 +1,157 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 430" width="920" height="430" role="img" aria-label="Saturn Mode Bundle v1 生命周期与热切换图">
+  <defs>
+    <filter id="cardShadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.4" flood-color="rgba(24, 24, 27, 0.055)" />
+    </filter>
+    <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1.2 1.8 L 8.8 5 L 1.2 8.2 Z" fill="#3f424a" />
+    </marker>
+    <marker id="arrAmber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1.2 1.8 L 8.8 5 L 1.2 8.2 Z" fill="#c2690a" />
+    </marker>
+    <marker id="arrTeal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1.2 1.8 L 8.8 5 L 1.2 8.2 Z" fill="#0f766e" />
+    </marker>
+    <marker id="arrBlue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1.2 1.8 L 8.8 5 L 1.2 8.2 Z" fill="#1e5aa8" />
+    </marker>
+    <marker id="arrRose" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1.2 1.8 L 8.8 5 L 1.2 8.2 Z" fill="#be123c" />
+    </marker>
+    <marker id="arrOpen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1.8 2 L 8.2 5 L 1.8 8" fill="none" stroke="#8b8e98" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+    <marker id="arrOpenRose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1.8 2 L 8.2 5 L 1.8 8" fill="none" stroke="#be123c" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+    <marker id="arrOpenAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1.8 2 L 8.2 5 L 1.8 8" fill="none" stroke="#c2690a" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="920" height="430" rx="12" fill="#fcfcfb" />
+<rect x="28" y="36" width="230" height="314" rx="12" fill="#f5f4f0" stroke="#c9c5b9" stroke-width="1.2" filter="url(#cardShadow)" />
+<g transform="translate(44,51)" fill="none" stroke="#c2690a" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 5 L8 2 L13.5 5 V11 L8 14 L2.5 11 Z"/><path d="M2.5 5 L8 8 L13.5 5 M8 8 V14 M5.3 3.5 L10.7 6.5"/></g>
+<text x="66" y="63" font-family="'JetBrains Mono', Consolas, Menlo, monospace" font-size="11" font-weight="700" fill="#c2690a">MODE BUNDLE v1</text>
+  <g>
+    <rect x="46" y="84" width="194" height="48" rx="8" fill="#ffffff" stroke="#c9c5b9" stroke-width="1.15" />
+    <g transform="translate(57,100)" fill="none" stroke="#64666e" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2 H9.5 L12.5 5 V13.5 H4 Z"/><path d="M9.5 2 V5 H12.5"/></g>
+    <text x="80" y="112.2" text-anchor="start" font-family="'JetBrains Mono', Consolas, Menlo, monospace" font-size="11.2" font-weight="600" fill="#18181b">mode.toml</text>
+    <rect x="172" y="99" width="58" height="18" rx="4" fill="#fcfcfb" stroke="#c9c5b9" stroke-width="0.85" />
+       <text x="201" y="111.2" text-anchor="middle" font-family="'JetBrains Mono', Consolas, Menlo, monospace" font-size="9" fill="#64666e">[bundle]</text>
+  </g>
+  <g>
+    <rect x="46" y="144" width="194" height="48" rx="8" fill="#ffffff" stroke="#c9c5b9" stroke-width="1.15" />
+    <g transform="translate(57,160)" fill="none" stroke="#64666e" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2 H9.5 L12.5 5 V13.5 H4 Z"/><path d="M9.5 2 V5 H12.5"/></g>
+    <text x="80" y="172.2" text-anchor="start" font-family="'JetBrains Mono', Consolas, Menlo, monospace" font-size="11" font-weight="500" fill="#18181b">prompts/*.md</text>
+    <rect x="172" y="159" width="58" height="18" rx="4" fill="#fcfcfb" stroke="#c9c5b9" stroke-width="0.85" />
+       <text x="201" y="171.2" text-anchor="middle" font-family="'JetBrains Mono', Consolas, Menlo, monospace" font-size="9" fill="#64666e">相对路径</text>
+  </g>
+  <g>
+    <rect x="46" y="204" width="194" height="48" rx="8" fill="#fdf6eb" stroke="#e8c48e" stroke-width="1.15" />
+    <g transform="translate(57,220)" fill="none" stroke="#c2690a" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 2 V5.5 M10.5 2 V5.5 M3.5 5.5 H12.5 V8 C12.5 10.5 10.5 12 8 12 C5.5 12 3.5 10.5 3.5 8 Z M8 12 V14.5"/></g>
+    <text x="80" y="232.2" text-anchor="start" font-family="'JetBrains Mono', Consolas, Menlo, monospace" font-size="10.6" font-weight="500" fill="#c2690a">plugin/index.mjs</text>
+    
+  </g>
+  <g>
+    <rect x="46" y="264" width="194" height="48" rx="8" fill="#ffffff" stroke="#c9c5b9" stroke-width="1.15" stroke-dasharray="4 3" />
+    <g transform="translate(57,280)" fill="none" stroke="#64666e" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="8,2 14,5.5 8,9 2,5.5"/><polyline points="2,8.8 8,12.3 14,8.8"/><polyline points="2,11.6 8,15 14,11.6"/></g>
+    <text x="80" y="292.2" text-anchor="start" font-family="'JetBrains Mono', Consolas, Menlo, monospace" font-size="10.8" font-weight="500" fill="#18181b">skills/SKILL.md</text>
+    
+  </g>
+<text x="143" y="335" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="9.8" fill="#64666e">自包含目录包 · 随项目分发</text>
+<rect x="308" y="76" width="198" height="194" rx="12" fill="#eef8f6" fill-opacity="0.55" stroke="#a8dcd4" stroke-width="1.25" filter="url(#cardShadow)" />
+<g transform="translate(324,92)" fill="none" stroke="#0f766e" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M5.4 8.2 L7.2 10 L10.8 6.3"/></g>
+<text x="346" y="104" font-family="'JetBrains Mono', Consolas, Menlo, monospace" font-size="11.2" font-weight="700" fill="#0f766e">saturn mode check</text>
+  <g>
+    <rect x="326" y="122" width="162" height="34" rx="8" fill="#ffffff" stroke="#c9c5b9" stroke-width="1.15" />
+    
+    <text x="407" y="143.2" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="10.8" font-weight="500" fill="#18181b">Manifest Schema 校验</text>
+    
+  </g>
+  <g>
+    <rect x="326" y="166" width="162" height="34" rx="8" fill="#ffffff" stroke="#c9c5b9" stroke-width="1.15" />
+    
+    <text x="407" y="187.2" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="10.8" font-weight="500" fill="#18181b">路径逃逸 / 符号链拦截</text>
+    
+  </g>
+  <g>
+    <rect x="326" y="210" width="162" height="34" rx="8" fill="#eef8f6" stroke="#a8dcd4" stroke-width="1.15" />
+    
+    <text x="407" y="231.2" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="10.8" font-weight="500" fill="#0f766e">Plugin SDK v1 契约</text>
+    
+  </g>
+  <g filter="url(#cardShadow)">
+    <rect x="353" y="313" width="108" height="34" rx="17" fill="#fef2f4" stroke="#f2b8c6" stroke-width="1.35" />
+    <text x="407" y="334.2" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="11.8" font-weight="600" fill="#be123c">阻断装载</text>
+  </g>
+<rect x="560" y="36" width="332" height="314" rx="12" fill="#fdf6eb" fill-opacity="0.42" stroke="#e8c48e" stroke-width="1.25" />
+<g transform="translate(576,51)" fill="none" stroke="#c2690a" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="8" height="8" rx="1.5"/><line x1="6.5" y1="1.5" x2="6.5" y2="4"/><line x1="9.5" y1="1.5" x2="9.5" y2="4"/><line x1="6.5" y1="12" x2="6.5" y2="14.5"/><line x1="9.5" y1="12" x2="9.5" y2="14.5"/><line x1="1.5" y1="6.5" x2="4" y2="6.5"/><line x1="1.5" y1="9.5" x2="4" y2="9.5"/><line x1="12" y1="6.5" x2="14.5" y2="6.5"/><line x1="12" y1="9.5" x2="14.5" y2="9.5"/></g>
+<text x="598" y="63" font-family="'JetBrains Mono', Consolas, Menlo, monospace" font-size="10.4" font-weight="700" fill="#c2690a">CORDIS ISOLATED SCOPE</text>
+  <g filter="url(#cardShadow)">
+    <rect x="578" y="86" width="266" height="66" rx="8" fill="#fdf6eb" stroke="#e8c48e" stroke-width="1.15" />
+    <g transform="translate(591,111)" fill="none" stroke="#c2690a" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><polygon points="6.6,5.3 11.2,8 6.6,10.7" fill="#c2690a" stroke="none"/></g>
+    <text x="614" y="123.2" text-anchor="start" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="12.2" font-weight="600" fill="#c2690a">Mode v2  (Active)</text>
+    <rect x="760" y="110" width="74" height="18" rx="4" fill="#fcfcfb" stroke="#e8c48e" stroke-width="0.85" />
+       <text x="797" y="122.2" text-anchor="middle" font-family="'JetBrains Mono', Consolas, Menlo, monospace" font-size="9" fill="#64666e">新 Run 接入</text>
+  </g>
+<g transform="translate(711, 186)">
+        <rect x="-66" y="-13" width="132" height="26" rx="13" fill="#ffffff" stroke="#e8c48e" stroke-width="1.1" />
+        <g transform="translate(-54,-8)" fill="none" stroke="#c2690a" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5.5 H13 M10.5 3 L13 5.5 L10.5 8"/><path d="M13 10.5 H3 M5.5 8 L3 10.5 L5.5 13"/></g>
+        <text x="10" y="3.8" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="10.2" font-weight="600" fill="#c2690a">引用计数热切换</text>
+      </g>
+  <g filter="url(#cardShadow)">
+    <rect x="578" y="218" width="266" height="58" rx="8" fill="#ffffff" stroke="#c9c5b9" stroke-width="1.15" stroke-dasharray="4 3" />
+    <g transform="translate(591,239)" fill="none" stroke="#64666e" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="8,2 14,5.5 8,9 2,5.5"/><polyline points="2,8.8 8,12.3 14,8.8"/><polyline points="2,11.6 8,15 14,11.6"/></g>
+    <text x="614" y="251.2" text-anchor="start" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="11.8" font-weight="500" fill="#18181b">Mode v1  (Draining)</text>
+    <rect x="758" y="238" width="76" height="18" rx="4" fill="#fcfcfb" stroke="#c9c5b9" stroke-width="0.85" />
+       <text x="796" y="250.2" text-anchor="middle" font-family="'JetBrains Mono', Consolas, Menlo, monospace" font-size="9" fill="#64666e">ref &gt; 0 排空</text>
+  </g>
+  <g>
+    <rect x="578" y="296" width="266" height="36" rx="8" fill="#f0f5fc" stroke="#b8d0ee" stroke-width="1.15" />
+    
+    <text x="711" y="318.2" text-anchor="middle" font-family="'JetBrains Mono', Consolas, Menlo, monospace" font-size="10" font-weight="500" fill="#1e5aa8">ref = 0  →  自动释放作用域与句柄</text>
+    
+  </g>
+  <g>
+    <path d="M 258 173 L 308 173" fill="none" stroke="#3f424a" stroke-width="1.25" marker-end="url(#arr)" />
+    <text x="283" y="162" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="9.8" font-weight="500" fill="#64666e" stroke="#fcfcfb" stroke-width="4.2" paint-order="stroke">装载</text>
+  </g>
+  <g>
+    <path d="M 407 270 L 407 313" fill="none" stroke="#be123c" stroke-width="1.25" stroke-dasharray="4 3" marker-end="url(#arrOpenRose)" />
+    <text x="430" y="294" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="9.8" font-weight="500" fill="#64666e" stroke="#fcfcfb" stroke-width="4.2" paint-order="stroke">失败</text>
+  </g>
+  <g>
+    <path d="M 506 173 L 524.0 173.0 Q 534 173 534.0 163.0 L 534.0 129.0 Q 534 119 544.0 119.0 L 578 119" fill="none" stroke="#0f766e" stroke-width="1.25" marker-end="url(#arrTeal)" />
+    <text x="540" y="108" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="9.8" font-weight="500" fill="#64666e" stroke="#fcfcfb" stroke-width="4.2" paint-order="stroke">通过</text>
+  </g>
+  <g>
+    <path d="M 711 152 L 711 173" fill="none" stroke="#c2690a" stroke-width="1.25" />
+    
+  </g>
+  <g>
+    <path d="M 711 199 L 711 218" fill="none" stroke="#c2690a" stroke-width="1.25" marker-start="url(#arrAmber)" marker-end="url(#arrAmber)" />
+    
+  </g>
+  <g>
+    <path d="M 711 276 L 711 296" fill="none" stroke="#1e5aa8" stroke-width="1.25" marker-end="url(#arrBlue)" />
+    
+  </g>
+  <g>
+    <path d="M 844 119 L 864.0 119.0 Q 872 119 872.0 127.0 L 872.0 239.0 Q 872 247 864.0 247.0 L 844 247" fill="none" stroke="#be123c" stroke-width="1.25" stroke-dasharray="4 3" marker-end="url(#arrOpenRose)" />
+    
+  </g>
+  <g>
+    <rect x="857" y="177" width="30" height="18" rx="9" fill="#fef2f4" stroke="#f2b8c6" stroke-width="0.95" />
+    <text x="872" y="189.3" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="9.5" font-weight="600" fill="#be123c">回滚</text>
+  </g>
+<g transform="translate(28, 396)" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="10.2" fill="#64666e">
+        <line x1="0" y1="0" x2="20" y2="0" stroke="#0f766e" stroke-width="1.3" marker-end="url(#arrTeal)" />
+        <text x="27" y="3.5">静态门禁通过</text>
+        <line x1="118" y1="0" x2="138" y2="0" stroke="#be123c" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#arrOpenRose)" />
+        <text x="145" y="3.5">失败阻断 / 异常回滚</text>
+        <circle cx="272" cy="0" r="4.5" fill="#c2690a" />
+        <text x="283" y="3.5">激活态 Mode 作用域</text>
+        <circle cx="404" cy="0" r="4.5" fill="#1e5aa8" />
+        <text x="415" y="3.5">引用归零自动回收</text>
+      </g>
+</svg>

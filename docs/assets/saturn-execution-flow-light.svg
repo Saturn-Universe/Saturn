@@ -1,0 +1,186 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 490" width="920" height="490" role="img" aria-label="Saturn 单次 Run 执行流程图 (GB/T 1526)">
+  <defs>
+    <filter id="cardShadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.4" flood-color="rgba(24, 24, 27, 0.055)" />
+    </filter>
+    <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1.2 1.8 L 8.8 5 L 1.2 8.2 Z" fill="#3f424a" />
+    </marker>
+    <marker id="arrAmber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1.2 1.8 L 8.8 5 L 1.2 8.2 Z" fill="#c2690a" />
+    </marker>
+    <marker id="arrTeal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1.2 1.8 L 8.8 5 L 1.2 8.2 Z" fill="#0f766e" />
+    </marker>
+    <marker id="arrBlue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1.2 1.8 L 8.8 5 L 1.2 8.2 Z" fill="#1e5aa8" />
+    </marker>
+    <marker id="arrRose" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1.2 1.8 L 8.8 5 L 1.2 8.2 Z" fill="#be123c" />
+    </marker>
+    <marker id="arrOpen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1.8 2 L 8.2 5 L 1.8 8" fill="none" stroke="#8b8e98" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+    <marker id="arrOpenRose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1.8 2 L 8.2 5 L 1.8 8" fill="none" stroke="#be123c" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+    <marker id="arrOpenAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1.8 2 L 8.2 5 L 1.8 8" fill="none" stroke="#c2690a" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="920" height="490" rx="12" fill="#fcfcfb" />
+<text x="28" y="42" font-family="'JetBrains Mono', Consolas, Menlo, monospace" font-size="9" font-weight="600" letter-spacing="1" fill="#c2690a">COMPLETION GUARD LOOP</text>
+<text x="28" y="218" font-family="'JetBrains Mono', Consolas, Menlo, monospace" font-size="9" font-weight="600" letter-spacing="1" fill="#0f766e">TOOL &amp; EVENT SUBPROCESS</text>
+  <g filter="url(#cardShadow)">
+    <rect x="24" y="115" width="72" height="34" rx="17" fill="#fdf6eb" stroke="#e8c48e" stroke-width="1.35" />
+    <text x="60" y="136.2" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="11.8" font-weight="600" fill="#c2690a">开始</text>
+  </g>
+  <g filter="url(#cardShadow)">
+    <rect x="124" y="112" width="98" height="40" rx="5" fill="#ffffff" stroke="#c9c5b9" stroke-width="1.15" />
+    
+    <text x="173" y="136.2" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="11.6" font-weight="600" fill="#18181b">冻结快照</text>
+    
+  </g>
+  <g filter="url(#cardShadow)">
+    <polygon points="298,101 346,132 298,163 250,132" fill="#ffffff" stroke="#c9c5b9" stroke-width="1.25" stroke-linejoin="round" />
+    <text x="298" y="135.8" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="10.6" font-weight="600" fill="#18181b">准入通过?</text>
+  </g>
+  <g filter="url(#cardShadow)">
+    <rect x="390" y="112" width="104" height="40" rx="5" fill="#fdf6eb" stroke="#e8c48e" stroke-width="1.15" />
+    
+    <text x="442" y="136.2" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="11.6" font-weight="600" fill="#c2690a">调度模型推理</text>
+    
+  </g>
+  <g filter="url(#cardShadow)">
+    <polygon points="572,101 620,132 572,163 524,132" fill="#ffffff" stroke="#c9c5b9" stroke-width="1.25" stroke-linejoin="round" />
+    <text x="572" y="135.8" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="10.6" font-weight="600" fill="#18181b">调用工具?</text>
+  </g>
+  <g filter="url(#cardShadow)">
+    <polygon points="716,101 764,132 716,163 668,132" fill="#ffffff" stroke="#c9c5b9" stroke-width="1.25" stroke-linejoin="round" />
+    <text x="716" y="135.8" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="10.6" font-weight="600" fill="#18181b">守卫通过?</text>
+  </g>
+  <g filter="url(#cardShadow)">
+    <rect x="811" y="115" width="82" height="34" rx="17" fill="#eef8f6" stroke="#a8dcd4" stroke-width="1.35" />
+    <text x="852" y="136.2" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="11.8" font-weight="600" fill="#0f766e">正常结束</text>
+  </g>
+  <g filter="url(#cardShadow)">
+    <rect x="500" y="234" width="144" height="44" rx="5" fill="#eef8f6" stroke="#a8dcd4" stroke-width="1.25" />
+    <line x1="511" y1="234" x2="511" y2="278" stroke="#a8dcd4" stroke-width="1.15" />
+    <line x1="633" y1="234" x2="633" y2="278" stroke="#a8dcd4" stroke-width="1.15" />
+    <text x="572" y="260.1" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="11.6" font-weight="600" fill="#0f766e">工具与沙箱执行</text>
+  </g>
+  <g filter="url(#cardShadow)">
+    <rect x="676" y="236" width="116" height="40" rx="5" fill="#f0f5fc" stroke="#b8d0ee" stroke-width="1.15" />
+    
+    <text x="734" y="260.2" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="11.3" font-weight="600" fill="#1e5aa8">追加事件并投影</text>
+    
+  </g>
+  <g filter="url(#cardShadow)">
+    <polygon points="734,326 790,358 734,390 678,358" fill="#ffffff" stroke="#c9c5b9" stroke-width="1.25" stroke-linejoin="round" />
+    <text x="734" y="361.8" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="10.2" font-weight="600" fill="#18181b">超预算/中断?</text>
+  </g>
+  <g filter="url(#cardShadow)">
+    <rect x="811" y="341" width="82" height="34" rx="17" fill="#fef2f4" stroke="#f2b8c6" stroke-width="1.35" />
+    <text x="852" y="362.2" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="11.8" font-weight="600" fill="#be123c">异常终止</text>
+  </g>
+  <g>
+    <path d="M 96 132 L 124 132" fill="none" stroke="#c2690a" stroke-width="1.25" marker-end="url(#arrAmber)" />
+    
+  </g>
+  <g>
+    <path d="M 222 132 L 250 132" fill="none" stroke="#3f424a" stroke-width="1.25" marker-end="url(#arr)" />
+    
+  </g>
+  <g>
+    <path d="M 346 132 L 390 132" fill="none" stroke="#c2690a" stroke-width="1.25" marker-end="url(#arrAmber)" />
+    
+  </g>
+  <g>
+    <rect x="356" y="108" width="22" height="18" rx="9" fill="#eef8f6" stroke="#a8dcd4" stroke-width="0.95" />
+    <text x="367" y="120.3" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="9.5" font-weight="600" fill="#0f766e">是</text>
+  </g>
+  <g>
+    <path d="M 494 132 L 524 132" fill="none" stroke="#c2690a" stroke-width="1.25" marker-end="url(#arrAmber)" />
+    
+  </g>
+  <g>
+    <path d="M 620 132 L 668 132" fill="none" stroke="#3f424a" stroke-width="1.25" marker-end="url(#arr)" />
+    
+  </g>
+  <g>
+    <rect x="633" y="108" width="22" height="18" rx="9" fill="#ffffff" stroke="#c9c5b9" stroke-width="0.95" />
+    <text x="644" y="120.3" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="9.5" font-weight="600" fill="#18181b">否</text>
+  </g>
+  <g>
+    <path d="M 764 132 L 811 132" fill="none" stroke="#0f766e" stroke-width="1.25" marker-end="url(#arrTeal)" />
+    
+  </g>
+  <g>
+    <rect x="775" y="108" width="22" height="18" rx="9" fill="#eef8f6" stroke="#a8dcd4" stroke-width="0.95" />
+    <text x="786" y="120.3" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="9.5" font-weight="600" fill="#0f766e">是</text>
+  </g>
+  <g>
+    <path d="M 716 101 L 716.0 64.0 Q 716 54 706.0 54.0 L 452.0 54.0 Q 442 54 442.0 64.0 L 442 112" fill="none" stroke="#c2690a" stroke-width="1.25" stroke-dasharray="4 3" marker-end="url(#arrOpenAmber)" />
+    <text x="579" y="46" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="9.8" font-weight="500" fill="#64666e" stroke="#fcfcfb" stroke-width="4.2" paint-order="stroke">注入守卫反馈 · 继续推理</text>
+  </g>
+  <g>
+    <rect x="705" y="71" width="22" height="18" rx="9" fill="#fdf6eb" stroke="#e8c48e" stroke-width="0.95" />
+    <text x="716" y="83.3" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="9.5" font-weight="600" fill="#c2690a">否</text>
+  </g>
+  <g>
+    <path d="M 572 163 L 572 234" fill="none" stroke="#0f766e" stroke-width="1.25" marker-end="url(#arrTeal)" />
+    
+  </g>
+  <g>
+    <rect x="561" y="185" width="22" height="18" rx="9" fill="#eef8f6" stroke="#a8dcd4" stroke-width="0.95" />
+    <text x="572" y="197.3" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="9.5" font-weight="600" fill="#0f766e">是</text>
+  </g>
+  <g>
+    <path d="M 644 256 L 676 256" fill="none" stroke="#1e5aa8" stroke-width="1.25" marker-end="url(#arrBlue)" />
+    
+  </g>
+  <g>
+    <path d="M 734 276 L 734 326" fill="none" stroke="#1e5aa8" stroke-width="1.25" marker-end="url(#arrBlue)" />
+    
+  </g>
+  <g>
+    <path d="M 678 358 L 452.0 358.0 Q 442 358 442.0 348.0 L 442 152" fill="none" stroke="#1e5aa8" stroke-width="1.25" marker-end="url(#arrBlue)" />
+    <text x="556" y="350" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="9.8" font-weight="500" fill="#64666e" stroke="#fcfcfb" stroke-width="4.2" paint-order="stroke">下一轮推理</text>
+  </g>
+  <g>
+    <rect x="637" y="349" width="22" height="18" rx="9" fill="#f0f5fc" stroke="#b8d0ee" stroke-width="0.95" />
+    <text x="648" y="361.3" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="9.5" font-weight="600" fill="#1e5aa8">否</text>
+  </g>
+  <g>
+    <path d="M 790 358 L 811 358" fill="none" stroke="#be123c" stroke-width="1.25" marker-end="url(#arrRose)" />
+    
+  </g>
+  <g>
+    <rect x="789" y="331" width="22" height="18" rx="9" fill="#fef2f4" stroke="#f2b8c6" stroke-width="0.95" />
+    <text x="800" y="343.3" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="9.5" font-weight="600" fill="#be123c">是</text>
+  </g>
+  <g>
+    <path d="M 298 163 L 298.0 412.0 Q 298 422 308.0 422.0 L 842.0 422.0 Q 852 422 852.0 412.0 L 852 375" fill="none" stroke="#be123c" stroke-width="1.25" stroke-dasharray="4 3" marker-end="url(#arrOpenRose)" />
+    <text x="560" y="416" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="9.8" font-weight="500" fill="#64666e" stroke="#fcfcfb" stroke-width="4.2" paint-order="stroke">拒绝请求 / 返回准入错误</text>
+  </g>
+  <g>
+    <rect x="287" y="185" width="22" height="18" rx="9" fill="#fef2f4" stroke="#f2b8c6" stroke-width="0.95" />
+    <text x="298" y="197.3" text-anchor="middle" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="9.5" font-weight="600" fill="#be123c">否</text>
+  </g>
+<g transform="translate(28, 464)" font-family="'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif" font-size="10" fill="#64666e">
+        <rect x="0" y="-7" width="24" height="14" rx="7" fill="#fdf6eb" stroke="#e8c48e" stroke-width="1.1" />
+        <text x="31" y="3.5">起止框</text>
+        <rect x="78" y="-7" width="24" height="14" rx="3" fill="#ffffff" stroke="#c9c5b9" stroke-width="1.1" />
+        <text x="109" y="3.5">处理框</text>
+        <polygon points="168,-8 180,0 168,8 156,0" fill="#ffffff" stroke="#c9c5b9" stroke-width="1.1" />
+        <text x="187" y="3.5">判断框</text>
+        <g transform="translate(236, -7)">
+          <rect x="0" y="0" width="26" height="14" rx="2.5" fill="#eef8f6" stroke="#a8dcd4" stroke-width="1.1" />
+          <line x1="5" y1="0" x2="5" y2="14" stroke="#a8dcd4" stroke-width="1" />
+          <line x1="21" y1="0" x2="21" y2="14" stroke="#a8dcd4" stroke-width="1" />
+        </g>
+        <text x="269" y="3.5">子流程框</text>
+        <line x1="330" y1="0" x2="350" y2="0" stroke="#c2690a" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arrOpenAmber)" />
+        <text x="357" y="3.5">守卫续跑 / 异常回退</text>
+      </g>
+</svg>
