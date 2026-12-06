@@ -177,12 +177,12 @@ describe('context prompts', () => {
   it('builds /team hint prompt for forced and optional modes', () => {
     const forced = buildTeamHintPrompt({ force: true, maxMembers: 4, concurrency: 2 });
     expect(forced).toContain('spawn_team');
-    expect(forced).toContain('end your turn immediately');
+    expect(forced).toContain('end your turn immediately after spawn_team succeeds');
     expect(forced).toContain('Maximum worker members: 4.');
     expect(forced).toContain('Requested worker concurrency: 2.');
 
     const optional = buildTeamHintPrompt({ force: false });
-    expect(optional).toContain('spawn_team');
+    expect(optional).toContain('call spawn_team and end your turn immediately after it succeeds');
     expect(optional).not.toContain('Maximum worker members');
   });
 });

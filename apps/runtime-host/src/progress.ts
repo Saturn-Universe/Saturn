@@ -6,6 +6,7 @@ import {
   modelTokenBudget,
   RUN_TIMELINE_PAGE_SIZE,
   RuntimeError,
+  teamMemberIdPattern,
 } from '@saturn-universe/core';
 import path from 'node:path';
 import type {
@@ -429,7 +430,16 @@ function progressEvent(event: RuntimeEvent, memberBySession: ReadonlyMap<string,
     summary.pluginBlock = event.payload.block ? { ...event.payload.block } : null;
   if (event.type === 'run.failed' || event.type === 'turn.failed' || event.type === 'step.failed') {
     const { code, diagnosticId, message } = event.payload.error;
-    summary.error = { code, diagnosticId: diagnosticId ?? event.id, ...(diagnosticId ? { message } : {}) };
+    const detail = diagnosticId
+      ? message
+      : code === 'INVALID_TEAM_CONFIG'
+        ? spawnTeamFailureMessage(message)
+        : undefined;
+    summary.error = {
+      code,
+      diagnosticId: diagnosticId ?? event.id,
+      ...(detail === undefined ? {} : { message: detail }),
+    };
   }
   if (event.type === 'run.failed') {
     const { budget, checkpoint } = event.payload.error;
@@ -489,6 +499,12 @@ async function resolveToolCalls(store: SqliteStore, events: readonly RuntimeEven
 
 function bounded(text: string, limit = 12 * 1024) {
   return text.length <= limit ? text : `${text.slice(0, limit)}\n… (truncated)`;
+}
+
+function spawnTeamFailureMessage(message: string): string | undefined {
+  const duplicate = /^spawn_team reused member ID "([^"\r\n]{1,64})"/.exec(message);
+  if (duplicate && teamMemberIdPattern.test(duplicate[1]!)) return duplicate[0];
+  return /^spawn_team exceeded the Run limit of [1-9]\d{0,15} workers\b/.exec(message)?.[0];
 }
 
 const blockTools = new Set([

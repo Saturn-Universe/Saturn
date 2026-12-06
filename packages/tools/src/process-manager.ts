@@ -116,11 +116,46 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 const matchesScope = (record: ProcessRecord, scope: Partial<ProcessScope>) =>
   Object.entries(scope).every(([key, value]) => record.scope[key as keyof ProcessScope] === value);
 
-export function processEnvironment(): NodeJS.ProcessEnv {
+const processEnvironmentKeys = [
+  'SystemRoot',
+  'WINDIR',
+  'TEMP',
+  'TMP',
+  'TMPDIR',
+  'LANG',
+  'PATHEXT',
+  'ComSpec',
+];
+const windowsProcessEnvironmentKeys = new Map(
+  [
+    ...processEnvironmentKeys,
+    'PATH',
+    'ProgramData',
+    'SystemDrive',
+    'USERPROFILE',
+    'HOMEDRIVE',
+    'HOMEPATH',
+    'APPDATA',
+    'LOCALAPPDATA',
+  ].map((key) => [key.toUpperCase(), key]),
+);
+
+export function processEnvironment(inherited: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
-  for (const key of ['SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR', 'LANG', 'PATHEXT', 'ComSpec'])
-    if (process.env[key] !== undefined) env[key] = process.env[key];
-  const value = process.env.PATH ?? process.env.Path;
+  if (process.platform === 'win32') {
+    for (const name of Object.keys(inherited)) {
+      const key = windowsProcessEnvironmentKeys.get(name.toUpperCase());
+      if (key === undefined) continue;
+      const value = inherited[key] ?? inherited[name];
+      if (value !== undefined) env[key] = value;
+    }
+    return env;
+  }
+  for (const key of processEnvironmentKeys) {
+    const value = inherited[key];
+    if (value !== undefined) env[key] = value;
+  }
+  const value = inherited.PATH ?? inherited.Path;
   if (value !== undefined) env.PATH = value;
   return env;
 }

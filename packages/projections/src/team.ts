@@ -7,6 +7,9 @@ import {
   RuntimeError,
   teamConcurrency,
   teamRootId,
+  teamSpawnRejectionMessageId,
+  teamSpawnRejectionSender,
+  validateSpawnTeamRunLimits,
   validateTeamConfig,
 } from '@saturn-universe/core';
 import type {
@@ -116,13 +119,11 @@ export function planTeam(
       validateTeamConfig(team);
     }
     const historicalTasks = current?.tasks ?? [];
-    const historicalIds = new Set(historicalTasks.map(({ memberId }) => memberId));
-    const maxWorkers = maxRunTeamWorkers(mainMembership.config);
-    if (
-      historicalTasks.length + team.members.length > maxWorkers ||
-      team.members.some(({ id }) => historicalIds.has(id))
-    )
-      invalid('team wave exceeds the Run member limit or reuses a member ID');
+    validateSpawnTeamRunLimits(
+      team,
+      new Set(historicalTasks.map(({ memberId }) => memberId)),
+      maxRunTeamWorkers(mainMembership.config),
+    );
     if (isWorkerSubSpawner && spawnerMember) {
       s.teams[runId] = {
         runId,
@@ -357,9 +358,23 @@ export function projectTeamTurn(s: ProjectionState, turn: Turn, e: TurnEvent): v
   if (s.memberships[`${turn.runId}:${turn.agentSessionId}`]?.searchBranchId !== undefined) return;
   const member = team.members.find(({ agentSessionId }) => agentSessionId === turn.agentSessionId);
   if (!member) invalid('turn requires team membership');
+  const previousTurnId = member.turnId;
+  const retryRejectedSpawn =
+    e.type === 'turn.queued' &&
+    e.metadata.actor.kind === 'runtime' &&
+    member.status === 'completed' &&
+    previousTurnId !== undefined &&
+    team.inbox.some(
+      ({ from, to, messageId }) =>
+        from === teamSpawnRejectionSender &&
+        to === member.id &&
+        messageId === teamSpawnRejectionMessageId(previousTurnId),
+    );
   if (
     e.type === 'turn.queued'
-      ? member.turnId !== undefined && !(member.id === teamRootId && member.status === 'completed')
+      ? member.turnId !== undefined &&
+        !(member.id === teamRootId && member.status === 'completed') &&
+        !retryRejectedSpawn
       : member.turnId !== turn.id
   )
     invalid('team member already owns a different turn');
@@ -473,14 +488,15 @@ export function projectTeamMessage(s: ProjectionState, e: MessageEvent, run: Run
   const existing = team.inbox.find(({ messageId }) => messageId === p.messageId);
   if (e.type === 'run.team.message.sent') {
     const { messageId, from, to, text } = e.payload;
-    if (
-      existing ||
-      !messageId.trim() ||
-      !text.trim() ||
-      from === to ||
-      !team.members.some(({ id }) => id === from) ||
-      !team.members.some(({ id }) => id === to)
-    )
+    const recipient = team.members.find(({ id }) => id === to);
+    const validSender =
+      from === teamSpawnRejectionSender
+        ? e.metadata.actor.kind === 'runtime' &&
+          recipient?.status === 'completed' &&
+          recipient.turnId !== undefined &&
+          messageId === teamSpawnRejectionMessageId(recipient.turnId)
+        : team.members.some(({ id }) => id === from);
+    if (existing || !messageId.trim() || !text.trim() || from === to || !validSender || !recipient)
       invalid('invalid team message');
     s.teams[team.runId] = { ...team, inbox: [...team.inbox, { ...e.payload, sentAt: e.occurredAt }] };
     return;
