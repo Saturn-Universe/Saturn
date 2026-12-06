@@ -1,3 +1,5 @@
+import { seedPackedHistory } from './fixtures/packed-history.js';
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { attach as remoteAttach } from '../apps/cli/src/attach.js';
@@ -43,7 +45,7 @@ function hostNodeScript(filename: string): string {
     : `exec '${process.execPath.replaceAll("'", "'\\''")}' '${filename}'`;
 }
 
-async function setup(handler: Handler, defaults: Record<string, number | string> = {}) {
+async function setup(handler: Handler, defaults: Record<string, number | string> = {}, packed = false) {
   const fixture = await modelFixture(handler);
   const root = await mkdtemp(path.resolve('.tmp/m5-b-workspace-'));
   await mkdir(path.join(root, '.saturn'));
@@ -71,6 +73,7 @@ async function setup(handler: Handler, defaults: Record<string, number | string>
     ),
   );
   const env = { ...fixtureProcessEnvironment(), M5_B_FIXTURE_KEY: 'synthetic-m5-b-key' };
+  if (packed) await seedPackedHistory(root, env);
   const children = new Set();
   let host = startHost(root, file, env, children);
   const transcript: unknown[] = [];
@@ -86,7 +89,7 @@ async function setup(handler: Handler, defaults: Record<string, number | string>
     env,
     cli,
     transcript,
-    filename: path.join(root, '.saturn/runtime.sqlite'),
+    filename: path.join(workspaceDataDir(root), 'runtime.sqlite'),
     async stop() {
       if (host.child.exitCode === null && host.child.signalCode === null) await cli('shutdown');
       await host.exited;
@@ -514,7 +517,13 @@ it('reports the allowance for a tool batch that cannot fit and starts none of it
   }
 }, 45000);
 
-it('serves text drafts before the provider finishes and replaces them with a committed message', async () => {
+it.each([false, true])(
+  'serves text drafts before the provider finishes and replaces them with a committed message (packed=%s)',
+  checkStreamingReply,
+  30000,
+);
+
+async function checkStreamingReply(packed: boolean) {
   let release!: () => void;
   const continueStream = new Promise<void>((resolve) => {
     release = resolve;
@@ -522,14 +531,18 @@ it('serves text drafts before the provider finishes and replaces them with a com
   const reasoning = { ...reasoningItem(), summary: [{ type: 'summary_text', text: 'Provider summary' }] };
   const stream = sseResponse(nativeResponse([reasoning, textItem('Live reply from the fixture')]));
   const terminal = stream.indexOf('data: {"type":"response.completed"');
-  const f = await setup(() => ({
-    sse: true,
-    chunks: (async function* () {
-      yield stream.slice(0, terminal);
-      await continueStream;
-      yield stream.slice(terminal);
-    })(),
-  }));
+  const f = await setup(
+    () => ({
+      sse: true,
+      chunks: (async function* () {
+        yield stream.slice(0, terminal);
+        await continueStream;
+        yield stream.slice(terminal);
+      })(),
+    }),
+    {},
+    packed,
+  );
   const send = (command: object) => hostCommand(f.root, command);
   try {
     const { workspaceId } = await send({
@@ -575,7 +588,7 @@ it('serves text drafts before the provider finishes and replaces them with a com
     release();
     await f.close();
   }
-}, 30000);
+}
 
 it('searches and reads a real workspace, persists two approvals, and reconnects for the process exit', async () => {
   let release!: () => void;
@@ -1122,7 +1135,7 @@ it('recovers a managed process across Host restart and continues reading and wri
 
 it('recovers the Host when process journals refer to a Run absent from the restored database', async () => {
   const f = await setup(() => ({ response: nativeResponse([textItem('Ready')]) }));
-  const manager = createProcessManager({ directory: path.join(f.root, '.saturn', 'processes') });
+  const manager = createProcessManager({ directory: path.join(workspaceDataDir(f.root), 'processes') });
   const scope = { workspaceId: randomUUID(), runId: randomUUID(), agentId: randomUUID() };
   try {
     const process = await manager.start(
@@ -1156,7 +1169,7 @@ it('stops a managed service automatically when its owning Run completes', async 
     }),
     { search: 'off' },
   );
-  const manager = createProcessManager({ directory: path.join(f.root, '.saturn', 'processes') });
+  const manager = createProcessManager({ directory: path.join(workspaceDataDir(f.root), 'processes') });
   try {
     const run = await submit(f, 'Start a diagnostic service and report its initial status.');
     await attach(f, run.runId, 'paused');

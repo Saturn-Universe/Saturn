@@ -31,10 +31,20 @@ export function decompressStoredJson(compressed: Buffer): Buffer {
 }
 
 export function decodeEventPayload(text: string, compressed: Buffer | null): string {
-  if (!text.startsWith(eventBlobPrefix)) return unpackStoredJson(text);
+  const shared = text.startsWith('[');
+  if (!shared && !text.startsWith(eventBlobPrefix)) return unpackStoredJson(text);
   if (!compressed) throw new RuntimeError('CORRUPT_DATABASE', 'missing event payload blob');
   const bytes = decompressStoredJson(compressed);
-  if (eventBlobPrefix + createHash('sha256').update(bytes).digest('hex') + '"' !== text)
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  if (shared) {
+    const [hash, shell] = JSON.parse(text);
+    const target = shell?.message ?? shell;
+    if (hash !== digest || target?.result !== null)
+      throw new RuntimeError('CORRUPT_DATABASE', 'invalid shared tool result');
+    target.result = JSON.parse(bytes.toString('utf8'));
+    return JSON.stringify(shell);
+  }
+  if (eventBlobPrefix + digest + '"' !== text)
     throw new RuntimeError('CORRUPT_DATABASE', 'event payload blob digest mismatch');
   return bytes.toString('utf8');
 }

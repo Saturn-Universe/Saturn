@@ -1,3 +1,4 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
@@ -313,16 +314,19 @@ function launchHost(f: Fixture, root = f.root) {
   };
 }
 
-async function diagnostics(root: string) {
-  const contents = await readFile(path.join(root, '.saturn/host-diagnostics.jsonl'), 'utf8');
+async function diagnostics(root: string, home: string) {
+  const contents = await readFile(
+    path.join(workspaceDataDir(root, { SATURN_HOME: home }), 'host-diagnostics.jsonl'),
+    'utf8',
+  );
   return contents
     .trim()
     .split('\n')
     .map((line) => JSON.parse(line));
 }
 
-async function hostReadyMs(root: string): Promise<number> {
-  const ready = (await diagnostics(root)).filter((record) => record.msg === 'Host ready');
+async function hostReadyMs(root: string, home: string): Promise<number> {
+  const ready = (await diagnostics(root, home)).filter((record) => record.msg === 'Host ready');
   expect(ready).toHaveLength(1);
   const { hostReadyMs } = ready[0];
   expect(Number.isInteger(hostReadyMs)).toBe(true);
@@ -397,8 +401,8 @@ it('cold starts with and without a dependency-free external registrar and approv
       expect(await trusted.host.exited).toBe(0);
 
       const timings = {
-        baseline: await hostReadyMs(baselineRoot),
-        trustedExternalPlugin: await hostReadyMs(f.root),
+        baseline: await hostReadyMs(baselineRoot, f.home),
+        trustedExternalPlugin: await hostReadyMs(f.root, f.home),
       };
       const report = process.env.SATURN_TEST_HOST_READY_REPORT;
       if (report) await writeFile(report, JSON.stringify(timings));
@@ -432,7 +436,7 @@ it('rejects a workspace config before executing its external plugin', async () =
       expect(JSON.parse(host.stderr.trim().split('\n').at(-1)!)).toMatchObject({
         error: 'PLUGIN_TRUST_REQUIRED',
       });
-      expect(await diagnostics(f.root)).toContainEqual(
+      expect(await diagnostics(f.root, f.home)).toContainEqual(
         expect.objectContaining({
           code: 'PLUGIN_TRUST_REQUIRED',
           configSource: 'workspace',

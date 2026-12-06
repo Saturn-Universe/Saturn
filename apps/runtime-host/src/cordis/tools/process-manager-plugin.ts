@@ -1,3 +1,4 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import path from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { createProcessManager } from '@saturn-universe/tools';
@@ -42,7 +43,7 @@ export function createProcessManagerPlugin(
         shared ??
         createProcessManager({
           ...options,
-          directory: path.join(root, '.saturn', 'processes'),
+          directory: path.join(workspaceDataDir(root), 'processes'),
         });
       if (!shared) ctx.effect(() => () => manager.close());
       ctx.provide('saturnProcessManager', manager);

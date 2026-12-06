@@ -1,3 +1,4 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { realpath, stat } from 'node:fs/promises';
 import { randomUUID, createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -122,7 +123,7 @@ export async function composeRuntime(
     'Mode configuration resolved',
   );
   const processManager = createProcessManager({
-    directory: path.join(root, '.saturn', 'processes'),
+    directory: path.join(workspaceDataDir(root), 'processes'),
     async getRunDeadline(runId) {
       const state = await store.stateReader.run(runId as RunId);
       return state.deadlineAt ? Date.parse(state.deadlineAt) : undefined;
