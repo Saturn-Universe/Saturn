@@ -1,4 +1,12 @@
-import { canonicalJson, RuntimeError } from '@saturn-universe/core';
+import {
+  BACKGROUND_CONTEXT_PREFIX,
+  canonicalJson,
+  maxRunTeamWorkers,
+  maxTeamDepth,
+  RuntimeError,
+  validateSpawnTeamRunLimits,
+  validateTeamConfig,
+} from '@saturn-universe/core';
 import type {
   AgentId,
   AgentSessionId,
@@ -47,6 +55,10 @@ export function fallbackWorkerConfig(parent: RunConfig, member: TeamMemberConfig
 const admissionBatchBytes = 4 * 1024 * 1024;
 const admissionBatchEvents = 192;
 
+export function spawnRejectionInput(message: string): string {
+  return `${BACKGROUND_CONTEXT_PREFIX}The previous spawn_team request was rejected. ${message} Revise the request or continue without those workers.`;
+}
+
 export async function spawnTeam(
   d: Dependencies,
   scope: RunScope,
@@ -55,15 +67,42 @@ export async function spawnTeam(
   plannerAgentSessionId: AgentSessionId,
   reason: string,
   team: TeamConfig,
-): Promise<void> {
+): Promise<{ status: 'admitted' | 'replayed' } | { status: 'rejected'; message: string }> {
   const payload = { plannerAgentSessionId, reason, team, decision: 'team', staged: true } as const;
   const previous = await d.journal.receipt(key, payload);
   if (previous) {
     await resumeTeamAdmission(d, scope, await d.state.team?.(scope.runId));
-    return;
+    return { status: 'replayed' };
   }
-  const plan = d.journal.event('run.team.planned', scope, payload);
-  await appendWorkers(d, scope, team, parent, plan.id, new Map(), { key, plan, payload });
+  try {
+    validateTeamConfig(
+      team,
+      team.rootId === undefined
+        ? { maxDepth: parent.teamMaxDepth ?? maxTeamDepth }
+        : {
+            rootId: team.rootId,
+            maxDepth: Math.max(1, (parent.teamMaxDepth ?? 1) - (parent.agentDepth ?? 1)),
+          },
+    );
+    const rootConfig = team.rootId === undefined ? parent : (await d.environment.load(scope.runId)).config;
+    const state = await d.state.team?.(scope.runId);
+    validateSpawnTeamRunLimits(
+      team,
+      new Set(state?.tasks.map(({ memberId }) => memberId)),
+      maxRunTeamWorkers(rootConfig),
+    );
+    const plan = d.journal.event('run.team.planned', scope, payload);
+    await appendWorkers(d, scope, team, parent, plan.id, new Map(), { key, plan, payload });
+    return { status: 'admitted' };
+  } catch (error) {
+    if (!(error instanceof RuntimeError) || error.code !== 'INVALID_TEAM_CONFIG') throw error;
+    // An identical request may have committed while the latest roster was being checked.
+    if (await d.journal.receipt(key, payload)) {
+      await resumeTeamAdmission(d, scope, await d.state.team?.(scope.runId));
+      return { status: 'replayed' };
+    }
+    return { status: 'rejected', message: error.message };
+  }
 }
 
 export async function resumeTeamAdmission(

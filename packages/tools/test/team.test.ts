@@ -49,6 +49,49 @@ describe('spawn_team tool', () => {
     expect(await handler.invoke(input, dummyContext)).toMatchObject({ outcome: { status: 'success' } });
   });
 
+  it.each([
+    { version: '1', memberId: 'main', depth: 0, includeWorkSubpath: false },
+    { version: '2', memberId: 'delegate', depth: 1, includeWorkSubpath: true },
+  ])(
+    'returns recoverable Run admission errors for v$version',
+    async ({ version, memberId, depth, includeWorkSubpath }) => {
+      const { definition, handler } = createSpawnTeamTool({
+        legacyLimits: true,
+        includeWorkSubpath,
+        resolveCaller: async () => ({
+          memberId,
+          depth,
+          maxDepth: 2,
+          historicalMemberIds: new Set(['finished', 'delegate']),
+          maxRunWorkers: 3,
+        }),
+      });
+      expect(definition.version).toBe(version);
+      const spawn = (...ids: string[]) =>
+        handler.invoke(
+          { reason: 'Delegate work', members: ids.map((id) => ({ id, parent: memberId, task: 'Review' })) },
+          dummyContext,
+        );
+      const invalid = (message: string) => ({
+        effect: 'none',
+        outcome: {
+          status: 'error',
+          error: { code: 'INVALID_TEAM_CONFIG', message, retryable: false },
+        },
+      });
+
+      for (const ids of [['finished'], ['finished', 'new-worker']]) {
+        await expect(spawn(...ids)).resolves.toEqual(
+          invalid('spawn_team reused member ID "finished". Choose an unused member ID.'),
+        );
+      }
+      await expect(spawn('new-worker', 'extra-worker')).resolves.toEqual(
+        invalid('spawn_team exceeded the Run limit of 3 workers. Remaining worker slots: 1.'),
+      );
+      await expect(spawn('new-worker')).resolves.toMatchObject({ outcome: { status: 'success' } });
+    },
+  );
+
   it('registers with strict JSON schema, expected definition metadata, and spawns valid teams', async () => {
     const binding = createSpawnTeamTool({ legacyLimits: true });
     expect(binding.definition).toMatchObject({

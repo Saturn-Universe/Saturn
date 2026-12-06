@@ -7,6 +7,7 @@ import {
   teamMemberIdPattern,
   teamModeSelectorPattern,
   teamRootId,
+  validateSpawnTeamRunLimits,
 } from '@saturn-universe/core';
 import type {
   JsonValue,
@@ -29,6 +30,8 @@ export interface SpawnTeamCallerContext {
   readonly maxActiveDepth1?: number | undefined;
   readonly activeDepth1Count?: number | undefined;
   readonly maxConcurrentWorkers?: number | undefined;
+  readonly historicalMemberIds?: ReadonlySet<string>;
+  readonly maxRunWorkers?: number;
 }
 
 export interface CreateSpawnTeamToolOptions {
@@ -254,6 +257,12 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
             rootId: caller.memberId,
             maxDepth: caller.maxDepth - caller.depth,
           });
+          if (caller.historicalMemberIds || caller.maxRunWorkers !== undefined)
+            validateSpawnTeamRunLimits(
+              team,
+              caller.historicalMemberIds ?? new Set(),
+              caller.maxRunWorkers ?? Infinity,
+            );
         } catch (err) {
           if (err instanceof RuntimeError) {
             return {
