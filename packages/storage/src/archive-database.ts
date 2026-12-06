@@ -107,19 +107,26 @@ function trackArchiveWrites(db: Database, layout: ReturnType<typeof restoreHisto
 
 export function openHistoryReader(filename: string) {
   const source = new Sqlite(filename, { readonly: true, fileMustExist: true });
-  if (!isPackedFile(source)) return source;
-  const db = new Sqlite(':memory:');
-  connections.set(db, { filename, readonly: true });
   try {
-    db.pragma('foreign_keys=OFF');
-    source.transaction(() => db.transaction(() => hydrateArchive(db, source))())();
-    db.pragma('foreign_keys=ON');
+    // Select the format and the rows under the same snapshot, including when a
+    // live Host publishes an archive between opening a reader and its first query.
+    source.exec('BEGIN');
+    if (!isPackedFile(source)) return source;
+    const db = new Sqlite(':memory:');
+    try {
+      connections.set(db, { filename, readonly: true });
+      db.pragma('foreign_keys=OFF');
+      db.transaction(() => hydrateArchive(db, source))();
+      db.pragma('foreign_keys=ON');
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+    source.close();
     return db;
   } catch (error) {
-    db.close();
-    throw error;
-  } finally {
     source.close();
+    throw error;
   }
 }
 

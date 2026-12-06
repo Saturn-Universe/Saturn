@@ -31,6 +31,7 @@ import {
 } from '../dist/index.js';
 import { writeFixtureBackupManifest } from '../test/backup-fixtures.js';
 import { Sqlite } from './driver.js';
+import { openHistoryReader } from './archive-database.js';
 import { readWorkspaceSessionPreview } from './session-preview.js';
 import { storeEventPayload } from './event-payload.js';
 import { decompressStoredJson, packStoredJson } from './stored-json.js';
@@ -1835,7 +1836,7 @@ it('writes through a packed history, fences stale writers and restores its backu
   }
 });
 
-it.each(['idle', 'closed'])(
+it.each(['idle', 'closed', 'receiving a write'])(
   'compacts a large finished history while the store is %s',
   async (mode) => {
     const dir = await mkdtemp(path.resolve('.tmp/automatic-history-'));
@@ -1852,7 +1853,28 @@ it.each(['idle', 'closed'])(
       disk.close();
     }
     const active = await openSqliteStore({ filename, instanceId: 'auto', autoCompact: true });
+    const next = request(
+      active.epoch,
+      [
+        {
+          ...workspace('file:///automatic'),
+          scope: { kind: 'workspace', workspaceId },
+          type: 'workspace.archived',
+          payload: { reason: 'finished' },
+        },
+      ],
+      1,
+    );
     try {
+      if (mode === 'receiving a write') {
+        const snapshot = openHistoryReader(filename);
+        try {
+          expect((await active.commit(next)).lastPosition).toBe('2');
+          expect(snapshot.prepare('SELECT MAX(position) AS head FROM events_decoded').get()?.head).toBe(1);
+        } finally {
+          snapshot.close();
+        }
+      }
       if (mode === 'closed') await active.close();
       await vi.waitFor(
         () => {
@@ -1875,6 +1897,8 @@ it.each(['idle', 'closed'])(
     const reopened = await openSqliteStore({ filename, instanceId: 'verify' });
     try {
       expect((await reopened.receipt(first.commandId))?.lastPosition).toBe('1');
+      if (mode === 'receiving a write')
+        expect((await reopened.receipt(next.commandId))?.events[0]?.id).toBe(next.events[0]?.id);
     } finally {
       await reopened.close();
     }
