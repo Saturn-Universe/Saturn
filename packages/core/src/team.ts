@@ -14,6 +14,7 @@ export const teamModeSelectorPattern =
   /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:@[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$/;
 export const teamMemberIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const teamNotifyMessagePrefix = 'notify:';
+export const teamSpawnRejectionSender = '@runtime';
 export const defaultCoordinatorPollIntervalMs = 600_000;
 
 export function teamConcurrency(team: TeamConfig): number {
@@ -22,6 +23,10 @@ export function teamConcurrency(team: TeamConfig): number {
 
 export function isTeamNotifyMessageId(messageId: string): boolean {
   return messageId.startsWith(teamNotifyMessagePrefix);
+}
+
+export function teamSpawnRejectionMessageId(turnId: string): string {
+  return `spawn-rejected:${turnId}`;
 }
 
 export function isAsyncCoordinatorConfig(config: Pick<RunConfig, 'teamAsyncCoordinator'>): boolean {
@@ -39,6 +44,20 @@ export function resolveEffectiveTeamConcurrency(
 
 export function maxRunTeamWorkers(config: Pick<RunConfig, 'teamHint'>): number {
   return config.teamHint?.maxMembers ?? Infinity;
+}
+
+export function validateSpawnTeamRunLimits(
+  team: Pick<TeamConfig, 'members'>,
+  historicalIds: ReadonlySet<string>,
+  maxWorkers: number,
+): void {
+  const duplicate = team.members.find(({ id }) => historicalIds.has(id));
+  if (duplicate) invalid(`spawn_team reused member ID "${duplicate.id}". Choose an unused member ID.`);
+  const remaining = Math.max(0, maxWorkers - historicalIds.size);
+  if (team.members.length > remaining)
+    invalid(
+      `spawn_team exceeded the Run limit of ${maxWorkers} workers. Remaining worker slots: ${remaining}.`,
+    );
 }
 
 export function coordinatorPollIntervalMs(config: Pick<RunConfig, 'coordinatorPollIntervalMs'>): number {

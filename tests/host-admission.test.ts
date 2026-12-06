@@ -8,6 +8,7 @@ import type {
   EventPosition,
   HostCommand,
   RunId,
+  RunProgressPage,
   RunTimelinePage,
   SessionId,
   TurnId,
@@ -15,6 +16,7 @@ import type {
 } from '@saturn-universe/core';
 import { validHostCommandResult } from '@saturn-universe/protocol';
 import { openSqliteStore } from '@saturn-universe/storage';
+import { renderConversationEvent } from '../apps/cli/src/renderer.js';
 import { composeRuntime } from '../apps/runtime-host/src/composition.js';
 import { runProgress } from '../apps/runtime-host/src/progress.js';
 import {
@@ -297,6 +299,77 @@ it('pages run progress and timeline across unrelated events without reading the 
     expect(lastTimeline).not.toHaveProperty('nextAfter');
     expect(global).not.toHaveBeenCalled();
     expect(pages).toHaveBeenCalledTimes(2);
+  } finally {
+    await f.close();
+  }
+});
+
+it.each([
+  {
+    message: 'spawn_team reused member ID "worker-1". Use a fresh ID.',
+    detail: 'spawn_team reused member ID "worker-1"',
+  },
+  {
+    message: 'spawn_team exceeded the Run limit of 2 workers (0 remaining).',
+    detail: 'spawn_team exceeded the Run limit of 2 workers',
+  },
+  { message: 'spawn_team reused member ID "invalid\u001b[31m"' },
+  { message: 'Worker route failed: internal details' },
+  {
+    message: 'Explicit diagnostic detail',
+    diagnosticId: 'diagnostic-1',
+    detail: 'Explicit diagnostic detail',
+  },
+])('publishes a safe team Run failure detail for $message', async ({ message, detail, diagnosticId }) => {
+  const f = await fixture();
+  try {
+    const admission = createCommandHandler({
+      commit: f.store,
+      reader: f.store,
+      receipt: (id, value) => f.store.receipt(id, value),
+      hash,
+      id: randomUUID,
+      now: () => new Date().toISOString(),
+      epoch: f.store.epoch,
+      rootUri: pathToFileURL(f.root).href,
+    });
+    const { runId, turnId, cursor } = (await admission.handle(randomUUID() as CommandId, {
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        content: [{ type: 'text', text: 'audit' }],
+        config,
+      },
+    })) as { runId: RunId; turnId: TurnId; cursor: EventPosition };
+    const { agentId, agentSessionId } = Object.values((await f.store.snapshot()).state.bindings)[0]!;
+    const scope = { kind: 'run' as const, workspaceId: f.workspaceId, sessionId: f.sessionId, runId };
+    const route = { ...scope, kind: 'agent_session' as const, agentId, agentSessionId };
+    const error = {
+      code: 'INVALID_TEAM_CONFIG',
+      message,
+      retryable: false,
+      ...(diagnosticId ? { diagnosticId } : {}),
+    };
+    const { chargedUsage: usage } = await f.store.stateReader.run(runId);
+    const failed = event('run.failed', scope, { error, usage });
+    await command(f.store, [
+      event('run.started', scope, { startedAt: new Date().toISOString() }),
+      event('turn.failed', route, { turnId, error, usage }),
+      failed,
+    ]);
+    const progress = { type: 'run.progress', runId, after: cursor, limit: 8, interactive: true } as const;
+    const result = await f.send(progress);
+    expect(validHostCommandResult(progress, result)).toBe(true);
+    const failure = (result as unknown as RunProgressPage).events.find(({ type }) => type === 'run.failed');
+    expect(failure).toHaveProperty('error', {
+      code: error.code,
+      diagnosticId: diagnosticId ?? failed.id,
+      ...(detail ? { message: detail } : {}),
+    });
+    expect(renderConversationEvent(failure!)?.text).toBe(
+      `运行失败 · INVALID_TEAM_CONFIG${detail ? ` · ${detail}` : ''}`,
+    );
   } finally {
     await f.close();
   }

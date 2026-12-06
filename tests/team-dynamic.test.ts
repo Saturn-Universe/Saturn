@@ -1219,6 +1219,7 @@ it('isolates implicit read snapshots for parallel workers and rejects the stale 
 it.each([
   ['second wave', ['implementation']],
   ['duplicate member ID', ['scout']],
+  ['mixed historical and new IDs', ['scout', 'implementation']],
   ['Run member limit', Array.from({ length: 15 }, (_, index) => `implementation-${index}`)],
 ] as const)(
   'handles %s after the first team wave',
@@ -1266,7 +1267,16 @@ it.each([
       const accepted = scenario === 'second wave';
       await expect
         .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 10000 })
-        .toBe(accepted ? 'completed' : 'failed');
+        .toBe('completed');
+      if (!accepted) {
+        const settlements = (await f.store.readForRuns([runId], [])).filter(
+          (event) => event.type === 'tool.call.settled',
+        );
+        expect(settlements.at(-1)?.payload.message.result.outcome).toMatchObject({
+          status: 'error',
+          error: { code: 'INVALID_TEAM_CONFIG' },
+        });
+      }
       await f.store.rebuild();
       const team = (await f.store.stateReader.team!(runId))!;
       const workers = accepted ? ['scout', 'implementation'] : ['scout'];
@@ -1308,6 +1318,7 @@ it.each([
 it('injects teamHint prompt, applies teamHint concurrency fallback, and enforces maxMembers', async () => {
   const seenInstructions: string[] = [];
   let spawnExceeds = false;
+  let recoveredFromLimit = false;
 
   const f = await setupTeamHost((body) => {
     seenInstructions.push(typeof body.instructions === 'string' ? body.instructions : '');
@@ -1316,8 +1327,14 @@ it('injects teamHint prompt, applies teamHint concurrency fallback, and enforces
     if (firstText.includes('WORKER TASK')) return final('WORKER DONE', 'w');
     if (JSON.stringify(input).includes('All team workers have completed'))
       return final('SYNTH DONE', 'm_synth');
-    if (input.some((item) => item.type === 'function_call_output' && item.call_id?.startsWith('sp_'))) {
-      return final('Spawned.', 'm_wait');
+    if (input.some((item) => item.type === 'function_call_output' && item.call_id === 'sp_exceed')) {
+      expect(JSON.stringify(input)).toContain('spawn_team exceeded the Run limit of 2 workers');
+      recoveredFromLimit = true;
+      return call(
+        'spawn_team',
+        { reason: 'Retry within the limit', members: [{ id: 'w1', parent: 'main', task: 'WORKER TASK 1' }] },
+        'sp_retry',
+      );
     }
     return call(
       'spawn_team',
@@ -1387,11 +1404,245 @@ it('injects teamHint prompt, applies teamHint concurrency fallback, and enforces
 
     await expect
       .poll(async () => (await f.store.stateReader.run(badRun.runId)).status, { timeout: 10000 })
-      .toBe('failed');
+      .toBe('completed');
+    expect(recoveredFromLimit).toBe(true);
+    expect((await f.store.stateReader.team?.(badRun.runId))?.tasks.map(({ memberId }) => memberId)).toEqual([
+      'w1',
+    ]);
+    const events = await f.store.readForRuns([badRun.runId], []);
+    const settlements = events.filter((event) => event.type === 'tool.call.settled');
+    expect(settlements.map((event) => event.payload.message.result.outcome.status)).toEqual([
+      'error',
+      'success',
+    ]);
+    expect(settlements[0]?.payload.message.turnId).toBe(settlements[1]?.payload.message.turnId);
   } finally {
     await f.close();
   }
 }, 20000);
+
+it('wakes the async coordinator to retry a merged batch that exceeded the remaining Run quota', async () => {
+  const releasePeer = deferred();
+  let triedBatch = false;
+  let retried = false;
+  const nextWorker = { id: 'follow-up', parent: 'main', task: 'COORDINATOR_RETRY_CHILD' };
+  const f = await setupTeamHost(
+    async (body, index) => {
+      const input = body.input as unknown[];
+      const first = JSON.stringify(input[0] ?? '');
+      const history = JSON.stringify(input);
+      if (first.includes('COORDINATOR_RETRY_FAST')) return final('FIRST_REVIEW_COMPLETE', 'first_review');
+      if (first.includes('COORDINATOR_RETRY_PEER')) {
+        await releasePeer.promise;
+        return final('Ongoing review complete', 'peer_review');
+      }
+      if (first.includes('COORDINATOR_RETRY_CHILD'))
+        return final('Follow-up review complete', 'added_review');
+      if (index === 0)
+        return call(
+          'spawn_team',
+          {
+            reason: 'Start the initial review',
+            members: [
+              { id: 'first-review', parent: 'main', task: 'COORDINATOR_RETRY_FAST' },
+              { id: 'ongoing-review', parent: 'main', task: 'COORDINATOR_RETRY_PEER' },
+            ],
+          },
+          'retry_initial',
+        );
+      if (!retried && history.includes('The previous spawn_team request was rejected')) {
+        retried = true;
+        return call(
+          'spawn_team',
+          { reason: 'Use the one remaining slot', members: [nextWorker] },
+          'retry_one',
+        );
+      }
+      if (!triedBatch && history.includes('FIRST_REVIEW_COMPLETE')) {
+        triedBatch = true;
+        return {
+          response: nativeResponse([
+            callItem(
+              'spawn_team',
+              JSON.stringify({ reason: 'More review', members: [nextWorker] }),
+              'retry_a',
+            ),
+            callItem(
+              'spawn_team',
+              JSON.stringify({ reason: 'Extra review', members: [{ ...nextWorker, id: 'extra' }] }),
+              'retry_b',
+            ),
+          ]),
+        };
+      }
+      return final('Reports reviewed', `review_done_${index}`);
+    },
+    { asyncCoordinator: true },
+  );
+  try {
+    const { runId } = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        content: [{ type: 'text', text: 'Assess the fixture documents.' }],
+        teamHint: { maxMembers: 3 },
+      },
+    })) as { runId: RunId };
+    const tasks = async () => (await f.store.stateReader.team?.(runId))?.tasks;
+    await expect
+      .poll(async () => (await tasks())?.find(({ memberId }) => memberId === 'follow-up')?.status, {
+        timeout: 5000,
+      })
+      .toBe('completed');
+    expect(retried).toBe(true);
+    expect((await tasks())?.find(({ memberId }) => memberId === 'ongoing-review')?.status).toBe('running');
+    releasePeer.resolve();
+    await expect
+      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 5000 })
+      .toBe('completed');
+    expect((await tasks())?.map(({ memberId }) => memberId)).toEqual([
+      'first-review',
+      'ongoing-review',
+      'follow-up',
+    ]);
+    const events = await f.store.readForRuns([runId], []);
+    expect(
+      events.filter((event) => event.type === 'run.team.message.sent' && event.payload.from === '@runtime'),
+    ).toMatchObject([{ payload: { to: 'main', text: expect.stringContaining('Run limit of 3 workers') } }]);
+  } finally {
+    releasePeer.resolve();
+    await f.close();
+  }
+}, 20000);
+
+it.each(['last slot', 'same ID'] as const)(
+  'recovers a depth-1 worker when concurrent sub-spawns compete for the %s',
+  async (conflict) => {
+    const allowAdmission = deferred();
+    const releasePeer = deferred();
+    const leftChild = 'left-child';
+    const rightChild = conflict === 'same ID' ? leftChild : 'right-child';
+    const f = await setupTeamHost(
+      async (body, index) => {
+        const input = body.input as unknown[];
+        const first = JSON.stringify(input[0] ?? '');
+        const history = JSON.stringify(input);
+        if (history.includes('The previous spawn_team request was rejected'))
+          return final('Finished without a child', `recovered_${index}`);
+        if (first.includes('SPAWN_RACE_PEER')) {
+          await releasePeer.promise;
+          return final('Peer completed', 'peer_done');
+        }
+        if (first.includes('SPAWN_RACE_CHILD')) return final('CHILD_RESULT', 'child_done');
+        const worker = /SPAWN_RACE_(left|right)/.exec(first)?.[1];
+        if (worker) {
+          if (history.includes('CHILD_RESULT')) return final('Child evidence reviewed', `${worker}_done`);
+          return call(
+            'spawn_team',
+            {
+              reason: 'Delegate one independent review',
+              members: [
+                { id: worker === 'left' ? leftChild : rightChild, parent: worker, task: 'SPAWN_RACE_CHILD' },
+              ],
+            },
+            `spawn_${worker}`,
+          );
+        }
+        if (index === 0)
+          return call(
+            'spawn_team',
+            {
+              reason: 'Start unrelated work and two reviews',
+              members: [
+                { id: 'peer', parent: 'main', task: 'SPAWN_RACE_PEER' },
+                ...['left', 'right'].map((id) => ({ id, parent: 'main', task: `SPAWN_RACE_${id}` })),
+              ],
+            },
+            'race_start',
+          );
+        return final('Team progress reviewed', `main_${index}`);
+      },
+      { asyncCoordinator: true, maxDepth: 2 },
+    );
+
+    const appendJournal = f.store.appendJournal.bind(f.store);
+    const waitForAdmission = vi.spyOn(f.store, 'appendJournal').mockImplementation(async (request) => {
+      if (request.events.some((event) => event.type === 'run.team.planned' && event.payload.team?.rootId))
+        await allowAdmission.promise;
+      return appendJournal(request);
+    });
+    try {
+      const { runId } = (await f.send({
+        type: 'run.submit',
+        input: {
+          workspaceId: f.workspaceId,
+          sessionId: f.sessionId,
+          content: [{ type: 'text', text: 'Review the local test documents.' }],
+          teamHint: { maxMembers: conflict === 'last slot' ? 4 : 5 },
+        },
+      })) as { runId: RunId };
+      const readEvents = () => f.store.readForRuns([runId], []);
+      await expect
+        .poll(
+          async () =>
+            (await readEvents()).filter(
+              (event) =>
+                event.type === 'tool.call.settled' &&
+                event.payload.message.result.outcome.status === 'success',
+            ).length,
+          { timeout: 5000 },
+        )
+        .toBe(3);
+      allowAdmission.resolve();
+
+      const matchingNotice = (event: RuntimeEvent): event is RuntimeEvent<'run.team.message.sent'> =>
+        event.type === 'run.team.message.sent' && event.payload.from === '@runtime';
+      await expect
+        .poll(async () => (await readEvents()).filter(matchingNotice), { timeout: 5000 })
+        .toHaveLength(1);
+      const [notice] = (await readEvents()).filter(matchingNotice);
+      const rejectedMember = notice!.payload.to;
+      expect(['left', 'right']).toContain(rejectedMember);
+      expect(notice!.payload.text).toContain(
+        conflict === 'last slot'
+          ? 'spawn_team exceeded the Run limit of 4 workers'
+          : `spawn_team reused member ID "${leftChild}"`,
+      );
+      await expect
+        .poll(
+          async () =>
+            (await readEvents()).some(
+              (event) =>
+                event.type === 'run.team.message.sent' &&
+                event.payload.from === rejectedMember &&
+                event.payload.text.includes('Finished without a child'),
+            ),
+          { timeout: 5000 },
+        )
+        .toBe(true);
+      expect(
+        (await f.store.stateReader.team?.(runId))?.tasks.find(({ memberId }) => memberId === 'peer')?.status,
+      ).toBe('running');
+
+      releasePeer.resolve();
+      await expect
+        .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 5000 })
+        .toBe('completed');
+      const events = await readEvents();
+      expect(events.filter((event) => event.type === 'run.team.planned')).toHaveLength(2);
+      expect(events.filter(matchingNotice)).toHaveLength(1);
+      await f.store.rebuild();
+      expect((await f.store.stateReader.team?.(runId))?.tasks).toHaveLength(4);
+    } finally {
+      allowAdmission.resolve();
+      releasePeer.resolve();
+      waitForAdmission.mockRestore();
+      await f.close();
+    }
+  },
+  20000,
+);
 
 it('expands teamPreset {{prompt}} and rejects unknown teamPreset', async () => {
   const seenPrompts: string[] = [];
@@ -1543,6 +1794,7 @@ it('recovers cleanly across Host restarts mid-worker after dynamic spawn_team', 
 
     expect(spawnCalls).toBe(callsBeforeCrash);
     const team = (await hostCommand(root, { type: 'team.query', runId })) as Omit<TeamState, 'inbox'>;
+    expect(team.tasks).toHaveLength(1);
     expect(team.tasks[0]?.status).toBe('completed');
     await hostCommand(root, { type: 'host.shutdown' });
     await host.exited;

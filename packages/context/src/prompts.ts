@@ -187,8 +187,8 @@ export function buildEnvironmentContext(env: HostEnvironmentInfo): string {
 export function buildTeamHintPrompt(hint: TeamHintPromptInput): string {
   const lines = [
     hint.force
-      ? 'Team mode hint (/team): the user requested multi-agent team execution. Decompose the task into 2 or more independent, non-overlapping workstreams with spawn_team (unless strictly impossible to split) and end your turn immediately after calling spawn_team.'
-      : 'Team mode hint (/team): evaluate whether 2 or more independent, parallelizable workstreams benefit from spawn_team; if so, call spawn_team and end your turn immediately.',
+      ? 'Team mode hint (/team): the user requested multi-agent team execution. Decompose the task into 2 or more independent, non-overlapping workstreams with spawn_team (unless strictly impossible to split) and end your turn immediately after spawn_team succeeds.'
+      : 'Team mode hint (/team): evaluate whether 2 or more independent, parallelizable workstreams benefit from spawn_team. If so, call spawn_team and end your turn immediately after it succeeds.',
   ];
   if (hint.maxMembers !== undefined) {
     lines.push(`Maximum worker members: ${hint.maxMembers}.`);

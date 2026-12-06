@@ -1,14 +1,11 @@
 import {
   BACKGROUND_CONTEXT_PREFIX,
   isTerminalRunStatus,
-  maxRunTeamWorkers,
   RuntimeError,
   teamMemberIdPattern,
   teamRootId,
   transitionRun,
   validateStartedRun,
-  validateTeamConfig,
-  maxTeamDepth,
   isAsyncCoordinatorConfig,
   waitForOperation,
 } from '@saturn-universe/core';
@@ -48,12 +45,13 @@ import type {
   WorkerSandboxProfile,
 } from '@saturn-universe/core';
 import type { CommandDependencies } from './command-dependencies.js';
-import { resumeTeamAdmission, spawnTeam } from './team-admission.js';
+import { resumeTeamAdmission, spawnRejectionInput, spawnTeam } from './team-admission.js';
 import { createCommandHandler } from './command-handler.js';
 import {
   approvalResumeDeadline,
   driveTeam,
   extractSpawnTeamCall,
+  inheritTeamWorkSubpaths,
   type TeamWake,
   workerStopReason,
 } from './team-loop.js';
@@ -457,28 +455,33 @@ export function createRunLoop(
     let current = await d.state.run(runId);
     let finalResult: AgentResult | undefined;
 
-    const admitFollowupTurn = async (key: string, text: string): Promise<boolean> => {
+    const admitFollowupTurn = async (key: string, text: string, command?: unknown): Promise<boolean> => {
       const nextOrdinal = currentTurn.ordinal + 1;
       const nextTurnId = d.id() as TurnId;
       const nextMessageId = d.id() as MessageId;
       try {
-        const receipt = await d.journal.append(key, [
-          d.journal.event('turn.queued', route, {
-            turnId: nextTurnId,
-            ordinal: nextOrdinal,
-            inputMessageId: nextMessageId,
-          }),
-          d.journal.event('message.user.added', route, {
-            message: {
-              id: nextMessageId,
-              agentSessionId: route.agentSessionId,
-              runId,
+        const receipt = await d.journal.append(
+          key,
+          [
+            d.journal.event('turn.queued', route, {
               turnId: nextTurnId,
-              role: 'user',
-              content: [{ type: 'text', text }],
-            },
-          }),
-        ]);
+              ordinal: nextOrdinal,
+              inputMessageId: nextMessageId,
+            }),
+            d.journal.event('message.user.added', route, {
+              message: {
+                id: nextMessageId,
+                agentSessionId: route.agentSessionId,
+                runId,
+                turnId: nextTurnId,
+                role: 'user',
+                content: [{ type: 'text', text }],
+              },
+            }),
+          ],
+          undefined,
+          command,
+        );
         const queued = receipt.events.find((event) => event.type === 'turn.queued')!;
         currentTurn = {
           id: queued.payload.turnId,
@@ -578,61 +581,30 @@ export function createRunLoop(
           : undefined;
 
       if (spawnReq) {
-        let spawnedTeam: TeamConfig | undefined;
-        let validationError: string | undefined;
+        const concurrency = spawnReq.team.concurrency ?? env.config.teamHint?.concurrency;
+        const key = `team:${runId}:spawn:${currentTurn.ordinal}`;
         try {
-          const byId = new Map(spawnReq.team.members.map((member) => [member.id, member]));
-          const normalizedMembers = spawnReq.team.members.map((member) => {
-            if (member.workSubpath !== undefined || member.parent === 'main') return member;
-            const parentSubpath = byId.get(member.parent)?.workSubpath;
-            return parentSubpath !== undefined ? { ...member, workSubpath: parentSubpath } : member;
-          });
-          const concurrency = spawnReq.team.concurrency ?? env.config.teamHint?.concurrency;
-          const candidate: TeamConfig = {
-            members: normalizedMembers,
+          const result = await spawnTeam(d, scope, key, env.config, route.agentSessionId, spawnReq.reason, {
+            members: inheritTeamWorkSubpaths(spawnReq.team.members),
             ...(concurrency !== undefined ? { concurrency } : {}),
-          };
-          validateTeamConfig(candidate, { maxDepth: env.config.teamMaxDepth ?? maxTeamDepth });
-          const historicalIds = new Set(teamState?.tasks.map(({ memberId }) => memberId));
-          const duplicate = candidate.members.find(({ id }) => historicalIds.has(id));
-          if (duplicate)
-            throw new RuntimeError('INVALID_TEAM_CONFIG', `spawn_team reused member ID "${duplicate.id}"`);
-          const maxWorkers = maxRunTeamWorkers(env.config);
-          if (historicalIds.size + candidate.members.length > maxWorkers) {
-            throw new RuntimeError(
-              'INVALID_TEAM_CONFIG',
-              `spawn_team exceeded the Run limit of ${maxWorkers} workers`,
-            );
+          });
+          if (result.status === 'rejected') {
+            const admitted = await admitFollowupTurn(`${key}:rejected`, spawnRejectionInput(result.message), {
+              turnId: currentTurn.id,
+            });
+            if (!admitted) {
+              if (isTerminalRunStatus((await d.state.run(runId)).status)) return;
+              finalResult = stepResult;
+              break;
+            }
+            continuationTurnsUsed += 1;
+            continue;
           }
-          spawnedTeam = candidate;
-        } catch (error) {
-          validationError = error instanceof Error ? error.message : 'Invalid team configuration';
-        }
-        if (!spawnedTeam) {
-          decision = 'fail';
-          finalResult = {
-            status: 'failed',
-            turnId: currentTurn.id,
-            error: {
-              code: 'INVALID_TEAM_CONFIG',
-              message: validationError ?? 'Invalid team configuration',
-              retryable: false,
-            },
-            usage: current.chargedUsage,
-          };
-          break;
-        }
-
-        try {
-          await spawnTeam(
-            d,
-            scope,
-            `team:${runId}:spawn:${currentTurn.ordinal}`,
-            env.config,
-            route.agentSessionId,
-            spawnReq.reason,
-            spawnedTeam,
-          );
+          if (result.status === 'admitted' || !teamCompleted) {
+            teamState = await d.state.team?.(runId);
+            teamCompleted = false;
+            continue;
+          }
         } catch (error) {
           const latest = await d.state.run(runId);
           if (isTerminalRunStatus(latest.status)) return;
@@ -648,10 +620,6 @@ export function createRunLoop(
           }
           throw error;
         }
-
-        teamState = await d.state.team?.(runId);
-        teamCompleted = false;
-        continue;
       }
 
       const searches =

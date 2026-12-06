@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { buildTeamHintPrompt } from '@saturn-universe/context';
+import { maxRunTeamWorkers } from '@saturn-universe/core';
 import type {
   PromptSection,
   RunConfig,
@@ -85,36 +86,37 @@ export function createBuiltinAgentToolsPlugin(
       const store = (ctx.get('saturnStorage') as Context['saturnStorage'] | undefined)?.store;
       const resolveCaller = store
         ? async (toolCtx: ToolContext) => {
-            try {
-              const env = await store.environmentReader.load(toolCtx.runId, toolCtx.agentSessionId);
-              const memberId = env.membership?.teamMemberId ?? 'main';
-              const depth = env.config.agentDepth ?? (env.membership?.role === 'worker' ? 1 : 0);
-              const maxDepth = env.config.teamMaxDepth ?? 1;
-              let activeDepth1Count = 0;
-              if (depth === 0 && env.config.teamMaxActiveDepth1 !== undefined) {
-                const team = await store.stateReader.team?.(toolCtx.runId);
-                activeDepth1Count = (team?.members ?? []).filter(
-                  (member) =>
-                    member.parent === 'main' &&
-                    !['completed', 'failed', 'interrupted', 'stopped'].includes(member.status),
-                ).length;
-              }
-              return {
-                memberId,
-                depth,
-                maxDepth,
-                modeRef: env.config.modeRef,
-                ...(env.config.teamMaxActiveDepth1 !== undefined
-                  ? { maxActiveDepth1: env.config.teamMaxActiveDepth1 }
-                  : {}),
-                ...(depth === 0 ? { activeDepth1Count } : {}),
-                ...(env.config.teamMaxConcurrency !== undefined
-                  ? { maxConcurrentWorkers: env.config.teamMaxConcurrency }
-                  : {}),
-              };
-            } catch {
-              return { memberId: 'main', depth: 0, maxDepth: 1 };
-            }
+            const { runId, agentSessionId } = toolCtx;
+            const env = await store.environmentReader.load(runId, agentSessionId);
+            const memberId = env.membership?.teamMemberId ?? 'main';
+            const depth = env.config.agentDepth ?? (env.membership?.role === 'worker' ? 1 : 0);
+            const [team, mainEnv] = await Promise.all([
+              store.stateReader.team?.(runId),
+              depth === 0 ? env : store.environmentReader.load(runId),
+            ]);
+            const activeDepth1Count =
+              depth === 0 && env.config.teamMaxActiveDepth1 !== undefined
+                ? (team?.members ?? []).filter(
+                    (member) =>
+                      member.parent === 'main' &&
+                      !['completed', 'failed', 'interrupted', 'stopped'].includes(member.status),
+                  ).length
+                : 0;
+            return {
+              memberId,
+              depth,
+              maxDepth: env.config.teamMaxDepth ?? 1,
+              modeRef: env.config.modeRef,
+              ...(env.config.teamMaxActiveDepth1 !== undefined
+                ? { maxActiveDepth1: env.config.teamMaxActiveDepth1 }
+                : {}),
+              ...(depth === 0 ? { activeDepth1Count } : {}),
+              ...(env.config.teamMaxConcurrency !== undefined
+                ? { maxConcurrentWorkers: env.config.teamMaxConcurrency }
+                : {}),
+              historicalMemberIds: new Set(team?.tasks.map(({ memberId }) => memberId)),
+              maxRunWorkers: maxRunTeamWorkers(mainEnv.config),
+            };
           }
         : undefined;
       const spawnTeamV1Versions = sets.defaultVersions.filter(
@@ -265,7 +267,7 @@ export function createBuiltinAgentToolsPlugin(
               config.teamHint
                 ? 'Team delegation: Follow the team mode hint.'
                 : 'Team delegation: Default to executing single-file, single-binary, simple linear verification, or short-command tasks directly yourself—do not spawn workers for simple static checks, single debugging sessions, or short validation scripts. Use spawn_team only when the task genuinely involves two or more time-consuming, independent modules or subsystems (such as separate services, frontend/backend splits, or large multi-module codebases) that require parallel work while you are occupied.',
-              'Assign non-overlapping scopes and specific deliverables. End the current Turn immediately after calling spawn_team with no further tool calls.',
+              'Assign non-overlapping scopes and specific deliverables. End the current Turn immediately after spawn_team succeeds. If spawn_team rejects the request, address the tool error before submitting another batch.',
               'Critically synthesize worker reports. Verify disputed findings empirically and reuse verified checks already performed.',
             ].join(' ');
           },
@@ -282,7 +284,7 @@ export function createBuiltinAgentToolsPlugin(
               'Worker scope: Stay within your assignment and avoid duplicating teammates’ work. Report concise, empirically verified facts with exact paths, symbols, command observations, and follow-up leads.',
               ...(visible.has('spawn_team')
                 ? [
-                    'Sub-team delegation: You may call spawn_team (parent can be omitted to default to your own member ID) to delegate leaf sub-tasks when parallel sub-work is justified, then end your turn immediately with no further tool calls.',
+                    'Sub-team delegation: You may call spawn_team (parent can be omitted to default to your own member ID) to delegate leaf sub-tasks when parallel sub-work is justified. End your turn immediately after spawn_team succeeds. If spawn_team rejects the request, address the tool error before submitting another batch.',
                   ]
                 : []),
               ...(visible.has(teamNotifyParentToolName)
