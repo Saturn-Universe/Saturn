@@ -405,6 +405,17 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
         }
         const asksOperator =
           current.definition.source.kind === 'builtin' && current.definition.name === askOperatorToolName;
+        if (env.config.nonInteractive && (asksOperator || permission.decision === 'ask')) {
+          await reject(
+            d,
+            env,
+            current,
+            'PERMISSION_DENIED',
+            'This tool call requires an operator response during a non-interactive Run',
+            true,
+          );
+          continue;
+        }
         const operator = asksOperator ? readOperatorPrompt(current.call.arguments.value) : undefined;
         if (asksOperator && !operator) {
           await reject(d, env, current, 'INVALID_ARGUMENTS', 'Invalid operator request');

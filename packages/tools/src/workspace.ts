@@ -143,6 +143,8 @@ export interface WorkspaceToolsOptions {
   readonly phase2?: boolean;
   /** Register definitions for the streamlined default tool set. */
   readonly streamlined?: boolean;
+  /** Register the compact workspace file bindings. */
+  readonly compactFiles?: boolean;
 }
 
 // Approved processes and file changes share a queue for overlapping paths.
@@ -202,7 +204,7 @@ export function createWorkspaceTools(
   versionedFiles = false,
   options: WorkspaceToolsOptions = {},
 ): ToolBinding[] {
-  const streamlined = options.streamlined === true;
+  const streamlined = options.streamlined === true || options.compactFiles === true;
   const phase2 = streamlined || options.phase2 === true;
   const phase1 = phase2 || (options.phase1 ?? (!options.legacyProcessTools && !options.expandedProcessArgs));
   let processManager = options.processManager;
@@ -215,6 +217,10 @@ export function createWorkspaceTools(
     executionBackend.resolveContext(workingDirectory, target);
   const sandboxRoot = (workingDirectory: string, target?: ExecutionTarget): string =>
     executionContext(workingDirectory, target).effectiveRoot;
+  const enforceFileScope = (context: ResolvedExecutionContext): boolean =>
+    context.kind === 'container' || context.hostWorkspaceRoot !== undefined;
+  const workspaceWriteRoot = (context: ResolvedExecutionContext): string =>
+    context.hostWorkspaceRoot ?? context.effectiveRoot;
   const captureProcessOutput = (context: ToolContext) =>
     new ProcessOutput(sandboxRoot(context.workingDirectory, targetFor(context)), [
       context.executionKey,
@@ -226,7 +232,9 @@ export function createWorkspaceTools(
     supplied: string,
     ctx: ResolvedExecutionContext,
   ): string => {
-    if (ctx.kind !== 'container') return path.resolve(workingDirectory, supplied);
+    if (ctx.kind !== 'container') {
+      return path.resolve(ctx.hostWorkspaceRoot ? ctx.effectiveRoot : workingDirectory, supplied);
+    }
     const containerRoot = path.posix.normalize(ctx.containerWorkDir ?? '/workspace');
     if (supplied.startsWith('/')) {
       const normalized = path.posix.normalize(supplied);
@@ -271,7 +279,7 @@ export function createWorkspaceTools(
   ) => {
     const ctx = executionContext(workingDirectory, execTarget);
     const effectiveRoot = ctx.effectiveRoot;
-    const isContainer = ctx.kind === 'container';
+    const scoped = enforceFileScope(ctx);
     let canonical: string;
     let info: Awaited<ReturnType<typeof lstat>>;
     try {
@@ -282,13 +290,13 @@ export function createWorkspaceTools(
         readSpill && !isContainedPath(effectiveRoot, target) ? canonicalRoot : effectiveRoot;
       const relative = path.relative(lexicalRoot, target);
       const spill = readSpill && isProcessOutputPath(relative);
-      checkPath(spill ? lexicalRoot : effectiveRoot, target, git, spill, isContainer);
-      if (isContainer) {
+      checkPath(spill ? lexicalRoot : effectiveRoot, target, git, spill, scoped);
+      if (scoped) {
         await assertSandboxPathContained(canonicalRoot, target);
       }
       canonical = await realpath(target);
       if (spill && path.relative(path.join(canonicalRoot, relative), canonical)) throw invalidPath();
-      checkPath(canonicalRoot, canonical, git, spill, isContainer);
+      checkPath(canonicalRoot, canonical, git, spill, scoped);
       info = await lstat(canonical);
     } catch (error) {
       if (error instanceof RuntimeError && error.code === 'SANDBOX_SYMLINK_ESCAPE') throw error;
@@ -316,12 +324,12 @@ export function createWorkspaceTools(
       throw new RuntimeError('SANDBOX_READONLY', 'Write operation denied in read-only sandbox');
     }
     const effectiveRoot = ctx.effectiveRoot;
-    const isContainer = ctx.kind === 'container';
+    const scoped = enforceFileScope(ctx);
     if (!supplied || /[\\/]$/.test(supplied) || !safePathSyntax(supplied)) throw invalidPath();
     const target = resolveInputPath(workingDirectory, supplied, ctx);
-    checkPath(effectiveRoot, target, false, false, isContainer);
+    checkPath(effectiveRoot, target, false, false, scoped);
     const canonicalRoot = await realpath(effectiveRoot);
-    if (isContainer) {
+    if (scoped) {
       await assertSandboxPathContained(canonicalRoot, target);
     }
     const anchor = isContainedPath(effectiveRoot, target) ? effectiveRoot : path.parse(target).root;
@@ -347,11 +355,11 @@ export function createWorkspaceTools(
       try {
         resolvedDir = await realpath(current);
       } catch {
-        throw isContainer
+        throw scoped
           ? new RuntimeError('SANDBOX_SYMLINK_ESCAPE', 'Symlink escapes sandbox work directory')
           : invalidPath();
       }
-      checkPath(canonicalRoot, resolvedDir, false, false, isContainer);
+      checkPath(canonicalRoot, resolvedDir, false, false, scoped);
       const dirInfo = info.isSymbolicLink() ? await lstat(resolvedDir) : info;
       if (!dirInfo.isDirectory())
         throw new RuntimeError('WORKSPACE_PATH_INVALID', 'Parent path is not a directory.');
@@ -373,10 +381,10 @@ export function createWorkspaceTools(
       let realInfo: Awaited<ReturnType<typeof lstat>>;
       try {
         realTarget = await realpath(finalTarget);
-        checkPath(canonicalRoot, realTarget, false, false, isContainer);
+        checkPath(canonicalRoot, realTarget, false, false, scoped);
         realInfo = await lstat(realTarget);
       } catch {
-        throw isContainer
+        throw scoped
           ? new RuntimeError('SANDBOX_SYMLINK_ESCAPE', 'Symlink escapes sandbox work directory')
           : invalidPath();
       }
@@ -399,7 +407,8 @@ export function createWorkspaceTools(
         return [containerReadonlyPrefix + normalized];
       }
     }
-    return pathResources(cwd, [await workspacePath(cwd, input.path, 'file', false, true, target)], target);
+    const kind = options.compactFiles ? 'either' : 'file';
+    return pathResources(cwd, [await workspacePath(cwd, input.path, kind, false, true, target)], target);
   };
   const writableFileResources = async (input: FileInput, cwd: string, target?: ExecutionTarget) =>
     pathResources(cwd, [await resolveWritableFile(cwd, input.path, target)], target);
@@ -471,7 +480,7 @@ export function createWorkspaceTools(
   };
 
   const processResources = async (
-    { program, args, cwd }: ProcessInput,
+    { program, args, cwd = '.' }: ProcessInput,
     workingDirectory: string,
     target?: ExecutionTarget,
   ) => {
@@ -528,8 +537,15 @@ export function createWorkspaceTools(
           ? `${program}.exe`
           : program;
       try {
-        const canonical = await workspacePath(workingDirectory, path.join(directory, candidateName), 'file');
-        const [programResource] = await pathResources(workingDirectory, [canonical]);
+        const canonical = await workspacePath(
+          workingDirectory,
+          path.join(directory, candidateName),
+          'file',
+          false,
+          false,
+          target,
+        );
+        const [programResource] = await pathResources(workingDirectory, [canonical], target);
         const info = await stat(canonical);
         if (process.platform === 'win32') {
           if (isValidWindowsExe(canonical, info)) {
@@ -550,7 +566,14 @@ export function createWorkspaceTools(
       );
     }
 
-    const canonical = await workspacePath(workingDirectory, path.resolve(directory, program), 'file');
+    const canonical = await workspacePath(
+      workingDirectory,
+      path.resolve(directory, program),
+      'file',
+      false,
+      false,
+      target,
+    );
     const info = await stat(canonical);
     if (process.platform === 'win32' ? !isValidWindowsExe(canonical, info) : !info.isFile()) {
       throw new RuntimeError(
@@ -560,7 +583,7 @@ export function createWorkspaceTools(
           : `Program "${canonical}" is not a regular file.`,
       );
     }
-    const [programResource] = await pathResources(workingDirectory, [canonical]);
+    const [programResource] = await pathResources(workingDirectory, [canonical], target);
     return [programResource!, directoryResource!, ...args];
   };
 
@@ -602,13 +625,15 @@ export function createWorkspaceTools(
       return [program, directoryResource!, ...args];
     }
     const paths = [];
+    const scopedHost = ctx.hostWorkspaceRoot !== undefined;
     for (const operand of readonlyPathCandidates(base, args)) {
       if (!unprotectedPath(operand, git)) throw invalidPath();
       const target = path.resolve(directory, operand);
       const explicitPath = /[\\/]/.test(operand) || operand === '..';
-      if (explicitPath) checkPath(canonicalRoot, target, git);
+      if (explicitPath) checkPath(canonicalRoot, target, git, false, scopedHost);
+      if (scopedHost) await assertSandboxPathContained(canonicalRoot, target);
       const canonical = await realpath(target).catch(() => undefined);
-      if (canonical !== undefined) checkPath(canonicalRoot, canonical, git);
+      if (canonical !== undefined) checkPath(canonicalRoot, canonical, git, false, scopedHost);
       const candidate = canonical ?? (explicitPath ? target : undefined);
       if (candidate && !isContainedPath(canonicalRoot, candidate)) paths.push(candidate);
     }
@@ -621,10 +646,11 @@ export function createWorkspaceTools(
       );
     }
     if (!unprotectedPath(resolved)) throw invalidPath();
-    const [directoryResource, ...externalOperands] = await pathResources(workingDirectory, [
-      directory,
-      ...new Set(paths),
-    ]);
+    const [directoryResource, ...externalOperands] = await pathResources(
+      workingDirectory,
+      [directory, ...new Set(paths)],
+      execTarget,
+    );
     return [resolved, directoryResource!, ...args, ...externalOperands];
   };
 
@@ -635,7 +661,7 @@ export function createWorkspaceTools(
     run: () => Promise<ToolObservation>,
   ) =>
     withWorkspaceWrite(
-      sandboxRoot(context.workingDirectory, targetFor(context)),
+      workspaceWriteRoot(executionContext(context.workingDirectory, targetFor(context))),
       context,
       [resources[1]!],
       async () => {
@@ -763,8 +789,7 @@ export function createWorkspaceTools(
           throw new RuntimeError('SANDBOX_READONLY', 'Write operation denied in read-only sandbox');
         }
         const file = resolvedWorkspacePath(resource!);
-        const effectiveRoot = ctx.effectiveRoot;
-        return withFileWrite(effectiveRoot, context, [file], async () => {
+        return withFileWrite(workspaceWriteRoot(ctx), context, [file], async () => {
           const currentResolved = phase2
             ? await resolveWritableFile(context.workingDirectory, supplied, target)
             : await workspacePath(context.workingDirectory, supplied, 'file', false, false, target);
@@ -842,8 +867,10 @@ export function createWorkspaceTools(
     ),
     binding<WriteInput>(
       'write_file',
-      'Create or overwrite a UTF-8 workspace file atomically after approval. Max size: 256 KiB. Missing parent directories inside the workspace are created safely.' +
-        (phase2 ? ' Call read_file before overwriting an existing file.' : ''),
+      options.compactFiles
+        ? 'Create a new UTF-8 file. Use edit_file for an existing file. Max size: 256 KiB.'
+        : 'Create or overwrite a UTF-8 workspace file atomically after approval. Max size: 256 KiB. Missing parent directories inside the workspace are created safely.' +
+            (phase2 ? ' Call read_file before overwriting an existing file.' : ''),
       {
         path: pathSchema,
         content: { type: 'string', maxLength: maxFileBytes },
@@ -854,8 +881,9 @@ export function createWorkspaceTools(
       async ({ path: suppliedPath, content }, context, [resource]) => {
         const target = targetFor(context);
         const file = resolvedWorkspacePath(resource!);
-        const effectiveRoot = sandboxRoot(context.workingDirectory, target);
-        return withFileWrite(effectiveRoot, context, [file], async () => {
+        const ctx = executionContext(context.workingDirectory, target);
+        const effectiveRoot = ctx.effectiveRoot;
+        return withFileWrite(workspaceWriteRoot(ctx), context, [file], async () => {
           const byteLength = Buffer.byteLength(content, 'utf8');
           if (byteLength > maxFileBytes)
             return failure('FILE_TOO_LARGE', 'Content exceeds the 256 KiB file limit');
@@ -864,6 +892,8 @@ export function createWorkspaceTools(
 
           const existing = await existingFileInfo(file);
           if (existing) {
+            if (options.compactFiles)
+              return failure('FILE_ALREADY_EXISTS', 'Use edit_file to change the existing file.');
             if (existing.isDirectory())
               return failure('WORKSPACE_PATH_INVALID', 'Target is a directory. Specify a file path.');
             if (!existing.isFile() || existing.nlink !== 1) throw invalidPath();
@@ -896,7 +926,11 @@ export function createWorkspaceTools(
               try {
                 await link(temporary, file);
               } catch (error) {
-                if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw staleFile();
+                if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+                  if (options.compactFiles)
+                    return failure('FILE_ALREADY_EXISTS', 'Use edit_file to change the existing file.');
+                  throw staleFile();
+                }
                 throw error;
               }
               await unlink(temporary).catch(() => {});
@@ -1021,11 +1055,7 @@ export function createWorkspaceTools(
       async (input, context, [cwd]) => {
         const target = targetFor(context);
         const ctx = executionContext(context.workingDirectory, target);
-        // A Host worker that omits cwd still runs in the workspace directory, but it is scoped to its
-        // assigned subpath: queue on that subpath instead of the whole workspace. Otherwise one long
-        // command (sleep, docker run, a build) holds the workspace-wide queue and every other worker's
-        // write_file/edit_file times out, ends outcome_unknown and pauses its turn. An explicit cwd
-        // keeps the previous, path-based queueing.
+        // Legacy Host workers also queue on their assigned subpath when cwd is omitted.
         const lockTargets =
           input.cwd === undefined && context.workspaceWriteDirectory
             ? [context.workspaceWriteDirectory]
@@ -1033,19 +1063,24 @@ export function createWorkspaceTools(
         if (streamlined && input.yield_ms !== undefined) {
           const scope = processScope(context);
           const waitUntil = Date.now() + input.yield_ms;
-          const started = await withWorkspaceWrite(ctx.effectiveRoot, context, lockTargets, async () => {
-            if ((await shellResources(input, context.workingDirectory, target))[0] !== cwd)
-              throw new RuntimeError('APPROVAL_SCOPE_CHANGED', 'Resolved shell cwd has changed');
-            const command = {
-              ...ctx.backend.shellInvocation(input.command, target),
-              cwd: cwd!,
-              ...(input.timeout_ms === undefined ? {} : { timeoutMs: input.timeout_ms }),
-            };
-            const startInput = ctx.backend.wrapStartProcess
-              ? ctx.backend.wrapStartProcess(command, target, context.executionKey)
-              : command;
-            return processes().start(startInput, scope, context.executionKey, context.signal);
-          });
+          const started = await withWorkspaceWrite(
+            workspaceWriteRoot(ctx),
+            context,
+            lockTargets,
+            async () => {
+              if ((await shellResources(input, context.workingDirectory, target))[0] !== cwd)
+                throw new RuntimeError('APPROVAL_SCOPE_CHANGED', 'Resolved shell cwd has changed');
+              const command = {
+                ...ctx.backend.shellInvocation(input.command, target),
+                cwd: cwd!,
+                ...(input.timeout_ms === undefined ? {} : { timeoutMs: input.timeout_ms }),
+              };
+              const startInput = ctx.backend.wrapStartProcess
+                ? ctx.backend.wrapStartProcess(command, target, context.executionKey)
+                : command;
+              return processes().start(startInput, scope, context.executionKey, context.signal);
+            },
+          );
           const waitMs = waitUntil - Date.now();
           const value =
             started.status === 'running' && waitMs > 0
@@ -1058,7 +1093,7 @@ export function createWorkspaceTools(
               : started;
           return processObservation(value, processStartEffect(value), true);
         }
-        return withWorkspaceWrite(ctx.effectiveRoot, context, lockTargets, async () => {
+        return withWorkspaceWrite(workspaceWriteRoot(ctx), context, lockTargets, async () => {
           if ((await shellResources(input, context.workingDirectory, target))[0] !== cwd)
             return failure('APPROVAL_SCOPE_CHANGED', 'Resolved shell cwd has changed');
           const invocation = ctx.backend.shellInvocation(input.command, target);
@@ -1101,12 +1136,14 @@ export function createWorkspaceTools(
   if (phase1) {
     bindings[0] = binding<ReadPageInput>(
       'read_file',
-      'Read a UTF-8 workspace file with 1-based line numbers (offset defaults to 1, limit to 200). The text page is capped at 32 KiB. Continue from endLine + 1, or use next_byte_offset with byte_offset for a line longer than the page.' +
-        (phase2
-          ? ' Records the file revision for later edit_file and write_file calls in the same Run.'
-          : versionedFiles
-            ? ' Includes the SHA-256 revision for edit_file when the file is within the 256 KiB edit limit.'
-            : ''),
+      options.compactFiles
+        ? 'Read numbered lines from a UTF-8 file, or list a directory one level deep. Read a file before editing it. Use offset and limit for line pages, or byte_offset when the result provides next_byte_offset.'
+        : 'Read a UTF-8 workspace file with 1-based line numbers (offset defaults to 1, limit to 200). The text page is capped at 32 KiB. Continue from endLine + 1, or use next_byte_offset with byte_offset for a line longer than the page.' +
+            (phase2
+              ? ' Records the file revision for later edit_file and write_file calls in the same Run.'
+              : versionedFiles
+                ? ' Includes the SHA-256 revision for edit_file when the file is within the 256 KiB edit limit.'
+                : ''),
       {
         path: pathSchema,
         offset: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
@@ -1142,6 +1179,11 @@ export function createWorkspaceTools(
           );
         }
         const file = resolvedWorkspacePath(resource!);
+        if (options.compactFiles && (await lstat(file)).isDirectory()) {
+          if (byte_offset !== undefined || offset !== undefined || limit !== undefined)
+            return failure('INVALID_ARGUMENTS', 'Remove pagination options to list a directory.');
+          return listDirectory(file, context.signal);
+        }
         const record = phase2
           ? (info: Stats, sha256?: string) => {
               context.signal.throwIfAborted();
@@ -1200,14 +1242,16 @@ export function createWorkspaceTools(
     }
     const startBase = binding<StartProcessInput>(
       'start_process',
-      'Start an approved long-running program and return its process_id without waiting for exit. Use read_process for output, write_process for input/EOF and stop_process for cleanup. Owned by this workspace, run and agent; default hard lifetime is 15 minutes, capped by the Run deadline.',
+      options.compactFiles
+        ? 'Start a long-running program with arguments and return its process_id. By default it starts in the current workspace directory.'
+        : 'Start an approved long-running program and return its process_id without waiting for exit. Use read_process for output, write_process for input/EOF and stop_process for cleanup. Owned by this workspace, run and agent; default hard lifetime is 15 minutes, capped by the Run deadline.',
       {
         program: pathSchema,
         args: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 1024 } },
         cwd: pathSchema,
         timeout_ms: { type: 'integer', minimum: 1, maximum: 86400000 },
       },
-      ['program', 'args', 'cwd'],
+      options.compactFiles ? ['program', 'args'] : ['program', 'args', 'cwd'],
       'non_idempotent_write',
       processResources,
       async (input, context, resources) =>
@@ -1374,7 +1418,7 @@ export function createWorkspaceTools(
             throw new RuntimeError('SANDBOX_READONLY', 'Write operation denied in read-only sandbox');
           }
           const targets = approvedTargets.map(resolvedWorkspacePath);
-          return withFileWrite(ctx.effectiveRoot, context, targets, async () => {
+          return withFileWrite(workspaceWriteRoot(ctx), context, targets, async () => {
             const cwd = context.workingDirectory;
             const patches = parseTextPatch(input.input);
             const verifyTargets = async () => {
@@ -1480,7 +1524,7 @@ export function createWorkspaceTools(
           const ctx = executionContext(context.workingDirectory, targetFor(context));
           const root = await realpath(ctx.effectiveRoot);
           const result = await globWorkspace(
-            { root, target: target!, strictSymlinks: ctx.kind === 'container' },
+            { root, target: target!, strictSymlinks: enforceFileScope(ctx) },
             pattern,
             limit,
             context.signal,
@@ -1556,7 +1600,7 @@ export function createWorkspaceTools(
             {
               root,
               target: target!,
-              strictSymlinks: ctx.kind === 'container',
+              strictSymlinks: enforceFileScope(ctx),
               pattern,
               ...(streamlined && literal ? { literal } : {}),
               ...(include === undefined ? {} : { include }),
@@ -1575,15 +1619,15 @@ export function createWorkspaceTools(
       ),
     );
     const versions = new Map([
-      ['read_file', '5'],
+      ['read_file', options.compactFiles ? '6' : '5'],
       ['edit_file', '5'],
-      ['write_file', '2'],
+      ['write_file', options.compactFiles ? '3' : '2'],
       ['read_process', streamlined ? '3' : '2'],
     ]);
     if (streamlined) {
       versions.set('grep', '2');
       versions.set('run_readonly_command', '5');
-      versions.set('start_process', '4');
+      versions.set('start_process', options.compactFiles ? '5' : '4');
     }
     return bindings.map((item) => {
       const version = versions.get(item.definition.name);

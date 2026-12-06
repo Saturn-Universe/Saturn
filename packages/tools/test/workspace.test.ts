@@ -64,6 +64,36 @@ async function runTool(
 }
 
 describe('workspace discovery and implicit revisions', () => {
+  it('lists an immediate directory and creates only new files in the compact tool set', async () => {
+    const { root } = await makeWorkspace();
+    await mkdir(path.join(root, 'src'));
+    await writeFile(path.join(root, 'src', 'existing.txt'), 'old\n');
+    const tools = new Map(
+      createWorkspaceTools(root, false, { compactFiles: true }).map((tool) => [tool.definition.name, tool]),
+    );
+    const reader = tools.get('read_file')!;
+    const writer = tools.get('write_file')!;
+    expect(reader.definition.version).toBe('6');
+    expect(writer.definition.version).toBe('3');
+    await expect(runTool(reader, { path: 'src' }, root)).resolves.toMatchObject({
+      outcome: { data: { entries: [{ name: 'existing.txt', type: 'file' }] } },
+    });
+    await expect(runTool(reader, { path: 'src', limit: 1 }, root)).resolves.toMatchObject({
+      outcome: { error: { code: 'INVALID_ARGUMENTS' } },
+    });
+    await expect(runTool(writer, { path: 'src/new.txt', content: 'new' }, root)).resolves.toMatchObject({
+      effect: 'applied',
+      outcome: { data: { created: true } },
+    });
+    await expect(
+      runTool(writer, { path: 'src/existing.txt', content: 'replaced' }, root),
+    ).resolves.toMatchObject({
+      effect: 'none',
+      outcome: { error: { code: 'FILE_ALREADY_EXISTS' } },
+    });
+    expect(await readFile(path.join(root, 'src', 'existing.txt'), 'utf8')).toBe('old\n');
+  });
+
   it('returns recent glob matches relative to the workspace and excludes protected trees', async () => {
     const { root } = await makeWorkspace();
     const tools = createWorkspaceTools(root, false, { phase2: true });

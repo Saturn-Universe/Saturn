@@ -12,6 +12,7 @@ export interface SessionEnvironmentContextOptions {
   readonly sandbox?: HostEnvironmentInfo['sandbox'];
   readonly mcpServers?: HostEnvironmentInfo['mcpServers'];
   readonly workSubpath?: string;
+  readonly hostWorkspaceRoot?: string;
 }
 
 interface EnvProbeService {
@@ -68,7 +69,14 @@ export function createEnvProbePlugin(
       ): string => {
         const includeReadonlyCommands = options?.includeReadonlyCommands ?? true;
         const workSubpath = options?.workSubpath;
-        if (includeReadonlyCommands && !options?.sandbox && !workSubpath && !options?.mcpServers?.length) {
+        const hostWorkspaceRoot = options?.hostWorkspaceRoot;
+        if (
+          includeReadonlyCommands &&
+          !options?.sandbox &&
+          !workSubpath &&
+          !options?.mcpServers?.length &&
+          !hostWorkspaceRoot
+        ) {
           return cached.defaultText;
         }
         const { availableReadonlyCommands, missingReadonlyCommands, ...baseStaticInfo } = staticEnvInfo;
@@ -81,6 +89,7 @@ export function createEnvProbePlugin(
               }
             : {}),
           ...cached.snapshot,
+          ...(hostWorkspaceRoot ? { workspaceRoot: hostWorkspaceRoot, hostWorkspaceScoped: true } : {}),
           ...(workSubpath ? { workSubpath } : {}),
           ...(options?.sandbox ? { sandbox: options.sandbox } : {}),
           ...(options?.mcpServers?.length ? { mcpServers: options.mcpServers } : {}),
@@ -114,16 +123,23 @@ export function createEnvProbePlugin(
                 options.workSubpath.trim().replaceAll('\\', '/').replace(/\/+$/, '') || undefined;
             }
           }
-          const cacheKey = normalizedSubpath ? `${sessionId}::${normalizedSubpath}` : sessionId;
+          const hostWorkspaceRoot = options?.hostWorkspaceRoot;
+          const cacheKey = hostWorkspaceRoot
+            ? JSON.stringify([sessionId, normalizedSubpath, hostWorkspaceRoot])
+            : normalizedSubpath
+              ? `${sessionId}::${normalizedSubpath}`
+              : sessionId;
           const renderOptions = normalizedSubpath ? { ...options, workSubpath: normalizedSubpath } : options;
           const cached = sessionSnapshots.get(cacheKey);
           if (cached !== undefined) return renderSessionEnvironment(cached, renderOptions);
           const pending = pendingSnapshots.get(cacheKey);
           if (pending) return renderSessionEnvironment(await pending, renderOptions);
 
-          const snapshotPromise = normalizedSubpath
-            ? resolveSnapshotRoot(normalizedSubpath).then((snapshotRoot) => collect(snapshotRoot))
-            : collect(root);
+          const snapshotPromise = hostWorkspaceRoot
+            ? collect(hostWorkspaceRoot)
+            : normalizedSubpath
+              ? resolveSnapshotRoot(normalizedSubpath).then((snapshotRoot) => collect(snapshotRoot))
+              : collect(root);
           const entryPromise = snapshotPromise
             .then((snapshot) => {
               if (disposed) throw new Error('Host env-probe is disposed');

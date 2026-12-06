@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { access, realpath } from 'node:fs/promises';
 import path from 'node:path';
@@ -119,6 +119,23 @@ export function buildHostSpawnEnv(baseEnv: NodeJS.ProcessEnv = process.env): Nod
   return baseEnv;
 }
 
+function childIsRunning(child: ChildProcess): boolean {
+  return child.exitCode === null && child.signalCode === null;
+}
+
+function waitForChildExit(child: ChildProcess): Promise<void> {
+  if (!childIsRunning(child)) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      if (childIsRunning(child)) child.kill('SIGKILL');
+    }, HOST_SHUTDOWN_TIMEOUT_MS);
+    child.once('exit', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
 export async function ensureHost(
   root: string,
   options: HostLaunchOptions = {},
@@ -158,8 +175,7 @@ export async function ensureHost(
       if (settled) return;
       settled = true;
       cleanup();
-      child.kill();
-      reject(new CliError('HOST_TIMEOUT'));
+      stopBeforeReady(new CliError('HOST_TIMEOUT'));
     }, resolveHostReadyTimeoutMs());
 
     const onStdout = (chunk: Buffer | string) => {
@@ -211,9 +227,16 @@ export async function ensureHost(
       if (settled) return;
       settled = true;
       cleanup();
-      child.kill();
-      reject(signal?.reason);
+      stopBeforeReady(signal?.reason);
     };
+
+    function stopBeforeReady(error: unknown) {
+      child.stdout.resume();
+      child.stderr.resume();
+      const exited = waitForChildExit(child);
+      if (childIsRunning(child)) child.kill();
+      void exited.then(() => reject(error), reject);
+    }
 
     const cleanup = () => {
       clearTimeout(timer);
@@ -235,53 +258,38 @@ export async function ensureHost(
   // Drain remaining stdio streams so child buffers never block.
   child.stdout.resume();
   child.stderr.resume();
+  if (!status) {
+    const exited = waitForChildExit(child);
+    if (childIsRunning(child)) child.kill();
+    await exited;
+    throw new CliError('INVALID_REPLY');
+  }
 
   let stopPromise: Promise<void> | undefined;
   const stop = (): Promise<void> => {
     if (stopPromise) return stopPromise;
     stopPromise = (async () => {
-      if (child.exitCode !== null || child.signalCode !== null) {
-        child.stdout.destroy();
-        child.stderr.destroy();
-        return;
-      }
-      const exitWait = new Promise<void>((resolve) => {
-        const onExit = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        const timer = setTimeout(() => {
-          child.off('exit', onExit);
-          if (child.exitCode === null && child.signalCode === null) child.kill();
-          child.stdout.destroy();
-          child.stderr.destroy();
-          child.unref();
-          resolve();
-        }, HOST_SHUTDOWN_TIMEOUT_MS);
-        if (child.exitCode !== null || child.signalCode !== null) {
-          clearTimeout(timer);
-          resolve();
-          return;
+      if (childIsRunning(child)) {
+        const exited = waitForChildExit(child);
+        try {
+          const listeningHost = await sendHostCommand(root, { type: 'host.status' }, { timeoutMs: 2000 });
+          if (childIsRunning(child)) {
+            if (listeningHost.epoch === status.epoch)
+              await sendHostCommand(root, { type: 'host.shutdown' }, { timeoutMs: 2000 });
+            else child.kill();
+          }
+        } catch {
+          // The IPC listener may have closed while the owned Host is still exiting.
+          if (childIsRunning(child)) child.kill();
         }
-        child.once('exit', onExit);
-      });
-      try {
-        await request(root, { type: 'host.shutdown' }, randomUUID(), 2000);
-      } catch {
-        // Host may already be closing or unreachable; fall back to waiting/killing.
-        if (child.exitCode === null && child.signalCode === null) child.kill();
+        await exited;
       }
       child.stdout.destroy();
       child.stderr.destroy();
-      await exitWait;
     })();
     return stopPromise;
   };
 
-  if (!status) {
-    await stop();
-    throw new CliError('INVALID_REPLY');
-  }
   if (options.detach) {
     child.stdout.destroy();
     child.stderr.destroy();

@@ -31,6 +31,7 @@ import type {
 } from '@saturn-universe/core';
 import type { SandboxConfigProvider } from '@saturn-universe/plugin-sdk';
 import {
+  assertSandboxPathContained,
   computeDirectoryBytes,
   createContainerSandboxBackend,
   createDockerContainerRunner,
@@ -91,6 +92,13 @@ export interface SandboxProbeContext {
   readonly tmpNoexec?: boolean;
   readonly kvmActive?: boolean;
   readonly workSubpath?: string;
+  readonly hostWorkspaceRoot?: string;
+}
+
+interface HostWorkerWorkspace {
+  readonly subpath: string;
+  readonly sourceDir: string;
+  readonly workspaceRoot: string;
 }
 
 export interface WorkspaceSandboxCleanup {
@@ -179,6 +187,7 @@ export interface SandboxManager {
     readonly signal?: AbortSignal;
   }): Promise<void>;
   isAgentIsolated(runId: RunId, agentSessionId: AgentSessionId): boolean;
+  getHostWorkerWorkspace(runId: RunId, agentSessionId: AgentSessionId): HostWorkerWorkspace | undefined;
   teardownWorker(
     runId: RunId,
     agentSessionId: AgentSessionId,
@@ -309,11 +318,39 @@ async function resolveContainedSubpathDir(baseDir: string, subpath: string): Pro
   return undefined;
 }
 
+function checkScopedHostPath(baseDir: string, candidate: string): void {
+  const relative = path.relative(baseDir, candidate);
+  if (!relative || relative.split(path.sep).some((part) => /^(\.git|\.saturn|\.env(?:\..*)?)$/i.test(part))) {
+    throw new RuntimeError('SANDBOX_SYMLINK_ESCAPE', 'Worker workSubpath resolves to a protected directory');
+  }
+}
+
+async function resolveScopedHostSubpathDir(baseDir: string, subpath: string): Promise<string | undefined> {
+  const base = await lstat(baseDir).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (!base) return undefined;
+  if (!base.isDirectory()) {
+    throw new RuntimeError('SANDBOX_CONFIG_INVALID', 'Worker workSubpath base is not a directory');
+  }
+  const candidate = await assertSandboxPathContained(baseDir, subpath);
+  checkScopedHostPath(baseDir, candidate);
+  const info = await lstat(candidate).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (!info) return undefined;
+  if (!info.isDirectory()) {
+    throw new RuntimeError('SANDBOX_CONFIG_INVALID', 'Worker workSubpath does not resolve to a directory');
+  }
+  return candidate;
+}
+
 async function resolveWorkSubpathSource(
   workspaceRoot: string,
   rawSubpath: string,
   sessionId?: string,
   mainWorkDir?: string,
+  scopedHost = false,
 ): Promise<{ readonly subpath: string; readonly sourceDir: string }> {
   let subpath: string;
   try {
@@ -324,14 +361,17 @@ async function resolveWorkSubpathSource(
       error instanceof Error ? error.message : `Invalid workSubpath: ${rawSubpath}`,
     );
   }
+  const resolveDirectory = scopedHost ? resolveScopedHostSubpathDir : resolveContainedSubpathDir;
+  const sourceRoot = scopedHost ? await realpath(workspaceRoot) : workspaceRoot;
   if (sessionId) {
-    const fromAssets = await resolveContainedSubpathDir(
-      resolveSessionPaths(workspaceRoot, sessionId).assetsDir,
-      subpath,
-    );
+    const { assetsDir } = resolveSessionPaths(sourceRoot, sessionId);
+    if (scopedHost && path.relative(assetsDir, await assertSandboxPathContained(sourceRoot, assetsDir))) {
+      throw new RuntimeError('SANDBOX_SYMLINK_ESCAPE', 'The session assets directory has moved');
+    }
+    const fromAssets = await resolveDirectory(assetsDir, subpath);
     if (fromAssets) return { subpath, sourceDir: fromAssets };
   }
-  const canonicalRoot = await realpath(workspaceRoot);
+  const canonicalRoot = scopedHost ? sourceRoot : await realpath(workspaceRoot);
   const candidate = path.resolve(canonicalRoot, ...subpath.split('/'));
   if (!isContainedPath(canonicalRoot, candidate)) {
     throw new RuntimeError(
@@ -339,7 +379,7 @@ async function resolveWorkSubpathSource(
       `Worker workSubpath escapes workspace root: ${rawSubpath}`,
     );
   }
-  const fromRoot = await resolveContainedSubpathDir(canonicalRoot, subpath);
+  const fromRoot = await resolveDirectory(canonicalRoot, subpath);
   if (fromRoot) return { subpath, sourceDir: fromRoot };
   if (mainWorkDir) {
     const fromMainSandbox = await resolveContainedSubpathDir(mainWorkDir, subpath);
@@ -350,6 +390,14 @@ async function resolveWorkSubpathSource(
       'SANDBOX_CONFIG_INVALID',
       `Worker workSubpath must resolve to a directory inside workspace: ${subpath}`,
     );
+  if (scopedHost) {
+    const target = await assertSandboxPathContained(canonicalRoot, candidate);
+    checkScopedHostPath(canonicalRoot, target);
+    await mkdir(target, { recursive: true });
+    const sourceDir = await resolveScopedHostSubpathDir(canonicalRoot, subpath);
+    if (!sourceDir) throw invalidDirectory();
+    return { subpath, sourceDir };
+  }
   // Find the nearest existing ancestor without following dangling links. Resolve it
   // before creating anything so a missing child through an outside link cannot write there.
   let ancestor = candidate;
@@ -416,6 +464,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
   };
   const backend = sandboxConfig.backend;
   const scope = sandboxConfig.scope ?? (backend === 'host' ? 'none' : 'per_run_and_worker');
+  const scopeHostWorkers = backend === 'host' && scope === 'per_run_and_worker';
   const strict = sandboxConfig.network === 'strict_proxy';
   if (strict) {
     if (
@@ -446,7 +495,17 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
   const resolveSandboxesBase = (sessionId?: string) =>
     sessionId ? resolveSessionPaths(root, sessionId).sandboxesDir : sandboxesRoot;
   const runner = options.runner ?? createDockerContainerRunner();
-  const hostFallback = createHostExecutionBackend((wd) => wd);
+  const hostWorkerWorkspaces = new Map<RunId, Map<AgentSessionId, HostWorkerWorkspace>>();
+  const hostFallback = createHostExecutionBackend(
+    (wd) => wd,
+    ({ runId, agentSessionId } = {}) => {
+      if (!runId || !agentSessionId) return;
+      const workspace = getHostWorkerWorkspace(runId, agentSessionId);
+      if (workspace) {
+        return { effectiveRoot: workspace.sourceDir, hostWorkspaceRoot: workspace.workspaceRoot };
+      }
+    },
+  );
 
   let state: HostSandboxStatus['state'] = backend === 'host' || scope === 'none' ? 'disabled' : 'unavailable';
   let fallbackActive = false;
@@ -869,6 +928,53 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
 
   const executionBackend: ExecutionBackend =
     backend === 'host' || scope === 'none' ? hostFallback : containerBackendExecutor;
+
+  function getHostWorkerWorkspace(runId: RunId, agentSessionId: AgentSessionId) {
+    const workspace = hostWorkerWorkspaces.get(runId)?.get(agentSessionId);
+    if (!workspace) return undefined;
+    try {
+      if (!path.relative(workspace.sourceDir, realpathSync(workspace.sourceDir))) return workspace;
+    } catch {
+      // A missing assignment is unusable, just like a redirected assignment.
+    }
+    throw new RuntimeError('SANDBOX_SYMLINK_ESCAPE', 'The assigned Host worker directory has moved');
+  }
+
+  async function bindHostWorkerWorkspace({
+    runId,
+    sessionId,
+    agentSessionId,
+    parentAgentSessionId,
+    workSubpath,
+    signal,
+  }: Omit<
+    Parameters<SandboxManager['ensureWorkerSandbox']>[0],
+    'memberId' | 'sandboxProfile'
+  >): Promise<void> {
+    if (disposed || pendingRunTeardowns.has(runId) || getHostWorkerWorkspace(runId, agentSessionId)) return;
+    const pending = pendingAllocations.get(agentSessionId);
+    if (pending) return pending.work;
+    const bindingSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+    const work = (async () => {
+      if (parentAgentSessionId) await pendingAllocations.get(parentAgentSessionId)?.work;
+      bindingSignal.throwIfAborted();
+      let workspace = parentAgentSessionId ? getHostWorkerWorkspace(runId, parentAgentSessionId) : undefined;
+      if (workSubpath !== undefined && workSubpath !== workspace?.subpath) {
+        const workspaceRoot = await realpath(root);
+        workspace = {
+          workspaceRoot,
+          ...(await resolveWorkSubpathSource(workspaceRoot, workSubpath, sessionId, undefined, true)),
+        };
+      }
+      bindingSignal.throwIfAborted();
+      if (!workspace || pendingRunTeardowns.has(runId)) return;
+      let assignments = hostWorkerWorkspaces.get(runId);
+      if (!assignments) hostWorkerWorkspaces.set(runId, (assignments = new Map()));
+      assignments.set(agentSessionId, workspace);
+    })().finally(() => pendingAllocations.delete(agentSessionId));
+    pendingAllocations.set(agentSessionId, { runId, work });
+    return work;
+  }
 
   function applyFallbackOrThrow(
     code: 'SANDBOX_UNAVAILABLE' | 'SANDBOX_IMAGE_MISSING',
@@ -1771,6 +1877,17 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       workSubpath,
       signal,
     }) {
+      if (scopeHostWorkers) {
+        await bindHostWorkerWorkspace({
+          runId,
+          agentSessionId,
+          ...(sessionId !== undefined ? { sessionId } : {}),
+          ...(parentAgentSessionId !== undefined ? { parentAgentSessionId } : {}),
+          ...(workSubpath !== undefined ? { workSubpath } : {}),
+          ...(signal ? { signal } : {}),
+        });
+        return;
+      }
       await allocateMemberSandbox({
         runId,
         ...(sessionId !== undefined ? { sessionId } : {}),
@@ -1800,6 +1917,8 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       return scope === 'per_run_and_worker';
     },
 
+    getHostWorkerWorkspace,
+
     async teardownWorker(runId, agentSessionId, status) {
       await teardownWorkerInternal(runId, agentSessionId, status, new Set());
     },
@@ -1813,6 +1932,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
             .filter((pending) => pending.runId === runId)
             .map(({ work }) => work),
         );
+        hostWorkerWorkspaces.delete(runId);
         const sessionIds = new Set(runMemberSessions.get(runId));
         for (const [id, { entry }] of quotaExceededSessions) {
           if (entry.session.runId === runId) sessionIds.add(id);
@@ -1844,6 +1964,12 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     },
 
     getProbeContext(runId, agentSessionId) {
+      if (scopeHostWorkers && runId && agentSessionId) {
+        const workspace = getHostWorkerWorkspace(runId, agentSessionId);
+        if (workspace) {
+          return { backend: 'host', hostWorkspaceRoot: workspace.sourceDir, workSubpath: workspace.subpath };
+        }
+      }
       if (backend === 'host' || scope === 'none') return undefined;
       const base =
         runId && runProbeContext.has(runId)
@@ -2200,6 +2326,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       ]);
       await Promise.all([...activeIds].map((id) => finalizeEntry(id, 'cancelled')));
       quotaExceededSessions.clear();
+      hostWorkerWorkspaces.clear();
       sandboxRequiredSessions.clear();
       runMemberSessions.clear();
       childSessionsByParent.clear();

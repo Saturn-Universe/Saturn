@@ -9,7 +9,7 @@ import {
   registerProviders,
   validateProvider,
 } from '@saturn-universe/context';
-import { RuntimeError } from '@saturn-universe/core';
+import { isCompactToolSet, RuntimeError } from '@saturn-universe/core';
 import type {
   AgentSessionId,
   ContextProvider,
@@ -34,6 +34,7 @@ import type { ContributionScope, ContributionTarget } from './scoped-layers.js';
 import { contributionScopeKey } from './scoped-layers.js';
 import { registerPluginContribution, trackPluginWork } from './plugin-contributions.js';
 import { teamHintSections } from './tools/builtin-agent-tools-plugin.js';
+import { exposeTools } from './tools/tool-exposure.js';
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -139,7 +140,10 @@ function createContextService(
       registerBuiltin({
         ...provider,
         async collect(input) {
-          const tools = await saturnTools.registry.specs(input.config);
+          const specs = await saturnTools.registry.specs(input.config);
+          const tools = isCompactToolSet(input.config.toolSetVersion)
+            ? exposeTools(input, specs, (await saturnModel.gateway.describe(input.config.model)).capabilities)
+            : specs;
           return {
             ...(await provider.collect(input)),
             prompt: teamHintSections(input.config.teamHint, tools),
@@ -178,6 +182,7 @@ function createContextService(
             input.runId,
             input.agentSessionId,
           );
+          const hostWorkspaceRoot = rawSandbox?.hostWorkspaceRoot;
           const pluginHost = ctx.get('saturnPluginHost') as Context['saturnPluginHost'] | undefined;
           let workSubpath = rawSandbox?.workSubpath;
           if (!workSubpath && input.agentSessionId && pluginHost?.resolveWorkspaceAssignment) {
@@ -203,12 +208,13 @@ function createContextService(
               }
             }
           }
-          const sandbox = rawSandbox
-            ? {
-                ...rawSandbox,
-                ...(targetServicesAvailable ? { targetServicesAvailable: true } : {}),
-              }
-            : undefined;
+          const sandbox =
+            rawSandbox && !hostWorkspaceRoot
+              ? {
+                  ...rawSandbox,
+                  ...(targetServicesAvailable ? { targetServicesAvailable: true } : {}),
+                }
+              : undefined;
           const envText = await saturnEnvProbe.getSessionEnvironmentContext(input.sessionId, {
             includeReadonlyCommands,
             mcpServers:
@@ -220,6 +226,7 @@ function createContextService(
               })) ?? [],
             ...(sandbox ? { sandbox } : {}),
             ...(workSubpath ? { workSubpath } : {}),
+            ...(hostWorkspaceRoot ? { hostWorkspaceRoot } : {}),
           });
           prompt.push({
             id: 'environment-context',

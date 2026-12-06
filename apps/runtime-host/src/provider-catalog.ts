@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { webSearchConfig } from './user-config.js';
 import type { WebSearchConfig } from './user-config.js';
@@ -190,6 +191,64 @@ export interface ProviderCatalog {
   readonly teamPresets?: Readonly<Record<string, z.output<typeof teamPresetSchema>>>;
   readonly counter?: z.output<typeof catalogSchema>['counter'];
 }
+
+export function environmentProvider(
+  catalog: ProviderCatalog | undefined,
+  env: NodeJS.ProcessEnv,
+): ProviderProfileConfig | undefined {
+  const {
+    SATURN_PROVIDER_BASE_URL: baseURL,
+    SATURN_PROVIDER_PROTOCOL: protocol,
+    SATURN_PROVIDER_MODEL: model,
+    SATURN_PROVIDER_CREDENTIAL_REF: credentialRef,
+    SATURN_PROVIDER_PROFILE: profileName,
+  } = env;
+  if (baseURL === undefined && protocol === undefined && model === undefined && credentialRef === undefined)
+    return undefined;
+
+  const selection = profileName ?? catalog?.defaultProfile;
+  const base = catalog?.profiles.find(({ name }) => name === selection);
+  const modelId = providerModelIdSchema.safeParse(model ?? base?.modelId);
+  const route = provider.safeParse({
+    base_url: baseURL ?? base?.baseURL,
+    protocol: protocol ?? (base ? (base.protocol ?? 'openai-responses') : undefined),
+    models: [model ?? base?.modelId],
+    credential_ref:
+      credentialRef ??
+      (env.SATURN_PROVIDER_API_KEY === undefined ? base?.credentialRef : undefined) ??
+      'env:SATURN_PROVIDER_API_KEY',
+  });
+  if (
+    !modelId.success ||
+    !route.success ||
+    !route.data.protocol ||
+    (profileName !== undefined && !base && catalog?.profiles.length)
+  )
+    throw invalid(
+      'Invalid environment Provider settings. Check SATURN_PROVIDER_BASE_URL, SATURN_PROVIDER_PROTOCOL, SATURN_PROVIDER_MODEL, SATURN_PROVIDER_CREDENTIAL_REF and SATURN_PROVIDER_PROFILE',
+    );
+
+  const revision = createHash('sha256')
+    .update(
+      JSON.stringify([route.data.base_url, route.data.protocol, route.data.credential_ref, modelId.data]),
+    )
+    .digest('hex');
+  const providerId = 'saturn-environment';
+  const name = `environment@${revision.slice(0, 12)}`;
+  const generated = expandProfile(providerId, modelId.data, { ...route.data, revision }, name);
+  const keepModelDefaults =
+    base?.modelId === modelId.data && (base.protocol ?? 'openai-responses') === route.data.protocol;
+  if (catalog?.profiles.some((profile) => profile.name === name || profile.providerId === providerId))
+    throw invalid('Environment Provider conflicts with a configured profile');
+  return {
+    ...generated,
+    ...(keepModelDefaults && base.capabilities ? { capabilities: base.capabilities } : {}),
+    ...(keepModelDefaults && base.defaultReasoningEffort
+      ? { defaultReasoningEffort: base.defaultReasoningEffort }
+      : {}),
+  };
+}
+
 export function parseProviderCatalog(value: unknown): ProviderCatalog {
   const parsed = catalogSchema.safeParse(value);
   if (!parsed.success) throw invalid();
@@ -288,8 +347,8 @@ function expandProfile(
   providerId: string,
   modelId: string,
   value: z.output<typeof provider>,
+  name = `${providerId}/${modelId}`,
 ): ProviderProfileConfig {
-  const name = `${providerId}/${modelId}`;
   if (name.length > 200) throw invalid();
   const model = lookupModelMetadata(modelId);
   const legacy = value.model_overrides;

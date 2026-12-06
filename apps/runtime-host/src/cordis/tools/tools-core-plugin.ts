@@ -1,5 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { configForDerivedAgent, isAsyncCoordinatorConfig, RuntimeError } from '@saturn-universe/core';
+import {
+  compactToolSetVersion,
+  configForDerivedAgent,
+  isAsyncCoordinatorConfig,
+  isCompactToolSet,
+  RuntimeError,
+} from '@saturn-universe/core';
 import type {
   AgentSessionId,
   ModelCapabilities,
@@ -142,6 +148,43 @@ const managedProcessTools = new Set(['start_process', 'read_process', 'write_pro
 export const synchronousProcessTools = new Set(['run_process', 'run_readonly_command']);
 export const plannerWorkspaceTools = ['list_dir', 'read_file', 'search_files', 'run_readonly_command'];
 const optInWorkspaceTools = new Set(['search_files', 'run_process', 'start_process']);
+const compactBuiltinCandidates = new Set([
+  'read_file',
+  'glob',
+  'grep',
+  'edit_file',
+  'write_file',
+  'apply_patch',
+  'shell',
+  'view_image',
+  'read_process',
+  'write_process',
+  'stop_process',
+  'read_tool_result',
+  'tool_search',
+  'counter',
+  spawnTeamToolName,
+  teamNotifyParentToolName,
+  skillToolName,
+  ...sandboxTargetToolNames,
+  ...webToolNames,
+]);
+
+function compactRoleTool(name: string, config: RunConfig, role: ContributionTarget['role']): boolean {
+  const mode = config.contextExtensions?.mode;
+  const allowed = mode?.allowedTools;
+  const patch =
+    mode?.editStrategy === 'patch' ||
+    (mode?.editStrategy === undefined &&
+      allowed?.includes('apply_patch') &&
+      !allowed.includes('edit_file') &&
+      !allowed.includes('write_file'));
+  if (name === 'apply_patch') return Boolean(patch);
+  if (name === 'edit_file' || name === 'write_file') return !patch;
+  if (name === teamNotifyParentToolName)
+    return role === 'worker' && (isAsyncCoordinatorConfig(config) || !!allowed?.includes(name));
+  return true;
+}
 
 // Shared registration blocks preserve the model-visible order of every historical tool set.
 export const sharedToolPriority = {
@@ -178,17 +221,22 @@ function createToolsService(
         workspaceToolSetVersion,
       ]
     : [];
-  const supportedVersions = ['1', '4', ...workspaceVersions, 'planner', dataReviewToolSet];
-  let streamlinedMcpVersion: string | undefined;
-  const registry = new Registry(
+  const supportedVersions = [
     '1',
-    supportedVersions,
-    hash,
-    (version, { name, source }) =>
-      source.kind !== 'builtin' ||
-      (version !== workspaceToolSetVersion && version !== streamlinedMcpVersion) ||
-      !optInWorkspaceTools.has(name),
-  );
+    '4',
+    ...workspaceVersions,
+    compactToolSetVersion,
+    'planner',
+    dataReviewToolSet,
+  ];
+  let streamlinedMcpVersion: string | undefined;
+  const registry = new Registry('1', supportedVersions, hash, (version, { name, source }) => {
+    if (source.kind !== 'builtin') return true;
+    if (isCompactToolSet(version)) return compactBuiltinCandidates.has(name) || isTeamMemberControlTool(name);
+    if (version === workspaceToolSetVersion || version === streamlinedMcpVersion)
+      return !optInWorkspaceTools.has(name);
+    return true;
+  });
   const registerRaw = registry.register.bind(registry);
   const scoped = new ScopedLayers<{
     name: string;
@@ -284,6 +332,7 @@ function createToolsService(
   let mcpServers: McpDiscovery[] = [];
   let mcpVersions: string[] = [];
   let currentMcpVersion: string | undefined;
+  let compactMcpVersion: string | undefined;
   let phaseTwoMcpVersion: string | undefined;
   const workspaceNames = new Set<string>();
   const workspaceReady = readiness<void>();
@@ -346,6 +395,9 @@ function createToolsService(
           );
       }
       currentMcpVersion = streamlinedMcpVersion ?? phaseTwoMcpVersion;
+      if (hasActiveMcp)
+        compactMcpVersion = 'mcp-compact-' + hash({ servers: activeMcpServers, definitions: remote });
+      const compactVersions = [compactToolSetVersion, ...(compactMcpVersion ? [compactMcpVersion] : [])];
       const legacyMcpVersions = [
         ...new Set([legacyVersion, legacyReaderVersion].filter((value): value is string => Boolean(value))),
       ];
@@ -355,6 +407,7 @@ function createToolsService(
           ...[modernMcpVersion, phaseOneMcpVersion, phaseTwoMcpVersion, currentMcpVersion].filter(
             (value): value is string => value !== undefined,
           ),
+          ...(compactMcpVersion ? [compactMcpVersion] : []),
         ]),
       ];
       supportedVersions.push(...mcpVersions);
@@ -386,6 +439,7 @@ function createToolsService(
         streamlinedVersions.includes(version) && streamlinedByName.has(name);
       const defaultVersions = [
         '4',
+        compactToolSetVersion,
         ...(config.workspaceTools
           ? [
               previousWorkspaceToolSetVersion,
@@ -398,8 +452,9 @@ function createToolsService(
       ];
       return {
         mcpVersions,
+        compactVersions,
         legacyProcessVersions,
-        patchVersions,
+        patchVersions: [...patchVersions, ...compactVersions],
         patchEditVersions,
         expandedProcessVersions: [patchWorkspaceToolSetVersion],
         phaseOneVersions: (name: string) =>
@@ -408,21 +463,27 @@ function createToolsService(
               !replacedInStreamlined(name, version) &&
               (!phaseTwoVersions.includes(version) || !phaseTwoByName.has(name)),
           ),
-        phaseTwoVersions: (name: string) =>
-          phaseTwoVersions.filter(
+        phaseTwoVersions: (name: string) => [
+          ...phaseTwoVersions.filter(
             (version) =>
               !replacedInStreamlined(name, version) &&
               (name !== 'read_process' ||
                 config.processManager !== false ||
                 !streamlinedVersions.includes(version)),
           ),
-        streamlinedVersions,
+          ...(['edit_file', 'glob'].includes(name) ? compactVersions : []),
+        ],
+        streamlinedVersions: (name: string) => [
+          ...streamlinedVersions,
+          ...(name === 'start_process' ? [] : compactVersions),
+        ],
         defaultVersions,
         spawnTeamV2Versions: defaultVersions.filter(
           (version) =>
             version === '4' ||
             version === phaseTwoToolSetVersion ||
             version === workspaceToolSetVersion ||
+            isCompactToolSet(version) ||
             version === phaseTwoMcpVersion ||
             version === currentMcpVersion,
         ),
@@ -442,13 +503,15 @@ function createToolsService(
             ...(phaseOneMcpVersion ? [phaseOneMcpVersion] : []),
             ...(phaseTwoMcpVersion ? [phaseTwoMcpVersion] : []),
             ...(currentMcpVersion ? [currentMcpVersion] : []),
+            ...compactVersions,
           ]),
         ],
-        workspaceVersions: (name: string) =>
-          supportedVersions.filter(
+        workspaceVersions: (name: string) => [
+          ...supportedVersions.filter(
             (version) =>
               version !== '1' &&
               version !== dataReviewToolSet &&
+              !isCompactToolSet(version) &&
               !replacedInStreamlined(name, version) &&
               (!patchVersions.includes(version) || name !== 'edit_file') &&
               (!synchronousProcessTools.has(name) || !legacyProcessVersions.includes(version)) &&
@@ -466,6 +529,10 @@ function createToolsService(
               (version !== '2' || name !== 'list_dir') &&
               (version !== 'planner' || plannerWorkspaceTools.includes(name)),
           ),
+          ...(['list_dir', 'search_files', 'run_process', 'write_process', 'stop_process'].includes(name)
+            ? compactVersions
+            : []),
+        ],
       };
     },
   );
@@ -520,6 +587,7 @@ function createToolsService(
         return { decision: 'allow' };
       if (definition.name === skillToolName) return { decision: 'allow' };
       if (definition.name === askOperatorToolName) return { decision: 'allow' };
+      if (definition.name === 'tool_search' && definition.effects === 'read') return { decision: 'allow' };
       if (webToolNames.has(definition.name)) return { decision: 'allow' };
       if (definition.name === agentDefinitions.reader?.name) return { decision: 'allow' };
       if (sandboxTargetToolNames.has(definition.name)) {
@@ -601,10 +669,12 @@ function createToolsService(
     const operatorToolSets = [
       '4',
       'planner',
+      compactToolSetVersion,
       phaseTwoToolSetVersion,
       workspaceToolSetVersion,
       phaseTwoMcpVersion,
       currentMcpVersion,
+      compactMcpVersion,
     ];
     if (
       admission &&
@@ -622,6 +692,7 @@ function createToolsService(
       admission &&
       (!legacyTeamTools || runConfig.teamDefaultConcurrency !== undefined) &&
       (runConfig.toolSetVersion === '4' ||
+        isCompactToolSet(runConfig.toolSetVersion) ||
         mcp ||
         [
           previousWorkspaceToolSetVersion,
@@ -661,7 +732,8 @@ function createToolsService(
     const definitions = rawDefinitions.filter(
       ({ name }) =>
         (allowMemberControl || !isTeamMemberControlTool(name)) &&
-        (target.role !== 'worker' || config.workerAllowTargetServices || !sandboxTargetToolNames.has(name)),
+        (target.role !== 'worker' || config.workerAllowTargetServices || !sandboxTargetToolNames.has(name)) &&
+        (!isCompactToolSet(runConfig.toolSetVersion) || compactRoleTool(name, filtered, target.role)),
     );
     const allowed = filtered.contextExtensions?.mode?.allowedTools;
     const denied = filtered.contextExtensions?.mode?.deniedTools;
@@ -686,6 +758,7 @@ function createToolsService(
       runConfig.toolSetVersion === 'planner' ||
       runConfig.toolSetVersion === dataReviewToolSet ||
       runConfig.search?.mode === 'selective' ||
+      isCompactToolSet(runConfig.toolSetVersion) ||
       mcp ||
       definitions.some(({ source }) => source.kind !== 'builtin');
     return {
@@ -750,12 +823,12 @@ function createToolsService(
       return toolSets;
     },
     defaultVersion(capabilities: ModelCapabilities) {
-      return capabilities.tools
-        ? (currentMcpVersion ?? (config.workspaceTools ? workspaceToolSetVersion : '4'))
-        : '1';
+      return capabilities.tools ? (compactMcpVersion ?? compactToolSetVersion) : '1';
     },
     isStreamlinedVersion(version: string) {
-      return version === workspaceToolSetVersion || version === streamlinedMcpVersion;
+      return (
+        isCompactToolSet(version) || version === workspaceToolSetVersion || version === streamlinedMcpVersion
+      );
     },
     plannerVersion(capabilities: ModelCapabilities) {
       return capabilities.tools ? 'planner' : '1';
@@ -791,7 +864,8 @@ function createToolsService(
             !isTeamMemberControlTool(name) &&
             (allowSpawnTeam || name !== spawnTeamToolName) &&
             (allowNotifyParent || name !== teamNotifyParentToolName) &&
-            (allowTargetServices || !sandboxTargetToolNames.has(name)),
+            (allowTargetServices || !sandboxTargetToolNames.has(name)) &&
+            (!isCompactToolSet(runConfig.toolSetVersion) || compactRoleTool(name, filtered, 'worker')),
         )
         .map((definition) => teamVariant(definition, runConfig.toolSetVersion));
       const parentBindings = new Map(pluginBindings?.tools.map((binding) => [binding.name, binding]));
