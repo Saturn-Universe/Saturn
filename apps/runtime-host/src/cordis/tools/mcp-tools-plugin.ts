@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
+import { isCompactToolSet } from '@saturn-universe/core';
 import type { ArtifactStore } from '@saturn-universe/core';
 import { expandMcpServerConfig } from '@saturn-universe/protocol';
 import type { NormalizedMcpServerConfig } from '@saturn-universe/protocol';
@@ -6,6 +7,7 @@ import { McpError, openMcpServer } from '@saturn-universe/tools';
 import type { McpServerConfig } from '@saturn-universe/tools';
 import type { McpDiscovery, McpServer, ToolConfiguration } from './tools-core-plugin.js';
 import { sharedToolPriority } from './tools-core-plugin.js';
+import { createMcpSearchTool } from './tool-exposure.js';
 
 type OpenMcpConnection = Awaited<ReturnType<typeof openMcpServer>>;
 type McpProbeResult = McpDiscovery & { readonly connection?: OpenMcpConnection };
@@ -144,6 +146,23 @@ export function createMcpToolsPlugin(
             order: { tier: 'shared', priority: sharedToolPriority.mcp },
           }),
         );
+      const storage = ctx.get('saturnStorage') as Context['saturnStorage'] | undefined;
+      if (remote.length && storage) {
+        const search = createMcpSearchTool(async ({ runId, agentSessionId }) => {
+          const { config } = await storage.store.environmentReader.load(runId, agentSessionId);
+          return (await tools.registry.snapshot(config)).definitions;
+        });
+        ctx.effect(() =>
+          tools.registry.register(
+            search.definition,
+            search.handler,
+            sets.mcpVersions.filter(isCompactToolSet),
+            {
+              order: { tier: 'shared', priority: sharedToolPriority.mcp },
+            },
+          ),
+        );
+      }
     },
   };
 }

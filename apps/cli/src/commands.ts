@@ -6,6 +6,7 @@ import {
   MAX_RUN_PROGRESS_PAGE_SIZE,
   parseTeamConfig,
 } from '@saturn-universe/protocol';
+import type { PermissionMode } from '@saturn-universe/protocol';
 import { CliError } from './cli-diagnostics.js';
 import { compactionArguments, compactionOptions } from './compaction-command.js';
 import {
@@ -25,6 +26,7 @@ export const knownSubcommands = new Set([
   'init',
   'session',
   'submit',
+  'exec',
   'query',
   'refresh',
   'team',
@@ -52,6 +54,8 @@ function parseSubcommandArgs(args: string[]) {
       options: {
         json: { type: 'boolean' },
         'start-host': { type: 'boolean' },
+        'non-interactive': { type: 'boolean' },
+        'permission-mode': { type: 'string' },
         'allow-unsafe-sandbox-fallback': { type: 'boolean' },
         'command-id': { type: 'string' },
         text: { type: 'string' },
@@ -89,22 +93,26 @@ function parseSubcommandArgs(args: string[]) {
 export function argumentsFor(args: string[]) {
   const parsed = parseSubcommandArgs(args);
   const [name, runId, ...extra] = parsed.positionals;
+  const submitOptions = [
+    'text',
+    'session',
+    'title',
+    'profile',
+    'task-profile',
+    'mode',
+    'skill',
+    'team-file',
+    'team-preset',
+    'concurrency',
+    'max-members',
+    'permission-mode',
+    'non-interactive',
+  ];
   const allowed: Record<string, string[]> = {
     init: [],
     session: ['title'],
-    submit: [
-      'text',
-      'session',
-      'title',
-      'profile',
-      'task-profile',
-      'mode',
-      'skill',
-      'team-file',
-      'team-preset',
-      'concurrency',
-      'max-members',
-    ],
+    submit: submitOptions,
+    exec: [...submitOptions, 'poll-ms', 'timeout-ms'],
     query: ['timeline'],
     refresh: [],
     team: [],
@@ -134,7 +142,7 @@ export function argumentsFor(args: string[]) {
     !name ||
     !allowed[name] ||
     extra.length ||
-    (['init', 'session', 'submit', 'status', 'shutdown', 'help'].includes(name)
+    (['init', 'session', 'submit', 'exec', 'status', 'shutdown', 'help'].includes(name)
       ? runId !== undefined
       : !runId)
   )
@@ -146,13 +154,26 @@ export function argumentsFor(args: string[]) {
   for (const key of Object.keys(parsed.values))
     if (![...globalAllowed, ...allowed[name]!].includes(key)) throw new CliError('USAGE');
   const { skill: skillRefs, ...values } = parsed.values;
+  const permissionMode = values['permission-mode'];
+  if (
+    permissionMode !== undefined &&
+    permissionMode !== 'strict' &&
+    permissionMode !== 'default' &&
+    permissionMode !== 'full'
+  )
+    throw new CliError('USAGE');
   if (
     (values.mode !== undefined && !contextExtensionRefPattern.test(String(values.mode))) ||
     skillRefs?.some((ref) => !contextExtensionRefPattern.test(ref))
   )
     throw new CliError('USAGE');
-  if (name === 'submit') {
+  if (name === 'submit' || name === 'exec') {
     if (!values.text) throw new CliError('USAGE');
+    if (name === 'exec') {
+      if (values['poll-ms'] !== undefined) integer(values['poll-ms'], 250, 60000);
+      if (values['timeout-ms'] !== undefined && values['timeout-ms'] !== '0')
+        integer(values['timeout-ms'], 0, 2147483647);
+    }
     if (values.concurrency !== undefined) integer(values.concurrency, 1, 16);
     if (values['max-members'] !== undefined) integer(values['max-members'], 1, 15);
     if (
@@ -179,6 +200,7 @@ export function argumentsFor(args: string[]) {
     values,
     ...(name === 'compact' ? { compaction: compactionArguments(values) } : {}),
     skillRefs,
+    permissionMode: permissionMode as PermissionMode | undefined,
     commandId: String(values['command-id'] ?? randomUUID()),
   };
 }
@@ -226,6 +248,7 @@ export async function execute(
         options,
       );
     }
+    case 'exec':
     case 'submit': {
       const teamFile = values['team-file'];
       const team = typeof teamFile === 'string' ? await readTeamFile(teamFile) : undefined;
@@ -275,6 +298,8 @@ export async function execute(
             ...(args.skillRefs ? { skillRefs: args.skillRefs } : {}),
             ...(teamHint ? { teamHint } : {}),
             ...(values['team-preset'] ? { teamPreset: values['team-preset'] } : {}),
+            ...(args.permissionMode ? { permissionMode: args.permissionMode } : {}),
+            ...(name === 'exec' || values['non-interactive'] ? { nonInteractive: true } : {}),
           },
         },
         options,

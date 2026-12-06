@@ -94,6 +94,7 @@ const modeToolsSchema = z.strictObject({
   workspace_tools: z.boolean().optional(),
   process_manager: z.boolean().optional(),
   builtin_agent_tools: z.boolean().optional(),
+  edit_strategy: z.enum(['file', 'patch']).optional(),
   ...modeToolFilterShape,
   roles: z
     .strictObject({ main: modeRoleToolFilter.optional(), worker: modeRoleToolFilter.optional() })
@@ -281,11 +282,12 @@ export async function freezeContextExtensions(
 ): Promise<Pick<RunConfig, 'contextExtensions'>> {
   if (skillRefs.length > 16) throw invalid();
   const modeInstructions = mode.prompts?.instructions ?? '';
-  const { allowedTools, deniedTools, roles } = mode.tools ?? {};
+  const { allowedTools, deniedTools, editStrategy, roles } = mode.tools ?? {};
   const hasFrozenMode =
     Boolean(modeInstructions.trim()) ||
     allowedTools !== undefined ||
     deniedTools !== undefined ||
+    editStrategy !== undefined ||
     roles !== undefined;
   if (!hasFrozenMode && !skillRefs.length) return {};
   if (new Set(skillRefs.map((value) => value.split('@')[0])).size !== skillRefs.length) throw invalid();
@@ -319,6 +321,7 @@ export async function freezeContextExtensions(
               instructions: modeInstructions,
               ...(allowedTools !== undefined ? { allowedTools: [...allowedTools] } : {}),
               ...(deniedTools !== undefined ? { deniedTools: [...deniedTools] } : {}),
+              ...(editStrategy !== undefined ? { editStrategy } : {}),
               ...(roles !== undefined ? { toolRoles: structuredClone(roles) } : {}),
             },
           }

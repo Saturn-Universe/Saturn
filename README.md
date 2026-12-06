@@ -70,12 +70,14 @@ pnpm install --frozen-lockfile && pnpm build && pnpm link:cli
 
 </details>
 
+在 CI 或托管容器里，可由任务环境注入 `SATURN_PROVIDER_BASE_URL`、`SATURN_PROVIDER_PROTOCOL`、`SATURN_PROVIDER_MODEL` 和 `SATURN_PROVIDER_API_KEY`，再运行 `saturn exec --text "任务" --json`。如果密钥已通过其他环境变量注入，可将 `SATURN_PROVIDER_CREDENTIAL_REF` 指向 `env:变量名`。`exec` 会持续输出进度，并在 Run 结束后回收它自行启动的 Host。
+
 ## 核心特色
 
 | 维度 | 核心能力 |
 | --- | --- |
 | **一切皆 Mode** | 把提示词、专用工具、容器镜像、Worker 独立模型与预算、完成守卫（Completion Guards）和实时 Web 看板打包成 **Mode Bundle v1**，隔离作用域按需热切换。 |
-| **多智能体与实时可控** | 主控拆解任务并调度多子代理并行；支持多模态读图（`view_image` / MCP 图像）、秒级快照 `/resume`、运行中直接回车 `/steer` 纠偏、`/btw` 零污染旁白与可跨重启恢复的 `ask_operator` 人机协同。 |
+| **多智能体与实时可控** | 主控可调度多个子代理并行，支持多模态读图（`view_image` / MCP 图像）、快照 `/resume`、实时 `/steer` 和 `/btw`。使用 `default` 权限的交互式 Run 可通过 `ask_operator` 等待人工回复，重启后可继续。 |
 | **多角色远程团队协作** | `saturn serve` 发布团队网关，`observer / collaborator / lead` 三级 RBAC 权限、会话/子代理作用域白名单、Run 级看板操作授权（`board.action`）与 OS 双账户隔离。 |
 | **零凭据容器沙箱** | Docker / gVisor / Sysbox 与 `per_run_and_worker` 独立容器，支持单 GPU 透传；`strict_proxy` 强制白名单出站，API Key 永不进容器，默认 `fail_closed`。 |
 

@@ -111,7 +111,8 @@ workspace_tools = true
 process_manager = true
 builtin_agent_tools = true
 permission_mode = "default"       # "strict" | "default" | "full"
-# allowed_tools = ["read_file", "list_dir", "glob", "grep", "todo_write"]
+# edit_strategy = "patch"           # "file" (default) | "patch"
+# allowed_tools = ["read_file", "glob", "grep", "todo_write"]
 # denied_tools = ["write_file", "edit_file", "apply_patch"]
 
 [modes."code-audit@1".tools.roles.main]
@@ -161,6 +162,10 @@ disk_soft_limit_mb = 2048
 mode = "ttl"                      # "always" | "on_success" | "ttl"
 ttl_hours = 24
 ```
+
+### Worker directories on the Host backend
+
+Use `backend = "host"` with `scope = "per_run_and_worker"` to give Workers separate working directories without a container daemon. The main agent continues working in the project directory. A Worker with `workSubpath` uses the matching Session assets directory when present, then the matching project directory. A Helper with no assignment inherits its parent Worker's directory. Saturn's file tools and command working directories follow that assignment. Shell commands execute with the Host account's OS permissions.
 
 ### Container proxies and CA mounts
 
@@ -293,6 +298,10 @@ Saturn freezes each worker's route, Provider binding, and limits at admission. I
 
 When async coordination uses a per-run-and-worker container sandbox, the coordinator snapshots the session’s assets directory. Each depth-one worker supplies its own `workSubpath`, which a depth-two worker can inherit.
 
+New Runs with workspace tools use `read_file` for files and immediate directory listings, `glob` for paths, `grep` for text, `edit_file` for changes to existing files, `write_file` to create files, and `shell` to run commands. Set `edit_strategy = "patch"` under the Mode's `tools` table to expose `apply_patch` in place of `edit_file` and `write_file`. If the Mode has an `allowed_tools` list, include `apply_patch` there as well. Set role-specific `allowed_tools` to narrow the list further, such as `read_file`, `glob`, and `grep` for a read-only Worker.
+
+For an existing Mode that still needs the previous tool schemas, set `tool_set_version = "9"` under `[run_defaults]` while updating its instructions and tool lists. Saved Runs already carry their frozen tool bindings.
+
 ### Important Invariants
 
 - **Do not duplicate top-level & nested prompt/tool keys**: `instructions`, `allowed_tools`, and `denied_tools` can be specified either directly under `[modes."..."]` or under `[modes."...".prompts]` / `[modes."...".tools]`, not both simultaneously.
@@ -383,7 +392,7 @@ Records include the caller, tool name, structured arguments, final outcome, and 
 
 ### Operator requests
 
-`ask_operator` pauses the caller's Turn and releases its Worker slot. Use `kind: 'text'` for clarification, `kind: 'choice'` with `{ id, label }` options for a selection, and `kind: 'external'` for an action the operator performs outside Saturn. Each request has a prompt and an expiry. The Host restores pending requests on restart and continues the same Turn after a response.
+`ask_operator` is available in interactive Runs with `permission_mode = "default"`. The tool pauses the caller's Turn and releases its Worker slot. Use `kind: 'text'` for clarification, `kind: 'choice'` with `{ id, label }` options for a selection, and `kind: 'external'` for an action the operator performs outside Saturn. Each request has a prompt and an expiry. The Host restores pending requests on restart and continues the same Turn after a response.
 
 The local TUI and remote Leads can use `/respond <request-id> text <answer>`, `/respond <request-id> choice <option-id>`, `/respond <request-id> done`, or `/respond <request-id> cancel`. Remote clients can send `operator.respond` with `runId`, `requestId`, and a structured response. For external requests, send `{ kind: 'external_complete' }` after finishing the action.
 

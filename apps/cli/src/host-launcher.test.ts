@@ -133,11 +133,7 @@ describe('Host restart and shutdown', () => {
     await writeFile(script, 'console.log(JSON.stringify({ ready: true })); setInterval(() => {}, 1000);');
     vi.stubEnv('SATURN_HOST_ENTRY', script);
     const request = vi.mocked(client.request);
-    request.mockImplementation(async (_root, command) => {
-      if ((command as { type: string }).type === 'host.status' && request.mock.calls.length > 1)
-        return { requestId: 'fallback-status', ok: true, result: hostStatusFixture({}) };
-      throw new CliError('HOST_UNAVAILABLE');
-    });
+    request.mockRejectedValue(new CliError('HOST_UNAVAILABLE'));
     try {
       await expect(
         ensureHost(root).then(async (host) => {
@@ -145,10 +141,7 @@ describe('Host restart and shutdown', () => {
           return host;
         }),
       ).rejects.toMatchObject({ code: 'INVALID_REPLY' });
-      expect(request.mock.calls.map(([, command]) => command)).toEqual([
-        { type: 'host.status' },
-        { type: 'host.shutdown' },
-      ]);
+      expect(request.mock.calls.map(([, command]) => command)).toEqual([{ type: 'host.status' }]);
     } finally {
       request.mockReset();
       vi.unstubAllEnvs();
