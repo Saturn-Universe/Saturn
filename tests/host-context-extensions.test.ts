@@ -117,7 +117,11 @@ it('transports versioned selectors separately from Host-owned snapshots', () => 
   ]);
   expect(parsed.skillRefs).toEqual(['qa@1', 'docs@3']);
   expect(parsed.values.mode).toBe('review@2');
-  expect(() => argumentsFor(['submit', '--text', 'Review.', '--mode', 'unversioned'])).toThrow();
+  for (const name of ['submit', 'exec']) {
+    expect(argumentsFor([name, '--text', 'Review.', '--mode', 'default']).values.mode).toBe('default');
+    expect(() => argumentsFor([name, '--text', 'Review.', '--mode', 'bad/mode'])).toThrow();
+    expect(() => argumentsFor([name, '--text', 'Review.', '--skill', 'unversioned'])).toThrow();
+  }
   const input = { workspaceId: 'ws', sessionId: 'session', content: [{ type: 'text', text: 'Review.' }] };
   const decode = (extra: object) =>
     decodeCommand(

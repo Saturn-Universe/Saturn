@@ -6,6 +6,7 @@ import { mkdir } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { encodeReply, resolveHostEndpoint } from '@saturn-universe/protocol';
 import { attach } from '../apps/cli/src/attach.js';
+import { CliError } from '../apps/cli/src/cli-diagnostics.js';
 import { request } from '../apps/cli/src/client.js';
 import { argumentsFor, execute } from '../apps/cli/src/commands.js';
 import { createReplRunObserver } from '../apps/cli/src/repl-run-observer.js';
@@ -592,7 +593,41 @@ it('recovers a second REPL outage after an unchanged progress page', async () =>
   }
 });
 
-it('only attempts one local Host recovery until progress is readable', async () => {
+it('keeps its cursor through a timed-out recovery and a second outage before progress is readable', async () => {
+  const cursors: string[] = [];
+  const host = await serve((request, socket) => {
+    cursors.push(request.command.after);
+    if (cursors.length === 1) return void socket.end(page(request.requestId, '7'));
+    if (cursors.length === 5) return void socket.end(page(request.requestId, '8', 'completed'));
+    socket.end(
+      encodeReply({
+        requestId: request.requestId,
+        ok: false,
+        error: { code: 'HOST_UNAVAILABLE', message: 'Host waking', retryable: true },
+      }),
+    );
+  });
+  const recoverLocalHost = vi.fn(async () => {}).mockRejectedValueOnce(new CliError('HOST_TIMEOUT'));
+  try {
+    await expect(
+      attach(
+        root,
+        {
+          ...argumentsFor(['attach', 'run', '--reconnect', '--poll-ms', '1']),
+          recoverLocalHost,
+        },
+        () => {},
+        new AbortController().signal,
+      ),
+    ).resolves.toEqual({ cursor: '8', status: 'completed' });
+    expect(cursors).toEqual(['0', '7', '7', '7', '7']);
+    expect(recoverLocalHost).toHaveBeenCalledTimes(3);
+  } finally {
+    await host.close();
+  }
+});
+
+it('only attempts one storage restart until progress is readable', async () => {
   const host = await serve((request, socket) => {
     socket.end(
       encodeReply({

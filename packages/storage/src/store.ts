@@ -171,13 +171,21 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
   let stallTimer: ReturnType<typeof setTimeout> | undefined;
   const stallTimeoutMs = options.stallTimeoutMs;
   function watchProgress() {
-    clearTimeout(stallTimer);
+    clearInterval(stallTimer);
     stallTimer = undefined;
     if (stallTimeoutMs === undefined || !pending.size) return;
-    stallTimer = setTimeout(() => {
+    const interval = Math.max(1, Math.min(1000, Math.ceil(stallTimeoutMs / 2)));
+    let lastCheck = Date.now();
+    let deadline = lastCheck + stallTimeoutMs;
+    stallTimer = setInterval(() => {
+      const now = Date.now();
+      // If the Host itself was suspended, give the worker time to deliver queued replies on wake.
+      if (now < lastCheck || now - lastCheck > 2 * interval) deadline = now + stallTimeoutMs;
+      lastCheck = now;
+      if (now < deadline) return;
       fail('storage worker stopped responding');
       void worker.terminate().catch(() => undefined);
-    }, stallTimeoutMs).unref();
+    }, interval).unref();
   }
   worker.on('message', ({ id, value, error }: SqliteWorkerReply) => {
     const request = pending.get(id);

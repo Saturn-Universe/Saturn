@@ -19,7 +19,7 @@ max_model_attempts = 0             # 0 = unlimited
 max_tool_calls = 0                 # 0 = unlimited
 max_steps = 0                      # 0 = unlimited
 max_total_tokens = 0               # 0 = unlimited
-subagent_max_model_attempts = 25
+# subagent_max_model_attempts = 100  # default@1 worker response rounds; 0 = unlimited
 subagent_wall_time_ms = 900000     # 15 minutes for worker/subagent runs
 model_timeout_ms = 120000
 

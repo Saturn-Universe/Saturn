@@ -170,6 +170,37 @@ describe('real worker SQLite commits', () => {
     }
   });
 
+  it('accepts a pending reply after the Host was suspended for longer than the stall timeout', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/storage-worker-wake-'));
+    const store = await openSqliteStore({
+      filename: path.join(root, 'runtime.sqlite'),
+      instanceId: 'owner',
+      stallTimeoutMs: 100,
+    });
+    const originalPost = Worker.prototype.postMessage;
+    let deliver!: () => void;
+    const post = vi.spyOn(Worker.prototype, 'postMessage').mockImplementationOnce(function (
+      this: Worker,
+      message,
+    ) {
+      deliver = () => originalPost.call(this, message);
+    });
+    vi.useFakeTimers();
+    try {
+      const head = store.head();
+      const result = expect(head).resolves.toBe('0');
+      vi.setSystemTime(Date.now() + 8 * 60 * 60 * 1000);
+      vi.advanceTimersByTime(100);
+      deliver();
+      await result;
+      expect(store.failure).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+      post.mockRestore();
+      await store.close();
+    }
+  });
+
   it('drains admitted writes during concurrent close with a full queue', async () => {
     const root = await mkdtemp(path.resolve('.tmp/storage-close-queue-'));
     const filename = path.join(root, 'runtime.sqlite');

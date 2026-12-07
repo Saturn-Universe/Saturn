@@ -35,7 +35,8 @@ export async function attach(
   let last = '';
   const recover = typeof root === 'string' ? args.recoverLocalHost : undefined;
   let connectionFailures = 0;
-  let attemptedRecovery = false;
+  let attemptedStorageRecovery = false;
+  let retryDelayMs = pollMs;
   while (!finished()) {
     const requestTimeout = Math.min(
       MAX_HOST_REQUEST_TIMEOUT_MS,
@@ -49,7 +50,8 @@ export async function attach(
       });
       if (finished()) break;
       connectionFailures = 0;
-      attemptedRecovery = false;
+      attemptedStorageRecovery = false;
+      retryDelayMs = pollMs;
       cursor = page.cursor;
       const marker = JSON.stringify([
         cursor,
@@ -81,7 +83,8 @@ export async function attach(
       if (finished()) break;
       const storageFailed = error instanceof CliError && error.code === 'STORAGE_UNAVAILABLE';
       if (!(args.values.reconnect && (reconnectable(error) || (recover && storageFailed)))) throw error;
-      nextPollMs = pollMs;
+      nextPollMs = retryDelayMs;
+      retryDelayMs = Math.max(pollMs, Math.min(5000, retryDelayMs * 2));
       if (last !== error.code)
         output({
           ok: false,
@@ -93,15 +96,18 @@ export async function attach(
       if (recover && (storageFailed || isHostConnectionError(error.code))) {
         connectionFailures++;
         if (storageFailed || error.code === 'HOST_UNAVAILABLE' || connectionFailures >= 3) {
-          // A restart or a healthy status probe alone does not mean progress is readable again.
-          if (attemptedRecovery) throw error;
-          attemptedRecovery = true;
+          if (storageFailed && attemptedStorageRecovery) throw error;
           connectionFailures = 0;
           try {
             await recover(error.code, observation);
+            if (storageFailed) attemptedStorageRecovery = true;
           } catch (recoveryError) {
             if (finished()) break;
-            throw recoveryError;
+            if (
+              !reconnectable(recoveryError) &&
+              !(recoveryError instanceof CliError && recoveryError.code === 'WORKSPACE_OWNED')
+            )
+              throw recoveryError;
           }
         }
       }
