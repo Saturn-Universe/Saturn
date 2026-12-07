@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   canonicalJson,
   COMPACTION_SUMMARY_MARKER,
+  contextCompactionThreshold,
   estimateResponsesInputTokens,
   groupSurfaceUnits,
   pruneToolOutcome,
@@ -295,6 +296,12 @@ describe('Module A: Two-stage auto-compaction', () => {
     expect(shouldTriggerCompaction(934465, 1_000_000)).toBe(true);
     expect(shouldTriggerCompaction(780_000, 1_000_000)).toBe(true);
     expect(shouldTriggerCompaction(700_000, 1_000_000)).toBe(false);
+    const inputBudget = 1_000_000 - 384_000 - 64;
+    expect(contextCompactionThreshold(1_000_000, inputBudget)).toBe(550_400);
+    expect(shouldTriggerCompaction(550_399, 1_000_000, { thresholdRatio: 0.72 }, inputBudget)).toBe(false);
+    expect(shouldTriggerCompaction(550_400, 1_000_000, { thresholdRatio: 0.72 }, inputBudget)).toBe(true);
+    expect(contextCompactionThreshold(1_000_000, inputBudget, { thresholdRatio: 0.45 })).toBe(450_000);
+    expect(contextCompactionThreshold(1_000_000, 30_000)).toBe(23_400);
   });
 
   it('Pre-flight window guard halves prefix on atomic unit boundaries (up to 3 times) without splitting tool pairs', () => {
@@ -1464,13 +1471,33 @@ describe('Module A: Two-stage auto-compaction', () => {
       label: 'a Run threshold of 0.95',
       compaction: { thresholdRatio: 0.95, headroomRatio: 0 },
       summaryTimeouts: [],
+      allowWarmup: true,
     },
     {
       label: 'automatic compaction disabled',
       compaction: { enabled: false, thresholdRatio: 0.7 },
       summaryTimeouts: [],
     },
-  ])('checks reported pressure against $label', async ({ compaction, summaryTimeouts: expectedTimeouts }) => {
+    {
+      label: 'a 1M window with a 384k output reserve and threshold of 0.72',
+      compaction: { thresholdRatio: 0.72, tailWindowRatio: 0 },
+      summaryTimeouts: [90_000],
+      largeWindow: true,
+    },
+    {
+      label: 'a continuation that exceeds its local input budget after a tool settles',
+      compaction: undefined,
+      summaryTimeouts: [90_000],
+      hardLocalOverflow: true,
+    },
+  ])('checks pressure against $label', async (sample) => {
+    const {
+      compaction,
+      summaryTimeouts: expectedTimeouts,
+      largeWindow,
+      hardLocalOverflow,
+      allowWarmup,
+    } = sample;
     const workspaceId = 'ws-s2-recheck' as WorkspaceId;
     const sessionId = 'sess-s2-recheck' as SessionId;
     const runId = 'run-s2-recheck' as RunId;
@@ -1629,6 +1656,9 @@ describe('Module A: Two-stage auto-compaction', () => {
     let mainCalls = 0;
     const summaryTimeouts: number[] = [];
     const seenDecisions: string[] = [];
+    const capabilities = largeWindow
+      ? { ...testCapabilities, contextWindow: 1_000_000, maxOutputTokens: 384_000 }
+      : testCapabilities;
 
     const generateOrExecute: ModelGateway['generate'] = async (req, opts): Promise<ModelResponse> => {
       // Distinguish compaction summary requests from main turn requests.
@@ -1660,6 +1690,10 @@ describe('Module A: Two-stage auto-compaction', () => {
       }
 
       mainCalls += 1;
+      expect(req.maxOutputTokens).toBe(capabilities.maxOutputTokens);
+      expect(req.budget.windowInputTokens).toBe(
+        capabilities.contextWindow - capabilities.maxOutputTokens - 64,
+      );
       seenDecisions.push(
         req.responses.decision.kind === 'reset'
           ? `reset:${req.responses.decision.reason}`
@@ -1707,9 +1741,11 @@ describe('Module A: Two-stage auto-compaction', () => {
           },
           turnDisposition: 'tool_calls',
           finishReason: 'tool_calls',
-          // On step 4, upstream reports 85% of 10,000 context window (8500 tokens),
-          // while local estimator undercounts at 65% (6500 tokens).
-          usage: { inputTokens: mainCalls === 4 ? 8500 : 3000, outputTokens: 100, accuracy: 'reported' },
+          usage: {
+            inputTokens: mainCalls === 4 ? (largeWindow ? 550_400 : 8500) : largeWindow ? 500_000 : 3000,
+            outputTokens: 100,
+            accuracy: 'reported',
+          },
         };
       }
 
@@ -1749,7 +1785,7 @@ describe('Module A: Two-stage auto-compaction', () => {
     };
 
     const gateway: ModelGateway = {
-      describe: async () => ({ binding: testBinding, capabilities: testCapabilities }),
+      describe: async () => ({ binding: testBinding, capabilities }),
       generate: generateOrExecute,
       execute: generateOrExecute,
       stream: async function* () {},
@@ -1758,10 +1794,14 @@ describe('Module A: Two-stage auto-compaction', () => {
     const historyBuilder = createHistoryBuilder({
       hash,
       counter: {
-        // Always locally underestimates at 65% (6500 tokens) before compaction, even after Stage 1 Pruner (0 chars pruned).
+        // Before compaction the local estimator undercounts the fourth response's reported input size.
         estimate: async ({ responses }) => {
           const hasSummary = JSON.stringify(responses.fullInput).includes(COMPACTION_SUMMARY_MARKER);
-          return { inputTokens: hasSummary ? 2500 : 6500, accuracy: 'conservative_estimate' };
+          const estimate = hardLocalOverflow && mainCalls === 4 ? 9000 : largeWindow ? 500_000 : 6500;
+          return {
+            inputTokens: hasSummary ? 2500 : estimate,
+            accuracy: 'conservative_estimate',
+          };
         },
       },
       codecs: { get: () => testCodec },
@@ -1837,7 +1877,9 @@ describe('Module A: Two-stage auto-compaction', () => {
       providers: createBuiltinProviders(testModelTools),
       hash,
     });
+    const update = vi.fn();
     const loop = createAgentLoop({
+      liveAgents: { update, clearAgent() {} },
       logger: { info: () => {}, error: () => {} },
       environment: { load: async () => ({ route: agScope, config: loopConfig }) } as never,
       state: stateReader as never,
@@ -1956,7 +1998,24 @@ describe('Module A: Two-stage auto-compaction', () => {
       new AbortController().signal,
     );
     expect(result.status === 'completed' ? 'completed' : result).toBe('completed');
-    expect(summaryTimeouts).toEqual(expectedTimeouts);
+
+    if (hardLocalOverflow)
+      expect(update).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          phase: 'compacting',
+          contextWindow: 10_000,
+          windowInputTokens: 8_912,
+          lastInputTokens: 9_000,
+        }),
+      );
+    if (allowWarmup) expect(summaryTimeouts.length).toBeLessThanOrEqual(1);
+    else expect(summaryTimeouts).toHaveLength(expectedTimeouts.length);
+    for (const [index, timeout] of summaryTimeouts.entries()) {
+      const budget = expectedTimeouts[index] ?? 90_000;
+      expect(timeout).toBeGreaterThan(budget - 1000);
+      expect(timeout).toBeLessThanOrEqual(budget);
+    }
     const compacted = expectedTimeouts.length > 0;
     expect(allEvents.some((event) => event.type === 'surface.compacted')).toBe(compacted);
     expect(seenDecisions.includes('reset:compacted')).toBe(compacted);
@@ -1967,7 +2026,7 @@ describe('Module A: Two-stage auto-compaction', () => {
   });
 
   it('recovers from upstream context_overflow mid-turn via auto-compaction without looping infinitely', async () => {
-    const runOverflowScenario = async (alwaysOverflowAfterStep3: boolean) => {
+    const runOverflowScenario = async (alwaysOverflowAfterStep3: boolean, pruneOldResults = false) => {
       const workspaceId = randomUUID() as WorkspaceId;
       const sessionId = randomUUID() as SessionId;
       const runId = randomUUID() as RunId;
@@ -1980,6 +2039,7 @@ describe('Module A: Two-stage auto-compaction', () => {
       const loopConfig: RunConfig = {
         ...testConfig,
         retry: { ...testConfig.retry, modelMaxAttemptsPerCall: 3 },
+        ...(pruneOldResults ? { compaction: { enabled: true, minPrefixChars: 100_000 } } : {}),
       };
 
       let position = 0n;
@@ -2259,7 +2319,10 @@ describe('Module A: Two-stage auto-compaction', () => {
         hash,
         counter: {
           estimate: async ({ responses }) => ({
-            inputTokens: Math.min(4000, Math.ceil(JSON.stringify(responses.fullInput).length / 4)),
+            inputTokens:
+              pruneOldResults && overflowThrown
+                ? 7500
+                : Math.min(4000, Math.ceil(JSON.stringify(responses.fullInput).length / 4)),
             accuracy: 'conservative_estimate',
           }),
         },
@@ -2402,7 +2465,12 @@ describe('Module A: Two-stage auto-compaction', () => {
                 effect: 'none' as const,
                 outcome: {
                   status: 'success' as const,
-                  content: [{ type: 'text' as const, text: 'M'.repeat(3500) }],
+                  content: [
+                    {
+                      type: 'text' as const,
+                      text: 'M'.repeat(pruneOldResults && mainCalls === 1 ? 16_000 : 3500),
+                    },
+                  ],
                 },
               };
               const msg: ToolMessage = {
@@ -2499,5 +2567,18 @@ describe('Module A: Two-stage auto-compaction', () => {
     expect(persistent.summaryCalls).toBeGreaterThanOrEqual(1);
     expect(persistent.summaryCalls).toBeLessThanOrEqual(2);
     expect(persistent.overflowThrown).toBeLessThanOrEqual(3);
+
+    // A durable prune changes the rejected input even when pressure still exceeds the target
+    // and no older prefix can be summarized. No settled call is executed a second time.
+    const pruned = await runOverflowScenario(false, true);
+    expect(pruned.result.status === 'completed' ? 'completed' : pruned.result).toBe('completed');
+    expect(pruned.overflowThrown).toBe(1);
+    expect(pruned.summaryCalls).toBe(0);
+    expect(pruned.allEvents.filter((event) => event.type === 'surface.tool_results_pruned')).toHaveLength(1);
+    expect(pruned.allEvents.filter((event) => event.type === 'tool.call.completed')).toHaveLength(4);
+    expect(pruned.recordedRequests[5]!.responses.fullInputDigest).not.toBe(
+      pruned.recordedRequests[4]!.responses.fullInputDigest,
+    );
+    expect(JSON.stringify(pruned.recordedRequests[5]!.responses.fullInput)).toContain('pruned ');
   });
 });

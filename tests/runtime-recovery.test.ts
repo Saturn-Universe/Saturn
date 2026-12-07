@@ -2,7 +2,12 @@ import path from 'node:path';
 import { expect, it, describe, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { stat, readFile } from 'node:fs/promises';
-import { eventPositionCodec, RuntimeError, slimModelRequest } from '@saturn-universe/core';
+import {
+  COMPACTION_SUMMARY_MARKER,
+  eventPositionCodec,
+  RuntimeError,
+  slimModelRequest,
+} from '@saturn-universe/core';
 import type { CommandId, SessionId, ToolBinding, ModelRequest, StepId } from '@saturn-universe/core';
 import { createRunLoop, createAgentLoop, recoverRuntime } from '@saturn-universe/runtime';
 import { createCounterTool, createToolExecutor, Registry } from '@saturn-universe/tools';
@@ -1019,6 +1024,99 @@ describe('Durable model and tool execution', () => {
       expect(attempts[1]!.request.context.selectedMessageIds).toHaveLength(1);
       expect(attempts[1]!.request.responses).not.toHaveProperty('fullInput');
       expect((await f.store.stateReader.run(second.runId)).status).toBe('completed');
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('does not retry a context overflow when the effective provider input cannot change', async () => {
+    const f = await runtimeHarness({
+      model: () => ({ status: 400, text: '{"error":{"code":"context_length_exceeded"}}' }),
+    });
+    try {
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      expect(f.fixture.requests).toHaveLength(1);
+      expect(await f.store.stateReader.turnResult(f.task.turnId)).toMatchObject({
+        status: 'failed',
+        error: { code: 'context_overflow', message: expect.stringContaining('no safe prefix') },
+      });
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('summarizes earlier constraints before trimming after a first-request provider overflow', async () => {
+    const constraint = 'NEVER overwrite manual workspace edits.';
+    const recentDetail = 'RECENT_RAW_RESPONSE';
+    const f = await runtimeHarness({
+      config: {
+        ...config,
+        retry: { ...config.retry, baseDelayMs: 1, maxDelayMs: 2 },
+        compaction: { minPrefixChars: 1, minRecentSteps: 2, tailWindowRatio: 0 },
+      },
+      tokenCounter: {
+        async estimate({ responses }) {
+          const wire = JSON.stringify(responses.fullInput);
+          const inputTokens =
+            wire.includes(COMPACTION_SUMMARY_MARKER) && wire.includes(recentDetail) ? 30_000 : 20;
+          return { inputTokens, accuracy: 'conservative_estimate' };
+        },
+      },
+      model: (body, index) => {
+        if (JSON.stringify(body).includes('You are compacting earlier conversation history'))
+          return { response: nativeResponse([textItem(`User constraint to retain: ${constraint}`)]) };
+        if (index === 3) return { status: 400, text: '{"error":{"code":"context_length_exceeded"}}' };
+        const text = [constraint, 'Earlier progress.', recentDetail][index] ?? 'Completed after compaction.';
+        return { response: nativeResponse([textItem(text)]) };
+      },
+    });
+    try {
+      const signal = new AbortController().signal;
+      await f.runtime.loop.drive(f.task.runId, signal);
+      for (let i = 0; i < 2; i++) {
+        const earlier = await f.submit();
+        await f.runtime.loop.drive(earlier.runId, signal);
+      }
+      const overflowed = await f.submit();
+      await f.runtime.loop.drive(overflowed.runId, signal);
+      expect((await f.store.stateReader.run(overflowed.runId)).status).toBe('completed');
+      const attempts = await f.store.stateReader.modelAttempts(overflowed.turnId);
+      expect(attempts.map(({ status }) => status)).toEqual(['failed', 'responded']);
+      expect(f.fixture.requests).toHaveLength(6);
+      expect(JSON.stringify(f.fixture.requests[4]!.body.input)).toContain(constraint);
+      const retried = JSON.stringify(f.fixture.requests[5]!.body.input);
+      expect(retried).toContain(COMPACTION_SUMMARY_MARKER);
+      expect(retried).toContain(constraint);
+      expect(retried).not.toContain(recentDetail);
+      expect(attempts[1]!.request.responses.fullInputDigest).not.toBe(
+        attempts[0]!.request.responses.fullInputDigest,
+      );
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('records a hard context limit with the usable input budget before invoking the provider', async () => {
+    const required = 2_000_000;
+    const f = await runtimeHarness({
+      tokenCounter: { estimate: async () => ({ inputTokens: required, accuracy: 'conservative_estimate' }) },
+    });
+    try {
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      expect(f.fixture.requests).toHaveLength(0);
+      const { capabilities } = await f.fixture.gateway.describe(config.model);
+      const failed = (await f.store.readForRuns([f.task.runId], [])).find(
+        (event) => event.type === 'run.failed',
+      );
+      expect(failed?.payload.error).toMatchObject({
+        code: 'CONTEXT_BUDGET_EXCEEDED',
+        budget: {
+          resource: 'context',
+          max: capabilities.contextWindow - 100 - 64,
+          required,
+        },
+      });
+      expect(failed?.payload.error).not.toHaveProperty('checkpoint');
     } finally {
       await f.close();
     }

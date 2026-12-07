@@ -1386,6 +1386,19 @@ it('fits Scheme B telemetry through each width tier and shows permission only in
   expect(withSidebar.lines.slice(0, -1).join('\n')).not.toContain('当前模型');
   const tiny = renderOrbitalFrame(view, 20, 14);
   expect(footer(tiny)).toBe('CTX 45% · 72 t/s');
+  const withInputBudget = renderOrbitalFrame(
+    model({
+      usage: {
+        contextWindow: 1_000_000,
+        windowInputTokens: 615_936,
+        lastInputTokens: 480_000,
+        lastOutputTokens: 12_000,
+      },
+    }),
+    120,
+    14,
+  );
+  expect(footer(withInputBudget)).toContain('78% 480k/616k');
   for (const line of tiny.lines) expect(stringDisplayWidth(line)).toBeLessThanOrEqual(20);
   const pending = renderOrbitalFrame(model({ modelId: 'saturn', contextWindow: 100_000 }), 80, 14);
   expect(footer(pending)).toContain('saturn');
@@ -2531,6 +2544,26 @@ it('displays Coordinator Idle status when main is waiting on active workers', ()
   );
   const zoomedBorder = zoomedWorkerFrame.lines.findIndex((l) => l.startsWith('╭─ Saturn'));
   expect(stripAnsi(zoomedWorkerFrame.lines[zoomedBorder - 1]!)).toContain('w1 · shell · step 4');
+});
+
+it('shows a Worker organizing context in its activity line and the team sidebar', () => {
+  const { lines } = renderOrbitalFrame(
+    model({
+      activeRun: true,
+      showSidebar: true,
+      teamMember: 'reviewer',
+      satellites: [
+        { id: 'main', role: 'main', status: 'waiting' },
+        { id: 'reviewer', role: 'worker', status: 'running' },
+      ],
+      liveAgents: { reviewer: { phase: 'compacting' } },
+    }),
+    120,
+    24,
+  );
+  const visible = lines.map(stripAnsi);
+  expect(visible.some((line) => /reviewer · 正在整理上下文/.test(line))).toBe(true);
+  expect(visible.some((line) => /reviewer\s+整理上下文/.test(line))).toBe(true);
 });
 
 it('renders partial live entries using the progress member key and available activity', () => {

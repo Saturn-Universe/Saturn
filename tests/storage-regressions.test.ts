@@ -638,6 +638,7 @@ it('selects the latest session usage by its full SQLite event position regardles
     const surface = await f.store.surfaceReader.read(f.route.agentSessionId);
     pair.request = {
       ...pair.request,
+      budget: { ...pair.request.budget, ...(ordinal === 2 ? { windowInputTokens: 615_936 } : {}) },
       context: { ...pair.request.context, surfaceSeq: surface.lastStreamSeq },
     };
     const requestedAt = Date.parse(time) + (ordinal - 1) * 5000;
@@ -664,6 +665,8 @@ it('selects the latest session usage by its full SQLite event position regardles
       event('step.completed', f.route, { stepId }),
     ]);
     positions.push(receipt.events.find(({ type }) => type === 'model.responded')!.position);
+    if (ordinal === 1)
+      expect((await f.store.sessionUsage(f.route.sessionId)).latest).not.toHaveProperty('windowInputTokens');
   }
   expect(BigInt(positions[0]!)).toBeLessThan(BigInt(positions[1]!));
   expect(Number(positions[0])).toBe(Number(positions[1]));
@@ -675,7 +678,7 @@ it('selects the latest session usage by its full SQLite event position regardles
     for (const direction of ['OFF', 'ON']) {
       db.pragma(`reverse_unordered_selects=${direction}`);
       expect(reader.sessionUsage(f.route.sessionId)).toMatchObject({
-        latest: { inputTokens: 20, outputTokens: 20, outputTokensPerSec: 5 },
+        latest: { inputTokens: 20, outputTokens: 20, outputTokensPerSec: 5, windowInputTokens: 615_936 },
         total: { inputTokens: 40, outputTokens: 30, requests: 2 },
         avgOutputTokensPerSec: 6,
       });

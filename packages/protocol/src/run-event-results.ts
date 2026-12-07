@@ -33,6 +33,7 @@ const id = z.string().min(1);
 const count = z.number().int().nonnegative();
 const metrics = {
   contextWindow: count,
+  windowInputTokens: count,
   lastInputTokens: count,
   lastOutputTokens: count,
   lastCachedInputTokens: count,

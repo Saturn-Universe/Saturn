@@ -3,7 +3,7 @@ import { expect, it, vi } from 'vitest';
 import { encodeReply, maxFrameBytes } from '@saturn-universe/protocol';
 import type { ProtocolReply } from '@saturn-universe/protocol';
 import { request } from './client.js';
-import { CliError } from './cli-diagnostics.js';
+import { CliError, formatCommandDiagnostic } from './cli-diagnostics.js';
 
 vi.mock('node:net', async (original) => ({
   ...(await original<typeof import('node:net')>()),
@@ -124,6 +124,46 @@ const workspaceQueries: Extract<ProtocolReply, { ok: true }>['result'][] = [
   [{ id: '' }],
   [{ id: 7 }],
 ];
+
+it.each([true, false])(
+  'shows only a recognized compaction failure after a long request (%s)',
+  async (safe) => {
+    vi.useFakeTimers();
+    const { socket, received, requestId, close } = openRequest({ type: 'surface.compact', runId: 'run-1' });
+    try {
+      await vi.advanceTimersByTimeAsync(60_000);
+      const diagnosticId = '12345678-1234-1234-1234-123456789abc';
+      const reason = safe ? 'incomplete_summary' : 'incomplete_summary; private/provider detail';
+      socket.emit(
+        'data',
+        encodeReply({
+          requestId,
+          ok: false,
+          error: {
+            code: 'COMPACTION_FAILED',
+            retryable: false,
+            message: `Automatic compaction skipped: ${reason} [diagnosticId: ${diagnosticId}]`,
+          },
+        }),
+      );
+      const reply = await received;
+      if (reply.ok) throw new Error('expected an IPC error');
+      const rendered = formatCommandDiagnostic(reply.error);
+      expect(rendered).toContain(diagnosticId);
+      if (safe) {
+        expect(reply.error.commandDetail).toEqual({ kind: 'compaction_failed', reason });
+        expect(rendered).toContain('incomplete_summary');
+        expect(rendered).toContain('saturn compact RUN_ID --summary');
+      } else {
+        expect(reply.error.commandDetail).toBeUndefined();
+        expect(rendered).not.toContain('private/provider detail');
+      }
+    } finally {
+      close();
+      vi.useRealTimers();
+    }
+  },
+);
 
 it.each(workspaceQueries)('rejects a malformed workspace list %#', async (result) => {
   const { socket, received, requestId, close } = openRequest({ type: 'workspace.query' });
