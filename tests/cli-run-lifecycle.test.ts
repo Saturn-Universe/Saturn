@@ -1,3 +1,4 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { expect, it } from 'vitest';
 import { mkdir, mkdtemp, writeFile, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -160,7 +161,7 @@ it('submits from an empty workspace, retries without extra session/model/effect,
     await f.cli(['shutdown']);
     await f.host.exited;
     const store = await openSqliteStore({
-      filename: path.join(f.root, '.saturn/runtime.sqlite'),
+      filename: path.join(workspaceDataDir(f.root), 'runtime.sqlite'),
       instanceId: randomUUID(),
     });
     try {

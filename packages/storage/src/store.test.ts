@@ -23,9 +23,15 @@ import type {
   EventId,
   EventPosition,
 } from '@saturn-universe/core';
-import { openSqliteStore, restoreSqliteBackup } from '../dist/index.js';
+import {
+  compactSqliteHistory,
+  exportSqliteHistory,
+  openSqliteStore,
+  restoreSqliteBackup,
+} from '../dist/index.js';
 import { writeFixtureBackupManifest } from '../test/backup-fixtures.js';
 import { Sqlite } from './driver.js';
+import { openHistoryReader } from './archive-database.js';
 import { readWorkspaceSessionPreview } from './session-preview.js';
 import { storeEventPayload } from './event-payload.js';
 import { decompressStoredJson, packStoredJson } from './stored-json.js';
@@ -73,6 +79,8 @@ describe('real worker SQLite commits', () => {
     }
     const db = new Sqlite(filename);
     try {
+      db.exec('DELETE FROM schema_migrations WHERE version=9');
+      expect(readWorkspaceSessionPreview(root)).toEqual([]);
       db.prepare('UPDATE workspaces SET root_uri=?').run(pathToFileURL(data).href);
       expect(readWorkspaceSessionPreview(root)).toBeUndefined();
       db.prepare('UPDATE workspaces SET root_uri=?').run(pathToFileURL(root).href);
@@ -1648,7 +1656,7 @@ it('writes background checkpoints as BLOB after commit and recovers BLOB and leg
         `INSERT INTO checkpoints SELECT generation,projection_name,scope_key,projection_version,
         through_position,through_stream_seq,?,snapshot_hash FROM blob_checkpoints`,
       ).run(legacy);
-      db.exec('DROP TABLE blob_checkpoints; DELETE FROM schema_migrations WHERE version=8');
+      db.exec('DROP TABLE blob_checkpoints; DELETE FROM schema_migrations WHERE version>=8');
     })();
     const migrated = await openSqliteStore({ filename, instanceId: 'legacy-reader' });
     try {
@@ -1754,3 +1762,146 @@ it('flushes an up-to-date checkpoint on clean close when deferred by larger chec
     await reopened.close();
   }
 });
+
+it('writes through a packed history, fences stale writers and restores its backup and plain SQLite export', async () => {
+  const dir = await mkdtemp(path.resolve('.tmp/archive-roundtrip-'));
+  const filename = path.join(dir, 'runtime.sqlite');
+  const original = await openSqliteStore({ filename, instanceId: 'plain' });
+  const first = request(original.epoch, [workspace('file:///original')]);
+  const receipt = await original.commit(first);
+  await original.close();
+  await compactSqliteHistory(filename);
+  const old = await openSqliteStore({ filename, instanceId: 'first-packed-writer' });
+  const current = await openSqliteStore({
+    filename,
+    instanceId: 'second-packed-writer',
+    checkpointInterval: 1,
+  });
+  const agentId = 'agent-two' as AgentId;
+  const event: EventIntent = {
+    id: randomUUID() as EventId,
+    type: 'agent.created',
+    eventVersion: 1,
+    occurredAt: time,
+    causationId: null,
+    scope: { kind: 'workspace', workspaceId },
+    payload: {
+      agent: {
+        id: agentId,
+        workspaceId,
+        role: 'main',
+        defaultScope: 'session',
+        modeRef: 'm1',
+        createdAt: time,
+      },
+    },
+  };
+  const second = request(current.epoch, [event], 1);
+  try {
+    expect((await current.receipt(first.commandId))?.events).toEqual(receipt.events);
+    await expect(old.commit({ ...second, hostEpoch: old.epoch })).rejects.toMatchObject({
+      code: 'STALE_HOST',
+    });
+    await current.commit(second);
+  } finally {
+    await old.close();
+    await current.close();
+  }
+  const repaired = await openSqliteStore({ filename, instanceId: 'reopened-packed' });
+  const backup = path.join(dir, 'backup.sqlite');
+  try {
+    expect((await repaired.snapshot()).state.agents[agentId]?.modeRef).toBe('m1');
+    expect((await repaired.receipt(second.commandId))?.events[0]?.id).toBe(event.id);
+    await repaired.backup(backup);
+  } finally {
+    await repaired.close();
+  }
+  const restored = path.join(dir, 'restored.sqlite');
+  await restoreSqliteBackup({ source: backup, destination: restored, instanceId: 'restore-packed' });
+  const exported = path.join(dir, 'query.sqlite');
+  await exportSqliteHistory(restored, exported);
+  const { DatabaseSync } = await import('node:sqlite');
+  const native = new DatabaseSync(exported, { readOnly: true });
+  try {
+    expect(
+      native
+        .prepare(
+          "SELECT coalesce(json_extract(payload_json,'$.workspace.rootUri'),json_extract(payload_json,'$.agent.modeRef')) AS uri FROM events_decoded ORDER BY position",
+        )
+        .all()
+        .map((row) => row.uri),
+    ).toEqual(['file:///original', 'm1']);
+  } finally {
+    native.close();
+  }
+});
+
+it.each(['idle', 'closed', 'receiving a write'])(
+  'compacts a large finished history while the store is %s',
+  async (mode) => {
+    const dir = await mkdtemp(path.resolve('.tmp/automatic-history-'));
+    const filename = path.join(dir, 'runtime.sqlite');
+    const seed = await openSqliteStore({ filename, instanceId: 'seed' });
+    const first = request(seed.epoch, [workspace('file:///automatic')]);
+    await seed.commit(first);
+    await seed.close();
+    const disk = new Sqlite(filename);
+    try {
+      // Model unreferenced pages above the maintenance threshold without a slow model run.
+      disk.prepare('INSERT INTO blobs(hash,zstd) VALUES(randomblob(32),zeroblob(?))').run(9 * 1024 * 1024);
+    } finally {
+      disk.close();
+    }
+    const active = await openSqliteStore({ filename, instanceId: 'auto', autoCompact: true });
+    const next = request(
+      active.epoch,
+      [
+        {
+          ...workspace('file:///automatic'),
+          scope: { kind: 'workspace', workspaceId },
+          type: 'workspace.archived',
+          payload: { reason: 'finished' },
+        },
+      ],
+      1,
+    );
+    try {
+      if (mode === 'receiving a write') {
+        const snapshot = openHistoryReader(filename);
+        try {
+          expect((await active.commit(next)).lastPosition).toBe('2');
+          expect(snapshot.prepare('SELECT MAX(position) AS head FROM events_decoded').get()?.head).toBe(1);
+        } finally {
+          snapshot.close();
+        }
+      }
+      if (mode === 'closed') await active.close();
+      await vi.waitFor(
+        () => {
+          const probe = new Sqlite(filename, { readonly: true });
+          try {
+            expect(
+              probe.prepare("SELECT 1 FROM sqlite_schema WHERE name='saturn_archive'").get(),
+            ).toBeDefined();
+          } finally {
+            probe.close();
+          }
+        },
+        { timeout: 20000, interval: 50 },
+      );
+      if (mode === 'idle')
+        expect((await active.receipt(first.commandId))?.events[0]?.id).toBe(first.events[0]?.id);
+    } finally {
+      await active.close();
+    }
+    const reopened = await openSqliteStore({ filename, instanceId: 'verify' });
+    try {
+      expect((await reopened.receipt(first.commandId))?.lastPosition).toBe('1');
+      if (mode === 'receiving a write')
+        expect((await reopened.receipt(next.commandId))?.events[0]?.id).toBe(next.events[0]?.id);
+    } finally {
+      await reopened.close();
+    }
+  },
+  30000,
+);

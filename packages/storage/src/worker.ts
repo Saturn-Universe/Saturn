@@ -1,7 +1,21 @@
-import { storeEventPayload } from './event-payload.js';
+import { fileURLToPath } from 'node:url';
+import { updatePackedPreview } from './archive-preview.js';
+import { fork, spawn, type ChildProcess } from 'node:child_process';
+import {
+  isPackedFile,
+  attachArchiveWriter,
+  backupHistory,
+  connectHistory,
+  hydrateArchive,
+  isArchiveConnection,
+  openHistoryReader,
+} from './archive-database.js';
+import { archiveContexts, archivedCheckpoint } from './archive-context.js';
+import { stateDigest } from './state-digest.js';
+import { encodeEventPayload } from './event-payload.js';
 import { createProjectionPayloadWriter } from './projection-payload.js';
 import { parentPort, Worker, workerData } from 'node:worker_threads';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { copyFile, mkdtemp, mkdir, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -13,6 +27,7 @@ import {
   streamKey,
   streamsRequiredForCommit,
   terminalRunEventTypes,
+  isTerminalRunStatus,
 } from '@saturn-universe/core';
 import type {
   ArtifactRef,
@@ -29,6 +44,8 @@ import type {
   TurnId,
 } from '@saturn-universe/core';
 import {
+  coreProjectionName,
+  coreProjectionVersion,
   initialProjection,
   projectBatchWithChanges,
   sessionHasActiveRun,
@@ -82,6 +99,7 @@ export interface SqliteWorkerOptions {
   artifactRoot: string;
   checkpointInterval: number;
   explicitCheckpointInterval: boolean;
+  autoCompact: boolean;
 }
 const options = workerData as SqliteWorkerOptions;
 const LARGE_CHECKPOINT_BYTES = 4_000_000;
@@ -89,7 +107,7 @@ const LARGE_CHECKPOINT_COOLDOWN_MS = 180_000;
 const DATABASE_BUSY_TIMEOUT_MS = 5000;
 const WAL_CHECKPOINT_BYTES = 2 * 1024 * 1024;
 mkdirSync(path.dirname(options.filename), { recursive: true });
-const db = new Sqlite(options.filename);
+let db = connectHistory(options.filename);
 const artifactStore = new LocalArtifactStore(options.artifactRoot);
 let epoch = 0;
 let generation = 1;
@@ -100,6 +118,179 @@ let checkpointTask: Promise<void> | undefined;
 let checkpointRequested = false;
 let closingCheckpoints = false;
 let startupTimings = { checkpointMs: 0, replayMs: 0 };
+
+interface PreparedArchive {
+  staged: string;
+  epoch: number;
+  head: string;
+  stateHash: string;
+}
+let archiveProcess: ChildProcess | undefined;
+let preparedArchive: PreparedArchive | undefined;
+let queryImage: Uint8Array | undefined;
+let archiveSwitch: Promise<void> | undefined;
+let lastArchiveAttempt: string | undefined;
+
+function scheduleArchive() {
+  if (!options.autoCompact || closingCheckpoints || archiveProcess || state.through === lastArchiveAttempt)
+    return;
+  if (Object.values(state.runs).some((run) => !isTerminalRunStatus(run.status))) return;
+  const base = archiveContexts.get(db)?.base.through;
+  if (
+    base !== undefined &&
+    BigInt(state.through) - BigInt(base) < 256n &&
+    Number(db.prepare('SELECT coalesce(sum(length(row_data)),0) AS n FROM durable.saturn_overlay').get()?.n) <
+      LARGE_CHECKPOINT_BYTES
+  )
+    return;
+  const size =
+    (statSync(options.filename, { throwIfNoEntry: false })?.size ?? 0) +
+    (statSync(options.filename + '-wal', { throwIfNoEntry: false })?.size ?? 0);
+  if (size < 8 * 1024 * 1024 || state.through === '0') return;
+  lastArchiveAttempt = state.through;
+  const child = fork(
+    new URL('./compact-process.js', import.meta.url),
+    [options.filename, String(epoch), state.through],
+    {
+      detached: true,
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+      execArgv: [],
+    },
+  );
+  archiveProcess = child;
+  child.unref();
+  child.on('message', (message: PreparedArchive | { error: string }) => {
+    if ('error' in message) {
+      process.emitWarning(message.error, { code: 'HISTORY_COMPACTION' });
+      return;
+    }
+    if (closingCheckpoints) return;
+    if (isArchiveConnection(db)) {
+      preparedArchive = message;
+      tryInstallArchive();
+      return;
+    }
+    const warm = new Worker(new URL('./archive-query-image.js', import.meta.url), {
+      workerData: options.filename,
+    });
+    warm.once('message', (pages: Uint8Array) => {
+      if (closingCheckpoints || child !== archiveProcess) return;
+      queryImage = pages;
+      preparedArchive = message;
+      tryInstallArchive();
+    });
+    warm.once('error', (error) => {
+      process.emitWarning(error.message, { code: 'HISTORY_COMPACTION' });
+      if (child.connected) child.send('discard');
+    });
+  });
+  child.on('error', (error) => process.emitWarning(error.message, { code: 'HISTORY_COMPACTION' }));
+  child.on('exit', () => {
+    if (archiveProcess === child) {
+      archiveProcess = undefined;
+      preparedArchive = undefined;
+      if (!closingCheckpoints && lastArchiveAttempt !== state.through) scheduleArchive();
+    }
+  });
+}
+
+function resetReaders() {
+  journalStatements.clear();
+  causalIndex.clearCache();
+  Object.assign(
+    commands,
+    createProjectionReaders(db, () => ({ state, generation })),
+  );
+}
+
+function tryInstallArchive() {
+  const image = preparedArchive;
+  if (!image || draining || checkpointTask || closingCheckpoints) return;
+  preparedArchive = undefined;
+  archiveSwitch = publishArchive(image).finally(() => {
+    archiveSwitch = undefined;
+  });
+}
+
+async function publishArchive(image: PreparedArchive) {
+  const original = db;
+  let installed = false;
+  try {
+    if (image.head !== state.through || image.epoch !== epoch || !holdsWriteLease()) return;
+    if (!isArchiveConnection(db)) {
+      if (!queryImage) throw new Error('Missing warm query image');
+      db = new Sqlite(Buffer.from(queryImage.buffer, queryImage.byteOffset, queryImage.byteLength));
+      resetReaders();
+    }
+    // Reads continue against the complete in-memory image while the publisher
+    // fsyncs the new base. Mutations retain their queue order across the switch.
+    await new Promise<void>((resolve, reject) => {
+      const publisher = new Worker(new URL('./publish-process.js', import.meta.url), {
+        workerData: {
+          filename: options.filename,
+          staged: image.staged,
+          head: image.head,
+          epoch: image.epoch,
+        },
+      });
+      publisher.once('message', () => resolve());
+      publisher.once('error', reject);
+      publisher.once('exit', (code) => reject(new Error('Archive publisher exited ' + code)));
+    });
+    installed = true;
+    if (db !== original) {
+      attachArchiveWriter(db, options.filename);
+      original.close();
+    }
+    db.transaction(() => {
+      db.prepare('DELETE FROM checkpoints WHERE generation=?').run(generation);
+      db.prepare(
+        'INSERT INTO checkpoints(rowid,generation,projection_name,scope_key,projection_version,through_position,through_stream_seq,snapshot_json,snapshot_hash) VALUES(1,?,?,?,?,?,0,?,?)',
+      ).run(
+        generation,
+        coreProjectionName,
+        'global',
+        coreProjectionVersion,
+        BigInt(image.head),
+        archivedCheckpoint,
+        image.stateHash,
+      );
+      db.prepare('UPDATE projection_generations SET digest=? WHERE generation=?').run(
+        image.stateHash,
+        generation,
+      );
+    }).immediate();
+    archiveContexts.set(db, { base: state, stateHash: image.stateHash });
+    checkpoint = checkpointMark(state.through, LARGE_CHECKPOINT_BYTES);
+  } catch (error) {
+    if (!installed && db !== original) {
+      db.close();
+      db = original;
+      resetReaders();
+      installed = isPackedFile(original);
+    }
+    if (installed) {
+      // The disk transaction is authoritative. Recover a fresh query connection
+      // before servicing another request if the warm handoff failed.
+      db.close();
+      db = connectHistory(options.filename);
+      db.pragma('foreign_keys=OFF');
+      db.transaction(() => {
+        hydrateArchive(db);
+        requireWriteLease();
+        state = loadState(generation);
+      }).immediate();
+      db.pragma('foreign_keys=ON');
+      resetReaders();
+    }
+    process.emitWarning(error instanceof Error ? error.message : String(error), {
+      code: 'HISTORY_COMPACTION',
+    });
+  } finally {
+    queryImage = undefined;
+    if (archiveProcess?.connected) archiveProcess.send(installed ? 'installed' : 'discard');
+  }
+}
 
 function checkpointMark(position: EventPosition, bytes: number) {
   return { position, bytes, atMs: Date.now() };
@@ -122,7 +313,8 @@ function scheduleCheckpoint(force = false): void {
 
 async function encodeCheckpoint(target: CheckpointTarget): Promise<CheckpointData> {
   // During close all prior writes have drained. This worker already owns the exact final state.
-  if (closingCheckpoints) return encodeProjectionCheckpoint(state, target.generation);
+  if (closingCheckpoints)
+    return encodeProjectionCheckpoint(state, target.generation, archiveContexts.get(db));
   const worker = (checkpointWorker ??= new Worker(new URL('./checkpoint-worker.js', import.meta.url), {
     workerData: options.filename,
   }));
@@ -174,6 +366,7 @@ function startCheckpoint(): Promise<void> | undefined {
     .then((installed) => {
       checkpointTask = undefined;
       if (installed || checkpointRequested) scheduleCheckpoint();
+      tryInstallArchive();
     });
   return checkpointTask;
 }
@@ -224,6 +417,15 @@ async function drainRequests() {
   while (pendingRequests.length) {
     const request = pendingRequests.shift()!;
     const { id } = request;
+    if (
+      archiveSwitch &&
+      (isWrite(request) ||
+        request.method === 'rebuild' ||
+        request.method === 'backup' ||
+        request.method === 'close' ||
+        request.method === 'open')
+    )
+      await archiveSwitch;
     if (isWrite(request)) {
       // A queued second write signals contention. Give the rest of its burst a
       // bounded window when no read or maintenance operation is already waiting.
@@ -253,6 +455,7 @@ async function drainRequests() {
     }
   }
   draining = false;
+  tryInstallArchive();
 }
 const commands = {
   ...createProjectionReaders(db, () => ({ state, generation })),
@@ -388,8 +591,8 @@ const commands = {
     const stagedMarker = path.join(stage, 'complete');
     const published: string[] = [];
     try {
-      await db.backup(stagedDatabase);
-      const backup = new Sqlite(stagedDatabase, { readonly: true });
+      await backupHistory(db, stagedDatabase);
+      const backup = openHistoryReader(stagedDatabase);
       let manifest: BackupManifestInput;
       try {
         const integrity = verify(backup);
@@ -414,7 +617,7 @@ const commands = {
           through,
           eventCount,
           integrity,
-          stateDigest: canonicalDigest(projection),
+          stateDigest: stateDigest(projection),
           databaseSha256: await hashBackupDatabase(stagedDatabase),
           artifacts,
         };
@@ -456,15 +659,19 @@ const commands = {
     )
       await startCheckpoint();
     await checkpointWorker?.terminate();
-    db.pragma('wal_checkpoint(TRUNCATE)');
+    db.pragma(isArchiveConnection(db) ? 'durable.wal_checkpoint(TRUNCATE)' : 'wal_checkpoint(TRUNCATE)');
     db.close();
+    if (archiveProcess?.connected) {
+      const child = archiveProcess;
+      await new Promise<void>((resolve) => child.send('closed', () => resolve()));
+    }
   },
 };
 async function enableWriteAheadLog(): Promise<void> {
   const deadline = performance.now() + DATABASE_BUSY_TIMEOUT_MS;
   for (;;) {
     try {
-      db.pragma('journal_mode=WAL');
+      db.pragma(isArchiveConnection(db) ? 'durable.journal_mode=WAL' : 'journal_mode=WAL');
       return;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
@@ -475,7 +682,10 @@ async function enableWriteAheadLog(): Promise<void> {
 }
 
 function persistedLeaseEpoch(): number {
-  return Number(db.prepare('SELECT epoch FROM host_leases WHERE singleton=1').get()?.epoch ?? 0);
+  const query = isArchiveConnection(db)
+    ? 'SELECT epoch FROM durable.saturn_archive_status WHERE id=1'
+    : 'SELECT epoch FROM host_leases WHERE singleton=1';
+  return Number(db.prepare(query).get()?.epoch ?? 0);
 }
 
 function holdsWriteLease(): boolean {
@@ -487,8 +697,20 @@ function requireWriteLease(requestEpoch = epoch): void {
 }
 
 async function open() {
+  try {
+    return await openDatabase();
+  } catch (error) {
+    // An offline compactor may have published after this connection was opened.
+    if (isArchiveConnection(db) || !isPackedFile(db)) throw error;
+    db.close();
+    db = connectHistory(options.filename);
+    resetReaders();
+    return openDatabase();
+  }
+}
+async function openDatabase() {
   db.pragma(`busy_timeout=${DATABASE_BUSY_TIMEOUT_MS}`);
-  db.pragma('foreign_keys=ON');
+  db.pragma(isArchiveConnection(db) ? 'foreign_keys=OFF' : 'foreign_keys=ON');
   db.pragma('page_size=4096');
   db.pragma('auto_vacuum=INCREMENTAL');
   await enableWriteAheadLog();
@@ -501,6 +723,9 @@ async function open() {
   let rebuiltOnOpen = false;
   const integrity = db
     .transaction(() => {
+      if (isArchiveConnection(db)) {
+        hydrateArchive(db);
+      }
       if (
         initializeDatabaseSchema(db, () => {
           for (const { event } of readCompleteEventLog(db, eventPositionCodec.parse('0'), head(), true))
@@ -533,14 +758,30 @@ async function open() {
       return verified;
     })
     .immediate();
+  db.pragma('foreign_keys=ON');
   reclaimFreePages();
+  if (
+    options.autoCompact &&
+    isArchiveConnection(db) &&
+    (db.prepare('SELECT 1 FROM durable.saturn_retired_objects LIMIT 1').get() ||
+      Number(db.prepare('PRAGMA durable.freelist_count').get()?.freelist_count) > 1024)
+  ) {
+    const child = spawn(
+      process.execPath,
+      [fileURLToPath(new URL('./reclaim-process.js', import.meta.url)), options.filename],
+      { stdio: 'ignore', detached: true, windowsHide: true },
+    );
+    child.on('error', (error) => process.emitWarning(error.message, { code: 'HISTORY_COMPACTION' }));
+    child.unref();
+  }
   if (rebuiltOnOpen) scheduleCheckpoint(true);
+  scheduleArchive();
   return { epoch, generation, startupTimings, ...integrity };
 }
 
 function reclaimFreePages(): void {
   // Startup can rebuild under an outer transaction; reclaim after it commits.
-  if (db.inTransaction) return;
+  if (db.inTransaction || isArchiveConnection(db)) return;
   try {
     if (db.prepare('PRAGMA auto_vacuum').get()!.auto_vacuum === 0) {
       // Existing WAL databases need a one-time rewrite to add auto-vacuum metadata.
@@ -583,7 +824,7 @@ function commitBatch(batch: readonly WriteRequest[]): void {
         const stage = (request: WriteRequest) => stageCommit(request, next, next === state);
         // better-sqlite3 implements nested transactions as SAVEPOINTs.
         const write = multiple ? db.transaction(stage) : stage;
-        return batch.map((request) => {
+        const results = batch.map((request) => {
           try {
             const change = write(request);
             next = change.state;
@@ -594,6 +835,13 @@ function commitBatch(batch: readonly WriteRequest[]): void {
             return failure(error);
           }
         });
+        if (isArchiveConnection(db)) {
+          const events = staged.flatMap((change) =>
+            change.receipt.deduplicated ? [] : change.receipt.events,
+          );
+          if (events.length) updatePackedPreview(db, next, generation, events);
+        }
+        return results;
       })
       .immediate();
   } catch (error) {
@@ -609,6 +857,13 @@ function commitBatch(batch: readonly WriteRequest[]): void {
     port.postMessage({ id, ...results[index]! } satisfies SqliteWorkerReply);
   }
   if (staged.some(({ receipt }) => !receipt.deduplicated)) scheduleCheckpoint();
+  if (
+    options.autoCompact &&
+    staged.some(({ receipt }) =>
+      receipt.events.some((event) => terminalRunEventTypes.some((type) => type === event.type)),
+    )
+  )
+    scheduleArchive();
 }
 
 function stageCommit(source: WriteRequest, previousState: ProjectionState, useCausalCache: boolean) {
@@ -786,7 +1041,7 @@ function insertEvent(e: RuntimeEvent): void {
     e.metadata.commandEventIndex,
     e.metadata.commandEventCount,
     JSON.stringify(e.metadata.actor),
-    storeEventPayload(db, JSON.stringify(e.payload)),
+    encodeEventPayload(db, e),
   );
 }
 function readStreamHead(stream: StreamRef): number {
@@ -864,7 +1119,7 @@ function loadState(g: number): ProjectionState {
 function rebuild(through?: EventPosition) {
   rebuildProjection(through);
   scheduleCheckpoint(true);
-  return { generation, through: state.through, digest: canonicalDigest(state) };
+  return { generation, through: state.through, digest: stateDigest(state) };
 }
 
 function rebuildProjection(through?: EventPosition) {

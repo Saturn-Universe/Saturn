@@ -16,6 +16,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./workspace-paths": {
+      "types": "./dist/workspace-paths.d.ts",
+      "import": "./dist/workspace-paths.js"
+    },
     "./open": {
       "types": "./dist/open.d.ts",
       "import": "./dist/open.js"

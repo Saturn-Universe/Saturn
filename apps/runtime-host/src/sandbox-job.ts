@@ -1,7 +1,9 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
+import { saturnHomeDir } from '@saturn-universe/protocol';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { RuntimeError, canonicalJson } from '@saturn-universe/core';
@@ -196,10 +198,22 @@ export function defineSandboxJob(
       const state = await find(ctx, handle);
       if (state.status !== 'exited' || state.exitCode !== 0 || state.stopReason || state.startError)
         throw new RuntimeError('JOB_NOT_SUCCESSFUL', 'Only a successfully completed job can publish outputs');
-      const paths = resolvePluginSessionPaths(services.root, ctx.sessionId, pluginId);
-      const parent = await assertSandboxPathContained(services.root, path.join(paths.pluginDataDir, 'jobs'));
+      const root = await realpath(services.root);
+      const paths = resolvePluginSessionPaths(root, ctx.sessionId, pluginId);
+      const configuredDir = workspaceDataDir(root);
+      const anchor = configuredDir === path.join(root, '.saturn') ? root : saturnHomeDir();
+      const relativeDir = path.relative(anchor, configuredDir);
+      const canonicalAnchor = await realpath(anchor);
+      const dataDir = await assertSandboxPathContained(canonicalAnchor, relativeDir);
+      if (path.relative(path.join(canonicalAnchor, relativeDir), dataDir))
+        throw new RuntimeError('SANDBOX_SYMLINK_ESCAPE', 'Redirected workspace data directory');
+      await mkdir(dataDir, { recursive: true, mode: 0o700 });
+      const parent = await assertSandboxPathContained(
+        dataDir,
+        path.join(path.relative(configuredDir, paths.pluginDataDir), 'jobs'),
+      );
       const dest = path.join(parent, handle);
-      const manifestPath = await assertSandboxPathContained(services.root, path.join(dest, 'manifest.json'));
+      const manifestPath = await assertSandboxPathContained(dataDir, path.join(dest, 'manifest.json'));
       async function receipt(verifyFiles: boolean) {
         const bytes = await readFile(manifestPath);
         const saved = JSON.parse(bytes.toString('utf8')) as { handle: string; files: FileReceipt[] };

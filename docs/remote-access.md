@@ -2,13 +2,13 @@
 
 一个网关发布一个工作区。成员可以查看授权会话、代理、历史和正在执行的任务。lead 还可以处理审批和控制运行。模型配置和模型凭据只在 Host 所在机器使用。
 
-| 操作 | observer | collaborator | lead |
-| --- | --- | --- | --- |
-| 查看授权会话、历史和运行，查看待审批及最终处理人 | ✓ | ✓ | ✓ |
-| 创建会话、派发任务、向代理发言、发起后续任务、纠偏 | | ✓ | ✓ |
-| 使用临时 `/btw` | | ✓ | ✓ |
-| 批准、拒绝、取消或恢复运行 | | | ✓ |
-| 管理成员范围、设备或审计 | 需登录网关主机 | 需登录网关主机 | 需登录网关主机 |
+| 操作                                               | observer       | collaborator   | lead           |
+| -------------------------------------------------- | -------------- | -------------- | -------------- |
+| 查看授权会话、历史和运行，查看待审批及最终处理人   | ✓              | ✓              | ✓              |
+| 创建会话、派发任务、向代理发言、发起后续任务、纠偏 |                | ✓              | ✓              |
+| 使用临时 `/btw`                                    |                | ✓              | ✓              |
+| 批准、拒绝、取消或恢复运行                         |                |                | ✓              |
+| 管理成员范围、设备或审计                           | 需登录网关主机 | 需登录网关主机 | 需登录网关主机 |
 
 除 `/btw` 外，远程写入须通过实际会话及目标 Mode 的 `remote_write` 检查。会话白名单启用后，远程成员只能操作已授权会话，由本机管理员创建新会话并授权。
 
@@ -44,10 +44,10 @@ saturn --remote lab --session SESSION_ID
 
 也可在命令行指定目标。省略 `--member` 会投给主代理；成员 ID 在指定 run 中解析，输出会显示确切的线程 ID。
 
-~~~sh
+```sh
 saturn --remote lab steer --run RUN_ID --member editor "请检查文档标题"
 saturn --remote lab steer --run RUN_ID --token-stdin "请复核结论" < device-token
-~~~
+```
 
 无人值守登录可以将邀请码通过标准输入传给 `access login --token-stdin`。直接连接 URL 时，`saturn --remote URL --token-stdin` 从标准输入接收已兑换的设备凭据。标准输入结束时，非交互模式会展示初始视图并退出。撤销设备后，该设备的下次请求返回 HTTP 401。
 
@@ -75,9 +75,17 @@ saturn access audit --limit 100 --member Bo
 ## 备份与恢复
 
 1. 停止网关、Host 及正在操作同一凭据库的 `saturn access` 进程。记下网关凭据目录和工作区的规范绝对路径。
-2. 在受限目录中复制网关凭据库 `$SATURN_ACCESS_DIR/<workspace-path-sha256>.sqlite` 以及工作区的 `.saturn/runtime.sqlite` 和 `.saturn/artifacts/`。凭据目录默认为网关账户的 `~/.saturn/access`。文件名使用工作区规范绝对路径的 SHA-256，Windows 先将路径转为小写。若停机后仍留有 SQLite 的 WAL 或回滚日志，使用 SQLite 的备份命令生成一致快照，或把数据库及其相关日志一起复制。归档发行包也提供 `saturn backup WORKSPACE BACKUP_FILE`，可打包 Host SQLite 及其引用的工件。
+2. 在受限目录中复制网关凭据库 `$SATURN_ACCESS_DIR/<workspace-path-sha256>.sqlite` 以及 Host 数据目录中的 `runtime.sqlite` 和 `artifacts/`。新工作区的 Host 数据目录为 `$SATURN_HOME/workspaces/<workspace-path-sha256>/`，`SATURN_HOME` 默认指向运行 Host 的账户的 `~/.saturn`。已有工作区继续使用含有 `runtime.sqlite` 的项目 `.saturn/` 目录。凭据目录默认为网关账户的 `~/.saturn/access`。文件名使用工作区规范绝对路径的 SHA-256，Windows 先将路径转为小写。若停机后仍留有 SQLite 的 WAL 或回滚日志，使用 SQLite 的备份命令生成一致快照，或把数据库及其相关日志一起复制。归档发行包也提供 `saturn backup WORKSPACE BACKUP_FILE`，可打包 Host SQLite 及其引用的工件。
 3. 保持两端停机，先将待替换的数据库和相关日志移到受限的回滚目录，再把同一备份批次的文件恢复到原路径。对 Host 归档使用 `saturn restore WORKSPACE BACKUP_FILE`，并保留其配套清单、完成标记和工件包。检查凭据目录权限，依次启动 Host 和网关。
 4. 使用一个有效设备及一个在备份前已撤销的设备分别请求 `GET /v1/info`，确认前者可访问、后者返回 401。再打开一个旧本机会话并运行 `saturn access audit` 核对。备份只保留快照时的设备状态。若快照之后有撤销操作，网关重新对外提供服务前需重新撤销这些设备。
+
+### 长任务的历史存储
+
+Host 按工作区保存运行历史。当库和 WAL 合计达到 8 MiB，且工作区的运行都已结束时，Host 在后台生成压缩快照。快照共享事件、工具结果与恢复状态中的相同内容。发布前会检查数据库完整性、Host 所有权和事件位置。后台处理期间产生的新提交会使过期快照失效。活动运行照常使用事务日志，SQLite 的 WAL 和压缩暂存文件会影响峰值占用。
+
+恢复时，Saturn 在内存中重建有索引的查询表，后续提交与压缩快照的差异在同一个 SQLite 事务中落盘。CLI 的会话列表有独立的持久化索引。压缩率随内容变化，工件文件独立计入磁盘占用。
+
+归档发行包提供以下命令。对已停机的工作区运行 `saturn compact WORKSPACE` 可以立即压缩。使用 `saturn export-sqlite WORKSPACE OUTPUT_DB` 可以导出供普通 SQLite 客户端查询的快照，包括 `events_decoded` 和会话、模型与工具投影。迁机或恢复仍使用 `saturn backup` 和 `saturn restore`。
 
 ## 生产部署
 
@@ -118,7 +126,12 @@ Host 仅在专用网关管道上向网关 SID 授予读取、写入管道数据�
 `POST /v1/commands` 接收现有协议 envelope，每个请求独立生成 `requestId`，同一操作重试可复用 `commandId`。
 
 ```json
-{"protocolVersion":1,"requestId":"request-1","commandId":"command-1","command":{"type":"workspace.query"}}
+{
+  "protocolVersion": 1,
+  "requestId": "request-1",
+  "commandId": "command-1",
+  "command": { "type": "workspace.query" }
+}
 ```
 
 网关对白名单命令逐字段校验。读取列表包括 workspace.query、host.status、session.list、session.query、session.history、session.history.message、session.usage、run.query、run.progress、run.timeline、team.query、team.inbox、surface.query 和 context.query。调用方通过 `run.progress.after` 传递上次成功消费的 `cursor`。collaborator 和 lead 可调用 session.create、run.submit、agent.message、agent.followup、run.steer 和 session.btw。run.submit 只接受 sessionId 与纯文本 content，使用服务器发布的工作区和配置。agent.message 需要 runId、agentSessionId 和 content。run.steer 可以使用 memberId 或 agentSessionId 指定目标。角色或作用域不允许时返回 HTTP 403。

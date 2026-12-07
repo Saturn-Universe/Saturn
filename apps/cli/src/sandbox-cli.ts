@@ -1,3 +1,4 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, opendir, readdir, readFile, rm } from 'node:fs/promises';
@@ -134,8 +135,9 @@ interface RawMeta {
 }
 
 async function listSandboxesRoots(root: string): Promise<{ sessionId?: string; dir: string }[]> {
-  const roots: { sessionId?: string; dir: string }[] = [{ dir: path.join(root, '.saturn', 'sandboxes') }];
-  const sessionsDir = path.join(root, '.saturn', 'sessions');
+  const dataDir = workspaceDataDir(root);
+  const roots: { sessionId?: string; dir: string }[] = [{ dir: path.join(dataDir, 'sandboxes') }];
+  const sessionsDir = path.join(dataDir, 'sessions');
   try {
     for (const entry of (await readdir(sessionsDir, { withFileTypes: true })).sort((a, b) =>
       a.name.localeCompare(b.name),

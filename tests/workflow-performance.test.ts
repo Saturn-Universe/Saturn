@@ -120,7 +120,7 @@ async function sample(cliEntry: string) {
       run_id: string;
       recorded_at: string;
       payload: { message?: { result?: { outcome?: { status: string; content: { text?: string }[] } } } };
-    }[] = facts(root);
+    }[] = facts(root, { SATURN_HOME: home });
     const runs = events.filter((e) => e.event_type === 'run.started');
     expect(runs).toHaveLength(3);
     expect(events.filter((e) => e.event_type === 'run.completed')).toHaveLength(3);

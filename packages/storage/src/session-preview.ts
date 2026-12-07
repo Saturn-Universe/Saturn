@@ -2,11 +2,12 @@ import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { sameWorkspaceRootUri } from '@saturn-universe/core';
+import { workspaceDataDir } from './workspace-paths.js';
+import { DEFAULT_SESSION_LIST_LIMIT, sameWorkspaceRootUri } from '@saturn-universe/core';
 import type { SessionListItem, WorkspaceId } from '@saturn-universe/core';
 import { coreProjectionName, coreProjectionVersion } from '@saturn-universe/projections';
 import { decodeEventPayload } from './stored-json.js';
-import { hasCurrentDatabaseSchema } from './database-schema.js';
+import { supportsSessionPreview } from './database-schema.js';
 import { readSessionList } from './queries.js';
 
 /** Read one committed snapshot without acquiring a Host lease or running migrations. */
@@ -14,7 +15,7 @@ export function readWorkspaceSessionPreview(root: string): readonly SessionListI
   let db: DatabaseSync | undefined;
   try {
     const workspace = realpathSync.native(root);
-    const filename = path.join(workspace, '.saturn', 'runtime.sqlite');
+    const filename = path.join(workspaceDataDir(workspace), 'runtime.sqlite');
     const file = lstatSync(filename, { throwIfNoEntry: false });
     if (!file) return [];
     if (!file.isFile()) return undefined;
@@ -23,7 +24,26 @@ export function readWorkspaceSessionPreview(root: string): readonly SessionListI
       decodeEventPayload(String(value), blob instanceof Uint8Array ? Buffer.from(blob) : null),
     );
     db.exec('BEGIN');
-    if (!hasCurrentDatabaseSchema(db)) return undefined;
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='saturn_archive_status' AND type='table'").get()) {
+      const snapshot = db.prepare('SELECT roots FROM saturn_archive_status WHERE id=1').get();
+      if (!snapshot) return undefined;
+      const roots = JSON.parse(String(snapshot.roots)) as string[];
+      if (
+        roots.length &&
+        (roots.length !== 1 || !sameWorkspaceRootUri(roots[0]!, pathToFileURL(workspace).href))
+      )
+        return undefined;
+      return db
+        .prepare(
+          'SELECT updated_at,item FROM saturn_session_preview ORDER BY updated_at DESC,ordinal DESC LIMIT ?',
+        )
+        .all(DEFAULT_SESSION_LIST_LIMIT)
+        .map((row) => ({
+          ...(JSON.parse(String(row.item)) as SessionListItem),
+          updatedAt: String(row.updated_at),
+        }));
+    }
+    if (!supportsSessionPreview(db)) return undefined;
     const active = db
       .prepare(
         `SELECT g.generation, g.versions_json, g.through_position=0 AS empty_log FROM projection_meta m

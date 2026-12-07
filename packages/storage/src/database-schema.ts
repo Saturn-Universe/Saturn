@@ -68,6 +68,18 @@ INSERT INTO checkpoints SELECT * FROM legacy_checkpoints;
 DROP TABLE legacy_checkpoints;
 `;
 
+const sharedToolResultView = `
+DROP VIEW events_decoded;
+CREATE VIEW events_decoded AS SELECT
+  e.position,e.event_id,e.envelope_version,e.event_type,e.event_version,e.workspace_id,e.scope_kind,e.session_id,e.run_id,
+  e.agent_id,e.agent_session_id,e.stream_id,e.stream_seq,e.occurred_at,e.recorded_at,e.correlation_id,e.causation_id,
+  e.command_id,e.command_hash,e.command_event_index,e.command_event_count,e.actor_json,e.traceparent,e.links_json,
+  saturn_decode_event(e.payload_json,b.zstd) AS payload_json
+FROM events e LEFT JOIN blobs b ON b.hash=CASE WHEN substr(e.payload_json,1,8)='"sha256:'
+  THEN unhex(substr(e.payload_json,9,64))
+  WHEN substr(e.payload_json,1,1)='[' THEN unhex(substr(e.payload_json,3,64)) END;
+`;
+
 const schemaLedger = (
   [
     [1, migration],
@@ -78,6 +90,7 @@ const schemaLedger = (
     [6, deleteRetiredCheckpoints],
     [7, causalIndexMigration],
     [8, blobCheckpointMigration],
+    [9, sharedToolResultView],
   ] as const
 ).map(([version, sql]) => ({
   version,
@@ -95,8 +108,10 @@ function appliedSchemaVersion(database: ReadDatabase): number {
     : 0;
 }
 
-export function hasCurrentDatabaseSchema(database: ReadDatabase): boolean {
-  return appliedSchemaVersion(database) === schemaLedger.length;
+export function supportsSessionPreview(database: ReadDatabase): boolean {
+  // Both formats expose the same session projections and logical event view.
+  const version = appliedSchemaVersion(database);
+  return version === 8 || version === 9;
 }
 
 // The caller holds a write transaction through schema initialization and lease acquisition.
