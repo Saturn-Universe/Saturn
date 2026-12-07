@@ -1274,6 +1274,66 @@ it.each(['run.started', 'run.team.planned'] as const)(
   },
 );
 
+it('stops a Worker context overflow when its settled tool history cannot be reduced', async () => {
+  const workerInputs: unknown[] = [];
+  const f = await setupTeamHost(
+    (body) => {
+      const input = body.input as { type: string; call_id?: string }[];
+      if (JSON.stringify(input[0]).includes('CONTEXT_WORKER_ASSIGNMENT')) {
+        workerInputs.push(input);
+        if (workerInputs.length === 1) return call('read_file', { path: 'worker.txt' }, 'worker_read');
+        return { status: 400, text: '{"error":{"code":"context_length_exceeded"}}' };
+      }
+      if (
+        input.some((item) => item.type === 'function_call_output' && item.call_id === 'spawn_context_worker')
+      )
+        return final('Worker report received.', 'coordinator');
+      return call(
+        'spawn_team',
+        {
+          reason: 'Check the worker fixture',
+          members: [{ id: 'helper', task: 'CONTEXT_WORKER_ASSIGNMENT' }],
+        },
+        'spawn_context_worker',
+      );
+    },
+    { workspaceTools: true },
+  );
+  try {
+    await writeFile(path.join(f.root, 'worker.txt'), 'Worker fixture.');
+    const { runId } = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        content: [{ type: 'text', text: 'Delegate a worker read.' }],
+      },
+    })) as { runId: RunId };
+    await expect
+      .poll(
+        async () =>
+          (await f.store.stateReader.team!(runId))?.members.find(({ id }) => id === 'helper')?.status,
+        {
+          timeout: 7500,
+        },
+      )
+      .toBe('failed');
+    const worker = (await f.store.stateReader.team!(runId))!.members.find(({ id }) => id === 'helper')!;
+    expect(workerInputs).toHaveLength(2);
+    expect(await f.store.stateReader.turnResult(worker.turnId!)).toMatchObject({
+      status: 'failed',
+      error: { code: 'context_overflow', message: expect.stringContaining('no safe prefix') },
+    });
+    expect(
+      (await f.store.readForRuns([runId], [])).filter(
+        (event) => event.type === 'tool.call.settled' && event.stream.id === worker.agentSessionId,
+      ),
+    ).toHaveLength(1);
+  } finally {
+    await f.close();
+  }
+});
+
 it('isolates implicit read snapshots for parallel workers and rejects the stale writer', async () => {
   const file = 'shared.txt';
   const workerToolLists: string[][] = [];

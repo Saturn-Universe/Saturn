@@ -171,6 +171,41 @@ function extra(id: string, required = false): ContextProvider {
   };
 }
 
+it('resumes with earlier constraints and saved summaries without replaying the interrupted task', async () => {
+  const history = surface();
+  const entry = (id: string, turn: string, seq: number) => ({
+    ...history.items[0]!,
+    orderSeq: seq,
+    sourceEventId: id as EventId,
+    message: {
+      ...history.items[0]!.message,
+      role: 'user' as const,
+      id: id as MessageId,
+      turnId: turn as TurnId,
+      content: [{ type: 'text' as const, text: id }],
+    },
+  });
+  history.items = [
+    entry('earlier-constraint', 'older', 1),
+    { ...entry('old-text', 'failed', 2), active: false, supersededBy: 'saved-summary' as EventId },
+    entry('original-task', 'failed', 3),
+    entry('saved-summary', 'failed', 4),
+    entry('settled-output', 'failed', 5),
+    entry('resumed-task', turnId, 6),
+  ];
+  const checkpoint = {
+    sourceRunId: runId,
+    originalInputId: 'original-task' as MessageId,
+    summary: 'Two tools settled.',
+  };
+  const built = await composer(undefined, state(history)).assemble({
+    ...request,
+    config: { ...config, checkpoint },
+  });
+  expect(built.selectedMessageIds).toEqual(['earlier-constraint', 'saved-summary', 'resumed-task']);
+  expect(built.omittedMessageIds).toEqual(['original-task', 'settled-output']);
+});
+
 it('assembles deterministically with real built-in providers and passes system/native input/tools to the token counter', async () => {
   const tool: ToolSpec = {
     canonicalName: 'read',
@@ -669,7 +704,7 @@ it('propagates artifact capability and real reader failures through History', as
   await expect(history.build(input)).rejects.toMatchObject({ code: 'ARTIFACT_CORRUPT' });
 });
 
-it.each(['vision', 'text-only', 'legacy', 'capped', 'pruned'] as const)(
+it.each(['vision', 'text-only', 'legacy', 'capped', 'pruned', 'durable'] as const)(
   'assembles and reconstructs %s tool image history',
   async (mode) => {
     const s = surface();
@@ -783,7 +818,7 @@ it.each(['vision', 'text-only', 'legacy', 'capped', 'pruned'] as const)(
     expect(textOutput).toContain(
       mode === 'capped' ? 'reached its maximum tool image size' : 'Text result in the same batch',
     );
-    if (mode === 'vision' || mode === 'pruned') {
+    if (mode === 'vision' || mode === 'pruned' || mode === 'durable') {
       expect(output).toEqual([
         { type: 'input_text', text: expect.stringContaining('screenshot.png') },
         {
@@ -810,17 +845,19 @@ it.each(['vision', 'text-only', 'legacy', 'capped', 'pruned'] as const)(
       withResults.responses.fullInput,
     );
     if (mode === 'legacy') expect(reads).toBe(previousReads);
-    if (mode === 'pruned') {
+    if (mode === 'pruned' || mode === 'durable') {
       record(replay, false);
       const beforePruning = reads;
-      const pruned = await history.build({ ...frozen, pruneToolResults: true });
+      if (mode === 'durable') s.prunedToolImageCallIds = [first.assistant.toolCalls[0]!.id];
+      const pruningInput = { ...frozen, pruneToolResults: mode === 'pruned' };
+      const pruned = await history.build(pruningInput);
       if (pruned.status !== 'ready') throw new Error('fixture failed');
       expect(pruned.responses.decision).toMatchObject({ kind: 'reset', reason: 'history_trimmed' });
       expect(
         pruned.responses.fullInput.find((item) => item.type === 'function_call_output')?.output,
       ).toContain('Older images omitted to fit the context window');
       record(pruned, false);
-      const prunedReplay = await history.build({ ...frozen, pruneToolResults: true });
+      const prunedReplay = await history.build(pruningInput);
       if (prunedReplay.status !== 'ready') throw new Error('fixture failed');
       expect(prunedReplay.responses.decision.kind).toBe('append');
       expect(prunedReplay.responses.prunedToolImageCallIds).toEqual(pruned.responses.prunedToolImageCallIds);

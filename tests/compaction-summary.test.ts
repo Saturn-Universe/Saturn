@@ -1,0 +1,335 @@
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import { expect, it, vi } from 'vitest';
+import { estimateResponsesInputTokens, groupSurfaceUnits } from '@saturn-universe/core';
+import type {
+  AgentExecutionScope,
+  CommitReceipt,
+  EventIntent,
+  EventPosition,
+  ModelCapabilities,
+  ModelGateway,
+  ModelRequest,
+  ModelResponse,
+  SessionSurface,
+  SurfaceItem,
+  ToolCallId,
+  TurnId,
+} from '@saturn-universe/core';
+import {
+  commitAutoCompaction,
+  generateCompactionSummary,
+  prepareAutoCompaction,
+} from '../packages/runtime/src/compaction.js';
+import { commandFailure } from '../apps/runtime-host/src/ipc.js';
+import { binding, capabilities, config, hash } from './fixtures/event-fixtures.js';
+import { RuntimeError } from '@saturn-universe/core';
+
+const route = {
+  kind: 'agent_session',
+  workspaceId: 'workspace',
+  sessionId: 'session',
+  runId: 'run',
+  agentSessionId: 'agent-session',
+  agentId: 'agent',
+} as AgentExecutionScope;
+const turnId = 'recent-turn' as TurnId;
+const usage = { inputTokens: 1500, outputTokens: 500, reasoningTokens: 400, accuracy: 'reported' as const };
+
+function item(index: number, text: string, role: 'user' | 'assistant' = 'user'): SurfaceItem {
+  return {
+    orderSeq: index,
+    orderPart: 0,
+    active: true,
+    sourceEventId: `source-${index}` as SurfaceItem['sourceEventId'],
+    message: {
+      ...route,
+      id: `message-${index}` as SurfaceItem['message']['id'],
+      turnId: (index <= 3 ? 'earlier-turn' : 'recent-turn') as TurnId,
+      content: [{ type: 'text', text }],
+      ...(role === 'assistant' ? { role, toolCalls: [] } : { role }),
+    },
+  };
+}
+
+function generator(
+  replies: readonly { finishReason: ModelResponse['finishReason']; text: string }[],
+  overrides: Partial<ModelCapabilities> = {},
+) {
+  const generate = vi.fn<ModelGateway['generate']>(async (request) => {
+    const reply = replies[request.attempt - 1]!;
+    if (request.attempt === 1) await delay(20);
+    return {
+      requestId: request.id,
+      providerResponseId: 'summary',
+      turnDisposition: 'final',
+      content: reply.text ? [{ type: 'text', text: reply.text }] : [],
+      finishReason: reply.finishReason,
+      toolCalls: [],
+      usage,
+      continuation: {
+        version: 1,
+        protocol: 'openai-responses',
+        binding,
+        epochId: request.responses.epochId,
+        responseId: 'summary',
+        sourceRequestId: request.id,
+        requestInputDigest: request.responses.fullInputDigest,
+        configurationDigest: request.responses.configurationDigest,
+        outputItems: [],
+        outputDigest: hash([]),
+        providerMetadata: {},
+        capture: { source: 'wire_json', complete: true },
+      },
+    };
+  });
+  const gateway = {
+    async describe() {
+      return {
+        binding,
+        capabilities: { ...capabilities, contextWindow: 100_000, maxOutputTokens: 20_000, ...overrides },
+      };
+    },
+    execute: generate,
+    generate,
+    async *stream() {},
+  } satisfies ModelGateway;
+  return { gateway, generate, hash, id: randomUUID };
+}
+
+function summaryInput(items: readonly SurfaceItem[]) {
+  return {
+    runId: route.runId,
+    turnId,
+    config,
+    units: groupSurfaceUnits(items),
+    signal: AbortSignal.timeout(5000),
+  };
+}
+
+const longPrefix = [
+  item(1, 'Keep independent constraints. '.repeat(120)),
+  item(2, 'Earlier assistant progress. '.repeat(90), 'assistant'),
+  item(3, 'Keep the last finding. '.repeat(100)),
+];
+
+it.each(['length', 'stop'] as const)(
+  'retries a reasoning summary with more output after %s',
+  async (finishReason) => {
+    const d = generator(
+      [
+        { finishReason, text: finishReason === 'length' ? 'Incomplete' : '' },
+        { finishReason: 'stop', text: 'A brief full summary' },
+      ],
+      { responses: { ...capabilities.responses, reasoningEfforts: ['high', 'low', 'minimal', 'none'] } },
+    );
+    const outcome = await generateCompactionSummary(d, summaryInput(longPrefix));
+    expect(outcome).toMatchObject({ ok: true, summary: 'A brief full summary' });
+    const [[first, firstOptions], [retry, retryOptions]] = d.generate.mock.calls as [
+      [ModelRequest, { timeoutMs: number; signal: AbortSignal }],
+      [ModelRequest, { timeoutMs: number; signal: AbortSignal }],
+    ];
+    expect(first.responsesOptions.reasoning).toEqual({ effort: 'none' });
+    expect([first.maxOutputTokens, retry.maxOutputTokens]).toEqual([8192, 16384]);
+    expect(first.responses.fullInput).toEqual(retry.responses.fullInput);
+    expect(retry.budget).toMatchObject({
+      estimatedInputTokens: estimateResponsesInputTokens(retry),
+      reservedTotalTokens: estimateResponsesInputTokens(retry) + 16384,
+    });
+    expect(retry.callGroupId).toBe(first.callGroupId);
+    expect(retry.id).not.toBe(first.id);
+    expect(retryOptions.signal).toBe(firstOptions.signal);
+    expect(retryOptions.timeoutMs).toBeLessThan(firstOptions.timeoutMs);
+  },
+);
+
+it('shortens to complete units at the output cap and never accepts a second truncation', async () => {
+  const d = generator(
+    [
+      { finishReason: 'length', text: 'Partial' },
+      { finishReason: 'length', text: 'Still incomplete' },
+    ],
+    { maxOutputTokens: 2048 },
+  );
+  await expect(generateCompactionSummary(d, summaryInput(longPrefix))).resolves.toEqual({
+    ok: false,
+    reason: 'incomplete_summary',
+  });
+  expect(d.generate).toHaveBeenCalledTimes(2);
+  const [first, retry] = d.generate.mock.calls.map(([request]) =>
+    JSON.stringify(request.responses.fullInput),
+  );
+  expect(first).toContain('Keep the last finding.');
+  expect(retry).not.toContain('Keep the last finding.');
+  expect(retry).toContain('Keep independent constraints.'.repeat(1));
+});
+
+it('retries a Provider input-window rejection with a smaller complete prefix and unchanged output', async () => {
+  const d = generator([
+    { finishReason: 'stop', text: 'Unused' },
+    { finishReason: 'stop', text: 'Early constraints retained.' },
+  ]);
+  d.generate.mockRejectedValueOnce(
+    Object.assign(new Error('private provider message'), {
+      error: { code: 'context_overflow' },
+    }),
+  );
+  const result = await generateCompactionSummary(d, summaryInput(longPrefix));
+  expect(result).toMatchObject({
+    ok: true,
+    plan: { items: [longPrefix[0]], halvings: 1 },
+  });
+  const [first, second] = d.generate.mock.calls.map(([request]) => request);
+  expect(first?.maxOutputTokens).toBe(second?.maxOutputTokens);
+  expect(second!.budget.estimatedInputTokens).toBeLessThan(first!.budget.estimatedInputTokens);
+});
+
+it('requires a net estimated token saving even when the candidate has fewer characters', async () => {
+  const d = generator([{ finishReason: 'stop', text: '字'.repeat(1200) }]);
+  const items = [item(1, 'a'.repeat(2200)), item(2, 'b'.repeat(2200), 'assistant')];
+  await expect(generateCompactionSummary(d, summaryInput(items))).resolves.toEqual({
+    ok: false,
+    reason: 'summary_not_shorter',
+  });
+  expect(d.generate).toHaveBeenCalledTimes(1);
+});
+
+it('stops a truncation retry when the remaining summary time expires', async () => {
+  const d = generator([{ finishReason: 'length', text: 'Incomplete summary' }]);
+  d.generate.mockImplementationOnce(d.generate.getMockImplementation()!);
+  d.generate.mockImplementationOnce(async (_request, { signal }) => {
+    await delay(500, undefined, { signal });
+    throw new Error('Expected deadline to stop this request');
+  });
+  await expect(
+    generateCompactionSummary(d, {
+      ...summaryInput(longPrefix),
+      options: { summaryTimeoutMs: 100 },
+    }),
+  ).resolves.toEqual({ ok: false, reason: 'summary_timeout' });
+  expect(d.generate).toHaveBeenCalledTimes(2);
+});
+
+it('allows only the known safe compaction error through the Host command envelope', () => {
+  const safe = commandFailure(
+    'request',
+    new RuntimeError('COMPACTION_FAILED', 'Automatic compaction skipped: summary_call_failed'),
+    'diagnostic',
+  );
+  expect(safe.error.message).toBe(
+    'Automatic compaction skipped: summary_call_failed [diagnosticId: diagnostic]',
+  );
+  const unsafe = commandFailure(
+    'request',
+    new RuntimeError('COMPACTION_FAILED', 'Automatic compaction skipped: private response content'),
+    'diagnostic',
+  );
+  expect(unsafe.error.message).toBe('Command failed [diagnosticId: diagnostic]');
+});
+
+it('uses the retained pointer for durable tool pruning when measuring compression', async () => {
+  const call = 'durably-pruned' as ToolCallId;
+  const pruned: SurfaceItem = {
+    ...item(3, 'ignored'),
+    message: {
+      ...route,
+      id: 'old-tool' as SurfaceItem['message']['id'],
+      turnId: 'earlier-turn' as TurnId,
+      role: 'tool',
+      result: {
+        toolCallId: call,
+        effect: 'none',
+        outcome: {
+          status: 'success',
+          content: [{ type: 'text', text: 'raw old diagnostic '.repeat(900) }],
+        },
+      },
+    },
+  };
+  const d = generator([{ finishReason: 'stop', text: 'Generated without useful compression. '.repeat(100) }]);
+  await expect(
+    generateCompactionSummary(d, {
+      ...summaryInput([item(1, 'One small requirement'), item(2, 'Prior observation', 'assistant'), pruned]),
+      prunedToolCallIds: [call],
+    }),
+  ).resolves.toEqual({ ok: false, reason: 'summary_not_shorter' });
+  const wire = JSON.stringify(d.generate.mock.calls[0]?.[0].responses.fullInput);
+  expect(wire).toContain('Output retained locally');
+  expect(wire).not.toContain('raw old diagnostic');
+});
+
+it('keeps a candidate valid when a settled step is appended and rejects changed prefix pruning', async () => {
+  const call = 'call-from-prefix' as ToolCallId;
+  const oldToolItem: SurfaceItem = {
+    ...item(3, 'unused'),
+    message: {
+      ...route,
+      id: 'tool-message' as SurfaceItem['message']['id'],
+      turnId: 'earlier-turn' as TurnId,
+      role: 'tool',
+      result: {
+        toolCallId: call,
+        effect: 'none',
+        outcome: { status: 'success', content: [{ type: 'text', text: 'output' }] },
+      },
+    },
+  };
+  let current: SessionSurface = {
+    agentSessionId: route.agentSessionId,
+    projectionVersion: 1,
+    lastStreamSeq: 8,
+    throughPosition: '8' as EventPosition,
+    generation: 1,
+    items: [longPrefix[0]!, longPrefix[1]!, oldToolItem, item(4, 'tail', 'assistant')],
+    groups: [],
+    pendingRequestIds: [],
+    continuations: [],
+  };
+  const make = generator([{ finishReason: 'stop', text: 'Earlier constraints and tool result' }]);
+  let saved: CommitReceipt | undefined;
+  const append = vi.fn(async (_key, events: readonly EventIntent[]) => {
+    saved = { events } as unknown as CommitReceipt;
+    return saved;
+  });
+  const deps = {
+    ...make,
+    surface: { read: async () => current },
+    state: { turn: async (id: TurnId) => ({ status: id === turnId ? 'running' : 'completed' }) } as never,
+    journal: {
+      append,
+      receipt: async () => saved ?? null,
+      event: (type: string, scope: unknown, payload: unknown) => ({ type, scope, payload }),
+    } as never,
+  };
+  const prepared = await prepareAutoCompaction(deps, {
+    ...summaryInput(current.items),
+    route,
+    contextWindow: 100_000,
+    options: { minRecentSteps: 1, tailWindowRatio: 0 },
+  });
+  if (!prepared.prepared) throw new Error(prepared.reason);
+  current = { ...current, prunedToolCallIds: [call] };
+  await expect(commitAutoCompaction(deps, prepared.candidate)).resolves.toEqual({
+    compacted: false,
+    reason: 'stale_candidate',
+  });
+  expect(append).not.toHaveBeenCalled();
+  current = {
+    ...current,
+    prunedToolCallIds: [],
+    lastStreamSeq: 14,
+    items: [...current.items, item(5, 'settled tail step', 'assistant')],
+  };
+  const committed = await commitAutoCompaction(deps, prepared.candidate);
+  expect(committed).toMatchObject({ compacted: true, replacedCount: 3, boundary: 'step_prefix' });
+  expect(append.mock.calls[0]?.[1][0]).toMatchObject({
+    payload: {
+      compaction: {
+        expectedSurfaceSeq: 14,
+        replacedMessageIds: ['message-1', 'message-2', 'tool-message'],
+      },
+    },
+  });
+  await expect(commitAutoCompaction(deps, prepared.candidate)).resolves.toEqual(committed);
+  expect(append).toHaveBeenCalledTimes(1);
+});

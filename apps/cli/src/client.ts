@@ -17,6 +17,7 @@ import type { ProtocolReply } from '@saturn-universe/protocol';
 import { CliError, isHostConnectionError, safeCode } from './cli-diagnostics.js';
 
 export const MAX_HOST_REQUEST_TIMEOUT_MS = 30_000;
+const MAX_COMPACTION_REQUEST_TIMEOUT_MS = 605_000;
 
 type HostReply =
   | Extract<ProtocolReply, { ok: true }>
@@ -41,7 +42,7 @@ export async function request(
   target: HostTarget,
   command: unknown,
   commandId: string,
-  timeoutMs = MAX_HOST_REQUEST_TIMEOUT_MS,
+  timeoutMs?: number,
   signal?: AbortSignal,
 ): Promise<HostReply> {
   signal?.throwIfAborted();
@@ -52,7 +53,11 @@ export async function request(
   } catch {
     throw new CliError('INVALID_COMMAND');
   }
-  const timeout = Math.min(timeoutMs, MAX_HOST_REQUEST_TIMEOUT_MS);
+  const maximum =
+    decoded.command.type === 'surface.compact'
+      ? MAX_COMPACTION_REQUEST_TIMEOUT_MS
+      : MAX_HOST_REQUEST_TIMEOUT_MS;
+  const timeout = Math.min(timeoutMs ?? maximum, maximum);
   if (!Number.isFinite(timeout) || timeout < 0) throw new RangeError('Invalid Host request timeout');
   const transport = typeof target === 'string' ? localHostTransport(target) : target;
   const frame = await transport.exchange(decoded, timeout, signal);

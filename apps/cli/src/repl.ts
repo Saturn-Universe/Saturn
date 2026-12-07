@@ -197,7 +197,7 @@ function formatCliError(error: unknown): string {
     if (error.code === 'SANDBOX_UNAVAILABLE' || error.code === 'SANDBOX_IMAGE_MISSING') {
       return `Error: ${error.code} (diagnosticId=${error.diagnosticId}). Sandbox runtime or image is unavailable; build images via docker/sandboxes/build.sh or pass --allow-unsafe-sandbox-fallback for local debugging.`;
     }
-    return `Error: ${formatCommandDiagnostic(error, '/reconcile')}`;
+    return `Error: ${formatCommandDiagnostic(error, '/reconcile', '/compact')}`;
   }
   if (error instanceof Error) return `Error: ${error.message}`;
   return 'Error: Command failed';

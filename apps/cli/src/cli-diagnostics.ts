@@ -52,7 +52,11 @@ export function formatDiagnosticReference(error: CliDiagnostic): string {
   return `${safeCode(error.code)} diagnosticId=${error.diagnosticId}`;
 }
 
-export function formatCommandDiagnostic(error: CliDiagnostic, reconcile = 'saturn reconcile'): string {
+export function formatCommandDiagnostic(
+  error: CliDiagnostic,
+  reconcile = 'saturn reconcile',
+  compact = 'saturn compact RUN_ID',
+): string {
   const reference = formatDiagnosticReference(error);
   if (error.submissionId)
     return `${reference}\nThe submission receipt could not be confirmed. Repeat the same command with --command-id ${JSON.stringify(error.submissionId)} to recover the original submission.`;
@@ -60,6 +64,13 @@ export function formatCommandDiagnostic(error: CliDiagnostic, reconcile = 'satur
   if (detail?.kind === 'run_transition') return reference + '\n' + detail.reason;
   if (detail?.kind === 'session_busy')
     return `${reference}\nThe session already has a Run. Follow it with saturn attach ${detail.activeRunId}.`;
+  if (detail?.kind === 'compaction_failed') {
+    const hint =
+      compact === '/compact'
+        ? `压缩失败，历史已保留（${detail.reason}）。可用 /compact --summary "…" 提供手动摘要。`
+        : `Compaction did not change the history (${detail.reason}). To provide a manual summary, use ${compact} --summary "..."`;
+    return `${reference}\n${hint}`;
+  }
   if (error.code !== 'SESSION_UNRESOLVED_TOOL_CALLS') return reference;
 
   const calls = detail?.kind === 'unresolved_tool_calls' ? detail.calls : [];

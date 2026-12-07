@@ -65,7 +65,13 @@ const usageBucket = z.object({
 const sessionUsage = z.object({
   sessionId: id,
   model: z.object({ providerId: z.string(), modelId: z.string(), profileRef: z.string() }).optional(),
-  latest: z.object({ ...usageCounts, outputTokensPerSec: z.number().nonnegative().optional() }).optional(),
+  latest: z
+    .object({
+      ...usageCounts,
+      outputTokensPerSec: z.number().nonnegative().optional(),
+      windowInputTokens: count.optional(),
+    })
+    .optional(),
   main: usageBucket,
   subagent: usageBucket,
   total: usageBucket,

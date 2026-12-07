@@ -457,22 +457,43 @@ it('completes 32 serial tool rounds with opaque reasoning and paged large output
   }
 }, 45000);
 
-it('restores a context checkpoint after Host restart without starting the settled calls again', async () => {
+it('continues after two settled tools at high context usage without a resume command', async () => {
   const f = await setup((_body, index) => ({
     response:
       index >= 2
-        ? nativeResponse([textItem('RESUMED')])
+        ? nativeResponse([textItem('DONE')])
         : nativeResponse([tool('read_file', { path: '.' }, `checkpoint-call-${index}`)], {
             usage: { input_tokens: 23200, output_tokens: 10, total_tokens: 23210 },
           }),
   }));
   try {
+    const run = await submit(f, 'Continue inspecting this workspace.');
+    await attach(f, run.runId, 'completed');
+    expect(f.fixture.requests).toHaveLength(3);
+    const events = facts(f.root);
+    expect(events.filter((event: any) => event.event_type === 'tool.call.settled')).toHaveLength(2);
+    expect(events.some((event: any) => event.event_type === 'run.failed')).toBe(false);
+  } finally {
+    await f.close();
+  }
+}, 45000);
+
+it('restores a budget checkpoint after Host restart without starting the settled calls again', async () => {
+  const f = await setup(
+    (_body, index) => ({
+      response:
+        index >= 2
+          ? nativeResponse([textItem('RESUMED')])
+          : nativeResponse([tool('read_file', { path: '.' }, `checkpoint-call-${index}`)]),
+    }),
+    { max_model_attempts: 2 },
+  );
+  try {
     const original = await submit(f, 'Continue inspecting this workspace.');
     await attach(f, original.runId, 'failed');
     const terminal = facts(f.root).find((event: any) => event.event_type === 'run.failed');
     expect(terminal.payload.error).toMatchObject({
-      code: 'CONTEXT_CHECKPOINT',
-      budget: { resource: 'context' },
+      budget: { resource: 'modelAttempts' },
       checkpoint: { summary: expect.stringContaining('2 tools settled') },
     });
     expect(f.fixture.requests).toHaveLength(2);

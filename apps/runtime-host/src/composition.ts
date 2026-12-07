@@ -758,7 +758,6 @@ async function assembleRuntime(
     id: randomUUID,
     liveText: liveProgress,
     liveAgents: liveProgress,
-    checkpointOnContextPressure: true,
   });
   const stop = new AbortController();
   const semanticJudge = createSemanticCompletionJudge({
@@ -2382,6 +2381,7 @@ async function assembleRuntime(
           ...(liveOutputTokensPerSec !== undefined
             ? {
                 latest: {
+                  ...usage.latest,
                   inputTokens: usage.latest?.inputTokens ?? 0,
                   cachedInputTokens: usage.latest?.cachedInputTokens ?? 0,
                   outputTokens: usage.latest?.outputTokens ?? 0,

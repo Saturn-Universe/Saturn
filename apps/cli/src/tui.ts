@@ -394,14 +394,17 @@ function fitCell(text: string, width: number): string {
 
 function renderDockMetadata(model: OrbitalViewModel, cols: number, p: Painter): string[] {
   const isMain = (model.teamMember ?? 'main') === 'main';
-  const contextWindow = model.usage?.contextWindow ?? (isMain ? model.contextWindow : undefined);
+  const inputLimit = model.usage?.windowInputTokens;
+  const contextWindow =
+    inputLimit ?? model.usage?.contextWindow ?? (isMain ? model.contextWindow : undefined);
   const {
     lastInputTokens: lastInput,
     lastOutputTokens: lastOutput,
     lastCachedInputTokens: lastCached,
     outputTokensPerSec: tps,
   } = model.usage ?? {};
-  const used = lastInput === undefined ? undefined : lastInput + (lastOutput ?? 0);
+  const used =
+    lastInput === undefined ? undefined : lastInput + (inputLimit === undefined ? (lastOutput ?? 0) : 0);
   const context =
     used !== undefined && contextWindow !== undefined && contextWindow > 0
       ? {
@@ -646,6 +649,8 @@ function agentStatus(agent: RunProgressLiveAgent, now: number): string {
       ? ''
       : `retry ${agent.retryAttempt}${agent.retryMaxAttempts === undefined ? '' : `/${agent.retryMaxAttempts}`}`;
   switch (agent.phase) {
+    case 'compacting':
+      return '正在整理上下文';
     case 'thinking':
       return [`thinking${duration}`, retry].filter(Boolean).join(' · ');
     case 'streaming':
@@ -687,6 +692,8 @@ function satelliteStatus(
         ? live.phase
         : sat.status;
   switch (phase) {
+    case 'compacting':
+      return { glyph: p.brightCyan(spinner), label: '整理上下文', running: true };
     case 'running':
     case 'running:ro':
     case 'launching':

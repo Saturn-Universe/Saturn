@@ -4,6 +4,7 @@ import {
   renderProgressEvent,
   renderRunDetails,
   renderUnifiedToolBlock,
+  renderUsageCard,
 } from './renderer.js';
 import { stripAnsi } from './terminal-text.js';
 
@@ -31,6 +32,56 @@ it('shows the sanitized provider rejection in the conversation', () => {
     text: message,
     detail: expect.stringContaining('diagnosticId=reference-1'),
   });
+});
+
+it('renders provider overflow and legacy checkpoints with the recovery actions each supports', () => {
+  const event = {
+    type: 'run.failed',
+    position: '1',
+    checkpoint: true,
+    error: {
+      code: 'context_overflow',
+      diagnosticId: 'reference-1',
+      message: 'Context overflow persisted with no safe prefix to reduce.',
+    },
+  } as const;
+  expect(renderConversationEvent(event)).toMatchObject({
+    text: expect.stringMatching(/^服务商报告上下文超出上限.*\/compact.*\/resume/),
+    detail: expect.stringContaining(event.error.message),
+  });
+  expect(renderConversationEvent({ ...event, checkpoint: false })).toMatchObject({
+    text: expect.stringMatching(/^服务商报告上下文超出上限.*\/compact.*缩短当前输入/),
+  });
+  expect(
+    renderConversationEvent({
+      ...event,
+      error: { code: 'CONTEXT_CHECKPOINT', diagnosticId: 'reference-1' },
+      limit: { resource: 'context', used: 492_749, max: 615_936 },
+    })?.text,
+  ).toBe('上下文接近上限 · 预计 492749/615936 token · 已保存进度，输入 /resume 继续');
+});
+
+it('shows the recorded input budget on the usage card and accepts older usage records', () => {
+  const counts = { inputTokens: 480_000, outputTokens: 20_000, cachedInputTokens: 0, reasoningTokens: 0 };
+  const usage = {
+    sessionId: 'session',
+    contextWindow: 1_000_000,
+    latest: counts,
+    main: { ...counts, requests: 1, unknownUsageRequests: 0 },
+    subagent: {
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedInputTokens: 0,
+      reasoningTokens: 0,
+      requests: 0,
+      unknownUsageRequests: 0,
+    },
+    total: { ...counts, requests: 1, unknownUsageRequests: 0 },
+  };
+  expect(stripAnsi(renderUsageCard(usage))).toContain('500k / 1M (50.0%)');
+  expect(
+    stripAnsi(renderUsageCard({ ...usage, latest: { ...counts, windowInputTokens: 615_936 } })),
+  ).toContain('480k / 616k (77.9%)');
 });
 
 it('shows the worker and the completed response count when a worker reaches its round limit', () => {
