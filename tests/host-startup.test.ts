@@ -5,6 +5,7 @@ import { connect } from 'node:net';
 import type { Socket } from 'node:net';
 import { once } from 'node:events';
 import { resolveHostEndpoint } from '@saturn-universe/protocol';
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { createHostLogger } from '../apps/runtime-host/src/logger.js';
 
 const startup = vi.hoisted(() => {
@@ -174,7 +175,7 @@ it('opens its real IPC listener and emits ready only after recovery initializati
       'shutdown',
       'blocked-mutation',
     ]);
-    const log = await readFile(path.join(root, '.saturn', 'host-diagnostics.jsonl'), 'utf8');
+    const log = await readFile(path.join(workspaceDataDir(root), 'host-diagnostics.jsonl'), 'utf8');
     const records = log
       .trim()
       .split('\n')
