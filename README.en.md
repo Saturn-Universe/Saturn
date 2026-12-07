@@ -79,7 +79,7 @@ In CI or a managed container, inject `SATURN_PROVIDER_BASE_URL`, `SATURN_PROVIDE
 - Model requests reuse stable tool definitions and conversation history. Supported Anthropic and OpenAI Chat endpoints receive their respective prompt-cache options.
 - New workspaces store runtime data under `$SATURN_HOME/workspaces/`. Existing databases retain their locations, and completed runs can be archived in the background.
 
-See the [full changelog](https://saturn-universe.github.io/Saturn-docs/en/changelog#v0-1-3).
+Back up runtime data before upgrading an existing workspace. Use that backup if you downgrade, since older Hosts cannot read archived databases. See the [full changelog](https://saturn-universe.github.io/Saturn-docs/en/changelog#v0-1-3).
 
 ## Highlights
 
