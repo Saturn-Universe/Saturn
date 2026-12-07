@@ -1,4 +1,13 @@
 import { compressStoredJson, decompressStoredJson, unpackStoredJson } from './stored-json.js';
+import {
+  applyCheckpointDelta,
+  checkpointDelta,
+  decodeCheckpointFrames,
+  encodeCheckpointFrames,
+  isCheckpointDelta,
+  isFramedCheckpoint,
+} from './checkpoint-frames.js';
+import { archiveContexts, archivedCheckpoint, type ArchiveContext } from './archive-context.js';
 import { createHash } from 'node:crypto';
 import { isEventPosition, RuntimeError } from '@saturn-universe/core';
 import type { EventPosition } from '@saturn-universe/core';
@@ -22,13 +31,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function decodeCheckpoint(serialized: string): ProjectionState {
-  let stored: unknown;
-  try {
-    stored = JSON.parse(serialized);
-  } catch {
-    throw new RuntimeError('REBUILD_REQUIRED', 'invalid checkpoint data');
-  }
+function validateCheckpoint(stored: unknown): ProjectionState {
   if (!isRecord(stored) || !isEventPosition(stored.through))
     throw new RuntimeError('REBUILD_REQUIRED', 'invalid checkpoint data');
   const storedIndexes = stored.indexes;
@@ -93,23 +96,45 @@ export function readCheckpoint(db: Database, generation: number, head: EventPosi
     throw new RuntimeError('REBUILD_REQUIRED', 'missing or outdated checkpoint');
   if (!row.command_boundary)
     throw new RuntimeError('REBUILD_REQUIRED', 'checkpoint cursor is not a committed command boundary');
-  let serialized: string | Buffer;
+  let decoded: unknown;
+  let bytes: number;
+  let digest: string;
   try {
-    serialized = Buffer.isBuffer(row.snapshot_json)
-      ? decompressStoredJson(row.snapshot_json)
-      : unpackStoredJson(String(row.snapshot_json));
+    const archive = archiveContexts.get(db);
+    if (archive && row.snapshot_json === archivedCheckpoint) {
+      decoded = archive.base;
+      digest = archive.stateHash;
+      bytes = 4_000_000;
+    } else if (archive && Buffer.isBuffer(row.snapshot_json) && isCheckpointDelta(row.snapshot_json)) {
+      digest = snapshotDigest(row.snapshot_json);
+      const patched = applyCheckpointDelta(row.snapshot_json, archive.base, archive.stateHash);
+      decoded = patched.state;
+      bytes = patched.bytes;
+    } else if (Buffer.isBuffer(row.snapshot_json) && isFramedCheckpoint(row.snapshot_json)) {
+      digest = snapshotDigest(row.snapshot_json);
+      if (digest !== row.snapshot_hash) throw new Error('invalid checkpoint digest');
+      const framed = decodeCheckpointFrames(row.snapshot_json);
+      decoded = framed.state;
+      bytes = framed.bytes;
+    } else {
+      const serialized = Buffer.isBuffer(row.snapshot_json)
+        ? decompressStoredJson(row.snapshot_json)
+        : unpackStoredJson(String(row.snapshot_json));
+      digest = snapshotDigest(serialized);
+      bytes = Buffer.byteLength(serialized);
+      decoded = JSON.parse(typeof serialized === 'string' ? serialized : serialized.toString('utf8'));
+    }
   } catch {
     throw new RuntimeError('REBUILD_REQUIRED', 'invalid checkpoint encoding');
   }
-  const digest = snapshotDigest(serialized);
   if (digest !== row.snapshot_hash) throw new RuntimeError('REBUILD_REQUIRED', 'invalid checkpoint digest');
   // The generation digest is populated only for a checkpoint at the head.
   if (active.digest !== null && (row.cursor !== head || active.digest !== digest))
     throw new RuntimeError('REBUILD_REQUIRED', 'checkpoint does not match the projection generation digest');
-  const state = decodeCheckpoint(typeof serialized === 'string' ? serialized : serialized.toString('utf8'));
+  const state = validateCheckpoint(decoded);
   if (state.through !== row.cursor || BigInt(state.through) > BigInt(head))
     throw new RuntimeError('REBUILD_REQUIRED', 'invalid checkpoint cursor');
-  return { state, bytes: typeof serialized === 'string' ? Buffer.byteLength(serialized) : serialized.length };
+  return { state, bytes };
 }
 
 export interface CheckpointTarget {
@@ -123,8 +148,29 @@ export interface CheckpointData extends CheckpointTarget {
   bytes: number;
 }
 
-export function encodeProjectionCheckpoint(state: ProjectionState, generation: number): CheckpointData {
-  const serialized = Buffer.from(JSON.stringify(state));
+export function encodeProjectionCheckpoint(
+  state: ProjectionState,
+  generation: number,
+  archive?: ArchiveContext,
+): CheckpointData {
+  if (archive) {
+    const { compressed, bytes } = checkpointDelta(state, archive.base, archive.stateHash);
+    return { generation, position: state.through, compressed, digest: snapshotDigest(compressed), bytes };
+  }
+  // Short histories keep the inexpensive single-frame path. Long runs can exceed
+  // V8's maximum string length even when the compressed checkpoint is small.
+  if (BigInt(state.through) >= 4096n) {
+    const { compressed, bytes } = encodeCheckpointFrames(state);
+    return { generation, position: state.through, compressed, digest: snapshotDigest(compressed), bytes };
+  }
+  let serialized: Buffer;
+  try {
+    serialized = Buffer.from(JSON.stringify(state));
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    const { compressed, bytes } = encodeCheckpointFrames(state);
+    return { generation, position: state.through, compressed, digest: snapshotDigest(compressed), bytes };
+  }
   return {
     generation,
     position: state.through,

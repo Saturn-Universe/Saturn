@@ -18,8 +18,8 @@ export interface Statement {
 export interface Database {
   function<Args extends SqlValue[]>(
     name: string,
-    options: { deterministic: boolean },
-    fn: (...args: Args) => string | null,
+    options: { deterministic: boolean; varargs?: boolean; safeIntegers?: boolean },
+    fn: (...args: Args) => SqlValue,
   ): void;
   prepare(sql: string): Statement;
   exec(sql: string): void;
@@ -32,6 +32,7 @@ export interface Database {
     immediate(...args: Args): T;
   };
   backup(destination: string): Promise<unknown>;
+  serialize(): Buffer;
   close(): void;
 }
 // Both SQLite drivers support positional read statements. BLOBs use Uint8Array in node:sqlite.
@@ -42,7 +43,7 @@ export interface ReadDatabase {
   };
 }
 const NativeSqlite = createRequire(import.meta.url)('better-sqlite3') as new (
-  path: string,
+  path: string | Buffer,
   options?: { readonly?: boolean; fileMustExist?: boolean },
 ) => Database;
 

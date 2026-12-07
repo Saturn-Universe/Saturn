@@ -1,6 +1,11 @@
+import { archiveContexts } from './archive-context.js';
 import { eventPositionCodec, RuntimeError } from '@saturn-universe/core';
 import type { EventPosition, RuntimeEvent } from '@saturn-universe/core';
-import { createProjectionReplay, type ProjectionState } from '@saturn-universe/projections';
+import {
+  createProjectionReplay,
+  projectBatchWithChanges,
+  type ProjectionState,
+} from '@saturn-universe/projections';
 import type { Database, Row, Statement } from './driver.js';
 import { canonicalDigest } from './integrity.js';
 import { decodeStoredRuntimeEvent } from './validation.js';
@@ -104,7 +109,15 @@ export function replayTail(
   through: EventPosition,
   recordCause?: (event: RuntimeEvent) => void,
 ): ProjectionState {
-  const apply = createProjectionReplay(state, canonicalDigest);
+  // A packed checkpoint shares unchanged objects with its immutable base.
+  // Copy on write when replaying its tail so later checkpoint deltas compare
+  // against the original state.
+  const apply =
+    archiveContexts.has(db) && recordCause === undefined
+      ? (events: RuntimeEvent[]) => {
+          state = projectBatchWithChanges(state, events, canonicalDigest).state;
+        }
+      : createProjectionReplay(state, canonicalDigest);
   let batch: RuntimeEvent[] = [];
   for (const { event, endsCommand } of readCompleteEventLog(
     db,

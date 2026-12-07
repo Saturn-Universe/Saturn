@@ -1,3 +1,4 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -40,7 +41,7 @@ async function setup(
 ) {
   const fixture = await modelFixture(handler);
   const root = await mkdtemp(path.resolve('.tmp/m7-cli-'));
-  const filename = path.join(root, '.saturn/runtime.sqlite');
+  const filename = path.join(workspaceDataDir(root), 'runtime.sqlite');
   const catalog = path.join(root, '.saturn/config.toml');
   const teamFile = path.join(root, 'team.json');
   await mkdir(path.dirname(catalog));

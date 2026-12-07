@@ -1,10 +1,12 @@
 """Exercise an unpacked platform archive from outside the source checkout."""
 import argparse
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import stat
+import sqlite3
 import subprocess
 import tempfile
 from zipfile import ZipFile
@@ -103,9 +105,16 @@ def verify(archive, node, scenarios):
             return workspace_id
 
         workspace_id = with_host(work, initialize, '--mode', 'default@1', cwd=work)
+        command('compact', work)
+        query_file = root / 'query.sqlite'
+        command('export-sqlite', work, query_file)
+        with closing(sqlite3.connect(query_file)) as query:
+            if not query.execute('SELECT count(*) FROM events_decoded WHERE json_valid(payload_json)').fetchone()[0]:
+                raise RuntimeError('Packaged SQLite export is missing its event history')
         command('backup', work, backup)
         command('restore', work, backup, success=False)
-        (work / '.saturn').rename(work / '.saved-state')
+        [runtime_db] = (saturn_home / 'workspaces').glob('*/runtime.sqlite')
+        runtime_db.parent.rename(root / 'saved-state')
         restored = json.loads(command('restore', work, backup))
         if (restored['eventCount'] <= 0
                 or with_host(work, lambda: cli(work, 'init')['workspaceId'],

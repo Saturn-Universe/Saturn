@@ -1,3 +1,4 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -68,7 +69,7 @@ it(
         type: 'run.submit',
         input: { workspaceId, sessionId, content: [{ type: 'text', text: 'Start' }], config: {} },
       });
-      const log = path.join(cwd, '.saturn/host-diagnostics.jsonl');
+      const log = path.join(workspaceDataDir(cwd, env), 'host-diagnostics.jsonl');
       const diagnostic = await until(
         async () =>
           (await readFile(log, 'utf8'))
@@ -256,7 +257,7 @@ it(
           requests: 2,
         },
       });
-      const eventFacts = facts(cwd) as {
+      const eventFacts = facts(cwd, env) as {
         event_type: string;
         run_id: string;
         payload: Record<string, unknown>;
@@ -281,7 +282,9 @@ it(
         expect.stringMatching(/transport \((?:UND_ERR_SOCKET|ECONNRESET)\)/),
         expect.stringMatching(/transport \((?:UND_ERR_SOCKET|ECONNRESET)\)/),
       ]);
-      const diagnostics = (await readFile(path.join(cwd, '.saturn/host-diagnostics.jsonl'), 'utf8'))
+      const diagnostics = (
+        await readFile(path.join(workspaceDataDir(cwd, env), 'host-diagnostics.jsonl'), 'utf8')
+      )
         .trim()
         .split(/\r?\n/)
         .map((line) => JSON.parse(line));
@@ -316,7 +319,7 @@ it(
       expect(await host.exited).toBe(0);
 
       // Simulate an older installation by putting the historical estimates back into its EventLog.
-      const filename = path.join(cwd, '.saturn/runtime.sqlite');
+      const filename = path.join(workspaceDataDir(cwd, env), 'runtime.sqlite');
       const db = new Sqlite(filename);
       try {
         db.exec('DROP TRIGGER events_no_update');

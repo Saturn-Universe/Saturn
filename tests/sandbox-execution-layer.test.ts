@@ -1,3 +1,4 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -722,7 +723,7 @@ fallback_policy = "fail_closed"
     }
   });
 
-  it('resolves a trusted Mode plugin’s sandbox settings separately for each Run', async () => {
+  it('resolves a trusted Mode plugin鈥檚 sandbox settings separately for each Run', async () => {
     const stub = createMockRunner();
     const f = await createSandboxHarness(() => ({ response: nativeResponse() }), { runner: stub.runner });
     try {
@@ -848,7 +849,7 @@ allowed_tools = ["device_report"]
         })) as { runId: RunId };
         await f.waitFor(runId, 'completed', 30000);
         await f.stop();
-        const jobs = path.join(f.root, '.saturn', 'sessions', sessionId, 'plugins', 'report', 'jobs');
+        const jobs = path.join(workspaceDataDir(f.root), 'sessions', sessionId, 'plugins', 'report', 'jobs');
         const [handle] = await readdir(jobs);
         const report = path.join(jobs, handle!);
         expect(await readFile(path.join(report, 'files', 'device.txt'), 'utf8')).toMatch(/^0, .+/);
@@ -1107,8 +1108,7 @@ text = "SANDBOX_WORKER_FIXTURE"
           ]),
         );
       const mainMetaFile = path.join(
-        f.root,
-        '.saturn',
+        workspaceDataDir(f.root),
         'sessions',
         sessionId,
         'sandboxes',
@@ -2025,8 +2025,9 @@ fallback_policy = "fail_closed"
 
       // 3. Option B per-session sandbox isolation: an async coordinator snapshots its session assets directory
       const sessionRoot = path.join(dir, 'isolated-session-ws');
-      const sessADir = path.join(sessionRoot, '.saturn', 'sessions', 'sess-alpha', 'assets', 'chal-1');
-      const sessBDir = path.join(sessionRoot, '.saturn', 'sessions', 'sess-beta', 'assets', 'chal-1');
+      await mkdir(sessionRoot, { recursive: true });
+      const sessADir = path.join(workspaceDataDir(sessionRoot), 'sessions', 'sess-alpha', 'assets', 'chal-1');
+      const sessBDir = path.join(workspaceDataDir(sessionRoot), 'sessions', 'sess-beta', 'assets', 'chal-1');
       await mkdir(sessADir, { recursive: true });
       await mkdir(sessBDir, { recursive: true });
       await writeFile(path.join(sessionRoot, 'root-unrelated.txt'), 'do-not-copy', 'utf8');
@@ -2067,7 +2068,9 @@ fallback_policy = "fail_closed"
       expect(mgrSess.isAgentIsolated(runA, mainA)).toBe(true);
 
       const mainASpec = mockSess.started[0]!.spec;
-      expect(mainASpec.workDirHost).toContain(path.join('.saturn', 'sessions', 'sess-alpha', 'sandboxes'));
+      expect(mainASpec.workDirHost).toContain(
+        path.join(workspaceDataDir(sessionRoot), 'sessions', 'sess-alpha', 'sandboxes'),
+      );
       await expect(access(path.join(mainASpec.workDirHost, 'root-unrelated.txt'))).rejects.toThrow();
       expect(await readFile(path.join(mainASpec.workDirHost, 'chal-1', 'flag.txt'), 'utf8')).toBe(
         'alpha-secret',
@@ -2272,7 +2275,7 @@ fallback_policy = "fail_closed"
   });
 });
 
-it('activates a second sandbox Mode without reaping the first Mode’s active container', async () => {
+it('activates a second sandbox Mode without reaping the first Mode鈥檚 active container', async () => {
   const mock = createMockRunner();
   const list = vi.spyOn(mock.runner, 'listManagedContainers');
   let release!: () => void;
