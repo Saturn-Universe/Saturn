@@ -53,7 +53,7 @@ export function runQueryTools(
     if (typeof value !== 'string') return;
     const text = (redactExportValue(stripVTControlCharacters(value), secrets) as string)
       .replace(
-        /([\w.-]*(?:authorization|api[_-]?key|token|secret|pass(?:word|wd)?|cookie|credential|private[_-]?key)[\w.-]*["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&]+)/gi,
+        /(?<![\w.-])(?=[\w.-]*(?:authorization|api[_-]?key|token|secret|pass(?:word|wd)?|cookie|credential|private[_-]?key))([\w.-]+["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&]+)/gi,
         '$1[REDACTED]',
       )
       .replace(/[\p{Cc}\p{Cf}]/gu, ' ')

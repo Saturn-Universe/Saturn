@@ -51,7 +51,7 @@ it.each(['approval', 'tool_outcome_unknown'] as const)(
         error: { code: 'WRITE_UNCONFIRMED', message: 'acknowledgement lost', retryable: false },
         data: {
           process_id: 'original-process',
-          stdout: '\x1b[31mStarted with fixture-env-secret and fixture-input-secret ' + 'x'.repeat(300),
+          stdout: '\x1b[31mStarted with fixture-env-secret and fixture-input-secret ' + 'x'.repeat(25_000),
           stderr: 'token=wire-only-secret',
         },
       },
