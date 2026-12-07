@@ -1,6 +1,12 @@
 import { Socket, connect } from 'node:net';
 import { expect, it, vi } from 'vitest';
-import { encodeReply, maxFrameBytes } from '@saturn-universe/protocol';
+import { z } from 'zod';
+import {
+  encodeReply,
+  encodeRunProgressLiveAgent,
+  maxFrameBytes,
+  parseRunProgressResult,
+} from '@saturn-universe/protocol';
 import type { ProtocolReply } from '@saturn-universe/protocol';
 import { request } from './client.js';
 import { CliError, formatCommandDiagnostic } from './cli-diagnostics.js';
@@ -1029,6 +1035,10 @@ it.each<[string, Record<string, Extract<ProtocolReply, { ok: true }>['result']>]
   ['a fractional live count', { liveAgents: { main: { ...progressAgent, lastOutputTokens: 0.5 } } }],
   ['a nontext reasoning summary', { liveAgents: { main: { ...progressAgent, reasoningSummary: 12 } } }],
   ['an unknown live phase', { liveAgents: { main: { ...progressAgent, phase: 'unknown' } } }],
+  [
+    'a live activity contradicting the phase',
+    { liveAgents: { main: { ...progressAgent, activity: 'compacting' } } },
+  ],
   ['conflicting live member identities', { liveAgents: { reviewer: progressAgent } }],
   ['a nonarray approval snapshot', { pendingApprovals: progressApproval }],
   ['a nontext approval resource', { pendingApprovals: [{ ...progressApproval, resources: [12] }] }],
@@ -1065,6 +1075,42 @@ it('preserves partial live metrics, fractional rates, and progress extensions', 
     };
     socket.emit('data', encodeReply({ requestId, ok: true, result }));
     await expect(received).resolves.toEqual({ requestId, ok: true, result });
+  } finally {
+    close();
+  }
+});
+
+it('keeps progress readable by a dev.1 client and restores compaction on the current client', async () => {
+  const { socket, received, requestId, close } = openRequest(progressRequest);
+  try {
+    const liveAgent = {
+      ...progressAgent,
+      agentSessionId: 'session' as never,
+      requestId: 'request' as never,
+      phase: 'compacting' as const,
+      windowInputTokens: 615_936,
+    };
+    const wireAgent = { ...encodeRunProgressLiveAgent(liveAgent), extension: true };
+    const oldAgent = z.object({
+      phase: z.enum(['thinking', 'streaming', 'tool', 'waiting_approval', 'retrying', 'idle']).optional(),
+    });
+    expect(oldAgent.parse(wireAgent)).toEqual({ phase: 'thinking' });
+    expect(wireAgent).toMatchObject({ phase: 'thinking', activity: 'compacting' });
+    const result = {
+      ...progressPage,
+      events: [{ ...progressPage.events[0]!, text: 'Details preserved' }],
+      liveAgents: { main: wireAgent, worker: { phase: 'thinking' as const } },
+    };
+    expect(parseRunProgressResult(result)?.liveAgents).toEqual({
+      main: liveAgent,
+      worker: { phase: 'thinking' },
+    });
+    socket.emit('data', encodeReply({ requestId, ok: true, result }));
+    await expect(received).resolves.toEqual({
+      requestId,
+      ok: true,
+      result: { ...result, liveAgents: { ...result.liveAgents, main: { ...liveAgent, extension: true } } },
+    });
   } finally {
     close();
   }
