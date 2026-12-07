@@ -5,6 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { RuntimeError } from '@saturn-universe/core';
 import { isContainedPath } from './path-containment.js';
+import type { ProcessOutput } from './process-output.js';
 import { processWorkerSource } from './process-worker.js';
 
 export interface ProcessScope {
@@ -23,9 +24,11 @@ export interface ProcessStartInput {
   readonly program: string;
   readonly args: readonly string[];
   readonly cwd: string;
-  readonly timeoutMs?: number;
+  /** null uses only the Run deadline; undefined keeps the managed-process default. */
+  readonly timeoutMs?: number | null;
   readonly env?: NodeJS.ProcessEnv;
   readonly stopCommand?: ProcessStopCommand;
+  readonly outputCapture?: { readonly root: string; readonly key: readonly string[] };
 }
 export interface ProcessReadOptions {
   readonly stdoutOffset?: number;
@@ -33,7 +36,9 @@ export interface ProcessReadOptions {
   readonly maxBytes?: number;
   readonly waitMs?: number;
   readonly waitForExit?: boolean;
+  readonly yieldSignal?: AbortSignal;
 }
+type CapturedOutput = Awaited<ReturnType<ProcessOutput['finish']>>;
 export interface ProcessSnapshot {
   readonly processId: string;
   readonly scope: ProcessScope;
@@ -49,7 +54,8 @@ export interface ProcessSnapshot {
   readonly nextStdoutOffset: number;
   readonly nextStderrOffset: number;
   readonly truncated: boolean;
-  readonly deadlineAt: number;
+  readonly deadlineAt: number | null;
+  readonly capturedOutput?: CapturedOutput;
   readonly stopReason?: string;
   readonly startError?: string;
 }
@@ -107,12 +113,18 @@ interface ProcessRecord {
   stderr: string;
   stdoutOffset: number;
   stderrOffset: number;
-  deadlineAt: number;
+  deadlineAt: number | null;
+  outputCapture?: ProcessStartInput['outputCapture'];
+  capturedOutput?: CapturedOutput;
   stopReason?: string;
   startError?: string;
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const processOutputModule = new URL(
+  import.meta.url.endsWith('.ts') ? './process-output.ts' : './process-output.js',
+  import.meta.url,
+).href;
 const matchesScope = (record: ProcessRecord, scope: Partial<ProcessScope>) =>
   Object.entries(scope).every(([key, value]) => record.scope[key as keyof ProcessScope] === value);
 
@@ -260,8 +272,17 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
         return Promise.reject(new RuntimeError('PROCESS_MANAGER_CLOSED', 'Process manager is closed'));
       validateScope(scope, executionKey);
       const id = idFor(scope, executionKey);
+      const timeoutMs = input.timeoutMs === undefined ? 900_000 : input.timeoutMs;
       const fingerprint = createHash('sha256')
-        .update(JSON.stringify([input.program, input.args, input.cwd, input.timeoutMs ?? 900000]))
+        .update(
+          JSON.stringify([
+            input.program,
+            input.args,
+            input.cwd,
+            timeoutMs,
+            ...(input.outputCapture ? [input.outputCapture] : []),
+          ]),
+        )
         .digest('hex');
       const pending = starts.get(id);
       if (pending)
@@ -270,9 +291,8 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
           : Promise.reject(new RuntimeError('PROCESS_KEY_CONFLICT', 'Execution key input changed'));
       const start = async () => {
         signal?.throwIfAborted();
-        const timeoutMs = input.timeoutMs ?? 900000;
-        if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 86400000)
-          throw new RuntimeError('INVALID_ARGUMENTS', 'Process timeout must be 1..86400000 ms');
+        if (timeoutMs !== null && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1))
+          throw new RuntimeError('INVALID_ARGUMENTS', 'Process timeout must be a positive integer');
         const existing = await load(id);
         if (existing) {
           if (existing.fingerprint !== fingerprint)
@@ -283,8 +303,12 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
           return snapshot(await refresh(existing));
         }
         const runDeadline = await options.getRunDeadline?.(scope.runId);
-        const deadlineAt = Math.min(Date.now() + timeoutMs, runDeadline ?? Infinity);
-        if (deadlineAt <= Date.now()) throw new RuntimeError('TIMEOUT', 'Run deadline has already elapsed');
+        const deadlineAt =
+          timeoutMs === null
+            ? (runDeadline ?? null)
+            : Math.min(Date.now() + timeoutMs, runDeadline ?? Infinity);
+        if (deadlineAt !== null && deadlineAt <= Date.now())
+          throw new RuntimeError('TIMEOUT', 'Run deadline has already elapsed');
         const record: ProcessRecord = {
           version: 1,
           processId: id,
@@ -297,6 +321,7 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
           cwd: input.cwd,
           env: input.env ?? processEnvironment(),
           ...(input.stopCommand ? { stopCommand: input.stopCommand } : {}),
+          ...(input.outputCapture ? { outputCapture: input.outputCapture } : {}),
           status: 'starting',
           exitCode: null,
           signal: null,
@@ -334,13 +359,17 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
         }
         // The durable reservation now exists. Cancellation must not erase it.
         try {
-          const worker = spawn(process.execPath, ['-e', processWorkerSource, filename(id)], {
-            cwd: process.cwd(),
-            env: processEnvironment(),
-            detached: true,
-            windowsHide: true,
-            stdio: 'ignore',
-          });
+          const worker = spawn(
+            process.execPath,
+            ['-e', processWorkerSource, filename(id), processOutputModule],
+            {
+              cwd: process.cwd(),
+              env: processEnvironment(),
+              detached: true,
+              windowsHide: true,
+              stdio: 'ignore',
+            },
+          );
           let launchError = false;
           worker.once('error', () => {
             launchError = true;
@@ -368,19 +397,26 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
     },
     async read(id, scope, input = {}, signal) {
       const waitMs = input.waitMs ?? 0;
-      if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 30000)
-        throw new RuntimeError('INVALID_ARGUMENTS', 'waitMs must be 0..30000');
-      const deadline = Date.now() + waitMs;
+      if (!Number.isSafeInteger(waitMs) || waitMs < 0)
+        throw new RuntimeError('INVALID_ARGUMENTS', 'waitMs must be a nonnegative integer');
+      const startedAt = Date.now();
+      const checkCancellation = () => {
+        if (!input.yieldSignal?.aborted || signal?.reason !== input.yieldSignal.reason)
+          signal?.throwIfAborted();
+      };
       for (;;) {
-        signal?.throwIfAborted();
+        checkCancellation();
         const value = snapshot(await refresh(await scoped(id, scope)), input);
+        checkCancellation();
+        const remaining = waitMs - (Date.now() - startedAt);
         if (
+          signal?.aborted ||
           value.status !== 'running' ||
           (!input.waitForExit && (value.stdout || value.stderr)) ||
-          Date.now() >= deadline
+          remaining <= 0
         )
           return value;
-        await sleep(Math.min(25, deadline - Date.now()));
+        await sleep(Math.min(25, remaining));
       }
     },
     async write(id, scope, input, executionKey) {
@@ -498,6 +534,7 @@ function snapshot(record: ProcessRecord, options: ProcessReadOptions = {}): Proc
       outStart + out.length < record.stdoutOffset + stdout.length ||
       errStart + err.length < record.stderrOffset + stderr.length,
     deadlineAt: record.deadlineAt,
+    ...(record.capturedOutput ? { capturedOutput: record.capturedOutput } : {}),
     ...(record.stopReason ? { stopReason: record.stopReason } : {}),
     ...(record.startError ? { startError: record.startError } : {}),
   };

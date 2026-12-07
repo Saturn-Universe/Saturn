@@ -246,7 +246,7 @@ it('preserves historical snapshot bytes across all six tool plugin mount orders'
       const currentSnapshot = await tools.registry.snapshot({ toolSetVersion: current } as RunConfig);
       expect(currentSnapshot.definitions).toEqual(
         expect.arrayContaining([
-          expect.objectContaining({ name: 'shell', version: '2' }),
+          expect.objectContaining({ name: 'shell', version: '3' }),
           expect.objectContaining({ name: 'read_file', version: '6' }),
           expect.objectContaining({ name: 'write_file', version: '3' }),
           expect.objectContaining({ name: 'edit_file', version: '5' }),

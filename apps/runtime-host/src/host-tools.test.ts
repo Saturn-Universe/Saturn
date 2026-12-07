@@ -211,10 +211,21 @@ it('keeps legacy frozen process definitions available and exposes managed tools 
       ]);
     }
     expect(latest.definitions.find(({ name }) => name === 'shell')).toMatchObject({
-      version: '2',
+      version: '3',
       timeoutMs: 300_000,
+      inputSchema: {
+        properties: {
+          timeout_ms: { type: 'integer', minimum: 1 },
+          yield_ms: { type: 'integer', minimum: 0 },
+        },
+      },
+    });
+    const { definition: legacyShell } = await tools.registry.resolve('shell', '2');
+    expect(legacyShell).toMatchObject({
       inputSchema: { properties: { timeout_ms: { maximum: 300_000 }, yield_ms: { maximum: 30_000 } } },
     });
+    expect(tools.registry.validateInput('shell', '3', { command: 'echo OK', yield_ms: 60_000 })).toBe(true);
+    expect(tools.registry.validateInput('shell', '2', { command: 'echo OK', yield_ms: 60_000 })).toBe(false);
     expect(
       latest.definitions.filter(({ name }) =>
         ['search_files', 'run_process', 'start_process'].includes(name),

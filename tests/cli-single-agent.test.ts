@@ -1010,11 +1010,11 @@ it('settles a confirmed process timeout with partial output and continues withou
     (_body, index) => ({
       response: nativeResponse([
         index === 0
-          ? tool('shell', { command: hostNodeScript('timeout.cjs') })
+          ? tool('shell', { command: hostNodeScript('timeout.cjs'), timeout_ms: 1200 })
           : textItem('Observed the timeout; no retry was needed.'),
       ]),
     }),
-    { tool_timeout_ms: 1200, search: 'off' },
+    { tool_timeout_ms: 6000, search: 'off' },
   );
   try {
     await writeFile(
@@ -1024,7 +1024,7 @@ it('settles a confirmed process timeout with partial output and continues withou
     const run = await submit(f, 'Run the diagnostic once and report the observed outcome.');
     await attach(f, run.runId, 'paused');
     const waiting = (await query(f, run.runId)).tools[0];
-    expect(waiting.definition).toMatchObject({ version: '2', abortGraceMs: 5000 });
+    expect(waiting.definition).toMatchObject({ version: '3', abortGraceMs: 5000 });
     expect((await f.cli(...approval(run.runId, waiting))).exitCode).toBe(0);
     await attach(f, run.runId, 'completed');
     const result = (await query(f, run.runId)).tools[0];
@@ -1044,6 +1044,75 @@ it('settles a confirmed process timeout with partial output and continues withou
     expect(f.fixture.requests).toHaveLength(2);
     expect(JSON.stringify(f.fixture.requests[1]!.body.input)).toContain('PARTIAL_OUTPUT');
     expect(facts(f.root).some((event: any) => event.event_type === 'tool.call.outcome_unknown')).toBe(false);
+  } finally {
+    await f.close();
+  }
+}, 30000);
+
+it('yields a long shell wait at the invocation deadline and keeps the same process running', async () => {
+  const f = await setup(
+    async (body, index) => {
+      if (index === 0)
+        return {
+          response: nativeResponse([
+            tool('shell', { command: hostNodeScript('wait.cjs'), yield_ms: 60_000 }),
+          ]),
+        };
+      if (index === 1) {
+        const input = body.input as { type: string; output?: string }[];
+        const output = input.filter(({ type }) => type === 'function_call_output').at(-1)?.output;
+        const { data } = JSON.parse(output!);
+        expect(data).toMatchObject({
+          status: 'running',
+          process_id: expect.stringMatching(/^[a-f0-9]{64}$/),
+          deadline_at: null,
+        });
+        await writeFile(path.join(f.root, 'release.txt'), 'continue\n');
+        return {
+          response: nativeResponse([
+            tool('read_process', {
+              process_id: data.process_id,
+              stdout_offset: data.next_stdout_offset,
+              stderr_offset: data.next_stderr_offset,
+              wait_ms: 3000,
+            }),
+          ]),
+        };
+      }
+      return { response: nativeResponse([textItem('Observed the same process complete.')]) };
+    },
+    { tool_timeout_ms: 2000, search: 'off' },
+  );
+  try {
+    await writeFile(
+      path.join(f.root, 'wait.cjs'),
+      `const fs = require('node:fs');
+fs.appendFileSync('starts.txt', 'once\\n');
+const timer = setInterval(() => {
+  if (fs.existsSync('release.txt')) {
+    clearInterval(timer);
+    console.log('FINISHED_AFTER_YIELD');
+  }
+}, 20);`,
+    );
+    const run = await submit(f, 'Start the diagnostic and inspect its result.');
+    await attach(f, run.runId, 'paused');
+    const waiting = (await query(f, run.runId)).tools[0];
+    expect((await f.cli(...approval(run.runId, waiting))).exitCode).toBe(0);
+    await attach(f, run.runId, 'completed');
+    const { tools } = await query(f, run.runId);
+    expect(tools[0].result.outcome).toMatchObject({
+      status: 'success',
+      data: { status: 'running', process_id: expect.any(String) },
+    });
+    expect(tools[1].result.outcome).toMatchObject({
+      status: 'success',
+      data: {
+        process_id: tools[0].result.outcome.data.process_id,
+        stdout: expect.stringContaining('FINISHED_AFTER_YIELD'),
+      },
+    });
+    expect(await readFile(path.join(f.root, 'starts.txt'), 'utf8')).toBe('once\n');
   } finally {
     await f.close();
   }

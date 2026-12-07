@@ -1690,6 +1690,8 @@ export interface ToolContext {
   /** In-memory revisions from successful file tools, scoped to this Run and agent session. */
   readonly fileSnapshots?: Map<string, string>;
   readonly signal: AbortSignal;
+  /** Source of the invocation deadline within signal, distinct from Run cancellation. */
+  readonly invocationTimeoutSignal?: AbortSignal;
   readonly logger: LoggerPort;
 }
 export interface LoggerPort {

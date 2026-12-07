@@ -39,6 +39,8 @@ const maxReadPageBytes = 32 * 1024;
 export const processTimeoutMs = 30_000;
 export const maxShellTimeoutMs = 300_000;
 const maxManagedYieldMs = 30_000;
+const defaultShellYieldMs = 10_000;
+export const managedShellVersion = '3';
 const defaultReadLines = 200;
 const maxSearchBytes = 4 * 1024;
 const maxMatches = 40;
@@ -145,6 +147,8 @@ export interface WorkspaceToolsOptions {
   readonly streamlined?: boolean;
   /** Register the compact workspace file bindings. */
   readonly compactFiles?: boolean;
+  /** Use the previous shell definition for Runs with a frozen tool binding. */
+  readonly legacyShell?: boolean;
 }
 
 // Approved processes and file changes share a queue for overlapping paths.
@@ -205,6 +209,7 @@ export function createWorkspaceTools(
   options: WorkspaceToolsOptions = {},
 ): ToolBinding[] {
   const streamlined = options.streamlined === true || options.compactFiles === true;
+  const managedShell = streamlined && options.legacyShell !== true;
   const phase2 = streamlined || options.phase2 === true;
   const phase1 = phase2 || (options.phase1 ?? (!options.legacyProcessTools && !options.expandedProcessArgs));
   let processManager = options.processManager;
@@ -221,11 +226,14 @@ export function createWorkspaceTools(
     context.kind === 'container' || context.hostWorkspaceRoot !== undefined;
   const workspaceWriteRoot = (context: ResolvedExecutionContext): string =>
     context.hostWorkspaceRoot ?? context.effectiveRoot;
-  const captureProcessOutput = (context: ToolContext) =>
-    new ProcessOutput(sandboxRoot(context.workingDirectory, targetFor(context)), [
-      context.executionKey,
-      context.attemptId,
-    ]);
+  const processOutputTarget = (context: ToolContext) => ({
+    root: sandboxRoot(context.workingDirectory, targetFor(context)),
+    key: [context.executionKey, context.attemptId],
+  });
+  const captureProcessOutput = (context: ToolContext) => {
+    const { root, key } = processOutputTarget(context);
+    return new ProcessOutput(root, key);
+  };
 
   const resolveInputPath = (
     workingDirectory: string,
@@ -686,20 +694,26 @@ export function createWorkspaceTools(
       );
     if (
       timeout_ms !== undefined &&
-      (!Number.isInteger(timeout_ms) || timeout_ms < 1 || timeout_ms > maxShellTimeoutMs)
+      (!Number.isSafeInteger(timeout_ms) ||
+        timeout_ms < 1 ||
+        (!managedShell && timeout_ms > maxShellTimeoutMs))
     )
       throw new RuntimeError(
         'INVALID_ARGUMENTS',
-        `timeout_ms must be an integer between 1 and ${maxShellTimeoutMs}`,
+        managedShell
+          ? 'timeout_ms must be a positive integer'
+          : `timeout_ms must be an integer between 1 and ${maxShellTimeoutMs}`,
       );
     if (
       streamlined &&
       yield_ms !== undefined &&
-      (!Number.isInteger(yield_ms) || yield_ms < 0 || yield_ms > maxManagedYieldMs)
+      (!Number.isSafeInteger(yield_ms) || yield_ms < 0 || (!managedShell && yield_ms > maxManagedYieldMs))
     )
       throw new RuntimeError(
         'INVALID_ARGUMENTS',
-        `yield_ms must be an integer between 0 and ${maxManagedYieldMs}`,
+        managedShell
+          ? 'yield_ms must be a nonnegative integer'
+          : `yield_ms must be an integer between 0 and ${maxManagedYieldMs}`,
       );
     const ctx = executionContext(workingDirectory, target);
     const effectiveRoot = ctx.effectiveRoot;
@@ -1039,15 +1053,25 @@ export function createWorkspaceTools(
   if (phase1 && !versionedFiles) {
     const shell = binding<ShellInput>(
       'shell',
-      streamlined
-        ? 'Run a command with PowerShell on Windows or sh on POSIX. cwd defaults to the workspace. Short commands finish synchronously and retain large output for read_file. Set yield_ms (0–30000) to return after a brief wait, with a process_id for read_process, write_process or stop_process if still running. timeout_ms sets the hard lifetime.'
-        : 'Run a command string with PowerShell on Windows or sh on POSIX. cwd defaults to the current workspace directory. The timeout defaults to 30 seconds and can be set up to 300,000 ms with timeout_ms. Large output retains the first 8 KiB and last 56 KiB with a full output file for read_file.',
+      managedShell
+        ? 'Run a shell command in the workspace. On the Host, wait up to 10 seconds by default; set yield_ms to request another wait or 0 to return immediately. In a container, set yield_ms to use managed execution. The runtime may return sooner with a process_id for read_process, write_process or stop_process. For managed execution, timeout_ms optionally limits process lifetime in addition to the Run deadline.'
+        : streamlined
+          ? 'Run a command with PowerShell on Windows or sh on POSIX. cwd defaults to the workspace. Short commands finish synchronously and retain large output for read_file. Set yield_ms (0–30000) to return after a brief wait, with a process_id for read_process, write_process or stop_process if still running. timeout_ms sets the hard lifetime.'
+          : 'Run a command string with PowerShell on Windows or sh on POSIX. cwd defaults to the current workspace directory. The timeout defaults to 30 seconds and can be set up to 300,000 ms with timeout_ms. Large output retains the first 8 KiB and last 56 KiB with a full output file for read_file.',
       {
         command: { type: 'string', minLength: 1 },
         cwd: pathSchema,
-        timeout_ms: { type: 'integer', minimum: 1, maximum: maxShellTimeoutMs },
+        timeout_ms: { type: 'integer', minimum: 1, ...(!managedShell ? { maximum: maxShellTimeoutMs } : {}) },
         description: { type: 'string' },
-        ...(streamlined ? { yield_ms: { type: 'integer', minimum: 0, maximum: maxManagedYieldMs } } : {}),
+        ...(streamlined
+          ? {
+              yield_ms: {
+                type: 'integer',
+                minimum: 0,
+                ...(!managedShell ? { maximum: maxManagedYieldMs } : {}),
+              },
+            }
+          : {}),
       },
       ['command'],
       'non_idempotent_write',
@@ -1060,38 +1084,83 @@ export function createWorkspaceTools(
           input.cwd === undefined && context.workspaceWriteDirectory
             ? [context.workspaceWriteDirectory]
             : [cwd!];
-        if (streamlined && input.yield_ms !== undefined) {
+        const yieldMs =
+          input.yield_ms ?? (managedShell && ctx.kind === 'host' ? defaultShellYieldMs : undefined);
+        if (streamlined && yieldMs !== undefined) {
           const scope = processScope(context);
-          const waitUntil = Date.now() + input.yield_ms;
-          const started = await withWorkspaceWrite(
-            workspaceWriteRoot(ctx),
-            context,
-            lockTargets,
-            async () => {
-              if ((await shellResources(input, context.workingDirectory, target))[0] !== cwd)
-                throw new RuntimeError('APPROVAL_SCOPE_CHANGED', 'Resolved shell cwd has changed');
-              const command = {
-                ...ctx.backend.shellInvocation(input.command, target),
-                cwd: cwd!,
-                ...(input.timeout_ms === undefined ? {} : { timeoutMs: input.timeout_ms }),
+          const waitStartedAt = Date.now();
+          const start = async () => {
+            if ((await shellResources(input, context.workingDirectory, target))[0] !== cwd)
+              throw new RuntimeError('APPROVAL_SCOPE_CHANGED', 'Resolved shell cwd has changed');
+            const command = {
+              ...ctx.backend.shellInvocation(input.command, target),
+              cwd: cwd!,
+              ...(managedShell || input.timeout_ms !== undefined
+                ? { timeoutMs: input.timeout_ms ?? null }
+                : {}),
+            };
+            const startInput = ctx.backend.wrapStartProcess
+              ? ctx.backend.wrapStartProcess(command, target, context.executionKey)
+              : command;
+            return processes().start(
+              managedShell
+                ? {
+                    ...startInput,
+                    outputCapture: {
+                      root: sandboxRoot(context.workingDirectory, target),
+                      key: [context.executionKey],
+                    },
+                  }
+                : startInput,
+              scope,
+              context.executionKey,
+              context.signal,
+            );
+          };
+          const wait = async (started: ProcessSnapshot) => {
+            const waitMs = yieldMs - (Date.now() - waitStartedAt);
+            const value =
+              started.status === 'running' && waitMs > 0
+                ? await processes().read(
+                    started.processId,
+                    scope,
+                    {
+                      waitMs,
+                      waitForExit: true,
+                      ...(managedShell && context.invocationTimeoutSignal
+                        ? { yieldSignal: context.invocationTimeoutSignal }
+                        : {}),
+                    },
+                    context.signal,
+                  )
+                : started;
+            return managedShell
+              ? managedShellObservation(value)
+              : processObservation(value, processStartEffect(value), true);
+          };
+          if (input.yield_ms !== undefined)
+            return wait(await withWorkspaceWrite(workspaceWriteRoot(ctx), context, lockTargets, start));
+          // Implicit foreground waits retain the workspace write permit until exit or handoff.
+          return withWorkspaceWrite(workspaceWriteRoot(ctx), context, lockTargets, async () => {
+            const started = await start();
+            try {
+              return await wait(started);
+            } catch (error) {
+              if (!context.signal.aborted) throw error;
+              const stopped = await processes().stop(started.processId, scope);
+              return {
+                effect: stopped.terminationConfirmed ? 'applied' : 'unknown',
+                outcome: {
+                  status: 'cancelled',
+                  error: { code: 'CANCELLED', message: 'Shell command cancelled', retryable: false },
+                  data: {
+                    ...processData(stopped),
+                    terminationConfirmed: stopped.terminationConfirmed,
+                  },
+                },
               };
-              const startInput = ctx.backend.wrapStartProcess
-                ? ctx.backend.wrapStartProcess(command, target, context.executionKey)
-                : command;
-              return processes().start(startInput, scope, context.executionKey, context.signal);
-            },
-          );
-          const waitMs = waitUntil - Date.now();
-          const value =
-            started.status === 'running' && waitMs > 0
-              ? await processes().read(
-                  started.processId,
-                  scope,
-                  { waitMs, waitForExit: true },
-                  context.signal,
-                )
-              : started;
-          return processObservation(value, processStartEffect(value), true);
+            }
+          });
         }
         return withWorkspaceWrite(workspaceWriteRoot(ctx), context, lockTargets, async () => {
           if ((await shellResources(input, context.workingDirectory, target))[0] !== cwd)
@@ -1102,7 +1171,7 @@ export function createWorkspaceTools(
               program: invocation.program,
               args: invocation.args,
               cwd: cwd!,
-              timeoutMs: input.timeout_ms ?? processTimeoutMs,
+              timeoutMs: Math.min(input.timeout_ms ?? processTimeoutMs, maxShellTimeoutMs),
               signal: context.signal,
               output: captureProcessOutput(context),
               effect: 'applied',
@@ -1121,14 +1190,21 @@ export function createWorkspaceTools(
             'PROCESS_OUTCOME_UNKNOWN',
             'A synchronous shell outcome cannot be recovered',
           );
-        return reconcileProcessStart(value, key, true);
+        return reconcileProcessStart(
+          value,
+          key,
+          true,
+          managedShell ? managedShellObservation(value) : undefined,
+        );
       };
     }
     bindings.push({
       ...shell,
       definition: {
         ...shell.definition,
-        ...(streamlined ? { version: '2', supportsReconcile: true } : {}),
+        ...(streamlined
+          ? { version: managedShell ? managedShellVersion : '2', supportsReconcile: true }
+          : {}),
         abortGraceMs: 5000,
       },
     });
@@ -2449,6 +2525,7 @@ function reconcileProcessStart(
   value: ProcessSnapshot,
   key: string,
   actionable = false,
+  observation?: ToolObservation,
 ): ReconciliationDecision {
   const effect = processStartEffect(value);
   if (effect === 'unknown')
@@ -2461,7 +2538,7 @@ function reconcileProcessStart(
     evidenceRef: `process:${value.processId}`,
     result: {
       toolCallId: key.split(':').at(-1)! as ToolCallId,
-      ...processObservation(value, effect, actionable),
+      ...(observation ?? processObservation(value, effect, actionable)),
     },
   };
 }
@@ -2490,7 +2567,13 @@ function processObservation(
         .filter(Boolean)
         .join(', ')
     : '';
-  const truncation = actionable && value.truncated ? '\nOutput truncated.' : '';
+  const spillPath = value.capturedOutput?.spillPath;
+  const truncation =
+    actionable && value.truncated
+      ? spillPath
+        ? `\nOutput truncated. Use read_file at ${spillPath} for the bounded spill output.`
+        : '\nOutput truncated.'
+      : '';
   const continuation =
     actionable && (value.status === 'running' || value.truncated)
       ? `\nRead more with read_process (process_id=${value.processId}, stdout_offset=${value.nextStdoutOffset}, stderr_offset=${value.nextStderrOffset}).`
@@ -2510,7 +2593,41 @@ function processObservation(
   };
 }
 
-function processData(value: ProcessSnapshot): JsonValue {
+function managedShellObservation(value: ProcessSnapshot): ToolObservation {
+  const effect = processStartEffect(value);
+  if (value.status !== 'exited' || value.startError || !value.capturedOutput)
+    return processObservation(value, effect, true);
+
+  const { stdout, stderr, ...capture } = value.capturedOutput;
+  const data = {
+    ...processData(value),
+    ...capture,
+    exitCode: value.exitCode,
+    terminationConfirmed: value.terminationConfirmed,
+  };
+  const error = capture.spillLimitExceeded
+    ? { code: 'PROCESS_OUTPUT_LIMIT_EXCEEDED', message: 'Process output spill limit exceeded' }
+    : value.stopReason === 'deadline'
+      ? { code: 'TIMEOUT', message: 'Process timed out and was terminated' }
+      : capture.spillError
+        ? { code: 'PROCESS_OUTPUT_SPILL_FAILED', message: capture.spillError }
+        : undefined;
+  if (error)
+    return {
+      effect,
+      outcome: { status: 'error', error: { ...error, retryable: false }, data: { ...data, stdout, stderr } },
+    };
+  const spill = capture.spillPath
+    ? `\nOutput truncated (${capture.totalBytes} bytes, ${capture.totalLines} lines). Use read_file at ${capture.spillPath} for the bounded spill output.`
+    : '';
+  return success(
+    `Process exit: ${value.exitCode ?? value.signal}${spill}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+    'applied',
+    data,
+  );
+}
+
+function processData(value: ProcessSnapshot) {
   return {
     process_id: value.processId,
     scope: { ...value.scope },
@@ -2529,6 +2646,7 @@ function processData(value: ProcessSnapshot): JsonValue {
     deadline_at: value.deadlineAt,
     ...(value.stopReason ? { stop_reason: value.stopReason } : {}),
     ...(value.startError ? { start_error: value.startError } : {}),
+    ...(value.capturedOutput?.spillPath ? { spill_path: value.capturedOutput.spillPath } : {}),
   };
 }
 

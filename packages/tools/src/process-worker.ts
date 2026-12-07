@@ -1,5 +1,4 @@
-// Kept as a self-contained Node program so the same supervisor runs from source
-// tests and packaged builds, without a loader or another installed dependency.
+// Run the same supervisor from source tests and packaged builds.
 export const processWorkerSource = String.raw`
 const fs = require('node:fs');
 const net = require('node:net');
@@ -11,6 +10,7 @@ const limit = 256 * 1024;
 let stdout = Buffer.alloc(0), stderr = Buffer.alloc(0);
 let stdoutOffset = 0, stderrOffset = 0;
 let child, stopping, timer, finished = false;
+let capture, captureResult;
 const sockets = new Set();
 const appliedWrites = new Map();
 function persist() {
@@ -29,7 +29,19 @@ function collect(stream, chunk) {
     stderr = Buffer.concat([stderr, chunk]);
     if (stderr.length > limit) { stderrOffset += stderr.length - limit; stderr = stderr.subarray(-limit); }
   }
+  const write = capture?.append(chunk, stream === 'stdout' ? 0 : 1);
+  if (write) {
+    child.stdout.pause(); child.stderr.pause();
+    void write.then(() => {
+      if (capture.outputLimitExceeded) void stop('output_limit');
+      else { child.stdout.resume(); child.stderr.resume(); }
+    });
+  }
   persist();
+}
+function finishCapture() {
+  if (capture) captureResult ??= capture.finish().then(value => { record.capturedOutput = value; });
+  return captureResult;
 }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 function groupAlive() {
@@ -82,7 +94,7 @@ function runStopCommand(cmd) {
 }
 async function stop(reason) {
   if (stopping) return stopping;
-  if (finished) return record;
+  if (finished) { await captureResult; return record; }
   stopping = (async () => {
     record.stopReason = reason;
     let stopCommandConfirmed = true;
@@ -114,12 +126,13 @@ async function stop(reason) {
     }
     for (let i = 0; i < 20 && child.exitCode === null && child.signalCode === null; i++) await sleep(10);
     confirmed = stopCommandConfirmed && confirmed && (child.exitCode !== null || child.signalCode !== null);
-    record.status = confirmed ? 'exited' : 'unknown';
     record.terminationConfirmed = confirmed;
     record.exitCode = child.exitCode; record.signal = child.signalCode;
     finished = true; clearTimeout(timer);
     // A descendant can keep inherited pipes open; this must not claim it exited.
     child.stdout.destroy(); child.stderr.destroy(); child.stdin.destroy();
+    await finishCapture();
+    record.status = confirmed ? 'exited' : 'unknown';
     persist();
     setTimeout(shutdown, 100);
     return record;
@@ -170,7 +183,18 @@ const emergencyStop = () => { if (child) void stop('supervisor-shutdown').finall
 process.on('SIGTERM', emergencyStop);
 process.on('SIGINT', emergencyStop);
 process.on('uncaughtException', emergencyStop);
-server.listen(0, '127.0.0.1', () => {
+const startCapture = record.outputCapture
+  ? import(process.argv[2]).then(({ ProcessOutput }) => {
+      capture = new ProcessOutput(record.outputCapture.root, record.outputCapture.key);
+    })
+  : Promise.resolve();
+function scheduleDeadline() {
+  if (record.deadlineAt === null) return;
+  const remaining = record.deadlineAt - Date.now();
+  if (remaining <= 0) void stop('deadline');
+  else timer = setTimeout(scheduleDeadline, Math.min(remaining, 2147483647));
+}
+void startCapture.then(() => server.listen(0, '127.0.0.1', () => {
   record.port = server.address().port;
   record.supervisorPid = process.pid;
   try {
@@ -183,7 +207,7 @@ server.listen(0, '127.0.0.1', () => {
   child.stderr.on('data', chunk => collect('stderr', chunk));
   child.once('spawn', () => { record.pid = child.pid; record.status = 'running'; persist(); });
   child.once('error', error => { record.status = 'exited'; record.startError = error.message; record.terminationConfirmed = true; finished = true; clearTimeout(timer); persist(); shutdown(); });
-  child.once('close', (code, signal) => {
+  child.once('close', async (code, signal) => {
     if (stopping || finished) return;
     if (process.platform !== 'win32' && groupAlive()) {
       // A direct child may leave same-group descendants with closed pipes.
@@ -191,12 +215,17 @@ server.listen(0, '127.0.0.1', () => {
       record.exitCode = code; record.signal = signal; record.directExited = true;
       persist(); return;
     }
+    finished = true; clearTimeout(timer);
+    await finishCapture();
     record.status = 'exited'; record.exitCode = code; record.signal = signal;
     // Normal completion proves the direct process exited, not detached grandchildren.
     record.terminationConfirmed = false;
-    finished = true; clearTimeout(timer); persist(); setTimeout(shutdown, 100);
+    persist(); setTimeout(shutdown, 100);
   });
   persist();
-  timer = setTimeout(() => void stop('deadline'), Math.max(1, record.deadlineAt - Date.now()));
+  scheduleDeadline();
+})).catch(error => {
+  record.status = 'exited'; record.startError = error.message; record.terminationConfirmed = true;
+  persist();
 });
 `;
