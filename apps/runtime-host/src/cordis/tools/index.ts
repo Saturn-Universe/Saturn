@@ -2,6 +2,7 @@ import type { ArtifactStore, RunId, ToolBinding } from '@saturn-universe/core';
 import type {
   ProcessManager,
   ProcessManagerOptions,
+  SpawnWorkerChildren,
   TeamMemberAction,
   TeamNotifyParentDelivery,
 } from '@saturn-universe/tools';
@@ -28,6 +29,7 @@ export interface HostToolOptions {
   steerMember?: TeamMemberAction;
   stopMember?: TeamMemberAction;
   notifyParent?: (delivery: TeamNotifyParentDelivery) => Promise<void>;
+  spawnWorkerChildren?: SpawnWorkerChildren;
   resolveWorkerModeRef?: (selector: string) => string | undefined;
 }
 
@@ -49,6 +51,7 @@ export function createToolPlugins(
     suppressedGuidanceRoles,
     skillService,
     notifyParent,
+    spawnWorkerChildren,
     steerMember,
     stopMember,
     resolveWorkerModeRef,
@@ -95,6 +98,7 @@ export function createToolPlugins(
               steerMember,
               stopMember,
               resolveWorkerModeRef,
+              spawnWorkerChildren,
             ),
           ),
         ]

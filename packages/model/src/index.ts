@@ -136,6 +136,7 @@ export class ProviderRegistry {
           baseURL: route.baseURL ?? registered.baseURL,
           protocol: route.protocol ?? registered.protocol,
           ...(route.connectTimeoutMs !== undefined ? { connectTimeoutMs: route.connectTimeoutMs } : {}),
+          ...(route.promptCache !== undefined ? { promptCache: route.promptCache } : {}),
         }
       : registered;
     const endpointFingerprint = digest(profile.baseURL.replace(/\/$/, ''));
@@ -213,7 +214,14 @@ export function createModelGateway(
         protocol: profile.protocol,
         settings: createSdkSettings(
           request,
-          { protocol: profile.protocol, baseURL: profile.baseURL, apiKey, headers, secrets },
+          {
+            protocol: profile.protocol,
+            baseURL: profile.baseURL,
+            ...(profile.promptCache !== undefined ? { promptCache: profile.promptCache } : {}),
+            apiKey,
+            headers,
+            secrets,
+          },
           capabilities,
           timeouts,
           transport,

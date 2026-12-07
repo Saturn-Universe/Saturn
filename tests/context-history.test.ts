@@ -21,7 +21,12 @@ import type {
   ContextStateSnapshot,
   HistoryBuildResult,
 } from '@saturn-universe/core';
-import { canonicalJson, slimModelRequest, slimResponsesPlan } from '@saturn-universe/core';
+import {
+  canonicalJson,
+  compactToolSetVersion,
+  slimModelRequest,
+  slimResponsesPlan,
+} from '@saturn-universe/core';
 import { binding, capabilities, config, hash, codec, modelPair } from './fixtures/event-fixtures.js';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -193,6 +198,69 @@ it('assembles deterministically with real built-in providers and passes system/n
   expect(first.outputReserve).toBe(capabilities.maxOutputTokens);
   expect(first.selectedMessageIds).toEqual(['user']);
   expect(first.providerVersions).toEqual({ core: '1', tools: '1', session: '1' });
+});
+
+it('retains twelve Turns by token budget and replays changing context as a suffix', async () => {
+  const s = surface();
+  const original = s.items[0]!;
+  s.items = [];
+  const snapshot = state(s);
+  const c = composer(createBuiltinProviders([]), snapshot);
+  let previous: Awaited<ReturnType<typeof c.assemble>> | undefined;
+  for (let index = 0; index < 12; index++) {
+    const id = `turn-${index}` as TurnId;
+    s.items = [
+      ...s.items,
+      {
+        ...original,
+        sourceEventId: `user-event-${index}` as EventId,
+        orderSeq: index * 2 + 1,
+        message: { ...original.message, id: `user-${index}` as MessageId, turnId: id },
+      },
+    ];
+    snapshot.planSummary = index === 4 ? 'Second plan' : 'First plan';
+    const current = { ...request, turnId: id, config: { ...config, toolSetVersion: compactToolSetVersion } };
+    const built = await c.assemble(current);
+    if (previous) {
+      expect(built.responses.decision.kind).toBe('append');
+      expect(built.responses.fullInput.slice(0, previous.responses.fullInput.length)).toEqual(
+        previous.responses.fullInput,
+      );
+    }
+    expect(built.selectedMessageIds).toHaveLength(index * 2 + 1);
+    expect(built.omittedMessageIds).toEqual([]);
+    expect(built.responses.appendedBackground?.length ?? 0).toBe([0, 4, 5].includes(index) ? 1 : 0);
+    const { assistant, response } = modelPair(
+      { ...current, kind: 'agent_session' },
+      id,
+      built.responses,
+      false,
+    );
+    const assistantMessageId = `assistant-${index}` as MessageId;
+    s.items = [
+      ...s.items,
+      {
+        ...original,
+        sourceEventId: `assistant-event-${index}` as EventId,
+        orderSeq: index * 2 + 2,
+        message: { ...assistant, id: assistantMessageId },
+      },
+    ];
+    s.continuations = [
+      ...s.continuations,
+      {
+        requestEventId: `request-${index}` as EventId,
+        responseEventId: `response-${index}` as EventId,
+        assistantMessageId,
+        requestPlan: slimResponsesPlan(built.responses, built.messages),
+        selectedMessageIds: built.selectedMessageIds,
+        state: response.continuation,
+        active: true,
+        callBindings: [],
+      },
+    ];
+    previous = built;
+  }
 });
 
 it('records the versions of explicitly selected extensions and keeps skill resources in user background', async () => {
@@ -752,8 +820,10 @@ it.each(['vision', 'text-only', 'legacy', 'capped', 'pruned'] as const)(
         pruned.responses.fullInput.find((item) => item.type === 'function_call_output')?.output,
       ).toContain('Older images omitted to fit the context window');
       record(pruned, false);
-      const prunedReplay = await history.build(frozen);
+      const prunedReplay = await history.build({ ...frozen, pruneToolResults: true });
       if (prunedReplay.status !== 'ready') throw new Error('fixture failed');
+      expect(prunedReplay.responses.decision.kind).toBe('append');
+      expect(prunedReplay.responses.prunedToolImageCallIds).toEqual(pruned.responses.prunedToolImageCallIds);
       expect(prunedReplay.responses.fullInput.slice(0, pruned.responses.fullInput.length)).toEqual(
         pruned.responses.fullInput,
       );

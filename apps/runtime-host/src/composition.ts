@@ -469,6 +469,7 @@ async function assembleRuntime(
       suppressedGuidanceRoles,
       sharedProcessManager: shared.processManager,
       resolveWorkerModeRef: (selector) => resolveModeSelector(selector, availableModes)?.ref,
+      spawnWorkerChildren: workers.spawnWorkerChildren,
       previousDataReview: (runId) => store.hasNumericReview(runId),
       stopMember: (ctx, memberId, reason) => {
         if (!stopMemberImpl) throw new RuntimeError('INVALID_RUN_STATE', 'Team stopping is not initialized');
@@ -1485,6 +1486,7 @@ async function assembleRuntime(
     recoverRun,
     stopRuns,
     wakeTeam: loop.wakeTeam,
+    spawnWorkerChildren: loop.spawnWorkerChildren,
     async expireOperatorRequest(runId: RunId, requestId: ApprovalId) {
       const { status } = await store.stateReader.run(runId);
       if (isTerminalRunStatus(status) || status === 'cancelling') return;
@@ -1757,6 +1759,9 @@ async function assembleRuntime(
             ...(activeMode.team?.maxDepth !== undefined ? { teamMaxDepth: activeMode.team.maxDepth } : {}),
             ...(activeMode.team?.asyncCoordinator !== undefined
               ? { teamAsyncCoordinator: activeMode.team.asyncCoordinator }
+              : {}),
+            ...(activeMode.team?.asyncWorkers !== undefined
+              ? { teamAsyncWorkers: activeMode.team.asyncWorkers }
               : {}),
             ...(activeMode.team?.coordinatorPollIntervalMs !== undefined
               ? { coordinatorPollIntervalMs: activeMode.team.coordinatorPollIntervalMs }

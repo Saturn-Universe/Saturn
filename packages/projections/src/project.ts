@@ -14,6 +14,7 @@ import {
   ownerAllowsRoute,
   resolveSubagentWallTimeMs,
   settledModelTokens,
+  teamReportContext,
   turnStartBudget,
   streamKey,
   RuntimeError,
@@ -1011,35 +1012,42 @@ function reduceTurnEvent(
       if (e.type === 'turn.completed') {
         const surfaceItems = s.surfaces[t.agentSessionId]?.items ?? [];
         const item = surfaceItems.find((entry) => entry.message.id === e.payload.finalMessageId);
-        const spawnTeamCallIds = new Set(
+        const delegationCalls = new Map(
           item?.message.role === 'assistant'
-            ? item.message.toolCalls.filter((call) => call.toolName === 'spawn_team').map((call) => call.id)
+            ? item.message.toolCalls
+                .filter(({ toolName }) => toolName === 'spawn_team' || toolName === 'team_wait')
+                .map(({ id, toolName }) => [id, toolName])
             : [],
         );
-        const isSettledSpawnTeam =
-          spawnTeamCallIds.size > 0 &&
+        const isSettledDelegation =
+          delegationCalls.size > 0 &&
           surfaceItems.some((entry) => {
+            if (!entry.active || entry.message.role !== 'tool' || entry.message.turnId !== t.id) return false;
+            const { toolCallId, outcome } = entry.message.result;
+            const name = delegationCalls.get(toolCallId);
             if (
-              !entry.active ||
-              entry.message.role !== 'tool' ||
-              entry.message.turnId !== t.id ||
-              !spawnTeamCallIds.has(entry.message.result.toolCallId)
+              !name ||
+              outcome.status !== 'success' ||
+              !outcome.data ||
+              typeof outcome.data !== 'object' ||
+              Array.isArray(outcome.data)
             )
               return false;
-            const outcome = entry.message.result.outcome;
+            const { kind, memberIds, mode } = outcome.data as Record<string, unknown>;
+            if (kind !== name) return false;
+            if (name === 'spawn_team') return !Array.isArray(memberIds);
+            const wait = e.payload.childWait;
             return (
-              outcome.status === 'success' &&
-              Boolean(outcome.data) &&
-              typeof outcome.data === 'object' &&
-              !Array.isArray(outcome.data) &&
-              (outcome.data as Record<string, unknown>).kind === 'spawn_team'
+              wait !== undefined &&
+              mode === wait.mode &&
+              canonicalJson(memberIds) === canonicalJson(wait.memberIds)
             );
           });
         if (
           !item ||
           item.message.role !== 'assistant' ||
           item.message.turnId !== t.id ||
-          (item.message.toolCalls.length && !isSettledSpawnTeam)
+          (item.message.toolCalls.length && !isSettledDelegation)
         )
           invalid('invalid final message');
         if (
@@ -1048,7 +1056,7 @@ function reduceTurnEvent(
             s.indexes.modelRequestIdsByTurn[t.id],
             (model) =>
               model.assistantMessageId === item.message.id &&
-              (model.response?.turnDisposition === 'final' || isSettledSpawnTeam),
+              (model.response?.turnDisposition === 'final' || isSettledDelegation),
           )
         )
           invalid('response does not finish Turn');
@@ -1144,7 +1152,7 @@ function reduceTurnEvent(
       if (
         t.runId !== m.runId ||
         t.agentSessionId !== m.agentSessionId ||
-        (e.payload.steering || e.payload.deliveryKey
+        (e.payload.steering || e.payload.deliveryKey || e.payload.teamReportIds
           ? t.status !== 'running' ||
             r?.status !== 'running' ||
             s.indexes.activeModelByAgentSession[m.agentSessionId] !== undefined ||
@@ -1152,6 +1160,38 @@ function reduceTurnEvent(
           : t.inputMessageId !== m.id)
       )
         invalid('input does not match turn');
+      if (e.payload.teamReportIds) {
+        const ids = e.payload.teamReportIds;
+        const team = s.teams[m.runId];
+        const membership = s.memberships[`${m.runId}:${m.agentSessionId}`];
+        const member = team?.members.find(({ agentSessionId }) => agentSessionId === m.agentSessionId);
+        if (
+          !team ||
+          !member?.parent ||
+          membership?.config.teamAsyncWorkers !== true ||
+          e.metadata.actor.kind !== 'runtime' ||
+          e.payload.deliveryKey ||
+          e.payload.steering ||
+          !ids.length ||
+          new Set(ids).size !== ids.length
+        )
+          invalid('invalid team report delivery');
+        const direct = new Set(team.members.filter(({ parent }) => parent === member.id).map(({ id }) => id));
+        const reports = ids.map((id) =>
+          team.inbox.find(
+            ({ messageId, from, to, readAt }) =>
+              messageId === id && to === member.id && direct.has(from) && !readAt,
+          ),
+        );
+        if (
+          reports.some((report) => report === undefined) ||
+          canonicalJson(m.content) !==
+            canonicalJson([
+              { type: 'text', text: teamReportContext(reports.filter((report) => report !== undefined)) },
+            ])
+        )
+          invalid('team report content does not match the inbox');
+      }
       if (e.payload.deliveryKey) {
         const next = r?.deliveries?.find(
           (d) => d.agentSessionId === m.agentSessionId && d.status === 'accepted',
@@ -1981,6 +2021,9 @@ function sumUsage(a: Usage, b: Usage): Usage {
     outputTokens: a.outputTokens + b.outputTokens,
     accuracy: a.accuracy === 'estimated' || b.accuracy === 'estimated' ? 'estimated' : 'reported',
     cachedInputTokens: (a.cachedInputTokens ?? 0) + (b.cachedInputTokens ?? 0),
+    ...(a.cacheWriteInputTokens !== undefined || b.cacheWriteInputTokens !== undefined
+      ? { cacheWriteInputTokens: (a.cacheWriteInputTokens ?? 0) + (b.cacheWriteInputTokens ?? 0) }
+      : {}),
     reasoningTokens: (a.reasoningTokens ?? 0) + (b.reasoningTokens ?? 0),
   };
 }

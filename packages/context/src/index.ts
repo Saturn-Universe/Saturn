@@ -1,5 +1,7 @@
 import {
   BudgetError,
+  BACKGROUND_CONTEXT_PREFIX,
+  hasStableCompactTools,
   isCompactToolSet,
   modelTokenBudget,
   modelTokenBudgets,
@@ -389,6 +391,23 @@ export function createContextComposer(
         required: false,
         text: `Planner execution plan (background data)\n${state.planSummary}`,
       });
+    const appendContext = !side && hasStableCompactTools(input.config.toolSetVersion);
+    const suffixSections = new Set([
+      'environment-context',
+      'run-checkpoint',
+      'team-reports',
+      'planner-summary',
+    ]);
+    if (appendContext) {
+      const environment = prompt.find(
+        ({ id, source, authority }) =>
+          id === 'environment-context' && source === 'env-probe' && authority === 'background',
+      );
+      if (environment) {
+        prompt = prompt.filter((section) => section !== environment);
+        background.push(environment);
+      }
+    }
     const tools = contributions.flatMap((c) => c.tools);
     unique([...prompt.map((section) => section.id), ...background.map((section) => section.id)], 'section');
     unique(
@@ -426,7 +445,7 @@ export function createContextComposer(
           },
         ];
       }
-      background = [];
+      background = appendContext ? background.filter(({ id }) => suffixSections.has(id)) : [];
       providerVersions = { ...frozen.context.providerVersions };
       warnings.push('session: FROZEN_CONTEXT');
     }
@@ -462,11 +481,16 @@ export function createContextComposer(
       budget.history.contextWindow - budget.outputTokens - budget.history.safetyMargin;
     while (true) {
       const { systemPrompt } = promptComposer.compose(prompt);
+      const orderedBackground = [...background].sort(
+        (a, b) => b.priority - a.priority || a.id.localeCompare(b.id),
+      );
+      const suffix = appendContext ? orderedBackground.filter(({ id }) => suffixSections.has(id)) : [];
       const result = await d.builder
         .build(
           {
             surface,
             ...(isCompactToolSet(input.config.toolSetVersion) ? { allowToolChanges: true } : {}),
+            ...(hasStableCompactTools(input.config.toolSetVersion) ? { previewToolResults: true } : {}),
             ...(input.config.modeRef ? { modeRef: input.config.modeRef } : {}),
             ...(state.historicalRunModes ? { historicalRunModes: state.historicalRunModes } : {}),
             model: input.config.model,
@@ -475,9 +499,18 @@ export function createContextComposer(
             responsesPolicy: input.config.responses,
             systemPrompt,
             tools,
-            background: [...background]
-              .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id))
-              .map((section) => section.text),
+            background: orderedBackground
+              .filter((section) => !suffix.includes(section))
+              .map(({ text }) => text),
+            ...(suffix.length
+              ? {
+                  appendedBackground: suffix.map(({ id, text }) => ({
+                    role: 'user' as const,
+                    sourceBackgroundId: `${id === 'environment-context' ? id : `${input.runId}:${id}`}:${d.hash(text)}`,
+                    content: [{ type: 'text' as const, text: `${BACKGROUND_CONTEXT_PREFIX}${text}` }],
+                  })),
+                }
+              : {}),
             budget: budget.history,
             selection: {
               requiredTurnId: input.turnId,
@@ -485,7 +518,8 @@ export function createContextComposer(
                 overflowRequest || input.config.checkpoint
                   ? []
                   : contributions.flatMap((c) => c.relevantTurnIds),
-              keepRecentTurns: overflowRequest || input.config.checkpoint ? 0 : (d.keepRecentTurns ?? 8),
+              keepRecentTurns:
+                overflowRequest || input.config.checkpoint ? 0 : (d.keepRecentTurns ?? 'budget'),
               ...(input.config.checkpoint ? { keepSummaries: false } : {}),
             },
             ...(frozen ? { frozenRequest: frozen } : {}),

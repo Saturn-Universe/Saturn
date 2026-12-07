@@ -1,4 +1,5 @@
 import { modelToolOutcome } from '@saturn-universe/context';
+import { hasStableCompactTools } from '@saturn-universe/core';
 import type {
   ContextProviderInput,
   ModelCapabilities,
@@ -83,12 +84,13 @@ export function exposeTools(
   const mode = config.contextExtensions?.mode;
   const role = config.agentDepth ? 'worker' : 'main';
   const explicit = new Set([...(mode?.allowedTools ?? []), ...(mode?.toolRoles?.[role]?.allowedTools ?? [])]);
+  const stable = hasStableCompactTools(config.toolSetVersion);
   const calls = new Map<string, string>();
-  let selected = new Set<string>();
+  const selected = new Set<string>();
   let hasProcess = false;
   let hasRetainedResult = false;
   for (const { message } of state.surface.items) {
-    if (message.runId !== runId) continue;
+    if (!stable && message.runId !== runId) continue;
     if (message.role === 'assistant') {
       for (const call of message.toolCalls) calls.set(call.id, call.toolName);
     } else if (message.role === 'tool') {
@@ -98,8 +100,13 @@ export function exposeTools(
         tool === toolSearchName &&
         result.outcome.status === 'success' &&
         Array.isArray(result.outcome.data)
-      )
-        selected = new Set(result.outcome.data.filter((name): name is string => typeof name === 'string'));
+      ) {
+        if (!stable) selected.clear();
+        for (const name of result.outcome.data) {
+          if (typeof name === 'string') selected.add(name);
+        }
+      }
+      if (stable) continue;
       const data = result.outcome.data;
       if (
         tool &&
@@ -116,12 +123,25 @@ export function exposeTools(
         hasRetainedResult = true;
     }
   }
-  return specs.filter(({ canonicalName: name }) => {
+  const visible = specs.filter(({ canonicalName: name }) => {
     if (name === toolSearchName) return canSearch;
-    if (canSearch && mcp.has(name)) return explicit.has(name) || selected.has(name);
+    if (canSearch && mcp.has(name)) return explicit.has(name) || (!stable && selected.has(name));
     if (name === 'view_image') return capabilities.images;
-    if (name === 'read_tool_result') return hasRetainedResult || explicit.has(name);
-    if (processTools.has(name)) return hasProcess || explicit.has(name);
+    if (name === 'read_tool_result') return stable || hasRetainedResult || explicit.has(name);
+    if (processTools.has(name)) return stable || hasProcess || explicit.has(name);
     return true;
   });
+  if (!stable || !canSearch) return visible;
+  const deferred = new Map(
+    specs
+      .filter(({ canonicalName }) => mcp.has(canonicalName) && !explicit.has(canonicalName))
+      .map((spec) => [spec.canonicalName, spec]),
+  );
+  return [
+    ...visible,
+    ...[...selected].flatMap((name) => {
+      const spec = deferred.get(name);
+      return spec ? [spec] : [];
+    }),
+  ];
 }

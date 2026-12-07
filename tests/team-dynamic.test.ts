@@ -58,6 +58,8 @@ async function setupTeamHost(
     workspaceTools?: boolean;
     todoTools?: boolean;
     asyncCoordinator?: boolean;
+    asyncWorkers?: boolean;
+    concurrency?: number;
     maxDepth?: number;
     attempts?: number;
     diagnostics?: string[];
@@ -95,7 +97,8 @@ async function setupTeamHost(
               sandbox: { backend: 'host', scope: 'none' },
               team: {
                 async_coordinator: true,
-                default_concurrency: 4,
+                default_concurrency: options.concurrency ?? 4,
+                ...(options.asyncWorkers !== undefined ? { async_workers: options.asyncWorkers } : {}),
                 ...(options.maxDepth !== undefined ? { max_depth: options.maxDepth } : {}),
               },
             },
@@ -214,6 +217,162 @@ async function setupTeamHost(
     },
   };
 }
+
+it.each([
+  [1, false, false],
+  [2, false, true],
+  [2, true, false],
+] as const)(
+  'continues the original Worker turn with %i slot(s), subtree stop %s and restart %s',
+  async (concurrency, stopSubtree, restart) => {
+    const child = deferred();
+    const childUpdate = deferred();
+    const readyToStop = deferred();
+    let childStarted = false;
+    let sawParentWork = false;
+    let sawLiveChildUpdate = false;
+    const f = await setupTeamHost(
+      async (body) => {
+        const input = body.input as { type: string; call_id?: string }[];
+        const first = JSON.stringify(input[0]);
+        const text = JSON.stringify(input);
+        const output = (id: string) =>
+          input.some((item) => item.type === 'function_call_output' && item.call_id === id);
+        if (first.includes('ASYNC_CHILD_ASSIGNMENT')) {
+          childStarted = true;
+          if (concurrency > 1 && !output('async_helper_progress'))
+            return call('team_notify_parent', { message: 'ASYNC_CHILD_PROGRESS' }, 'async_helper_progress');
+          childUpdate.resolve();
+          await child.promise;
+          return final('ASYNC_CHILD_EVIDENCE', 'async_child_done');
+        }
+        if (first.includes('ASYNC_PARENT_ASSIGNMENT')) {
+          if (text.includes('ASYNC_CHILD_EVIDENCE'))
+            return final('ASYNC_PARENT_SYNTHESIS', 'async_parent_done');
+          if (output('async_parent_progress')) {
+            sawLiveChildUpdate = text.includes('ASYNC_CHILD_PROGRESS');
+            return call('team_wait', { memberIds: ['helper'] }, 'async_parent_wait');
+          }
+          if (output('async_parent_own_read')) {
+            sawParentWork = text.includes('Parent work');
+            if (concurrency > 1) await childUpdate.promise;
+            return call('team_notify_parent', { message: 'ASYNC_PARENT_PROGRESS' }, 'async_parent_progress');
+          }
+          if (output('async_child_spawn'))
+            return call('read_file', { path: 'parent.txt' }, 'async_parent_own_read');
+          return call(
+            'spawn_team',
+            {
+              reason: 'Let the child verify an independent result',
+              members: [{ id: 'helper', task: 'ASYNC_CHILD_ASSIGNMENT' }],
+            },
+            'async_child_spawn',
+          );
+        }
+        if (text.includes('ASYNC_PARENT_SYNTHESIS')) return final('Run completed', 'async_root_done');
+        if (output('async_stop_subtree')) return final('Subtree stop requested', 'async_root_stopped');
+        if (text.includes('ASYNC_PARENT_PROGRESS')) {
+          if (!stopSubtree) return final('The child is still working', 'async_root_interim');
+          await readyToStop.promise;
+          return call(
+            'team_stop_member',
+            { memberId: 'parent', reason: 'End regression subtree' },
+            'async_stop_subtree',
+          );
+        }
+        return call(
+          'spawn_team',
+          {
+            reason: 'Delegate a component',
+            members: [{ id: 'parent', task: 'ASYNC_PARENT_ASSIGNMENT' }],
+          },
+          'async_parent_spawn',
+        );
+      },
+      { asyncCoordinator: true, asyncWorkers: true, maxDepth: 2, concurrency, workspaceTools: true },
+    );
+    try {
+      await writeFile(path.join(f.root, 'parent.txt'), 'Parent work');
+      const { runId } = (await f.send({
+        type: 'run.submit',
+        input: {
+          workspaceId: f.workspaceId,
+          sessionId: f.sessionId,
+          content: [{ type: 'text', text: 'Coordinate one nested task.' }],
+        },
+      })) as { runId: RunId };
+      await expect
+        .poll(
+          async () => {
+            const team = await f.store.stateReader.team!(runId);
+            return team?.members.find(({ id }) => id === 'parent')?.childWait;
+          },
+          { timeout: 7500 },
+        )
+        .toEqual({ memberIds: ['helper'], mode: 'all' });
+      expect(sawParentWork).toBe(true);
+      expect(sawLiveChildUpdate).toBe(concurrency > 1);
+      await expect.poll(() => childStarted).toBe(true);
+      const joined = await f.store.stateReader.team!(runId);
+      const parent = joined!.members.find(({ id }) => id === 'parent')!;
+      const first = await f.store.stateReader.turn(parent.turnId!);
+      const attempts = await f.store.stateReader.modelAttempts(first.id);
+      expect(
+        attempts
+          .filter(({ status }) => status === 'responded')
+          .flatMap((attempt) =>
+            'response' in attempt ? attempt.response.toolCalls.map(({ toolName }) => toolName) : [],
+          ),
+      ).toEqual(['spawn_team', 'read_file', 'team_notify_parent', 'team_wait']);
+      expect(
+        joined?.inbox.some(
+          ({ from, to, messageId }) => from === 'parent' && to === 'main' && !messageId.startsWith('notify:'),
+        ),
+      ).toBe(false);
+      if (stopSubtree) readyToStop.resolve();
+      else {
+        await expect
+          .poll(async () => {
+            const team = await f.store.stateReader.team!(runId);
+            return team?.members.find(({ id }) => id === 'main')?.status;
+          })
+          .toBe('completed');
+        if (restart) {
+          childStarted = false;
+          await f.reopen();
+          await expect.poll(() => childStarted, { timeout: 7500 }).toBe(true);
+          const resumed = await f.store.stateReader.team!(runId);
+          expect(resumed?.members.filter(({ id }) => id === 'helper')).toHaveLength(1);
+          expect(resumed?.members.find(({ id }) => id === 'parent')?.childWait).toEqual(parent.childWait);
+        }
+        child.resolve();
+      }
+      await expect
+        .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 7500 })
+        .toBe('completed');
+      const team = await f.store.stateReader.team!(runId);
+      expect(
+        team?.inbox.filter(
+          ({ from, to, messageId }) => from === 'parent' && to === 'main' && !messageId.startsWith('notify:'),
+        ),
+      ).toHaveLength(1);
+      if (stopSubtree)
+        expect(team?.members.slice(1).map(({ status }) => status)).toEqual(['stopped', 'stopped']);
+      else
+        expect(
+          team?.inbox
+            .filter(({ from, to }) => from === 'helper' && to === 'parent')
+            .every(({ readAt }) => readAt),
+        ).toBe(true);
+    } finally {
+      child.resolve();
+      childUpdate.resolve();
+      readyToStop.resolve();
+      await f.close();
+    }
+  },
+  20000,
+);
 
 it.each([
   ['strict', false, false],

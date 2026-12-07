@@ -208,6 +208,7 @@ const modeTeamSchema = z.strictObject({
   max_active_depth1: z.number().int().positive().optional(),
   worker_soft_checkpoint_ms: z.number().int().nonnegative().optional(),
   async_coordinator: z.boolean().optional(),
+  async_workers: z.boolean().optional(),
   coordinator_poll_interval_ms: z.number().int().min(0).optional(),
 });
 

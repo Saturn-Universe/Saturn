@@ -16,6 +16,7 @@ import type {
   HistoryBuildResult,
   HistoryMessage,
   MessageHistoryBuilder,
+  PersistedResponsesHistoryPlan,
   ResponsesCodecRegistry,
   ResponsesContinuationBlock,
   TokenCounter,
@@ -35,6 +36,10 @@ import { projectRemovedToolHistory, type RemovedToolHistory } from './removed-to
 type BackgroundMessage = BackgroundHistoryMessage;
 type ToolImage = Extract<ContentPart, { type: 'image' }>;
 const noToolCalls: ReadonlySet<ToolCallId> = new Set();
+type ToolPruning = {
+  readonly text: ReadonlySet<ToolCallId>;
+  readonly images: ReadonlySet<ToolCallId>;
+};
 // Twelve MiB of raw tool images encodes to at most sixteen MiB before framing.
 const maxToolImageBytes = 12 * 1024 * 1024;
 
@@ -106,13 +111,15 @@ export function createHistoryBuilder(d: {
           .filter((item) => selectedIds.has(item.message.id))
           .forEach((item) => required.add(item.message.turnId));
       }
+      const keep = input.selection.keepRecentTurns;
+      const recentTurns = keep === 'budget' ? turns : keep > 0 ? turns.slice(-keep) : [];
       const selected = chain
         ? new Set(required)
         : new Set<TurnId>([
             ...required,
             ...(input.selection.keepSummaries === false ? [] : summaries.map((item) => item.message.turnId)),
             ...input.selection.relevantTurnIds,
-            ...(input.selection.keepRecentTurns > 0 ? turns.slice(-input.selection.keepRecentTurns) : []),
+            ...recentTurns,
           ]);
       const allowedTokens = Math.min(
         input.budget.maxInputTokens,
@@ -137,9 +144,11 @@ export function createHistoryBuilder(d: {
             )?.requestPlan.initialBackground ??
             defaultBackground())
         : defaultBackground();
-      const preview = input.tools.some((tool) => tool.canonicalName === 'read_tool_result')
-        ? { contextWindow: input.capabilities.contextWindow }
-        : undefined;
+      const canReadRetainedResult = input.tools.some((tool) => tool.canonicalName === 'read_tool_result');
+      const preview =
+        canReadRetainedResult || input.previewToolResults
+          ? { contextWindow: input.capabilities.contextWindow, canReadRetainedResult }
+          : undefined;
       const defaultOutcome = (result: ToolResult) =>
         preview ? modelToolOutcome(result, preview) : result.outcome;
       const presented = new Map<ToolResult, ToolOutcome>();
@@ -161,6 +170,16 @@ export function createHistoryBuilder(d: {
       while (true) {
         const items = active.filter((item) => selected.has(item.message.turnId));
         const omitted = active.filter((item) => !selected.has(item.message.turnId));
+        const itemIds = new Set(items.map(({ message }) => message.id));
+        const blocks = surface.continuations.filter(
+          (block) => block.active && itemIds.has(block.assistantMessageId),
+        );
+        const latest = blocks.at(-1);
+        const previousInputIds = new Set(latest?.selectedMessageIds);
+        const epochStart = blocks.find((block) => block.state.epochId === latest?.state.epochId);
+        const pruning = previousPruning(items, input.capabilities.contextWindow, latest, epochStart);
+        const prunedText = new Set(pruning.text);
+        const prunedImages = new Set(pruning.images);
         const prunableCallIds: ReadonlySet<ToolCallId> = input.pruneToolResults
           ? selectPrunableToolCallIds(items, { contextWindow: input.capabilities.contextWindow })
           : noToolCalls;
@@ -172,17 +191,24 @@ export function createHistoryBuilder(d: {
             : noToolCalls;
         const prunedOutcomes = new Map<ToolResult, ToolOutcome>();
         let anyPruned = false;
-        if (prunableCallIds.size > 0 || prunableImageCallIds.size > 0) {
+        if (prunableCallIds.size || prunableImageCallIds.size || prunedText.size) {
           for (const item of items) {
             if (item.message.role !== 'tool') continue;
             const { toolCallId } = item.message.result;
-            if (prunableImageCallIds.has(toolCallId) && resultImages(item.message.result).length)
-              anyPruned = true;
-            if (!prunableCallIds.has(toolCallId)) continue;
+            if (
+              !prunedImages.has(toolCallId) &&
+              prunableImageCallIds.has(toolCallId) &&
+              resultImages(item.message.result).length
+            ) {
+              prunedImages.add(toolCallId);
+              anyPruned ||= previousInputIds.has(item.message.id);
+            }
+            if (!prunableCallIds.has(toolCallId) && !prunedText.has(toolCallId)) continue;
             const base = await basePresent(item.message.result);
             const pruned = pruneToolOutcome(base);
             if (pruned.prunedChars > 0) {
-              anyPruned = true;
+              anyPruned ||= !prunedText.has(toolCallId) && previousInputIds.has(item.message.id);
+              prunedText.add(toolCallId);
               prunedOutcomes.set(item.message.result, pruned.outcome);
             }
           }
@@ -201,7 +227,8 @@ export function createHistoryBuilder(d: {
           omitted.length > 0,
           chain,
           anyPruned,
-          prunableImageCallIds,
+          { text: prunedText, images: prunedImages },
+          blocks,
           background,
           d,
           present,
@@ -239,10 +266,17 @@ export function createHistoryBuilder(d: {
             );
           },
         );
+        if (responses.decision.kind === 'append') {
+          for (const block of blocks) {
+            if (block.state.epochId === responses.epochId)
+              messages.push(...(block.requestPlan.appendedBackground ?? []));
+          }
+        }
+        messages.push(...(responses.appendedBackground ?? []));
         const opaqueReasoningBounds = new Map<number, number>();
-        const blocks = new Map(surface.continuations.map((block) => [block.responseEventId, block]));
+        const blockByResponse = new Map(surface.continuations.map((block) => [block.responseEventId, block]));
         for (const source of responses.replaySources) {
-          const block = blocks.get(source.responseEventId);
+          const block = blockByResponse.get(source.responseEventId);
           if (!block) continue;
           // Charge one bound per response. Its reasoning may be spread across several replay items.
           const bound =
@@ -256,7 +290,7 @@ export function createHistoryBuilder(d: {
           }
         }
         const latestSource = responses.replaySources.at(-1);
-        const usage = latestSource && blocks.get(latestSource.responseEventId)?.usage;
+        const usage = latestSource && blockByResponse.get(latestSource.responseEventId)?.usage;
         const estimate = await d.counter.estimate({
           model: input.model,
           messages,
@@ -302,16 +336,14 @@ async function plan(
   trimmed: boolean,
   chain: boolean,
   prunedToolResults: boolean,
-  prunableImageCallIds: ReadonlySet<ToolCallId>,
+  pruning: ToolPruning,
+  blocks: readonly ResponsesContinuationBlock[],
   background: readonly BackgroundMessage[],
   d: Parameters<typeof createHistoryBuilder>[0],
   present: (result: ToolResult) => ToolOutcome | Promise<ToolOutcome>,
   basePresent: (result: ToolResult) => ToolOutcome | Promise<ToolOutcome>,
   projected: RemovedToolHistory | undefined,
 ): Promise<ResponsesHistoryPlan> {
-  const blocks = input.surface.continuations.filter(
-    (block) => block.active && items.some((item) => item.message.id === block.assistantMessageId),
-  );
   const latest = blocks.at(-1);
   // Reference-driven tools can change after a tool result. Reuse the verified replay input,
   // but validate each new wire request against the tools it actually sends.
@@ -366,13 +398,28 @@ async function plan(
     codec,
     present,
     basePresent,
-    toolImages: { prunedCallIds: prunableImageCallIds },
+    toolImages: { prunedCallIds: pruning.images },
     toolImageBudget: { remainingBytes: maxToolImageBytes },
   };
   let fullInput: ResponsesInputItem[] = [];
   let replaySources: ResponsesHistoryPlan['replaySources'] = [];
   let decision: ResponsesHistoryPlan['decision'] = { kind: 'new' };
   let epochId: string;
+  const sectionKey = (id: string) => id.slice(0, id.lastIndexOf(':'));
+  const delivered = new Map(
+    !reason && latest
+      ? blocks.flatMap(({ state, requestPlan }) =>
+          state.epochId === latest.state.epochId
+            ? (requestPlan.appendedBackground ?? []).map(
+                ({ sourceBackgroundId }) => [sectionKey(sourceBackgroundId), sourceBackgroundId] as const,
+              )
+            : [],
+        )
+      : [],
+  );
+  const appendedBackground = input.appendedBackground?.filter(
+    ({ sourceBackgroundId }) => delivered.get(sectionKey(sourceBackgroundId)) !== sourceBackgroundId,
+  );
   if (latest && !reason) {
     const priorFullInput = await reconstructPriorFullInput(
       input,
@@ -399,6 +446,7 @@ async function plan(
     epochId = latest.state.epochId;
     const assistantIndex = items.findIndex((item) => item.message.id === latest.assistantMessageId);
     await appendItems(fullInput, items.slice(assistantIndex + 1), encode);
+    await appendBackground(fullInput, appendedBackground, encode);
   } else {
     const placement = input.capabilities.responses.instructionPlacement;
     if (input.systemPrompt && placement !== 'instructions')
@@ -429,6 +477,7 @@ async function plan(
         reason === 'compacted' || reason === 'history_trimmed',
       );
     } else await appendItems(fullInput, items, encode);
+    await appendBackground(fullInput, appendedBackground, encode);
     epochId = d.hash({
       agentSessionId: input.surface.agentSessionId,
       turnId: input.selection.requiredTurnId,
@@ -461,6 +510,9 @@ async function plan(
       ? { instructions: input.systemPrompt }
       : {}),
     ...(prunedToolResults && decision.kind === 'reset' ? { prunedToolResults: true } : {}),
+    ...(pruning.text.size ? { prunedToolCallIds: [...pruning.text] } : {}),
+    ...(pruning.images.size ? { prunedToolImageCallIds: [...pruning.images] } : {}),
+    ...(appendedBackground?.length ? { appendedBackground } : {}),
     ...(projected ? { projectedToolHistory: true } : {}),
     ...(items.some(({ message }) => message.role === 'tool' && resultImages(message.result).length)
       ? { toolImageOutputs: true as const }
@@ -472,6 +524,15 @@ async function plan(
     replaySources,
     transport: { kind: 'local_replay' },
   };
+}
+
+async function appendBackground(
+  output: ResponsesInputItem[],
+  background: readonly BackgroundMessage[] | undefined,
+  encode: AttachmentEncoding,
+): Promise<void> {
+  for (const message of background ?? [])
+    output.push({ type: 'message', role: 'user', content: await encodeUserContent(message.content, encode) });
 }
 
 function withSpeaker(item: SurfaceItem): SurfaceItem {
@@ -527,6 +588,46 @@ async function appendEndedHistory(
   });
 }
 
+function recordedPruning(
+  plan: PersistedResponsesHistoryPlan | undefined,
+  items: readonly SurfaceItem[],
+  contextWindow: number,
+): ToolPruning {
+  if (plan?.prunedToolCallIds || plan?.prunedToolImageCallIds) {
+    const retained = new Set(
+      items.flatMap(({ message }) => (message.role === 'tool' ? [message.result.toolCallId] : [])),
+    );
+    return {
+      text: new Set(plan.prunedToolCallIds?.filter((id) => retained.has(id))),
+      images: new Set(plan.prunedToolImageCallIds?.filter((id) => retained.has(id))),
+    };
+  }
+  return {
+    text: plan?.prunedToolResults ? selectPrunableToolCallIds(items, { contextWindow }) : noToolCalls,
+    images:
+      plan?.prunedToolResults && plan.toolImageOutputs
+        ? selectPrunableToolCallIds(items, { tailWindowRatio: 0 })
+        : noToolCalls,
+  };
+}
+
+function previousPruning(
+  items: readonly SurfaceItem[],
+  contextWindow: number,
+  latest: ResponsesContinuationBlock | undefined,
+  epochStart: ResponsesContinuationBlock | undefined,
+): ToolPruning {
+  const plan = latest?.requestPlan;
+  if (plan?.prunedToolCallIds || plan?.prunedToolImageCallIds)
+    return recordedPruning(plan, items, contextWindow);
+  const selectedIds = new Set(epochStart?.selectedMessageIds);
+  return recordedPruning(
+    epochStart?.requestPlan,
+    items.filter(({ message }) => selectedIds.has(message.id)),
+    contextWindow,
+  );
+}
+
 async function reconstructPriorFullInput(
   input: HistoryBuildInput,
   items: readonly SurfaceItem[],
@@ -558,24 +659,18 @@ async function reconstructPriorFullInput(
     });
   const firstSelectedIds = new Set(first.selectedMessageIds);
   const firstItems = items.filter((item) => firstSelectedIds.has(item.message.id));
-  const firstPrunableIds = first.requestPlan.prunedToolResults
-    ? selectPrunableToolCallIds(firstItems, { contextWindow: input.capabilities.contextWindow })
-    : noToolCalls;
-  const presentFirst = async (result: ToolResult) => {
-    const base = await encode.basePresent(result);
-    return firstPrunableIds.has(result.toolCallId) ? pruneToolOutcome(base).outcome : base;
+  const encodingAt = (plan: PersistedResponsesHistoryPlan, part: readonly SurfaceItem[]) => {
+    const pruning = recordedPruning(plan, part, input.capabilities.contextWindow);
+    return {
+      ...encode,
+      async present(result: ToolResult) {
+        const base = await encode.basePresent(result);
+        return pruning.text.has(result.toolCallId) ? pruneToolOutcome(base).outcome : base;
+      },
+      toolImages: plan.toolImageOutputs ? { prunedCallIds: pruning.images } : undefined,
+    };
   };
-  const encodeFirst = {
-    ...encode,
-    present: presentFirst,
-    toolImages: first.requestPlan.toolImageOutputs
-      ? {
-          prunedCallIds: first.requestPlan.prunedToolResults
-            ? selectPrunableToolCallIds(firstItems, { tailWindowRatio: 0 })
-            : noToolCalls,
-        }
-      : undefined,
-  };
+  const encodeFirst = encodingAt(first.requestPlan, firstItems);
   if (first.requestPlan.decision.kind === 'reset') {
     const resetTurnId = first.requestPlan.decision.atTurnId;
     const resetReason = first.requestPlan.decision.reason;
@@ -585,7 +680,7 @@ async function reconstructPriorFullInput(
         reconstructed,
         older,
         input.surface.continuations,
-        presentFirst,
+        encodeFirst.present,
         first.requestPlan.projectedToolHistory ? projected : undefined,
       );
     await appendItems(
@@ -597,6 +692,7 @@ async function reconstructPriorFullInput(
   } else {
     await appendItems(reconstructed, firstItems, encodeFirst);
   }
+  await appendBackground(reconstructed, first.requestPlan.appendedBackground, encode);
   for (let i = 0; i < epochBlocks.length - 1; i++) {
     const current = epochBlocks[i]!;
     const next = epochBlocks[i + 1]!;
@@ -607,10 +703,9 @@ async function reconstructPriorFullInput(
     const nextIdx = items.findIndex((item) => item.message.id === next.assistantMessageId);
     if (currentIdx < 0 || nextIdx <= currentIdx)
       throw new RuntimeError('CONTINUATION_MISMATCH', 'broken continuation item ordering');
-    await appendItems(reconstructed, items.slice(currentIdx + 1, nextIdx), {
-      ...encode,
-      toolImages: next.requestPlan.toolImageOutputs ? { prunedCallIds: noToolCalls } : undefined,
-    });
+    const part = items.slice(currentIdx + 1, nextIdx);
+    await appendItems(reconstructed, part, encodingAt(next.requestPlan, part));
+    await appendBackground(reconstructed, next.requestPlan.appendedBackground, encode);
   }
   if (encode.hash(reconstructed) !== latest.requestPlan.fullInputDigest)
     throw new RuntimeError('CONTINUATION_MISMATCH', 'reconstructed continuation input digest mismatch');

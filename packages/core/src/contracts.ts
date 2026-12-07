@@ -228,6 +228,7 @@ export interface HostSandboxStatus {
 export interface ModeTeamConfig {
   readonly maxDepth?: number;
   readonly asyncCoordinator?: boolean;
+  readonly asyncWorkers?: boolean;
   readonly coordinatorPollIntervalMs?: number;
   readonly workerSoftCheckpointMs?: number;
   readonly maxActiveDepth1?: number;
@@ -282,6 +283,7 @@ export interface RunConfig {
   readonly teamMaxDepth?: number;
   readonly agentDepth?: number;
   readonly teamAsyncCoordinator?: boolean;
+  readonly teamAsyncWorkers?: boolean;
   readonly coordinatorPollIntervalMs?: number;
   readonly workerSoftCheckpointMs?: number;
   readonly teamMaxActiveDepth1?: number;
@@ -500,11 +502,16 @@ export interface TeamMemberState {
   readonly agentSessionId: AgentSessionId;
   readonly turnId?: TurnId;
   readonly status: TeamMemberStatus;
+  readonly childWait?: TeamChildWait;
   readonly stopRequest?: {
     readonly requestedBy: 'main';
     readonly reason: string;
     readonly requestedByActor?: Pick<MemberActor, 'kind' | 'memberId' | 'name' | 'role'>;
   };
+}
+export interface TeamChildWait {
+  readonly memberIds: readonly string[];
+  readonly mode: 'any' | 'all';
 }
 export type TeamMemberStatus = 'waiting' | 'stopped' | TurnStatus;
 export interface TeamTaskState {
@@ -599,13 +606,14 @@ export interface Usage {
   readonly inputTokens: number;
   readonly outputTokens: number;
   readonly cachedInputTokens?: number; // input的子集，不再相加
+  readonly cacheWriteInputTokens?: number;
   readonly reasoningTokens?: number; // output的子集，不再相加
   readonly accuracy: 'reported' | 'estimated';
 }
 
 export type SessionUsageCounts = Required<
   Pick<Usage, 'inputTokens' | 'cachedInputTokens' | 'outputTokens' | 'reasoningTokens'>
->;
+> & Pick<Usage, 'cacheWriteInputTokens'>;
 
 export interface SessionUsageBucket extends SessionUsageCounts {
   readonly requests: number;
@@ -843,7 +851,7 @@ export interface EventDataMap {
   };
   'run.team.member.stop_requested': {
     readonly memberId: string;
-    readonly turnId: TurnId;
+    readonly turnId?: TurnId;
     readonly requesterAgentSessionId: AgentSessionId;
     readonly requestedBy: 'main';
     readonly reason: string;
@@ -913,7 +921,12 @@ export interface EventDataMap {
     readonly transportRequestId?: RequestId;
   };
   'turn.resumed': { readonly turnId: TurnId; readonly reason: string; readonly deadlineAt?: ISODateTime };
-  'turn.completed': { readonly turnId: TurnId; readonly finalMessageId: MessageId; readonly usage: Usage };
+  'turn.completed': {
+    readonly turnId: TurnId;
+    readonly finalMessageId: MessageId;
+    readonly usage: Usage;
+    readonly childWait?: TeamChildWait;
+  };
   'turn.failed': { readonly turnId: TurnId; readonly error: RuntimeFailure; readonly usage: Usage };
   'turn.interrupted': {
     readonly turnId: TurnId;
@@ -932,6 +945,7 @@ export interface EventDataMap {
     readonly deliveryKey?: string;
     readonly steering?: true;
     readonly steeringSource?: 'main';
+    readonly teamReportIds?: readonly string[];
   };
   'message.assistant.added': { readonly message: AssistantMessage; readonly requestId: RequestId };
   'model.requested': { readonly stepId: StepId; readonly request: PersistedModelRequest };
@@ -1229,7 +1243,10 @@ export interface PersistedResponsesHistoryPlan {
   readonly decision: ContinuationDecision;
   readonly initialSystemPrompt?: string;
   readonly initialBackground?: readonly BackgroundHistoryMessage[];
+  readonly appendedBackground?: readonly BackgroundHistoryMessage[];
   readonly prunedToolResults?: boolean;
+  readonly prunedToolCallIds?: readonly ToolCallId[];
+  readonly prunedToolImageCallIds?: readonly ToolCallId[];
   readonly projectedToolHistory?: true;
   readonly toolImageOutputs?: true;
   readonly fullInputDigest: string;
@@ -1269,7 +1286,7 @@ export interface HistoryBudget {
 export interface HistorySelection {
   readonly requiredTurnId: TurnId;
   readonly relevantTurnIds: readonly TurnId[];
-  readonly keepRecentTurns: number;
+  readonly keepRecentTurns: number | 'budget';
   readonly keepSummaries?: boolean;
 }
 export interface HistoryBuildInput {
@@ -1284,9 +1301,11 @@ export interface HistoryBuildInput {
   readonly systemPrompt: string;
   readonly tools: readonly ToolSpec[];
   readonly background: readonly string[];
+  readonly appendedBackground?: readonly BackgroundHistoryMessage[];
   readonly budget: HistoryBudget;
   readonly selection: HistorySelection;
   readonly frozenRequest?: PersistedModelRequest;
+  readonly previewToolResults?: boolean;
   readonly pruneToolResults?: boolean;
 }
 export type HistoryBuildResult =
@@ -1321,6 +1340,7 @@ export interface ProviderProfile {
   readonly protocol: ProviderProtocol;
   readonly baseURL: string;
   readonly connectTimeoutMs?: number;
+  readonly promptCache?: boolean;
   readonly apiKeyRef: string;
   readonly headers: Readonly<Record<string, ProviderHeader>>;
   readonly credentialScopeRef: string;
@@ -1328,7 +1348,7 @@ export interface ProviderProfile {
   readonly codecVersion: number;
   readonly models: Readonly<Record<string, ModelCapabilities>>;
   readonly modelRoutes?: Readonly<
-    Record<string, Partial<Pick<ProviderProfile, 'protocol' | 'baseURL' | 'connectTimeoutMs'>>>
+    Record<string, Partial<Pick<ProviderProfile, 'protocol' | 'baseURL' | 'connectTimeoutMs' | 'promptCache'>>>
   >;
 }
 export interface ProviderBinding {
