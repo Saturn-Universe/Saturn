@@ -133,6 +133,17 @@ export async function composeRuntime(
         { code: 'PROCESS_RECORD_INVALID', processId },
         'Skipped an invalid process journal; the reservation will not be restarted',
       ),
+    onSupervisorError: (processId, scope, executionKey, error) =>
+      logger.error(
+        {
+          code: 'PROCESS_SUPERVISOR_ERROR',
+          processId,
+          runId: scope.runId,
+          executionKey,
+          supervisorError: { ...error },
+        },
+        'Process supervisor reported a failure',
+      ),
   });
   // Container ownership labels belong to the workspace. A later Mode mount must
   // not run startup orphan cleanup against other scopes' live containers.

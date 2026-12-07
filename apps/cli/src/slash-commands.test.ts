@@ -62,6 +62,34 @@ function createHooks() {
   return { hooks, lines };
 }
 
+it.each([undefined, 'run-reconcile'])(
+  'follows a reconciled Run once when the current follower is %s',
+  async (following) => {
+    const runId = 'run-reconcile';
+    const toolCallId = 'call-reconcile';
+    const state = { ...createState(), runCursors: new Map([[runId, '19']]) };
+    const { hooks } = createHooks();
+    hooks.getFollowedRunId = () => following;
+    vi.mocked(client.request)
+      .mockResolvedValueOnce({
+        requestId: 'query',
+        ok: true,
+        result: { runId, tools: [{ call: { id: toolCallId }, status: 'outcome_unknown' }] },
+      })
+      .mockResolvedValueOnce({ requestId: 'decision', ok: true, result: { toolCallId, cursor: '42' } });
+
+    await expect(
+      handleSlashCommand(
+        `/reconcile ${runId} --tool-call ${toolCallId} --abandon-unknown --reason "Checked the result"`,
+        state,
+        hooks,
+      ),
+    ).resolves.toBe('continue');
+    if (following) expect(hooks.followRun).not.toHaveBeenCalled();
+    else expect(hooks.followRun).toHaveBeenCalledExactlyOnceWith(runId, '19');
+  },
+);
+
 it('runs /update immediately and rejects update subcommands', async () => {
   const state = createState();
   const { hooks } = createHooks();

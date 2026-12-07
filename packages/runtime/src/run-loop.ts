@@ -1117,6 +1117,7 @@ export function createRunLoop(
     const command = { type: 'run.resume', runId };
     if (await d.journal.receipt(commandId, command)) return true;
     const state = await d.state.run(runId);
+    if (state.status === 'running' && !state.pluginBlock) return true;
     transitionRun(state.status, 'run.resumed');
     await checkPluginVersions(runId);
     const { route } = await d.environment.load(runId);

@@ -2517,8 +2517,17 @@ function processScope(context: ToolContext): ProcessScope {
 }
 
 function processStartEffect(value: ProcessSnapshot): ToolObservation['effect'] {
+  if (value.status === 'unknown' && incompleteProcessResult(value)) return 'applied';
   if (value.status === 'unknown' || value.status === 'starting') return 'unknown';
   return value.startError ? 'none' : 'applied';
+}
+
+function incompleteProcessResult(value: ProcessSnapshot): boolean {
+  return Boolean(
+    value.exitedBeforeStop &&
+      value.outputComplete === false &&
+      (value.stopReason === undefined || value.stopReason === 'supervisor-shutdown'),
+  );
 }
 
 function reconcileProcessStart(
@@ -2553,6 +2562,19 @@ function processObservation(
       outcome: {
         status: 'error',
         error: { code: 'PROCESS_START_FAILED', message: value.startError, retryable: false },
+        data: processData(value),
+      },
+      effect,
+    };
+  if (incompleteProcessResult(value))
+    return {
+      outcome: {
+        status: 'error',
+        error: {
+          code: 'PROCESS_OUTPUT_INCOMPLETE',
+          message: 'Command exited, but the process supervisor could not finish collecting its output',
+          retryable: false,
+        },
         data: processData(value),
       },
       effect,
@@ -2595,7 +2617,12 @@ function processObservation(
 
 function managedShellObservation(value: ProcessSnapshot): ToolObservation {
   const effect = processStartEffect(value);
-  if (value.status !== 'exited' || value.startError || !value.capturedOutput)
+  if (
+    value.status !== 'exited' ||
+    value.startError ||
+    !value.capturedOutput ||
+    incompleteProcessResult(value)
+  )
     return processObservation(value, effect, true);
 
   const { stdout, stderr, ...capture } = value.capturedOutput;
@@ -2646,6 +2673,8 @@ function processData(value: ProcessSnapshot) {
     deadline_at: value.deadlineAt,
     ...(value.stopReason ? { stop_reason: value.stopReason } : {}),
     ...(value.startError ? { start_error: value.startError } : {}),
+    ...(value.outputComplete === undefined ? {} : { output_complete: value.outputComplete }),
+    ...(value.exitedBeforeStop === undefined ? {} : { exited_before_stop: value.exitedBeforeStop }),
     ...(value.capturedOutput?.spillPath ? { spill_path: value.capturedOutput.spillPath } : {}),
   };
 }

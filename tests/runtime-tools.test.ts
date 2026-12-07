@@ -162,9 +162,10 @@ it('automatically reconciles a live read unknown and retries with the same execu
   }
 });
 
-it('bounds repeated unknown read retries by the frozen tool attempt limit', async () => {
+it.each([1, 3])('settles repeated unknown reads with the frozen tool attempt limit %s', async (limit) => {
   let invocations = 0;
   const f = await toolHarness({
+    config: { ...config, retry: { ...config.retry, toolMaxAttemptsPerCall: limit } },
     bindings: [
       {
         definition: { ...definition, effects: 'read' },
@@ -181,9 +182,44 @@ it('bounds repeated unknown read retries by the frozen tool attempt limit', asyn
   });
   try {
     expect(await f.executor.executeBatch(f.input)).toMatchObject({ status: 'settled' });
-    const env = await f.environment.load(f.task.runId);
-    expect(invocations).toBe(env.config.retry.toolMaxAttemptsPerCall);
-    expect((await f.store.toolReader.read(f.toolCalls[0]!.id)).result?.outcome.status).toBe('error');
+    expect(invocations).toBe(limit);
+    expect((await f.store.toolReader.read(f.toolCalls[0]!.id)).result).toMatchObject({
+      effect: 'none',
+      outcome: { status: 'error', error: { code: 'TOOL_READ_RESULT_UNAVAILABLE' } },
+    });
+    expect((await f.store.readForRuns([f.task.runId], [])).some(({ type }) => type === 'run.paused')).toBe(
+      false,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+it('settles a cancelled read without leaving an unknown outcome blocker', async () => {
+  const controller = new AbortController();
+  const f = await toolHarness({
+    bindings: [
+      {
+        definition: { ...definition, effects: 'read' },
+        handler: {
+          async invoke() {
+            controller.abort();
+            throw controller.signal.reason;
+          },
+        },
+      },
+    ],
+    calls: [{ name: 'audit', args: '{}' }],
+  });
+  try {
+    expect(await f.executor.executeBatch({ ...f.input, signal: controller.signal })).toMatchObject({
+      status: 'cancelled',
+      unresolvedCallIds: [],
+    });
+    expect((await f.store.toolReader.read(f.toolCalls[0]!.id)).result).toMatchObject({
+      effect: 'none',
+      outcome: { status: 'cancelled', error: { code: 'CANCELLED' } },
+    });
   } finally {
     await f.close();
   }
