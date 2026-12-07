@@ -2205,7 +2205,7 @@ export type RuntimeCommand =
   | { readonly type: 'surface.query'; readonly agentSessionId: AgentSessionId }
   | { readonly type: 'context.query'; readonly runId: RunId }
   | { readonly type: 'host.status' }
-  | { readonly type: 'host.shutdown' }
+  | { readonly type: 'host.shutdown'; readonly expectedEpoch?: number }
   | { readonly type: 'run.submit'; readonly input: Omit<SubmitTask, 'commandId'> }
   | { readonly type: 'run.cancel'; readonly runId: RunId; readonly reason: string }
   | { readonly type: 'run.resume'; readonly runId: RunId }
