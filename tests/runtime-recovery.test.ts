@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { expect, it, describe } from 'vitest';
+import { expect, it, describe, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { stat, readFile } from 'node:fs/promises';
 import { eventPositionCodec, RuntimeError, slimModelRequest } from '@saturn-universe/core';
@@ -48,6 +48,172 @@ function gate() {
   });
   return { promise, release };
 }
+
+it.each([
+  { coordinator: 'sync', approval: false },
+  { coordinator: 'async', approval: false },
+  { coordinator: 'sync', approval: true },
+] as const)(
+  'keeps the grandchild open after the $coordinator main finishes (approval: $approval)',
+  async ({ coordinator, approval }) => {
+    const grandchildStarted = gate();
+    const finishGrandchild = gate();
+    const finishMain = gate();
+    let childReleased = false;
+    let earlyArchive = false;
+    const f = await runtimeHarness({
+      config: {
+        ...config,
+        teamAsyncCoordinator: coordinator === 'async',
+        teamMaxDepth: 2,
+        team: {
+          concurrency: 2,
+          members: [
+            { id: 'reviewer', parent: 'main', task: 'Review the output.' },
+            { id: 'copy', parent: 'reviewer', task: 'GATED_GRANDCHILD' },
+          ],
+        },
+      },
+      ...(approval
+        ? {
+            policy: {
+              async evaluate() {
+                return { decision: 'ask' as const, reason: 'Confirm the write' };
+              },
+            },
+          }
+        : {}),
+      async model(body, index) {
+        const first = JSON.stringify((body.input as unknown[])[0]);
+        if (first.includes('GATED_GRANDCHILD')) {
+          grandchildStarted.release();
+          await finishGrandchild.promise;
+          const hasToolResult = (body.input as { type: string }[]).some(
+            ({ type }) => type === 'function_call_output',
+          );
+          return {
+            response: nativeResponse(
+              approval && !hasToolResult
+                ? [callItem('counter', '{"delta":1}')]
+                : [textItem('Copy finished', 'final_answer', `copy-${index}`)],
+            ),
+          };
+        }
+        if (!first.includes('Review the output.')) await finishMain.promise;
+        return { response: nativeResponse([textItem('Review finished', 'final_answer', `review-${index}`)]) };
+      },
+    });
+    const { runId } = f.task;
+    const { journal, loop } = f.runtime;
+    const append = journal.append.bind(journal);
+    const observeArchive = vi.spyOn(journal, 'append').mockImplementation((key, events, ...rest) => {
+      if (!childReleased && events.some(({ type }) => type === 'agent_session.archived')) earlyArchive = true;
+      return append(key, events, ...rest);
+    });
+    const drive = loop.drive(runId, new AbortController().signal);
+    const advance = () => Promise.race([loop.wakeTeam(runId), drive]);
+    try {
+      await Promise.race([
+        grandchildStarted.promise,
+        drive.then(() => {
+          throw new Error('Team already stopped');
+        }),
+      ]);
+      const initial = (await f.store.stateReader.team!(runId))!;
+      const reviewer = initial.members.find(({ id }) => id === 'reviewer')!;
+      expect(reviewer.status).toBe('waiting');
+      const { workspaceId, sessionId } = (await f.environment.load(runId)).route;
+      const commandId = randomUUID() as CommandId;
+      await journal.append(commandId, [
+        journal.event(
+          'run.delivery.accepted',
+          { kind: 'run', workspaceId, sessionId, runId },
+          {
+            key: commandId,
+            commandId,
+            agentSessionId: reviewer.agentSessionId,
+            memberId: 'reviewer',
+            kind: 'message',
+            content: 'Review the heading while the copy is pending.',
+          },
+        ),
+      ]);
+      await advance();
+      await expect
+        .poll(
+          async () =>
+            (await f.store.stateReader.team!(runId))?.members.find(({ id }) => id === 'reviewer')?.status,
+        )
+        .toBe('completed');
+      finishMain.release();
+      await expect
+        .poll(
+          async () =>
+            (await f.store.stateReader.team!(runId))?.members.find(({ id }) => id === 'main')?.status,
+        )
+        .toBe('completed');
+      // Give the scheduler a complete pass with the main result committed and the grandchild still gated.
+      await advance();
+      await advance();
+      expect(earlyArchive).toBe(false);
+      expect(await f.store.stateReader.run(runId)).toMatchObject({ status: 'running' });
+      expect((await f.store.stateReader.ownedAgentSessions(runId)).map(({ status }) => status)).toEqual([
+        'open',
+        'open',
+      ]);
+
+      childReleased = true;
+      finishGrandchild.release();
+      await drive;
+      if (approval) {
+        expect(await f.store.stateReader.run(runId)).toMatchObject({
+          status: 'paused',
+          pauseReason: 'approval',
+        });
+        const [pending] = await f.store.pendingApprovals(runId);
+        const request = pending!.approval!.request;
+        await f.reopen();
+        expect(await f.store.recoverableRuns()).toEqual([runId]);
+        await f.runtime.executor.resolveApproval(
+          {
+            approvalId: request.approvalId,
+            toolCallId: request.toolCallId,
+            approved: false,
+            decidedAt: f.clock.now(),
+            decidedBy: 'test',
+            reason: 'Skip the optional write',
+          },
+          randomUUID() as CommandId,
+        );
+        await f.runtime.loop.resume(runId, randomUUID() as CommandId);
+        await f.runtime.loop.drive(runId, new AbortController().signal);
+      }
+      await f.reopen();
+      expect(await f.store.recoverableRuns()).toEqual([]);
+      expect(await f.store.stateReader.run(runId)).toMatchObject({
+        status: 'completed',
+        activeTurnIds: [],
+        blockedTurnIds: [],
+      });
+      expect((await f.store.stateReader.ownedAgentSessions(runId)).map(({ status }) => status)).toEqual([
+        'archived',
+        'archived',
+      ]);
+      expect((await f.store.stateReader.team!(runId))?.members.map(({ status }) => status)).toEqual([
+        'completed',
+        'completed',
+        'completed',
+      ]);
+    } finally {
+      finishMain.release();
+      finishGrandchild.release();
+      await Promise.allSettled([drive]);
+      observeArchive.mockRestore();
+      await f.close();
+    }
+  },
+  25_000,
+);
 
 it('cancels concurrent team Turns and archives each worker stream without starting its waiting parent', async () => {
   const entered = gate();
