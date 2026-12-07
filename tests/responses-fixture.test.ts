@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { listenLoopbackFixture } from './fixtures/fixture-server.js';
 
@@ -152,6 +152,23 @@ afterAll(async () => {
 });
 
 describe('Responses native fixture boundaries', () => {
+  it.skipIf(process.platform === 'win32')('uses the kernel-assigned port for loopback fixtures', async () => {
+    const fixture = createServer((_, response) => response.end('ready'));
+    const listen = vi.spyOn(fixture, 'listen');
+    try {
+      const { port } = await listenLoopbackFixture(fixture);
+      expect(listen).toHaveBeenCalledExactlyOnceWith(0, '127.0.0.1');
+      const response = await fetch(`http://127.0.0.1:${port}`);
+      expect(await response.text()).toBe('ready');
+    } finally {
+      listen.mockRestore();
+      if (fixture.listening)
+        await new Promise<void>((resolve, reject) =>
+          fixture.close((error) => (error ? reject(error) : resolve())),
+        );
+    }
+  });
+
   it('captures JSON output without reordering or dropping continuation fields', async () => {
     const response = await readJsonFixture();
     expect(response.output.map((item) => item.type)).toEqual(['reasoning', 'function_call', 'message']);

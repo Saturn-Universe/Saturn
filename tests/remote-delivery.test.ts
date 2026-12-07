@@ -13,7 +13,7 @@ import { RemoteHostTransport } from '../apps/cli/src/remote-http.js';
 import { sendHostCommand } from '../apps/cli/src/host-command.js';
 import { formatProviderCatalog, parseProviderCatalog } from '../apps/runtime-host/src/provider-catalog.js';
 import { modelFixture, nativeResponse, sseResponse, textItem } from './fixtures/responses-fixtures.js';
-import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
+import { fixtureProcessEnvironment, withLoopbackFixturePort } from './fixtures/fixture-server.js';
 
 const { startHost, hostCommand } = await import(
   pathToFileURL(path.resolve('tests/fixtures/host-process-fixture.mjs')).href
@@ -82,21 +82,23 @@ it('delivers in commit order across devices and a Host crash, with exact targets
   const credentials = new AccessStore(':memory:');
   const ipc = gatewayHostTransport(root);
   let dropReply: (() => void) | undefined;
-  const server = await listenGateway({
-    credentials,
-    host: {
-      async exchange(request, timeout, signal) {
-        const reply = await ipc.exchange(request, timeout, signal);
-        if (request.command.type === 'agent.message' && dropReply) {
-          dropReply();
-          dropReply = undefined;
-        }
-        return reply;
+  const server = await withLoopbackFixturePort((port) =>
+    listenGateway({
+      credentials,
+      host: {
+        async exchange(request, timeout, signal) {
+          const reply = await ipc.exchange(request, timeout, signal);
+          if (request.command.type === 'agent.message' && dropReply) {
+            dropReply();
+            dropReply = undefined;
+          }
+          return reply;
+        },
       },
-    },
-    workspaceName: 'docs',
-    port: 0,
-  });
+      workspaceName: 'docs',
+      port,
+    }),
+  );
   const origin = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
   const make = (name: string, role: 'lead' | 'collaborator' | 'observer') => {
     const { token } = credentials.exchange(credentials.invite(name, role, 60000));

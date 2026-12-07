@@ -19,7 +19,7 @@ import { openSqliteStore } from '@saturn-universe/storage';
 import { createProcessManager } from '@saturn-universe/tools';
 import type { EventPosition, RunId, RuntimeEvent } from '@saturn-universe/core';
 import { formatProviderCatalog, parseProviderCatalog } from '../apps/runtime-host/src/provider-catalog.js';
-import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
+import { fixtureProcessEnvironment, withLoopbackFixturePort } from './fixtures/fixture-server.js';
 import {
   callItem,
   modelFixture,
@@ -1550,7 +1550,7 @@ it('replays the same run for two remote devices across gateway restart and immed
   let store = new AccessStore(filename);
   const start = (port: number) =>
     listenGateway({ credentials: store, host: gatewayHostTransport(f.root), workspaceName: 'test', port });
-  let server = await start(0);
+  let server = await withLoopbackFixturePort(start);
   const port = (server.address() as import('node:net').AddressInfo).port;
   const origin = 'http://127.0.0.1:' + port;
   const close = () =>
