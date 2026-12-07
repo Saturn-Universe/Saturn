@@ -42,14 +42,12 @@ it('uses exact Anthropic Messages route evidence from the OpenCode catalog shard
       'chat-completions': { base_url: 'https://opencode.ai/inference/openai/v1' },
     },
   };
-  const request = vi
-    .fn<typeof fetch>()
-    .mockResolvedValue(
-      Response.json({
-        id: 'opencode',
-        models: { 'claude-fable-5': cached, other: { ...cached, id: 'other' } },
-      }),
-    );
+  const request = vi.fn<typeof fetch>().mockResolvedValue(
+    Response.json({
+      id: 'opencode',
+      models: { 'claude-fable-5': cached, other: { ...cached, id: 'other' } },
+    }),
+  );
   const models = [
     { id: cached.id, protocol: 'anthropic', baseUrl },
     { id: cached.id + '-latest', protocol: 'anthropic', baseUrl },
