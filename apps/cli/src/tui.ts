@@ -505,6 +505,8 @@ function renderActivityLine(model: OrbitalViewModel, cols: number, p: Painter): 
         'queued',
         'waiting',
         'waiting_approval',
+        'delegating',
+        'waiting_children',
         'launching',
         'thinking',
         'tool',
@@ -681,6 +683,8 @@ function satelliteStatus(
     case 'failed':
     case 'interrupted':
       return { glyph: p.red('✕'), label: 'failed' };
+    case 'waiting_children':
+      return { glyph: p.dim('·'), label: 'waiting on children' };
   }
   const phase =
     sat.status === 'waiting_approval' || sat.status === 'awaiting approval'

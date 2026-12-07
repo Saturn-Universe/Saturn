@@ -28,6 +28,7 @@ export interface ExecCommandInput {
 export interface ResolvedExecutionContext {
   readonly kind: 'host' | 'container';
   readonly effectiveRoot: string;
+  readonly hostWorkspaceRoot?: string;
   readonly containerWorkDir?: string;
   readonly readonly?: boolean;
   readonly readonlyMounts?: readonly SandboxReadonlyMount[];
@@ -394,13 +395,17 @@ export async function terminateProcessTree(pid: number | undefined, program: str
 
 export function createHostExecutionBackend(
   resolveHostRoot: (workingDirectory: string) => string,
+  resolveWorkerWorkspace?: (
+    target?: ExecutionTarget,
+  ) => { readonly effectiveRoot: string; readonly hostWorkspaceRoot: string } | undefined,
 ): ExecutionBackend {
   const backend: ExecutionBackend = {
     kind: 'host',
-    resolveContext(workingDirectory) {
+    resolveContext(workingDirectory, target) {
+      const workspace = resolveWorkerWorkspace?.(target);
       return {
         kind: 'host',
-        effectiveRoot: resolveHostRoot(workingDirectory),
+        ...(workspace ?? { effectiveRoot: resolveHostRoot(workingDirectory) }),
         backend,
       };
     },

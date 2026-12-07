@@ -356,7 +356,7 @@ const commandSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('surface.query'), agentSessionId: brandedId<'agent-session'>() }),
   z.strictObject({ type: z.literal('context.query'), runId: brandedId<'run'>() }),
   z.strictObject({ type: z.literal('host.status') }),
-  z.strictObject({ type: z.literal('host.shutdown') }),
+  z.strictObject({ type: z.literal('host.shutdown'), expectedEpoch: z.number().int().positive().optional() }),
   z.strictObject({
     type: z.literal('run.submit'),
     input: z.strictObject({
@@ -373,6 +373,7 @@ const commandSchema = z.discriminatedUnion('type', [
       teamHint: teamHint.optional(),
       teamPreset: id.optional(),
       permissionMode: z.enum(['strict', 'default', 'full']).optional(),
+      nonInteractive: z.boolean().optional(),
     }),
   }),
   z.strictObject({ type: z.literal('run.cancel'), runId: brandedId<'run'>(), reason: z.string() }),

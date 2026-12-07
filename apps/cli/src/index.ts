@@ -12,11 +12,17 @@ import {
   formatCommandDiagnostic,
   formatDiagnosticReference,
 } from './cli-diagnostics.js';
-import { argumentsFor, execute, knownSubcommands, settingsSubcommands } from './commands.js';
+import { argumentsFor, execute, integer, knownSubcommands, settingsSubcommands } from './commands.js';
 import { helpTarget, requestedHelp } from './cli-help.js';
 import { attach } from './attach.js';
 import { sendHostCommand } from './host-command.js';
-import { buildHostSpawnEnv, ensureHost, resolveHostEntry, shouldEnableEnvProxy } from './host-launcher.js';
+import {
+  buildHostSpawnEnv,
+  ensureHost,
+  recoverHost,
+  resolveHostEntry,
+  shouldEnableEnvProxy,
+} from './host-launcher.js';
 import { renderModelFailure } from './renderer.js';
 import { runConfigCommand } from './config-cli.js';
 import type { CliOutput, CliResult } from './results.js';
@@ -27,32 +33,39 @@ import { printUpdateNotice, scheduleUpdateCheck } from './update-notifier.js';
 const argv = process.argv.slice(2);
 if (argv[0] === '--json' && argv.length > 1) argv.push(argv.shift()!);
 const json = argv.includes('--json');
-const showUpdate =
+let showUpdate =
   !json &&
   !process.env.CI &&
   Boolean(process.stderr.isTTY) &&
   (argv.length === 0 ||
     (argv.length === 1 && ['--version', '-v'].includes(argv[0]!)) ||
     argv.includes('doctor'));
-if (
-  !json &&
-  !process.env.CI &&
-  argv[0] !== 'update' &&
-  (showUpdate || (process.stdin.isTTY && process.stdout.isTTY && argv[0] !== 'host'))
-)
-  scheduleUpdateCheck();
-
 async function executeProvider(args: string[], root?: string): Promise<void> {
   const { runProviderCommand } = await import('./provider.js');
   await runProviderCommand(args, root === undefined ? {} : { root });
 }
 
 async function main(): Promise<void> {
-  if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-v')) {
+  const head = argv[0];
+  const remoteArgs = stripWorkspaceFlag(argv);
+  const [command, action] = remoteArgs.rest;
+  const headless =
+    command === 'exec' ||
+    (action === 'exec' && command !== undefined && !knownSubcommands.has(command)) ||
+    remoteArgs.rest.includes('--non-interactive');
+  if (headless) showUpdate = false;
+  if (
+    !headless &&
+    !json &&
+    !process.env.CI &&
+    head !== 'update' &&
+    (showUpdate || (process.stdin.isTTY && process.stdout.isTTY && head !== 'host'))
+  )
+    scheduleUpdateCheck();
+  if (argv.length === 1 && (head === '--version' || head === '-v')) {
     process.stdout.write(SATURN_CLI_VERSION + '\n');
     return;
   }
-
   if (
     shouldEnableEnvProxy(process.env) &&
     'setGlobalProxyFromEnv' in http &&
@@ -60,9 +73,6 @@ async function main(): Promise<void> {
   ) {
     http.setGlobalProxyFromEnv();
   }
-
-  const head = argv[0];
-  const remoteArgs = stripWorkspaceFlag(argv);
   const help = requestedHelp(remoteArgs.rest);
   if (help !== undefined) {
     output({ ok: true, result: { help } });
@@ -374,19 +384,21 @@ async function runSubcommand(root: string, subArgv: string[]): Promise<void> {
     return;
   }
   const args = argumentsFor(subArgv);
-  if (args.values['start-host'] && args.name !== 'help' && args.name !== 'shutdown') {
-    await ensureHost(root, {
-      detach: true,
-      ...(args.values.mode ? { mode: String(args.values.mode) } : {}),
-      ...(args.values['allow-unsafe-sandbox-fallback'] ? { allowUnsafeSandboxFallback: true } : {}),
-    });
-  }
+  if (args.name === 'exec') return runManagedExec(root, args);
+  const startHost = args.values['start-host'] && args.name !== 'help' && args.name !== 'shutdown';
+  const launchOptions = {
+    detach: true,
+    ...(args.values.mode ? { mode: String(args.values.mode) } : {}),
+    ...(args.values['allow-unsafe-sandbox-fallback'] ? { allowUnsafeSandboxFallback: true } : {}),
+  };
   if (args.name !== 'attach' && args.name !== 'wait') {
+    if (startHost) await ensureHost(root, launchOptions);
     const result = await execute(root, args);
     output({ ok: true, commandId: args.commandId, result });
     if (['query', 'refresh', 'progress'].includes(args.name)) runExit(result);
     return;
   }
+  let host = startHost ? await ensureHost(root, launchOptions) : undefined;
   const stop = new AbortController();
   const detach = () => stop.abort();
   process.once('SIGINT', detach);
@@ -394,7 +406,15 @@ async function runSubcommand(root: string, subArgv: string[]): Promise<void> {
   try {
     const result = await attach(
       root,
-      args,
+      {
+        ...args,
+        ...(startHost &&
+          args.values.reconnect && {
+            async recoverLocalHost(code, signal) {
+              host = await recoverHost(root, host, launchOptions, code, signal);
+            },
+          }),
+      },
       (frame) => {
         if (args.name === 'attach' || !frame.ok) output(frame);
       },
@@ -413,7 +433,79 @@ async function runSubcommand(root: string, subArgv: string[]): Promise<void> {
   }
 }
 
-function output(value: CliOutput): void {
+async function runManagedExec(root: string, args: ReturnType<typeof argumentsFor>): Promise<void> {
+  const rawTimeout = args.values['timeout-ms'];
+  const timeoutMs = rawTimeout === undefined || rawTimeout === '0' ? 0 : integer(rawTimeout, 0, 2147483647);
+  const deadline = timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined;
+  const stop = new AbortController();
+  const signal = deadline ? AbortSignal.any([stop.signal, deadline]) : stop.signal;
+  const interrupt = () => stop.abort(130);
+  const terminate = () => stop.abort(143);
+  process.on('SIGINT', interrupt);
+  process.on('SIGTERM', terminate);
+  let host: Awaited<ReturnType<typeof ensureHost>> | undefined;
+  let runId: string | undefined;
+  const progress = (frame: CliOutput) => output(frame, process.stderr);
+  try {
+    host = await ensureHost(
+      root,
+      {
+        ...(args.values.mode ? { mode: args.values.mode } : {}),
+        ...(args.values['allow-unsafe-sandbox-fallback'] ? { allowUnsafeSandboxFallback: true } : {}),
+      },
+      signal,
+    );
+    signal.throwIfAborted();
+    // Once submission starts, wait for its receipt so an interrupt can cancel the admitted Run.
+    const submitted = await execute(root, args);
+    runId = submitted.runId;
+    if (!runId) throw new CliError('INVALID_REPLY');
+    progress({ ok: true, type: 'submitted', commandId: args.commandId, result: submitted });
+    const result = await attach(
+      root,
+      { ...args, runId, values: { ...args.values, 'timeout-ms': '0' } },
+      progress,
+      signal,
+    );
+    if (result.detached) signal.throwIfAborted();
+    if (!result.status) throw new CliError('INVALID_REPLY');
+    output({ ok: true, type: 'result', result: { runId, ...result } });
+    if (result.status === 'paused') process.exitCode = 6;
+    else runExit(result);
+  } catch (error) {
+    if (runId)
+      await sendHostCommand(
+        root,
+        {
+          type: 'run.cancel',
+          runId,
+          reason: !signal.aborted
+            ? 'Managed execution disconnected'
+            : typeof signal.reason === 'number'
+              ? 'Managed execution interrupted'
+              : 'Execution timeout',
+        },
+        { timeoutMs: 5000 },
+      ).catch(() => undefined);
+    if (!signal.aborted) throw error;
+    if (typeof signal.reason === 'number') {
+      output({ ok: true, type: 'interrupted', result: runId ? { runId } : {} });
+      process.exitCode = signal.reason;
+    } else {
+      output({ ok: false, type: 'timeout', error: errorValue(new CliError('EXEC_TIMEOUT')) });
+      process.exitCode = 124;
+    }
+  } finally {
+    try {
+      if (host?.owned) await host.stop?.();
+    } finally {
+      process.off('SIGINT', interrupt);
+      process.off('SIGTERM', terminate);
+    }
+  }
+}
+
+function output(value: CliOutput, destination: NodeJS.WritableStream = process.stdout): void {
   if (json) {
     process.stdout.write(JSON.stringify(value) + '\n');
     return;
@@ -424,62 +516,62 @@ function output(value: CliOutput): void {
   }
   const result = value.result;
   if (result.help) {
-    process.stdout.write(result.help + '\n');
+    destination.write(result.help + '\n');
     return;
   }
-  if (value.commandId) process.stdout.write('commandId=' + value.commandId + '\n');
+  if (value.commandId) destination.write('commandId=' + value.commandId + '\n');
   if (result.runId)
-    process.stdout.write('Run ' + result.runId + (result.status ? ' ' + result.status : '') + '\n');
-  if (result.sessionId) process.stdout.write('Session ' + result.sessionId + '\n');
-  if (result.workspaceId) process.stdout.write('Workspace ' + result.workspaceId + '\n');
-  if (result.cursor !== undefined) process.stdout.write('cursor=' + result.cursor + '\n');
+    destination.write('Run ' + result.runId + (result.status ? ' ' + result.status : '') + '\n');
+  if (result.sessionId) destination.write('Session ' + result.sessionId + '\n');
+  if (result.workspaceId) destination.write('Workspace ' + result.workspaceId + '\n');
+  if (result.cursor !== undefined) destination.write('cursor=' + result.cursor + '\n');
   if (result.compactionId)
-    process.stdout.write('Compaction ' + result.compactionId + ' replaced=' + result.replacedCount + '\n');
-  if (result.pauseReason) process.stdout.write('Paused: ' + result.pauseReason + '\n');
+    destination.write('Compaction ' + result.compactionId + ' replaced=' + result.replacedCount + '\n');
+  if (result.pauseReason) destination.write('Paused: ' + result.pauseReason + '\n');
   if (result.error) process.stderr.write(formatDiagnosticReference(result.error) + '\n');
-  for (const turn of result.turns ?? []) process.stdout.write('Turn ' + turn.id + ' ' + turn.status + '\n');
+  for (const turn of result.turns ?? []) destination.write('Turn ' + turn.id + ' ' + turn.status + '\n');
   for (const step of result.steps ?? [])
-    process.stdout.write('Step ' + step.id + ' ' + step.kind + ' ' + step.status + '\n');
+    destination.write('Step ' + step.id + ' ' + step.kind + ' ' + step.status + '\n');
   if (result.plan) {
-    process.stdout.write(`Plan ${result.plan.decision} reason=${result.plan.reason}\n`);
-    if (result.plan.summary) process.stdout.write(`Summary: ${result.plan.summary}\n`);
+    destination.write(`Plan ${result.plan.decision} reason=${result.plan.reason}\n`);
+    if (result.plan.summary) destination.write(`Summary: ${result.plan.summary}\n`);
   }
-  if (result.concurrency !== undefined) process.stdout.write('Team concurrency=' + result.concurrency + '\n');
+  if (result.concurrency !== undefined) destination.write('Team concurrency=' + result.concurrency + '\n');
   for (const member of result.members ?? [])
-    process.stdout.write(
+    destination.write(
       `Agent ${member.id} ${member.status} session=${member.agentSessionId}${member.parent ? ` parent=${member.parent}` : ''}\n`,
     );
   for (const task of result.tasks ?? [])
-    process.stdout.write(`Task ${task.memberId} ${task.status}\n${task.task}\n`);
+    destination.write(`Task ${task.memberId} ${task.status}\n${task.task}\n`);
   for (const message of result.inbox ?? [])
-    process.stdout.write(
+    destination.write(
       `Report ${message.from} -> ${message.to} ${message.readAt ? 'read' : 'unread'} ${message.sentAt}\n${message.text}\n`,
     );
   for (const tool of result.tools ?? []) {
-    process.stdout.write('Tool ' + tool.call.id + ' ' + tool.call.toolName + ' ' + tool.status + '\n');
+    destination.write('Tool ' + tool.call.id + ' ' + tool.call.toolName + ' ' + tool.status + '\n');
     if (tool.approval?.status === 'pending')
-      process.stdout.write(
+      destination.write(
         'Approval ' + tool.approval.request.approvalId + ' toolCallId=' + tool.call.id + ' pending\n',
       );
   }
   for (const event of result.events ?? []) {
     if (event.type === 'model.failed' && event.error) {
-      process.stdout.write(`${event.position} ${event.type} ${renderModelFailure(event)}\n`);
+      destination.write(`${event.position} ${event.type} ${renderModelFailure(event)}\n`);
       continue;
     }
-    process.stdout.write(event.position + ' ' + event.type + (event.text ? '\n' + event.text : '') + '\n');
+    destination.write(event.position + ' ' + event.type + (event.text ? '\n' + event.text : '') + '\n');
     if (event.type === 'run.team.planned' && event.decision)
-      process.stdout.write(`Plan ${event.decision} reason=${event.reason ?? ''}\n`);
+      destination.write(`Plan ${event.decision} reason=${event.reason ?? ''}\n`);
     if (event.type === 'run.team.message.sent' && event.from && event.to)
-      process.stdout.write(`Report ${event.from} -> ${event.to}\n${event.text ?? ''}\n`);
+      destination.write(`Report ${event.from} -> ${event.to}\n${event.text ?? ''}\n`);
     if (event.approval)
-      process.stdout.write(
+      destination.write(
         'Approval ' + event.approval.approvalId + ' toolCallId=' + event.approval.toolCallId + ' pending\n',
       );
     if (event.error) process.stderr.write(formatDiagnosticReference(event.error) + '\n');
   }
-  if (result.epoch) process.stdout.write('Host epoch=' + result.epoch + '\n');
-  if (result.stopping) process.stdout.write('Host stopping\n');
+  if (result.epoch) destination.write('Host epoch=' + result.epoch + '\n');
+  if (result.stopping) destination.write('Host stopping\n');
 }
 
 function runExit(result: Pick<CliResult, 'status'>): void {

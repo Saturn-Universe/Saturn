@@ -170,22 +170,25 @@ it.each([
       ['read_file', { path: path.join(outside, 'sample.txt') }],
       ['run_readonly_command', inspection],
     ] as const;
-    const f = await setup((_body, index) => ({
-      response: nativeResponse(
-        index === 0
-          ? [
-              ...externalCalls.flatMap(([name, args]) => [
-                tool(name, args, name + '-approved'),
-                tool(name, args, name + '-denied'),
-              ]),
-              tool('list_dir', { path: '.saturn' }, 'protected-dir'),
-              tool('read_file', { path: '.env' }, 'protected-file'),
-              tool('list_dir', { path: 'protected-alias' }, 'protected-junction'),
-              tool('run_readonly_command', { ...inspection, cwd: 'protected-alias' }, 'protected-cwd'),
-            ]
-          : [textItem('Finished checking approvals.')],
-      ),
-    }));
+    const f = await setup(
+      (_body, index) => ({
+        response: nativeResponse(
+          index === 0
+            ? [
+                ...externalCalls.flatMap(([name, args]) => [
+                  tool(name, args, name + '-approved'),
+                  tool(name, args, name + '-denied'),
+                ]),
+                tool('list_dir', { path: '.saturn' }, 'protected-dir'),
+                tool('read_file', { path: '.env' }, 'protected-file'),
+                tool('list_dir', { path: 'protected-alias' }, 'protected-junction'),
+                tool('run_readonly_command', { ...inspection, cwd: 'protected-alias' }, 'protected-cwd'),
+              ]
+            : [textItem('Finished checking approvals.')],
+        ),
+      }),
+      { tool_set_version: '9' },
+    );
     try {
       await writeFile(path.join(f.root, '.env'), 'SATURN_FIXTURE_ONLY=synthetic');
       await symlink(
@@ -248,21 +251,24 @@ it('auto-allows ordinary outside-workspace paths in interactive full while hard-
     args: [marker, 'sample.txt'],
     cwd: outside,
   };
-  const f = await setup((_body, index) => ({
-    response: nativeResponse(
-      index === 0
-        ? [
-            tool('list_dir', { path: '../' + path.basename(outside) }, 'outside-list'),
-            tool('read_file', { path: path.join(outside, 'sample.txt') }, 'outside-read'),
-            tool('run_readonly_command', inspection, 'outside-cmd'),
-            tool('list_dir', { path: '.saturn' }, 'protected-dir'),
-            tool('read_file', { path: '.env' }, 'protected-file'),
-            tool('list_dir', { path: 'protected-alias' }, 'protected-junction'),
-            tool('run_readonly_command', { ...inspection, cwd: 'protected-alias' }, 'protected-cwd'),
-          ]
-        : [textItem('Finished full check.')],
-    ),
-  }));
+  const f = await setup(
+    (_body, index) => ({
+      response: nativeResponse(
+        index === 0
+          ? [
+              tool('list_dir', { path: '../' + path.basename(outside) }, 'outside-list'),
+              tool('read_file', { path: path.join(outside, 'sample.txt') }, 'outside-read'),
+              tool('run_readonly_command', inspection, 'outside-cmd'),
+              tool('list_dir', { path: '.saturn' }, 'protected-dir'),
+              tool('read_file', { path: '.env' }, 'protected-file'),
+              tool('list_dir', { path: 'protected-alias' }, 'protected-junction'),
+              tool('run_readonly_command', { ...inspection, cwd: 'protected-alias' }, 'protected-cwd'),
+            ]
+          : [textItem('Finished full check.')],
+      ),
+    }),
+    { tool_set_version: '9' },
+  );
   try {
     await writeFile(path.join(f.root, '.env'), 'SATURN_FIXTURE_ONLY=synthetic');
     await symlink(
@@ -411,7 +417,7 @@ it('completes 32 serial tool rounds with opaque reasoning and paged large output
               { tool_call_id: /tool_call_id=([^,]+)/.exec(pointer ?? '')?.[1], byte_offset: 0 },
               'call-1',
             )
-          : tool('list_dir', { path: '.' }, `call-${index}`);
+          : tool('read_file', { path: '.' }, `call-${index}`);
     return {
       response: nativeResponse([
         {
@@ -456,7 +462,7 @@ it('restores a context checkpoint after Host restart without starting the settle
     response:
       index >= 2
         ? nativeResponse([textItem('RESUMED')])
-        : nativeResponse([tool('list_dir', { path: '.' }, `checkpoint-call-${index}`)], {
+        : nativeResponse([tool('read_file', { path: '.' }, `checkpoint-call-${index}`)], {
             usage: { input_tokens: 23200, output_tokens: 10, total_tokens: 23210 },
           }),
   }));
@@ -496,8 +502,8 @@ it('reports the allowance for a tool batch that cannot fit and starts none of it
   const f = await setup(
     () => ({
       response: nativeResponse([
-        tool('list_dir', { path: '.' }, 'batch-first'),
-        tool('list_dir', { path: '.' }, 'batch-second'),
+        tool('read_file', { path: '.' }, 'batch-first'),
+        tool('read_file', { path: '.' }, 'batch-second'),
       ]),
     }),
     { max_tool_calls: 1 },

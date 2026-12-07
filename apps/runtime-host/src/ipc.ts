@@ -1,4 +1,5 @@
 import { RuntimeError } from '@saturn-universe/core';
+import type { HostCommand } from '@saturn-universe/core';
 import type { Socket } from 'node:net';
 import {
   decodeCommand,
@@ -130,7 +131,7 @@ export function receiveCommands(
   socket: Socket,
   writer: ReplyWriter,
   handle: (request: ReturnType<typeof decodeCommand>, connection: AbortSignal) => Promise<ProtocolReply>,
-  failure: (requestId: string, error: unknown) => ProtocolReply,
+  failure: (requestId: string, error: unknown, commandType?: HostCommand['type']) => ProtocolReply,
   decode = decodeCommand,
 ): void {
   const reader = new IpcFrameReader(maxFrameBytes);
@@ -161,7 +162,7 @@ export function receiveCommands(
             writer.write(reply);
           },
           (error) => {
-            writer.write(failure(request.requestId, error));
+            writer.write(failure(request.requestId, error, request.command.type));
           },
         )
         .finally(() => pending.delete(work));

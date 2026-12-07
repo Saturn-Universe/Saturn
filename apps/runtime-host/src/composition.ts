@@ -226,9 +226,15 @@ async function assembleRuntime(
   const hostConfiguration = shared.hostConfiguration;
   const { catalog, configSource, trustedMcp, mcpServers, mcpServerMeta, mcpJsonError } = hostConfiguration;
   const credentialMap = await resolveCredentialMap(root);
-  const entryProfile = options.profile ?? process.env.SATURN_PROVIDER_PROFILE;
+  const entryProfile =
+    options.profile ?? hostConfiguration.environmentProfile ?? process.env.SATURN_PROVIDER_PROFILE;
   const credential = (ref: string) =>
     ref.startsWith('env:') ? credentialMap.values.get(ref.slice(4)) : undefined;
+  const environmentProvider = catalog?.profiles.find(
+    ({ name }) => name === hostConfiguration.environmentProfile,
+  );
+  if (environmentProvider && !credential(environmentProvider.credentialRef)?.trim())
+    throw new RuntimeError('CREDENTIAL_UNAVAILABLE', 'Environment Provider credential reference unavailable');
   const webSearch = hostConfiguration.webSearch;
   const webSearchKey = resolveWebSearchKey(webSearch, credentialMap.values);
   const secrets = [
@@ -535,7 +541,10 @@ async function assembleRuntime(
   ) {
     const { toolSnapshot, pluginBindings } = tools.freeze(config, target, legacyTeamTools, {
       admission: true,
-      operatorRequests,
+      operatorRequests:
+        operatorRequests &&
+        config.policyVersion === interactiveToolPolicies.default &&
+        !config.nonInteractive,
     });
     const bindings: RunPluginContributionBindings = {
       tools: pluginBindings.tools,
@@ -584,18 +593,22 @@ async function assembleRuntime(
     async toolPermitScope(env) {
       const { runId, agentSessionId } = env.route;
       if (saturnSandbox?.isAgentIsolated(runId, agentSessionId)) return { key: `${runId}:${agentSessionId}` };
+      const hostWorkspace = saturnSandbox?.getHostWorkerWorkspace(runId, agentSessionId);
       const sandbox = activeMode.sandbox;
       if (sandbox && sandbox.backend !== 'host' && sandbox.scope !== 'none') return undefined;
-      const memberId = env.membership?.role === 'worker' ? env.membership.teamMemberId : undefined;
+      const memberId =
+        !hostWorkspace && env.membership?.role === 'worker' ? env.membership.teamMemberId : undefined;
       const workSubpath =
         memberId &&
         (env.config.team?.members.find(({ id }) => id === memberId)?.workSubpath ??
           (await resolveWorkspaceAssignment(env.route))?.workSubpath);
-      const directory = env.membership?.branchWorkingDirectoryUri
-        ? path.resolve(env.workingDirectory)
-        : workSubpath
-          ? path.resolve(root, validateWorkSubpath(workSubpath))
-          : undefined;
+      const directory =
+        hostWorkspace?.sourceDir ??
+        (env.membership?.branchWorkingDirectoryUri
+          ? path.resolve(env.workingDirectory)
+          : workSubpath
+            ? path.resolve(root, validateWorkSubpath(workSubpath))
+            : undefined);
       if (!directory) return undefined;
       const normalized = process.platform === 'win32' ? directory.toLowerCase() : directory;
       return { key: `${runId}:subpath:${normalized}`, workspaceWriteDirectory: directory };
@@ -885,7 +898,18 @@ async function assembleRuntime(
     start: async (workerInput) => {
       const workerEnv = await environment.load(workerInput.runId, workerInput.agentSessionId);
       const sessionId = workerEnv.route.sessionId;
-      if (saturnSandbox) await saturnSandbox.ensureWorkerSandbox({ ...workerInput, sessionId });
+      if (saturnSandbox) {
+        const workSubpath =
+          workerInput.workSubpath ??
+          (activeMode.sandbox?.backend === 'host' && activeMode.sandbox.scope === 'per_run_and_worker'
+            ? (await resolveWorkspaceAssignment(workerEnv.route))?.workSubpath
+            : undefined);
+        await saturnSandbox.ensureWorkerSandbox({
+          ...workerInput,
+          sessionId,
+          ...(workSubpath !== undefined ? { workSubpath } : {}),
+        });
+      }
       await emitWorkerLifecycle({
         phase: 'started',
         runId: workerInput.runId,
@@ -1707,6 +1731,7 @@ async function assembleRuntime(
           const selectedConfig: RunConfig = {
             ...defaultConfig,
             ...restInputConfig,
+            ...(input.nonInteractive ? { nonInteractive: true } : {}),
             responses: mainResponses,
             modeRef: activeMode.ref,
             // Version-one receipts hashed the complete limits supplied by the caller.

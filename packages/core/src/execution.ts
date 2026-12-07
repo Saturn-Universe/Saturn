@@ -98,6 +98,12 @@ export function agentExecutionRole(config: RunConfig, membership?: RunAgent): Ag
   return primaryAgentRole(config);
 }
 
+export const compactToolSetVersion = '10';
+
+export function isCompactToolSet(version: string): boolean {
+  return version === compactToolSetVersion || version.startsWith('mcp-compact-');
+}
+
 export function configForDerivedAgent(
   config: RunConfig,
   role: 'worker' | 'search',

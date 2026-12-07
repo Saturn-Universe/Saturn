@@ -209,6 +209,10 @@ function mergeModes(base: RawModeDefinition, override: RawModeDefinition): RawMo
     normalized,
   );
 
+  if (override.sandbox?.backend === 'host' && base.sandbox?.backend && base.sandbox.backend !== 'host') {
+    merged.sandbox = { scope: base.sandbox.scope ?? 'per_run_and_worker', ...override.sandbox };
+  }
+
   if (Array.isArray(base.plugins) && !Array.isArray(override.plugins) && override.plugins) {
     merged.plugins = { ...Object.fromEntries(base.plugins.map((id) => [id, {}])), ...override.plugins };
   } else if (Array.isArray(override.plugins) && base.plugins && !Array.isArray(base.plugins)) {

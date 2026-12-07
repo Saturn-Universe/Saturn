@@ -13,8 +13,155 @@ import { request } from '../apps/cli/dist/client.js';
 import { stopHost } from '../apps/cli/dist/host-launcher.js';
 import { config } from './fixtures/event-fixtures.js';
 import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
+import { callItem, modelFixture, nativeResponse, textItem } from './fixtures/responses-fixtures.js';
 
 const execute = promisify(execFile);
+
+function headlessEnvironment(root: string, baseURL: string): NodeJS.ProcessEnv {
+  return {
+    ...fixtureProcessEnvironment({ ...process.env, SATURN_HOME: path.join(root, 'user') }),
+    SATURN_PROVIDER_BASE_URL: baseURL,
+    SATURN_PROVIDER_PROTOCOL: 'openai-responses',
+    SATURN_PROVIDER_MODEL: 'fixed',
+    SATURN_PROVIDER_API_KEY: 'synthetic-headless-key',
+    NO_PROXY: '127.0.0.1,localhost',
+    no_proxy: '127.0.0.1,localhost',
+  };
+}
+
+it('exec runs from environment-only configuration, streams progress, and reaps its Host', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/host-headless-owned-'));
+  const fixture = await modelFixture((body, index) => {
+    if (!index)
+      return {
+        response: nativeResponse([
+          callItem('shell', JSON.stringify({ command: 'echo headless-tool-ran' }), 'headless_shell'),
+        ]),
+      };
+    expect(JSON.stringify(body.input)).toContain('headless-tool-ran');
+    return { response: nativeResponse([textItem('Headless task completed.')], { id: 'response_done' }) };
+  });
+  const env = headlessEnvironment(root, fixture.baseURL);
+  try {
+    const { stdout, stderr } = await execute(
+      process.execPath,
+      [
+        'apps/cli/dist/index.js',
+        '-C',
+        root,
+        'exec',
+        '--text',
+        'Run a command.',
+        '--permission-mode',
+        'full',
+        '--json',
+      ],
+      { env, windowsHide: true, timeout: 18000 },
+    );
+    const frames = stdout
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    expect(frames[0]).toMatchObject({ ok: true, type: 'submitted', result: { runId: expect.any(String) } });
+    expect(frames).toContainEqual(expect.objectContaining({ ok: true, type: 'progress' }));
+    expect(frames.at(-1)).toMatchObject({ ok: true, type: 'result', result: { status: 'completed' } });
+    expect(fixture.requests).toHaveLength(2);
+    expect(fixture.requests.every(({ url }) => url.endsWith('/responses'))).toBe(true);
+    expect(JSON.stringify(fixture.requests[0]!.body.tools)).not.toContain('ask_operator');
+    expect(stdout + stderr).not.toContain(env.SATURN_PROVIDER_API_KEY);
+    await expect(ipc(root, { type: 'host.status' })).rejects.toMatchObject({ code: 'HOST_UNAVAILABLE' });
+  } finally {
+    await fixture.close();
+  }
+}, 25000);
+
+it('submit rejects human approvals in a strict non-interactive Run without blocking', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/host-headless-permission-'));
+  const fixture = await modelFixture((body, index) => {
+    if (!index)
+      return {
+        response: nativeResponse([
+          callItem('shell', JSON.stringify({ command: 'echo must-not-run' }), 'headless_denied'),
+        ]),
+      };
+    expect(JSON.stringify(body.input)).toContain('requires an operator response');
+    return { response: nativeResponse([textItem('Denied tool acknowledged.')], { id: 'response_denied' }) };
+  });
+  const owner = host(root, headlessEnvironment(root, fixture.baseURL));
+  try {
+    await owner.ready;
+    const submitted = await cli(
+      root,
+      'submit',
+      '--text',
+      'Try a command.',
+      '--permission-mode',
+      'strict',
+      '--non-interactive',
+    );
+    const { runId } = submitted.result;
+    expect((await cli(root, 'wait', runId, '--timeout-ms', '5000')).result.status).toBe('completed');
+    expect(JSON.stringify(fixture.requests[0]!.body.tools)).not.toContain('ask_operator');
+    const result = (await cli(root, 'query', runId)).result;
+    expect(result.tools).toContainEqual(
+      expect.objectContaining({ result: expect.objectContaining({ effect: 'none' }) }),
+    );
+    await cli(root, 'shutdown');
+    expect(await owner.exited).toBe(0);
+  } finally {
+    if (owner.child.exitCode === null) {
+      owner.child.kill('SIGKILL');
+      await owner.exited;
+    }
+    await fixture.close();
+  }
+}, 25000);
+
+it('exec times out and cancels its Run while leaving a pre-existing Host online', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/host-headless-existing-'));
+  const fixture = await modelFixture(() => ({ response: nativeResponse(), delayMs: 3500 }));
+  const env = headlessEnvironment(root, fixture.baseURL);
+  const owner = host(root, env);
+  try {
+    const ready = await owner.ready;
+    const result = await execute(
+      process.execPath,
+      [
+        'apps/cli/dist/index.js',
+        '-C',
+        root,
+        'exec',
+        '--text',
+        'Slow task.',
+        '--timeout-ms',
+        '1500',
+        '--json',
+      ],
+      { env, windowsHide: true, timeout: 12000 },
+    ).catch((error: { code: number; stdout: string }) => error);
+    expect(result).toHaveProperty('code', 124);
+    const frames = result.stdout
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    expect(frames.at(-1)).toMatchObject({ ok: false, type: 'timeout', error: { code: 'EXEC_TIMEOUT' } });
+    const runId = frames.find((frame) => frame.type === 'submitted')?.result.runId;
+    expect(runId).toEqual(expect.any(String));
+    const status = await ipc(root, { type: 'host.status' });
+    expect(status.result.epoch).toBe(ready.epoch);
+    await expect
+      .poll(async () => (await ipc(root, { type: 'run.query', runId })).result.status)
+      .toBe('cancelled');
+    await cli(root, 'shutdown');
+    expect(await owner.exited).toBe(0);
+  } finally {
+    if (owner.child.exitCode === null) {
+      owner.child.kill('SIGKILL');
+      await owner.exited;
+    }
+    await fixture.close();
+  }
+}, 25000);
 
 it('checks discovered Modes offline, selects a short name, and switches to a discovered Mode in the REPL', async () => {
   const root = await mkdtemp(path.resolve('.tmp/host-discovered-mode-'));

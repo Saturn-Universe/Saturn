@@ -629,6 +629,16 @@ it.each(['single', 'team', 'planner', 'mcp'] as const)(
   'preserves the %s Responses request sequence and prefix bytes',
   async (mode) => {
     const calls = new Map<unknown, number>();
+    let previousMcpToolSet: string | undefined;
+    const readHistoricalMcpToolSet: HostPlugin = {
+      name: 'read-historical-mcp-tool-set',
+      inject: ['saturnTools'],
+      async apply(ctx) {
+        const versions = await ctx.saturnTools.pluginToolVersions();
+        previousMcpToolSet = versions.filter((version) => /^mcp-[0-9a-f]+$/.test(version)).at(-1);
+        expect(previousMcpToolSet).toBeDefined();
+      },
+    };
     const f = await setup(
       (body) => {
         const key = body.prompt_cache_key;
@@ -663,7 +673,10 @@ it.each(['single', 'team', 'planner', 'mcp'] as const)(
           }),
         };
       },
-      { mcp: mode === 'mcp', ...(mode === 'planner' ? { mode: 'planner@1' } : {}) },
+      {
+        ...(mode === 'mcp' ? { mcp: true, hostPlugins: [readHistoricalMcpToolSet] } : {}),
+        ...(mode === 'planner' ? { mode: 'planner@1' } : {}),
+      },
     );
     try {
       const session = await f.session();
@@ -674,9 +687,10 @@ it.each(['single', 'team', 'planner', 'mcp'] as const)(
           mode === 'planner'
             ? {
                 config: { toolSetVersion: 'planner', modeRef: 'planner@1' },
+                permissionMode: 'default',
               }
             : mode === 'mcp'
-              ? undefined
+              ? { config: { toolSetVersion: previousMcpToolSet! }, permissionMode: 'default' }
               : { config: { toolSetVersion: '6' } },
         );
         if (mode === 'mcp' && turn === 0) {

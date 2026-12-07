@@ -135,6 +135,7 @@ export interface ModeToolsConfig extends ModeToolFilter {
   readonly workspaceTools?: boolean;
   readonly processManager?: boolean;
   readonly builtinAgentTools?: boolean;
+  readonly editStrategy?: 'file' | 'patch';
   readonly roles?: Readonly<Partial<Record<'main' | 'worker', ModeToolFilter>>>;
   readonly permissionMode?: PermissionMode;
 }
@@ -275,6 +276,7 @@ export interface ModeSummary {
 
 export interface RunConfig {
   readonly remoteInitiated?: true;
+  readonly nonInteractive?: true;
   readonly modeRef: string;
   readonly team?: TeamConfig;
   readonly teamMaxDepth?: number;
@@ -292,6 +294,7 @@ export interface RunConfig {
       readonly ref: string;
       readonly instructions: string;
       readonly toolRoles?: ModeToolsConfig['roles'];
+      readonly editStrategy?: ModeToolsConfig['editStrategy'];
     };
     readonly skills: readonly FrozenSkill[];
   };
@@ -1271,6 +1274,7 @@ export interface HistorySelection {
 }
 export interface HistoryBuildInput {
   readonly surface: SessionSurface;
+  readonly allowToolChanges?: boolean;
   readonly modeRef?: string;
   readonly historicalRunModes?: Readonly<Record<string, string>>;
   readonly model: ModelRef;
@@ -2201,7 +2205,7 @@ export type RuntimeCommand =
   | { readonly type: 'surface.query'; readonly agentSessionId: AgentSessionId }
   | { readonly type: 'context.query'; readonly runId: RunId }
   | { readonly type: 'host.status' }
-  | { readonly type: 'host.shutdown' }
+  | { readonly type: 'host.shutdown'; readonly expectedEpoch?: number }
   | { readonly type: 'run.submit'; readonly input: Omit<SubmitTask, 'commandId'> }
   | { readonly type: 'run.cancel'; readonly runId: RunId; readonly reason: string }
   | { readonly type: 'run.resume'; readonly runId: RunId }
@@ -2222,6 +2226,7 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
     Omit<
       RunConfig,
       | 'remoteInitiated'
+      | 'nonInteractive'
       | 'providerBinding'
       | 'contextExtensions'
       | 'toolSnapshot'
@@ -2245,6 +2250,7 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
   readonly teamHint?: TeamHintConfig;
   readonly teamPreset?: string;
   readonly permissionMode?: PermissionMode;
+  readonly nonInteractive?: boolean;
 };
 export type BoardAction =
   | {

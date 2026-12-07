@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import path from 'node:path';
 import type {
   AgentId,
@@ -12,7 +12,7 @@ import type {
   WorkspaceId,
 } from '@saturn-universe/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createWorkspaceTools } from './index.js';
+import { createHostExecutionBackend, createWorkspaceTools } from './index.js';
 
 const tempDirs: string[] = [];
 const fileLink = vi.hoisted(() => ({
@@ -83,6 +83,69 @@ it('holds every patch target during I/O and lets unrelated files be written', as
   } finally {
     release();
     await Promise.allSettled([patching, ...writes]);
+  }
+});
+
+it('keeps nested Host worker assignments on one write queue and lets siblings proceed', async () => {
+  const root = await makeTempDir('host-scoped-write-lock-');
+  const scope = new Map([
+    ['sess-a', path.join(root, 'task-a')],
+    ['sess-child', path.join(root, 'task-a', 'child')],
+    ['sess-b', path.join(root, 'task-b')],
+  ]);
+  await Promise.all([...scope.values()].map((directory) => mkdir(directory, { recursive: true })));
+  const executionBackend = createHostExecutionBackend(
+    (workingDirectory) => workingDirectory,
+    (target) => {
+      const effectiveRoot = scope.get(target?.agentSessionId ?? '');
+      return effectiveRoot ? { effectiveRoot, hostWorkspaceRoot: root } : undefined;
+    },
+  );
+  const tools = createWorkspaceTools(root, false, {
+    executionBackend,
+    streamlined: true,
+    compactFiles: true,
+  });
+  const write = tools.find(({ definition }) => definition.name === 'write_file')!;
+  const invoke = async (member: string, filename: string) => {
+    const context = workerContext(root, member, scope.get(`sess-${member}`));
+    const input = { path: filename, content: member };
+    const resources = await write.handler.resolveResources!(input, root, context);
+    return write.handler.invoke(input, { ...context, resources });
+  };
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let held = false;
+  fileLink.beforeLink = async (target) => {
+    if (path.basename(target) !== 'hold.txt') return;
+    held = true;
+    await blocked;
+  };
+  const first = invoke('a', 'hold.txt');
+  const writes: Promise<unknown>[] = [first];
+  try {
+    await expect.poll(() => held).toBe(true);
+    const start = tools.find(({ definition }) => definition.name === 'start_process')!;
+    const processInput = { program: process.execPath, args: [] };
+    await expect(
+      start.handler.resolveResources!(processInput, root, workerContext(root, 'child')),
+    ).resolves.toEqual([await realpath(process.execPath), await realpath(scope.get('sess-child')!)]);
+    const child = invoke('child', 'child.txt');
+    const sibling = invoke('b', 'sibling.txt');
+    writes.push(child, sibling);
+    await expect(sibling).resolves.toMatchObject({ outcome: { status: 'success' } });
+    await expect(readFile(path.join(scope.get('sess-b')!, 'sibling.txt'), 'utf8')).resolves.toBe('b');
+    const childFile = path.join(scope.get('sess-child')!, 'child.txt');
+    await expect(readFile(childFile, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    release();
+    await expect(first).resolves.toMatchObject({ outcome: { status: 'success' } });
+    await expect(child).resolves.toMatchObject({ outcome: { status: 'success' } });
+    await expect(readFile(childFile, 'utf8')).resolves.toBe('child');
+  } finally {
+    release();
+    await Promise.allSettled(writes);
   }
 });
 

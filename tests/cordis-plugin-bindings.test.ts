@@ -4,7 +4,7 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, expect, it, vi } from 'vitest';
-import { slimModelRequest } from '@saturn-universe/core';
+import { compactToolSetVersion, slimModelRequest } from '@saturn-universe/core';
 import type {
   AgentSessionId,
   CommandId,
@@ -60,7 +60,7 @@ vi.setConfig({ testTimeout: 20000 });
 
 const counterCall = () => nativeResponse([callItem('counter', '{"delta":1}')]);
 const counterVersion = createCounterTool('.', { reconcile: true }).definition;
-const currentWorkspaceVersions = ['8', '9'];
+const currentWorkspaceVersions = ['8', '9', compactToolSetVersion];
 const reply = { status: 'success', content: [{ type: 'text', text: 'old version executed' }] } as const;
 const oldHandler: ToolHandler = {
   async invoke() {
@@ -539,10 +539,8 @@ it('derives dynamic worker bindings, hook versions and schema order from the adm
     const workerDefinitions = config.toolSnapshot!.definitions;
     const parentNames = parent.toolSnapshot!.definitions.map(({ name }) => name);
     expect(parentNames).not.toContain(teamNotifyParentToolName);
-    const expectedNames = [
-      ...parentNames.filter((name) => name !== spawnTeamToolName && name !== todoWriteToolName),
-      teamNotifyParentToolName,
-    ];
+    const sharedTool = (name: string) => name !== spawnTeamToolName && name !== todoWriteToolName;
+    const expectedNames = parentNames.filter(sharedTool);
     expect(config.pluginBindings?.tools.map(({ name }) => name)).toEqual(expectedNames);
     expect(workerDefinitions.map(({ name }) => name)).toEqual(expectedNames);
     expect(workerDefinitions.find(({ name }) => name === plugin.name)).toEqual(plugin);
@@ -551,7 +549,7 @@ it('derives dynamic worker bindings, hook versions and schema order from the adm
     );
     const tools = f.fixture.requests.map(({ body }) => body.tools as { name: string }[]);
     const workerWire = tools.find((list) => !list.some(({ name }) => name === spawnTeamToolName))!;
-    expect(workerWire.map(({ name }) => name)).toEqual(expectedNames);
+    expect(workerWire.map(({ name }) => name)).toEqual(tools[0]!.map(({ name }) => name).filter(sharedTool));
     const shared = tools[0]!.findIndex(({ name }) => name === 'read_file');
     expect(workerWire.slice(0, shared)).toEqual(tools[0]!.slice(0, shared));
   } finally {

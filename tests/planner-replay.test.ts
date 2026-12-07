@@ -548,7 +548,7 @@ it.each([
         .toBe('completed');
 
       expect(seenToolNames[0]).toContain('spawn_team');
-      expect(seenToolNames[0]).toContain('todo_write');
+      expect(seenToolNames[0]).not.toContain('todo_write');
       expect(seenToolNames[0]).not.toContain('explore_hypotheses');
       const searches = await store.stateReader.searches!(runId);
       if (semantic) {

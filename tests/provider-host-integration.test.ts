@@ -437,7 +437,7 @@ it('freezes Host selection at startup, persists actual binding and changes defau
 }, 15000);
 
 it.each([true, false])(
-  'delivers a built-in workspace image with vision capability %s',
+  'offers and delivers a built-in workspace image according to vision capability %s',
   async (images) => {
     const root = await mkdtemp(path.resolve('.tmp/host-workspace-image-'));
     const data = path.join(root, '.saturn');
@@ -498,17 +498,22 @@ it.each([true, false])(
         timeout: 5000,
       });
       expect(fixture.requests).toHaveLength(2);
-      expect(fixture.requests[0]!.body.tools).toEqual(
-        expect.arrayContaining([expect.objectContaining({ name: 'view_image' })]),
-      );
+      const tools = fixture.requests[0]!.body.tools;
+      const viewImage = expect.arrayContaining([expect.objectContaining({ name: 'view_image' })]);
       const items = fixture.requests[1]!.body.input as { type: string; output: unknown }[];
       const result = items.find(({ type }) => type === 'function_call_output');
       if (images) {
+        expect(tools).toEqual(viewImage);
         expect(result?.output).toEqual(
           expect.arrayContaining([{ type: 'input_image', image_url: `data:image/png;base64,${image}` }]),
         );
       } else {
-        expect(result?.output).toEqual(expect.stringMatching(/image input/i));
+        expect(tools).not.toEqual(viewImage);
+        expect(result?.output).toEqual(expect.any(String));
+        expect(JSON.parse(result!.output as string)).toMatchObject({
+          status: 'error',
+          error: { code: 'TOOL_UNAVAILABLE' },
+        });
         expect(fixture.requests[1]!.raw).not.toContain('data:image/png;base64,');
       }
     } finally {
