@@ -39,7 +39,14 @@ import {
 import type { TerminalPainter as Painter } from './terminal-text.js';
 import { renderCompactSaturnLogo, renderSaturnLogo } from './renderer.js';
 import type { ConversationEntry, PendingApprovalView, ToolActivity } from './renderer.js';
-import { isImmediateSlashCommand, isOperatorResponseCommand, SLASH_COMMAND_HINTS } from './slash-commands.js';
+import {
+  isImmediateSlashCommand,
+  isOperatorResponseCommand,
+  MORE_RESUME_SESSIONS,
+  SLASH_COMMAND_HINTS,
+} from './slash-commands.js';
+import type { ResumeSessionPage } from './slash-commands.js';
+import { pausePrompt } from './reconcile-command.js';
 import { createTerminalInput, decodeEnhancedKey } from './terminal-input.js';
 import { renderMarkdown } from './markdown.js';
 import { formatDuration, spinnerFrameMs } from './duration.js';
@@ -355,7 +362,10 @@ export interface OrbitalTui extends OrbitalTimeline {
   promptChoice(prompt: ChoicePrompt): Promise<string | null>;
   promptSecret(label: string): Promise<string | null>;
   openProviderWizard(deps: ProviderWizardDeps): Promise<ProviderWizardResult>;
-  promptResumeSession?(items: readonly ResumeSessionChoice[]): Promise<string | null>;
+  promptResumeSession?(
+    items: readonly ResumeSessionChoice[],
+    page?: ResumeSessionPage,
+  ): Promise<string | null>;
   onDetach(fn: () => void): void;
   onInterrupt?(fn: () => void): void;
   onImmediateSubmission(fn: (value: string) => boolean | void): void;
@@ -579,31 +589,9 @@ function renderDockStatus(model: OrbitalViewModel, cols: number, p: Painter, hid
     lines.push(fitCell(p.cyan(`Board: ${terminalText(model.boardUrl)}`), cols));
   }
   if (model.pauseReason && !model.activeRun && !model.approvalPrompt) {
-    lines.push(
-      fitCell(
-        p.yellow(`已暂停 · ${model.pauseReason === 'operator' ? '等待人工回应' : model.pauseReason}`),
-        cols,
-      ),
-    );
-    const commands =
-      model.pauseReason === 'operator'
-        ? ['/respond']
-        : model.pauseReason === 'approval'
-          ? ['/approve', '/deny']
-          : model.pauseReason === 'PLUGIN_VERSION_UNAVAILABLE'
-            ? ['/cancel']
-            : ['/resume', '/reconcile'];
-    let actions = '';
-    for (const command of commands) {
-      const next = actions ? `${actions} ${command}` : command;
-      if (stringDisplayWidth(next) > cols) {
-        lines.push(fitCell(p.yellow(actions), cols));
-        actions = command;
-      } else {
-        actions = next;
-      }
-    }
-    if (actions) lines.push(fitCell(p.yellow(actions), cols));
+    const { label, action } = pausePrompt(model.pauseReason);
+    lines.push(fitCell(p.yellow(`已暂停 · ${label}`), cols));
+    for (const part of action.split(' · ')) lines.push(fitCell(p.yellow(part), cols));
   }
   if (model.hostPhase === 'connecting') {
     const spinner = SPINNER_FRAMES[(model.spinnerFrame ?? 0) % SPINNER_FRAMES.length]!;
@@ -1023,10 +1011,15 @@ function formatPickerTime(iso: string): string {
 function renderChoiceOverlay(picker: ChoicePicker, leftWidth: number, p: Painter, maxRows: number) {
   const boxWidth = Math.min(leftWidth, Math.max(Math.min(leftWidth, 44), Math.min(82, leftWidth - 2)));
   const innerWidth = boxWidth - 4;
-  const { options, selectedIndex, subtitle, title } = picker;
+  const { options, selectedIndex, subtitle, details, title } = picker;
   const rows = [choiceHeader(`─ ${terminalText(title)} `, boxWidth, selectedIndex, options.length, p)];
   const row = (text: string) => `${p.cyan('│')} ${fitCell(text, innerWidth)} ${p.cyan('│')}`;
   if (subtitle && maxRows >= 4) rows.push(row(p.dim(terminalText(subtitle))));
+  const detailBudget = Math.max(0, maxRows - rows.length - 1 - options.length);
+  if (details && detailBudget && innerWidth > 0) {
+    const detailLines = details.flatMap((text) => wrapTextByWidth(terminalText(text), innerWidth));
+    for (const line of detailLines.slice(0, detailBudget)) rows.push(row(p.dim(line)));
+  }
   const visibleCount = Math.min(10, Math.max(1, maxRows - rows.length - 1));
   const start = choiceViewport(selectedIndex, options.length, visibleCount);
   const targets: { id: string; row: number; colEnd: number }[] = [];
@@ -3551,17 +3544,21 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       });
     },
 
-    promptResumeSession(items) {
+    promptResumeSession(items, page) {
       return promptChoice({
         title: 'Resume Session',
-        options: items.map((item) => {
-          const mode = item.modeRef?.replace(/@\d+$/, '') ?? 'default';
-          return {
-            id: item.id,
-            label: (item.firstUserMessage || item.title || item.id.slice(0, 8)).replace(/\s+/g, ' ').trim(),
-            meta: `${formatPickerTime(item.updatedAt)} [${mode}] (${item.latestRunStatus ?? item.status})`,
-          };
-        }),
+        options: [
+          ...items.map((item) => {
+            const mode = item.modeRef?.replace(/@\d+$/, '') ?? 'default';
+            return {
+              id: item.id,
+              label: (item.firstUserMessage || item.title || '未命名会话').replace(/\s+/g, ' ').trim(),
+              meta: `${formatPickerTime(item.updatedAt)} [${mode}] (${item.latestRunStatus ?? item.status})`,
+              current: item.id === page?.focusedId,
+            };
+          }),
+          ...(page?.canLoadMore ? [{ id: MORE_RESUME_SESSIONS, label: '加载更早的会话' }] : []),
+        ],
       });
     },
 

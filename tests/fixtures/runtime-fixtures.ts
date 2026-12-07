@@ -28,6 +28,7 @@ import type {
   RuntimeClock,
   ModelGateway,
   RuntimeHooks,
+  TokenCounter,
 } from '@saturn-universe/core';
 import { modelFixture } from './responses-fixtures.js';
 import { config, hash } from './event-fixtures.js';
@@ -40,6 +41,7 @@ export async function runtimeHarness(
     clock?: RuntimeClock;
     gateway?: (gateway: ModelGateway) => ModelGateway;
     hooks?: RuntimeHooks;
+    tokenCounter?: TokenCounter;
   } = {},
 ) {
   const root = await mkdtemp(path.resolve('.tmp/m2-runtime-'));
@@ -86,7 +88,7 @@ export async function runtimeHarness(
       builder: createHistoryBuilder({
         hash,
         codecs: responsesCodecs,
-        counter: {
+        counter: options.tokenCounter ?? {
           async estimate() {
             return { inputTokens: 20, accuracy: 'conservative_estimate' };
           },

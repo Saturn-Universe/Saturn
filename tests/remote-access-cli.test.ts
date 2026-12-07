@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import path from 'node:path';
 import { expect, it } from 'vitest';
-import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
+import { fixtureProcessEnvironment, listenLoopbackFixture } from './fixtures/fixture-server.js';
 
 it('logs in from an unrelated directory, blocks TUI writes locally and leaves the Host alive', async () => {
   const base = await mkdtemp(path.resolve('.tmp/remote-cli-'));
@@ -14,9 +14,8 @@ it('logs in from an unrelated directory, blocks TUI writes locally and leaves th
   const entry = path.resolve('apps/cli/dist/index.js');
   const env = { ...fixtureProcessEnvironment(), SATURN_ACCESS_DIR: path.join(base, 'vault') };
   const clientEnv = { ...env, SATURN_ACCESS_DIR: path.join(base, 'device') };
-  const reserve = createServer().listen(0, '127.0.0.1');
-  await once(reserve, 'listening');
-  const port = (reserve.address() as import('node:net').AddressInfo).port;
+  const reserve = createServer();
+  const { port } = await listenLoopbackFixture(reserve);
   await new Promise<void>((resolve) => reserve.close(() => resolve()));
   const origin = 'http://127.0.0.1:' + port;
   async function cli(args: string[], input = '', client = false) {

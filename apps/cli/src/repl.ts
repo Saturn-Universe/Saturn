@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { readWorkspaceSessionPreview } from '@saturn-universe/storage';
 import { createInterface } from 'node:readline/promises';
 import {
@@ -21,12 +22,19 @@ import type {
   TodoItem,
 } from '@saturn-universe/protocol';
 import { formatDuration } from './duration.js';
-import { CliError, formatCommandDiagnostic, formatDiagnosticReference } from './cli-diagnostics.js';
-import { approvalCommand, sendHostCommand } from './host-command.js';
+import {
+  CliError,
+  formatCommandDiagnostic,
+  formatDiagnosticReference,
+  isHostConnectionError,
+  SubmissionReceiptError,
+} from './cli-diagnostics.js';
+import { approvalCommand, retryRunSubmission, sendHostCommand } from './host-command.js';
 import { renderOperatorRequest } from './operator-command.js';
 import type { HostLaunchOptions, ManagedHost } from './host-launcher.js';
 import { applyReplSessionMode, createReplHostConnection } from './repl-host.js';
 import { createReplRunObserver } from './repl-run-observer.js';
+import { pausePrompt } from './reconcile-command.js';
 import { readGatewayPresence } from './gateway-presence.js';
 import { watchUpdateNotice } from './update-notifier.js';
 import { installSelfUpdate, prepareSelfUpdate, updateChoice, type SelfUpdatePlan } from './self-update.js';
@@ -48,6 +56,7 @@ import {
   ensureWorkspaceId,
   handleSlashCommand,
   isOperatorResponseCommand,
+  MORE_RESUME_SESSIONS,
 } from './slash-commands.js';
 import type { ReplHooks, ReplState, SubmitRunOptions } from './slash-commands.js';
 import type { CliResult } from './results.js';
@@ -70,6 +79,46 @@ export interface ReplOptions extends HostLaunchOptions {
 }
 
 type RunSubmissionInput = Extract<HostCommandInput, { type: 'run.submit' }>['input'];
+
+function createReplSubmissions(state: ReplState) {
+  const pending = new Map<string, { input: RunSubmissionInput; commandId: string; text: string }>();
+  return {
+    get unconfirmed() {
+      return state.sessionId ? pending.get(state.sessionId) : undefined;
+    },
+    async submit(input: RunSubmissionInput, text: string, retry: boolean) {
+      const attempt = retry ? pending.get(input.sessionId) : { input, text, commandId: randomUUID() };
+      if (!attempt) throw new Error('当前会话没有等待确认的提交。');
+      try {
+        const result = await retryRunSubmission(attempt.commandId, () =>
+          sendHostCommand(
+            state.workdir,
+            { type: 'run.submit', input: attempt.input },
+            { commandId: attempt.commandId },
+          ),
+        );
+        pending.delete(input.sessionId);
+        return result;
+      } catch (error) {
+        if (error instanceof SubmissionReceiptError) pending.set(input.sessionId, attempt);
+        else pending.delete(input.sessionId);
+        if (error instanceof CliError && error.commandDetail?.kind === 'unresolved_tool_calls') {
+          const blockedRun = error.commandDetail.calls[0]?.runId;
+          if (blockedRun) state.lastRunId = blockedRun;
+        }
+        throw error;
+      }
+    },
+  };
+}
+
+const unconfirmedSubmissionMessage = '连接中断，暂未收到提交回执。输入「继续」或 /resume 找回刚才的任务。';
+
+function asksToContinue(text: string): boolean {
+  return /^(?:请?继续(?:上次的?任务|当前任务|执行)?|接着做|(?:恢复|重开|重新打开)(?:(?:上次|最近)的?)?会话|(?:resume|continue)(?: (?:the |this )?(?:task|run|session))?)[。！.!]?$/iu.test(
+    text,
+  );
+}
 
 function replSubmission(
   state: ReplState,
@@ -130,6 +179,7 @@ function writeLine(text: string): void {
 }
 
 function formatCliError(error: unknown): string {
+  if (error instanceof SubmissionReceiptError) return unconfirmedSubmissionMessage;
   if (error instanceof CliError) {
     if (error.code === 'CREDENTIAL_UNAVAILABLE') {
       return `Error: ${error.code} (diagnosticId=${error.diagnosticId}). Configure credentials in ~/.saturn/credentials.toml or run \`/config check\`.`;
@@ -138,6 +188,9 @@ function formatCliError(error: unknown): string {
       return `当前会话已有任务。输入 /attach ${error.commandDetail.activeRunId} 查看进度。`;
     if (error.code === 'SESSION_BUSY')
       return '当前会话有正在执行的任务，请等待完成或先 /cancel 后再切换 Mode';
+    if (error.code === 'HOST_ACTIVE_RUNS') return '工作区还有任务在运行。任务结束后可重新加载配置。';
+    if (error.code === 'SESSION_UNRESOLVED_TOOL_CALLS')
+      return '之前的工具操作需要核对。输入 /reconcile 查看并处理。';
     if (error.code === 'MODE_MISMATCH') {
       return `Error: MODE_MISMATCH (diagnosticId=${error.diagnosticId}). 当前工作区 Host 运行在其他 Mode 下；请使用 \`/mode <target>\` 切换或重启 Host。`;
     }
@@ -151,11 +204,8 @@ function formatCliError(error: unknown): string {
 }
 
 function pausedRunDetail(runId: string, reason: string): string {
-  const actions =
-    reason === 'PLUGIN_VERSION_UNAVAILABLE'
-      ? 'Restore the original plugin version and use /resume, or use /cancel to end this Run.'
-      : 'Use /reconcile or /resume after verification.';
-  return `[Paused] Run ${runId} reason=${reason}. ${actions}`;
+  const { label, action } = pausePrompt(reason);
+  return `[已暂停] ${label}。${action}。\nRun ${runId} (${reason})`;
 }
 
 function activeRestartMessage(targetMode?: string): string {
@@ -420,7 +470,8 @@ function initialReplState(options: ReplOptions): ReplState {
 
 async function runPipedRepl(options: ReplOptions, hostOptions: HostLaunchOptions): Promise<void> {
   const state = initialReplState(options);
-  const connection = createReplHostConnection(state, hostOptions);
+  const submissions = createReplSubmissions(state);
+  const connection = createReplHostConnection(state, { ...hostOptions, detach: true });
   let initialHost: ManagedHost;
   try {
     initialHost = connection.accept(await connection.launch());
@@ -445,6 +496,7 @@ async function runPipedRepl(options: ReplOptions, hostOptions: HostLaunchOptions
     for (const { role, text } of page.messages) writeLine('[' + role + '] ' + text);
   }
 
+  let initialSession: SessionSummary | undefined;
   if (state.sessionId) {
     try {
       const session = await sendHostCommand(state.workdir, {
@@ -453,7 +505,8 @@ async function runPipedRepl(options: ReplOptions, hostOptions: HostLaunchOptions
       });
       state.member = session.member;
       applyReplSessionMode(state, session.modeRef);
-      if (session.member) state.lastRunId = session.latestRun?.id;
+      state.lastRunId = session.latestRun?.id;
+      initialSession = session;
       await printMemberHistory();
     } catch (error) {
       writeLine(formatCliError(error));
@@ -588,7 +641,9 @@ async function runPipedRepl(options: ReplOptions, hostOptions: HostLaunchOptions
     return (await connection.restart(targetMode)).status;
   }
 
+  let runNeedsFollow = false;
   async function followRun(runId: string, initialAfter = '0'): Promise<void> {
+    state.lastRunId = runId;
     let startedAt: number | undefined;
     let endedAt: number | undefined;
     if (initialAfter !== '0') {
@@ -633,6 +688,7 @@ async function runPipedRepl(options: ReplOptions, hostOptions: HostLaunchOptions
         },
       });
       if (!result) return;
+      runNeedsFollow = Boolean(result.detached || result.status === 'paused' || result.status === 'failed');
 
       if (result.detached) {
         writeLine(
@@ -641,7 +697,8 @@ async function runPipedRepl(options: ReplOptions, hostOptions: HostLaunchOptions
         return;
       }
       if (result.status === 'paused') {
-        writeLine(pausedRunDetail(runId, result.pauseReason ?? 'unknown'));
+        const { label, action } = pausePrompt(result.pauseReason ?? 'unknown');
+        writeLine(`[已暂停] ${label}。${action}`);
         return;
       }
 
@@ -656,49 +713,101 @@ async function runPipedRepl(options: ReplOptions, hostOptions: HostLaunchOptions
           writeLine(`Error: ${formatDiagnosticReference(details.error)}`);
         }
       }
+    } catch (error) {
+      if (!(error instanceof CliError) || !isHostConnectionError(error.code)) throw error;
+      runNeedsFollow = true;
+      writeLine('暂时无法连接工作区。输入 /attach 可重新查看当前任务。');
     } finally {
       await approvals.close();
     }
   }
 
-  async function submitAndFollow(runOptions: SubmitRunOptions): Promise<void> {
+  async function submitAndFollow(runOptions: SubmitRunOptions, retry = false): Promise<void> {
     if (state.member) throw new Error('请返回主会话提交任务（/team --member main）');
+    if (!retry && submissions.unconfirmed) throw new Error(unconfirmedSubmissionMessage);
     await ensureConnected();
     const workspaceId = await ensureWorkspaceId(state);
     const sessionId = await ensureSessionId(state);
 
-    const input = replSubmission(state, runOptions, {
-      workspaceId,
-      sessionId,
-    });
+    const input =
+      submissions.unconfirmed?.input ??
+      replSubmission(state, runOptions, {
+        workspaceId,
+        sessionId,
+      });
 
-    const result = await sendHostCommand(state.workdir, {
-      type: 'run.submit',
-      input,
-    });
+    const result = await submissions.submit(input, runOptions.text, retry);
     state.lastRunId = result.runId;
     state.hasRunHistory = true;
     state.runCursors.set(result.runId, '0');
     await followRun(result.runId, '0');
   }
 
+  const promptReconciliation: NonNullable<ReplHooks['promptReconciliation']> = async ({
+    title,
+    subtitle,
+    details,
+    options,
+  }) => {
+    writeLine(title);
+    if (subtitle) writeLine(subtitle);
+    for (const line of details ?? []) writeLine(line);
+    for (const [index, option] of options.entries()) writeLine(`${index + 1}. ${option.label}`);
+    for (;;) {
+      const answer = await promptLine('选择 [输入序号，回车返回]：');
+      if (!answer?.trim()) return null;
+      const selected = options[Number(answer.trim()) - 1];
+      if (selected) return selected.id;
+      writeLine('请输入列表中的序号。');
+    }
+  };
+
   const hooks: ReplHooks = {
     write: writeOut,
     writeLine,
     submitAndFollow,
+    async retrySubmission() {
+      const attempt = submissions.unconfirmed;
+      if (!attempt) return false;
+      await submitAndFollow({ text: attempt.text }, true);
+      return true;
+    },
     followRun,
     ensureConnected,
     refreshHostStatus: connection.refreshSnapshot,
     isRunActive: () => runObserver.active,
+    promptReconciliation,
+    isPausedOrCheckpointedRun: () => runNeedsFollow,
+    pickSession: (sessions, page) =>
+      promptReconciliation({
+        title: '恢复会话',
+        options: [
+          ...sessions.map((session) => ({
+            id: session.id,
+            label: [session.title, session.firstUserMessage].filter(Boolean).join(' · ') || '未命名会话',
+          })),
+          ...(page?.canLoadMore ? [{ id: MORE_RESUME_SESSIONS, label: '加载更早的会话' }] : []),
+        ],
+      }),
+    onRunCancelRequested: (runId) => {
+      if (runId === state.lastRunId) runNeedsFollow = false;
+    },
     switchMode: restartConnection,
     restartHost: restartConnection,
     renderBanner: buildBanner,
-    onSessionChanged() {
-      void printMemberHistory().catch((error) => writeLine(formatCliError(error)));
+    async onSessionChanged(info) {
+      runNeedsFollow = false;
+      await printMemberHistory();
+      const latest = info.latestRun;
+      if (latest && !isTerminalRunStatus(latest.status))
+        await followRun(latest.id, state.runCursors.get(latest.id) ?? '0');
     },
   };
 
   try {
+    if (initialSession?.latestRun && !isTerminalRunStatus(initialSession.latestRun.status)) {
+      await followRun(initialSession.latestRun.id).catch((error) => writeLine(formatCliError(error)));
+    }
     for (;;) {
       const rawLine = await promptLine('saturn> ');
       if (rawLine === null || exitRequested) break;
@@ -706,8 +815,12 @@ async function runPipedRepl(options: ReplOptions, hostOptions: HostLaunchOptions
       if (!trimmed) continue;
 
       try {
-        if (trimmed.startsWith('/')) {
-          const action = await handleSlashCommand(trimmed, state, hooks);
+        if (trimmed.startsWith('/') || asksToContinue(trimmed)) {
+          const action = await handleSlashCommand(
+            trimmed.startsWith('/') ? trimmed : '/resume',
+            state,
+            hooks,
+          );
           if (action === 'exit') break;
         } else {
           await submitAndFollow({ text: trimmed });
@@ -722,9 +835,6 @@ async function runPipedRepl(options: ReplOptions, hostOptions: HostLaunchOptions
     process.off('SIGINT', onSigint);
     if (!inputClosed) rl.close();
     process.stdin.pause();
-    if (state.host?.owned && state.host.stop) {
-      await state.host.stop();
-    }
     if (state.sessionId) {
       process.stdout.write(
         `\n会话已保存，使用以下命令恢复会话：\n  ${formatResumeCommand(state.workdir, state.sessionId)}\n`,
@@ -735,6 +845,7 @@ async function runPipedRepl(options: ReplOptions, hostOptions: HostLaunchOptions
 
 async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions): Promise<void> {
   const state = initialReplState(options);
+  const submissions = createReplSubmissions(state);
   // A confirmed update leaves the Host running while the terminal switches to npm.
   const connection = createReplHostConnection(state, { ...hostOptions, detach: true });
 
@@ -906,6 +1017,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       tui.updateTelemetry({
         pauseReason: page.status === 'paused' ? (onlyOperator ? 'operator' : page.pauseReason) : undefined,
       });
+      return onlyOperator;
     } catch {
       if (current()) updateOperatorRequests(runId, operatorRequests);
     }
@@ -1139,6 +1251,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       const info = await restoringSummary;
       if (signal.aborted || exiting || state.sessionId !== targetId) return;
       const hadFollowingRun = Boolean(followingRun);
+      let operatorOnly = false;
       if (
         !hadFollowingRun &&
         !state.member &&
@@ -1147,8 +1260,9 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       ) {
         const runId = info.latestRun.id;
         if (operatorRequestRunId !== runId) updateOperatorRequests(runId, []);
-        void refreshOperatorRequests(runId);
+        operatorOnly = (await refreshOperatorRequests(runId)) === true;
       }
+      if (signal.aborted || exiting || state.sessionId !== targetId) return;
       const selectedHistory = bindHistory(targetId);
       selectedHistory.firstLoad ??= selectedHistory.loader.load();
       await selectedHistory.firstLoad;
@@ -1156,9 +1270,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       // Live membership identifies the route; only the Host summary carries a storage cursor.
       if (hadFollowingRun && info?.member && !info.cursor) void refreshSummary();
       if (hadFollowingRun || followingRun || openingMember) return;
-      const followStatuses = state.member
-        ? ['created', 'running', 'paused', 'cancelling']
-        : ['created', 'running', 'cancelling'];
+      if (operatorOnly) return;
+      const followStatuses = ['created', 'running', 'paused', 'cancelling'];
       if (!info?.latestRun || !followStatuses.includes(info.latestRun.status)) return;
       openingMember = true;
       try {
@@ -1283,6 +1396,11 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       announceBoardUrl(nextHost.status.boardUrl);
       return nextHost.status;
     } catch (error) {
+      if (error instanceof CliError && error.code === 'HOST_ACTIVE_RUNS') {
+        tui.updateTelemetry({ statusHint: undefined });
+        syncTuiTelemetry();
+        throw error;
+      }
       state.host = undefined;
       tui.updateTelemetry({
         hostPhase: 'error',
@@ -1300,6 +1418,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     submittedSessionId?: string,
   ): Promise<void> {
     if (followingRun) throw new Error('当前正在跟随一个任务');
+    state.lastRunId = runId;
     followingRun = runId;
     if (operatorRequestRunId !== runId) updateOperatorRequests(runId, []);
     else scheduleOperatorRefresh();
@@ -1986,15 +2105,10 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
             ? 'operator'
             : (result.pauseReason ?? 'unknown');
         observedResumeState = { runId, state: 'paused' };
-        const actions =
-          pauseReason === 'operator'
-            ? '使用 /respond 回应或取消人工请求'
-            : pauseReason === 'PLUGIN_VERSION_UNAVAILABLE'
-              ? '恢复原插件版本后使用 /resume，或使用 /cancel 结束任务'
-              : '核对后使用 /reconcile 或 /resume 继续';
+        const { label, action } = pausePrompt(pauseReason);
         tui.setEntry({
           kind: 'system',
-          text: `[已暂停] 原因：${pauseReason}，${actions}`,
+          text: `[已暂停] ${label}。${action}`,
           detail: pausedRunDetail(runId, pauseReason),
         });
         return;
@@ -2015,6 +2129,9 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         if (!exiting && details.error)
           tui.appendEntry('error', `Error: ${formatDiagnosticReference(details.error)}`);
       }
+    } catch (error) {
+      if (!(error instanceof CliError) || !isHostConnectionError(error.code)) throw error;
+      if (!exiting) tui.appendEntry('system', '暂时无法连接工作区。输入 /attach 可重新查看当前任务。');
     } finally {
       if (sandboxTimer) clearInterval(sandboxTimer);
       modelRead.abort();
@@ -2095,19 +2212,22 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     }
   }
 
-  async function submitAndFollow(runOptions: SubmitRunOptions, draft?: string): Promise<void> {
+  async function submitAndFollow(runOptions: SubmitRunOptions, draft?: string, retry = false): Promise<void> {
     if (state.member) throw new Error('请返回主会话提交任务（/team --member main）');
+    if (!retry && submissions.unconfirmed) throw new Error(unconfirmedSubmissionMessage);
     await ensureConnected();
     const workspaceId = await ensureWorkspaceId(state);
     const createsSession = !state.sessionId;
     const sessionId = await ensureSessionId(state);
     if (createsSession) bindHistory(sessionId);
 
-    const input = replSubmission(state, runOptions, {
-      workspaceId,
-      sessionId,
-      streamText: true,
-    });
+    const input =
+      submissions.unconfirmed?.input ??
+      replSubmission(state, runOptions, {
+        workspaceId,
+        sessionId,
+        streamText: true,
+      });
 
     tui.updateTelemetry({
       activeRun: true,
@@ -2115,7 +2235,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       thinking: { label: 'Saturn Orbiting', startedAt: Date.now(), tone: 'thinking' },
     });
     let result: HostCommandResults['run.submit'];
-    pendingRun = sendHostCommand(state.workdir, { type: 'run.submit', input });
+    pendingRun = submissions.submit(input, runOptions.text, retry);
     try {
       result = await pendingRun.finally(() => {
         pendingRun = undefined;
@@ -2249,8 +2369,15 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       const runId = state.lastRunId;
       if (!runId) return false;
       if (observedResumeState?.runId === runId) return observedResumeState.state !== 'finished';
+      if (unfinishedRun === runId) return true;
       const latest = sessionSummary?.latestRun;
       return latest?.id === runId && latest.status === 'paused';
+    },
+    async retrySubmission() {
+      const attempt = submissions.unconfirmed;
+      if (!attempt) return false;
+      await submitAndFollow({ text: attempt.text }, undefined, true);
+      return true;
     },
     async prepareResume(previewList) {
       const pending = hostBootPromise;
@@ -2272,9 +2399,10 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         tui.updateTelemetry({ statusHint: undefined });
       }
     },
-    pickSession: (sessions) => tui.promptResumeSession?.(sessions) ?? Promise.resolve(null),
+    pickSession: (sessions, page) => tui.promptResumeSession?.(sessions, page) ?? Promise.resolve(null),
     onRunCancelRequested(runId) {
       if (state.lastRunId !== runId) return;
+      if (unfinishedRun === runId) unfinishedRun = undefined;
       observedResumeState = { runId, state: 'finished' };
       tui.updateTelemetry({ pauseReason: undefined });
     },
@@ -2282,12 +2410,24 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     openProviderWizard: () =>
       tui.openProviderWizard({
         workdir: state.workdir,
-        isRunActive: () => Boolean(followingRun),
+        ...(hostOptions.config ? { configFile: hostOptions.config } : {}),
         onSavedReload: async ({ defaultProfile }) => {
+          if (followingRun) return 'deferred';
+          const { loadProviderConfiguration } = await import('@saturn-universe/runtime-host');
+          const { userProfileNames } = await loadProviderConfiguration(state.workdir, hostOptions.config);
+          if (!userProfileNames.has(defaultProfile)) return 'shadowed';
+          try {
+            const status = await restartConnection();
+            const profile = status.profiles?.find((entry) => entry.name === defaultProfile);
+            if (!profile || profile.ready === false) throw new Error('新模型在当前 Host 中尚未就绪。');
+          } catch (error) {
+            if (error instanceof CliError && error.code === 'HOST_ACTIVE_RUNS') return 'deferred';
+            throw error;
+          }
           state.profile = defaultProfile;
           state.reasoningEffort = undefined;
           state.profileDefaultReasoningEffort = undefined;
-          await restartConnection();
+          syncTuiTelemetry();
         },
       }),
     switchMode: restartConnection,
@@ -2424,18 +2564,19 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       if (rawLine === null || readyUpdate) break;
       const trimmed = rawLine.trim();
       if (!trimmed) continue;
+      const command = trimmed.startsWith('/') ? trimmed : asksToContinue(trimmed) ? '/resume' : undefined;
 
       try {
-        if (trimmed.startsWith('/')) {
+        if (command) {
           tui.appendEntry('user', trimmed);
-          const action = await handleSlashCommand(trimmed, state, hooks);
+          const action = await handleSlashCommand(command, state, hooks);
           if (action === 'exit') break;
           syncTuiTelemetry(state.host ? (state.host.owned ? 'ready' : 'attached') : 'connecting');
         } else {
           await submitAndFollow({ text: trimmed }, rawLine);
         }
       } catch (error) {
-        if (!trimmed.startsWith('/')) tui.appendEntry('user', trimmed);
+        if (!command) tui.appendEntry('user', trimmed);
         tui.appendEntry('error', formatCliError(error));
       }
       if (scheduledUpdate && !unfinishedRun) readyUpdate = scheduledUpdate;
@@ -2450,11 +2591,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     sessionToken.abort();
     for (const { loader } of viewHistory.values()) loader.close();
     tui.leave();
-    let hostToStop = state.host;
-    if (!hostToStop && hostBootPromise) {
-      hostToStop = await hostBootPromise;
-    }
-    if (!readyUpdate && hostToStop?.owned) await hostToStop.stop?.();
+    await hostBootPromise;
     if (state.sessionId) {
       process.stdout.write(
         `\n会话已保存，使用以下命令恢复会话：\n  ${formatResumeCommand(state.workdir, state.sessionId)}\n`,

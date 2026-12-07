@@ -11,6 +11,7 @@ import { createMcpSearchTool } from './tool-exposure.js';
 
 type OpenMcpConnection = Awaited<ReturnType<typeof openMcpServer>>;
 type McpProbeResult = McpDiscovery & { readonly connection?: OpenMcpConnection };
+const mcpStartupBudgetMs = 5000;
 
 function adapterConfiguration(server: McpServer): McpServerConfig {
   return {
@@ -89,12 +90,13 @@ export function createMcpToolsPlugin(
               error: `Missing environment variable(s): ${expanded.missingVars.join(', ')}`,
             };
           }
+          const timeout = AbortSignal.timeout(mcpStartupBudgetMs);
           try {
             const connectionArgs = [
               id,
               adapterConfiguration(expanded.config as McpServer),
               root,
-              startupSignal,
+              AbortSignal.any([startupSignal, timeout]),
             ] as const;
             const connection = artifacts
               ? await openMcpServer(...connectionArgs, artifacts)
@@ -111,14 +113,16 @@ export function createMcpToolsPlugin(
               ...base,
               discovery: needsAuth ? 'auth_required' : 'unavailable',
               toolCount: 0,
-              ...(meta || (error instanceof McpError && error.kind !== 'protocol_error')
-                ? {
-                    error: sanitizeMcpError(error, [
-                      ...(config.mcpSecrets ?? []),
-                      ...expanded.expandedSecrets,
-                    ]),
-                  }
-                : {}),
+              ...(timeout.aborted
+                ? { error: 'MCP discovery exceeded the startup time budget' }
+                : meta || (error instanceof McpError && error.kind !== 'protocol_error')
+                  ? {
+                      error: sanitizeMcpError(error, [
+                        ...(config.mcpSecrets ?? []),
+                        ...expanded.expandedSecrets,
+                      ]),
+                    }
+                  : {}),
             };
           }
         }),

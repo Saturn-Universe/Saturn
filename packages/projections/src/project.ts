@@ -2,6 +2,7 @@ import {
   acceptsModelResponse,
   agentExecutionRole,
   BudgetError,
+  canRunAlongsideBlockedTool,
   canonicalJson,
   emptyWorkerBudget,
   contextExtensionRefPattern,
@@ -1557,6 +1558,12 @@ function reduceToolEvent(
         invalid('attempt call mismatch');
       if (e.type === 'tool.call.completed' && e.payload.result.toolCallId !== call.call.id)
         invalid('attempt result mismatch');
+      if (
+        e.type === 'tool.call.outcome_unknown' &&
+        e.payload.observation?.effect !== undefined &&
+        e.payload.observation.effect !== 'unknown'
+      )
+        invalid('unknown attempt evidence has a known effect');
       const statuses = {
         'tool.call.completed': 'completed',
         'tool.call.failed': 'failed',
@@ -1584,6 +1591,15 @@ function reduceToolEvent(
         ...(retryAt ? { retryAt } : {}),
         ...(e.type === 'tool.call.failed'
           ? { lastFailure: { error: e.payload.error, effect: e.payload.effect } }
+          : {}),
+        ...(e.type === 'tool.call.outcome_unknown'
+          ? {
+              unknownEvidence: {
+                attemptId,
+                reason: e.payload.reason,
+                ...(e.payload.observation ? { observation: e.payload.observation } : {}),
+              },
+            }
           : {}),
       };
       r = {
@@ -1761,7 +1777,15 @@ function guardExecution(s: ProjectionState, e: RuntimeEvent, r: RunState): void 
   if (e.type === 'tool.call.started') {
     const isMultiMemberTeam = (s.teams[r.runId]?.members.length ?? 0) > 1;
     const call = s.calls[e.payload.attempt.toolCallId];
-    if (r.unresolvedCallIds.some((id) => !isMultiMemberTeam || s.calls[id]?.turnId === call?.turnId))
+    if (
+      r.unresolvedCallIds.some((id) => {
+        const blocked = s.calls[id];
+        return (
+          (!isMultiMemberTeam || blocked?.turnId === call?.turnId) &&
+          (!blocked || !call || !canRunAlongsideBlockedTool(call, blocked))
+        );
+      })
+    )
       invalid('unknown tool outcome blocks new scheduling');
   }
   if (e.type === 'turn.resumed' && r.status !== 'paused' && r.status !== 'running')

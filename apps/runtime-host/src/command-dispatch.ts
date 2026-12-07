@@ -43,11 +43,13 @@ export function createCommandDispatch({
   execute,
   epoch,
   status,
+  prepareIdleShutdown,
   shutdown,
 }: {
   execute(request: HostProtocolRequest, signal?: AbortSignal): Promise<JsonValue>;
   epoch: number;
   status(): HostStatusSnapshot;
+  prepareIdleShutdown(): Promise<void>;
   shutdown(): void;
 }) {
   const queues = {
@@ -57,6 +59,12 @@ export function createCommandDispatch({
     sideQuestions: new CommandQueue(),
   } satisfies Record<Lane, CommandQueue>;
   const stop = new AbortController();
+  let shutdownScheduled = false;
+  function scheduleShutdown() {
+    if (shutdownScheduled) return;
+    shutdownScheduled = true;
+    setImmediate(shutdown);
+  }
 
   return {
     async submit(request: HostProtocolRequest, connection: AbortSignal): Promise<ProtocolReply> {
@@ -64,7 +72,13 @@ export function createCommandDispatch({
       if (command.type === 'host.shutdown') {
         if (command.expectedEpoch !== undefined && command.expectedEpoch !== epoch)
           throw new RuntimeError('HOST_EPOCH_MISMATCH', 'Shutdown targets a different Host epoch');
-        setImmediate(shutdown);
+        if (command.ifIdle) {
+          await queues.mutations.submit(async () => {
+            if (shutdownScheduled) return;
+            await prepareIdleShutdown();
+            scheduleShutdown();
+          });
+        } else scheduleShutdown();
         return {
           requestId,
           ok: true,
@@ -79,6 +93,7 @@ export function createCommandDispatch({
       const signal = lane === 'mutations' ? undefined : AbortSignal.any([connection, stop.signal]);
       return queues[lane].submit(async () => {
         stop.signal.throwIfAborted();
+        if (shutdownScheduled) throw new RuntimeError('HOST_CLOSING', 'Host is shutting down');
         signal?.throwIfAborted();
         return { requestId, ok: true, result: await execute(request, signal) };
       });

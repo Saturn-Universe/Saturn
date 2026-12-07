@@ -5,6 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { RuntimeError } from '@saturn-universe/core';
 import { isContainedPath } from './path-containment.js';
+import type { ProcessOutput } from './process-output.js';
 import { processWorkerSource } from './process-worker.js';
 
 export interface ProcessScope {
@@ -23,9 +24,11 @@ export interface ProcessStartInput {
   readonly program: string;
   readonly args: readonly string[];
   readonly cwd: string;
-  readonly timeoutMs?: number;
+  /** null uses only the Run deadline; undefined keeps the managed-process default. */
+  readonly timeoutMs?: number | null;
   readonly env?: NodeJS.ProcessEnv;
   readonly stopCommand?: ProcessStopCommand;
+  readonly outputCapture?: { readonly root: string; readonly key: readonly string[] };
 }
 export interface ProcessReadOptions {
   readonly stdoutOffset?: number;
@@ -33,6 +36,14 @@ export interface ProcessReadOptions {
   readonly maxBytes?: number;
   readonly waitMs?: number;
   readonly waitForExit?: boolean;
+  readonly yieldSignal?: AbortSignal;
+}
+type CapturedOutput = Awaited<ReturnType<ProcessOutput['finish']>>;
+interface SupervisorError {
+  readonly phase: string;
+  readonly name: string;
+  readonly code?: string;
+  readonly message: string;
 }
 export interface ProcessSnapshot {
   readonly processId: string;
@@ -49,14 +60,23 @@ export interface ProcessSnapshot {
   readonly nextStdoutOffset: number;
   readonly nextStderrOffset: number;
   readonly truncated: boolean;
-  readonly deadlineAt: number;
+  readonly deadlineAt: number | null;
+  readonly capturedOutput?: CapturedOutput;
   readonly stopReason?: string;
   readonly startError?: string;
+  readonly exitedBeforeStop?: boolean;
+  readonly outputComplete?: boolean;
 }
 export interface ProcessManagerOptions {
   readonly directory: string;
   readonly getRunDeadline?: (runId: string) => number | undefined | Promise<number | undefined>;
   readonly onRecordError?: (processId: string, message: string) => void;
+  readonly onSupervisorError?: (
+    processId: string,
+    scope: ProcessScope,
+    executionKey: string,
+    error: SupervisorError,
+  ) => void;
 }
 export interface ProcessManager {
   start(
@@ -78,6 +98,11 @@ export interface ProcessManager {
     executionKey: string,
   ): Promise<ProcessSnapshot>;
   stop(processId: string, scope: ProcessScope): Promise<ProcessSnapshot>;
+  reconcileWrite(
+    processId: string,
+    scope: ProcessScope,
+    executionKey: string,
+  ): Promise<ProcessSnapshot | undefined>;
   reconcile(executionKey: string, scope: ProcessScope): Promise<ProcessSnapshot | undefined>;
   recover(scope?: Partial<ProcessScope>): Promise<ProcessSnapshot[]>;
   stopRun(runId: string): Promise<ProcessSnapshot[]>;
@@ -107,14 +132,30 @@ interface ProcessRecord {
   stderr: string;
   stdoutOffset: number;
   stderrOffset: number;
-  deadlineAt: number;
+  deadlineAt: number | null;
+  outputCapture?: ProcessStartInput['outputCapture'];
+  capturedOutput?: CapturedOutput;
   stopReason?: string;
   startError?: string;
+  exitedBeforeStop?: boolean;
+  outputComplete?: boolean;
+  supervisorError?: SupervisorError;
+  stdinApplied?: string[];
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const processOutputModule = new URL(
+  import.meta.url.endsWith('.ts') ? './process-output.ts' : './process-output.js',
+  import.meta.url,
+).href;
 const matchesScope = (record: ProcessRecord, scope: Partial<ProcessScope>) =>
   Object.entries(scope).every(([key, value]) => record.scope[key as keyof ProcessScope] === value);
+const sameReservation = (record: ProcessRecord, other: ProcessRecord) =>
+  record.processId === other.processId &&
+  record.fingerprint === other.fingerprint &&
+  record.executionKey === other.executionKey &&
+  record.token === other.token &&
+  matchesScope(other, record.scope);
 
 const processEnvironmentKeys = [
   'SystemRoot',
@@ -166,6 +207,7 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
   const starts = new Map<string, Promise<ProcessSnapshot>>();
   const startFingerprints = new Map<string, string>();
   const stoppedRuns = new Set<string>();
+  const reportedErrors = new Map<string, string>();
   let closed = false;
   const idFor = (scope: ProcessScope, executionKey: string) =>
     createHash('sha256')
@@ -176,15 +218,40 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
       throw new RuntimeError('PROCESS_NOT_FOUND', 'Process handle is unavailable');
     return path.join(directory, id + '.json');
   };
-  const load = async (id: string): Promise<ProcessRecord | undefined> => {
+  const readRecord = async (id: string, suffix = ''): Promise<ProcessRecord | undefined> => {
     try {
-      const value = JSON.parse(await readFile(filename(id), 'utf8')) as ProcessRecord;
+      const value = JSON.parse(await readFile(filename(id) + suffix, 'utf8')) as ProcessRecord;
       if (value.version !== 1 || value.processId !== id) throw new Error('Invalid process record');
       return value;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
       throw new RuntimeError('PROCESS_RECORD_INVALID', 'Process record cannot be read safely');
     }
+  };
+  const report = (record: ProcessRecord): ProcessRecord => {
+    if (record.supervisorError && options.onSupervisorError) {
+      const signature = JSON.stringify(record.supervisorError);
+      if (reportedErrors.get(record.processId) !== signature) {
+        reportedErrors.set(record.processId, signature);
+        options.onSupervisorError(
+          record.processId,
+          record.scope,
+          record.executionKey,
+          record.supervisorError,
+        );
+      }
+    }
+    return record;
+  };
+  const load = async (id: string): Promise<ProcessRecord | undefined> => {
+    const record = await readRecord(id);
+    if (!record) return;
+    if (record.status === 'exited' || record.status === 'unknown') return report(record);
+    const result = await readRecord(id, '.result');
+    if (!result) return report(record);
+    if (!sameReservation(record, result) || (result.status !== 'exited' && result.status !== 'unknown'))
+      throw new RuntimeError('PROCESS_RECORD_INVALID', 'Process result does not match its reservation');
+    return report(result);
   };
   const scoped = async (id: string, scope: ProcessScope) => {
     validateScope(scope, 'handle');
@@ -197,15 +264,24 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
     return record;
   };
   const refresh = async (record: ProcessRecord): Promise<ProcessRecord> => {
-    if (record.status === 'exited' || record.status === 'unknown') return record;
-    try {
-      return await request(record, 'read');
-    } catch {
-      const latest = (await load(record.processId)) ?? record;
-      return latest.status === 'exited'
-        ? latest
-        : { ...latest, status: 'unknown', terminationConfirmed: false };
+    let latest = record;
+    for (const [index, delay] of [25, 75, 150, 0].entries()) {
+      if (latest.status === 'exited' || latest.status === 'unknown') return latest;
+      try {
+        return report(await request(latest, 'read', {}, index === 0 ? 2000 : 250));
+      } catch (error) {
+        const stored = await load(record.processId);
+        if (stored && sameReservation(record, stored)) latest = stored;
+        if (error instanceof RuntimeError && error.code === 'PROCESS_SUPERVISOR_MISMATCH') break;
+        if (delay && latest.status !== 'exited' && latest.status !== 'unknown') await sleep(delay);
+      }
     }
+    // The supervisor can finish during the last reconnect attempt.
+    const final = await load(record.processId);
+    if (final && sameReservation(record, final)) latest = final;
+    return latest.status === 'exited' || latest.status === 'unknown'
+      ? latest
+      : { ...latest, status: 'unknown', terminationConfirmed: false };
   };
   const list = async (scope: Partial<ProcessScope> = {}) => {
     let entries: string[];
@@ -260,8 +336,17 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
         return Promise.reject(new RuntimeError('PROCESS_MANAGER_CLOSED', 'Process manager is closed'));
       validateScope(scope, executionKey);
       const id = idFor(scope, executionKey);
+      const timeoutMs = input.timeoutMs === undefined ? 900_000 : input.timeoutMs;
       const fingerprint = createHash('sha256')
-        .update(JSON.stringify([input.program, input.args, input.cwd, input.timeoutMs ?? 900000]))
+        .update(
+          JSON.stringify([
+            input.program,
+            input.args,
+            input.cwd,
+            timeoutMs,
+            ...(input.outputCapture ? [input.outputCapture] : []),
+          ]),
+        )
         .digest('hex');
       const pending = starts.get(id);
       if (pending)
@@ -270,9 +355,8 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
           : Promise.reject(new RuntimeError('PROCESS_KEY_CONFLICT', 'Execution key input changed'));
       const start = async () => {
         signal?.throwIfAborted();
-        const timeoutMs = input.timeoutMs ?? 900000;
-        if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 86400000)
-          throw new RuntimeError('INVALID_ARGUMENTS', 'Process timeout must be 1..86400000 ms');
+        if (timeoutMs !== null && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1))
+          throw new RuntimeError('INVALID_ARGUMENTS', 'Process timeout must be a positive integer');
         const existing = await load(id);
         if (existing) {
           if (existing.fingerprint !== fingerprint)
@@ -283,8 +367,12 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
           return snapshot(await refresh(existing));
         }
         const runDeadline = await options.getRunDeadline?.(scope.runId);
-        const deadlineAt = Math.min(Date.now() + timeoutMs, runDeadline ?? Infinity);
-        if (deadlineAt <= Date.now()) throw new RuntimeError('TIMEOUT', 'Run deadline has already elapsed');
+        const deadlineAt =
+          timeoutMs === null
+            ? (runDeadline ?? null)
+            : Math.min(Date.now() + timeoutMs, runDeadline ?? Infinity);
+        if (deadlineAt !== null && deadlineAt <= Date.now())
+          throw new RuntimeError('TIMEOUT', 'Run deadline has already elapsed');
         const record: ProcessRecord = {
           version: 1,
           processId: id,
@@ -297,6 +385,7 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
           cwd: input.cwd,
           env: input.env ?? processEnvironment(),
           ...(input.stopCommand ? { stopCommand: input.stopCommand } : {}),
+          ...(input.outputCapture ? { outputCapture: input.outputCapture } : {}),
           status: 'starting',
           exitCode: null,
           signal: null,
@@ -334,13 +423,17 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
         }
         // The durable reservation now exists. Cancellation must not erase it.
         try {
-          const worker = spawn(process.execPath, ['-e', processWorkerSource, filename(id)], {
-            cwd: process.cwd(),
-            env: processEnvironment(),
-            detached: true,
-            windowsHide: true,
-            stdio: 'ignore',
-          });
+          const worker = spawn(
+            process.execPath,
+            ['-e', processWorkerSource, filename(id), processOutputModule],
+            {
+              cwd: process.cwd(),
+              env: processEnvironment(),
+              detached: true,
+              windowsHide: true,
+              stdio: 'ignore',
+            },
+          );
           let launchError = false;
           worker.once('error', () => {
             launchError = true;
@@ -368,19 +461,26 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
     },
     async read(id, scope, input = {}, signal) {
       const waitMs = input.waitMs ?? 0;
-      if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 30000)
-        throw new RuntimeError('INVALID_ARGUMENTS', 'waitMs must be 0..30000');
-      const deadline = Date.now() + waitMs;
+      if (!Number.isSafeInteger(waitMs) || waitMs < 0)
+        throw new RuntimeError('INVALID_ARGUMENTS', 'waitMs must be a nonnegative integer');
+      const startedAt = Date.now();
+      const checkCancellation = () => {
+        if (!input.yieldSignal?.aborted || signal?.reason !== input.yieldSignal.reason)
+          signal?.throwIfAborted();
+      };
       for (;;) {
-        signal?.throwIfAborted();
+        checkCancellation();
         const value = snapshot(await refresh(await scoped(id, scope)), input);
+        checkCancellation();
+        const remaining = waitMs - (Date.now() - startedAt);
         if (
+          signal?.aborted ||
           value.status !== 'running' ||
           (!input.waitForExit && (value.stdout || value.stderr)) ||
-          Date.now() >= deadline
+          remaining <= 0
         )
           return value;
-        await sleep(Math.min(25, deadline - Date.now()));
+        await sleep(Math.min(25, remaining));
       }
     },
     async write(id, scope, input, executionKey) {
@@ -393,12 +493,18 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
       } catch {
         throw new RuntimeError(
           'PROCESS_INPUT_UNKNOWN',
-          'Input could not be confirmed; reuse the same execution key to reconcile, never repeat with a new key',
+          'Input could not be confirmed; check the existing write outcome before sending more input',
         );
       }
     },
     async stop(id, scope) {
       return stopRecord(await scoped(id, scope));
+    },
+    async reconcileWrite(id, scope, executionKey) {
+      validateScope(scope, executionKey);
+      const record = await scoped(id, scope);
+      const key = createHash('sha256').update(executionKey).digest('hex');
+      return record.stdinApplied?.includes(key) ? snapshot(record) : undefined;
     },
     async reconcile(key, scope) {
       validateScope(scope, key);
@@ -498,8 +604,11 @@ function snapshot(record: ProcessRecord, options: ProcessReadOptions = {}): Proc
       outStart + out.length < record.stdoutOffset + stdout.length ||
       errStart + err.length < record.stderrOffset + stderr.length,
     deadlineAt: record.deadlineAt,
+    ...(record.capturedOutput ? { capturedOutput: record.capturedOutput } : {}),
     ...(record.stopReason ? { stopReason: record.stopReason } : {}),
     ...(record.startError ? { startError: record.startError } : {}),
+    ...(record.exitedBeforeStop === undefined ? {} : { exitedBeforeStop: record.exitedBeforeStop }),
+    ...(record.outputComplete === undefined ? {} : { outputComplete: record.outputComplete }),
   };
 }
 
@@ -534,8 +643,9 @@ function request(
           record?: ProcessRecord;
           error?: string;
         };
-        if (response.token !== record.token || response.record?.processId !== record.processId)
-          throw new Error(response.error ?? 'Supervisor identity mismatch');
+        if (response.token !== record.token || (response.record && !sameReservation(record, response.record)))
+          throw new RuntimeError('PROCESS_SUPERVISOR_MISMATCH', 'Supervisor identity mismatch');
+        if (!response.record) throw new Error(response.error ?? 'Supervisor response is missing a record');
         resolve(response.record);
       } catch (error) {
         reject(error);

@@ -75,7 +75,13 @@ export async function exportSessionToJsonl(options: {
     ? path.resolve(options.workdir, options.outputPath.trim())
     : path.resolve(options.workdir, defaultExportFilename(resolvedSessionId, options.now));
   await mkdir(path.dirname(targetPath), { recursive: true });
-  await writeFile(targetPath, content, 'utf8');
+  try {
+    await writeFile(targetPath, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST')
+      throw new Error(`导出目标已存在，请选择新的文件名：${targetPath}`);
+    throw error;
+  }
   return {
     path: targetPath,
     count: records.length,

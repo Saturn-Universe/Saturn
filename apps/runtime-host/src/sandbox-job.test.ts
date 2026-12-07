@@ -1,14 +1,14 @@
 import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { ToolContext } from '@saturn-universe/core';
 import { createArtifactStore } from '@saturn-universe/storage';
 import { createDockerContainerRunner, createProcessManager } from '@saturn-universe/tools';
 import type { ContainerSandboxSession } from '@saturn-universe/tools';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { defineSandboxJob } from './sandbox-job.js';
+import { createSandboxJobDeliveries, defineSandboxJob } from './sandbox-job.js';
 
 const ctx = {
   workspaceId: 'ws',
@@ -105,6 +105,33 @@ it('discards the entire staged export when a later file exceeds its limit', asyn
     [],
   );
 });
+
+it.each(['legacy workspace', 'user data directory'])(
+  'keeps a durable delivery record in the %s when launch is interrupted',
+  async (location) => {
+    if (location === 'legacy workspace') {
+      // The existing database selects the legacy workspace data directory.
+      await mkdir(path.join(root, '.saturn'));
+      await writeFile(path.join(root, '.saturn', 'runtime.sqlite'), '');
+    }
+    const deliveries = createSandboxJobDeliveries(root);
+    expect(await deliveries.pending(ctx.runId)).toEqual([]);
+    let recorded: readonly string[] = [];
+    vi.spyOn(services.processes, 'start').mockImplementationOnce(async () => {
+      recorded = await deliveries.pending(ctx.runId);
+      throw new Error('Host interrupted before spawning');
+    });
+    const task = defineSandboxJob('reports', definition, { ...services, deliveries });
+    await expect(task.start(ctx)).rejects.toThrow('Host interrupted before spawning');
+    expect(recorded).toHaveLength(1);
+    const reopened = createSandboxJobDeliveries(root);
+    defineSandboxJob('reports', definition, { ...services, deliveries: reopened });
+    expect(await reopened.pending(ctx.runId)).toEqual(recorded);
+    await expect(reopened.collect(ctx, recorded[0]!)).rejects.toMatchObject({ code: 'PROCESS_NOT_FOUND' });
+    expect(await reopened.pending(ctx.runId)).toEqual(recorded);
+    expect(services.stream).not.toHaveBeenCalled();
+  },
+);
 
 it('cancels a running job and never publishes its output', async () => {
   services.start.mockImplementation(() => ({

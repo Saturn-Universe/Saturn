@@ -14,14 +14,18 @@ import { inProcessModelFixture, nativeResponse, sealRequest } from './fixtures/r
 it.skipIf(process.env.SATURN_ENABLE_REAL_PROVIDER_SMOKE !== '1')(
   'uses the configured TOML profile for one explicit real Provider attempt',
   async () => {
-    const workspace = process.cwd();
-    const { catalog } = await loadHostConfiguration(workspace);
+    const workspace = process.env.SATURN_REAL_PROVIDER_WORKSPACE || process.cwd();
+    const env = {
+      ...process.env,
+      ...(process.env.SATURN_REAL_PROVIDER_HOME
+        ? { SATURN_HOME: process.env.SATURN_REAL_PROVIDER_HOME }
+        : {}),
+    };
+    const { catalog } = await loadHostConfiguration(workspace, undefined, env);
     if (!catalog) throw new Error('Opt-in smoke requires a TOML Provider profile');
     const entryProfile = process.env.SATURN_PROVIDER_PROFILE;
     const selected = selectProfile(catalog, entryProfile ? { entryProfile } : {});
-    if (selected.protocol && selected.protocol !== 'openai-responses')
-      throw new Error('Opt-in smoke requires an openai-responses profile');
-    const { values } = await resolveCredentialMap(workspace);
+    const { values } = await resolveCredentialMap(workspace, env);
     const registry = new ProviderRegistry();
     for (const profile of catalogRegistrations(catalog)) registry.register(profile);
     const model = profileModel(selected);

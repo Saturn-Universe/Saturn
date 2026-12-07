@@ -819,15 +819,27 @@ describe('workspace tools', () => {
       } as unknown as ToolContext);
     };
     try {
-      await expect(
-        invoke('shell', { command: 'echo SUCCESS; exit 7', yield_ms: 1500 }, 'short'),
-      ).resolves.toMatchObject({
+      const read = vi.spyOn(manager, 'read');
+      await expect(invoke('shell', { command: 'echo SUCCESS; exit 7' }, 'short')).resolves.toMatchObject({
         effect: 'applied',
         outcome: {
           status: 'success',
           data: { status: 'exited', exit_code: 7, stdout: expect.stringContaining('SUCCESS') },
         },
       });
+      const quietCommand =
+        process.platform === 'win32'
+          ? 'Start-Sleep -Milliseconds 400; echo LONG_WAIT'
+          : 'sleep 0.4; echo LONG_WAIT';
+      await expect(
+        invoke('shell', { command: quietCommand, yield_ms: 60_000 }, 'long-wait'),
+      ).resolves.toMatchObject({
+        outcome: {
+          status: 'success',
+          data: { status: 'exited', stdout: expect.stringContaining('LONG_WAIT') },
+        },
+      });
+      expect(read.mock.lastCall?.[2]?.waitMs).toBeGreaterThan(30_000);
       const command =
         process.platform === 'win32' ? 'echo READY; Start-Sleep -Seconds 30' : 'echo READY; sleep 30';
       const started = await invoke('shell', { command, yield_ms: 0 }, 'long', controller.signal);
@@ -855,7 +867,7 @@ describe('workspace tools', () => {
         outcome: { status: 'success', data: { status: 'exited' } },
       });
 
-      const read = vi.spyOn(manager, 'read');
+      read.mockClear();
       const waitForOtherAgent =
         process.platform === 'win32'
           ? 'while (!(Test-Path parallel.txt)) { Start-Sleep -Milliseconds 25 }; echo CONTINUED'
@@ -886,7 +898,7 @@ describe('workspace tools', () => {
       cancelled.abort(reason);
       expect(await wait).toBe(reason);
       await expect(
-        bindings.get('shell')!.handler.reconcile!('cancelled', scope as unknown as ToolContext),
+        bindings.get('shell')!.handler.reconcile!('cancelled', scope as unknown as ToolContext, { command }),
       ).resolves.toMatchObject({
         kind: 'completed',
         result: {

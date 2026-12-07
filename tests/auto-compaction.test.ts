@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   canonicalJson,
   COMPACTION_SUMMARY_MARKER,
+  estimateResponsesInputTokens,
+  groupSurfaceUnits,
   pruneToolOutcome,
   selectPrunableToolCallIds,
   selectSafeCompactionPrefix,
@@ -343,7 +345,22 @@ describe('Module A: Two-stage auto-compaction', () => {
     }
   });
 
-  it('degrades safely when summary LLM fails or produces a summary not shorter than the source prefix', async () => {
+  it('uses normal Host token accounting for Chinese and leaves an oversized user unit intact', async () => {
+    const { surface } = makeSurfaceWithSteps(5, 0);
+    const user = surface.items[0]!;
+    if (user.message.role !== 'user') throw new Error('Expected a user message');
+    const chinese = '写作约束：保留中文标题，按时间排序，保留关键引文。'.repeat(100);
+    const units = groupSurfaceUnits([
+      { ...user, message: { ...user.message, content: [{ type: 'text', text: chinese }] } },
+      ...surface.items.slice(1),
+    ]);
+    expect(preparePreflightSummaryPlan(units, 4000)).toBeUndefined();
+    const larger = preparePreflightSummaryPlan(units, 12000);
+    expect(larger?.transcript).toContain(chinese);
+    expect(larger?.estimatedTokens).toBeGreaterThan(chinese.length);
+  });
+
+  it('leaves history intact when the summary call fails, is truncated or produces longer text', async () => {
     const { surface, route, turnId } = makeSurfaceWithSteps(5, 4000);
     const append = vi.fn();
     const logger = { info: vi.fn(), error: vi.fn() };
@@ -400,20 +417,21 @@ describe('Module A: Two-stage auto-compaction', () => {
     expect(append).not.toHaveBeenCalled();
     expect(logger.error).toHaveBeenCalled();
 
-    // Case 2: summary text is longer than prefix -> degrades safely, never commits.
-    const bloatedOutcome = await autoCompactSurface(
-      makeDeps(
-        async (req): Promise<ModelResponse> => ({
+    const respond = (text: string, finishReason: ModelResponse['finishReason']) =>
+      makeDeps(async (req): Promise<ModelResponse> => {
+        expect(req.budget.estimatedInputTokens).toBe(estimateResponsesInputTokens(req));
+        expect(req.budget.reservedTotalTokens).toBeLessThanOrEqual(testCapabilities.contextWindow);
+        return {
           requestId: req.id,
-          providerResponseId: 'resp-bloated',
-          content: [{ type: 'text', text: 'B'.repeat(30000) }],
+          providerResponseId: 'resp-summary',
+          content: [{ type: 'text', text }],
           toolCalls: [],
           continuation: {
             version: 1,
             protocol: 'openai-responses',
             binding: testBinding,
             epochId: req.responses.epochId,
-            responseId: 'resp-bloated',
+            responseId: 'resp-summary',
             sourceRequestId: req.id,
             requestInputDigest: req.responses.fullInputDigest,
             configurationDigest: req.responses.configurationDigest,
@@ -423,18 +441,24 @@ describe('Module A: Two-stage auto-compaction', () => {
             capture: { source: 'wire_json', complete: true },
           },
           turnDisposition: 'final',
-          finishReason: 'stop',
+          finishReason,
           usage: { inputTokens: 100, outputTokens: 200, accuracy: 'reported' },
-        }),
-      ),
-      {
-        route,
-        turnId,
-        config: testConfig,
-        contextWindow: 10000,
-        signal: new AbortController().signal,
-      },
+        };
+      });
+    const compactOptions = {
+      route,
+      turnId,
+      config: testConfig,
+      contextWindow: 10000,
+      signal: new AbortController().signal,
+    };
+    const truncatedOutcome = await autoCompactSurface(
+      respond('Incomplete summary', 'length'),
+      compactOptions,
     );
+    expect(truncatedOutcome).toEqual({ compacted: false, reason: 'incomplete_summary' });
+    expect(append).not.toHaveBeenCalled();
+    const bloatedOutcome = await autoCompactSurface(respond('B'.repeat(30000), 'stop'), compactOptions);
     expect(bloatedOutcome).toEqual({ compacted: false, reason: 'summary_not_shorter' });
     expect(append).not.toHaveBeenCalled();
   });

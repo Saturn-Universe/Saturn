@@ -619,12 +619,11 @@ export async function driveTeam(
         if (
           latestMain.status === 'completed' &&
           !mainHasPendingInput &&
-          (!asyncCoordinator ||
-            (activeWorkers.length === 0 &&
-              unreportedFinished.length === 0 &&
-              unreadForMain.length === 0 &&
-              inFlight.size === 0))
+          activeWorkers.length === 0 &&
+          inFlight.size === 0 &&
+          (!asyncCoordinator || (unreportedFinished.length === 0 && unreadForMain.length === 0))
         ) {
+          // An early delivery can finish a parent and then the main Turn while a deeper Worker is still active.
           const result = await d.state.turnResult(latestMain.turnId!);
           if (!result) throw new RuntimeError('INVALID_RUN_STATE', 'Root Turn result missing');
           const workers = new Set(

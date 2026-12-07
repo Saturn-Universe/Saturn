@@ -1,9 +1,9 @@
 import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { saturnHomeDir } from '@saturn-universe/protocol';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { constants, createReadStream, createWriteStream } from 'node:fs';
+import { mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { RuntimeError, canonicalJson } from '@saturn-universe/core';
@@ -14,17 +14,109 @@ import type { ProcessManager } from '@saturn-universe/tools';
 import type { SandboxManager } from './sandbox-manager.js';
 import { resolvePluginSessionPaths } from './session-paths.js';
 
+type JobOwner = Pick<ToolContext, 'workspaceId' | 'sessionId' | 'runId' | 'agentSessionId' | 'agentId'>;
+type JobContext = JobOwner & Pick<ToolContext, 'signal'>;
+
 interface JobServices {
   root: string;
   processes: ProcessManager;
   artifacts: ArtifactStore;
-  onStart?(runId: ToolContext['runId'], handle: string, collect: () => Promise<void>): void;
-  onPublished?(runId: ToolContext['runId'], handle: string): void;
-  sandbox(context: ToolContext): ReturnType<SandboxManager['jobSandbox']>;
+  deliveries?: ReturnType<typeof createSandboxJobDeliveries>;
+  sandbox(context: JobContext): ReturnType<SandboxManager['jobSandbox']>;
 }
 type Output = SandboxJobDefinition['outputs'][number];
 type FileReceipt = { path: string; byteLength: number; sha256: string };
 const digest = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex');
+const jobHandle = /^[a-f0-9]{64}$/u;
+
+async function jobDataDirectory(root: string): Promise<{ configured: string; verified: string }> {
+  const canonicalRoot = await realpath(root);
+  const configured = workspaceDataDir(canonicalRoot);
+  const anchor = configured === path.join(canonicalRoot, '.saturn') ? canonicalRoot : saturnHomeDir();
+  const relative = path.relative(anchor, configured);
+  const canonicalAnchor = await realpath(anchor);
+  const verified = await assertSandboxPathContained(canonicalAnchor, relative);
+  if (path.relative(path.join(canonicalAnchor, relative), verified))
+    throw new RuntimeError('SANDBOX_SYMLINK_ESCAPE', 'Redirected workspace data directory');
+  return { configured, verified };
+}
+
+export function createSandboxJobDeliveries(root: string) {
+  const publishers = new Map<string, (context: JobContext, handle: string) => Promise<unknown>>();
+  async function runDirectory(runId: JobOwner['runId']) {
+    const { verified } = await jobDataDirectory(root);
+    const relative = path.join('pending-job-outputs', digest(runId));
+    try {
+      const actual = await assertSandboxPathContained(verified, relative);
+      const expected = path.join(verified, relative);
+      if (path.relative(expected, actual))
+        throw new RuntimeError('SANDBOX_SYMLINK_ESCAPE', 'Redirected sandbox job delivery directory');
+      return actual;
+    } catch (error) {
+      // A workspace with no state directory cannot have pending deliveries.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return path.join(verified, relative);
+      throw error;
+    }
+  }
+
+  return {
+    register(key: string, publish: (context: JobContext, handle: string) => Promise<unknown>) {
+      publishers.set(key, publish);
+    },
+    async remember(runId: JobOwner['runId'], handle: string, key: string) {
+      const directory = await runDirectory(runId);
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      const temporary = path.join(directory, `${handle}.${randomUUID()}.tmp`);
+      try {
+        await writeFile(temporary, key + '\n', { flag: 'wx', mode: 0o600, flush: true });
+        await rename(temporary, path.join(directory, handle));
+      } finally {
+        await rm(temporary, { force: true });
+      }
+    },
+    async published(runId: JobOwner['runId'], handle: string) {
+      const directory = await runDirectory(runId);
+      await rm(path.join(directory, handle), { force: true });
+    },
+    async pending(runId: JobOwner['runId']) {
+      try {
+        const directory = await runDirectory(runId);
+        return (await readdir(directory)).filter((name) => jobHandle.test(name));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+        throw error;
+      }
+    },
+    async collect(context: JobContext, handle: string) {
+      const directory = await runDirectory(context.runId);
+      const marker = path.join(directory, handle);
+      if (path.relative(marker, await assertSandboxPathContained(directory, handle)))
+        throw new RuntimeError('SANDBOX_SYMLINK_ESCAPE', 'Redirected sandbox job delivery record');
+      let key: string;
+      try {
+        const record = await open(marker, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        try {
+          const info = await record.stat();
+          if (!info.isFile() || info.nlink !== 1 || info.size !== 65)
+            throw new RuntimeError('JOB_EXPORT_FAILED', 'Invalid pending sandbox job delivery record');
+          const bytes = Buffer.alloc(65);
+          const { bytesRead } = await record.read(bytes);
+          key = bytes.subarray(0, bytesRead).toString('utf8').trim();
+        } finally {
+          await record.close();
+        }
+      } catch (error) {
+        // Explicit publication may have completed after the pending records were listed.
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+        throw error;
+      }
+      const publish = publishers.get(key);
+      if (!publish)
+        throw new RuntimeError('INVALID_PLUGIN_JOB', 'Pending sandbox job declaration is unavailable');
+      await publish(context, handle);
+    },
+  };
+}
 
 // Open and verify the same descriptor inside the container. The Host never follows
 // sandbox-controlled filesystem paths, even if a parent directory changes concurrently.
@@ -134,35 +226,26 @@ export function defineSandboxJob(
 ): SandboxJob {
   const job = structuredClone(definition);
   validateDefinition(job);
-  const scope = (ctx: ToolContext) => ({
+  const deliveries = job.outputs.length ? services.deliveries : undefined;
+  const key = digest([pluginId, job]);
+  const scope = (ctx: JobOwner) => ({
     workspaceId: ctx.workspaceId,
     runId: ctx.runId,
     agentId: digest([ctx.sessionId, ctx.agentSessionId, ctx.agentId, pluginId, job]),
   });
   const directoryName = (handle: string) => '.saturn-job-' + handle;
-  async function find(ctx: ToolContext, handle: string) {
-    if (!/^[a-f0-9]{64}$/u.test(handle))
-      throw new RuntimeError('PROCESS_NOT_FOUND', 'Invalid sandbox job handle');
+  async function find(ctx: JobOwner, handle: string) {
+    if (!jobHandle.test(handle)) throw new RuntimeError('PROCESS_NOT_FOUND', 'Invalid sandbox job handle');
     const state = await services.processes.reconcile(handle, scope(ctx));
     if (!state) throw new RuntimeError('PROCESS_NOT_FOUND', 'Unknown sandbox job in this scope');
     return state;
   }
-  const api: SandboxJob = {
+  deliveries?.register(key, publish);
+  return {
     async start(ctx) {
       const handle = digest([scope(ctx), ctx.executionKey]);
-      const remember = () =>
-        services.onStart?.(ctx.runId, handle, async () => {
-          // Tool invocation signals expire before successful Run teardown.
-          const cleanupContext = { ...ctx, signal: AbortSignal.timeout(300_000) };
-          const state = await find(cleanupContext, handle);
-          if (state.status === 'exited' && state.exitCode === 0 && !state.stopReason && !state.startError)
-            await api.publish(cleanupContext, handle);
-        });
       const previous = await services.processes.reconcile(handle, scope(ctx));
-      if (previous) {
-        remember();
-        return { handle, state: previous };
-      }
+      if (previous) return { handle, state: previous };
       const { session, runner } = services.sandbox(ctx);
       const input = runner.buildExecProcessInput(
         session.containerId,
@@ -182,8 +265,9 @@ export function defineSandboxJob(
         },
         handle,
       );
+      await deliveries?.remember(ctx.runId, handle, key);
+      ctx.signal.throwIfAborted();
       const state = await services.processes.start(input, scope(ctx), handle, ctx.signal);
-      remember();
       return { handle, state };
     },
     async read(ctx, handle, offsets) {
@@ -194,114 +278,97 @@ export function defineSandboxJob(
       const state = await find(ctx, handle);
       return services.processes.stop(state.processId, scope(ctx));
     },
-    async publish(ctx, handle) {
-      const state = await find(ctx, handle);
-      if (state.status !== 'exited' || state.exitCode !== 0 || state.stopReason || state.startError)
-        throw new RuntimeError('JOB_NOT_SUCCESSFUL', 'Only a successfully completed job can publish outputs');
-      const root = await realpath(services.root);
-      const paths = resolvePluginSessionPaths(root, ctx.sessionId, pluginId);
-      const configuredDir = workspaceDataDir(root);
-      const anchor = configuredDir === path.join(root, '.saturn') ? root : saturnHomeDir();
-      const relativeDir = path.relative(anchor, configuredDir);
-      const canonicalAnchor = await realpath(anchor);
-      const dataDir = await assertSandboxPathContained(canonicalAnchor, relativeDir);
-      if (path.relative(path.join(canonicalAnchor, relativeDir), dataDir))
-        throw new RuntimeError('SANDBOX_SYMLINK_ESCAPE', 'Redirected workspace data directory');
-      await mkdir(dataDir, { recursive: true, mode: 0o700 });
-      const parent = await assertSandboxPathContained(
-        dataDir,
-        path.join(path.relative(configuredDir, paths.pluginDataDir), 'jobs'),
-      );
-      const dest = path.join(parent, handle);
-      const manifestPath = await assertSandboxPathContained(dataDir, path.join(dest, 'manifest.json'));
-      async function receipt(verifyFiles: boolean) {
-        const bytes = await readFile(manifestPath);
-        const saved = JSON.parse(bytes.toString('utf8')) as { handle: string; files: FileReceipt[] };
-        if (
-          saved.handle !== handle ||
-          !Array.isArray(saved.files) ||
-          saved.files.length !== job.outputs.length
-        )
-          throw new RuntimeError(
-            'JOB_OUTPUT_CORRUPT',
-            'Published job manifest does not match the declaration',
-          );
-        const directory = path.join(dest, 'files');
-        if (verifyFiles) {
-          for (const [index, declared] of job.outputs.entries()) {
-            const file = saved.files[index];
-            if (!file || file.path !== declared.path)
-              throw new RuntimeError('JOB_OUTPUT_CORRUPT', declared.path);
-            const actualPath = await assertSandboxPathContained(
-              directory,
-              path.join(directory, declared.path),
-            );
-            const hash = createHash('sha256');
-            let size = 0;
-            for await (const chunk of createReadStream(actualPath, { signal: ctx.signal })) {
-              size += chunk.length;
-              if (size > declared.maxBytes) throw new RuntimeError('JOB_OUTPUT_CORRUPT', declared.path);
-              hash.update(chunk);
-            }
-            if (size !== file.byteLength || hash.digest('hex') !== file.sha256)
-              throw new RuntimeError('JOB_OUTPUT_CORRUPT', declared.path);
-          }
-        }
-        const manifest = await services.artifacts.put(bytes, 'application/json');
-        services.onPublished?.(ctx.runId, handle);
-        return { directory, manifest, files: saved.files };
-      }
-      try {
-        return await receipt(true);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      }
-      const sandbox = services.sandbox(ctx);
-      if (
-        !state.terminationConfirmed &&
-        !(await services.processes.stop(state.processId, scope(ctx))).terminationConfirmed
-      )
-        throw new RuntimeError('JOB_NOT_SUCCESSFUL', 'Container process cleanup was not confirmed');
-      const workdir = path.posix.join(sandbox.session.containerWorkDir, directoryName(handle));
-      await mkdir(parent, { recursive: true });
-      const temp = await mkdtemp(path.join(parent, '.publishing-'));
-      try {
-        const directory = path.join(temp, 'files');
-        await mkdir(directory);
-        const files: FileReceipt[] = [];
-        for (const output of job.outputs)
-          files.push(await copyOutput(sandbox, workdir, output, directory, ctx.signal));
-        await writeFile(
-          path.join(temp, 'manifest.json'),
-          JSON.stringify({
-            runId: ctx.runId,
-            pluginId,
-            jobId: job.id,
-            handle,
-            processId: state.processId,
-            files,
-          }) + '\n',
-          { flag: 'wx' },
-        );
-        ctx.signal.throwIfAborted();
-        try {
-          await rename(temp, dest);
-        } catch (error) {
-          if (!['EEXIST', 'ENOTEMPTY', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? ''))
-            throw error;
-          // Another publisher may have committed the same complete directory.
-          try {
-            return await receipt(true);
-          } catch (existingError) {
-            if ((existingError as NodeJS.ErrnoException).code === 'ENOENT') throw error;
-            throw existingError;
-          }
-        }
-        return await receipt(false);
-      } finally {
-        await rm(temp, { recursive: true, force: true });
-      }
-    },
+    publish,
   };
-  return api;
+  async function publish(ctx: JobContext, handle: string) {
+    const state = await find(ctx, handle);
+    if (state.status !== 'exited' || state.exitCode !== 0 || state.stopReason || state.startError)
+      throw new RuntimeError('JOB_NOT_SUCCESSFUL', 'Only a successfully completed job can publish outputs');
+    const paths = resolvePluginSessionPaths(services.root, ctx.sessionId, pluginId);
+    const { configured: configuredDir, verified: dataDir } = await jobDataDirectory(services.root);
+    await mkdir(dataDir, { recursive: true, mode: 0o700 });
+    const parent = await assertSandboxPathContained(
+      dataDir,
+      path.join(path.relative(configuredDir, paths.pluginDataDir), 'jobs'),
+    );
+    const dest = path.join(parent, handle);
+    const manifestPath = await assertSandboxPathContained(dataDir, path.join(dest, 'manifest.json'));
+    async function receipt(verifyFiles: boolean) {
+      const bytes = await readFile(manifestPath);
+      const saved = JSON.parse(bytes.toString('utf8')) as { handle: string; files: FileReceipt[] };
+      if (saved.handle !== handle || !Array.isArray(saved.files) || saved.files.length !== job.outputs.length)
+        throw new RuntimeError('JOB_OUTPUT_CORRUPT', 'Published job manifest does not match the declaration');
+      const directory = path.join(dest, 'files');
+      if (verifyFiles) {
+        for (const [index, declared] of job.outputs.entries()) {
+          const file = saved.files[index];
+          if (!file || file.path !== declared.path)
+            throw new RuntimeError('JOB_OUTPUT_CORRUPT', declared.path);
+          const actualPath = await assertSandboxPathContained(directory, path.join(directory, declared.path));
+          const hash = createHash('sha256');
+          let size = 0;
+          for await (const chunk of createReadStream(actualPath, { signal: ctx.signal })) {
+            size += chunk.length;
+            if (size > declared.maxBytes) throw new RuntimeError('JOB_OUTPUT_CORRUPT', declared.path);
+            hash.update(chunk);
+          }
+          if (size !== file.byteLength || hash.digest('hex') !== file.sha256)
+            throw new RuntimeError('JOB_OUTPUT_CORRUPT', declared.path);
+        }
+      }
+      const manifest = await services.artifacts.put(bytes, 'application/json');
+      await deliveries?.published(ctx.runId, handle);
+      return { directory, manifest, files: saved.files };
+    }
+    try {
+      return await receipt(true);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    const sandbox = services.sandbox(ctx);
+    if (
+      !state.terminationConfirmed &&
+      !(await services.processes.stop(state.processId, scope(ctx))).terminationConfirmed
+    )
+      throw new RuntimeError('JOB_NOT_SUCCESSFUL', 'Container process cleanup was not confirmed');
+    const workdir = path.posix.join(sandbox.session.containerWorkDir, directoryName(handle));
+    await mkdir(parent, { recursive: true });
+    const temp = await mkdtemp(path.join(parent, '.publishing-'));
+    try {
+      const directory = path.join(temp, 'files');
+      await mkdir(directory);
+      const files: FileReceipt[] = [];
+      for (const output of job.outputs)
+        files.push(await copyOutput(sandbox, workdir, output, directory, ctx.signal));
+      await writeFile(
+        path.join(temp, 'manifest.json'),
+        JSON.stringify({
+          runId: ctx.runId,
+          pluginId,
+          jobId: job.id,
+          handle,
+          processId: state.processId,
+          files,
+        }) + '\n',
+        { flag: 'wx' },
+      );
+      ctx.signal.throwIfAborted();
+      try {
+        await rename(temp, dest);
+      } catch (error) {
+        if (!['EEXIST', 'ENOTEMPTY', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? ''))
+          throw error;
+        // Another publisher may have committed the same complete directory.
+        try {
+          return await receipt(true);
+        } catch (existingError) {
+          if ((existingError as NodeJS.ErrnoException).code === 'ENOENT') throw error;
+          throw existingError;
+        }
+      }
+      return await receipt(false);
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
+  }
 }

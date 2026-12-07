@@ -301,9 +301,9 @@ it('keeps paused reason and commands visible while releasing input, then clears 
     expect(model.activeRun).toBe(false);
     expect(model.satellites[0]?.status).toBe('paused');
     const frame = renderOrbitalFrame(model, 120, 25).lines.join('\n');
-    expect(frame).toContain('tool_outcome_unknown');
+    expect(frame).toContain('工具操作结果待核对');
     expect(frame).not.toContain('/query');
-    expect(frame).toContain('/resume /reconcile');
+    expect(frame).toContain('/reconcile');
     if (_line === '/usage') return 'continue';
     await hooks.followRun('run-1', '1');
     return 'continue';
@@ -337,6 +337,26 @@ it('returns completed runs to idle without a paused label', async () => {
   expect(model.satellites[0]?.status).toBe('idle');
   expect(model.activeRun).toBe(false);
   expect(renderOrbitalFrame(model, 120, 25).lines.join('\n')).not.toContain('已暂停');
+});
+
+it('uses natural-language continue to recover an unconfirmed submission, then gives identical new input a fresh ID', async () => {
+  const slash = await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
+  mocks.slash.mockImplementationOnce(slash.handleSlashCommand);
+  const originalSend = mocks.send.getMockImplementation()!;
+  const submissionIds: string[] = [];
+  mocks.send.mockImplementation(async (...args) => {
+    if (args[1].type !== 'run.submit') return originalSend(...args);
+    expect(args[1].input.content).toEqual([{ type: 'text', text: 'task' }]);
+    submissionIds.push(args[2].commandId);
+    if (submissionIds.length <= 2) throw new CliError('HOST_DISCONNECTED');
+    return { runId: submissionIds.length === 3 ? 'run-recovered' : 'run-new' };
+  });
+  mocks.attach.mockResolvedValue({ cursor: '1', status: 'completed' });
+  submissions = ['task', '继续', 'task', null];
+  await startRepl({ workdir: process.cwd() });
+  expect(submissionIds).toEqual([submissionIds[0], submissionIds[0], submissionIds[0], expect.any(String)]);
+  expect(submissionIds[3]).not.toBe(submissionIds[0]);
+  expect(mocks.attach.mock.calls.map(([, args]) => args.runId)).toEqual(['run-recovered', 'run-new']);
 });
 
 function progress(output: (frame: CliOutput) => void, event: RenderProgressEvent) {
@@ -929,6 +949,7 @@ it.each(['page', 'chunk'])(
       return {};
     });
     const restoredEntry = { kind: 'assistant', text: '# Restored', key: 'message:a' };
+    mocks.attach.mockResolvedValueOnce({ cursor: '120', status: 'paused', pauseReason: 'approval' });
     let oldReadAborted = false;
     mocks.slash.mockImplementationOnce(async (_line, state, hooks) => {
       const signal = await oldReadStarted;
@@ -944,6 +965,7 @@ it.each(['page', 'chunk'])(
       oldReadAborted = signal.aborted;
       releaseOldRead();
       await vi.waitFor(() => expect(prependHistory).toHaveBeenLastCalledWith([restoredEntry]));
+      await vi.waitFor(() => expect(model.pauseReason).toBe('approval'));
       return 'continue';
     });
     submissions = ['/session restored', null];
@@ -1805,7 +1827,7 @@ it.each(['TTY', 'piped'] as const)(
       await startRepl({ workdir: process.cwd(), modeRef: 'default' });
     }
 
-    const detach = kind === 'TTY' ? { detach: true } : {};
+    const detach = { detach: true };
     expect(mocks.restartHost).toHaveBeenCalledExactlyOnceWith(process.cwd(), startupHost, {
       mode: 'alternate@1',
       ...detach,
@@ -1837,7 +1859,7 @@ it('uses the replacement Host mode after reloading configuration in the piped RE
 
   await runPipedInput(['/mcp trust']);
 
-  expect(mocks.restartHost).toHaveBeenCalledExactlyOnceWith(process.cwd(), startupHost, {});
+  expect(mocks.restartHost).toHaveBeenCalledExactlyOnceWith(process.cwd(), startupHost, { detach: true });
   expect(modeAfterReload).toHaveBeenCalledExactlyOnceWith(activeMode, activeMode.ref);
 });
 
@@ -1864,7 +1886,7 @@ it('launches a new Host for the first submission after shutting down the startup
   expect(mocks.stopHost).toHaveBeenCalledExactlyOnceWith(process.cwd(), startupHost);
   expect(mocks.ensureHost).toHaveBeenCalledTimes(2);
   expect(mocks.attach).toHaveBeenCalledTimes(1);
-  expect(replacement.stop).toHaveBeenCalledTimes(1);
+  expect(replacement.stop).not.toHaveBeenCalled();
 });
 
 it('retries a failed startup for a command already waiting for Host', async () => {
@@ -2365,7 +2387,7 @@ it('shows the cancellation path for a Run blocked by unavailable plugin versions
   });
   await startRepl({ workdir: process.cwd() });
   expect(setEntry).toHaveBeenCalledWith(
-    expect.objectContaining({ detail: expect.stringContaining('use /cancel to end this Run') }),
+    expect.objectContaining({ detail: expect.stringContaining('/cancel 结束任务') }),
   );
   const frame = renderOrbitalFrame(model, 120, 25).lines.join('\n');
   expect(frame).toContain('/cancel');
@@ -2427,6 +2449,43 @@ it('auto-follows an active running Run when restoring a main session via --sessi
   submissions = ['/usage', null];
   await startRepl({ workdir: process.cwd(), sessionId: 'main-live' });
   expect(mocks.attach).toHaveBeenCalledTimes(1);
+});
+
+it('auto-follows an ordinary paused run when reopening a session and resumes it on natural-language input', async () => {
+  const slash = await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
+  const originalSend = mocks.send.getMockImplementation()!;
+  mocks.send.mockImplementation(async (...args) => {
+    const [, command] = args;
+    if (command.type === 'session.query')
+      return {
+        id: command.sessionId,
+        latestRun: { id: 'run-1', status: 'paused', pauseReason: 'recovery_review' },
+      };
+    if (command.type === 'run.query')
+      return { runId: 'run-1', status: 'paused', pauseReason: 'recovery_review' };
+    if (command.type === 'run.resume') return { runId: 'run-1' };
+    return originalSend(...args);
+  });
+  mocks.attach
+    .mockResolvedValueOnce({ cursor: '4', status: 'paused', pauseReason: 'recovery_review' })
+    .mockResolvedValueOnce({ cursor: '8', status: 'completed' });
+  mocks.slash
+    .mockImplementationOnce(async (_line, _state, hooks) => {
+      await hooks.ensureConnected();
+      await vi.waitFor(() => expect(mocks.attach).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(model.pauseReason).toBe('recovery_review'));
+      await vi.waitFor(() => expect(model.activeRun).toBe(false));
+      return 'continue';
+    })
+    .mockImplementationOnce(slash.handleSlashCommand);
+  submissions = ['/usage', '请继续', null];
+  await startRepl({ workdir: process.cwd(), sessionId: 'saved' });
+  expect(mocks.attach.mock.calls.map(([, args]) => [args.runId, args.values.after])).toEqual([
+    ['run-1', '0'],
+    ['run-1', '4'],
+  ]);
+  expect(mocks.send.mock.calls.filter(([, command]) => command.type === 'run.resume')).toHaveLength(1);
+  expect(mocks.send.mock.calls.some(([, command]) => command.type === 'run.submit')).toBe(false);
 });
 
 it('reattaches to the same Run and restores input after a paused Run resumes in another client', async () => {

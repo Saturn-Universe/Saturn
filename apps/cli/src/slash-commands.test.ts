@@ -9,7 +9,12 @@ import * as client from './client.js';
 import { CliError } from './cli-diagnostics.js';
 import { renderReplHelp } from './renderer.js';
 import { createReplHostConnection } from './repl-host.js';
-import { handleSlashCommand, isImmediateSlashCommand, SLASH_COMMAND_HINTS } from './slash-commands.js';
+import {
+  handleSlashCommand,
+  isImmediateSlashCommand,
+  MORE_RESUME_SESSIONS,
+  SLASH_COMMAND_HINTS,
+} from './slash-commands.js';
 import type { ReplHooks, ReplState } from './slash-commands.js';
 import { resolvePaletteState } from './composer.js';
 import { initUserConfig } from './user-config.js';
@@ -31,6 +36,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.clearAllMocks();
+  vi.mocked(client.request).mockReset();
   vi.unstubAllEnvs();
   if (testSaturnHome) {
     await rm(testSaturnHome, { recursive: true, force: true });
@@ -61,6 +67,129 @@ function createHooks() {
   };
   return { hooks, lines };
 }
+
+it.each([undefined, 'run-reconcile'])(
+  'follows a reconciled Run once when the current follower is %s',
+  async (following) => {
+    const runId = 'run-reconcile';
+    const toolCallId = 'call-reconcile';
+    const state = { ...createState(), runCursors: new Map([[runId, '19']]) };
+    const { hooks } = createHooks();
+    hooks.getFollowedRunId = () => following;
+    vi.mocked(client.request)
+      .mockResolvedValueOnce({
+        requestId: 'query',
+        ok: true,
+        result: { runId, tools: [{ call: { id: toolCallId }, status: 'outcome_unknown' }] },
+      })
+      .mockResolvedValueOnce({ requestId: 'decision', ok: true, result: { toolCallId, cursor: '42' } });
+
+    await expect(
+      handleSlashCommand(
+        `/reconcile ${runId} --tool-call ${toolCallId} --abandon-unknown --reason "Checked the result"`,
+        state,
+        hooks,
+      ),
+    ).resolves.toBe('continue');
+    if (following) expect(hooks.followRun).not.toHaveBeenCalled();
+    else expect(hooks.followRun).toHaveBeenCalledExactlyOnceWith(runId, '19');
+  },
+);
+
+it.each(['later', 'abandon', 'applied', 'retry'] as const)(
+  'routes /resume at an unknown tool outcome to guided reconciliation (%s)',
+  async (choice) => {
+    const runId = 'run-reconcile';
+    const toolCallId = 'call-reconcile';
+    const state = { ...createState(), lastRunId: runId };
+    const { hooks } = createHooks();
+    hooks.promptChoice = vi.fn().mockResolvedValue(choice);
+    const query = {
+      requestId: 'query',
+      ok: true as const,
+      result: {
+        runId,
+        status: 'paused',
+        pauseReason: 'tool_outcome_unknown',
+        tools: [
+          {
+            call: { id: toolCallId, toolName: 'write_file' },
+            status: 'outcome_unknown',
+            ...(choice !== 'later' && {
+              reconciliationPreview: {
+                target: 'notes.txt',
+                handle: 'original-process',
+                stdout: 'First line',
+              },
+            }),
+          },
+        ],
+      },
+    };
+    const request = vi.mocked(client.request);
+    request.mockResolvedValueOnce(query).mockResolvedValueOnce(query);
+    if (choice !== 'later')
+      request.mockResolvedValueOnce({
+        requestId: 'decision',
+        ok: true,
+        result: { toolCallId, cursor: '42' },
+      });
+
+    await expect(handleSlashCommand('/resume', state, hooks)).resolves.toBe('continue');
+    expect(hooks.promptChoice).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        title: expect.stringContaining('write_file'),
+        details:
+          choice === 'later'
+            ? ['未保留可核对的句柄或输出']
+            : ['目标 · notes.txt', '句柄 · original-process', '标准输出 · First line'],
+        options: expect.arrayContaining([expect.objectContaining({ id: 'later' })]),
+      }),
+    );
+    const commands = request.mock.calls.map(([, command]) => command);
+    expect(commands).not.toContainEqual(expect.objectContaining({ type: 'run.resume' }));
+    if (choice !== 'later') {
+      expect(commands.at(-1)).toMatchObject({
+        type: 'tool.reconcile',
+        toolCallId,
+        decision:
+          choice === 'retry'
+            ? { kind: 'not_applied' }
+            : {
+                kind: 'abandon_unknown',
+                reason: expect.stringContaining(
+                  choice === 'applied' ? 'confirmed that the operation took effect' : 'could not verify',
+                ),
+              },
+      });
+      expect(hooks.followRun).toHaveBeenCalledExactlyOnceWith(runId, '0');
+    } else expect(commands).toHaveLength(2);
+  },
+);
+
+it('loads and selects the eleventh session without dropping the first page', async () => {
+  const state = { ...createState(), workspaceId: 'workspace-1' };
+  const { hooks } = createHooks();
+  const sessions = Array.from({ length: 11 }, (_, i) => ({ id: `session-${i + 1}` }));
+  hooks.pickSession = vi.fn().mockResolvedValueOnce(MORE_RESUME_SESSIONS).mockResolvedValueOnce('session-11');
+  const request = vi.mocked(client.request);
+  request
+    .mockResolvedValueOnce({ requestId: 'latest', ok: true, result: sessions.slice(0, 10) })
+    .mockResolvedValueOnce({ requestId: 'older', ok: true, result: sessions.slice(10) })
+    .mockResolvedValueOnce({ requestId: 'open', ok: true, result: { id: 'session-11' } });
+
+  await expect(handleSlashCommand('/resume', state, hooks)).resolves.toBe('continue');
+  expect(request.mock.calls.map(([, command]) => command)).toEqual([
+    { type: 'session.list', workspaceId: 'workspace-1', limit: 10 },
+    { type: 'session.list', workspaceId: 'workspace-1', limit: 10, offset: 10 },
+    { type: 'session.query', sessionId: 'session-11' },
+  ]);
+  expect(hooks.pickSession).toHaveBeenNthCalledWith(2, sessions, {
+    canLoadMore: false,
+    focusedId: 'session-11',
+  });
+  expect(state.sessionId).toBe('session-11');
+});
 
 it('runs /update immediately and rejects update subcommands', async () => {
   const state = createState();
@@ -461,7 +590,7 @@ describe('/shutdown', () => {
     try {
       expect(await handleSlashCommand('/shutdown', state, hooks)).toBe('continue');
       expect(request.mock.calls.map(([, command]) => command)).toEqual([
-        { type: 'host.shutdown' },
+        { type: 'host.shutdown', expectedEpoch: 1 },
         { type: 'host.status' },
         { type: 'host.status' },
       ]);
@@ -611,6 +740,7 @@ describe('/resume slash command', () => {
         ok: false,
         error: new CliError('NOT_FOUND'),
       })
+      .mockResolvedValueOnce({ requestId: 'run', ok: true, result: { runId: uuid, status: 'failed' } })
       .mockResolvedValueOnce({ requestId: 'resume', ok: true, result: { runId: 'continuation' } });
     const state = createState();
     state.runCursors.set('continuation', '12');
@@ -621,6 +751,7 @@ describe('/resume slash command', () => {
     expect(hooks.followRun).toHaveBeenCalledExactlyOnceWith('continuation', '12');
     expect(request.mock.calls.map(([, command]) => command)).toEqual([
       { type: 'session.query', sessionId: uuid },
+      { type: 'run.query', runId: uuid },
       { type: 'run.resume', runId: uuid },
     ]);
   });
@@ -651,6 +782,8 @@ describe('/resume slash command', () => {
     const requestMock = vi.mocked(client.request);
     requestMock.mockImplementation(async (_root, command) => {
       const cmd = command as { type: string; runId: string };
+      if (cmd.type === 'run.query')
+        return { requestId: 'query', ok: true, result: { runId: cmd.runId, status: 'failed' } };
       expect(cmd.type).toBe('run.resume');
       sentRunIds.push(cmd.runId);
       if (resumed.has(cmd.runId)) {

@@ -228,6 +228,37 @@ it('retries terminal writes when storage is temporarily busy during driver failu
   }
 });
 
+it('re-drives a Run from persistent state when storage briefly rejects the driver', async () => {
+  const f = await fixture();
+  try {
+    const run = await f.seed();
+    loop.drive.mockRejectedValueOnce(new RuntimeError('STORAGE_BUSY', 'injected queue pressure'));
+    await f.host.recover();
+    await vi.waitFor(() => expect(loop.drive).toHaveBeenCalledTimes(2));
+    expect(loop.drive.mock.calls.every(([runId]) => runId === run.runId)).toBe(true);
+    expect(f.host.status.driverFailures).toEqual([]);
+    expect((await f.store.stateReader.run(run.runId)).status).toBe('created');
+  } finally {
+    await f.close();
+  }
+});
+
+it('stops re-driving persistent storage contention and records the failure', async () => {
+  const f = await fixture();
+  try {
+    const run = await f.seed();
+    loop.drive.mockRejectedValue(new RuntimeError('STORAGE_BUSY', 'injected queue pressure'));
+    await f.host.recover();
+    await vi.waitFor(async () => expect((await f.store.stateReader.run(run.runId)).status).toBe('failed'));
+    expect(loop.drive).toHaveBeenCalledTimes(5);
+    expect(f.host.status.driverFailures).toEqual([
+      expect.objectContaining({ runId: run.runId, code: 'STORAGE_BUSY' }),
+    ]);
+  } finally {
+    await f.close();
+  }
+});
+
 it('preserves a paused Run deadline after a rejected cancellation and clears it after acceptance', async () => {
   const f = await fixture();
   const completion = gate();

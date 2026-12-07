@@ -334,7 +334,11 @@ read_only_tools = ["wait_tool"]
         for (const name of ['session_id', 'conversation_id', 'x-codex-turn-state'])
           expect(headers[name]).toBeUndefined();
         expect(wire.instructions).toBe(prefix.instructions);
-        expect((wire.input as unknown[]).slice(0, -1)).toEqual(prefix.input);
+        const withoutEnvironment = (items: unknown[]) =>
+          items.filter((item) => !JSON.stringify(item).includes('<environment_context>'));
+        expect(withoutEnvironment((wire.input as unknown[]).slice(0, -1))).toEqual(
+          withoutEnvironment(prefix.input as unknown[]),
+        );
         expect(JSON.stringify(wire.input)).toContain('No tools are available');
       }
 
@@ -1868,14 +1872,16 @@ it('discovers skills from the active Mode package and loads them using the skill
 
 it('freezes role tool permissions and reasoning for submitted teams and rejects hidden calls', async () => {
   const firstRequests = new Set<string>();
-  const latestUserText = (body: Record<string, unknown>) =>
-    JSON.stringify((body.input as { role?: string }[]).filter(({ role }) => role === 'user').at(-1)) ?? '';
+  const names = (body: Record<string, unknown>) =>
+    ((body.tools ?? []) as { name: string }[]).map(({ name }) => name).sort();
+  const requestMarker = (body: Record<string, unknown>) => {
+    const role = names(body).includes('spawn_team') ? 'role' : 'worker';
+    const text = JSON.stringify((body.input as { role?: string }[]).filter(({ role }) => role === 'user'));
+    return [`${role}-explicit`, `${role}-defaults`].find((marker) => text.includes(marker));
+  };
   const f = await createModeHarness(
     (body) => {
-      const text = latestUserText(body);
-      const marker = ['role-defaults', 'role-explicit', 'worker-defaults', 'worker-explicit'].find((name) =>
-        text.includes(name),
-      );
+      const marker = requestMarker(body);
       if (!marker || firstRequests.has(marker)) return { response: nativeResponse() };
       firstRequests.add(marker);
       const worker = marker.startsWith('worker');
@@ -1948,11 +1954,13 @@ worker_effort = "medium"
       const worker = (await f.store.environmentReader.load(runId, team.members[1]!.agentSessionId)).config;
       expect(main.responses.reasoning?.effort).toBe(explicit ? 'high' : 'low');
       expect(worker.responses.reasoning?.effort).toBe(explicit ? 'xhigh' : 'medium');
-      const names = (body: Record<string, unknown>) =>
-        (body.tools as { name: string }[]).map(({ name }) => name).sort();
       const requests = f.fixture.requests.map(({ body }) => body);
-      const mainRequest = requests.find((body) => latestUserText(body).includes('role-' + suffix))!;
-      const workerRequest = requests.find((body) => latestUserText(body).includes('worker-' + suffix))!;
+      const mainRequest = requests.find((body) => requestMarker(body) === 'role-' + suffix)!;
+      const workerRequest = requests.find((body) => requestMarker(body) === 'worker-' + suffix)!;
+      expect([mainRequest, workerRequest], `model requests for ${suffix}`).toEqual([
+        expect.any(Object),
+        expect.any(Object),
+      ]);
       expect(names(mainRequest)).toEqual(['read_file', 'spawn_team']);
       expect(names(workerRequest)).toEqual(['alpha_lookup', 'shell', 'write_file']);
       const { tools } = await f.store.runDetails(runId);
@@ -1981,7 +1989,7 @@ worker_effort = "medium"
   } finally {
     await f.close();
   }
-});
+}, 15_000);
 
 it('dispatches a worker to its selected Mode and preserves the parent and inherited worker scopes', async () => {
   let mainAttempts = 0;

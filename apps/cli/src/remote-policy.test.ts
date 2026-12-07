@@ -7,6 +7,7 @@ import { decodeCommand, decodeGatewayCommand } from '@saturn-universe/protocol';
 import { listenGateway } from './gateway.js';
 import { AccessStore } from './access-store.js';
 import { decodeRemoteCommand, isLoopback, remoteOrigin } from './remote-policy.js';
+import { withLoopbackFixturePort } from '../test-fixtures/loopback-port.js';
 
 const envelope = (command: object, extra = {}) =>
   JSON.stringify({ protocolVersion: 1, commandId: 'cmd', requestId: 'req', command, ...extra });
@@ -180,7 +181,6 @@ it('expires and consumes invitations, and revokes one device independently', asy
 it('rejects cleartext public binds, unauthenticated reads and oversized bodies before IPC', async () => {
   const store = new AccessStore(':memory:');
   const opts = {
-    port: 0,
     host: {
       exchange: async () => {
         throw new Error('Unexpected IPC');
@@ -189,7 +189,7 @@ it('rejects cleartext public binds, unauthenticated reads and oversized bodies b
     credentials: store,
     workspaceName: 'test',
   };
-  const server = await listenGateway(opts);
+  const server = await withLoopbackFixturePort((port) => listenGateway({ ...opts, port }));
   try {
     await expect(listenGateway({ ...opts, hostname: '0.0.0.0' })).rejects.toMatchObject({
       code: 'TLS_REQUIRED',
@@ -215,16 +215,18 @@ it('rejects cleartext public binds, unauthenticated reads and oversized bodies b
 
 it('limits authenticated peers independently behind one reverse proxy', async () => {
   const credentials = new AccessStore(':memory:');
-  const server = await listenGateway({
-    credentials,
-    port: 0,
-    workspaceName: 'dev',
-    host: {
-      async exchange() {
-        throw new Error('Unexpected IPC');
+  const server = await withLoopbackFixturePort((port) =>
+    listenGateway({
+      credentials,
+      port,
+      workspaceName: 'dev',
+      host: {
+        async exchange() {
+          throw new Error('Unexpected IPC');
+        },
       },
-    },
-  });
+    }),
+  );
   const ping = async (token: string) => {
     const response = await fetch(
       'http://127.0.0.1:' + (server.address() as import('node:net').AddressInfo).port + '/unknown',

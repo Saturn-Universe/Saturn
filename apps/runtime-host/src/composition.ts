@@ -75,10 +75,10 @@ import { freezeContextExtensions } from './context-extensions.js';
 import { createLiveText, runProgress, runTimeline } from './progress.js';
 import { createSkillRegistryService } from './skills-runtime.js';
 import { interactiveToolPolicies, isInteractiveToolPolicy } from './cordis/tools/tools-core-plugin.js';
-import { createPluginToolExecutionReader, createToolResultReader } from './tool-result.js';
+import { createPluginToolExecutionReader, createToolResultReader, runQueryTools } from './tool-result.js';
 import { createRunCheckpoint } from './run-checkpoint.js';
 import { resolvePluginSessionPaths } from './session-paths.js';
-import { defineSandboxJob } from './sandbox-job.js';
+import { createSandboxJobDeliveries, defineSandboxJob } from './sandbox-job.js';
 import { answerSideQuestion } from './side-question.js';
 import { startHostContext } from './cordis/host-context.js';
 import { loadModePlugins } from './cordis/plugin-loader.js';
@@ -132,6 +132,17 @@ export async function composeRuntime(
       logger.error(
         { code: 'PROCESS_RECORD_INVALID', processId },
         'Skipped an invalid process journal; the reservation will not be restarted',
+      ),
+    onSupervisorError: (processId, scope, executionKey, error) =>
+      logger.error(
+        {
+          code: 'PROCESS_SUPERVISOR_ERROR',
+          processId,
+          runId: scope.runId,
+          executionKey,
+          supervisorError: { ...error },
+        },
+        'Process supervisor reported a failure',
       ),
   });
   // Container ownership labels belong to the workspace. A later Mode mount must
@@ -301,7 +312,35 @@ async function assembleRuntime(
         subpaths: readonly string[],
       ) => Promise<import('./sandbox-manager.js').SandboxMainSyncResult>)
     | undefined;
-  const jobExports = new Map<RunId, Map<string, () => Promise<void>>>();
+  const jobDeliveries = createSandboxJobDeliveries(root);
+  async function pendingJobOutputs(runId: RunId) {
+    try {
+      return await jobDeliveries.pending(runId);
+    } catch (error) {
+      reportDiagnostic(logger, error, randomUUID(), 'JOB_EXPORT_FAILED', { runId });
+      throw new RuntimeError('JOB_EXPORT_FAILED', 'Could not read pending sandbox job outputs');
+    }
+  }
+  async function collectJobOutputs(runId: RunId) {
+    const pending = await pendingJobOutputs(runId);
+    if (!pending.length) return;
+    const { route } = await environment.load(runId);
+    const failed: string[] = [];
+    for (const handle of pending) {
+      try {
+        await jobDeliveries.collect({ ...route, signal: AbortSignal.timeout(300_000) }, handle);
+      } catch (error) {
+        reportDiagnostic(logger, error, randomUUID(), 'JOB_EXPORT_FAILED', { runId, handle });
+        failed.push(handle);
+      }
+    }
+    if (failed.length)
+      return {
+        code: 'JOB_EXPORT_FAILED',
+        message: 'Could not deliver declared sandbox job outputs for ' + failed.join(', '),
+        retryable: false,
+      };
+  }
   const workerLifecycleListeners = new Set<
     (event: import('@saturn-universe/plugin-sdk').WorkerLifecycleEvent) => void | Promise<void>
   >();
@@ -376,14 +415,7 @@ async function assembleRuntime(
                 root,
                 processes: shared.processManager,
                 artifacts: store.artifactStore,
-                onStart(runId, handle, collect) {
-                  const pending = jobExports.get(runId) ?? new Map();
-                  pending.set(handle, collect);
-                  jobExports.set(runId, pending);
-                },
-                onPublished(runId, handle) {
-                  jobExports.get(runId)?.delete(handle);
-                },
+                deliveries: jobDeliveries,
                 sandbox(context) {
                   if (!saturnSandbox)
                     throw new RuntimeError('SANDBOX_UNAVAILABLE', 'Sandbox service is unavailable');
@@ -620,9 +652,9 @@ async function assembleRuntime(
     instanceId: randomUUID(),
     epoch: store.epoch,
   });
-  async function verifyConfigVersions(config: RunConfig) {
+  async function verifyConfigVersions(config: RunConfig, deferToolAvailability = false) {
     if (config.providerBinding || config.pluginBindings?.modelProvider) resolveFrozenModel(config);
-    await registry.verifyBound(config);
+    await registry.verifyBound(config, { deferToolAvailability });
     const verifyExtensions = ({ contextProviders, hooks }: RunPluginContributionBindings) => {
       for (const { id, version, scopeKey } of contextProviders)
         saturnContext.resolveProvider(id, version, scopeKey);
@@ -631,11 +663,10 @@ async function assembleRuntime(
     if (config.pluginBindings) verifyExtensions(config.pluginBindings);
     const { toolSnapshot: _snapshot, ...base } = config;
     for (const { bindings, toolSnapshot } of config.pluginBindings?.derived ?? []) {
-      await registry.verifyBound({
-        ...base,
-        pluginBindings: bindings,
-        ...(toolSnapshot ? { toolSnapshot } : {}),
-      });
+      await registry.verifyBound(
+        { ...base, pluginBindings: bindings, ...(toolSnapshot ? { toolSnapshot } : {}) },
+        { deferToolAvailability },
+      );
       verifyExtensions(bindings);
     }
   }
@@ -650,11 +681,28 @@ async function assembleRuntime(
         'PLUGIN_VERSION_UNAVAILABLE',
         'Remote access to the configured Mode is disabled',
       );
-    await verifyConfigVersions(config);
     const [owned, turns] = await Promise.all([
       store.stateReader.ownedAgentSessions(runId),
       store.stateReader.turns(runId),
     ]);
+    async function verifyPendingTools(agentSessionId: AgentSessionId, runtime: WorkerModeRuntime) {
+      for (const turn of turns) {
+        if (turn.agentSessionId !== agentSessionId) continue;
+        for (const call of await store.toolReader.pending(turn.id)) {
+          if (
+            call.definition &&
+            (call.approval?.status === 'pending' ||
+              call.approval?.status === 'approved' ||
+              (call.status === 'outcome_unknown' &&
+                call.definition.effects !== 'read' &&
+                call.definition.supportsReconcile))
+          )
+            await runtime.verifyTool(call.definition);
+        }
+      }
+    }
+    await verifyPendingTools(route.agentSessionId, worker);
+    await verifyConfigVersions(config, true);
     const others = new Set([
       ...owned.map(({ id }) => id),
       ...turns.map(({ agentSessionId }) => agentSessionId),
@@ -672,19 +720,9 @@ async function assembleRuntime(
         continue;
       if (remoteRun && !resolveModeSelector(config.modeRef, availableModes)?.remoteWrite)
         throw new RuntimeError('PLUGIN_VERSION_UNAVAILABLE', 'Remote access to the worker Mode is disabled');
-      await (await workerRuntime(runId, agentSessionId, config.modeRef)).verify(config);
-    }
-    for (const turn of turns) {
-      for (const call of await store.toolReader.pending(turn.id)) {
-        if (
-          call.definition &&
-          (call.approval?.status === 'pending' ||
-            call.approval?.status === 'approved' ||
-            call.status === 'running' ||
-            call.status === 'outcome_unknown')
-        )
-          await (await workerRuntime(runId, call.agentSessionId)).verifyTool(call.definition);
-      }
+      const runtime = await workerRuntime(runId, agentSessionId, config.modeRef);
+      await verifyPendingTools(agentSessionId, runtime);
+      await runtime.verify(config);
     }
   }
   async function allowsRemoteInput(runId: RunId, agentSessionId?: AgentSessionId) {
@@ -732,7 +770,7 @@ async function assembleRuntime(
   const worker: WorkerModeRuntime = {
     agent,
     executor,
-    verify: verifyConfigVersions,
+    verify: (config) => verifyConfigVersions(config, true),
     verifyTool: (definition) => registry.resolveFrozen(definition),
     async freeze(parent, team, agentSessionId, member, depth, runConfig) {
       const modeChanged = parent.modeRef !== activeMode.ref;
@@ -1036,6 +1074,7 @@ async function assembleRuntime(
     surface: store.surfaceReader,
     freezeWorkerConfig: freezeWorker,
     verifyPluginVersions: verifyRunVersions,
+    beforeComplete: collectJobOutputs,
     completionPolicy: createContinuationCompletionPolicy({ semanticJudge }),
     completionGuard(config, agentSessionId) {
       const guard = hookRegistry.forBindings(config.pluginBindings?.hooks ?? [], {
@@ -1107,21 +1146,7 @@ async function assembleRuntime(
           'Managed process cleanup requires inspection',
         );
     }
-    const pending = jobExports.get(runId as RunId);
-    jobExports.delete(runId as RunId);
-    let sandboxStatus = terminalStatus;
-    if (pending && terminalStatus === 'completed') {
-      for (const [handle, collect] of pending) {
-        try {
-          await collect();
-        } catch (error) {
-          // Preserve the work directory under on_success retention for diagnosis/recovery.
-          sandboxStatus = 'failed';
-          reportDiagnostic(logger, error, randomUUID(), 'JOB_EXPORT_FAILED', { runId, handle });
-        }
-      }
-    }
-    await saturnSandbox?.teardownRun(runId as RunId, sandboxStatus);
+    await saturnSandbox?.teardownRun(runId as RunId, terminalStatus);
   }
   async function failDrivenRun(
     runId: RunId,
@@ -1251,6 +1276,47 @@ async function assembleRuntime(
     tasks.add(tracked);
     return tracked;
   }
+  async function driveScheduledRun(runId: RunId, prepare: PrepareRun): Promise<void> {
+    let busy: RuntimeError | undefined;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        if (busy) {
+          if (closing || stop.signal.aborted) break;
+          const state = await store.stateReader.run(runId);
+          if (isTerminalRunStatus(state.status)) return;
+          if (state.status !== 'created' && state.status !== 'cancelling') {
+            // Team failure handling may already have interrupted active workers.
+            if (((await store.stateReader.team?.(runId))?.members.length ?? 0) > 1) break;
+            const inFlight = await Promise.all(
+              state.activeTurnIds.map(async (turnId) => {
+                const [models, tools] = await Promise.all([
+                  store.stateReader.modelAttempts(turnId),
+                  store.stateReader.pendingTools(turnId),
+                ]);
+                return (
+                  models.some(({ status }) => status === 'requested') ||
+                  tools.some(
+                    ({ status, definition }) =>
+                      (status === 'running' || status === 'outcome_unknown') &&
+                      definition?.effects !== 'read',
+                  )
+                );
+              }),
+            );
+            if (inFlight.some(Boolean)) break;
+          }
+        }
+        await loop.drive(runId, stop.signal, prepare);
+        return;
+      } catch (error) {
+        // STORAGE_BUSY means the store rejected work before admitting it to the queue.
+        if (!(error instanceof RuntimeError) || error.code !== 'STORAGE_BUSY' || attempt >= 4) throw error;
+        busy = error;
+        await delay(25 * 2 ** attempt);
+      }
+    }
+    throw busy;
+  }
   function schedule(runId: RunId, prepare?: PrepareRun): Promise<void> | undefined {
     if (closing) return;
     const current = scheduled.get(runId);
@@ -1266,17 +1332,19 @@ async function assembleRuntime(
     const prepareRun = async (signal: AbortSignal) => {
       if (saturnSandbox) {
         const mainEnv = await environment.load(runId);
+        const preserveJobOutputs = (await pendingJobOutputs(runId)).length > 0;
         await saturnSandbox.ensureMainSandbox(
           runId,
           mainEnv.route.agentSessionId,
           mainEnv.route.sessionId,
           signal,
+          { preserveJobOutputs },
         );
       }
       await prepare?.(signal);
     };
     let canRerun = false;
-    const drive = loop.drive(runId, stop.signal, prepareRun).then(async () => {
+    const drive = driveScheduledRun(runId, prepareRun).then(async () => {
       const state = await store.stateReader.run(runId);
       if (isTerminalRunStatus(state.status)) await cleanupRunProcesses(runId, state.status);
       clearTimeout(deadlines.get(runId));
@@ -1485,6 +1553,12 @@ async function assembleRuntime(
       };
     },
     recoverRun,
+    get hasActiveWork() {
+      return tasks.size > 0;
+    },
+    stopAdmission() {
+      closing = true;
+    },
     stopRuns,
     wakeTeam: loop.wakeTeam,
     spawnWorkerChildren: loop.spawnWorkerChildren,
@@ -2339,8 +2413,12 @@ async function assembleRuntime(
         return saturnModel.modelDisplay(config.model, config.responses.reasoning?.effort);
       }
       case 'run.query': {
-        const details = (await store.runDetails(command.runId)) satisfies RunQueryResult;
-        return details as unknown as JsonValue;
+        const details = await store.runDetails(command.runId);
+        const result = {
+          ...details,
+          tools: runQueryTools(details.tools, shared.secrets),
+        } satisfies RunQueryResult;
+        return result as unknown as JsonValue;
       }
       case 'team.query':
       case 'team.inbox': {

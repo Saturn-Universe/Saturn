@@ -434,7 +434,7 @@ type WireTools = {
     properties?: {
       args?: { maxItems: number };
       wait_ms?: { maximum: number };
-      yield_ms?: { maximum: number };
+      yield_ms?: { type: string; minimum: number; maximum?: number };
       literal?: { type: string };
       concurrency?: { maximum?: number };
       members?: {
@@ -768,9 +768,9 @@ it.each(['single', 'team', 'planner', 'mcp'] as const)(
             .members!.items!.properties!.task!;
           expect(wait.maximum).toBe(30000);
           expect(task.maxLength).toBe(8000);
-          expect(
-            currentTools.find(({ name }) => name === 'shell')?.parameters?.properties?.yield_ms?.maximum,
-          ).toBe(30000);
+          expect(currentTools.find(({ name }) => name === 'shell')?.parameters?.properties?.yield_ms).toEqual(
+            { type: 'integer', minimum: 0 },
+          );
           expect(currentTools.find(({ name }) => name === 'grep')?.parameters?.properties?.literal).toEqual({
             type: 'boolean',
           });

@@ -3,6 +3,7 @@ import {
   compactMcpToolSetPrefix,
   compactToolSetVersion,
   configForDerivedAgent,
+  hasStableCompactTools,
   isAsyncCoordinatorConfig,
   isCompactToolSet,
   legacyCompactToolSetVersion,
@@ -104,6 +105,7 @@ export type McpServer = NonNullable<ToolConfiguration['mcpServers']>[string];
 
 interface WorkspaceDefinitions {
   workspace: ToolDefinition[];
+  reconcilableWrite?: ToolDefinition;
   legacyProcesses: ToolDefinition[];
   phaseOne: ToolDefinition[];
   phaseOneTeamRead: ToolDefinition;
@@ -744,9 +746,23 @@ function createToolsService(
         }),
       ),
     );
-    const rawDefinitions = runConfig.team
-      ? snapshot.definitions.map((definition) => teamVariant(definition, runConfig.toolSetVersion))
-      : snapshot.definitions;
+    const { reconcilableWrite } = workspaceDefinitions;
+    const upgradeWrite =
+      admission &&
+      hasStableCompactTools(runConfig.toolSetVersion) &&
+      reconcilableWrite &&
+      registry.isActive(reconcilableWrite.name, reconcilableWrite.version);
+    const rawDefinitions = snapshot.definitions.map((definition) => {
+      // Pin the new process-write capability for new Runs without changing existing tool sets.
+      const selected =
+        upgradeWrite &&
+        definition.name === reconcilableWrite.name &&
+        definition.source.kind === 'builtin' &&
+        definition.version === '1'
+          ? reconcilableWrite
+          : definition;
+      return runConfig.team ? teamVariant(selected, runConfig.toolSetVersion) : selected;
+    });
     const allowMemberControl = target.role === 'main' && isAsyncCoordinatorConfig(runConfig);
     const definitions = rawDefinitions.filter(
       ({ name }) =>
