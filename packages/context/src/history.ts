@@ -91,7 +91,22 @@ export function createHistoryBuilder(d: {
           'MODEL_IN_FLIGHT',
           'cannot assemble another request while a model is in flight',
         );
-      const active = surface.items.filter((item) => item.active).map(withSpeaker);
+      const allActive = surface.items.filter((item) => item.active).map(withSpeaker);
+      const supersedingEvents = new Set(surface.items.map((item) => item.supersededBy).filter(Boolean));
+      const checkpointId = input.selection.checkpointInputId;
+      const original = checkpointId && surface.items.find((item) => item.message.id === checkpointId);
+      // The checkpoint supplies the interrupted task. Retain earlier conversation and any
+      // committed summary without replaying that task's settled calls on the new turn.
+      const active = checkpointId
+        ? allActive.filter(
+            (item) =>
+              item.message.turnId === input.selection.requiredTurnId ||
+              supersedingEvents.has(item.sourceEventId) ||
+              (original &&
+                item.orderSeq < original.orderSeq &&
+                item.message.turnId !== original.message.turnId),
+          )
+        : allActive;
       const turns = [...new Set(active.map((item) => item.message.turnId))];
       if (!turns.includes(input.selection.requiredTurnId))
         throw new RuntimeError('INVALID_HISTORY', 'required Turn missing');
@@ -103,7 +118,6 @@ export function createHistoryBuilder(d: {
       );
       const chain = currentBlocks.length > 0;
       const required = new Set<TurnId>([input.selection.requiredTurnId]);
-      const supersedingEvents = new Set(surface.items.map((item) => item.supersededBy).filter(Boolean));
       const summaries = active.filter((item) => supersedingEvents.has(item.sourceEventId));
       if (chain) {
         const selectedIds = new Set(currentBlocks[0]!.selectedMessageIds);
@@ -167,10 +181,14 @@ export function createHistoryBuilder(d: {
         !recordedPlan || recordedPlan.projectedToolHistory
           ? projectRemovedToolHistory(input, active)
           : undefined;
+      const durablePruning: ToolPruning = {
+        text: new Set(surface.prunedToolCallIds),
+        images: new Set(surface.prunedToolImageCallIds),
+      };
       while (true) {
         const items = active.filter((item) => selected.has(item.message.turnId));
-        const omitted = active.filter((item) => !selected.has(item.message.turnId));
         const itemIds = new Set(items.map(({ message }) => message.id));
+        const omitted = allActive.filter((item) => !itemIds.has(item.message.id));
         const blocks = surface.continuations.filter(
           (block) => block.active && itemIds.has(block.assistantMessageId),
         );
@@ -191,19 +209,31 @@ export function createHistoryBuilder(d: {
             : noToolCalls;
         const prunedOutcomes = new Map<ToolResult, ToolOutcome>();
         let anyPruned = false;
-        if (prunableCallIds.size || prunableImageCallIds.size || prunedText.size) {
+        if (
+          durablePruning.text.size ||
+          durablePruning.images.size ||
+          prunableCallIds.size ||
+          prunableImageCallIds.size ||
+          prunedText.size
+        ) {
           for (const item of items) {
             if (item.message.role !== 'tool') continue;
             const { toolCallId } = item.message.result;
             if (
               !prunedImages.has(toolCallId) &&
-              prunableImageCallIds.has(toolCallId) &&
+              input.capabilities.images &&
+              (durablePruning.images.has(toolCallId) || prunableImageCallIds.has(toolCallId)) &&
               resultImages(item.message.result).length
             ) {
               prunedImages.add(toolCallId);
               anyPruned ||= previousInputIds.has(item.message.id);
             }
-            if (!prunableCallIds.has(toolCallId) && !prunedText.has(toolCallId)) continue;
+            if (
+              !durablePruning.text.has(toolCallId) &&
+              !prunableCallIds.has(toolCallId) &&
+              !prunedText.has(toolCallId)
+            )
+              continue;
             const base = await basePresent(item.message.result);
             const pruned = pruneToolOutcome(base);
             if (pruned.prunedChars > 0) {

@@ -29,7 +29,7 @@ import type {
 } from '@saturn-universe/core';
 import type { LiveAgentUpdate } from '@saturn-universe/runtime';
 import type { SqliteStore } from '@saturn-universe/storage';
-import { maxFrameBytes } from '@saturn-universe/protocol';
+import { encodeRunProgressLiveAgent, maxFrameBytes } from '@saturn-universe/protocol';
 
 export function createLiveText() {
   type AgentSnapshot = Omit<LiveAgentTelemetry, 'memberId'>;
@@ -260,7 +260,9 @@ export async function runProgress(
     cursor,
     through,
     pendingApprovals,
-    liveAgents: Object.fromEntries(liveAgents),
+    liveAgents: Object.fromEntries(
+      Array.from(liveAgents, ([memberId, agent]) => [memberId, encodeRunProgressLiveAgent(agent)]),
+    ),
     ...(Object.keys(telemetryByMember).length ? { telemetry: telemetryByMember } : {}),
     hasMore: BigInt(cursor) < BigInt(through),
     events: rows,

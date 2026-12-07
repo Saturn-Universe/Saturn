@@ -13,6 +13,19 @@ export const DEFAULT_COMPACTION_HEADROOM_RATIO = 0.22;
 export const DEFAULT_SUMMARY_PREFLIGHT_WINDOW_RATIO = 0.75;
 export const DEFAULT_SUMMARY_MAX_HALVINGS = 3;
 
+export const compactionFailureReasons = [
+  'gateway_generate_unavailable',
+  'preflight_window_insufficient',
+  'incomplete_summary',
+  'empty_summary',
+  'summary_not_shorter',
+  'summary_timeout',
+  'summary_cancelled',
+  'summary_context_overflow',
+  'summary_call_failed',
+] as const;
+export type CompactionFailureReason = (typeof compactionFailureReasons)[number];
+
 export interface ContextPressureOptions {
   readonly thresholdRatio?: number;
   readonly maxHeadroomTokens?: number;
@@ -44,18 +57,32 @@ export interface CompactionPrefixSelection {
   readonly splitsLastTurn: boolean;
 }
 
+export function contextCompactionThreshold(
+  contextWindow: number,
+  inputBudget: number,
+  options?: ContextPressureOptions,
+): number {
+  const ratio = options?.thresholdRatio ?? DEFAULT_COMPACTION_THRESHOLD_RATIO;
+  const maxHeadroom = options?.maxHeadroomTokens ?? DEFAULT_COMPACTION_MAX_HEADROOM_TOKENS;
+  const headroomRatio = options?.headroomRatio ?? DEFAULT_COMPACTION_HEADROOM_RATIO;
+  const minHeadroom = Math.min(maxHeadroom, Math.floor(inputBudget * headroomRatio));
+  return Math.min(Math.floor(contextWindow * ratio), inputBudget - minHeadroom);
+}
+
 export function shouldTriggerCompaction(
   usedTokens: number,
   contextWindow: number,
   options?: ContextPressureOptions,
+  inputBudget = contextWindow,
 ): boolean {
-  if (!Number.isFinite(usedTokens) || !Number.isFinite(contextWindow) || contextWindow <= 0) return false;
-  const ratio = options?.thresholdRatio ?? DEFAULT_COMPACTION_THRESHOLD_RATIO;
-  const maxHeadroom = options?.maxHeadroomTokens ?? DEFAULT_COMPACTION_MAX_HEADROOM_TOKENS;
-  const headroomRatio = options?.headroomRatio ?? DEFAULT_COMPACTION_HEADROOM_RATIO;
-  const minHeadroom = Math.min(maxHeadroom, Math.floor(contextWindow * headroomRatio));
-  const ratioThreshold = Math.floor(contextWindow * ratio);
-  return usedTokens >= ratioThreshold || contextWindow - usedTokens < minHeadroom;
+  return (
+    Number.isFinite(usedTokens) &&
+    Number.isFinite(contextWindow) &&
+    Number.isFinite(inputBudget) &&
+    contextWindow > 0 &&
+    inputBudget > 0 &&
+    usedTokens >= contextCompactionThreshold(contextWindow, inputBudget, options)
+  );
 }
 
 export function estimateTextTokens(chars: number): number {

@@ -624,7 +624,10 @@ export interface SessionUsageBucket extends SessionUsageCounts {
 export interface SessionUsageSummary {
   readonly sessionId: string;
   readonly model?: ModelRef;
-  readonly latest?: SessionUsageCounts & { readonly outputTokensPerSec?: number };
+  readonly latest?: SessionUsageCounts & {
+    readonly outputTokensPerSec?: number;
+    readonly windowInputTokens?: number;
+  };
   readonly main: SessionUsageBucket;
   readonly subagent: SessionUsageBucket;
   readonly total: SessionUsageBucket;
@@ -771,7 +774,11 @@ export type ScopeFor<K> = K extends WorkspaceEventType
     ? SessionScope
     : K extends RunEventType
       ? RunScope
-      : K extends 'agent_session.created' | 'agent_session.archived' | 'surface.compacted'
+      : K extends
+            | 'agent_session.created'
+            | 'agent_session.archived'
+            | 'surface.compacted'
+            | 'surface.tool_results_pruned'
         ? AgentSessionEventScope
         : AgentExecutionScope;
 export type GatewayMember = {
@@ -995,6 +1002,7 @@ export interface EventDataMap {
   };
   'tool.call.settled': { readonly message: ToolMessage };
   'surface.compacted': { readonly compaction: SurfaceCompaction };
+  'surface.tool_results_pruned': SurfaceToolResultPruning;
 }
 export type PauseReason = 'approval' | 'tool_outcome_unknown' | 'recovery_review';
 export interface BudgetUsage {
@@ -1109,6 +1117,7 @@ export interface ToolGroup {
 }
 export interface SessionSurface {
   readonly lastCompactionSeq?: number;
+  readonly lastToolResultPruningSeq?: number;
   readonly agentSessionId: AgentSessionId;
   readonly projectionVersion: number;
   readonly lastStreamSeq: number;
@@ -1118,6 +1127,8 @@ export interface SessionSurface {
   readonly groups: readonly ToolGroup[];
   readonly continuations: readonly ResponsesContinuationBlock[];
   readonly pendingRequestIds: readonly RequestId[];
+  readonly prunedToolCallIds?: readonly ToolCallId[];
+  readonly prunedToolImageCallIds?: readonly ToolCallId[];
 }
 export type SurfaceQuerySnapshot = Pick<
   SessionSurface,
@@ -1147,6 +1158,11 @@ export interface SurfaceCompaction {
   readonly sourceDigest: string;
   readonly summaryModelRef?: string;
   readonly boundary?: 'turn' | 'step_prefix';
+}
+export interface SurfaceToolResultPruning {
+  readonly expectedSurfaceSeq: number;
+  readonly toolCallIds: readonly ToolCallId[];
+  readonly imageCallIds: readonly ToolCallId[];
 }
 export type SurfaceCompactionReceipt = {
   readonly runId: RunId;
@@ -1285,6 +1301,7 @@ export interface HistorySelection {
   readonly relevantTurnIds: readonly TurnId[];
   readonly keepRecentTurns: number | 'budget';
   readonly keepSummaries?: boolean;
+  readonly checkpointInputId?: MessageId;
 }
 export interface HistoryBuildInput {
   readonly surface: SessionSurface;
@@ -1486,6 +1503,7 @@ export interface PersistedModelRequest {
   readonly maxOutputTokens: number;
   readonly budget: {
     readonly estimatedInputTokens: number;
+    readonly windowInputTokens?: number;
     readonly reservedTotalTokens: number;
     readonly accuracy: TokenEstimate['accuracy'];
   };
@@ -1596,6 +1614,7 @@ export interface ModelInvocationOptions {
   readonly deadlineTimeoutMs?: number;
 }
 export const liveAgentPhases = [
+  'compacting',
   'thinking',
   'streaming',
   'tool',
@@ -2034,11 +2053,17 @@ export interface ContextAssembly {
   readonly contextWindow?: number;
   readonly windowInputTokens?: number;
   readonly assemblyHash: string;
+  readonly lastContextReductionSeq?: number;
   readonly warnings: readonly string[];
 }
 export interface ContextComposer {
   assemble(input: ContextRequest): Promise<ContextAssembly>;
   rebuildAfterOverflow(input: ContextRequest, previous: PersistedModelRequest): Promise<ContextAssembly>;
+  toolResultPresentation?(
+    input: ContextRequest,
+    contextWindow: number,
+    canReadRetainedResult: boolean,
+  ): Promise<(result: ToolResult) => ToolOutcome | Promise<ToolOutcome>>;
 }
 
 export interface AgentInput {

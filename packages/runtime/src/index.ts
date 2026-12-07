@@ -23,12 +23,15 @@ export {
 export { recoverRuntime } from './recovery.js';
 export {
   autoCompactSurface,
+  commitAutoCompaction,
   compactSurface,
   generateCompactionSummary,
+  prepareAutoCompaction,
   preparePreflightSummaryPlan,
   resolveAutoCompactionOptions,
   serializeItemsForSummary,
   type AutoCompactionOptions,
+  type AutoCompactionCandidate,
   type AutoCompactionOutcome,
   type PreflightSummaryPlan,
 } from './compaction.js';

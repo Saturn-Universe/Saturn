@@ -12,9 +12,11 @@ import {
 import { ContinuationBudgetError } from './history.js';
 import { extensionProviders } from './extensions.js';
 import { buildCoreSystemPrompt } from './prompts.js';
+import { formatModelToolOutcome, modelToolOutcome } from './tool-output.js';
 import type {
   Hash,
   ContextProvider,
+  ContextRequest,
   PromptComposer,
   TokenBudgetManager,
   ContextComposer,
@@ -29,6 +31,7 @@ import type {
 } from '@saturn-universe/core';
 export { createHistoryBuilder } from './history.js';
 export {
+  contextCompactionThreshold,
   DEFAULT_PRUNER_MAX_TOOL_CHARS,
   DEFAULT_PRUNER_MIN_RECENT_STEPS,
   DEFAULT_PRUNER_TAIL_WINDOW_RATIO,
@@ -300,6 +303,15 @@ export function createContextComposer(
   const staticProviders = d.providers && registerProviders(d.providers);
   const promptComposer = createPromptComposer(d.hash);
   const budgetManager = createTokenBudgetManager();
+  async function toolFormatter(input: ContextRequest): Promise<RuntimeHooks['formatToolResult']> {
+    const format = (await d.hooks?.(input.config, input))?.formatToolResult;
+    if (!format) return undefined;
+    return (result, text) => {
+      const signal = AbortSignal.any([input.signal, AbortSignal.timeout(input.config.limits.modelTimeoutMs)]);
+      const { runId, agentSessionId } = input;
+      return waitForOperation(signal, () => format(result, text, { runId, agentSessionId, signal }));
+    };
+  }
   async function assemble(
     input: import('@saturn-universe/core').ContextRequest,
     overflowRequest?: import('@saturn-universe/core').PersistedModelRequest,
@@ -322,17 +334,7 @@ export function createContextComposer(
           ),
         )
       : (staticProviders ?? (d.listProviders ? await d.listProviders(input) : d.providerRegistry!.list()));
-    const format = (await d.hooks?.(input.config, input))?.formatToolResult;
-    const formatToolResult: RuntimeHooks['formatToolResult'] =
-      format &&
-      ((result, text) => {
-        const signal = AbortSignal.any([
-          input.signal,
-          AbortSignal.timeout(input.config.limits.modelTimeoutMs),
-        ]);
-        const { runId, agentSessionId } = input;
-        return waitForOperation(signal, () => format(result, text, { runId, agentSessionId, signal }));
-      });
+    const formatToolResult = await toolFormatter(input);
     const state = side?.snapshot ?? (await d.reader.read(input.agentSessionId, input.runId));
     if (
       state.surface.agentSessionId !== input.agentSessionId ||
@@ -518,9 +520,10 @@ export function createContextComposer(
                 overflowRequest || input.config.checkpoint
                   ? []
                   : contributions.flatMap((c) => c.relevantTurnIds),
-              keepRecentTurns:
-                overflowRequest || input.config.checkpoint ? 0 : (d.keepRecentTurns ?? 'budget'),
-              ...(input.config.checkpoint ? { keepSummaries: false } : {}),
+              keepRecentTurns: overflowRequest ? 0 : (d.keepRecentTurns ?? 'budget'),
+              ...(input.config.checkpoint
+                ? { checkpointInputId: input.config.checkpoint.originalInputId }
+                : {}),
             },
             ...(frozen ? { frozenRequest: frozen } : {}),
             ...(input.pruneToolResults ? { pruneToolResults: true } : {}),
@@ -569,7 +572,14 @@ export function createContextComposer(
         windowInputTokens,
         warnings,
       };
-      return { ...assembly, assemblyHash: d.hash(assembly) };
+      return {
+        ...assembly,
+        assemblyHash: d.hash(assembly),
+        lastContextReductionSeq: Math.max(
+          surface.lastCompactionSeq ?? 0,
+          surface.lastToolResultPruningSeq ?? 0,
+        ),
+      };
     }
 
     function runTokenError(inputTokens: number, outputTokens = budget.outputTokens) {
@@ -582,6 +592,15 @@ export function createContextComposer(
   }
   return {
     assemble: (input) => assemble(input),
+    async toolResultPresentation(input, contextWindow, canReadRetainedResult) {
+      const preview =
+        canReadRetainedResult || hasStableCompactTools(input.config.toolSetVersion)
+          ? { contextWindow, canReadRetainedResult }
+          : undefined;
+      const format = await toolFormatter(input);
+      if (format) return (result) => formatModelToolOutcome(result, format, preview);
+      return (result) => (preview ? modelToolOutcome(result, preview) : result.outcome);
+    },
     assembleSideContext(input, snapshot, previous) {
       const { surface } = snapshot;
       const incomplete = new Set(

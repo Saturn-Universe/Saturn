@@ -1,5 +1,6 @@
 import {
   BudgetError,
+  contextCompactionThreshold,
   defaultModelTotalTimeoutMs,
   DEFAULT_SUBAGENT_WALL_TIME_MS,
   earlierDeadline,
@@ -13,7 +14,6 @@ import {
   resolveSubagentWallTimeMs,
   rewriteModelRequest,
   RuntimeError,
-  shouldTriggerCompaction,
   slimModelRequest,
   teamChildReport,
   teamReportContext,
@@ -47,6 +47,7 @@ import type {
   ModelAttemptState,
   ModelError,
   ModelGatewayError,
+  PersistedModelRequest,
   ToolCall,
   ToolBatchInput,
   MessageId,
@@ -71,7 +72,9 @@ import {
   resolveAutoCompactionOptions,
   type AutoCompactionOptions,
 } from './compaction.js';
+import { BackgroundCompaction } from './background-compaction.js';
 import { workerStopReason } from './team-loop.js';
+import { persistToolResultPruning } from './tool-result-pruning.js';
 
 type LiveAgentState = Omit<LiveAgentTelemetry, 'memberId' | 'agentSessionId' | 'reasoningSummary'>;
 export type LiveAgentUpdate = {
@@ -94,7 +97,6 @@ export interface AgentLoopDependencies {
   id(): string;
   random?: () => number;
   allowsRemoteInput?: (runId: RunId, agentSessionId: AgentSessionId) => Promise<boolean>;
-  checkpointOnContextPressure?: boolean;
   autoCompaction?: boolean | AutoCompactionOptions;
   liveText?: {
     append(input: AgentInput, delta: Extract<ModelStreamEvent, { type: 'text_delta' }>): void;
@@ -121,6 +123,49 @@ export function modelRetryDelayMs(
   return Math.min(maximum, Math.round(base * (0.85 + 0.3 * sample)));
 }
 
+type ContextBuild =
+  | { assembly: ContextAssembly; error?: undefined }
+  | { assembly?: undefined; error: BudgetError };
+
+function isContextBudgetError(error: unknown): error is BudgetError {
+  return (
+    error instanceof BudgetError &&
+    ['CONTEXT_BUDGET_EXCEEDED', 'CONTINUATION_BUDGET_EXCEEDED'].includes(error.code)
+  );
+}
+
+function changedModelInput(
+  next: Pick<PersistedModelRequest, 'responses'>,
+  previous: PersistedModelRequest,
+): boolean {
+  return (
+    next.responses.fullInputDigest !== previous.responses.fullInputDigest ||
+    next.responses.configurationDigest !== previous.responses.configurationDigest
+  );
+}
+
+function modelAssembly(assembly: ContextAssembly) {
+  return {
+    binding: assembly.binding,
+    messages: assembly.messages,
+    responses: assembly.responses,
+    tools: assembly.tools,
+    maxOutputTokens: assembly.outputReserve,
+    budget: {
+      estimatedInputTokens: assembly.estimate.inputTokens,
+      reservedTotalTokens: assembly.estimate.inputTokens + assembly.outputReserve,
+      accuracy: assembly.estimate.accuracy,
+      ...(assembly.windowInputTokens === undefined ? {} : { windowInputTokens: assembly.windowInputTokens }),
+    },
+    context: {
+      surfaceSeq: assembly.surfaceSeq,
+      selectedMessageIds: assembly.selectedMessageIds,
+      assemblyHash: assembly.assemblyHash,
+      providerVersions: assembly.providerVersions,
+    },
+  };
+}
+
 type SteeringCommand = Extract<HostCommand, { type: 'run.steer' }> & { readonly source?: 'main' };
 interface TurnSteering {
   readonly input: AgentInput;
@@ -131,6 +176,7 @@ interface TurnSteering {
 
 export function createAgentLoop(d: AgentLoopDependencies) {
   const steering = new Map<AgentSessionId, TurnSteering>();
+  const background = new BackgroundCompaction();
 
   async function execute(input: AgentInput, signal: AbortSignal): Promise<AgentResult> {
     const previous = steering.get(input.agentSessionId);
@@ -145,6 +191,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       result = await executeTurn(input, signal, turn);
       return result;
     } finally {
+      background.clear(input.agentSessionId, input.turnId);
       turn.accepting = false;
       if (steering.get(input.agentSessionId) === turn && (result?.status !== 'paused' || !turn.pending.size))
         steering.delete(input.agentSessionId);
@@ -630,6 +677,155 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     );
   }
 
+  async function contextForRequest(
+    input: AgentInput,
+    config: RunConfig,
+    route: AgentExecutionScope,
+    signal: AbortSignal,
+    options: Required<AutoCompactionOptions>,
+    lastResponded?: Extract<ModelAttemptState, { status: 'responded' }>,
+    overflow?: { previous: PersistedModelRequest; safeHistoricalBoundary: boolean },
+  ): Promise<ContextAssembly> {
+    const contextInput = { ...input, config, signal };
+    const build = async (): Promise<ContextBuild> => {
+      try {
+        return { assembly: await d.composer.assemble(contextInput) };
+      } catch (error) {
+        if (!isContextBudgetError(error)) throw error;
+        return { error };
+      }
+    };
+    const initial = await build();
+    const initialAssembly = initial.assembly;
+    let modelInfo: Awaited<ReturnType<ModelGateway['describe']>> | undefined;
+    if ((options.enabled || overflow) && initialAssembly?.contextWindow === undefined)
+      modelInfo = await d.gateway.describe(config.model).catch(() => undefined);
+    const contextWindow = initialAssembly?.contextWindow ?? modelInfo?.capabilities.contextWindow;
+    const effectiveInputBudget =
+      initialAssembly?.windowInputTokens ??
+      initial.error?.budget.max ??
+      overflow?.previous.budget.windowInputTokens;
+    const inputBudget = effectiveInputBudget ?? contextWindow;
+    const pressure =
+      options.enabled && contextWindow !== undefined && inputBudget !== undefined && inputBudget > 0
+        ? {
+            window: contextWindow,
+            threshold: contextCompactionThreshold(contextWindow, inputBudget, options),
+            input: { route, turnId: input.turnId, config, contextWindow: inputBudget, signal, options },
+          }
+        : undefined;
+    const autoInput = pressure?.input;
+    const threshold = pressure?.threshold ?? Infinity;
+    let lastReductionSeq = initialAssembly?.lastContextReductionSeq ?? 0;
+    if ((lastResponded || overflow) && initialAssembly?.lastContextReductionSeq === undefined) {
+      const surface = await d.surface.read(input.agentSessionId);
+      lastReductionSeq = Math.max(surface.lastCompactionSeq ?? 0, surface.lastToolResultPruningSeq ?? 0);
+    }
+    const reportedInput =
+      lastResponded && lastReductionSeq <= lastResponded.request.context.surfaceSeq
+        ? lastResponded.response.usage.inputTokens
+        : 0;
+    const estimatedInput = (assembly: ContextAssembly | undefined): number => {
+      if (!assembly) return Infinity;
+      const savings = initialAssembly
+        ? Math.max(0, initialAssembly.estimate.inputTokens - assembly.estimate.inputTokens)
+        : 0;
+      return Math.max(assembly.estimate.inputTokens, reportedInput - savings);
+    };
+
+    const initialUsed = estimatedInput(initialAssembly);
+    if (!overflow && initialAssembly && initialUsed < threshold) {
+      if (autoInput) background.warm(d, autoInput, initialUsed, threshold);
+      return initialAssembly;
+    }
+
+    let current = initial;
+    let changedByReduction = overflow ? lastReductionSeq > overflow.previous.context.surfaceSeq : false;
+    if (autoInput || overflow) {
+      const inputTokens = initialAssembly
+        ? initialUsed
+        : (initial.error?.budget.required ?? overflow?.previous.budget.estimatedInputTokens);
+      d.liveAgents?.update(input, {
+        phase: 'compacting',
+        lastActivityAt: d.clock.now(),
+        ...(contextWindow === undefined ? {} : { contextWindow }),
+        ...(effectiveInputBudget === undefined ? {} : { windowInputTokens: effectiveInputBudget }),
+        ...(inputTokens === undefined ? {} : { lastInputTokens: inputTokens }),
+      });
+    }
+    if (overflow) background.clear(input.agentSessionId, input.turnId);
+    if (pressure && autoInput) {
+      modelInfo ??= await d.gateway.describe(config.model).catch(() => undefined);
+      const pruned = await persistToolResultPruning(d, {
+        route,
+        contextWindow: autoInput.contextWindow,
+        ...(modelInfo ? { images: modelInfo.capabilities.images } : {}),
+        ...(d.composer.toolResultPresentation
+          ? {
+              presentToolResult: await d.composer.toolResultPresentation(
+                contextInput,
+                pressure.window,
+                initialAssembly?.tools.some(({ canonicalName }) => canonicalName === 'read_tool_result') ??
+                  false,
+              ),
+            }
+          : {}),
+        options,
+        signal,
+      });
+      if (pruned.changed) {
+        changedByReduction = true;
+        current = await build();
+      }
+    }
+
+    if (!overflow) {
+      if (autoInput && estimatedInput(current.assembly) >= threshold) {
+        const outcome = await background.compact(d, autoInput);
+        if (outcome.compacted) current = await build();
+      }
+      if (current.assembly) return current.assembly;
+      throw current.error;
+    }
+
+    const changed = (candidate: ContextBuild): candidate is { assembly: ContextAssembly } =>
+      candidate.assembly !== undefined && changedModelInput(candidate.assembly, overflow.previous);
+    let changedAssembly = changedByReduction && changed(current) ? current.assembly : undefined;
+    if (changedAssembly && estimatedInput(changedAssembly) < threshold) return changedAssembly;
+    if (autoInput) {
+      const outcome = await autoCompactSurface(d, autoInput);
+      if (outcome.compacted) {
+        current = await build();
+        changedAssembly = changed(current) ? current.assembly : undefined;
+        if (changedAssembly && estimatedInput(changedAssembly) < threshold) return changedAssembly;
+      } else if (outcome.reason !== 'no_safe_prefix') {
+        if (changedAssembly) return changedAssembly;
+        throw new RuntimeError(
+          'context_overflow',
+          'Context overflow persisted and a summary could not be saved.',
+        );
+      }
+    }
+    if (overflow.safeHistoricalBoundary) {
+      try {
+        const trimmed = await d.composer.rebuildAfterOverflow(contextInput, overflow.previous);
+        if (changedModelInput(trimmed, overflow.previous)) {
+          if (!changedAssembly || estimatedInput(trimmed) < estimatedInput(changedAssembly)) return trimmed;
+        }
+      } catch (error) {
+        if (
+          !isContextBudgetError(error) &&
+          !(error instanceof RuntimeError && error.code === 'CONTINUATION_PREFIX_CHANGED')
+        ) {
+          throw error;
+        }
+      }
+    }
+    if (changedAssembly) return changedAssembly;
+    if (current.error) throw current.error;
+    throw new RuntimeError('context_overflow', 'Context overflow persisted with no safe prefix to reduce.');
+  }
+
   async function planRequest(
     input: AgentInput,
     signal: AbortSignal,
@@ -648,6 +844,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     const autoCompactOpts = resolveAutoCompactionOptions(config.compaction ?? d.autoCompaction);
     const maxOverflowCompactionRecoveries = 2;
     let request: ModelRequest;
+    let overflowPrevious: PersistedModelRequest | undefined;
     try {
       const retryPrevious =
         last?.status === 'failed' &&
@@ -681,28 +878,33 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           ]);
           return { status: 'paused', turnId: input.turnId, reason: 'recovery_review' };
         }
-        if (!last.error.retryable || last.request.attempt >= config.retry.modelMaxAttemptsPerCall)
+        const overflow = last.error.code === 'context_overflow';
+        if (!last.error.retryable || (overflow && last.error.outcomeUnknown))
           return failTurn(input, { code: last.error.code, message: last.error.message, retryable: false });
-        const safeOverflow =
-          last.error.code === 'context_overflow' &&
-          last.request.attempt === 1 &&
-          !attempts.some((attempt) => attempt.status === 'responded');
-        const callGroupOverflowCount =
-          last.error.code === 'context_overflow'
-            ? attempts.filter(
-                (attempt) =>
-                  attempt.request.callGroupId === last.request.callGroupId &&
-                  attempt.status === 'failed' &&
-                  attempt.error.code === 'context_overflow',
-              ).length
-            : 0;
-        const canRecoverOverflowByCompaction =
-          last.error.code === 'context_overflow' &&
-          !safeOverflow &&
-          autoCompactOpts.enabled &&
-          callGroupOverflowCount <= maxOverflowCompactionRecoveries;
-        if (last.error.code === 'context_overflow' && !safeOverflow && !canRecoverOverflowByCompaction)
-          return failTurn(input, { code: last.error.code, message: last.error.message, retryable: false });
+        if (last.request.attempt >= config.retry.modelMaxAttemptsPerCall)
+          return failTurn(input, {
+            code: last.error.code,
+            message:
+              overflow && last.request.attempt > 1
+                ? 'The provider still reports context overflow after the allowed recovery attempts.'
+                : last.error.message,
+            retryable: false,
+          });
+        if (overflow) {
+          const overflowCount = attempts.filter(
+            (attempt) =>
+              attempt.request.callGroupId === last.request.callGroupId &&
+              attempt.status === 'failed' &&
+              attempt.error.code === 'context_overflow',
+          ).length;
+          if (overflowCount > maxOverflowCompactionRecoveries)
+            return failTurn(input, {
+              code: last.error.code,
+              message: 'The provider still reports context overflow after the allowed recovery attempts.',
+              retryable: false,
+            });
+          overflowPrevious = last.request;
+        }
 
         const retryDelay = () =>
           Math.max(0, Date.parse(last.retryAt ?? d.clock.now()) - Date.parse(d.clock.now()));
@@ -730,38 +932,6 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         if (deadlineAt && retryExceedsDeadline(initialDelay))
           return interrupt(input, 'timeout', elapsedBudget(limitWallTimeMs, deadlineAt, initialDelay));
 
-        let compactedForOverflow = false;
-        if (canRecoverOverflowByCompaction) {
-          const contextWindow = await d.gateway
-            .describe(config.model)
-            .then((info) => info.capabilities.contextWindow)
-            .catch(() => undefined);
-          if (contextWindow !== undefined) {
-            const outcome = await autoCompactSurface(
-              {
-                surface: d.surface,
-                state: d.state,
-                journal: d.journal,
-                gateway: d.gateway,
-                hash: d.hash,
-                id: d.id,
-                logger: d.logger,
-              },
-              {
-                route,
-                turnId: input.turnId,
-                config,
-                contextWindow,
-                signal,
-                options: autoCompactOpts,
-              },
-            );
-            compactedForOverflow = outcome.compacted;
-          }
-          if (!compactedForOverflow)
-            return failTurn(input, { code: last.error.code, message: last.error.message, retryable: false });
-        }
-
         const delay = retryDelay();
         if (deadlineAt && retryExceedsDeadline(delay))
           return interrupt(input, 'timeout', elapsedBudget(limitWallTimeMs, deadlineAt, delay));
@@ -786,36 +956,28 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         }
         const surface = await d.surface.read(input.agentSessionId);
         const fullPrevious = previousWireRequest?.id === last.request.id ? previousWireRequest : undefined;
-        const surfaceWasCompacted =
-          compactedForOverflow || (surface.lastCompactionSeq ?? 0) > last.request.context.surfaceSeq;
-        if (safeOverflow || surfaceWasCompacted) {
-          const assembly = surfaceWasCompacted
-            ? await d.composer.assemble({ ...input, config, signal })
-            : await d.composer.rebuildAfterOverflow(
-                { ...input, config, signal },
-                fullPrevious ?? last.request,
-              );
+        const surfaceWasCompacted = (surface.lastCompactionSeq ?? 0) > last.request.context.surfaceSeq;
+        if (overflowPrevious || surfaceWasCompacted) {
+          const assembly = await contextForRequest(
+            input,
+            config,
+            route,
+            signal,
+            autoCompactOpts,
+            undefined,
+            overflowPrevious
+              ? {
+                  previous: overflowPrevious,
+                  safeHistoricalBoundary: !attempts.some((attempt) => attempt.status === 'responded'),
+                }
+              : undefined,
+          );
           request = {
             ...last.request,
             id: d.id() as RequestId,
             attempt: last.request.attempt + 1,
             retryOf: last.request.id,
-            binding: assembly.binding,
-            messages: assembly.messages,
-            responses: assembly.responses,
-            tools: assembly.tools,
-            maxOutputTokens: assembly.outputReserve,
-            budget: {
-              estimatedInputTokens: assembly.estimate.inputTokens,
-              reservedTotalTokens: assembly.estimate.inputTokens + assembly.outputReserve,
-              accuracy: assembly.estimate.accuracy,
-            },
-            context: {
-              surfaceSeq: assembly.surfaceSeq,
-              selectedMessageIds: assembly.selectedMessageIds,
-              assemblyHash: assembly.assemblyHash,
-              providerVersions: assembly.providerVersions,
-            },
+            ...modelAssembly(assembly),
           };
         } else if (fullPrevious) {
           request = {
@@ -836,6 +998,12 @@ export function createAgentLoop(d: AgentLoopDependencies) {
             messages: assembly.messages,
             responses: assembly.responses,
             tools: assembly.tools,
+            budget: {
+              ...last.request.budget,
+              ...(assembly.windowInputTokens === undefined
+                ? {}
+                : { windowInputTokens: assembly.windowInputTokens }),
+            },
             context: { ...last.request.context, surfaceSeq: surface.lastStreamSeq },
           };
         }
@@ -846,119 +1014,14 @@ export function createAgentLoop(d: AgentLoopDependencies) {
             (attempt): attempt is Extract<ModelAttemptState, { status: 'responded' }> =>
               attempt.status === 'responded',
           );
-        const lastReportedInput = lastResponded?.response.usage.inputTokens;
-
-        let assembly: ContextAssembly | undefined;
-        let initialContextError: unknown;
-        try {
-          assembly = await d.composer.assemble({ ...input, config, signal });
-        } catch (error) {
-          if (
-            autoCompactOpts.enabled &&
-            error instanceof BudgetError &&
-            ['CONTEXT_BUDGET_EXCEEDED', 'CONTINUATION_BUDGET_EXCEEDED'].includes(error.code)
-          ) {
-            initialContextError = error;
-          } else {
-            throw error;
-          }
-        }
-
-        const initialEstimatedInput = assembly?.estimate.inputTokens;
-        const contextWindow =
-          assembly?.contextWindow ??
-          (await d.gateway
-            .describe(config.model)
-            .then((info) => info.capabilities.contextWindow)
-            .catch(() => undefined));
-
-        const needsCompaction =
-          autoCompactOpts.enabled &&
-          contextWindow !== undefined &&
-          (assembly === undefined ||
-            shouldTriggerCompaction(
-              Math.max(assembly.estimate.inputTokens, lastReportedInput ?? 0),
-              contextWindow,
-              autoCompactOpts,
-            ));
-
-        if (needsCompaction && contextWindow !== undefined) {
-          // Stage 1: Model-free Tool Result Pruner
-          let prunedAssembly: ContextAssembly | undefined;
-          try {
-            prunedAssembly = await d.composer.assemble({ ...input, config, signal, pruneToolResults: true });
-            if (!assembly || prunedAssembly.estimate.inputTokens < assembly.estimate.inputTokens) {
-              assembly = prunedAssembly;
-            }
-          } catch (error) {
-            if (
-              !(
-                error instanceof BudgetError &&
-                ['CONTEXT_BUDGET_EXCEEDED', 'CONTINUATION_BUDGET_EXCEEDED'].includes(error.code)
-              )
-            ) {
-              throw error;
-            }
-          }
-
-          const prunedSavings =
-            initialEstimatedInput !== undefined && assembly !== undefined
-              ? Math.max(0, initialEstimatedInput - assembly.estimate.inputTokens)
-              : 0;
-          const effectivePostPruneTokens =
-            assembly === undefined
-              ? undefined
-              : Math.max(assembly.estimate.inputTokens, (lastReportedInput ?? 0) - prunedSavings);
-
-          // Re-measure pressure after Stage 1 Pruner; only run Stage 2 if still over threshold.
-          const stillOverThreshold =
-            effectivePostPruneTokens === undefined ||
-            shouldTriggerCompaction(effectivePostPruneTokens, contextWindow, autoCompactOpts);
-          if (stillOverThreshold) {
-            // Stage 2: Threshold-triggered auto-compaction (supports active turn closed step prefix).
-            const outcome = await autoCompactSurface(
-              {
-                surface: d.surface,
-                state: d.state,
-                journal: d.journal,
-                gateway: d.gateway,
-                hash: d.hash,
-                id: d.id,
-                logger: d.logger,
-              },
-              {
-                route,
-                turnId: input.turnId,
-                config,
-                contextWindow,
-                signal,
-                options: autoCompactOpts,
-              },
-            );
-            if (outcome.compacted) {
-              assembly = await d.composer.assemble({ ...input, config, signal });
-            }
-          }
-        }
-
-        if (!assembly)
-          throw initialContextError ?? new RuntimeError('CONTEXT_FAILED', 'Context could not be assembled');
-
-        if (
-          d.checkpointOnContextPressure &&
-          !config.team &&
-          !config.planner &&
-          assembly.windowInputTokens !== undefined &&
-          assembly.responses.decision.kind === 'append' &&
-          attempts.filter((attempt) => attempt.status === 'responded' && attempt.response.toolCalls.length)
-            .length >= 2 &&
-          assembly.estimate.inputTokens >= Math.ceil(assembly.windowInputTokens * 0.8)
-        )
-          throw new BudgetError('CONTEXT_CHECKPOINT', {
-            resource: 'context',
-            used: assembly.estimate.inputTokens,
-            max: assembly.windowInputTokens,
-          });
+        const assembly = await contextForRequest(
+          input,
+          config,
+          route,
+          signal,
+          autoCompactOpts,
+          lastResponded,
+        );
         const id = d.id() as RequestId;
         request = {
           id,
@@ -968,24 +1031,9 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           runId: input.runId,
           turnId: input.turnId,
           model: assembly.model,
-          binding: assembly.binding,
-          messages: assembly.messages,
-          responses: assembly.responses,
+          ...modelAssembly(assembly),
           responsesOptions: config.responses,
-          tools: assembly.tools,
           output: { kind: 'text' },
-          maxOutputTokens: assembly.outputReserve,
-          budget: {
-            estimatedInputTokens: assembly.estimate.inputTokens,
-            reservedTotalTokens: assembly.estimate.inputTokens + assembly.outputReserve,
-            accuracy: assembly.estimate.accuracy,
-          },
-          context: {
-            surfaceSeq: assembly.surfaceSeq,
-            selectedMessageIds: assembly.selectedMessageIds,
-            assemblyHash: assembly.assemblyHash,
-            providerVersions: assembly.providerVersions,
-          },
         };
       }
       if (hooks?.beforeModelRequest) {
@@ -1003,6 +1051,11 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         }
         if (signal.aborted) return interrupt(input, 'cancelled', undefined, signal);
       }
+      if (overflowPrevious && !changedModelInput(request, overflowPrevious))
+        throw new RuntimeError(
+          'context_overflow',
+          'Context overflow persisted with no change to the model input.',
+        );
     } catch (error) {
       if (signal.aborted) return interrupt(input, 'cancelled', undefined, signal);
       if (error instanceof RuntimeError && error.code === 'PLUGIN_VERSION_UNAVAILABLE') throw error;
@@ -1100,9 +1153,15 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       if (
         error instanceof RuntimeError &&
         ['VERSION_CONFLICT', 'INVALID_TRANSITION'].includes(error.code) &&
-        ((await d.surface.read(input.agentSessionId)).lastCompactionSeq ?? 0) > request.context.surfaceSeq
+        (await d.surface
+          .read(input.agentSessionId)
+          .then(
+            (surface) =>
+              Math.max(surface.lastCompactionSeq ?? 0, surface.lastToolResultPruningSeq ?? 0) >
+              request.context.surfaceSeq,
+          ))
       )
-        return; // A concurrent compaction won admission. The loop rebuilds from the new Surface.
+        return; // A concurrent context reduction won admission. Rebuild from the new Surface.
       throw error;
     }
     let response: ModelResponse;
@@ -1165,6 +1224,12 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         resetReasoning: true,
         requestId: request.id,
         contextWindow: modelContextWindow,
+        ...(request.budget.windowInputTokens !== undefined
+          ? {
+              windowInputTokens: request.budget.windowInputTokens,
+              lastInputTokens: request.budget.estimatedInputTokens,
+            }
+          : {}),
         retryAttempt: request.attempt > 1 ? request.attempt : undefined,
         retryMaxAttempts: request.attempt > 1 ? config.retry.modelMaxAttemptsPerCall : undefined,
       });

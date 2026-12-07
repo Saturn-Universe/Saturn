@@ -1,5 +1,6 @@
 export type AgentContextMetrics = {
   readonly contextWindow?: number;
+  readonly windowInputTokens?: number;
   readonly lastInputTokens?: number;
   readonly lastOutputTokens?: number;
   readonly lastCachedInputTokens?: number;
@@ -18,6 +19,7 @@ export function mergeAgentContextMetrics(
   for (const update of updates) {
     if (!update) continue;
     if (update.contextWindow !== undefined) merged.contextWindow = update.contextWindow;
+    if (update.windowInputTokens !== undefined) merged.windowInputTokens = update.windowInputTokens;
     if (update.lastInputTokens !== undefined) merged.lastInputTokens = update.lastInputTokens;
     if (update.lastOutputTokens !== undefined) merged.lastOutputTokens = update.lastOutputTokens;
     if (update.lastCachedInputTokens !== undefined)
