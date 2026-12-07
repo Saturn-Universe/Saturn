@@ -73,14 +73,6 @@ pnpm install --frozen-lockfile && pnpm build && pnpm link:cli
 
 In CI or a managed container, inject `SATURN_PROVIDER_BASE_URL`, `SATURN_PROVIDER_PROTOCOL`, `SATURN_PROVIDER_MODEL`, and `SATURN_PROVIDER_API_KEY`, then run `saturn exec --text "task" --json`. To use a key injected under another name, set `SATURN_PROVIDER_CREDENTIAL_REF` to `env:VARIABLE_NAME`. `exec` streams progress and stops the Host it started when the Run ends.
 
-## What's new in v0.1.3
-
-- In Modes with asynchronous subteams, a parent Worker can delegate to children, keep working on its task, and incorporate their reports as they arrive.
-- Model requests reuse stable tool definitions and conversation history. Supported Anthropic and OpenAI Chat endpoints receive their respective prompt-cache options.
-- New workspaces store runtime data under `$SATURN_HOME/workspaces/`. Existing databases retain their locations, and completed runs can be archived in the background.
-
-Back up runtime data before upgrading an existing workspace. Use that backup if you downgrade, since older Hosts cannot read archived databases. See the [full changelog](https://saturn-universe.github.io/Saturn-docs/en/changelog#v0-1-3).
-
 ## Highlights
 
 | Pillar | Capabilities |
