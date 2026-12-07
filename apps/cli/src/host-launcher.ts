@@ -29,8 +29,7 @@ export interface ManagedHost {
 
 export const DEFAULT_HOST_READY_TIMEOUT_MS = 60_000;
 const HOST_SHUTDOWN_TIMEOUT_MS = 14_000;
-const HOST_STOP_OBSERVATION_MS = 3000;
-const HOST_RESTART_OWNERSHIP_MS = 5000;
+const HOST_SHUTDOWN_REQUEST_TIMEOUT_MS = 2000;
 
 export function resolveHostReadyTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env.SATURN_HOST_READY_TIMEOUT_MS?.trim();
@@ -136,17 +135,26 @@ function waitForChildExit(child: ChildProcess): Promise<void> {
   });
 }
 
+async function probeHost(
+  root: string,
+  options: HostLaunchOptions,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<ManagedHost> {
+  const status = await sendHostCommand(root, { type: 'host.status' }, { timeoutMs, signal });
+  if (options.mode && !matchesModeSelector(options.mode, status.activeMode.ref, status.availableModes)) {
+    throw new CliError('MODE_MISMATCH');
+  }
+  return { owned: false, status };
+}
+
 export async function ensureHost(
   root: string,
   options: HostLaunchOptions = {},
   signal?: AbortSignal,
 ): Promise<ManagedHost> {
   try {
-    const status = await sendHostCommand(root, { type: 'host.status' }, { timeoutMs: 8000, signal });
-    if (options.mode && !matchesModeSelector(options.mode, status.activeMode.ref, status.availableModes)) {
-      throw new CliError('MODE_MISMATCH');
-    }
-    return { owned: false, status };
+    return await probeHost(root, options, 8000, signal);
   } catch (error) {
     if (!(error instanceof CliError) || error.code !== 'HOST_UNAVAILABLE') throw error;
   }
@@ -272,15 +280,17 @@ export async function ensureHost(
       if (childIsRunning(child)) {
         const exited = waitForChildExit(child);
         try {
-          const listeningHost = await sendHostCommand(root, { type: 'host.status' }, { timeoutMs: 2000 });
-          if (childIsRunning(child)) {
-            if (listeningHost.epoch === status.epoch)
-              await sendHostCommand(root, { type: 'host.shutdown' }, { timeoutMs: 2000 });
-            else child.kill();
-          }
-        } catch {
-          // The IPC listener may have closed while the owned Host is still exiting.
-          if (childIsRunning(child)) child.kill();
+          await sendHostCommand(
+            root,
+            { type: 'host.shutdown', expectedEpoch: status.epoch },
+            { timeoutMs: HOST_SHUTDOWN_REQUEST_TIMEOUT_MS },
+          );
+        } catch (error) {
+          // A lost endpoint or changed epoch can mean the old process is already draining.
+          const mayBeDraining =
+            error instanceof CliError &&
+            (isHostConnectionError(error.code) || error.code === 'HOST_EPOCH_MISMATCH');
+          if (!mayBeDraining && childIsRunning(child)) child.kill();
         }
         await exited;
       }
@@ -298,43 +308,76 @@ export async function ensureHost(
   return { owned: true, status, stop };
 }
 
-export async function stopHost(root: string, currentHost?: ManagedHost): Promise<void> {
+export async function stopHost(root: string, currentHost?: ManagedHost, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
   if (currentHost?.owned && currentHost.stop) {
-    await currentHost.stop();
-  } else {
+    // The owned child handle identifies the old process even if another Host binds the endpoint.
+    const stopped = currentHost.stop();
+    const timeout = AbortSignal.timeout(HOST_SHUTDOWN_TIMEOUT_MS + 1000);
+    const waiting = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    let cancel!: () => void;
     try {
-      await sendHostCommand(
-        root,
-        { type: 'host.shutdown' },
-        { timeoutMs: 2000, signal: AbortSignal.timeout(2000) },
-      );
-    } catch (error) {
-      if (
-        !(error instanceof CliError) ||
-        error.code === 'HOST_UNAVAILABLE' ||
-        !isHostConnectionError(error.code)
-      )
-        throw error;
+      await Promise.race([
+        stopped,
+        new Promise<never>((_, reject) => {
+          cancel = () =>
+            reject(signal?.aborted ? signal.reason : new CliError('HOST_TIMEOUT', undefined, true));
+          waiting.addEventListener('abort', cancel, { once: true });
+          if (waiting.aborted) cancel();
+        }),
+      ]);
+    } finally {
+      waiting.removeEventListener('abort', cancel);
     }
+    return;
   }
-  const deadline = performance.now() + HOST_STOP_OBSERVATION_MS;
-  const signal = AbortSignal.timeout(HOST_STOP_OBSERVATION_MS);
+
+  try {
+    await sendHostCommand(
+      root,
+      { type: 'host.shutdown', ...(currentHost && { expectedEpoch: currentHost.status.epoch }) },
+      { timeoutMs: HOST_SHUTDOWN_REQUEST_TIMEOUT_MS, signal },
+    );
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof CliError && error.code === 'HOST_EPOCH_MISMATCH') return;
+    if (
+      !(error instanceof CliError) ||
+      error.code === 'HOST_UNAVAILABLE' ||
+      !isHostConnectionError(error.code)
+    )
+      throw error;
+  }
+
+  const deadline = performance.now() + HOST_SHUTDOWN_TIMEOUT_MS;
+  const timeout = AbortSignal.timeout(HOST_SHUTDOWN_TIMEOUT_MS);
+  const observation = signal ? AbortSignal.any([signal, timeout]) : timeout;
   for (
     let remaining = deadline - performance.now();
-    remaining > 0 && !signal.aborted;
+    remaining > 0 && !observation.aborted;
     remaining = deadline - performance.now()
   ) {
-    const timeout = Math.ceil(remaining);
     try {
-      // Any valid reply proves that the endpoint is still present, including a shutdown error reply.
-      await request(root, { type: 'host.status' }, randomUUID(), Math.min(500, timeout), signal);
+      const reply = await request(
+        root,
+        { type: 'host.status' },
+        randomUUID(),
+        Math.min(500, Math.ceil(remaining)),
+        observation,
+      );
+      const status = reply.ok && parseHostStatusResult(reply.result);
+      if (status && currentHost && status.epoch !== currentHost.status.epoch) return;
     } catch (error) {
       if (!(error instanceof CliError) || !isHostConnectionError(error.code)) throw error;
       if (error.code === 'HOST_UNAVAILABLE') return;
     }
     const remainingAfterProbe = deadline - performance.now();
-    if (remainingAfterProbe > 0) await delay(Math.min(50, remainingAfterProbe));
+    if (remainingAfterProbe > 0 && !observation.aborted)
+      await delay(Math.min(100, remainingAfterProbe), undefined, { signal: observation }).catch((error) => {
+        if (!observation.aborted) throw error;
+      });
   }
+  signal?.throwIfAborted();
   throw new CliError('HOST_TIMEOUT', undefined, true);
 }
 
@@ -345,21 +388,50 @@ export async function restartHost(
   signal?: AbortSignal,
 ): Promise<ManagedHost> {
   try {
-    await stopHost(root, currentHost);
+    await stopHost(root, currentHost, signal);
   } catch (error) {
     if (!(error instanceof CliError) || error.code !== 'HOST_UNAVAILABLE') throw error;
   }
-  const deadline = performance.now() + HOST_RESTART_OWNERSHIP_MS;
+  const deadline = performance.now() + HOST_SHUTDOWN_TIMEOUT_MS;
   for (;;) {
     signal?.throwIfAborted();
     try {
       return await ensureHost(root, options, signal);
     } catch (error) {
+      signal?.throwIfAborted();
       const remaining = deadline - performance.now();
-      if (!(error instanceof CliError) || error.code !== 'WORKSPACE_OWNED' || remaining <= 0) throw error;
-      // The listener may be gone while the previous process is still releasing its workspace lock.
+      if (
+        !(error instanceof CliError) ||
+        (error.code !== 'WORKSPACE_OWNED' && !isHostConnectionError(error.code)) ||
+        remaining <= 0
+      )
+        throw error;
+      // The old workspace lock can outlive its listener, and a replacement may still be starting.
       await delay(Math.min(100, remaining), undefined, { signal });
       if (performance.now() >= deadline) throw error;
     }
   }
+}
+
+export async function recoverHost(
+  root: string,
+  currentHost: ManagedHost | undefined,
+  options: HostLaunchOptions,
+  code: string,
+  signal: AbortSignal,
+): Promise<ManagedHost> {
+  try {
+    const host = await probeHost(root, options, HOST_SHUTDOWN_REQUEST_TIMEOUT_MS, signal);
+    const sameHost = currentHost?.status.epoch === host.status.epoch;
+    if (code !== 'STORAGE_UNAVAILABLE' || !sameHost)
+      return sameHost && currentHost?.owned ? { ...currentHost, status: host.status } : host;
+  } catch (error) {
+    signal.throwIfAborted();
+    if (
+      !(error instanceof CliError) ||
+      (!isHostConnectionError(error.code) && error.code !== 'STORAGE_UNAVAILABLE')
+    )
+      throw error;
+  }
+  return restartHost(root, currentHost, options, signal);
 }

@@ -7,7 +7,12 @@ import { mkdir, realpath, lstat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { RuntimeError, sameWorkspaceRootUri, waitForOperation } from '@saturn-universe/core';
+import {
+  reportDiagnostic,
+  RuntimeError,
+  sameWorkspaceRootUri,
+  waitForOperation,
+} from '@saturn-universe/core';
 import { openSqliteStore } from '@saturn-universe/storage/open';
 import { resolveHostEndpoint } from '@saturn-universe/protocol/host-bootstrap';
 import type { HostStatusSnapshot } from '@saturn-universe/protocol';
@@ -101,6 +106,7 @@ async function main(): Promise<void> {
     ]);
     const sockets = new Set<import('node:net').Socket>();
     const commands = createCommandDispatch({
+      epoch: store.epoch,
       async execute(request, signal) {
         await authorizeMemberScope(store!, request);
         return runtime.handle(request, signal);
@@ -147,13 +153,16 @@ async function main(): Promise<void> {
           socket,
           writer,
           commands.submit,
-          (requestId, error) => {
+          (requestId, error, commandType) => {
             const diagnosticId = randomUUID();
             const reply = commandFailure(requestId, error, diagnosticId);
-            startupLogger.error(
-              { requestId, diagnosticId, code: reply.error.code, epoch: store!.epoch },
-              'Host command failed',
-            );
+            const { code } = reply.error;
+            const fields = { requestId, epoch: store!.epoch, ...(commandType ? { commandType } : {}) };
+            if (code === 'INTERNAL') {
+              reportDiagnostic(runtime.logger, error, diagnosticId, code, fields, 'Host command failed');
+            } else {
+              runtime.logger.error({ ...fields, diagnosticId, code }, 'Host command failed');
+            }
             return reply;
           },
           gateway ? decodeGatewayCommand : decodeCommand,

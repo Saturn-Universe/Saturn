@@ -1,7 +1,7 @@
 import { isLoopback } from './remote-policy.js';
 import type { HostStatusSnapshot, ModeSummary } from '@saturn-universe/protocol';
 import { sendHostCommand } from './host-command.js';
-import { ensureHost, restartHost } from './host-launcher.js';
+import { ensureHost, recoverHost, restartHost } from './host-launcher.js';
 import type { HostLaunchOptions, ManagedHost } from './host-launcher.js';
 
 export interface ReplHostState {
@@ -32,6 +32,7 @@ export function applyReplSessionMode(state: ReplHostState, modeRef: string | und
 export function createReplHostConnection(state: ReplHostState, initialOptions: HostLaunchOptions) {
   let launchOptions = { ...initialOptions };
   let latestStatusRequest = 0;
+  let recovering: { signal: AbortSignal; host: Promise<ManagedHost> } | undefined;
 
   function accept(host: ManagedHost): ManagedHost {
     state.host = host;
@@ -60,15 +61,16 @@ export function createReplHostConnection(state: ReplHostState, initialOptions: H
     launch: () => ensureHost(state.workdir, launchOptions),
     accept,
     async recover(code: string, signal: AbortSignal): Promise<void> {
-      const previous = state.host;
-      const host =
-        code === 'STORAGE_UNAVAILABLE' || code === 'HOST_UNAVAILABLE'
-          ? await restartHost(state.workdir, previous, launchOptions, signal)
-          : await ensureHost(state.workdir, launchOptions, signal);
-      if (previous?.owned && previous.status.epoch === host.status.epoch && !host.owned) {
-        accept({ ...previous, status: host.status });
-      } else {
-        accept(host);
+      signal.throwIfAborted();
+      if (!recovering || recovering.signal.aborted) {
+        recovering = { signal, host: recoverHost(state.workdir, state.host, launchOptions, code, signal) };
+      }
+      const attempt = recovering;
+      try {
+        const host = await attempt.host;
+        if (recovering === attempt) accept(host);
+      } finally {
+        if (recovering === attempt) recovering = undefined;
       }
     },
     refreshStatus,
