@@ -49,7 +49,29 @@ On first launch, follow the prompt to connect a model. Then give Saturn a task i
 
 > Find out how to run this project locally and write a short guide for a teammate who's just joined.
 
-[Other installation options](https://saturn-universe.github.io/Saturn-docs/en/guide/quickstart)
+<details>
+<summary>Other installation options (sandbox image installer / build from source)</summary>
+
+**Install CLI + sandbox image** (start Docker first):
+
+```bash
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.sh | bash
+```
+
+```powershell
+# Windows PowerShell
+irm https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.ps1 | iex
+```
+
+**Build from source** (requires Git and pnpm `12.18.0`):
+
+```bash
+git clone https://github.com/Saturn-Universe/Saturn.git && cd Saturn
+pnpm install --frozen-lockfile && pnpm build && pnpm link:cli
+```
+
+</details>
 
 ## Highlights
 
