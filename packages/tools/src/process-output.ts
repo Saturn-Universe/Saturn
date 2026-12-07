@@ -21,6 +21,8 @@ export function isProcessOutputPath(relative: string): boolean {
 
 /** Capture in the order that chunks arrive from the two pipes. */
 export class ProcessOutput {
+  private readonly root: string;
+  private readonly key: readonly string[];
   private readonly head = Buffer.alloc(headBytes);
   private readonly headStreams = Buffer.alloc(headBytes);
   private readonly tail = Buffer.alloc(tailBytes);
@@ -35,10 +37,10 @@ export class ProcessOutput {
   private spillLimitExceeded = false;
   private spillError?: string;
 
-  constructor(
-    private readonly root: string,
-    private readonly key: readonly string[],
-  ) {}
+  constructor(root: string, key: readonly string[]) {
+    this.root = root;
+    this.key = key;
+  }
 
   get outputLimitExceeded(): boolean {
     return this.spillLimitExceeded;

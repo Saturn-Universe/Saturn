@@ -42,7 +42,7 @@ function workspaceGuidance(
       visible.has('write_file') && 'Use write_file to create a file.',
       visible.has('apply_patch') && 'Use apply_patch for file changes in this Mode.',
       visible.has('shell') &&
-        'Use shell to start commands. For a long command, set yield_ms and keep the returned process_id.',
+        'Use shell to run commands. If it returns a running process_id, continue with read_process.',
     ];
     return lines.filter(Boolean).join(' ');
   }
@@ -71,7 +71,7 @@ function workspaceGuidance(
   if (visible.has('shell'))
     lines.push(
       streamlined && visible.has('read_process') && visible.has('stop_process')
-        ? 'Use shell for command strings, including pipelines. For commands that may outlast the first wait, set yield_ms and continue with the returned process_id. If output spills to a file, use read_file with the reported path.'
+        ? 'Use shell for command strings, including pipelines. If it returns a running process_id, continue with read_process. If output spills to a file, use read_file with the reported path.'
         : 'Use shell for short command strings, including pipelines. If output spills to a file, use read_file with the reported path.',
     );
   if (platform === 'win32' && (readonly || visible.has('run_process') || visible.has('start_process')))
@@ -153,6 +153,7 @@ export function createWorkspaceToolsPlugin(
         ...options,
         ...(artifactStore ? { artifactStore } : {}),
         streamlined: true,
+        legacyShell: !withProcessManager,
       }).filter(
         (entry) =>
           allowTool(entry) &&
@@ -160,6 +161,11 @@ export function createWorkspaceToolsPlugin(
             entry.definition.name,
           ),
       );
+      const legacyShell = withProcessManager
+        ? createWorkspaceTools(root, false, { ...options, streamlined: true, legacyShell: true }).find(
+            ({ definition }) => definition.name === 'shell',
+          )
+        : undefined;
       const compactFiles = createWorkspaceTools(root, false, { ...options, compactFiles: true }).filter(
         (binding) =>
           allowTool(binding) &&
@@ -177,6 +183,13 @@ export function createWorkspaceToolsPlugin(
         patchTeamFiles: patchTeamFiles.map(({ definition }) => definition),
       });
       startupSignal.throwIfAborted();
+
+      if (legacyShell)
+        ctx.effect(() =>
+          tools.registry.register(legacyShell.definition, legacyShell.handler, [], {
+            order: { tier: 'shared', priority: sharedPriorities.get('shell')! },
+          }),
+        );
 
       for (const { definition, handler } of [
         ...teamFiles,

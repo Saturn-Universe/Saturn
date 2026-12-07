@@ -369,35 +369,39 @@ describe('durable process manager', () => {
     expect(process.kill(process.pid, 0)).toBe(true);
   });
 
-  it('enforces an independent hard deadline and Run deadline across manager replacement', async () => {
-    const { root, directory } = await fixture();
-    // The deadline includes supervisor/target startup. Leave enough time for
-    // those OS operations under concurrent Host tests, then allow the bounded
-    // 3-second tree cleanup to finish before asserting its confirmed result.
-    const runDeadline = Date.now() + 2500;
-    const limited = createProcessManager({ directory, getRunDeadline: async () => runDeadline });
-    managers.push(limited);
-    const started = await limited.start(
-      {
-        program: process.execPath,
-        args: ['-e', "console.log('DEADLINE_OUTPUT'); setInterval(() => {}, 1000)"],
-        cwd: root,
-        timeoutMs: 10000,
-      },
-      scope,
-      'deadline',
-    );
-    expect(started.deadlineAt).toBe(runDeadline);
-    const restarted = createProcessManager({ directory });
-    managers.push(restarted);
-    expect(
-      await poll(restarted, started.processId, (value) => value.status === 'exited', scope, 8000),
-    ).toMatchObject({
-      terminationConfirmed: true,
-      stopReason: 'deadline',
-      stdout: 'DEADLINE_OUTPUT\n',
-    });
-  }, 15000);
+  it.each([10_000, null])(
+    'enforces the Run deadline across manager replacement with timeout %s',
+    async (timeoutMs) => {
+      const { root, directory } = await fixture();
+      // The deadline includes supervisor/target startup. Leave enough time for
+      // those OS operations under concurrent Host tests, then allow the bounded
+      // 3-second tree cleanup to finish before asserting its confirmed result.
+      const runDeadline = Date.now() + 2500;
+      const limited = createProcessManager({ directory, getRunDeadline: async () => runDeadline });
+      managers.push(limited);
+      const started = await limited.start(
+        {
+          program: process.execPath,
+          args: ['-e', "console.log('DEADLINE_OUTPUT'); setInterval(() => {}, 1000)"],
+          cwd: root,
+          timeoutMs,
+        },
+        scope,
+        'deadline',
+      );
+      expect(started.deadlineAt).toBe(runDeadline);
+      const restarted = createProcessManager({ directory });
+      managers.push(restarted);
+      expect(
+        await poll(restarted, started.processId, (value) => value.status === 'exited', scope, 8000),
+      ).toMatchObject({
+        terminationConfirmed: true,
+        stopReason: 'deadline',
+        stdout: 'DEADLINE_OUTPUT\n',
+      });
+    },
+    15000,
+  );
 
   it('stops descendants and restricts lifecycle cleanup to the requested Run', async () => {
     const { root, manager } = await fixture();

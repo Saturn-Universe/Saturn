@@ -58,7 +58,12 @@ import type { Registry } from './registry.js';
 import { dataReviewToolName } from './data-review.js';
 import { askOperatorToolName, readOperatorPrompt } from './operator.js';
 import { isTeamMemberControlTool, spawnTeamToolName, teamNotifyParentToolName } from './team.js';
-import { normalizedWritePath, outsideWorkspacePrefix, processTimeoutMs } from './workspace.js';
+import {
+  managedShellVersion,
+  normalizedWritePath,
+  outsideWorkspacePrefix,
+  processTimeoutMs,
+} from './workspace.js';
 
 export const maxPluginTimeoutMs = 7_200_000;
 
@@ -1148,12 +1153,14 @@ async function invokeObservation(
   const { toolTimeoutMs, shellTimeoutMs } = env.config.limits;
   let invocationLimit = toolTimeoutMs;
   if (definition.name === 'shell' && definition.source.kind === 'builtin') {
-    const requested =
-      value && typeof value === 'object' && 'timeout_ms' in value ? value.timeout_ms : undefined;
-    // Shorter timeouts still apply to the child process after it acquires the workspace write queue.
-    const shellLimit =
-      typeof requested === 'number' ? Math.max(requested, processTimeoutMs) : processTimeoutMs;
-    invocationLimit = Math.min(shellLimit, shellTimeoutMs ?? toolTimeoutMs);
+    invocationLimit = shellTimeoutMs ?? toolTimeoutMs;
+    if (definition.version !== managedShellVersion) {
+      const requested =
+        value && typeof value === 'object' && 'timeout_ms' in value ? value.timeout_ms : undefined;
+      const shellLimit =
+        typeof requested === 'number' ? Math.max(requested, processTimeoutMs) : processTimeoutMs;
+      invocationLimit = Math.min(shellLimit, invocationLimit);
+    }
   } else if (definition.source.kind === 'plugin') {
     invocationLimit = maxPluginTimeoutMs;
   }
@@ -1169,6 +1176,7 @@ async function invokeObservation(
     observation = await abortable(
       handler.invoke(value, {
         ...context(d, env, call, signal),
+        invocationTimeoutSignal: timeoutController.signal,
         ...toolState,
         ...(resources ? { resources } : {}),
       }),
