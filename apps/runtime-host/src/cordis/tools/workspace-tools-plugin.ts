@@ -111,7 +111,17 @@ export function createWorkspaceToolsPlugin(
       };
       const allowTool = ({ definition: { name } }: { readonly definition: { readonly name: string } }) =>
         withProcessManager || !processToolNames.has(name);
-      const workspace = createWorkspaceTools(root, false, options).filter(allowTool);
+      const bindings = createWorkspaceTools(root, false, options).filter(allowTool);
+      const reconcilableWrite = bindings.find(({ definition }) => definition.name === 'write_process');
+      const workspace = bindings.map((binding) => {
+        if (binding !== reconcilableWrite) return binding;
+        const { definition, handler } = binding;
+        const { reconcile: _reconcile, ...legacyHandler } = handler;
+        return {
+          definition: { ...definition, version: '1', supportsReconcile: false },
+          handler: legacyHandler,
+        };
+      });
       const legacyProcesses = withProcessManager
         ? createWorkspaceTools(root, false, {
             ...options,
@@ -173,6 +183,7 @@ export function createWorkspaceToolsPlugin(
       );
       const sets = await tools.setWorkspaceDefinitions({
         workspace: workspace.map(({ definition }) => definition),
+        ...(reconcilableWrite ? { reconcilableWrite: reconcilableWrite.definition } : {}),
         legacyProcesses: legacyProcesses.map(({ definition }) => definition),
         phaseOne: phaseOne.map(({ definition }) => definition),
         phaseOneTeamRead: phaseOneTeamRead.definition,
@@ -224,6 +235,12 @@ export function createWorkspaceToolsPlugin(
           tools.registry.register(definition, handler, sets.workspaceVersions(definition.name), { order }),
         );
       }
+      if (reconcilableWrite)
+        ctx.effect(() =>
+          tools.registry.register(reconcilableWrite.definition, reconcilableWrite.handler, [], {
+            order: { tier: 'shared', priority: sharedPriorities.get('write_process')! },
+          }),
+        );
       for (const [bindings, versionsFor] of [
         [expandedProcesses, () => sets.expandedProcessVersions],
         [phaseOne, sets.phaseOneVersions],

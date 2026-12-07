@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { expect, it } from 'vitest';
-import { ENDED_HISTORY_CONTEXT_PREFIX } from '@saturn-universe/core';
+import { ENDED_HISTORY_CONTEXT_PREFIX, estimateResponsesInputTokens } from '@saturn-universe/core';
 import type { CommandId, RunConfig, SessionId } from '@saturn-universe/core';
 import { recoverRuntime } from '@saturn-universe/runtime';
 import { config, hash } from './fixtures/event-fixtures.js';
@@ -29,6 +29,15 @@ it('recovers concurrent Runs from a long SQLite history and applies each survivi
     release = resolve;
   });
   const f = await runtimeHarness({
+    tokenCounter: {
+      async estimate({ replay: _replay, ...input }) {
+        // The fixture's reported usage is constant, so estimate the actual retained wire input.
+        return {
+          inputTokens: estimateResponsesInputTokens(input),
+          accuracy: 'conservative_estimate',
+        };
+      },
+    },
     async model(body) {
       const inputs = body.input as ProviderInput[];
       const prompt = [...inputs].reverse().find(({ role }) => role === 'user')?.content?.[0]?.text;
@@ -70,12 +79,12 @@ it('recovers concurrent Runs from a long SQLite history and applies each survivi
         workspaceId: route.workspaceId,
         sessionId,
         content: [{ type: 'text', text: prompt }],
-        config: runConfig,
+        config: { ...runConfig, compaction: { enabled: false } },
       });
     await f.runtime.loop.drive(f.task.runId, signal);
     const historyCount = 32;
     const historicalPrompt = (index: number) =>
-      `History entry ${index}\n${'Archived material. '.repeat(128)}`;
+      `History entry ${index}\n${'Archived material. '.repeat(197)}`;
     for (let index = 0; index < historyCount; index++) {
       const run = await submit(route.sessionId, historicalPrompt(index));
       await f.runtime.loop.drive(run.runId, signal);
@@ -154,7 +163,9 @@ it('recovers concurrent Runs from a long SQLite history and applies each survivi
     ]);
     const longReplay = replay.get('recover long history')!;
     const initialLong = initial.get('recover long history')!;
-    expect(initialLong[0]?.content?.[0]?.text?.startsWith(ENDED_HISTORY_CONTEXT_PREFIX)).toBe(true);
+    expect(
+      initialLong.some(({ content }) => content?.[0]?.text?.startsWith(ENDED_HISTORY_CONTEXT_PREFIX)),
+    ).toBe(true);
     expect(hash(longReplay.slice(0, -2))).toBe(hash(initialLong));
     for (const [prompt, inputs] of replay) {
       const callId = `call_${jobs.get(prompt)}`;

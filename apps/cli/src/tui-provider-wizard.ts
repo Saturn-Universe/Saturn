@@ -28,24 +28,26 @@ import {
 } from './terminal-text.js';
 import { formatTokenCompact } from './usage.js';
 
+type ProviderReloadState = 'saved' | 'reloading' | 'active' | 'deferred' | 'shadowed' | 'failed';
+
 export interface ProviderWizardResult {
   readonly saved: boolean;
   readonly provider?: string;
   readonly models?: readonly string[];
   readonly defaultModel?: string;
   readonly defaultProfile?: string;
-  readonly deferredReload?: boolean;
+  readonly reloadState?: ProviderReloadState;
 }
 
 export interface ProviderWizardDeps {
   readonly workdir: string;
+  readonly configFile?: string;
   readonly env?: NodeJS.ProcessEnv;
-  readonly isRunActive?: () => boolean;
   readonly onSavedReload?: (result: {
     readonly provider: string;
     readonly defaultModel: string;
     readonly defaultProfile: string;
-  }) => Promise<void>;
+  }) => Promise<void | 'deferred' | 'shadowed'>;
   readonly inspectPresets?: typeof inspectProviderPresets;
   readonly suggestName?: typeof suggestCustomProviderName;
   readonly discoverModels?: typeof discoverProviderModels;
@@ -72,7 +74,7 @@ type WizardStep =
   | 'saving'
   | 'done';
 
-type DoneButton = 'test' | 'finish';
+type DoneButton = 'test' | 'reload' | 'finish';
 
 export interface ProviderWizardView {
   readonly step: WizardStep;
@@ -99,7 +101,7 @@ export interface ProviderWizardView {
     readonly defaultModel: string;
     readonly defaultProfile: string;
     readonly modelCount: number;
-    readonly deferredReload: boolean;
+    readonly reloadState: ProviderReloadState;
   };
   readonly doneFocus: DoneButton;
   readonly testState:
@@ -481,9 +483,15 @@ export function renderProviderWizardOverlay(
         body.push(
           `${p.green('✓')} ${p.whiteBold(truncateMiddle(summary.defaultProfile, Math.max(4, innerWidth - 2)))}`,
         );
-        const detail = summary.deferredReload
-          ? `已保存 ${summary.modelCount} 个模型 · 当前任务结束后生效`
-          : `已导入 ${summary.modelCount} 个模型，已设为当前默认`;
+        const state = {
+          saved: '',
+          reloading: `${spin} 正在重新加载配置`,
+          active: '当前模型已切换',
+          deferred: '任务结束后可重新加载',
+          shadowed: '当前 Host 配置优先，请检查同名 Provider 或显式配置文件',
+          failed: '重新加载失败，可重试',
+        }[summary.reloadState];
+        const detail = [`已保存 ${summary.modelCount} 个模型`, state].filter(Boolean).join(' · ');
         body.push(`  ${p.dim(truncateDisplay(detail, Math.max(4, innerWidth - 2)))}`);
       }
       if (view.testState.kind === 'testing') {
@@ -498,15 +506,23 @@ export function renderProviderWizardOverlay(
       const testLabel =
         view.testState.kind === 'passed' || view.testState.kind === 'failed' ? '重新测试' : '测试连接';
       const testBtn =
-        view.doneFocus === 'test'
-          ? `${p.brightCyan('▸')} ${p.whiteBold(`[ ${testLabel} ]`)}`
-          : `  ${p.dim(`[ ${testLabel} ]`)}`;
+        summary?.reloadState === 'shadowed'
+          ? undefined
+          : view.doneFocus === 'test'
+            ? `${p.brightCyan('▸')} ${p.whiteBold(`[ ${testLabel} ]`)}`
+            : `  ${p.dim(`[ ${testLabel} ]`)}`;
       const finishBtn =
         view.doneFocus === 'finish'
           ? `${p.brightCyan('▸')} ${p.whiteBold('[ 完成 ]')}`
           : `  ${p.dim('[ 完成 ]')}`;
       body.push('');
-      body.push(`  ${testBtn}    ${finishBtn}`);
+      const reloadBtn =
+        summary?.reloadState === 'failed' || summary?.reloadState === 'deferred'
+          ? view.doneFocus === 'reload'
+            ? `${p.brightCyan('▸')} ${p.whiteBold('[ 重新加载 ]')}`
+            : `  ${p.dim('[ 重新加载 ]')}`
+          : undefined;
+      body.push(`  ${[testBtn, reloadBtn, finishBtn].filter(Boolean).join('    ')}`);
       break;
     }
   }
@@ -557,6 +573,8 @@ export function createProviderWizardSession(
   let manualModel = '';
   let error: string | undefined;
   let savedSummary: ProviderWizardView['savedSummary'];
+  let writing = false;
+  let closeWhenSettled = false;
   let doneFocus: DoneButton = 'finish';
   let testState: ProviderWizardView['testState'] = { kind: 'idle' };
 
@@ -574,12 +592,21 @@ export function createProviderWizardSession(
     pastedTrimmed = false;
   };
 
-  const finish = (result: ProviderWizardResult) => {
+  const finish = () => {
     if (closed) return;
+    if (writing || savedSummary?.reloadState === 'reloading') {
+      closeWhenSettled = true;
+      return;
+    }
     closed = true;
     abortInFlight();
     clearSecret();
-    onResolve(result);
+    if (!savedSummary) {
+      onResolve({ saved: false });
+      return;
+    }
+    const { modelCount: _modelCount, reloadState, ...saved } = savedSummary;
+    onResolve({ saved: true, ...saved, reloadState });
   };
 
   void inspectPresets(deps.workdir, env)
@@ -670,6 +697,25 @@ export function createProviderWizardSession(
       });
   };
 
+  const reloadSaved = async () => {
+    if (!savedSummary || !deps.onSavedReload || savedSummary.reloadState === 'reloading') return;
+    const { provider, defaultModel, defaultProfile } = savedSummary;
+    savedSummary = { ...savedSummary, reloadState: 'reloading' };
+    notify();
+    let reloadState: ProviderReloadState;
+    try {
+      const outcome = await deps.onSavedReload({ provider, defaultModel, defaultProfile });
+      reloadState = outcome ?? 'active';
+    } catch {
+      reloadState = 'failed';
+    }
+    if (closed) return;
+    savedSummary = { ...savedSummary, reloadState };
+    if (closeWhenSettled) return finish();
+    doneFocus = reloadState === 'failed' || reloadState === 'deferred' ? 'reload' : 'finish';
+    notify();
+  };
+
   const commitModels = (models: readonly string[], defaultModel: string) => {
     const id = resolvedProviderId();
     const validationError = validateProviderModels(id, models, protocol, discovered, apiKey);
@@ -700,6 +746,7 @@ export function createProviderWizardSession(
         if (closed || activeAbort !== controller || controller.signal.aborted) return;
         activeAbort = undefined;
       }
+      writing = true;
       await saveLogin(
         {
           providerId: id,
@@ -715,24 +762,24 @@ export function createProviderWizardSession(
         env,
       );
       clearSecret();
+      writing = false;
       const defaultProfile = `${id}/${defaultModel}`;
-      const deferredReload = Boolean(deps.isRunActive?.());
-      if (!deferredReload && deps.onSavedReload) {
-        await deps.onSavedReload({ provider: id, defaultModel, defaultProfile });
-      }
-      if (closed) return;
       savedSummary = {
         provider: id,
         defaultModel,
         defaultProfile,
         modelCount: models.length,
-        deferredReload,
+        reloadState: 'saved',
       };
+      if (closeWhenSettled) return finish();
       doneFocus = 'finish';
       testState = { kind: 'idle' };
       step = 'done';
       notify();
+      await reloadSaved();
     })().catch((err) => {
+      writing = false;
+      if (closeWhenSettled) return finish();
       if (closed) return;
       step = candidates.length > 0 ? 'model-select' : 'model-manual';
       error = errorMessage(err);
@@ -741,13 +788,13 @@ export function createProviderWizardSession(
   };
 
   const triggerConnectionTest = () => {
-    if (!savedSummary || testState.kind === 'testing') return;
+    if (!savedSummary || savedSummary.reloadState === 'shadowed' || testState.kind === 'testing') return;
     testState = { kind: 'testing' };
     notify();
     const started = now();
     const profile = savedSummary.defaultProfile;
     void (async () => {
-      const entry = await resolveEndpoint(profile, deps.workdir, env);
+      const entry = await resolveEndpoint(profile, deps.workdir, env, deps.configFile);
       await runTest(entry.baseUrl, entry.key, entry.model, entry.protocol);
       if (closed) return;
       testState = { kind: 'passed', elapsedMs: Math.max(1, Math.round(now() - started)) };
@@ -765,16 +812,22 @@ export function createProviderWizardSession(
 
   const handlePaste = (content: string) => {
     if (closed) return;
-    const cleaned = sanitizeLine(content);
-    if (!cleaned) return;
     if (step === 'api-key') {
-      const trimmed = cleaned.trim();
-      pastedTrimmed = trimmed.length !== cleaned.length;
-      apiKey = (apiKey + trimmed).slice(0, 512);
+      const trimmed = content.trim();
+      if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+        error = '请粘贴一行有效的 API Key。';
+        notify();
+        return;
+      }
+      if (!trimmed) return;
+      pastedTrimmed = trimmed.length !== content.length;
+      apiKey += trimmed;
       error = undefined;
       notify();
       return;
     }
+    const cleaned = sanitizeLine(content);
+    if (!cleaned) return;
     if (step === 'custom-endpoint') {
       baseUrl = appendSingleLine(baseUrl, cleaned.trim(), 512);
       error = undefined;
@@ -809,17 +862,7 @@ export function createProviderWizardSession(
   const handleKey = (str: string | undefined, key: readline.Key) => {
     if (closed) return;
     if (key.ctrl && key.name === 'c') {
-      finish(
-        savedSummary
-          ? {
-              saved: true,
-              provider: savedSummary.provider,
-              defaultModel: savedSummary.defaultModel,
-              defaultProfile: savedSummary.defaultProfile,
-              deferredReload: savedSummary.deferredReload,
-            }
-          : { saved: false },
-      );
+      finish();
       return;
     }
 
@@ -829,7 +872,7 @@ export function createProviderWizardSession(
 
     switch (step) {
       case 'loading-presets': {
-        if (isEsc) finish({ saved: false });
+        if (isEsc) finish();
         return;
       }
 
@@ -841,7 +884,7 @@ export function createProviderWizardSession(
             selectedIndex = 0;
             notify();
           } else {
-            finish({ saved: false });
+            finish();
           }
           return;
         }
@@ -1087,7 +1130,7 @@ export function createProviderWizardSession(
           return;
         }
         if (printable && str) {
-          apiKey = appendSingleLine(apiKey, str, 512);
+          apiKey += str;
           pastedTrimmed = false;
           error = undefined;
           notify();
@@ -1247,39 +1290,28 @@ export function createProviderWizardSession(
 
       case 'done': {
         if (isEsc) {
-          finish({
-            saved: true,
-            ...(savedSummary
-              ? {
-                  provider: savedSummary.provider,
-                  defaultModel: savedSummary.defaultModel,
-                  defaultProfile: savedSummary.defaultProfile,
-                  deferredReload: savedSummary.deferredReload,
-                }
-              : {}),
-          });
+          finish();
           return;
         }
         if (key.name === 'left' || key.name === 'right' || key.name === 'tab') {
-          doneFocus = doneFocus === 'finish' ? 'test' : 'finish';
+          const buttons: readonly DoneButton[] =
+            savedSummary?.reloadState === 'failed' || savedSummary?.reloadState === 'deferred'
+              ? ['test', 'reload', 'finish']
+              : savedSummary?.reloadState === 'shadowed'
+                ? ['finish']
+                : ['test', 'finish'];
+          const direction = key.name === 'left' ? -1 : 1;
+          doneFocus = buttons[(buttons.indexOf(doneFocus) + direction + buttons.length) % buttons.length]!;
           notify();
           return;
         }
         if (isEnter) {
           if (doneFocus === 'test') {
             triggerConnectionTest();
+          } else if (doneFocus === 'reload') {
+            void reloadSaved();
           } else {
-            finish({
-              saved: true,
-              ...(savedSummary
-                ? {
-                    provider: savedSummary.provider,
-                    defaultModel: savedSummary.defaultModel,
-                    defaultProfile: savedSummary.defaultProfile,
-                    deferredReload: savedSummary.deferredReload,
-                  }
-                : {}),
-            });
+            finish();
           }
         }
         return;
@@ -1292,7 +1324,7 @@ export function createProviderWizardSession(
       step === 'loading-presets' ||
       step === 'probing' ||
       step === 'saving' ||
-      (step === 'done' && testState.kind === 'testing'),
+      (step === 'done' && (testState.kind === 'testing' || savedSummary?.reloadState === 'reloading')),
     view: (): ProviderWizardView => ({
       step,
       custom,
@@ -1319,6 +1351,6 @@ export function createProviderWizardSession(
     }),
     handleKey,
     handlePaste,
-    cancel: () => finish({ saved: false }),
+    cancel: finish,
   };
 }

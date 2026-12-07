@@ -119,6 +119,7 @@ async function main(): Promise<void> {
         if (store!.failure) throw store!.failure;
         return statusSnapshot();
       },
+      prepareIdleShutdown: runtime.prepareIdleShutdown,
       shutdown: requestShutdown,
     });
     const writers = new Map<import('node:net').Socket, HostReplyWriter>();

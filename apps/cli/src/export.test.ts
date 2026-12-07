@@ -163,6 +163,17 @@ describe('session JSONL export', () => {
     },
   );
 
+  it('preserves an existing draft even when the exported session is empty', async () => {
+    tempDir = await mkdtemp(path.join(os.tmpdir(), 'saturn-export-'));
+    const target = path.join(tempDir, 'notes.md');
+    await writeFile(target, 'keep this draft');
+    sendCommand.mockResolvedValueOnce({ sessionId: 'test', through: '0', records: [] });
+    await expect(
+      exportSessionToJsonl({ workdir: tempDir, sessionId: 'test', outputPath: target, sendCommand }),
+    ).rejects.toThrow('已存在');
+    expect(await readFile(target, 'utf8')).toBe('keep this draft');
+  });
+
   it('builds default filenames with short session id and timestamp', () => {
     const name = defaultExportFilename('sess-abcdef987654', new Date(2026, 10, 26, 21, 30, 5));
     expect(name).toBe('saturn-export-sess-abc-20261126-213005.jsonl');

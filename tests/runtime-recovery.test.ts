@@ -11,6 +11,36 @@ import { toolHarness } from './fixtures/tool-fixtures.js';
 import { callItem, nativeResponse, textItem, reasoningItem } from './fixtures/responses-fixtures.js';
 import { config, hash } from './fixtures/event-fixtures.js';
 
+it('reports delivery failure instead of completing a run with missing sandbox outputs', async () => {
+  const f = await runtimeHarness();
+  try {
+    const loop = createRunLoop({
+      ...f.runtime.deps,
+      journal: f.runtime.journal,
+      state: f.store.stateReader,
+      environment: f.environment,
+      agent: f.runtime.agent,
+      tools: f.store.toolReader,
+      beforeComplete: async () => ({
+        code: 'JOB_EXPORT_FAILED',
+        message: 'Missing output',
+        retryable: false,
+      }),
+    });
+    await loop.drive(f.task.runId, new AbortController().signal);
+    const receipt = await f.store.receipt(`run:${f.task.runId}:terminal`);
+    expect(receipt?.events).toContainEqual(
+      expect.objectContaining({
+        type: 'run.failed',
+        payload: expect.objectContaining({ error: expect.objectContaining({ code: 'JOB_EXPORT_FAILED' }) }),
+      }),
+    );
+    expect((await f.store.stateReader.run(f.task.runId)).status).toBe('failed');
+  } finally {
+    await f.close();
+  }
+});
+
 function gate() {
   let release!: () => void;
   const promise = new Promise<void>((resolve) => {

@@ -1,6 +1,6 @@
 import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { EventEmitter } from 'node:events';
-import type { ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   access,
@@ -198,6 +198,16 @@ function createMockRunner(
     operations,
     execCalls,
   };
+}
+
+function environmentText(body: Record<string, unknown>): string {
+  const inputs = body.input as { role?: string; content?: { text?: string }[] }[];
+  return inputs
+    .filter((item) => item.role === 'user')
+    .flatMap((item) => item.content ?? [])
+    .map((part) => part.text ?? '')
+    .filter((text) => text.startsWith('背景数据：'))
+    .join('\n');
 }
 
 function fixtureCapabilitiesToml(caps: {
@@ -444,6 +454,7 @@ backend = "host"
   it('binds Host workers to session assets first and rejects escaping assignments', async () => {
     const directory = await mkdtemp(path.resolve('.tmp/host-scope-'));
     const root = path.join(await realpath(directory), 'workspace');
+    await mkdir(root);
     const outside = path.join(path.dirname(root), 'outside');
     const { assetsDir } = resolveSessionPaths(root, 'session-a');
     const assetsTask = path.join(assetsDir, 'task-a');
@@ -526,7 +537,7 @@ backend = "host"
     const f = await createSandboxHarness(
       (body) => {
         const inputs = body.input as { type: string; call_id?: string; output?: string }[];
-        if (String(body.instructions).includes('Bound workSubpath: task-a')) {
+        if (environmentText(body).includes('Bound workSubpath: task-a')) {
           const last = inputs
             .filter(({ type, call_id }) => type === 'function_call_output' && call_id?.startsWith('scoped'))
             .at(-1);
@@ -609,10 +620,10 @@ allow_target_services = true
       await expect(readFile(path.join(taskDir, 'output.txt'), 'utf8')).resolves.toBe('worker output');
       await expect(readFile(path.join(root, 'main-output.txt'), 'utf8')).resolves.toBe('main output');
       const scoped = f.fixture.requests.find(({ body }) =>
-        String(body.instructions).includes('Bound workSubpath: task-a'),
+        environmentText(body).includes('Bound workSubpath: task-a'),
       )!;
-      expect(String(scoped.body.instructions)).toContain(`Workspace root: ${taskDir}`);
-      expect(String(scoped.body.instructions)).not.toContain('UNSAFE HOST FALLBACK ACTIVE');
+      expect(environmentText(scoped.body)).toContain(`Workspace root: ${taskDir}`);
+      expect(environmentText(scoped.body)).not.toContain('UNSAFE HOST FALLBACK ACTIVE');
       expect(vi.mocked(envProbe.collectWorkspaceSnapshot)).toHaveBeenCalledWith(taskDir);
       expect(
         (scoped.body.tools as { name: string }[]).some(({ name }) => name.startsWith('sandbox_target_')),
@@ -863,6 +874,165 @@ allowed_tools = ["device_report"]
     60000,
   );
 
+  it.each([0, 1])(
+    'recovers a registered main job with exit code %s across a Host restart before delivery',
+    async (exitCode) => {
+      const stub = createMockRunner();
+      const f = await createSandboxHarness(
+        (_body, index) => ({
+          response:
+            index < 2 ? nativeResponse([callItem('job_report', '{}', `report-${index}`)]) : nativeResponse(),
+        }),
+        { mode: 'report-mode@1', runner: stub.runner },
+      );
+      try {
+        const startJob = vi
+          .spyOn(stub.runner, 'buildExecProcessInput')
+          .mockImplementation((id, _workdir, input) => {
+            const { spec } = stub.started.find(({ containerId }) => id === containerId)!;
+            const output = path.join(spec.workDirHost, input.args[3]!, 'report.txt');
+            return {
+              program: process.execPath,
+              args: [
+                '-e',
+                [
+                  'const fs = require("node:fs");',
+                  'fs.mkdirSync(require("node:path").dirname(process.argv[1]), { recursive: true });',
+                  'fs.writeFileSync(process.argv[1], "sandbox report");',
+                  'process.exit(Number(process.argv[2]));',
+                ].join(' '),
+                output,
+                String(exitCode),
+              ],
+              cwd: f.root,
+              stopCommand: { program: process.execPath, args: ['-e', ''], cwd: f.root },
+            };
+          });
+        vi.spyOn(stub.runner, 'spawnExec').mockImplementation((id, command, _workdir, signal) => {
+          const { spec } = stub.started.find(({ containerId }) => id === containerId)!;
+          const output = path.join(spec.workDirHost, ...command.at(-1)!.split('/').slice(2));
+          return spawn(
+            process.execPath,
+            ['-e', 'process.stdout.write(require("node:fs").readFileSync(process.argv[1]));', output],
+            {
+              cwd: f.root,
+              signal,
+              windowsHide: true,
+            },
+          );
+        });
+        await writeFile(
+          path.join(f.home, 'package.json'),
+          JSON.stringify({
+            name: 'registered-job-fixture',
+            type: 'module',
+            private: true,
+            peerDependencies: { '@saturn-universe/plugin-sdk': SATURN_PLUGIN_SDK_VERSION },
+          }),
+        );
+        await writeFile(
+          path.join(f.home, 'report.mjs'),
+          `
+export default { id: 'report', kind: 'saturn-registrar', apiVersion: 1, version: '1',
+  setup(api) {
+    const job = api.defineSandboxJob({ id: 'report', program: '/usr/bin/report',
+      outputs: [{ path: 'report.txt', maxBytes: 4096 }] });
+    api.registerTool({ name: 'job_report', version: '1', description: 'Build a fixture report',
+      source: { kind: 'plugin', sourceId: 'report' }, effects: 'non_idempotent_write',
+      inputSchema: { type: 'object', additionalProperties: false }, supportsIdempotencyKey: true,
+      supportsReconcile: false, concurrency: 'serial_per_run', timeoutMs: 10000 }, {
+      async invoke(_, ctx) {
+        const { handle } = await job.start(ctx);
+        let state;
+        do {
+          await new Promise(resolve => setTimeout(resolve, 40));
+          state = await job.read(ctx, handle);
+        } while (['starting', 'running'].includes(state.status));
+        return { effect: 'applied', outcome: { status: 'success', content: [{ type: 'text', text: handle }] } };
+      }
+    });
+  }
+};`,
+        );
+        await writeFile(
+          f.configFile,
+          (await readFile(f.configFile, 'utf8')) +
+            `
+[modes."report-mode@1".sandbox]
+backend = "docker"
+image = "saturn-sandbox:latest"
+network = "none"
+retention = { mode = "on_success" }
+[modes."report-mode@1".tools]
+process_manager = true
+workspace_tools = false
+[modes."report-mode@1".plugins.report]
+enabled = true
+entry = "./report.mjs"
+allowed_tools = ["job_report"]
+`,
+        );
+        await f.start();
+        const { workspaceId, sessionId } = await f.createWorkspaceAndSession();
+        const { runId, turnId } = (await f.send({
+          type: 'run.submit',
+          input: { workspaceId, sessionId, content: [{ type: 'text', text: 'Build a fixture report.' }] },
+        })) as { runId: RunId; turnId: TurnId };
+        async function approve(approved: boolean) {
+          const [pending] = await f.store.toolReader.pending(turnId);
+          await f.send({
+            type: 'tool.approval.resolve',
+            resume: true,
+            decision: {
+              approvalId: pending!.approval!.request.approvalId,
+              toolCallId: pending!.call.id,
+              approved,
+              decidedAt: new Date().toISOString(),
+              decidedBy: 'test',
+              reason: 'Select only the first report',
+            },
+          });
+        }
+        await f.waitFor(runId, 'paused');
+        await approve(true);
+        await expect.poll(() => f.fixture.requests.length).toBe(2);
+        await f.waitFor(runId, 'paused');
+        const workDir = stub.started[0]!.spec.workDirHost;
+        const [jobDirectory] = (await readdir(workDir)).filter((name) => name.startsWith('.saturn-job-'));
+        const unpublished = path.join(workDir, jobDirectory!, 'report.txt');
+        expect(await readFile(unpublished, 'utf8')).toBe('sandbox report');
+        await f.stop();
+        await f.start();
+        await expect.poll(() => stub.started.length).toBe(2);
+        expect(stub.started[1]!.spec.workDirHost).toBe(workDir);
+        expect(await readFile(unpublished, 'utf8')).toBe('sandbox report');
+        await approve(false);
+        await f.waitFor(runId, exitCode === 0 ? 'completed' : 'failed');
+        expect(startJob).toHaveBeenCalledTimes(1);
+        const jobs = path.join(workspaceDataDir(f.root), 'sessions', sessionId, 'plugins', 'report', 'jobs');
+        if (exitCode === 0) {
+          const [job] = await readdir(jobs);
+          expect(await readFile(path.join(jobs, job!, 'files', 'report.txt'), 'utf8')).toBe('sandbox report');
+          await expect
+            .poll(async () =>
+              access(unpublished).then(
+                () => true,
+                () => false,
+              ),
+            )
+            .toBe(false);
+        } else {
+          const result = await f.send({ type: 'run.query', runId });
+          expect(result).toMatchObject({ error: { code: 'JOB_EXPORT_FAILED' } });
+          expect(await readFile(unpublished, 'utf8')).toBe('sandbox report');
+          await expect(access(jobs)).rejects.toMatchObject({ code: 'ENOENT' });
+        }
+      } finally {
+        await f.close();
+      }
+    },
+  );
+
   it('enforces fail-closed onActivate preflight, cleans orphan containers, and supports explicit unsafe fallback', async () => {
     const missingDaemon = createMockRunner({
       runtimeOk: false,
@@ -1067,7 +1237,7 @@ text = "SANDBOX_WORKER_FIXTURE"
       ).resolves.toBeUndefined();
 
       // Environment context enriched with Sandbox probe, container workdir, boundaries, and no readonly command list
-      const mainInstructions = String(f.fixture.requests[0]!.body.instructions);
+      const mainInstructions = environmentText(f.fixture.requests[0]!.body);
       expect(mainInstructions).toContain('Workspace root: /workspace');
       expect(mainInstructions).not.toContain(`Workspace root: ${f.root}`);
       expect(mainInstructions).not.toContain('Available read-only commands:');
@@ -1289,8 +1459,8 @@ fallback_policy = "fail_closed"
       expect(toolNames).toEqual(
         expect.arrayContaining(['sandbox_target_up', 'sandbox_target_down', 'sandbox_target_logs']),
       );
-      expect(String(req.instructions)).toContain('Sandbox boundaries:');
-      expect(String(req.instructions)).toContain('sandbox_target_up');
+      expect(environmentText(req)).toContain('Sandbox boundaries:');
+      expect(environmentText(req)).toContain('sandbox_target_up');
     } finally {
       await sec.close();
     }

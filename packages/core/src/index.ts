@@ -10,6 +10,7 @@ export * from './workspace-uri.js';
 export * from './runtime-hooks.js';
 export * from './telemetry.js';
 export * from './tool-definition.js';
+export * from './token-estimator.js';
 export * from './wait-for-operation.js';
 import type {
   ArtifactRef,

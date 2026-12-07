@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { attach } from './attach.js';
-import { safeCode } from './cli-diagnostics.js';
 import type { RenderProgressEvent } from './renderer.js';
 import type { CliResult } from './results.js';
 
@@ -69,9 +68,7 @@ export function createReplRunObserver(
             (frame) => {
               if (signal.aborted) return;
               if (!frame.ok) {
-                onReconnect(
-                  `[Reconnecting] ${safeCode(frame.error.code)} (cursor=${frame.cursor ?? cursor})`,
-                );
+                onReconnect('连接中断，正在尝试重新连接以继续查看任务进度。');
                 return;
               }
               const page = frame.result;

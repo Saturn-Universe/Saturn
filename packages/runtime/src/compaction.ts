@@ -8,7 +8,7 @@ import {
   DEFAULT_PRUNER_TAIL_WINDOW_RATIO,
   DEFAULT_SUMMARY_MAX_HALVINGS,
   DEFAULT_SUMMARY_PREFLIGHT_WINDOW_RATIO,
-  estimateTextTokens,
+  estimateResponsesInputTokens,
   modelConfiguration,
   pruneTextMiddle,
   pruneToolOutcome,
@@ -29,6 +29,7 @@ import type {
   LoggerPort,
   MessageId,
   ModelGateway,
+  ModelCapabilities,
   ModelRequest,
   RequestId,
   ResponsesInputItem,
@@ -46,14 +47,38 @@ import type {
 import type { CommandDependencies } from './command-dependencies.js';
 
 const COMPACTION_SYSTEM_PROMPT = [
-  'You are compacting earlier conversation history for an autonomous engineering agent.',
+  'You are compacting earlier conversation history for an assistant continuing the user’s task.',
   'Produce a concise, factual state handoff summary that preserves:',
   '1. Original user objective and constraints.',
   '2. Concrete verified findings, file paths, symbol names, commands, and errors.',
-  '3. Completed edits/actions and current state.',
+  '3. Completed work, outstanding actions, and relevant draft text or decisions.',
   '4. Pending next steps and open questions.',
   'Rules: Be strictly concise and shorter than the source transcript. Omit verbose raw tool outputs and redundant prose. Output plain markdown only.',
 ].join('\n');
+
+function summaryInput(transcript: string, placement: ModelCapabilities['responses']['instructionPlacement']) {
+  const userPrompt =
+    'Summarize the following earlier conversation prefix for continued execution:\n\n' + transcript;
+  const fullInput: ResponsesInputItem[] = [
+    ...(placement === 'instructions'
+      ? []
+      : [
+          {
+            type: 'message' as const,
+            role: (placement === 'developer_item' ? 'developer' : 'system') as 'developer' | 'system',
+            content: [{ type: 'input_text' as const, text: COMPACTION_SYSTEM_PROMPT }],
+          },
+        ]),
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: userPrompt }] },
+  ];
+  return {
+    userPrompt,
+    responses: {
+      ...(placement === 'instructions' ? { instructions: COMPACTION_SYSTEM_PROMPT } : {}),
+      fullInput,
+    },
+  };
+}
 
 export type { AutoCompactionOptions } from '@saturn-universe/core';
 
@@ -205,6 +230,7 @@ export function preparePreflightSummaryPlan(
   units: readonly SurfaceUnit[],
   summaryContextWindow: number,
   options?: Pick<AutoCompactionOptions, 'preflightWindowRatio' | 'maxHalvings'>,
+  placement: ModelCapabilities['responses']['instructionPlacement'] = 'instructions',
 ): PreflightSummaryPlan | undefined {
   if (!units.length || !Number.isFinite(summaryContextWindow) || summaryContextWindow < 256) return undefined;
   const ratio = options?.preflightWindowRatio ?? DEFAULT_SUMMARY_PREFLIGHT_WINDOW_RATIO;
@@ -217,35 +243,14 @@ export function preparePreflightSummaryPlan(
   for (;;) {
     const items = candidateUnits.flatMap((unit) => unit.items);
     const transcript = serializeItemsForSummary(items);
-    const estimatedTokens = estimateTextTokens(COMPACTION_SYSTEM_PROMPT.length + transcript.length + 128);
+    const { responses } = summaryInput(transcript, placement);
+    const estimatedTokens = estimateResponsesInputTokens({ responses, tools: [] });
     const rawPrefixChars = candidateUnits.reduce((sum, unit) => sum + unit.estimatedChars, 0);
     if (estimatedTokens <= safeBudgetTokens) {
       return { units: candidateUnits, items, transcript, rawPrefixChars, estimatedTokens, halvings };
     }
-    if (halvings >= maxHalvings || candidateUnits.length <= 1) {
-      // Final safety clamp: proportionally prune transcript text so pre-flight window is strictly respected.
-      const maxTranscriptChars = Math.max(
-        256,
-        Math.floor(safeBudgetTokens * 3.2) - COMPACTION_SYSTEM_PROMPT.length - 128,
-      );
-      if (maxTranscriptChars < 256) return undefined;
-      const clamped = pruneTextMiddle(
-        transcript,
-        maxTranscriptChars,
-        Math.floor(maxTranscriptChars * 0.55),
-        Math.floor(maxTranscriptChars * 0.3),
-      ).text;
-      const clampedTokens = estimateTextTokens(COMPACTION_SYSTEM_PROMPT.length + clamped.length + 128);
-      if (clampedTokens > safeBudgetTokens) return undefined;
-      return {
-        units: candidateUnits,
-        items,
-        transcript: clamped,
-        rawPrefixChars,
-        estimatedTokens: clampedTokens,
-        halvings,
-      };
-    }
+    // Keep an oversized unit active rather than replacing text the summarizer did not see.
+    if (halvings >= maxHalvings || candidateUnits.length <= 1) return undefined;
     halvings += 1;
     candidateUnits = candidateUnits.slice(0, Math.max(1, Math.floor(candidateUnits.length / 2)));
   }
@@ -283,31 +288,16 @@ export async function generateCompactionSummary(
   }
   try {
     const { binding, capabilities } = await deps.gateway.describe(input.config.model);
-    const plan = preparePreflightSummaryPlan(input.units, capabilities.contextWindow, input.options);
+    const placement = capabilities.responses.instructionPlacement;
+    const plan = preparePreflightSummaryPlan(
+      input.units,
+      capabilities.contextWindow,
+      input.options,
+      placement,
+    );
     if (!plan) return { ok: false, reason: 'preflight_window_insufficient' };
 
-    const placement = capabilities.responses.instructionPlacement;
-    const userPrompt = [
-      'Summarize the following earlier conversation prefix for continued execution:',
-      '',
-      plan.transcript,
-    ].join('\n');
-    const fullInput: ResponsesInputItem[] = [
-      ...(placement !== 'instructions'
-        ? [
-            {
-              type: 'message' as const,
-              role: (placement === 'developer_item' ? 'developer' : 'system') as 'developer' | 'system',
-              content: [{ type: 'input_text' as const, text: COMPACTION_SYSTEM_PROMPT }],
-            },
-          ]
-        : []),
-      {
-        type: 'message',
-        role: 'user',
-        content: [{ type: 'input_text', text: userPrompt }],
-      },
-    ];
+    const { userPrompt, responses } = summaryInput(plan.transcript, placement);
     const reasoning =
       capabilities.responses.reasoningModel && capabilities.responses.reasoningEfforts.includes('low')
         ? { effort: 'low' as const }
@@ -324,8 +314,13 @@ export async function generateCompactionSummary(
         reasoning,
       }),
     );
-    const fullInputDigest = deps.hash(fullInput);
-    const maxOutputTokens = Math.min(2048, capabilities.maxOutputTokens);
+    const fullInputDigest = deps.hash(responses.fullInput);
+    const maxOutputTokens = Math.min(
+      2048,
+      capabilities.maxOutputTokens,
+      capabilities.contextWindow - plan.estimatedTokens,
+    );
+    if (maxOutputTokens < 1) return { ok: false, reason: 'preflight_window_insufficient' };
     const request: ModelRequest = {
       id: requestId,
       callGroupId: requestId,
@@ -348,8 +343,7 @@ export async function generateCompactionSummary(
         binding,
         epochId: deps.hash({ summarySessionId, turnId: input.turnId, configurationDigest, fullInputDigest }),
         decision: { kind: 'new' },
-        ...(placement === 'instructions' ? { instructions: COMPACTION_SYSTEM_PROMPT } : {}),
-        fullInput,
+        ...responses,
         fullInputDigest,
         configurationDigest,
         replaySources: [],
@@ -382,6 +376,13 @@ export async function generateCompactionSummary(
       signal: input.signal,
       timeoutMs: Math.max(1000, timeoutMs),
     });
+    if (response.finishReason !== 'stop') {
+      deps.logger?.info(
+        { runId: input.runId, turnId: input.turnId, finishReason: response.finishReason },
+        'Compaction summary did not finish; skipped',
+      );
+      return { ok: false, reason: 'incomplete_summary' };
+    }
     const summary = response.content
       .flatMap((part) => (part.type === 'text' ? [part.text] : []))
       .join('\n')

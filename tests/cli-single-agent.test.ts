@@ -498,6 +498,50 @@ it('restores a context checkpoint after Host restart without starting the settle
   }
 }, 45000);
 
+it('continues a partial writing response after a budget stop and Host restart', async () => {
+  const prompt = '撰写会议纪要，保留中文标题并列出待办事项。';
+  const draft = '## 会议纪要\n本次会议讨论了发布排期，并确定由李宁核对验收记录。';
+  const f = await setup((_body, index) => ({
+    response:
+      index === 0
+        ? nativeResponse([textItem(draft)], {
+            status: 'incomplete',
+            incomplete_details: { reason: 'max_output_tokens' },
+          })
+        : nativeResponse([textItem('## 待办事项\n- 李宁核对验收记录。')]),
+  }));
+  try {
+    const original = await submit(f, prompt);
+    await attach(f, original.runId, 'failed');
+    const terminal = facts(f.root).find((event: any) => event.event_type === 'run.failed');
+    expect(terminal.payload.error).toMatchObject({
+      budget: { resource: 'modelOutput' },
+      checkpoint: { summary: expect.stringContaining(draft) },
+    });
+    await f.crash();
+    await f.start();
+    const resume = () => f.cli('resume', original.runId, '--command-id', 'resume-writing');
+    const resumed = (await resume()).frames[0].result;
+    await attach(f, resumed.runId, 'completed');
+    expect((await resume()).frames[0].result.runId).toBe(resumed.runId);
+    expect(
+      (await f.cli('resume', original.runId, '--command-id', 'resume-writing-again')).frames[0],
+    ).toMatchObject({
+      ok: false,
+      error: { code: 'CHECKPOINT_ALREADY_RESUMED' },
+    });
+    expect(f.fixture.requests).toHaveLength(2);
+    const continuedText = (f.fixture.requests[1]!.body.input as { content?: { text?: string }[] }[])
+      .flatMap(({ content }) => content?.map(({ text }) => text) ?? [])
+      .join('\n');
+    expect(continuedText).toContain(prompt);
+    expect(continuedText).toContain(draft);
+    expect(facts(f.root).filter((event: any) => event.event_type === 'tool.call.started')).toHaveLength(0);
+  } finally {
+    await f.close();
+  }
+}, 45000);
+
 it('reports the allowance for a tool batch that cannot fit and starts none of its calls', async () => {
   const f = await setup(
     () => ({

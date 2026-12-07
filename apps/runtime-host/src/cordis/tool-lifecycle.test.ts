@@ -73,6 +73,61 @@ function toolOptions() {
   };
 }
 
+it('starts local tools and a responsive MCP server when another discovery times out', async () => {
+  const aborted = vi.fn();
+  vi.mocked(openMcpServer).mockImplementation(async (id, config, workspaceRoot, signal, artifacts) => {
+    if (id === 'slow') {
+      await new Promise<never>((_, reject) =>
+        signal!.addEventListener(
+          'abort',
+          () => {
+            aborted();
+            reject(signal!.reason);
+          },
+          { once: true },
+        ),
+      );
+    }
+    return connect(id, config, workspaceRoot, signal, artifacts);
+  });
+  const tools = toolOptions();
+  const host = await startHostContext(store, root, {
+    envProbe,
+    tools: {
+      ...tools,
+      config: {
+        ...tools.config,
+        mcpServers: {
+          ...tools.config.mcpServers,
+          slow: { transport: 'http', url: 'http://127.0.0.1:7890/mcp', timeout_ms: 60_000 },
+        },
+      },
+    },
+  });
+  dispose = host.dispose;
+  expect(aborted).toHaveBeenCalledOnce();
+  const active = host.ctx.saturnTools;
+  expect(active.mcpServers).toEqual([
+    expect.objectContaining({ id: 'local', discovery: 'ready', toolCount: 1 }),
+    expect.objectContaining({ id: 'slow', discovery: 'unavailable', toolCount: 0 }),
+  ]);
+  const config = {
+    toolSetVersion: active.defaultVersion({ ...defaultCapabilities, tools: true }),
+  } as RunConfig;
+  const snapshot = await active.registry.snapshot(config);
+  expect(snapshot.definitions.map(({ name }) => name)).toEqual(
+    expect.arrayContaining(['read_file', 'mcp_local_echo']),
+  );
+  const remote = snapshot.definitions.find(({ name }) => name === 'mcp_local_echo')!;
+  const { handler } = await active.registry.resolveFrozen(remote);
+  expect(
+    await handler.invoke({ text: 'echo response' }, { signal: new AbortController().signal } as ToolContext),
+  ).toMatchObject({
+    effect: 'none',
+    outcome: { status: 'success', content: [{ text: 'echo response' }] },
+  });
+}, 15_000);
+
 it('soft-deactivates all registered tools and finishes MCP disposal before closing the process manager', async () => {
   const order: string[] = [];
   vi.mocked(openMcpServer).mockImplementationOnce(async (...args) => {

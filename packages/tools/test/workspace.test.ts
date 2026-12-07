@@ -898,7 +898,7 @@ describe('workspace tools', () => {
       cancelled.abort(reason);
       expect(await wait).toBe(reason);
       await expect(
-        bindings.get('shell')!.handler.reconcile!('cancelled', scope as unknown as ToolContext),
+        bindings.get('shell')!.handler.reconcile!('cancelled', scope as unknown as ToolContext, { command }),
       ).resolves.toMatchObject({
         kind: 'completed',
         result: {

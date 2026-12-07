@@ -29,7 +29,7 @@ export {
 } from './session-results.js';
 export type { SessionSummary, SessionUsageReport, SessionUsageResult } from './session-results.js';
 export { parseRunProgressResult } from './run-event-results.js';
-export type { RunQueryResult } from './run-query-result.js';
+export type { RunQueryResult, ToolReconciliationPreview } from './run-query-result.js';
 export { parseHostStatusResult } from './host-status.js';
 export { validHostCommandResult, type HostCommandResults } from './host-results.js';
 export type { TeamInboxResult, TeamQueryResult } from './team-results.js';
@@ -300,6 +300,7 @@ const commandSchema = z.discriminatedUnion('type', [
     type: z.literal('session.list'),
     workspaceId: brandedId<'workspace'>().optional(),
     limit: z.number().int().min(1).max(MAX_SESSION_LIST_LIMIT).optional(),
+    offset: z.number().int().nonnegative().optional(),
   }),
   z.strictObject({
     type: z.literal('session.export'),
@@ -357,7 +358,11 @@ const commandSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('surface.query'), agentSessionId: brandedId<'agent-session'>() }),
   z.strictObject({ type: z.literal('context.query'), runId: brandedId<'run'>() }),
   z.strictObject({ type: z.literal('host.status') }),
-  z.strictObject({ type: z.literal('host.shutdown'), expectedEpoch: z.number().int().positive().optional() }),
+  z.strictObject({
+    type: z.literal('host.shutdown'),
+    expectedEpoch: z.number().int().positive().optional(),
+    ifIdle: z.boolean().optional(),
+  }),
   z.strictObject({
     type: z.literal('run.submit'),
     input: z.strictObject({

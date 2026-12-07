@@ -1402,38 +1402,55 @@ export function createWorkspaceTools(
           ),
         phase2 ? 35000 : 10000,
       ),
-      binding<WriteProcessInput>(
-        'write_process',
-        'Send up to 64 KiB of stdin to an owned process. Set eof:true explicitly to close stdin. A failed unconfirmed write must not be repeated with a new execution key.',
-        { process_id: handleSchema, input: { type: 'string', maxLength: 65536 }, eof: { type: 'boolean' } },
-        ['process_id'],
-        'non_idempotent_write',
-        handleResources,
-        async (input, context) => {
-          try {
-            return processObservation(
-              await processes().write(
-                input.process_id,
-                processScope(context),
-                {
-                  ...(input.input === undefined ? {} : { input: input.input }),
-                  ...(input.eof === undefined ? {} : { eof: input.eof }),
-                },
-                context.executionKey,
-              ),
-              'applied',
-            );
-          } catch (error) {
-            if (error instanceof RuntimeError && error.code === 'PROCESS_INPUT_UNKNOWN')
-              return {
-                outcome: {
-                  status: 'error',
-                  error: { code: error.code, message: error.message, retryable: false },
-                },
-                effect: 'unknown',
-              };
-            throw error;
-          }
+      writeProcessBinding(
+        binding<WriteProcessInput>(
+          'write_process',
+          'Send up to 64 KiB of stdin to an owned process. Set eof:true explicitly to close stdin. A failed unconfirmed write must not be repeated with a new execution key.',
+          { process_id: handleSchema, input: { type: 'string', maxLength: 65536 }, eof: { type: 'boolean' } },
+          ['process_id'],
+          'non_idempotent_write',
+          handleResources,
+          async (input, context) => {
+            try {
+              return processObservation(
+                await processes().write(
+                  input.process_id,
+                  processScope(context),
+                  {
+                    ...(input.input === undefined ? {} : { input: input.input }),
+                    ...(input.eof === undefined ? {} : { eof: input.eof }),
+                  },
+                  context.executionKey,
+                ),
+                'applied',
+              );
+            } catch (error) {
+              if (error instanceof RuntimeError && error.code === 'PROCESS_INPUT_UNKNOWN')
+                return {
+                  outcome: {
+                    status: 'error',
+                    error: { code: error.code, message: error.message, retryable: false },
+                    data: { process_id: input.process_id },
+                  },
+                  effect: 'unknown',
+                  evidenceRef: `process:${input.process_id}:stdin`,
+                };
+              throw error;
+            }
+          },
+        ),
+        async (key, context, value) => {
+          const { process_id } = value as unknown as WriteProcessInput;
+          const process = await processes().reconcileWrite(process_id, processScope(context), key);
+          if (!process) return;
+          return {
+            kind: 'completed',
+            evidenceRef: `process:${process_id}:stdin`,
+            result: {
+              toolCallId: key.split(':').at(-1)! as ToolCallId,
+              ...processObservation(process, 'applied'),
+            },
+          };
         },
       ),
       binding<ProcessHandleInput>(
@@ -1858,6 +1875,16 @@ function binding<T>(
   };
 }
 
+function writeProcessBinding(
+  binding: ToolBinding,
+  reconcile: NonNullable<ToolHandler['reconcile']>,
+): ToolBinding {
+  return {
+    definition: { ...binding.definition, version: '2', supportsReconcile: true },
+    handler: { ...binding.handler, reconcile },
+  };
+}
+
 function readonlyPathCandidates(command: string, args: readonly string[]): string[] {
   const candidates: string[] = [];
   for (const arg of args) {
@@ -2261,6 +2288,86 @@ function binaryFile() {
   return new RuntimeError('BINARY_FILE', 'File contains binary data or invalid UTF-8');
 }
 
+async function scanLinePage(chunks: AsyncIterable<Buffer>, offset: number, limit: number) {
+  const validator = new TextDecoder('utf-8', { fatal: true });
+  const line = Buffer.alloc(maxReadPageBytes + 1);
+  const rows: string[] = [];
+  let totalLines = 0;
+  let pageBytes = 0;
+  let lineBytes = 0;
+  let lineStart = 0;
+  let position = 0;
+  let pageFull = false;
+  let nextByteOffset: number | undefined;
+
+  const validate = (bytes: Buffer, stream: boolean) => {
+    if (bytes.includes(0)) throw binaryFile();
+    try {
+      validator.decode(bytes, { stream });
+    } catch {
+      throw binaryFile();
+    }
+  };
+  const endLine = (terminated: boolean) => {
+    const number = ++totalLines;
+    if (number >= offset && rows.length < limit && !pageFull) {
+      const prefix = number + ': ';
+      const prefixBytes = prefix.length + (rows.length ? 1 : 0);
+      const room = maxReadPageBytes - pageBytes - prefixBytes;
+      const length =
+        terminated && lineBytes <= line.length && line[lineBytes - 1] === 13 ? lineBytes - 1 : lineBytes;
+      if (length <= room) {
+        rows.push(prefix + decoder.decode(line.subarray(0, length)));
+        pageBytes += prefixBytes + length;
+      } else {
+        pageFull = true;
+        if (!rows.length) {
+          // Keep a UTF-8 prefix and expose the byte position for continuing this same line.
+          const partial = new TextDecoder('utf-8', { ignoreBOM: true }).decode(line.subarray(0, room), {
+            stream: true,
+          });
+          rows.push(prefix + partial);
+          nextByteOffset = lineStart + Buffer.byteLength(partial);
+        }
+      }
+    }
+    lineBytes = 0;
+  };
+
+  for await (const bytes of chunks) {
+    const bytesRead = bytes.length;
+    validate(bytes, true);
+    let start = 0;
+    while (start < bytesRead) {
+      const newline = bytes.indexOf(10, start);
+      const end = newline === -1 ? bytesRead : newline;
+      if (totalLines + 1 >= offset && rows.length < limit && !pageFull && lineBytes < line.length)
+        bytes.copy(line, lineBytes, start, Math.min(end, start + line.length - lineBytes));
+      lineBytes += end - start;
+      if (newline === -1) break;
+      endLine(true);
+      start = end + 1;
+      lineStart = position + start;
+    }
+    position += bytesRead;
+  }
+  validate(Buffer.alloc(0), false);
+  if (lineBytes) endLine(false);
+  const last = rows.length ? offset + rows.length - 1 : null;
+  const hasMore = nextByteOffset !== undefined || (last !== null && last < totalLines);
+  return {
+    text: rows.join('\n'),
+    data: {
+      totalLines,
+      startLine: rows.length ? offset : null,
+      endLine: last,
+      truncated: hasMore,
+      hasMore,
+      ...(nextByteOffset === undefined ? {} : { next_byte_offset: nextByteOffset }),
+    },
+  };
+}
+
 async function readLinePage(
   file: string,
   offset: number,
@@ -2275,92 +2382,30 @@ async function readLinePage(
     if (!info.isFile() || info.nlink !== 1) throw invalidPath();
     const hash =
       (versioned || record !== undefined) && info.size <= maxFileBytes ? createHash('sha256') : undefined;
-    const validator = new TextDecoder('utf-8', { fatal: true });
-    const chunk = Buffer.alloc(64 * 1024);
-    const line = Buffer.alloc(maxReadPageBytes + 1);
-    const rows: string[] = [];
-    let totalLines = 0;
-    let pageBytes = 0;
-    let lineBytes = 0;
-    let lineStart = 0;
-    let position = 0;
-    let pageFull = false;
-    let nextByteOffset: number | undefined;
-
-    const validate = (bytes: Buffer, stream: boolean) => {
-      if (bytes.includes(0)) throw binaryFile();
-      try {
-        validator.decode(bytes, { stream });
-      } catch {
-        throw binaryFile();
+    async function* chunks() {
+      const buffer = Buffer.alloc(64 * 1024);
+      let position = 0;
+      for (;;) {
+        signal.throwIfAborted();
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
+        if (!bytesRead) return;
+        position += bytesRead;
+        const bytes = buffer.subarray(0, bytesRead);
+        hash?.update(bytes);
+        yield bytes;
       }
-    };
-    const endLine = (terminated: boolean) => {
-      const number = ++totalLines;
-      if (number >= offset && rows.length < limit && !pageFull) {
-        const prefix = number + ': ';
-        const prefixBytes = prefix.length + (rows.length ? 1 : 0);
-        const room = maxReadPageBytes - pageBytes - prefixBytes;
-        const length =
-          terminated && lineBytes <= line.length && line[lineBytes - 1] === 13 ? lineBytes - 1 : lineBytes;
-        if (length <= room) {
-          rows.push(prefix + decoder.decode(line.subarray(0, length)));
-          pageBytes += prefixBytes + length;
-        } else {
-          pageFull = true;
-          if (!rows.length) {
-            // Keep a UTF-8 prefix and expose the byte position for continuing this same line.
-            const partial = new TextDecoder('utf-8', { ignoreBOM: true }).decode(line.subarray(0, room), {
-              stream: true,
-            });
-            rows.push(prefix + partial);
-            nextByteOffset = lineStart + Buffer.byteLength(partial);
-          }
-        }
-      }
-      lineBytes = 0;
-    };
-
-    for (;;) {
-      signal.throwIfAborted();
-      const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
-      if (!bytesRead) break;
-      const bytes = chunk.subarray(0, bytesRead);
-      validate(bytes, true);
-      if (position + bytesRead <= maxFileBytes) hash?.update(bytes);
-      let start = 0;
-      while (start < bytesRead) {
-        const newline = bytes.indexOf(10, start);
-        const end = newline === -1 ? bytesRead : newline;
-        if (totalLines + 1 >= offset && rows.length < limit && !pageFull && lineBytes < line.length)
-          bytes.copy(line, lineBytes, start, Math.min(end, start + line.length - lineBytes));
-        lineBytes += end - start;
-        if (newline === -1) break;
-        endLine(true);
-        start = end + 1;
-        lineStart = position + start;
-      }
-      position += bytesRead;
     }
-    validate(Buffer.alloc(0), false);
-    if (lineBytes) endLine(false);
-    const digest = position <= maxFileBytes ? hash?.digest('hex') : undefined;
-    const revision = versioned ? digest : undefined;
-    const last = rows.length ? offset + rows.length - 1 : null;
-    const hasMore = nextByteOffset !== undefined || (last !== null && last < totalLines);
+    const page = await scanLinePage(chunks(), offset, limit);
+    const digest = hash?.digest('hex');
     if (record) {
       if (fileRevision(await handle.stat()) !== fileRevision(info)) throw staleFile();
       signal.throwIfAborted();
       record(info, digest);
     }
-    return success((revision ? 'SHA-256: ' + revision + '\n' : '') + rows.join('\n'), 'none', {
+    const revision = versioned ? digest : undefined;
+    return success((revision ? 'SHA-256: ' + revision + '\n' : '') + page.text, 'none', {
+      ...page.data,
       ...(revision ? { sha256: revision } : {}),
-      totalLines,
-      startLine: rows.length ? offset : null,
-      endLine: last,
-      truncated: hasMore,
-      hasMore,
-      ...(nextByteOffset === undefined ? {} : { next_byte_offset: nextByteOffset }),
     });
   } finally {
     await handle.close();
@@ -2452,14 +2497,16 @@ async function readContainerBytePage(
     throw new RuntimeError('SANDBOX_UNAVAILABLE', 'Container file reading is unavailable');
   }
   const { bytes, more } = await backend.readContainerFile(containerPath, offset, pageBytes, signal, target);
-  let end = bytes.length;
-  if (more && (bytes[end - 1]! & 0xc0) === 0x80) {
-    // Trim partial trailing UTF-8 sequence if sliced mid-character.
-    do end--;
-    while (end > 0 && (bytes[end]! & 0xc0) === 0x80);
-  }
   if (bytes.includes(0)) throw binaryFile();
-  const body = decoder.decode(bytes.subarray(0, end));
+  // Streaming decode withholds only an incomplete trailing sequence. Keep byte offsets exact, including BOM.
+  let body: string;
+  try {
+    body = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes, { stream: more });
+  } catch {
+    throw binaryFile();
+  }
+  const end = Buffer.byteLength(body);
+  if (more && !end) throw binaryFile();
   return success(body, 'none', {
     truncated: more,
     ...(more ? { next_byte_offset: offset + end } : {}),
@@ -2474,42 +2521,21 @@ async function readContainerLinePage(
   signal: AbortSignal,
   target: ExecutionTarget,
 ): Promise<ToolObservation> {
-  if (!backend.readContainerFile) {
-    throw new RuntimeError('SANDBOX_UNAVAILABLE', 'Container file reading is unavailable');
-  }
-  const { bytes, more } = await backend.readContainerFile(
-    containerPath,
-    0,
-    maxReadPageBytes * 8,
-    signal,
-    target,
-  );
-  if (bytes.includes(0)) throw binaryFile();
-  const text = decoder.decode(bytes);
-  const lines = text.split(/\r?\n/);
-  if (lines.length > 0 && lines.at(-1) === '') lines.pop();
-  const rows: string[] = [];
-  let pageBytes = 0;
-  let truncated = more;
-  for (let i = offset - 1; i < lines.length && rows.length < limit; i++) {
-    const row = `${i + 1}: ${lines[i]!}`;
-    const cost = Buffer.byteLength(row, 'utf8') + (rows.length ? 1 : 0);
-    if (pageBytes + cost > maxReadPageBytes) {
-      truncated = true;
-      break;
+  const read = backend.readContainerFile?.bind(backend);
+  if (!read) throw new RuntimeError('SANDBOX_UNAVAILABLE', 'Container file reading is unavailable');
+  async function* chunks() {
+    let position = 0;
+    for (;;) {
+      signal.throwIfAborted();
+      const { bytes, more } = await read!(containerPath, position, maxReadPageBytes * 8, signal, target);
+      if (bytes.length) yield bytes;
+      if (!more) return;
+      if (!bytes.length) throw new RuntimeError('LOCAL_IO_ERROR', 'Container read returned no data');
+      position += bytes.length;
     }
-    rows.push(row);
-    pageBytes += cost;
   }
-  const last = rows.length ? offset + rows.length - 1 : null;
-  const hasMore = truncated || (last !== null && last < lines.length);
-  return success(rows.join('\n'), 'none', {
-    totalLines: lines.length,
-    startLine: rows.length ? offset : null,
-    endLine: last,
-    truncated: hasMore,
-    hasMore,
-  });
+  const page = await scanLinePage(chunks(), offset, limit);
+  return success(page.text, 'none', page.data);
 }
 
 function processScope(context: ToolContext): ProcessScope {

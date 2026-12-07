@@ -45,7 +45,11 @@ npm install -g @saturn-universe/cli
 saturn
 ```
 
+试用 **v0.1.4-dev.1** 可运行 `npm install -g @saturn-universe/cli@0.1.4-dev.1`。后续希望跟随开发版可执行 `npm install -g @saturn-universe/cli@dev`，不指定版本时安装稳定版。
+
 首次启动输入 `/provider` 交互配置模型（内置 OpenAI、Anthropic、Gemini、DeepSeek、OpenRouter、OpenCode Go / Zen 及自定义端点）。默认以 `default@1` 在宿主机直接运行，**无需 Docker**。
+
+在 v0.1.4-dev.1 中，退出终端会分离当前客户端，工作区 Host 继续运行。重新打开会话即可查看原任务，任务暂停时可以输入“继续”。工具结果待核对时，`/reconcile` 会展示已保留的句柄、原因或部分输出。确认生效后可以记录核对结论并继续，完整工具结果仍标为未取回。只有确认操作未生效时才选择重新执行。
 
 <details>
 <summary>其他安装方式（含沙箱镜像一键脚本 / 源码构建）</summary>
@@ -71,7 +75,7 @@ pnpm install --frozen-lockfile && pnpm build && pnpm link:cli
 
 </details>
 
-在 CI 或托管容器里，可由任务环境注入 `SATURN_PROVIDER_BASE_URL`、`SATURN_PROVIDER_PROTOCOL`、`SATURN_PROVIDER_MODEL` 和 `SATURN_PROVIDER_API_KEY`，再运行 `saturn exec --text "任务" --json`。如果密钥已通过其他环境变量注入，可将 `SATURN_PROVIDER_CREDENTIAL_REF` 指向 `env:变量名`。`exec` 会持续输出进度，并在 Run 结束后回收它自行启动的 Host。
+在 CI 或托管容器里，可由任务环境注入 `SATURN_PROVIDER_BASE_URL`、`SATURN_PROVIDER_PROTOCOL`、`SATURN_PROVIDER_MODEL` 和 `SATURN_PROVIDER_API_KEY`，再运行 `saturn exec --text "任务" --json`。如果密钥已通过其他环境变量注入，可将 `SATURN_PROVIDER_CREDENTIAL_REF` 指向 `env:变量名`。`exec` 会持续输出进度。Run 结束后共享 Host 继续运行，确认工作区已空闲时可执行 `saturn shutdown` 关闭它。
 
 ## 核心特色
 

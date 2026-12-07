@@ -50,6 +50,104 @@ async function readOptionalProjectMcpJson(filename: string): Promise<{
   }
 }
 
+export async function loadProviderConfiguration(
+  root: string,
+  explicitFile?: string,
+  env: NodeJS.ProcessEnv = process.env,
+) {
+  if (explicitFile && path.extname(explicitFile).toLowerCase() !== '.toml') throw invalid();
+  const userFilename = userConfigPath(env);
+  const candidates: Array<{
+    filename: string;
+    optional: boolean;
+    source: Exclude<ConfigSource, 'none'>;
+  }> = [
+    ...(explicitFile ? [{ filename: explicitFile, optional: false, source: 'explicit' as const }] : []),
+    {
+      filename: workspaceConfigPath(root),
+      optional: true,
+      source: 'workspace' as const,
+    },
+    {
+      filename: userFilename,
+      optional: true,
+      source: 'user' as const,
+    },
+  ];
+
+  let resolvedCatalog: ProviderCatalog | undefined;
+  let configSource: ConfigSource = 'none';
+  let configPath: string | undefined;
+
+  for (const candidate of candidates) {
+    const { optional, source } = candidate;
+    const filename = path.resolve(candidate.filename);
+    let text: string;
+    try {
+      text = await readFile(filename, 'utf8');
+    } catch (error) {
+      if (optional && (error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw invalid();
+    }
+    configSource = source;
+    configPath = filename;
+    resolvedCatalog = parseProviderToml(text);
+    break;
+  }
+
+  const usesUserFile =
+    configPath !== undefined &&
+    normalizeWorkspaceTrustPath(configPath) === normalizeWorkspaceTrustPath(userFilename);
+  const userCatalog = usesUserFile ? resolvedCatalog : await readOptionalUserCatalog(env);
+  const workspace = configSource === 'workspace' ? resolvedCatalog : undefined;
+  let catalog = resolvedCatalog;
+  const userProfileNames = new Set<string>();
+  if (usesUserFile) {
+    for (const { name } of userCatalog?.profiles ?? []) userProfileNames.add(name);
+  } else if (workspace && userCatalog) {
+    // Keep a Provider and its credential/routing settings in a single layer.
+    const workspaceProviders = new Set(workspace.profiles.map(({ providerId }) => providerId));
+    const workspaceNames = new Set(workspace.profiles.map(({ name }) => name));
+    const userProfiles = userCatalog.profiles.filter(
+      ({ providerId, name }) => !workspaceProviders.has(providerId) && !workspaceNames.has(name),
+    );
+    for (const { name } of userProfiles) userProfileNames.add(name);
+    const userDefault = userCatalog.defaultProfile;
+    const defaultProfile =
+      workspace.defaultProfile ??
+      (userDefault && userProfileNames.has(userDefault) ? userDefault : undefined);
+    catalog = {
+      ...workspace,
+      profiles: [...workspace.profiles, ...userProfiles],
+      providers: {
+        ...Object.fromEntries(
+          Object.entries(userCatalog.providers ?? {}).filter(([id]) => !workspaceProviders.has(id)),
+        ),
+        ...workspace.providers,
+      },
+      ...(defaultProfile ? { defaultProfile } : {}),
+    };
+  }
+
+  const environment = environmentProvider(catalog, env);
+  if (environment) {
+    catalog = {
+      ...(catalog ?? { taskProfiles: {} }),
+      defaultProfile: environment.name,
+      profiles: [...(catalog?.profiles ?? []), environment],
+    };
+  }
+  return {
+    catalog,
+    primaryCatalog: resolvedCatalog,
+    userCatalog,
+    userProfileNames,
+    ...(environment ? { environmentProfile: environment.name } : {}),
+    configSource: environment && configSource === 'none' ? ('environment' as const) : configSource,
+    configPath,
+  };
+}
+
 export async function loadHostConfiguration(
   root: string,
   explicitFile?: string,
@@ -68,48 +166,15 @@ export async function loadHostConfiguration(
   mcpServerMeta?: Readonly<Record<string, McpServerMeta>>;
   mcpJsonError?: string;
 }> {
-  if (explicitFile && path.extname(explicitFile).toLowerCase() !== '.toml') throw invalid();
-  const candidates: Array<{
-    filename: string;
-    optional: boolean;
-    source: Exclude<ConfigSource, 'none'>;
-  }> = [
-    ...(explicitFile ? [{ filename: explicitFile, optional: false, source: 'explicit' as const }] : []),
-    {
-      filename: workspaceConfigPath(root),
-      optional: true,
-      source: 'workspace' as const,
-    },
-    {
-      filename: userConfigPath(env),
-      optional: true,
-      source: 'user' as const,
-    },
-  ];
-
-  let resolvedCatalog: ProviderCatalog | undefined;
-  let configSource: ConfigSource = 'none';
-  let configPath: string | undefined;
-  let trusted = false;
-
-  for (const candidate of candidates) {
-    const { optional, source } = candidate;
-    const filename = path.resolve(candidate.filename);
-    let text: string;
-    try {
-      text = await readFile(filename, 'utf8');
-    } catch (error) {
-      if (optional && (error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      throw invalid();
-    }
-    trusted = source === 'user' || source === 'explicit';
-    configSource = source;
-    configPath = filename;
-    resolvedCatalog = parseProviderToml(text);
-    break;
-  }
-
-  const userCatalog = configSource === 'user' ? resolvedCatalog : await readOptionalUserCatalog(env);
+  const {
+    catalog,
+    primaryCatalog: resolvedCatalog,
+    userCatalog,
+    environmentProfile,
+    configSource,
+    configPath,
+  } = await loadProviderConfiguration(root, explicitFile, env);
+  const trusted = configSource === 'user' || configSource === 'explicit';
   const { modes, modePluginSources, modePackageDirectories } = await loadModeConfiguration(env, [
     ...(configSource !== 'user' && userCatalog?.modes
       ? [
@@ -137,7 +202,7 @@ export async function loadHostConfiguration(
   const mcpServerMeta: Record<string, McpServerMeta> = {};
 
   const primaryMcpServers = resolvedCatalog?.mcpServers;
-  if (primaryMcpServers && configSource !== 'none') {
+  if (primaryMcpServers && configSource !== 'none' && configSource !== 'environment') {
     for (const [id, server] of Object.entries(primaryMcpServers)) {
       mergedMcpServers[id] = server;
       mcpServerMeta[id] = {
@@ -148,7 +213,10 @@ export async function loadHostConfiguration(
     }
   }
 
-  if ((configSource === 'workspace' || configSource === 'none') && userCatalog?.mcpServers) {
+  if (
+    (configSource === 'workspace' || configSource === 'none' || configSource === 'environment') &&
+    userCatalog?.mcpServers
+  ) {
     const userPath = userConfigPath(env);
     for (const [id, server] of Object.entries(userCatalog.mcpServers)) {
       if (Object.hasOwn(mergedMcpServers, id)) continue;
@@ -177,20 +245,10 @@ export async function loadHostConfiguration(
   const hasMergedMcp = Object.keys(mergedMcpServers).length > 0;
   // A workspace-controlled TOML cannot select which Host secret to send to a remote endpoint.
   const webSearch = trusted ? resolvedCatalog?.webSearch : userCatalog?.webSearch;
-  const environment = environmentProvider(resolvedCatalog, env);
-  const catalog = modes
-    ? { ...(resolvedCatalog ?? { profiles: [], taskProfiles: {} }), modes }
-    : resolvedCatalog;
   return {
-    catalog: environment
-      ? {
-          ...(catalog ?? { taskProfiles: {} }),
-          defaultProfile: environment.name,
-          profiles: [...(catalog?.profiles ?? []), environment],
-        }
-      : catalog,
-    ...(environment ? { environmentProfile: environment.name } : {}),
-    configSource: environment && configSource === 'none' ? 'environment' : configSource,
+    catalog: modes ? { ...(catalog ?? { profiles: [], taskProfiles: {} }), modes } : catalog,
+    ...(environmentProfile ? { environmentProfile } : {}),
+    configSource,
     configPath,
     trustedMcp: trusted,
     trustedPlugins: trusted,
