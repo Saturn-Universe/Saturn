@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { attach } from './attach.js';
-import { CliError, safeCode } from './cli-diagnostics.js';
+import { safeCode } from './cli-diagnostics.js';
 import type { RenderProgressEvent } from './renderer.js';
 import type { CliResult } from './results.js';
 
@@ -46,7 +46,6 @@ export function createReplRunObserver(
       if (closed) return;
       let cursor = after;
       let lastPosition = -1n;
-      let recovered = false;
       const controller = new AbortController();
       const { signal } = controller;
       const aborted = new Promise<void>((resolve) =>
@@ -63,13 +62,7 @@ export function createReplRunObserver(
               runId,
               ...(interactiveProgress ? { interactiveProgress } : {}),
               initialPollMs: 16,
-              ...(recoverLocalHost && {
-                async recoverLocalHost(code, recoverySignal) {
-                  if (recovered) throw new CliError(code);
-                  recovered = true;
-                  await recoverLocalHost(code, recoverySignal);
-                },
-              }),
+              ...(recoverLocalHost && { recoverLocalHost }),
               values: { after: cursor, 'poll-ms': '100', 'timeout-ms': '0', reconnect: true },
               commandId: randomUUID(),
             },

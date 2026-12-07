@@ -34,12 +34,18 @@ it('applies authenticated board actions in the granted Run and records their act
       return { response: nativeResponse([textItem('Worker output')]) };
     }
     if (input.includes('BOARD_COORDINATE') && !input.includes('BOARD_HINT')) await hold;
-    const requestedApproval = input.includes('BOARD_APPROVAL') && !input.includes('function_call_output');
-    return {
-      response: nativeResponse(
-        requestedApproval ? [callItem('mcp_ledger_record', '{"message":"reviewed"}')] : [textItem('Ready')],
-      ),
-    };
+    const outputs = body.input as { type: string; call_id?: string }[];
+    const reviewed = outputs.some(
+      ({ type, call_id }) => type === 'function_call_output' && call_id === 'record',
+    );
+    if (input.includes('BOARD_APPROVAL') && !reviewed) {
+      const tools = body.tools as { name: string }[];
+      const call = tools.some(({ name }) => name === 'mcp_ledger_record')
+        ? callItem('mcp_ledger_record', '{"message":"reviewed"}', 'record')
+        : callItem('tool_search', '{"query":"ledger record"}', 'discover');
+      return { response: nativeResponse([call]) };
+    }
+    return { response: nativeResponse([textItem('Ready')]) };
   });
   const children = new Set();
   const credentials = new AccessStore(':memory:');

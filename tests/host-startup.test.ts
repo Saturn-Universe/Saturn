@@ -1,12 +1,14 @@
 import { expect, it, vi } from 'vitest';
-import { mkdtemp, realpath } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { connect } from 'node:net';
 import type { Socket } from 'node:net';
 import { once } from 'node:events';
 import { resolveHostEndpoint } from '@saturn-universe/protocol';
+import { createHostLogger } from '../apps/runtime-host/src/logger.js';
 
 const startup = vi.hoisted(() => {
+  const credential = 'fixture-host-private-credential';
   let recovered!: () => void;
   let lost!: () => void;
   let mutationStarted!: () => void;
@@ -24,6 +26,7 @@ const startup = vi.hoisted(() => {
     mutationStarted = resolve;
   });
   return {
+    credential,
     recovered,
     lost,
     ownership,
@@ -36,6 +39,14 @@ const startup = vi.hoisted(() => {
     mutationStarted,
     releaseMutation,
     handle: vi.fn(async (request: { command: { type: string } }) => {
+      if (request.command.type === 'context.query') {
+        throw Object.assign(
+          new TypeError(`context lookup failed for ${credential}`, {
+            cause: new Error(`store lookup failed for ${credential}`),
+          }),
+          { code: 'FIXTURE_QUERY_FAILED' },
+        );
+      }
       if (request.command.type === 'run.cancel') {
         mutationStarted();
         await mutation;
@@ -44,7 +55,7 @@ const startup = vi.hoisted(() => {
     }),
   };
 });
-vi.mock('@saturn-universe/storage', () => ({
+vi.mock('@saturn-universe/storage/open', () => ({
   openSqliteStore: async () => ({
     epoch: 1,
     workspaceRoots: async () => [],
@@ -55,13 +66,24 @@ vi.mock('@saturn-universe/storage', () => ({
   }),
 }));
 vi.mock('../apps/runtime-host/src/ownership.js', () => ({
-  acquireOwnership: async () => ({ lost: startup.ownership, isHeld: () => true, release: startup.release }),
+  acquireOwnership: async () => ({
+    lost: startup.ownership,
+    isHeld: () => true,
+    release: startup.release,
+    applyWindowsGrant: async () => {},
+  }),
 }));
 vi.mock('../apps/runtime-host/src/composition.js', () => ({
-  composeRuntime: async () => ({
+  composeRuntime: async (
+    _store: unknown,
+    _root: string,
+    _args: unknown,
+    destination: Parameters<typeof createHostLogger>[1],
+  ) => ({
     recover: startup.recover,
     close: startup.close,
     handle: startup.handle,
+    logger: createHostLogger([startup.credential], destination),
     status: {},
   }),
 }));
@@ -116,6 +138,17 @@ it('opens its real IPC listener and emits ready only after recovery initializati
     socket.write(
       JSON.stringify({
         protocolVersion: 1,
+        requestId: 'context',
+        commandId: 'context',
+        command: { type: 'context.query', runId: 'run' },
+      }) + '\n',
+    );
+    await vi.waitFor(() => expect(reply).toContain('"requestId":"context"'));
+    socket.write('invalid JSON\n');
+    await vi.waitFor(() => expect(reply).toContain('"requestId":"unknown"'));
+    socket.write(
+      JSON.stringify({
+        protocolVersion: 1,
         requestId: 'shutdown',
         commandId: 'shutdown',
         command: { type: 'host.shutdown' },
@@ -134,7 +167,45 @@ it('opens its real IPC listener and emits ready only after recovery initializati
       ok: true,
       result: { stopping: true },
     });
-    expect(replies.map((frame) => frame.requestId)).toEqual(['usage', 'shutdown', 'blocked-mutation']);
+    expect(replies.map((frame) => frame.requestId)).toEqual([
+      'usage',
+      'context',
+      'unknown',
+      'shutdown',
+      'blocked-mutation',
+    ]);
+    const log = await readFile(path.join(root, '.saturn', 'host-diagnostics.jsonl'), 'utf8');
+    const records = log
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    const internal = records.find(({ requestId }) => requestId === 'context');
+    expect(internal).toMatchObject({
+      msg: 'Host command failed',
+      diagnosticId: expect.any(String),
+      commandType: 'context.query',
+      code: 'INTERNAL',
+      epoch: 1,
+      errorName: 'TypeError',
+      errorMessage: 'context lookup failed for [REDACTED]',
+      stack: expect.stringContaining('TypeError: context lookup failed for [REDACTED]'),
+      causeMessage: 'store lookup failed for [REDACTED]',
+      causeStack: expect.stringContaining('Error: store lookup failed for [REDACTED]'),
+    });
+    expect(replies.find((frame) => frame.requestId === 'context')).toEqual({
+      requestId: 'context',
+      ok: false,
+      error: {
+        code: 'INTERNAL',
+        message: `Command failed [diagnosticId: ${internal.diagnosticId}]`,
+        retryable: false,
+      },
+    });
+    const invalid = records.find(({ requestId }) => requestId === 'unknown');
+    expect(invalid).toMatchObject({ msg: 'Host command failed', code: 'INVALID_COMMAND' });
+    expect(invalid).not.toHaveProperty('stack');
+    expect(invalid).not.toHaveProperty('commandType');
+    expect(log).not.toContain(startup.credential);
     await vi.waitFor(() => expect(startup.release).toHaveBeenCalledOnce());
     expect(startup.unsubscribeCursor).toHaveBeenCalledOnce();
   } finally {

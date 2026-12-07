@@ -70,12 +70,14 @@ pnpm install --frozen-lockfile && pnpm build && pnpm link:cli
 
 </details>
 
+In CI or a managed container, inject `SATURN_PROVIDER_BASE_URL`, `SATURN_PROVIDER_PROTOCOL`, `SATURN_PROVIDER_MODEL`, and `SATURN_PROVIDER_API_KEY`, then run `saturn exec --text "task" --json`. To use a key injected under another name, set `SATURN_PROVIDER_CREDENTIAL_REF` to `env:VARIABLE_NAME`. `exec` streams progress and stops the Host it started when the Run ends.
+
 ## Highlights
 
 | Pillar | Capabilities |
 | --- | --- |
 | **Everything is a Mode** | Bundle prompts, domain tools, sandbox policies, per-worker model routes & budgets, Completion Guards, and live Web Boards into **Mode Bundle v1** modules that hot-swap cleanly inside isolated Cordis scopes. |
-| **Multi-Agent & Steerable** | Parallel subagent teams, multimodal vision (`view_image` & MCP images), instant snapshot `/resume`, live `Enter` / `/steer` redirection, zero-pollution `/btw` side questions, and restart-safe `ask_operator` human-in-the-loop flows. |
+| **Multi-Agent & Steerable** | Parallel subagent teams, multimodal vision (`view_image` and MCP images), snapshot `/resume`, live `/steer`, and `/btw` side questions. Interactive Runs with `default` permissions can use `ask_operator` to request a response and resume after a restart. |
 | **Role-Based Remote Teams** | Expose a workspace gateway via `saturn serve` with `observer` / `collaborator` / `lead` RBAC, session & subagent allowlists, Run-scoped board actions (`board.action`), and two-account OS isolation. |
 | **Zero-Secret Sandboxes** | Docker / gVisor / Sysbox with `per_run_and_worker` isolation and optional single-GPU passthrough; `strict_proxy` enforces domain allowlists while keeping API keys strictly on the Host (`fail_closed` by default). |
 

@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
-import type { ArtifactStore, ToolRegistrationOptions } from '@saturn-universe/core';
+import { isCompactToolSet, type ArtifactStore, type ToolRegistrationOptions } from '@saturn-universe/core';
 import { createWorkspaceTools } from '@saturn-universe/tools';
 import { registerToolGuidance } from './tool-guidance.js';
 import { sharedToolPriority, synchronousProcessTools } from './tools-core-plugin.js';
@@ -31,7 +31,21 @@ function workspaceGuidance(
   visible: ReadonlySet<string>,
   platform: NodeJS.Platform,
   streamlined: boolean,
+  compact: boolean,
 ): string {
+  if (compact) {
+    const lines = [
+      visible.has('read_file') && 'Use read_file for a known path or its immediate directory contents.',
+      visible.has('glob') && 'Use glob to find paths by pattern.',
+      visible.has('grep') && 'Use grep to find text in files.',
+      visible.has('edit_file') && 'Use edit_file for a focused change to a file you have read.',
+      visible.has('write_file') && 'Use write_file to create a file.',
+      visible.has('apply_patch') && 'Use apply_patch for file changes in this Mode.',
+      visible.has('shell') &&
+        'Use shell to start commands. For a long command, set yield_ms and keep the returned process_id.',
+    ];
+    return lines.filter(Boolean).join(' ');
+  }
   const files = [
     'list_dir',
     'glob',
@@ -146,6 +160,11 @@ export function createWorkspaceToolsPlugin(
             entry.definition.name,
           ),
       );
+      const compactFiles = createWorkspaceTools(root, false, { ...options, compactFiles: true }).filter(
+        (binding) =>
+          allowTool(binding) &&
+          ['read_file', 'write_file', 'start_process'].includes(binding.definition.name),
+      );
       const sets = await tools.setWorkspaceDefinitions({
         workspace: workspace.map(({ definition }) => definition),
         legacyProcesses: legacyProcesses.map(({ definition }) => definition),
@@ -196,7 +215,8 @@ export function createWorkspaceToolsPlugin(
         [expandedProcesses, () => sets.expandedProcessVersions],
         [phaseOne, sets.phaseOneVersions],
         [phaseTwo, sets.phaseTwoVersions],
-        [streamlined, () => sets.streamlinedVersions],
+        [streamlined, sets.streamlinedVersions],
+        [compactFiles, () => sets.compactVersions],
       ] as const) {
         for (const { definition, handler } of bindings) {
           const priority = sharedPriorities.get(definition.name);
@@ -210,7 +230,12 @@ export function createWorkspaceToolsPlugin(
       const environment = ctx.get('saturnEnvProbe') as Context['saturnEnvProbe'] | undefined;
       const platform = environment?.staticEnvInfo.platform ?? process.platform;
       registerToolGuidance(ctx, 'workspace-tool-guidance', -10, (visible, config) =>
-        workspaceGuidance(visible, platform, tools.isStreamlinedVersion(config.toolSetVersion)),
+        workspaceGuidance(
+          visible,
+          platform,
+          tools.isStreamlinedVersion(config.toolSetVersion),
+          isCompactToolSet(config.toolSetVersion),
+        ),
       );
     },
   };
