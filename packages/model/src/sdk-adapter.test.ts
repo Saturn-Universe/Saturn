@@ -206,6 +206,7 @@ async function fixture(
   requestedEffort = 'low',
   transport?: typeof fetch,
   modelId: string = modelIds[protocol],
+  promptCache?: ProviderProfile['promptCache'],
 ) {
   const model = { providerId: 'fixture', modelId, profileRef: 'fixture@1' };
   const registry = new ProviderRegistry();
@@ -214,6 +215,7 @@ async function fixture(
     revision: '1',
     protocol,
     baseURL,
+    ...(promptCache !== undefined ? { promptCache } : {}),
     apiKeyRef: 'secret',
     headers: { 'x-custom': { kind: 'literal', value: 'saturn' } },
     credentialScopeRef: 'secret',
@@ -287,6 +289,81 @@ async function fixture(
   });
   return { gateway, makeRequest, options: { signal: new AbortController().signal, timeoutMs: 3000 } };
 }
+
+it.each(['openai-chat', 'anthropic'] as const)(
+  'gates %s cache fields on a compatible endpoint and keeps streaming and generate in sync',
+  async (protocol) => {
+    await using server = await mockServer((_request, response, index) => {
+      if (index === 1) {
+        responses[protocol].stream(response);
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(
+        JSON.stringify(
+          protocol === 'anthropic'
+            ? {
+                ...responses.anthropic.text,
+                usage: {
+                  ...responses.anthropic.text.usage,
+                  cache_read_input_tokens: 10,
+                  cache_creation_input_tokens: 7,
+                },
+              }
+            : responses[protocol].text,
+        ),
+      );
+    });
+    const plain = await fixture(protocol, server.baseURL);
+    await plain.gateway.generate(plain.makeRequest(), plain.options);
+    const enabled = await fixture(
+      protocol,
+      server.baseURL,
+      ['low'],
+      'low',
+      undefined,
+      modelIds[protocol],
+      true,
+    );
+    const events: ModelStreamEvent[] = [];
+    for await (const event of enabled.gateway.stream(enabled.makeRequest(), enabled.options))
+      events.push(event);
+    expect(events.some((event) => event.type === 'failed')).toBe(false);
+    const result = await enabled.gateway.generate(enabled.makeRequest(), enabled.options);
+    const cacheField = protocol === 'openai-chat' ? 'prompt_cache_key' : 'cache_control';
+    expect(server.requests[0]?.body).not.toHaveProperty(cacheField);
+    const cache = protocol === 'openai-chat' ? 'agent' : { type: 'ephemeral' };
+    expect(server.requests[1]?.body).toHaveProperty(cacheField, cache);
+    expect(server.requests[2]?.body).toHaveProperty(cacheField, cache);
+    if (protocol === 'anthropic')
+      expect(result.usage).toMatchObject({
+        inputTokens: 29,
+        cachedInputTokens: 10,
+        cacheWriteInputTokens: 7,
+      });
+  },
+);
+
+it('marks the final Anthropic message block for a discovered compatible endpoint', async () => {
+  await using server = await mockServer((_request, response) => {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(responses.anthropic.text));
+  });
+  const { gateway, makeRequest, options } = await fixture(
+    'anthropic',
+    server.baseURL,
+    ['low'],
+    'low',
+    undefined,
+    modelIds.anthropic,
+    'anthropic-messages',
+  );
+  await gateway.generate(makeRequest(), options);
+  expect(server.requests[0]?.body).not.toHaveProperty('cache_control');
+  expect(server.requests[0]?.body).toHaveProperty('messages.0.content.0.cache_control', {
+    type: 'ephemeral',
+  });
+});
 
 it.each(['inference/go/openai', 'zen/go'])('keeps the OpenCode Go session stable on %s', async (route) => {
   const sent: Headers[] = [];

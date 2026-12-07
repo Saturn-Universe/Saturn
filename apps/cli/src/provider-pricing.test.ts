@@ -32,6 +32,77 @@ it('returns OpenCode catalog prices without calling models.dev', async () => {
   expect(request).not.toHaveBeenCalled();
 });
 
+it('uses exact Anthropic Messages route evidence from the OpenCode catalog shard', async () => {
+  const baseUrl = 'https://opencode.ai/inference/anthropic/v1';
+  const cached = {
+    id: 'claude-fable-5',
+    capabilities: { cache: { explicit: { ttl: ['5m', '1h'], targets: ['tools', 'system', 'messages'] } } },
+    api: {
+      messages: { base_url: baseUrl },
+      'chat-completions': { base_url: 'https://opencode.ai/inference/openai/v1' },
+    },
+  };
+  const request = vi.fn<typeof fetch>().mockResolvedValue(
+    Response.json({
+      id: 'opencode',
+      models: { 'claude-fable-5': cached, other: { ...cached, id: 'other' } },
+    }),
+  );
+  const models = [
+    { id: cached.id, protocol: 'anthropic', baseUrl },
+    { id: cached.id + '-latest', protocol: 'anthropic', baseUrl },
+    { id: 'other', protocol: 'anthropic', baseUrl: 'https://relay.example/v1' },
+    { id: cached.id, protocol: 'openai-chat', baseUrl: 'https://opencode.ai/inference/openai/v1' },
+  ] as const;
+  const result = await enrichPrices(
+    'https://opencode.ai/inference/openai/v1',
+    models,
+    request,
+    undefined,
+    'openai-chat',
+  );
+  expect(result).toEqual([
+    { ...models[0], promptCacheAuto: { baseUrl, protocol: 'anthropic', mode: 'anthropic-messages' } },
+    ...models.slice(1),
+  ]);
+  expect(request).toHaveBeenCalledOnce();
+  expect(request.mock.calls[0]?.[0]).toBe('https://models.dev/experimental/v2.0/providers/opencode.json');
+});
+
+it('matches implicit-only Messages and ignores upstream cache pricing on an unknown relay', async () => {
+  const baseUrl = 'https://api.deepseek.com/anthropic/v1';
+  const row = { id: 'deepseek-flash', cost: { input: 1, output: 2, cache_read: 0.1 } };
+  const request = vi.fn<typeof fetch>().mockImplementation(async (url) =>
+    url === 'https://models.dev/api.json'
+      ? Response.json({ deepseek: { api: 'https://api.deepseek.com', models: { [row.id]: row } } })
+      : Response.json({
+          id: 'deepseek',
+          models: {
+            [row.id]: {
+              id: row.id,
+              capabilities: { cache: { implicit: true } },
+              api: { messages: { base_url: baseUrl } },
+            },
+          },
+        }),
+  );
+  expect(await enrichPrices(baseUrl, [{ id: row.id }], request, undefined, 'anthropic')).toEqual([
+    {
+      id: row.id,
+      promptCacheAuto: { baseUrl, protocol: 'anthropic', mode: 'off' },
+      referencePricing: expect.anything(),
+    },
+  ]);
+  expect(
+    await enrichPrices('https://relay.example/v1', [{ id: row.id }], request, undefined, 'anthropic'),
+  ).toEqual([{ id: row.id, referencePricing: expect.anything() }]);
+  expect(request.mock.calls.map(([url]) => url)).toEqual([
+    'https://models.dev/api.json',
+    'https://models.dev/experimental/v2.0/providers/deepseek.json',
+    'https://models.dev/api.json',
+  ]);
+});
+
 it('retains the complete model list when the catalog is offline', async () => {
   const models = [{ id: 'private-model' }];
   expect(await enrichPrices('https://relay.example/v1', models, vi.fn().mockRejectedValue(new Error()))).toBe(

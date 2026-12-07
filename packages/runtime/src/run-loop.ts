@@ -6,6 +6,7 @@ import {
   teamRootId,
   transitionRun,
   validateStartedRun,
+  validateWorkSubpath,
   isAsyncCoordinatorConfig,
   waitForOperation,
 } from '@saturn-universe/core';
@@ -45,7 +46,7 @@ import type {
   WorkerSandboxProfile,
 } from '@saturn-universe/core';
 import type { CommandDependencies } from './command-dependencies.js';
-import { resumeTeamAdmission, spawnRejectionInput, spawnTeam } from './team-admission.js';
+import { resumeTeamAdmission, spawnRejectionInput, spawnTeam, type AdmitTeam } from './team-admission.js';
 import { createCommandHandler } from './command-handler.js';
 import {
   approvalResumeDeadline,
@@ -125,6 +126,7 @@ export function createRunLoop(
   resumeAutomatically(runId: RunId, commandId: CommandId): Promise<boolean>;
   wakeTeam(runId: RunId): Promise<void> | undefined;
   wakeCoordinator(runId: RunId): boolean;
+  spawnWorkerChildren(caller: ToolContext, reason: string, team: TeamConfig): ReturnType<typeof spawnTeam>;
   steer(commandId: CommandId, command: Extract<HostCommand, { type: 'run.steer' }>): Promise<void>;
   steerMember(caller: MemberToolCaller, memberId: string, message: string): Promise<TeamMemberActionResult>;
   stopMember(
@@ -139,6 +141,7 @@ export function createRunLoop(
 } {
   const handler = createCommandHandler(d);
   const teamWakes = new Map<RunId, TeamWake>();
+  const pendingAdmissions = new Map<RunId, Promise<void>>();
   const completionWakes = new Map<RunId, AbortController>();
   const active = new Map<
     RunId,
@@ -148,6 +151,78 @@ export function createRunLoop(
     }
   >();
   const cancellations = new Set<Promise<void>>();
+
+  async function serializeTeamChange<T>(runId: RunId, change: () => Promise<T>): Promise<T> {
+    const previous = pendingAdmissions.get(runId);
+    const work = previous ? previous.then(change) : change();
+    const settled = work.then(
+      () => {},
+      () => {},
+    );
+    pendingAdmissions.set(runId, settled);
+    try {
+      return await work;
+    } finally {
+      if (pendingAdmissions.get(runId) === settled) pendingAdmissions.delete(runId);
+    }
+  }
+  const admitTeam: AdmitTeam = (scope, key, parent, sessionId, reason, team) =>
+    serializeTeamChange(scope.runId, () => spawnTeam(d, scope, key, parent, sessionId, reason, team));
+
+  async function spawnWorkerChildren(caller: ToolContext, reason: string, team: TeamConfig) {
+    const env = await d.environment.load(caller.runId, caller.agentSessionId);
+    const { route, config } = env;
+    const roster = await d.state.team?.(caller.runId);
+    const member = roster?.members.find(({ agentSessionId }) => agentSessionId === caller.agentSessionId);
+    const rejected = (message: string) => ({ status: 'rejected' as const, message });
+    if (
+      !config.teamAsyncWorkers ||
+      !member?.parent ||
+      member.status !== 'running' ||
+      member.stopRequest ||
+      member.turnId !== caller.turnId ||
+      team.rootId !== member.id ||
+      (config.agentDepth ?? 1) >= (config.teamMaxDepth ?? 1)
+    )
+      return rejected('Only an active Worker with nested delegation enabled can dispatch child Workers.');
+    const assignment = config.team?.members.find(({ id }) => id === member.id);
+    const parentPath =
+      assignment?.workSubpath === undefined ? undefined : validateWorkSubpath(assignment.workSubpath);
+    const members: TeamMemberConfig[] = [];
+    for (const child of team.members) {
+      if (child.parent !== member.id) return rejected('Child Workers must belong directly to the caller.');
+      if (child.modeRef !== undefined && child.modeRef !== config.modeRef)
+        return rejected('A child Worker must use the parent Worker’s Mode.');
+      const subpath = child.workSubpath === undefined ? parentPath : validateWorkSubpath(child.workSubpath);
+      if (parentPath && subpath !== parentPath && !subpath?.startsWith(`${parentPath}/`))
+        return rejected('A child Worker’s working directory must be inside the parent Worker’s assignment.');
+      const parentProfile = assignment?.sandboxProfile ?? 'default';
+      if (
+        child.sandboxProfile &&
+        child.sandboxProfile !== parentProfile &&
+        child.sandboxProfile !== 'readonly'
+      )
+        return rejected('A child Worker cannot broaden its parent Worker’s sandbox profile.');
+      members.push({
+        ...child,
+        ...(subpath ? { workSubpath: subpath } : {}),
+        ...(child.sandboxProfile || assignment?.sandboxProfile
+          ? { sandboxProfile: child.sandboxProfile ?? parentProfile }
+          : {}),
+      });
+    }
+    caller.signal.throwIfAborted();
+    const outcome = await admitTeam(
+      { kind: 'run', workspaceId: route.workspaceId, sessionId: route.sessionId, runId: route.runId },
+      `team:${route.runId}:child-spawn:${caller.executionKey}`,
+      config,
+      route.agentSessionId,
+      reason,
+      { ...team, members },
+    );
+    if (outcome.status !== 'rejected') teamWakes.get(route.runId)?.target.dispatchEvent(new Event('wake'));
+    return outcome;
+  }
 
   async function findTeamWorker(
     caller: MemberToolCaller,
@@ -270,6 +345,50 @@ export function createRunLoop(
       return { status: 'accepted', message: `Stop already requested for worker "${memberId}".` };
     const worker = await findTeamWorker(caller, memberId, actor);
     if (!('agentSessionId' in worker)) return worker;
+    const root = await d.environment.load(caller.runId);
+    if (root.config.teamAsyncWorkers) {
+      return serializeTeamChange(caller.runId, async () => {
+        if (await d.journal.receipt(key, identity))
+          return { status: 'accepted', message: `Stop already requested for worker "${memberId}".` };
+        const roster = await d.state.team?.(caller.runId);
+        const members = roster?.members ?? [];
+        const target = members.find(({ id }) => id === memberId);
+        if (!target || isFinishedWorker(target)) return endedMember(memberId);
+        const subtree = new Set([memberId]);
+        for (const parent of subtree) {
+          for (const child of members) if (child.parent === parent) subtree.add(child.id);
+        }
+        const stopping = members.filter(
+          (member) => subtree.has(member.id) && !isFinishedWorker(member) && !member.stopRequest,
+        );
+        if (!stopping.length)
+          return { status: 'accepted', message: `Stop already requested for worker "${memberId}".` };
+        const { workspaceId, sessionId, runId } = root.route;
+        const scope = { kind: 'run', workspaceId, sessionId, runId } as const;
+        await d.journal.append(
+          key,
+          stopping.map((member) =>
+            d.journal.event('run.team.member.stop_requested', scope, {
+              memberId: member.id,
+              ...(member.turnId ? { turnId: member.turnId } : {}),
+              requesterAgentSessionId: caller.agentSessionId,
+              requestedBy: teamRootId,
+              reason,
+            }),
+          ),
+          undefined,
+          identity,
+          actor,
+        );
+        const wake = teamWakes.get(runId);
+        for (const member of stopping) wake?.workers.get(member.id)?.abort(workerStopReason);
+        wake?.target.dispatchEvent(new Event('wake'));
+        return {
+          status: 'accepted',
+          message: `Stop requested for worker "${memberId}" and its child workers.`,
+        };
+      });
+    }
     if (isFinishedWorker(worker)) return endedMember(memberId);
     const wake = teamWakes.get(caller.runId);
     const controller = wake?.workers.get(memberId);
@@ -285,9 +404,7 @@ export function createRunLoop(
     if ((!wake && !actor) || !worker.turnId) return inactive;
     if (worker.status !== 'paused' && (worker.status !== 'running' || !controller)) return inactive;
 
-    const { workspaceId, sessionId, runId } = await d.environment
-      .load(caller.runId)
-      .then(({ route }) => route);
+    const { workspaceId, sessionId, runId } = root.route;
     const request: EventDataMap['run.team.member.stop_requested'] = {
       memberId,
       turnId: worker.turnId,
@@ -545,6 +662,7 @@ export function createRunLoop(
           stepResult = await driveTeam(
             {
               ...d,
+              admitTeam,
               resumeAutomatically,
               ...(d.freezeWorkerConfig ? { freezeWorkerConfig: d.freezeWorkerConfig } : {}),
               ...(d.onWorkerStart ? { onWorkerStart: d.onWorkerStart } : {}),
@@ -1072,6 +1190,7 @@ export function createRunLoop(
     steer,
     steerMember,
     stopMember,
+    spawnWorkerChildren,
     async cancel(runId: RunId, commandId: CommandId, reason: string) {
       const { work } = await requestCancel(runId, commandId, reason);
       await work;

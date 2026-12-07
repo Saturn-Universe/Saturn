@@ -278,6 +278,7 @@ task = "Review this request: {{prompt}}"
 ```
 
 - `max_depth` limits the depth of prebuilt and dynamically dispatched teams. The main agent is at depth zero.
+- Set `max_depth = 2` and `async_workers = true` in the Mode's `team` table to let a Worker dispatch child Workers and continue its current turn. The Worker can call `team_wait` to release its execution slot while waiting for any or all selected children. Child updates reach the parent, which collects the results before reporting upstream.
 - Set `default_concurrency`, `max_concurrency`, and `max_active_depth1` to positive integers. The default concurrency must be at most the configured ceiling. A dispatch concurrency takes precedence over the Mode default. Saturn falls back to four and clamps the result to the Mode ceiling and any sandbox worker ceiling. Asynchronous coordinators use worker slots only for workers. The depth-one limit controls admission of dynamic workers independently of the concurrent execution limit.
 - `worker_soft_checkpoint_ms` is the elapsed interval after which a worker gets a reminder to checkpoint its progress. Use `0` to disable the reminder. Existing top-level `worker_soft_checkpoint_ms` settings remain supported. The nested field takes precedence.
 - A Run with an explicit `config.team` or `teamPreset` uses that selection. Otherwise, `default_preset` selects a named entry in `team_presets` and expands `{{prompt}}` with the submitted text. An unknown Mode default is reported when a submission needs it.

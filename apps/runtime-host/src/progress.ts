@@ -332,7 +332,8 @@ function progressEvent(event: RuntimeEvent, memberBySession: ReadonlyMap<string,
     summary.memberId = event.payload.memberId;
   }
   if (event.type === 'message.user.added' && event.payload.deliveryKey) summary.deliveryStatus = 'delivered';
-  if ('turnId' in event.payload) summary.turnId = event.payload.turnId;
+  if ('turnId' in event.payload && event.payload.turnId !== undefined) summary.turnId = event.payload.turnId;
+  if (event.type === 'turn.completed' && event.payload.childWait) summary.waitingOnChildren = true;
   if ('stepId' in event.payload) summary.stepId = event.payload.stepId;
   if (event.type === 'step.started')
     summary.step = JSON.parse(JSON.stringify(event.payload.step)) as JsonValue;
@@ -624,6 +625,15 @@ function addInteractiveDetails(
       const { effect, outcome } = event.payload.message.result;
       summary.toolStatus = outcome.status;
       summary.effect = effect;
+      if (
+        outcome.data &&
+        typeof outcome.data === 'object' &&
+        'kind' in outcome.data &&
+        outcome.data.kind === 'spawn_team' &&
+        'memberIds' in outcome.data &&
+        Array.isArray(outcome.data.memberIds)
+      )
+        summary.asyncChildDispatch = true;
       const isShell = call?.toolName === 'shell';
       const args = call?.arguments.kind === 'json' ? call.arguments.value : undefined;
       if (args && typeof args === 'object' && !Array.isArray(args)) {

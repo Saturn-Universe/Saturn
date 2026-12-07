@@ -53,6 +53,7 @@ const count = z.number().int().nonnegative();
 const usageCounts = {
   inputTokens: count,
   cachedInputTokens: count,
+  cacheWriteInputTokens: count.optional(),
   outputTokens: count,
   reasoningTokens: count,
 };

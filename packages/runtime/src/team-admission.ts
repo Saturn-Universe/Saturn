@@ -59,6 +59,15 @@ export function spawnRejectionInput(message: string): string {
   return `${BACKGROUND_CONTEXT_PREFIX}The previous spawn_team request was rejected. ${message} Revise the request or continue without those workers.`;
 }
 
+export type AdmitTeam = (
+  scope: RunScope,
+  key: string,
+  parent: RunConfig,
+  plannerAgentSessionId: AgentSessionId,
+  reason: string,
+  team: TeamConfig,
+) => ReturnType<typeof spawnTeam>;
+
 export async function spawnTeam(
   d: Dependencies,
   scope: RunScope,

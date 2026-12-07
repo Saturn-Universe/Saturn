@@ -1,7 +1,7 @@
 import path from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { buildTeamHintPrompt } from '@saturn-universe/context';
-import { isCompactToolSet, maxRunTeamWorkers } from '@saturn-universe/core';
+import { hasStableCompactTools, isCompactToolSet, maxRunTeamWorkers } from '@saturn-universe/core';
 import type {
   PromptSection,
   RunConfig,
@@ -19,9 +19,11 @@ import {
   createTeamNotifyParentTool,
   createTeamSteerMemberTool,
   createTeamStopMemberTool,
+  createTeamWaitTool,
   createTodoWriteTool,
   dataReviewToolSet,
   teamNotifyParentToolName,
+  type SpawnWorkerChildren,
   type TeamMemberAction,
   type TeamNotifyParentDelivery,
 } from '@saturn-universe/tools';
@@ -56,6 +58,7 @@ export function createBuiltinAgentToolsPlugin(
   steerMember?: TeamMemberAction,
   stopMember?: TeamMemberAction,
   resolveWorkerModeRef?: (selector: string) => string | undefined,
+  spawnWorkerChildren?: SpawnWorkerChildren,
 ) {
   return {
     name: 'builtin-agent-tools',
@@ -207,7 +210,7 @@ export function createBuiltinAgentToolsPlugin(
               const team = await store.stateReader.team?.(toolCtx.runId);
               const member = team?.members.find((item) => item.id === memberId);
               const parentId = member?.parent ?? (memberId !== 'main' ? 'main' : null);
-              return { memberId, parentId, depth };
+              return { memberId, parentId, depth, asyncWorker: env.config.teamAsyncWorkers === true };
             } catch {
               return { memberId: 'main', parentId: null, depth: 0 };
             }
@@ -223,6 +226,31 @@ export function createBuiltinAgentToolsPlugin(
           order: { tier: 'tail', priority: 5 },
         }),
       );
+      if (spawnWorkerChildren && resolveWorkerModeRef && resolveCaller && resolveNotifyCaller && store) {
+        const asyncSpawn = createSpawnTeamTool({
+          includeSandboxProfile: true,
+          includeWorkSubpath: true,
+          includeWorkerExecution: true,
+          resolveModeRef: resolveWorkerModeRef,
+          resolveCaller,
+          spawnWorkerChildren,
+        });
+        const asyncNotify = createTeamNotifyParentTool({
+          resolveCaller: resolveNotifyCaller,
+          asyncWorkers: true,
+          ...(notifyParent ? { notifyParent } : {}),
+        });
+        const wait = createTeamWaitTool(async (context) => {
+          const caller = await resolveNotifyCaller(context);
+          if (!caller.asyncWorker || !caller.parentId) return [];
+          const team = await store.stateReader.team?.(context.runId);
+          return (team?.members ?? []).filter(({ parent }) => parent === caller.memberId).map(({ id }) => id);
+        });
+        for (const { definition, handler } of [asyncSpawn, asyncNotify, wait])
+          ctx.effect(() =>
+            tools.registry.register(definition, handler, [], { order: { tier: 'tail', priority: 5 } }),
+          );
+      }
 
       const memberControls = [
         ...(steerMember ? [createTeamSteerMemberTool(steerMember)] : []),
@@ -241,7 +269,7 @@ export function createBuiltinAgentToolsPlugin(
         const lines: string[] = [];
         if (visible.has('read_tool_result'))
           lines.push(
-            isCompactToolSet(config.toolSetVersion)
+            isCompactToolSet(config.toolSetVersion) && !hasStableCompactTools(config.toolSetVersion)
               ? 'When a result reports retained output, read_tool_result becomes available for its tool_call_id.'
               : 'Truncated results: Use read_tool_result with the actual tool_call_id to retrieve missing output. Never guess what was omitted.',
           );
@@ -281,17 +309,21 @@ export function createBuiltinAgentToolsPlugin(
           ctx,
           'team-guidance',
           -40,
-          (visible) =>
+          (visible, config) =>
             [
               'Worker scope: Stay within your assignment and avoid duplicating teammates’ work. Report concise, empirically verified facts with exact paths, symbols, command observations, and follow-up leads.',
               ...(visible.has('spawn_team')
                 ? [
-                    'Sub-team delegation: You may call spawn_team (parent can be omitted to default to your own member ID) to delegate leaf sub-tasks when parallel sub-work is justified. End your turn immediately after spawn_team succeeds. If spawn_team rejects the request, address the tool error before submitting another batch.',
+                    config.teamAsyncWorkers
+                      ? 'Sub-team delegation: Use spawn_team for independent background work. Continue your own task immediately and call team_wait only when you need a report to proceed.'
+                      : 'Sub-team delegation: You may call spawn_team (parent can be omitted to default to your own member ID) to delegate leaf sub-tasks when parallel sub-work is justified. End your turn immediately after spawn_team succeeds. If spawn_team rejects the request, address the tool error before submitting another batch.',
                   ]
                 : []),
               ...(visible.has(teamNotifyParentToolName)
                 ? [
-                    'Incremental parent updates: Use `team_notify_parent({ message, kind? })` to push milestones, quota/cooldown blocks, or cross-task clues to `main` without interrupting your current turn.',
+                    config.teamAsyncWorkers
+                      ? 'Use `team_notify_parent({ message, kind? })` to send progress to your direct parent without interrupting your current turn.'
+                      : 'Incremental parent updates: Use `team_notify_parent({ message, kind? })` to push milestones, quota/cooldown blocks, or cross-task clues to `main` without interrupting your current turn.',
                   ]
                 : []),
             ].join(' '),

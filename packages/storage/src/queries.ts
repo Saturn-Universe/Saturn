@@ -669,6 +669,7 @@ export function createProjectionReaders(
       const mainBucket = {
         inputTokens: 0,
         cachedInputTokens: 0,
+        cacheWriteInputTokens: undefined as number | undefined,
         outputTokens: 0,
         reasoningTokens: 0,
         requests: 0,
@@ -677,6 +678,7 @@ export function createProjectionReaders(
       const subBucket = {
         inputTokens: 0,
         cachedInputTokens: 0,
+        cacheWriteInputTokens: undefined as number | undefined,
         outputTokens: 0,
         reasoningTokens: 0,
         requests: 0,
@@ -714,6 +716,8 @@ export function createProjectionReaders(
           }
           target.inputTokens += usage.inputTokens;
           target.cachedInputTokens += usage.cachedInputTokens ?? 0;
+          if (usage.cacheWriteInputTokens !== undefined)
+            target.cacheWriteInputTokens = (target.cacheWriteInputTokens ?? 0) + usage.cacheWriteInputTokens;
           target.outputTokens += usage.outputTokens;
           target.reasoningTokens += usage.reasoningTokens ?? 0;
           if (!fact.respondedEventId) continue;
@@ -735,6 +739,9 @@ export function createProjectionReaders(
             latest = {
               inputTokens: usage.inputTokens,
               cachedInputTokens: usage.cachedInputTokens ?? 0,
+              ...(usage.cacheWriteInputTokens !== undefined
+                ? { cacheWriteInputTokens: usage.cacheWriteInputTokens }
+                : {}),
               outputTokens: usage.outputTokens,
               reasoningTokens: usage.reasoningTokens ?? 0,
               ...(tps !== undefined ? { outputTokensPerSec: tps } : {}),
@@ -745,6 +752,12 @@ export function createProjectionReaders(
       const total: SessionUsageBucket = {
         inputTokens: mainBucket.inputTokens + subBucket.inputTokens,
         cachedInputTokens: mainBucket.cachedInputTokens + subBucket.cachedInputTokens,
+        ...(mainBucket.cacheWriteInputTokens !== undefined || subBucket.cacheWriteInputTokens !== undefined
+          ? {
+              cacheWriteInputTokens:
+                (mainBucket.cacheWriteInputTokens ?? 0) + (subBucket.cacheWriteInputTokens ?? 0),
+            }
+          : {}),
         outputTokens: mainBucket.outputTokens + subBucket.outputTokens,
         reasoningTokens: mainBucket.reasoningTokens + subBucket.reasoningTokens,
         requests: mainBucket.requests + subBucket.requests,
@@ -754,12 +767,14 @@ export function createProjectionReaders(
         totalOutputForRate > 0 && totalElapsedSecForRate > 0.05
           ? Number((totalOutputForRate / totalElapsedSecForRate).toFixed(1))
           : undefined;
+      const { cacheWriteInputTokens: mainWrites, ...main } = mainBucket;
+      const { cacheWriteInputTokens: subWrites, ...subagent } = subBucket;
       return {
         sessionId: targetSessionId,
         ...(latestModel ? { model: latestModel } : {}),
         ...(latest ? { latest } : {}),
-        main: mainBucket,
-        subagent: subBucket,
+        main: { ...main, ...(mainWrites !== undefined ? { cacheWriteInputTokens: mainWrites } : {}) },
+        subagent: { ...subagent, ...(subWrites !== undefined ? { cacheWriteInputTokens: subWrites } : {}) },
         total,
         ...(avgOutputTokensPerSec !== undefined ? { avgOutputTokensPerSec } : {}),
       };
