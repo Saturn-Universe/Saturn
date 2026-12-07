@@ -365,7 +365,14 @@ export function createAgentLoop(d: AgentLoopDependencies) {
             ]
           : []),
         ...(isLimited(subagentMaxAttempts)
-          ? [{ resource: 'modelAttempts' as const, used: attempts.length, max: subagentMaxAttempts }]
+          ? [
+              {
+                resource: 'modelAttempts' as const,
+                used: attempts.filter((attempt) => attempt.status === 'responded').length,
+                max: subagentMaxAttempts,
+                scope: 'worker' as const,
+              },
+            ]
           : []),
         ...(isLimited(config.limits.maxSteps)
           ? [{ resource: 'steps' as const, used: state.stepsStarted, max: config.limits.maxSteps }]

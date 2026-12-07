@@ -45,11 +45,9 @@ npm install -g @saturn-universe/cli
 saturn
 ```
 
-试用 **v0.1.4-dev.1** 可运行 `npm install -g @saturn-universe/cli@0.1.4-dev.1`。后续希望跟随开发版可执行 `npm install -g @saturn-universe/cli@dev`，不指定版本时安装稳定版。
+如需安装开发版，运行 `npm install -g @saturn-universe/cli@dev`。
 
 首次启动输入 `/provider` 交互配置模型（内置 OpenAI、Anthropic、Gemini、DeepSeek、OpenRouter、OpenCode Go / Zen 及自定义端点）。默认以 `default@1` 在宿主机直接运行，**无需 Docker**。
-
-在 v0.1.4-dev.1 中，退出交互界面后，工作区 Host 会继续执行已提交的任务。重新打开会话即可查看原任务，任务暂停时可以输入“继续”。工具结果待核对时，`/reconcile` 会展示已保留的句柄、原因或部分输出。确认生效后可以记录核对结论并继续，完整工具结果仍标为未取回。只有确认操作未生效时才选择重新执行。
 
 <details>
 <summary>其他安装方式（含沙箱镜像一键脚本 / 源码构建）</summary>

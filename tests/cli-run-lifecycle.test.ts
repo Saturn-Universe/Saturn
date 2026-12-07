@@ -164,11 +164,12 @@ it('lists older sessions through the Host after the first page', async () => {
   }
 }, 20_000);
 
-it('leaves an admitted exec run alone when only progress connections fail', async () => {
+it('follows the admitted exec run to completion after repeated progress disconnections', async () => {
   const root = await realpath(await mkdtemp(path.resolve('.tmp/m5-exec-reconnect-')));
   await mkdir(path.join(root, '.saturn'));
   const { endpoint } = resolveHostEndpoint(root);
   const commands: string[] = [];
+  let progressReads = 0;
   const replies = {
     'host.status': hostStatusFixture({}),
     'workspace.query': [{ id: 'workspace' }],
@@ -184,6 +185,16 @@ it('leaves an admitted exec run alone when only progress connections fail', asyn
       if (!frame) return;
       const { requestId, command } = decodeCommand(frame);
       commands.push(command.type);
+      if (command.type === 'run.progress' && ++progressReads === 8) {
+        socket.end(
+          encodeIpcFrame({
+            requestId,
+            ok: true,
+            result: { runId: 'exec-run', status: 'completed', cursor: '8', hasMore: false, events: [] },
+          }),
+        );
+        return;
+      }
       const result = replies[command.type as keyof typeof replies];
       if (result === undefined) socket.destroy();
       else socket.end(encodeIpcFrame({ requestId, ok: true, result }));
@@ -197,13 +208,15 @@ it('leaves an admitted exec run alone when only progress connections fail', asyn
       fixtureProcessEnvironment(),
     );
     expect(result).toMatchObject({
-      exitCode: 3,
+      exitCode: 0,
       frames: [
         { type: 'submitted', result: { runId: 'exec-run' } },
         { type: 'reconnecting', error: { code: 'HOST_DISCONNECTED' } },
-        { ok: false, error: { code: 'HOST_DISCONNECTED' } },
+        { type: 'progress', result: { status: 'completed', cursor: '8' } },
+        { type: 'result', result: { runId: 'exec-run', status: 'completed', cursor: '8' } },
       ],
     });
+    expect(progressReads).toBe(8);
     expect(commands.filter((type) => type === 'run.submit')).toHaveLength(1);
     expect(commands).not.toContain('run.cancel');
     expect(commands).not.toContain('host.shutdown');

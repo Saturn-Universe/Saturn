@@ -23,6 +23,7 @@ export const BUILTIN_MODES: readonly ModeDefinition[] = [
     description: '通用编程与工程任务模式（标准系统提示词与工具层）',
     builtin: true,
     remoteWrite: true,
+    limits: { subagentMaxModelAttempts: 100 },
     tools: {
       workspaceTools: true,
       builtinAgentTools: true,

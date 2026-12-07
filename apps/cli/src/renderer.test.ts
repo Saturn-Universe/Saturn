@@ -33,6 +33,20 @@ it('shows the sanitized provider rejection in the conversation', () => {
   });
 });
 
+it('shows the worker and the completed response count when a worker reaches its round limit', () => {
+  const event = {
+    type: 'turn.interrupted',
+    position: '1',
+    reason: 'limit',
+    memberId: 'writer',
+    limit: { resource: 'modelAttempts', scope: 'worker', used: 100, max: 100 },
+  } as const;
+  expect(renderConversationEvent(event)).toEqual({
+    text: '[Worker:writer] 已达到子代理模型轮数上限 · 100/100',
+    tone: 'warn',
+  });
+});
+
 it('shows when a Worker lacks enough tokens to reserve the next model request', () => {
   const event = {
     type: 'turn.interrupted',
