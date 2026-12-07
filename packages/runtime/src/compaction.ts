@@ -20,6 +20,7 @@ import type {
   AgentExecutionScope,
   AgentSessionId,
   AutoCompactionOptions,
+  CompactionFailureReason,
   CommandId,
   CommitReceipt,
   EventId,
@@ -29,6 +30,7 @@ import type {
   LoggerPort,
   MessageId,
   ModelGateway,
+  ModelResponse,
   ModelCapabilities,
   ModelRequest,
   RequestId,
@@ -37,11 +39,13 @@ import type {
   RuntimeJournal,
   RuntimeStateReader,
   ScopeFor,
+  SessionSurface,
   SurfaceCompaction,
   SurfaceCompactionReceipt,
   SurfaceItem,
   SurfaceReader,
   SurfaceUnit,
+  ToolCallId,
   TurnId,
 } from '@saturn-universe/core';
 import type { CommandDependencies } from './command-dependencies.js';
@@ -113,7 +117,18 @@ async function compactionBoundary(
   const { status } = await state.turn(turnId);
   const replacedIds = new Set(prefix.map(({ message }) => message.id));
   const splitsTurn = active.some(({ message }) => message.turnId === turnId && !replacedIds.has(message.id));
-  return splitsTurn || ['queued', 'running', 'paused'].includes(status) ? 'step_prefix' : 'turn';
+  const live = ['queued', 'running', 'paused'];
+  if (splitsTurn || live.includes(status)) return 'step_prefix';
+  const tailTurn = active.at(-1)?.message.turnId;
+  if (
+    tailTurn &&
+    active
+      .slice(prefix.length)
+      .some(({ message }) => message.turnId === tailTurn && message.role !== 'user') &&
+    live.includes((await state.turn(tailTurn)).status)
+  )
+    return 'step_prefix';
+  return 'turn';
 }
 
 function prepareCompaction(
@@ -167,6 +182,7 @@ function committedCompaction(receipt: CommitReceipt): SurfaceCompaction {
 }
 
 const DEFAULT_SUMMARY_TIMEOUT_MS = 90_000;
+const summaryReasoningEfforts = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 
 export function resolveAutoCompactionOptions(
   options?: boolean | AutoCompactionOptions,
@@ -186,7 +202,11 @@ export function resolveAutoCompactionOptions(
   };
 }
 
-export function serializeItemsForSummary(items: readonly SurfaceItem[], maxToolChars = 4096): string {
+export function serializeItemsForSummary(
+  items: readonly SurfaceItem[],
+  maxToolChars = 4096,
+  prunedToolCallIds?: ReadonlySet<ToolCallId>,
+): string {
   const lines: string[] = [];
   for (const { message } of items) {
     if (message.role === 'user') {
@@ -212,7 +232,14 @@ export function serializeItemsForSummary(items: readonly SurfaceItem[], maxToolC
       if (body) lines.push(`[assistant]\n${body}`);
       continue;
     }
-    const pruned = pruneToolOutcome(message.result.outcome, {
+    const { toolCallId, outcome } = message.result;
+    if (prunedToolCallIds?.has(toolCallId)) {
+      lines.push(
+        `[tool:${toolCallId} (${outcome.status})]\nOutput retained locally; use read_tool_result if needed.`,
+      );
+      continue;
+    }
+    const pruned = pruneToolOutcome(outcome, {
       maxToolResultChars: maxToolChars,
       headChars: Math.floor(maxToolChars * 0.5),
       tailChars: Math.floor(maxToolChars * 0.25),
@@ -221,7 +248,7 @@ export function serializeItemsForSummary(items: readonly SurfaceItem[], maxToolC
       pruned.status === 'success'
         ? pruned.content.map((part) => (part.type === 'text' ? part.text : `[${part.type}]`)).join('\n')
         : `${pruned.status}:${pruned.error.code} ${pruned.error.message}`;
-    lines.push(`[tool:${message.result.toolCallId} (${pruned.status})]\n${outcomeText}`);
+    lines.push(`[tool:${toolCallId} (${pruned.status})]\n${outcomeText}`);
   }
   return lines.join('\n\n');
 }
@@ -231,18 +258,23 @@ export function preparePreflightSummaryPlan(
   summaryContextWindow: number,
   options?: Pick<AutoCompactionOptions, 'preflightWindowRatio' | 'maxHalvings'>,
   placement: ModelCapabilities['responses']['instructionPlacement'] = 'instructions',
+  outputReserve = 0,
+  prunedToolCallIds?: ReadonlySet<ToolCallId>,
 ): PreflightSummaryPlan | undefined {
   if (!units.length || !Number.isFinite(summaryContextWindow) || summaryContextWindow < 256) return undefined;
   const ratio = options?.preflightWindowRatio ?? DEFAULT_SUMMARY_PREFLIGHT_WINDOW_RATIO;
   const maxHalvings = Math.max(0, options?.maxHalvings ?? DEFAULT_SUMMARY_MAX_HALVINGS);
-  const safeBudgetTokens = Math.max(128, Math.floor(summaryContextWindow * ratio));
+  const safeBudgetTokens = Math.min(
+    Math.floor(summaryContextWindow * ratio),
+    summaryContextWindow - outputReserve,
+  );
 
   let candidateUnits = [...units];
   let halvings = 0;
 
   for (;;) {
     const items = candidateUnits.flatMap((unit) => unit.items);
-    const transcript = serializeItemsForSummary(items);
+    const transcript = serializeItemsForSummary(items, undefined, prunedToolCallIds);
     const { responses } = summaryInput(transcript, placement);
     const estimatedTokens = estimateResponsesInputTokens({ responses, tools: [] });
     const rawPrefixChars = candidateUnits.reduce((sum, unit) => sum + unit.estimatedChars, 0);
@@ -268,6 +300,7 @@ export async function generateCompactionSummary(
     readonly turnId: TurnId;
     readonly config: RunConfig;
     readonly units: readonly SurfaceUnit[];
+    readonly prunedToolCallIds?: readonly ToolCallId[] | undefined;
     readonly signal: AbortSignal;
     readonly options?: Pick<
       AutoCompactionOptions,
@@ -281,28 +314,60 @@ export async function generateCompactionSummary(
       readonly plan: PreflightSummaryPlan;
       readonly modelRef: string;
     }
-  | { readonly ok: false; readonly reason: string }
+  | { readonly ok: false; readonly reason: CompactionFailureReason }
 > {
-  if (typeof deps.gateway.generate !== 'function') {
+  if (typeof deps.gateway.generate !== 'function')
     return { ok: false, reason: 'gateway_generate_unavailable' };
-  }
+  const timeoutMs = Math.min(
+    input.options?.summaryTimeoutMs ?? DEFAULT_SUMMARY_TIMEOUT_MS,
+    input.config.limits.modelTimeoutMs,
+  );
+  const deadline = performance.now() + timeoutMs;
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = AbortSignal.any([input.signal, timeoutSignal]);
   try {
+    signal.throwIfAborted();
     const { binding, capabilities } = await deps.gateway.describe(input.config.model);
-    const placement = capabilities.responses.instructionPlacement;
-    const plan = preparePreflightSummaryPlan(
-      input.units,
-      capabilities.contextWindow,
-      input.options,
-      placement,
+    const { contextWindow, responses: responseCapabilities } = capabilities;
+    const { instructionPlacement: placement, reasoningModel, reasoningEfforts } = responseCapabilities;
+    const firstOutput = Math.min(
+      capabilities.maxOutputTokens,
+      reasoningModel ? 8192 : 4096,
+      Math.floor(contextWindow / 4),
     );
-    if (!plan) return { ok: false, reason: 'preflight_window_insufficient' };
+    const retryOutput = Math.max(
+      firstOutput,
+      Math.min(capabilities.maxOutputTokens, reasoningModel ? 16384 : 8192, Math.floor(contextWindow / 2)),
+    );
+    const maxHalvings = input.options?.maxHalvings ?? DEFAULT_SUMMARY_MAX_HALVINGS;
+    const prunedToolCallIds = new Set(input.prunedToolCallIds);
+    const preflight = (units: readonly SurfaceUnit[], output: number, usedHalvings = 0) =>
+      preparePreflightSummaryPlan(
+        units,
+        contextWindow,
+        { ...input.options, maxHalvings: Math.max(0, maxHalvings - usedHalvings) },
+        placement,
+        output,
+        prunedToolCallIds,
+      );
+    const firstPlan = preflight(input.units, firstOutput);
+    if (!firstPlan || firstOutput < 1) return { ok: false, reason: 'preflight_window_insufficient' };
+    let plan: PreflightSummaryPlan = firstPlan;
+    const narrow = (current: PreflightSummaryPlan, output: number) => {
+      if (current.units.length <= 1 || current.halvings >= maxHalvings) return undefined;
+      const reduced = preflight(
+        current.units.slice(0, Math.floor(current.units.length / 2)),
+        output,
+        current.halvings + 1,
+      );
+      return reduced ? { ...reduced, halvings: current.halvings + 1 + reduced.halvings } : undefined;
+    };
 
-    const { userPrompt, responses } = summaryInput(plan.transcript, placement);
-    const reasoning =
-      capabilities.responses.reasoningModel && capabilities.responses.reasoningEfforts.includes('low')
-        ? { effort: 'low' as const }
-        : undefined;
-    const requestId = deps.id() as RequestId;
+    const effort = reasoningModel
+      ? summaryReasoningEfforts.find((level) => reasoningEfforts.includes(level))
+      : undefined;
+    const reasoning = effort ? { effort } : undefined;
+    const callGroupId = deps.id() as RequestId;
     const summarySessionId = `compaction-${input.runId}` as AgentSessionId;
     const configurationDigest = deps.hash(
       modelConfiguration({
@@ -314,111 +379,170 @@ export async function generateCompactionSummary(
         reasoning,
       }),
     );
-    const fullInputDigest = deps.hash(responses.fullInput);
-    const maxOutputTokens = Math.min(
-      2048,
-      capabilities.maxOutputTokens,
-      capabilities.contextWindow - plan.estimatedTokens,
-    );
-    if (maxOutputTokens < 1) return { ok: false, reason: 'preflight_window_insufficient' };
-    const request: ModelRequest = {
-      id: requestId,
-      callGroupId: requestId,
-      attempt: 1,
-      agentSessionId: summarySessionId,
-      runId: input.runId,
-      turnId: input.turnId,
-      model: input.config.model,
-      binding,
-      messages: [
-        { role: 'system', content: COMPACTION_SYSTEM_PROMPT },
-        {
-          role: 'user',
-          content: [{ type: 'text', text: userPrompt }],
-          sourceBackgroundId: 'compaction-input',
-        },
-      ],
-      responses: {
-        version: 1,
+    let maxOutputTokens = firstOutput;
+    for (const attempt of [1, 2]) {
+      signal.throwIfAborted();
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining < 1) return { ok: false, reason: 'summary_timeout' };
+      const { userPrompt, responses } = summaryInput(plan.transcript, placement);
+      const fullInputDigest = deps.hash(responses.fullInput);
+      const request: ModelRequest = {
+        id: attempt === 1 ? callGroupId : (deps.id() as RequestId),
+        callGroupId,
+        attempt,
+        agentSessionId: summarySessionId,
+        runId: input.runId,
+        turnId: input.turnId,
+        model: input.config.model,
         binding,
-        epochId: deps.hash({ summarySessionId, turnId: input.turnId, configurationDigest, fullInputDigest }),
-        decision: { kind: 'new' },
-        ...responses,
-        fullInputDigest,
-        configurationDigest,
-        replaySources: [],
-        transport: { kind: 'local_replay' },
-      },
-      responsesOptions: {
-        storage: 'local_stateless',
-        ...(reasoning ? { reasoning } : {}),
-      },
-      tools: [],
-      output: { kind: 'text' },
-      maxOutputTokens,
-      budget: {
-        estimatedInputTokens: plan.estimatedTokens,
-        reservedTotalTokens: plan.estimatedTokens + maxOutputTokens,
-        accuracy: 'conservative_estimate',
-      },
-      context: {
-        surfaceSeq: 0,
-        selectedMessageIds: [],
-        assemblyHash: fullInputDigest,
-        providerVersions: {},
-      },
-    };
-    const timeoutMs = Math.min(
-      input.options?.summaryTimeoutMs ?? DEFAULT_SUMMARY_TIMEOUT_MS,
-      input.config.limits.modelTimeoutMs,
-    );
-    const response = await deps.gateway.generate(request, {
-      signal: input.signal,
-      timeoutMs: Math.max(1000, timeoutMs),
-    });
-    if (response.finishReason !== 'stop') {
-      deps.logger?.info(
-        { runId: input.runId, turnId: input.turnId, finishReason: response.finishReason },
-        'Compaction summary did not finish; skipped',
-      );
-      return { ok: false, reason: 'incomplete_summary' };
-    }
-    const summary = response.content
-      .flatMap((part) => (part.type === 'text' ? [part.text] : []))
-      .join('\n')
-      .trim();
-    if (!summary) {
-      deps.logger?.info(
-        { runId: input.runId, turnId: input.turnId },
-        'Compaction summary was empty; skipped',
-      );
-      return { ok: false, reason: 'empty_summary' };
-    }
-    if (summary.length >= plan.rawPrefixChars) {
+        messages: [
+          { role: 'system', content: COMPACTION_SYSTEM_PROMPT },
+          {
+            role: 'user',
+            content: [{ type: 'text', text: userPrompt }],
+            sourceBackgroundId: 'compaction-input',
+          },
+        ],
+        responses: {
+          version: 1,
+          binding,
+          epochId: deps.hash({
+            summarySessionId,
+            turnId: input.turnId,
+            configurationDigest,
+            fullInputDigest,
+          }),
+          decision: { kind: 'new' },
+          ...responses,
+          fullInputDigest,
+          configurationDigest,
+          replaySources: [],
+          transport: { kind: 'local_replay' },
+        },
+        responsesOptions: {
+          storage: 'local_stateless',
+          ...(reasoning ? { reasoning } : {}),
+        },
+        tools: [],
+        output: { kind: 'text' },
+        maxOutputTokens,
+        budget: {
+          estimatedInputTokens: plan.estimatedTokens,
+          reservedTotalTokens: plan.estimatedTokens + maxOutputTokens,
+          accuracy: 'conservative_estimate',
+        },
+        context: {
+          surfaceSeq: 0,
+          selectedMessageIds: [],
+          assemblyHash: fullInputDigest,
+          providerVersions: {},
+        },
+      };
+      let response: ModelResponse;
+      try {
+        response = await deps.gateway.generate(request, { signal, timeoutMs: remaining });
+      } catch (error) {
+        signal.throwIfAborted();
+        if (
+          !(error instanceof Error) ||
+          !('error' in error) ||
+          typeof error.error !== 'object' ||
+          !error.error ||
+          !('code' in error.error) ||
+          error.error.code !== 'context_overflow'
+        )
+          throw error;
+        const smaller = attempt === 1 ? narrow(plan, maxOutputTokens) : undefined;
+        deps.logger?.info(
+          {
+            runId: input.runId,
+            turnId: input.turnId,
+            attempt,
+            maxOutputTokens,
+            estimatedInputTokens: plan.estimatedTokens,
+            reason: 'summary_context_overflow',
+          },
+          'Provider rejected the compaction summary input window',
+        );
+        if (!smaller) return { ok: false, reason: 'summary_context_overflow' };
+        plan = smaller;
+        continue;
+      }
+      signal.throwIfAborted();
+      if (performance.now() >= deadline) return { ok: false, reason: 'summary_timeout' };
+      const summary = response.content
+        .flatMap((part) => (part.type === 'text' ? [part.text] : []))
+        .join('\n')
+        .trim();
+      const incomplete = response.finishReason !== 'stop' || response.toolCalls.length > 0;
+      const reason = incomplete ? 'incomplete_summary' : summary ? undefined : 'empty_summary';
       deps.logger?.info(
         {
           runId: input.runId,
           turnId: input.turnId,
-          summaryChars: summary.length,
-          rawPrefixChars: plan.rawPrefixChars,
+          attempt,
+          maxOutputTokens,
+          estimatedInputTokens: plan.estimatedTokens,
+          finishReason: response.finishReason,
+          inputTokens: response.usage.inputTokens,
+          outputTokens: response.usage.outputTokens,
+          ...(response.usage.reasoningTokens !== undefined
+            ? { reasoningTokens: response.usage.reasoningTokens }
+            : {}),
+          ...(reason ? { reason } : {}),
         },
-        'Compaction summary was not shorter than source prefix; degrading safely',
+        'Compaction summary attempt finished',
       );
-      return { ok: false, reason: 'summary_not_shorter' };
+      if (!reason) {
+        const replacement = summaryInput(`[user]\n${COMPACTION_SUMMARY_MARKER}\n${summary}`, placement);
+        const replacementTokens = estimateResponsesInputTokens({
+          responses: replacement.responses,
+          tools: [],
+        });
+        deps.logger?.info(
+          {
+            runId: input.runId,
+            turnId: input.turnId,
+            originalTokens: plan.estimatedTokens,
+            replacementTokens,
+          },
+          'Compaction summary size measured',
+        );
+        if (replacementTokens >= plan.estimatedTokens) return { ok: false, reason: 'summary_not_shorter' };
+        return {
+          ok: true,
+          summary,
+          plan,
+          modelRef: `${input.config.model.providerId}/${input.config.model.modelId}`,
+        };
+      }
+      if (
+        attempt === 2 ||
+        (response.finishReason !== 'length' && (reason !== 'empty_summary' || !reasoningModel))
+      )
+        return { ok: false, reason };
+
+      const raised =
+        retryOutput > firstOutput ? preflight(plan.units, retryOutput, plan.halvings) : undefined;
+      if (raised) {
+        plan = { ...raised, halvings: plan.halvings + raised.halvings };
+        maxOutputTokens = retryOutput;
+      } else {
+        const narrowed = narrow(plan, firstOutput);
+        if (!narrowed) return { ok: false, reason };
+        plan = narrowed;
+      }
     }
-    return {
-      ok: true,
-      summary,
-      plan,
-      modelRef: `${input.config.model.providerId}/${input.config.model.modelId}`,
-    };
+    return { ok: false, reason: 'incomplete_summary' };
   } catch (error) {
+    if (input.signal.aborted) return { ok: false, reason: 'summary_cancelled' };
+    if (timeoutSignal.aborted || performance.now() >= deadline)
+      return { ok: false, reason: 'summary_timeout' };
     deps.logger?.error(
       {
         code: error instanceof RuntimeError ? error.code : 'COMPACTION_SUMMARY_FAILED',
         runId: input.runId,
         turnId: input.turnId,
-        message: error instanceof Error ? error.message : String(error),
       },
       'Auto-compaction summary call failed; degrading safely',
     );
@@ -426,91 +550,171 @@ export async function generateCompactionSummary(
   }
 }
 
-export async function autoCompactSurface(
-  deps: {
-    readonly surface: SurfaceReader;
-    readonly state: RuntimeStateReader;
-    readonly journal: RuntimeJournal;
-    readonly gateway: ModelGateway;
-    readonly hash: Hash;
-    readonly id: () => string;
-    readonly logger?: LoggerPort;
-  },
-  input: {
-    readonly route: AgentExecutionScope;
-    readonly turnId: TurnId;
-    readonly config: RunConfig;
-    readonly contextWindow: number;
-    readonly signal: AbortSignal;
-    readonly options?: AutoCompactionOptions;
-  },
-): Promise<AutoCompactionOutcome> {
+type AutoCompactionDependencies = {
+  readonly surface: SurfaceReader;
+  readonly state: RuntimeStateReader;
+  readonly journal: RuntimeJournal;
+  readonly gateway: ModelGateway;
+  readonly hash: Hash;
+  readonly id: () => string;
+  readonly logger?: LoggerPort;
+};
+type AutoCompactionInput = {
+  readonly route: AgentExecutionScope;
+  readonly turnId: TurnId;
+  readonly config: RunConfig;
+  readonly contextWindow: number;
+  readonly signal: AbortSignal;
+  readonly options?: AutoCompactionOptions;
+};
+
+export interface AutoCompactionCandidate {
+  readonly route: AgentExecutionScope;
+  readonly turnId: TurnId;
+  readonly preparedSurfaceSeq: number;
+  readonly sourceIdentity: string;
+  readonly replacedCount: number;
+  readonly summary: string;
+  readonly summaryModelRef: string;
+  readonly halvings: number;
+}
+
+function prefixIdentity(hash: Hash, surface: SessionSurface, prefix: readonly SurfaceItem[]): string {
+  const calls = new Set<ToolCallId>(
+    prefix.flatMap(({ message }) => (message.role === 'tool' ? [message.result.toolCallId] : [])),
+  );
+  return hash({
+    items: prefix.map(({ message, sourceEventId }) => ({ message, sourceEventId })),
+    prunedToolCallIds: (surface.prunedToolCallIds ?? []).filter((id) => calls.has(id)).sort(),
+    prunedToolImageCallIds: (surface.prunedToolImageCallIds ?? []).filter((id) => calls.has(id)).sort(),
+  });
+}
+
+export async function prepareAutoCompaction(
+  deps: Omit<AutoCompactionDependencies, 'state' | 'journal'>,
+  input: AutoCompactionInput,
+): Promise<
+  | { readonly prepared: true; readonly candidate: AutoCompactionCandidate }
+  | { readonly prepared: false; readonly reason: string }
+> {
   const opts = resolveAutoCompactionOptions(input.options);
-  if (!opts.enabled) return { compacted: false, reason: 'disabled' };
+  if (!opts.enabled) return { prepared: false, reason: 'disabled' };
   const surface = await deps.surface.read(input.route.agentSessionId);
+  if (surface.agentSessionId !== input.route.agentSessionId)
+    return { prepared: false, reason: 'stale_candidate' };
   const selected = selectSafeCompactionPrefix(surface, {
     contextWindow: input.contextWindow,
     minRecentSteps: opts.minRecentSteps,
     tailWindowRatio: opts.tailWindowRatio,
     minPrefixChars: opts.minPrefixChars,
   });
-  if (!selected) return { compacted: false, reason: 'no_safe_prefix' };
+  if (!selected) return { prepared: false, reason: 'no_safe_prefix' };
 
   const generated = await generateCompactionSummary(deps, {
     runId: input.route.runId,
     turnId: input.turnId,
     config: input.config,
     units: selected.units,
+    prunedToolCallIds: surface.prunedToolCallIds,
     signal: input.signal,
     options: opts,
   });
-  if (!generated.ok) return { compacted: false, reason: generated.reason };
-
-  const prefix = generated.plan.items;
-  const active = surface.items.filter((item) => item.active);
-  const boundary = await compactionBoundary(deps.state, active, prefix);
-  const compactionKey = `auto-compact:${input.route.agentSessionId}:${surface.lastStreamSeq}`;
-  try {
-    const { scope, compaction } = prepareCompaction(deps, {
-      id: deps.id(),
+  if (!generated.ok) return { prepared: false, reason: generated.reason };
+  return {
+    prepared: true,
+    candidate: {
       route: input.route,
-      expectedSurfaceSeq: surface.lastStreamSeq,
-      prefix,
+      turnId: input.turnId,
+      preparedSurfaceSeq: surface.lastStreamSeq,
+      sourceIdentity: prefixIdentity(deps.hash, surface, generated.plan.items),
+      replacedCount: generated.plan.items.length,
       summary: generated.summary,
       summaryModelRef: generated.modelRef,
+      halvings: generated.plan.halvings,
+    },
+  };
+}
+
+export async function commitAutoCompaction(
+  deps: Omit<AutoCompactionDependencies, 'gateway'>,
+  candidate: AutoCompactionCandidate,
+  signal?: AbortSignal,
+): Promise<AutoCompactionOutcome> {
+  const { route, turnId, preparedSurfaceSeq, sourceIdentity } = candidate;
+  const compactionKey = `auto-compact:${route.agentSessionId}:${preparedSurfaceSeq}:${sourceIdentity}`;
+  const command = {
+    type: 'surface.auto_compact',
+    agentSessionId: route.agentSessionId,
+    preparedSurfaceSeq,
+    sourceIdentity,
+  };
+  const outcome = (receipt: CommitReceipt): AutoCompactionOutcome => {
+    const committed = committedCompaction(receipt);
+    return {
+      compacted: true,
+      compactionId: committed.id,
+      replacedCount: committed.replacedMessageIds.length,
+      halvings: candidate.halvings,
+      boundary: committed.boundary ?? 'turn',
+    };
+  };
+  try {
+    const existing = await deps.journal.receipt?.(compactionKey, command);
+    if (existing) return outcome(existing);
+    const surface = await deps.surface.read(route.agentSessionId);
+    const active = surface.items.filter((item) => item.active);
+    const prefix = active.slice(0, candidate.replacedCount);
+    if (
+      surface.agentSessionId !== route.agentSessionId ||
+      surface.lastStreamSeq < preparedSurfaceSeq ||
+      prefix.length === 0 ||
+      prefix.length !== candidate.replacedCount ||
+      surface.pendingRequestIds.length > 0 ||
+      surface.groups.some((group) => !group.complete) ||
+      prefixIdentity(deps.hash, surface, prefix) !== sourceIdentity
+    )
+      return { compacted: false, reason: 'stale_candidate' };
+    const boundary = await compactionBoundary(deps.state, active, prefix);
+    if (signal?.aborted) return { compacted: false, reason: 'summary_cancelled' };
+    const { scope, compaction } = prepareCompaction(deps, {
+      id: deps.id(),
+      route,
+      expectedSurfaceSeq: surface.lastStreamSeq,
+      prefix,
+      summary: candidate.summary,
+      summaryModelRef: candidate.summaryModelRef,
       boundary,
     });
     const receipt = await deps.journal.append(
       compactionKey,
       [deps.journal.event('surface.compacted', scope, { compaction })],
       undefined,
-      {
-        type: 'surface.auto_compact',
-        agentSessionId: input.route.agentSessionId,
-        expectedSurfaceSeq: surface.lastStreamSeq,
-        replacedMessageIds: compaction.replacedMessageIds,
-      },
+      command,
     );
-    const committed = committedCompaction(receipt);
-    return {
-      compacted: true,
-      compactionId: committed.id,
-      replacedCount: committed.replacedMessageIds.length,
-      halvings: generated.plan.halvings,
-      boundary: committed.boundary ?? 'turn',
-    };
+    return outcome(receipt);
   } catch (error) {
+    if (error instanceof RuntimeError && ['VERSION_CONFLICT', 'RUN_BLOCKED'].includes(error.code))
+      return { compacted: false, reason: 'stale_candidate' };
     deps.logger?.error(
       {
         code: error instanceof RuntimeError ? error.code : 'COMPACTION_COMMIT_FAILED',
-        runId: input.route.runId,
-        turnId: input.turnId,
-        message: error instanceof Error ? error.message : String(error),
+        runId: route.runId,
+        turnId,
       },
       'Auto-compaction commit failed; degrading safely',
     );
     return { compacted: false, reason: 'commit_failed' };
   }
+}
+
+export async function autoCompactSurface(
+  deps: AutoCompactionDependencies,
+  input: AutoCompactionInput,
+): Promise<AutoCompactionOutcome> {
+  const prepared = await prepareAutoCompaction(deps, input);
+  return prepared.prepared
+    ? commitAutoCompaction(deps, prepared.candidate, input.signal)
+    : { compacted: false, reason: prepared.reason };
 }
 
 export async function compactSurface(
@@ -586,6 +790,7 @@ export async function compactSurface(
             turnId: targetTurnId,
             config,
             units: targetUnits,
+            prunedToolCallIds: surface.prunedToolCallIds,
             signal: controller.signal,
             ...(config.compaction ? { options: config.compaction } : {}),
           },

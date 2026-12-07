@@ -1185,16 +1185,28 @@ export function renderConversationEvent(event: RenderProgressEvent): Conversatio
                 formatDuration(limit.used) + '/' + formatDuration(limit.max),
                 ...(limit.required === undefined ? [] : ['预计需要 ' + formatDuration(limit.required)]),
               ].join(' · ')
-            : label && limit
-              ? `达到${label}上限 · ${limit.used}/${limit.max}${limit.required === undefined ? '' : ` · 预计需要 ${limit.required}`}`
-              : event.error?.code === 'LIMIT'
-                ? '已耗尽运行额度'
-                : `运行失败 · ${event.error?.code ?? 'UNKNOWN'}${event.error?.message ? ` · ${event.error.message}` : ''}`;
+            : event.error?.code === 'context_overflow'
+              ? '服务商报告上下文超出上限'
+              : label && limit
+                ? `达到${label}上限 · ${limit.used}/${limit.max}${limit.required === undefined ? '' : ` · 预计需要 ${limit.required}`}`
+                : event.error?.code === 'LIMIT'
+                  ? '已耗尽运行额度'
+                  : `运行失败 · ${event.error?.code ?? 'UNKNOWN'}${event.error?.message ? ` · ${event.error.message}` : ''}`;
       const unknown =
         limit?.triggeredByUnknownUsage && limit.unknownUsageTokens !== undefined
           ? ` · 未知用量预估占用 ${formatTokenExact(limit.unknownUsageTokens)} token，触发本次上限`
           : '';
-      const text = `${reason}${unknown}${event.checkpoint ? ' · 已保存进度，输入 /resume 继续' : ''}`;
+      const hardContextLimit =
+        event.error?.code === 'context_overflow' ||
+        (limit?.resource === 'context' && event.error?.code !== 'CONTEXT_CHECKPOINT');
+      const recovery = hardContextLimit
+        ? event.checkpoint
+          ? ' · 已保存进度。可用 /compact 整理历史后输入 /resume 继续，或缩短当前输入'
+          : ' · 可用 /compact 整理历史，或缩短当前输入后再试'
+        : event.checkpoint
+          ? ' · 已保存进度，输入 /resume 继续'
+          : '';
+      const text = `${reason}${unknown}${recovery}`;
       return { text, detail: [text, rendered].filter(Boolean).join('\n') };
     }
     case 'run.cancelled':
@@ -1377,12 +1389,16 @@ export function renderConfigInit(result: InitUserConfigResult): string {
 }
 
 export function renderUsageCard(usage: SessionUsageView): string {
-  const ctxUsed = usage.latest ? usage.latest.inputTokens + usage.latest.outputTokens : undefined;
+  const inputLimit = usage.latest?.windowInputTokens;
+  const window = inputLimit ?? usage.contextWindow;
+  const ctxUsed = usage.latest
+    ? usage.latest.inputTokens + (inputLimit === undefined ? usage.latest.outputTokens : 0)
+    : undefined;
   const ctxLine =
-    ctxUsed !== undefined && usage.contextWindow && usage.contextWindow > 0
-      ? `${formatTokenCompact(ctxUsed)} / ${formatTokenCompact(usage.contextWindow)} (${((ctxUsed / usage.contextWindow) * 100).toFixed(1)}%)`
-      : usage.contextWindow && usage.contextWindow > 0
-        ? `— / ${formatTokenCompact(usage.contextWindow)}`
+    ctxUsed !== undefined && window && window > 0
+      ? `${formatTokenCompact(ctxUsed)} / ${formatTokenCompact(window)} (${((ctxUsed / window) * 100).toFixed(1)}%)`
+      : window && window > 0
+        ? `— / ${formatTokenCompact(window)}`
         : ctxUsed !== undefined
           ? `${formatTokenCompact(ctxUsed)} / —`
           : '—';

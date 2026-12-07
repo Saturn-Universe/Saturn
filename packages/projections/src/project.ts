@@ -432,7 +432,12 @@ function applyEvent(s: ProjectionState, e: RuntimeEvent, hash: Hash): void {
   if (
     r &&
     scope.kind === 'agent_session' &&
-    !['agent_session.created', 'agent_session.archived', 'surface.compacted'].includes(e.type)
+    ![
+      'agent_session.created',
+      'agent_session.archived',
+      'surface.compacted',
+      'surface.tool_results_pruned',
+    ].includes(e.type)
   )
     guardExecution(s, e, r);
   switch (e.type) {
@@ -573,6 +578,10 @@ function applyEvent(s: ProjectionState, e: RuntimeEvent, hash: Hash): void {
     case 'surface.compacted':
       r = reduceSurfaceEvent(s, e, r);
       break;
+    case 'surface.tool_results_pruned':
+      if (s.agentSessions[e.scope.agentSessionId]!.status !== 'open')
+        throw new RuntimeError('RUN_BLOCKED', 'Tool pruning requires an open agent session');
+      break;
     default: {
       const exhaustive: never = e;
       throw new Error(`unsupported event ${String(exhaustive)}`);
@@ -605,7 +614,12 @@ function applyEvent(s: ProjectionState, e: RuntimeEvent, hash: Hash): void {
   if (
     r &&
     runId &&
-    !['agent_session.created', 'agent_session.archived', 'surface.compacted'].includes(e.type)
+    ![
+      'agent_session.created',
+      'agent_session.archived',
+      'surface.compacted',
+      'surface.tool_results_pruned',
+    ].includes(e.type)
   ) {
     r = { ...r, throughPosition: e.position, lastRunSeq: scope.kind === 'run' ? e.streamSeq : r.lastRunSeq };
     s.runStates[runId] = r;
@@ -1261,12 +1275,9 @@ function reduceModelEvent(
           request.turnId !== previous.request.turnId
         )
           invalid('invalid model retry');
+        const overflow = previous.failure?.code === 'context_overflow';
         const safeOverflow =
-          (
-            previous.failure as {
-              code?: string;
-            }
-          )?.code === 'context_overflow' &&
+          overflow &&
           !someModels(
             s,
             s.indexes.modelRequestIdsByTurn[request.turnId],
@@ -1274,20 +1285,35 @@ function reduceModelEvent(
           );
         const currentResponsesView = responsesComparisonView(request.responses);
         const previousResponsesView = responsesComparisonView(previous.request.responses);
+        const surface = s.surfaces[request.agentSessionId]!;
         const compacted =
-          (s.surfaces[request.agentSessionId]!.lastCompactionSeq ?? 0) >
-            previous.request.context.surfaceSeq &&
+          (surface.lastCompactionSeq ?? 0) > previous.request.context.surfaceSeq &&
           request.responses.decision.kind === 'reset' &&
           request.responses.decision.reason === 'compacted';
+        const prunedAfterOverflow =
+          overflow &&
+          (surface.lastToolResultPruningSeq ?? 0) > previous.request.context.surfaceSeq &&
+          (request.responses.prunedToolCallIds?.some(
+            (id) =>
+              surface.prunedToolCallIds?.includes(id) &&
+              !previous.request.responses.prunedToolCallIds?.includes(id),
+          ) ||
+            request.responses.prunedToolImageCallIds?.some(
+              (id) =>
+                surface.prunedToolImageCallIds?.includes(id) &&
+                !previous.request.responses.prunedToolImageCallIds?.includes(id),
+            ));
         if (
           !safeOverflow &&
           !compacted &&
+          !prunedAfterOverflow &&
           canonicalJson(currentResponsesView) !== canonicalJson(previousResponsesView)
         )
           invalid('ordinary retry must preserve request plan');
         if (
           !safeOverflow &&
           !compacted &&
+          !prunedAfterOverflow &&
           (canonicalJson(request.context.selectedMessageIds) !==
             canonicalJson(previous.request.context.selectedMessageIds) ||
             request.maxOutputTokens !== previous.request.maxOutputTokens)

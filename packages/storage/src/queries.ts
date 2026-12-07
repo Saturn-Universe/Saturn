@@ -737,6 +737,9 @@ export function createProjectionReaders(
             latestPos = pos;
             latestModel = fact.request.model;
             latest = {
+              ...(fact.request.budget.windowInputTokens !== undefined
+                ? { windowInputTokens: fact.request.budget.windowInputTokens }
+                : {}),
               inputTokens: usage.inputTokens,
               cachedInputTokens: usage.cachedInputTokens ?? 0,
               ...(usage.cacheWriteInputTokens !== undefined
