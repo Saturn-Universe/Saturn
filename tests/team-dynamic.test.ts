@@ -1016,10 +1016,25 @@ it('enforces a worker Turn limit across delegated turns and lets the peer and co
 
 it('injects host environment snapshot, updates todos via todo_write, and returns enriched session.query stats', async () => {
   const seenInstructions: string[] = [];
+  const seenEnvironments: string[][] = [];
   const f = await setupTeamHost(
     (body, index) => {
       seenInstructions.push(typeof body.instructions === 'string' ? body.instructions : '');
-      const input = body.input as { type: string; call_id?: string }[];
+      const input = body.input as {
+        type: string;
+        role?: string;
+        call_id?: string;
+        content?: { text?: string }[];
+      }[];
+      seenEnvironments.push(
+        input.flatMap((item) =>
+          item.role === 'user'
+            ? (item.content ?? []).flatMap(({ text }) =>
+                text?.includes('<environment_context>') ? [text] : [],
+              )
+            : [],
+        ),
+      );
       if (index === 0) {
         return call(
           'todo_write',
@@ -1067,10 +1082,11 @@ it('injects host environment snapshot, updates todos via todo_write, and returns
       .poll(async () => (await f.store.stateReader.run(run1.runId)).status, { timeout: 10000 })
       .toBe('completed');
 
-    expect(seenInstructions[0]).toContain('Host environment:');
-    expect(seenInstructions[0]).toContain('<environment_context>');
     expect(seenInstructions[0]).toContain('Use read_file for a known path');
-    expect(seenInstructions[0]).toContain('sample.txt');
+    expect(seenInstructions[0]).not.toContain('<environment_context>');
+    expect(seenEnvironments[0]).toEqual([expect.stringContaining('Host environment:')]);
+    expect(seenEnvironments[0]?.[0]).toContain('sample.txt');
+    expect(seenEnvironments[1]).toEqual(seenEnvironments[0]);
 
     const progress = (await f.send({
       type: 'run.progress',
