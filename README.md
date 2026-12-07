@@ -38,51 +38,25 @@
 
 ## 快速开始
 
-需要 **Node.js >= 26**，在任意项目目录安装并启动：
+在项目目录里运行以下两条命令。需要 Node.js 26 或更高版本。
 
 ```bash
 npm install -g @saturn-universe/cli
 saturn
 ```
 
-如需安装开发版，运行 `npm install -g @saturn-universe/cli@dev`。
+首次启动时按提示连接模型，然后试着交给 Saturn 一个任务。
 
-首次启动输入 `/provider` 交互配置模型（内置 OpenAI、Anthropic、Gemini、DeepSeek、OpenRouter、OpenCode Go / Zen 及自定义端点）。默认以 `default@1` 在宿主机直接运行，**无需 Docker**。
+> 看看这个项目怎么启动，给第一次接手它的同事写一段本地运行说明。
 
-<details>
-<summary>其他安装方式（含沙箱镜像一键脚本 / 源码构建）</summary>
-
-**一键安装 CLI 与容器镜像**（需先启动 Docker）：
-
-```bash
-# macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.sh | bash
-```
-
-```powershell
-# Windows PowerShell
-irm https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.ps1 | iex
-```
-
-**从源码构建**（需 Git 与 pnpm `12.18.0`）：
-
-```bash
-git clone https://github.com/Saturn-Universe/Saturn.git && cd Saturn
-pnpm install --frozen-lockfile && pnpm build && pnpm link:cli
-```
-
-</details>
-
-在 CI 或托管容器里，可由任务环境注入 `SATURN_PROVIDER_BASE_URL`、`SATURN_PROVIDER_PROTOCOL`、`SATURN_PROVIDER_MODEL` 和 `SATURN_PROVIDER_API_KEY`，再运行 `saturn exec --text "任务" --json`。如果密钥已通过其他环境变量注入，可将 `SATURN_PROVIDER_CREDENTIAL_REF` 指向 `env:变量名`。`exec` 会持续输出进度。Run 结束后共享 Host 继续运行，确认工作区已空闲时可执行 `saturn shutdown` 关闭它。
+[其他安装方式](https://saturn-universe.github.io/Saturn-docs/guide/quickstart)
 
 ## 核心特色
 
-| 维度 | 核心能力 |
-| --- | --- |
-| **一切皆 Mode** | 把提示词、专用工具、容器镜像、Worker 独立模型与预算、完成守卫（Completion Guards）和实时 Web 看板打包成 **Mode Bundle v1**，隔离作用域按需热切换。 |
-| **多智能体与实时可控** | 主控可调度多个子代理并行，支持多模态读图（`view_image` / MCP 图像）、快照 `/resume`、实时 `/steer` 和 `/btw`。使用 `default` 权限的交互式 Run 可通过 `ask_operator` 等待人工回复，重启后可继续。 |
-| **多角色远程团队协作** | `saturn serve` 发布团队网关，`observer / collaborator / lead` 三级 RBAC 权限、会话/子代理作用域白名单、Run 级看板操作授权（`board.action`）与 OS 双账户隔离。 |
-| **零凭据容器沙箱** | Docker / gVisor / Sysbox 与 `per_run_and_worker` 独立容器，支持单 GPU 透传；`strict_proxy` 强制白名单出站，API Key 永不进容器，默认 `fail_closed`。 |
+- 用 **Mode** 切换工作方式。内置模式可以直接改代码，知识库模式可以把分散的项目资料整理成带出处的文档。
+- 把代码和测试交给不同的**子代理**并行检查。你可以查看各自的进度，随时补充线索或调整方向。
+- 邀请同事加入**同一个工作区**，按角色查看进度、分派任务或审批操作。
+- 需要隔离时，让工具在**容器沙箱**里执行，模型服务的密钥留在宿主机。
 
 ## Mode 生态与热切换
 
