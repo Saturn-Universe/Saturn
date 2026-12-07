@@ -8,7 +8,10 @@ import type {
   AgentSessionId,
   EventPosition,
   HostCommand,
+  JsonValue,
+  LiveAgentTelemetry,
   RequestId,
+  RunProgressLiveAgent,
   RunProgressPage,
   RunTimelinePage,
 } from '@saturn-universe/core';
@@ -31,6 +34,8 @@ const runEventPage = {
 const runEvents = z.array(z.object({ type: z.string().min(1), position }));
 const id = z.string().min(1);
 const count = z.number().int().nonnegative();
+const compactionActivity = 'compacting';
+const wirePhases = liveAgentPhases.filter((phase) => phase !== compactionActivity);
 const metrics = {
   contextWindow: count,
   windowInputTokens: count,
@@ -44,7 +49,8 @@ const liveAgent = z
     ...metrics,
     memberId: id,
     agentSessionId: id.transform((value) => value as AgentSessionId),
-    phase: z.enum(liveAgentPhases),
+    phase: z.enum(wirePhases),
+    activity: z.literal(compactionActivity),
     reasoningSummary: z.string(),
     requestId: id.transform((value) => value as RequestId),
     currentTool: z.string(),
@@ -54,7 +60,12 @@ const liveAgent = z
     retryMaxAttempts: count,
     lastActivityAt: z.string(),
   })
-  .partial();
+  .partial()
+  .refine(({ phase, activity }) => activity === undefined || phase === 'thinking')
+  .transform(
+    ({ activity, ...agent }): RunProgressLiveAgent =>
+      activity === compactionActivity ? { ...agent, phase: compactionActivity } : agent,
+  );
 const liveAgents = z
   .record(id, liveAgent)
   .refine((agents) =>
@@ -99,6 +110,29 @@ function eventsAdvanceAfter(events: RunProgressPage['events'], start: bigint): b
 }
 
 type ProgressRequest = Extract<HostCommand, { type: 'run.progress' }>;
+
+export function encodeRunProgressLiveAgent(agent: LiveAgentTelemetry) {
+  // Older clients validate the phase against a closed enum and ignore additional fields.
+  return agent.phase === compactionActivity
+    ? { ...agent, phase: 'thinking' as const, activity: compactionActivity }
+    : { ...agent, phase: agent.phase };
+}
+
+/** Restore the internal phase after wire validation while retaining progress extensions. */
+export function restoreRunProgressActivities(result: JsonValue): JsonValue {
+  const page = result as Record<string, JsonValue>;
+  const agents = page.liveAgents as Record<string, Record<string, JsonValue>> | undefined;
+  if (!agents || !Object.values(agents).some(({ activity }) => activity === compactionActivity))
+    return result;
+  const liveAgents = Object.fromEntries(
+    Object.entries(agents).map(([member, agent]) => {
+      if (agent.activity !== compactionActivity) return [member, agent];
+      const { activity: _activity, ...fields } = agent;
+      return [member, { ...fields, phase: compactionActivity }];
+    }),
+  );
+  return { ...page, liveAgents };
+}
 
 export function parseRunProgressResult(
   value: unknown,

@@ -1047,6 +1047,7 @@ describe('Durable model and tool execution', () => {
 
   it('summarizes earlier constraints before trimming after a first-request provider overflow', async () => {
     const constraint = 'NEVER overwrite manual workspace edits.';
+    const earlierDetail = `${constraint} ${'Earlier fixture details. '.repeat(180)}`;
     const recentDetail = 'RECENT_RAW_RESPONSE';
     const f = await runtimeHarness({
       config: {
@@ -1066,7 +1067,8 @@ describe('Durable model and tool execution', () => {
         if (JSON.stringify(body).includes('You are compacting earlier conversation history'))
           return { response: nativeResponse([textItem(`User constraint to retain: ${constraint}`)]) };
         if (index === 3) return { status: 400, text: '{"error":{"code":"context_length_exceeded"}}' };
-        const text = [constraint, 'Earlier progress.', recentDetail][index] ?? 'Completed after compaction.';
+        const text =
+          [earlierDetail, 'Earlier progress.', recentDetail][index] ?? 'Completed after compaction.';
         return { response: nativeResponse([textItem(text)]) };
       },
     });

@@ -11,6 +11,7 @@ import {
   maxReplyBodyBytes,
   parseCommandErrorDetail,
   resolveHostEndpoint,
+  restoreRunProgressActivities,
   validHostCommandResult,
 } from '@saturn-universe/protocol';
 import type { ProtocolReply } from '@saturn-universe/protocol';
@@ -83,7 +84,9 @@ export async function request(
         ),
       };
     }
-    return reply;
+    return decoded.command.type === 'run.progress'
+      ? { ...reply, result: restoreRunProgressActivities(reply.result) }
+      : reply;
   } catch {
     throw new CliError('INVALID_REPLY');
   }
