@@ -107,6 +107,13 @@ const modelOverride = z.strictObject({
   ...providerModelRouteSchema.shape,
   connect_timeout_ms: positive.optional(),
   prompt_cache: z.boolean().optional(),
+  prompt_cache_auto: z
+    .strictObject({
+      base_url: providerBaseUrlSchema,
+      protocol: z.enum(['anthropic', 'openai-chat']),
+      mode: z.enum(['off', 'anthropic-messages']),
+    })
+    .optional(),
   context_window: positive.optional(),
   max_output_tokens: positive.optional(),
   default_reasoning_effort: id.optional(),
@@ -169,7 +176,7 @@ export interface ProviderProfileConfig {
   readonly codecVersion: 1 | 2;
   readonly baseURL: string;
   readonly connectTimeoutMs?: number;
-  readonly promptCache?: boolean;
+  readonly promptCache?: ProviderProfile['promptCache'];
   readonly modelId: string;
   readonly protocol?: ProviderProtocol;
   readonly credentialRef: string;
@@ -373,14 +380,24 @@ function expandProfile(
   if (override?.pricing && (input === undefined || output === undefined)) throw invalid();
   const effort = override?.default_reasoning_effort ?? value.default_reasoning_effort;
   const connectTimeoutMs = override.connect_timeout_ms ?? value.connect_timeout_ms;
-  const promptCache = override.prompt_cache ?? value.prompt_cache;
+  const baseURL = override.base_url ?? value.base_url;
+  const detected = override.prompt_cache_auto;
+  const automatic =
+    detected?.base_url === baseURL && detected.protocol === protocol
+      ? detected.mode === 'off'
+        ? false
+        : protocol === 'anthropic'
+          ? detected.mode
+          : undefined
+      : undefined;
+  const promptCache = override.prompt_cache ?? value.prompt_cache ?? automatic;
   return {
     name,
     providerId,
     revision: value.revision ?? '1',
     // Keep existing bindings on v1. Responses wire capture handles provider-specific reasoning fields.
     codecVersion: value.codec_version ?? 1,
-    baseURL: override.base_url ?? value.base_url,
+    baseURL,
     ...(connectTimeoutMs !== undefined ? { connectTimeoutMs } : {}),
     ...(promptCache !== undefined ? { promptCache } : {}),
     modelId,
