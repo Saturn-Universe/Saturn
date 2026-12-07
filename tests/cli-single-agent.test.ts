@@ -576,6 +576,8 @@ async function checkStreamingReply(packed: boolean) {
     expect(active.status).toBe('running');
     expect(active.draft.text).toBe('Live reply from the fixture');
     expect(active.events.some((event: any) => event.type === 'message.assistant.added')).toBe(false);
+    expect(await send({ type: 'run.resume', runId })).toMatchObject({ runId });
+    expect(f.fixture.requests).toHaveLength(1);
 
     release();
     const completed = await until(

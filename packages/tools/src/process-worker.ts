@@ -9,17 +9,88 @@ const record = JSON.parse(fs.readFileSync(filename, 'utf8'));
 const limit = 256 * 1024;
 let stdout = Buffer.alloc(0), stderr = Buffer.alloc(0);
 let stdoutOffset = 0, stderrOffset = 0;
-let child, stopping, timer, finished = false;
-let capture, captureResult;
+let child, stopping, timer, completion, shuttingDown = false;
+let capture, pendingWrite, dirty = false;
 const sockets = new Set();
 const appliedWrites = new Map();
-function persist() {
-  record.stdout = stdout.toString('base64'); record.stderr = stderr.toString('base64');
-  record.stdoutOffset = stdoutOffset; record.stderrOffset = stderrOffset;
-  record.updatedAt = Date.now();
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+function currentRecord() {
+  return {
+    ...record, stdout: stdout.toString('base64'), stderr: stderr.toString('base64'),
+    stdoutOffset, stderrOffset, updatedAt: Date.now(),
+  };
+}
+function noteError(phase, error) {
+  if (record.supervisorError && phase.startsWith('publish-')) return;
+  record.supervisorError = {
+    phase, name: error?.name || 'Error', message: String(error?.message || error).slice(0, 1024),
+    ...(typeof error?.code === 'string' ? { code: error.code } : {}),
+  };
+}
+async function publish(target, snapshot) {
   const temporary = filename + '.' + process.pid + '.tmp';
-  fs.writeFileSync(temporary, JSON.stringify(record), { mode: 0o600 });
-  fs.renameSync(temporary, filename);
+  const body = JSON.stringify(snapshot);
+  let staged = false;
+  try {
+    for (const delay of [25, 75, 150, 0]) {
+      try {
+        if (!staged) {
+          if (snapshot.status === 'running') {
+            await fs.promises.writeFile(temporary, body, { mode: 0o600 });
+          } else {
+            const handle = await fs.promises.open(temporary, 'w', 0o600);
+            try {
+              await handle.writeFile(body);
+              await handle.sync();
+            } finally {
+              await handle.close();
+            }
+          }
+          staged = true;
+        }
+        await fs.promises.rename(temporary, target);
+        return;
+      } catch (error) {
+        if (!delay || !['EACCES', 'EBUSY', 'EPERM', 'EAGAIN'].includes(error.code)) throw error;
+        await sleep(delay);
+      }
+    }
+  } finally {
+    await fs.promises.unlink(temporary).catch(() => {});
+  }
+}
+function persist() {
+  dirty = true;
+  pendingWrite ??= (async () => {
+    let saved = false;
+    try {
+      while (dirty) {
+        dirty = false;
+        const snapshot = currentRecord();
+        try {
+          await publish(filename, snapshot);
+          saved = true;
+        } catch (error) {
+          noteError('publish-record', error);
+          saved = false;
+          if (snapshot.status === 'exited' || snapshot.status === 'unknown') {
+            // A reader or antivirus can hold the old Windows file open.
+            // Publish the terminal result alongside it without replacing that file.
+            try {
+              await publish(filename + '.result', { ...snapshot, supervisorError: record.supervisorError });
+              saved = true;
+            } catch (fallbackError) {
+              noteError('publish-result', fallbackError);
+            }
+          }
+        }
+      }
+      return saved;
+    } finally {
+      pendingWrite = undefined;
+    }
+  })();
+  return pendingWrite;
 }
 function collect(stream, chunk) {
   if (stream === 'stdout') {
@@ -37,13 +108,26 @@ function collect(stream, chunk) {
       else { child.stdout.resume(); child.stderr.resume(); }
     });
   }
-  persist();
+  void persist();
 }
-function finishCapture() {
-  if (capture) captureResult ??= capture.finish().then(value => { record.capturedOutput = value; });
-  return captureResult;
+function finish(status, outputComplete) {
+  if (completion) return completion;
+  clearTimeout(timer);
+  completion = (async () => {
+    record.outputComplete = outputComplete && record.outputComplete !== false;
+    try {
+      if (capture) record.capturedOutput = await capture.finish();
+    } catch (error) {
+      record.outputComplete = false;
+      noteError('finish-output', error);
+    }
+    record.status = status;
+    await persist();
+    setTimeout(shutdown, 100);
+    return currentRecord();
+  })();
+  return completion;
 }
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 function groupAlive() {
   try { process.kill(-child.pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
 }
@@ -94,9 +178,16 @@ function runStopCommand(cmd) {
 }
 async function stop(reason) {
   if (stopping) return stopping;
-  if (finished) { await captureResult; return record; }
+  if (completion) return completion;
+  if (!child) {
+    shuttingDown = true;
+    record.stopReason = reason;
+    record.terminationConfirmed = true;
+    return finish('exited', true);
+  }
   stopping = (async () => {
     record.stopReason = reason;
+    if (child.exitCode !== null || child.signalCode !== null) record.exitedBeforeStop = true;
     let stopCommandConfirmed = true;
     if (record.stopCommand) {
       stopCommandConfirmed = await runStopCommand(record.stopCommand);
@@ -128,14 +219,9 @@ async function stop(reason) {
     confirmed = stopCommandConfirmed && confirmed && (child.exitCode !== null || child.signalCode !== null);
     record.terminationConfirmed = confirmed;
     record.exitCode = child.exitCode; record.signal = child.signalCode;
-    finished = true; clearTimeout(timer);
     // A descendant can keep inherited pipes open; this must not claim it exited.
     child.stdout.destroy(); child.stderr.destroy(); child.stdin.destroy();
-    await finishCapture();
-    record.status = confirmed ? 'exited' : 'unknown';
-    persist();
-    setTimeout(shutdown, 100);
-    return record;
+    return finish(confirmed ? 'exited' : 'unknown', record.outputComplete === true);
   })();
   return stopping;
 }
@@ -143,6 +229,8 @@ function shutdown() { for (const socket of sockets) socket.end(); server.close()
 const server = net.createServer(socket => {
   socket.setEncoding('utf8');
   sockets.add(socket); socket.on('close', () => sockets.delete(socket));
+  // An interrupted Host request only owns this connection.
+  socket.on('error', () => socket.destroy());
   socket.setTimeout(5000, () => socket.destroy());
   let data = '';
   socket.on('data', chunk => {
@@ -161,7 +249,7 @@ const server = net.createServer(socket => {
         if (prior) await prior.operation;
         else {
           if (appliedWrites.size >= 2048) throw new Error('Process input operation limit reached');
-          if (finished || child.stdin.destroyed || child.stdin.writableEnded) throw new Error('Process stdin is closed');
+          if (completion || stopping || !child || child.stdin.destroyed || child.stdin.writableEnded) throw new Error('Process stdin is closed');
           // Reserve before awaiting a stream callback: concurrent retries share it.
           const operation = (async () => {
             if (request.input) await new Promise((resolve, reject) => child.stdin.write(request.input, error => error ? reject(error) : resolve()));
@@ -171,18 +259,27 @@ const server = net.createServer(socket => {
           await operation;
         }
       }
-      // Reads observe the state already persisted by lifecycle/output events.
-      // Avoid blocking the supervisor on redundant synchronous disk writes.
-      if (request.action !== 'read') persist();
-      socket.end(JSON.stringify({ token: record.token, record }) + '\n');
+      if (completion) await completion;
+      socket.end(JSON.stringify({ token: record.token, record: currentRecord() }) + '\n');
     })().catch(error => socket.end(JSON.stringify({ token: record.token, error: error.message }) + '\n'));
   });
 });
-server.on('error', () => process.exit(1));
-const emergencyStop = () => { if (child) void stop('supervisor-shutdown').finally(() => process.exit(1)); else process.exit(1); };
-process.on('SIGTERM', emergencyStop);
-process.on('SIGINT', emergencyStop);
-process.on('uncaughtException', emergencyStop);
+function failStart(error) {
+  record.startError = error.message;
+  record.terminationConfirmed = true;
+  return finish('exited', true);
+}
+function emergencyStop(phase, error) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  noteError(phase, error);
+  const result = child ? stop('supervisor-shutdown') : failStart(error);
+  void result.then(persist, persist).finally(() => process.exit(1));
+}
+server.on('error', error => emergencyStop('supervisor-listener', error));
+process.on('SIGTERM', () => emergencyStop('supervisor-signal', new Error('SIGTERM')));
+process.on('SIGINT', () => emergencyStop('supervisor-signal', new Error('SIGINT')));
+process.on('uncaughtException', error => emergencyStop('supervisor-exception', error));
 const startCapture = record.outputCapture
   ? import(process.argv[2]).then(({ ProcessOutput }) => {
       capture = new ProcessOutput(record.outputCapture.root, record.outputCapture.key);
@@ -194,38 +291,54 @@ function scheduleDeadline() {
   if (remaining <= 0) void stop('deadline');
   else timer = setTimeout(scheduleDeadline, Math.min(remaining, 2147483647));
 }
-void startCapture.then(() => server.listen(0, '127.0.0.1', () => {
+async function launch() {
   record.port = server.address().port;
   record.supervisorPid = process.pid;
+  if (!(await persist())) return failStart(new Error('Could not publish the process supervisor endpoint'));
+  if (shuttingDown) return;
   try {
     child = spawn(record.program, record.args, { cwd: record.cwd, env: record.env, shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
   } catch (error) {
-    record.status = 'exited'; record.startError = error.message; record.terminationConfirmed = true; persist(); shutdown(); return;
+    return failStart(error);
   }
   child.stdin.on('error', () => {});
+  const outputError = error => {
+    record.outputComplete = false;
+    noteError('collect-output', error);
+    void persist();
+  };
+  child.stdout.on('error', outputError);
+  child.stderr.on('error', outputError);
   child.stdout.on('data', chunk => collect('stdout', chunk));
   child.stderr.on('data', chunk => collect('stderr', chunk));
-  child.once('spawn', () => { record.pid = child.pid; record.status = 'running'; persist(); });
-  child.once('error', error => { record.status = 'exited'; record.startError = error.message; record.terminationConfirmed = true; finished = true; clearTimeout(timer); persist(); shutdown(); });
-  child.once('close', async (code, signal) => {
-    if (stopping || finished) return;
+  child.once('spawn', () => { record.pid = child.pid; record.status = 'running'; void persist(); });
+  child.on('error', error => {
+    if (record.pid) emergencyStop('supervisor-child', error);
+    else void failStart(error);
+  });
+  child.once('exit', (code, signal) => {
+    record.exitCode = code; record.signal = signal;
+    if (!stopping) record.exitedBeforeStop = true;
+    void persist();
+  });
+  child.once('close', () => {
+    if (stopping || completion) return;
     if (process.platform !== 'win32' && groupAlive()) {
       // A direct child may leave same-group descendants with closed pipes.
       // Retain ownership and the hard deadline until that group is stopped.
-      record.exitCode = code; record.signal = signal; record.directExited = true;
-      persist(); return;
+      record.outputComplete = true;
+      void persist(); return;
     }
-    finished = true; clearTimeout(timer);
-    await finishCapture();
-    record.status = 'exited'; record.exitCode = code; record.signal = signal;
     // Normal completion proves the direct process exited, not detached grandchildren.
     record.terminationConfirmed = false;
-    persist(); setTimeout(shutdown, 100);
+    void finish('exited', true);
   });
-  persist();
   scheduleDeadline();
-})).catch(error => {
-  record.status = 'exited'; record.startError = error.message; record.terminationConfirmed = true;
-  persist();
-});
+}
+void startCapture.then(
+  () => server.listen(0, '127.0.0.1', () => {
+    void launch().catch(error => emergencyStop('supervisor-launch', error));
+  }),
+  error => { void failStart(error); },
+);
 `;

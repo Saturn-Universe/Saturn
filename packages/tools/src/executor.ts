@@ -169,7 +169,7 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
     for (const call of calls.filter((call) => call.status === 'running'))
       await unknown(d, env, call, 'Host lost an in-flight tool attempt');
     calls = await reload(d, input, calls);
-    if (!stopReason) await reconcileUnknown(input, env, calls);
+    await reconcileUnknown(input, env, calls, stopReason);
     calls = await reload(d, input, calls);
     const run = await d.state.run(input.runId);
     const stopped = input.signal.aborted || run.status === 'cancelling' ? 'cancelled' : stopReason;
@@ -577,13 +577,16 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
         if (result.status === 'rejected') throw result.reason;
     } else await Promise.all(workers);
     calls = await reload(d, input, calls);
-    if (input.signal.aborted || (await d.state.run(input.runId)).status === 'cancelling')
+    if (input.signal.aborted || (await d.state.run(input.runId)).status === 'cancelling') {
+      await reconcileUnknown(input, env, calls);
+      calls = await reload(d, input, calls);
       return {
         status: 'cancelled',
         unresolvedCallIds: calls
           .filter((call) => call.status === 'outcome_unknown')
           .map((call) => call.call.id),
       };
+    }
     if (calls.some((call) => call.status === 'outcome_unknown')) {
       await reconcileUnknown(input, env, calls);
       calls = await reload(d, input, calls);
@@ -599,20 +602,45 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
     input: ToolBatchInput,
     env: ExecutionEnvironment,
     calls: readonly ToolExecution[],
+    stopReason?: 'timeout' | 'limit',
   ): Promise<void> {
     for (const call of calls.filter((call) => call.status === 'outcome_unknown')) {
-      if (input.signal.aborted || (await d.state.run(input.runId)).status === 'cancelling') return;
+      const cancelled = input.signal.aborted || (await d.state.run(input.runId)).status === 'cancelling';
+      const readOnly = call.definition?.effects === 'read';
+      if (!readOnly && (cancelled || stopReason)) continue;
       try {
         if (!call.definition) continue;
-        const binding = await d.registry.resolveFrozen(call.definition);
         let decision: ReconciliationDecision | undefined;
-        if (call.definition?.effects === 'read')
-          decision = { kind: 'not_applied', evidenceRef: 'read-only:no-write-side-effect' };
-        else if (call.definition?.supportsReconcile && binding.handler.reconcile)
-          decision = await abortable(
-            binding.handler.reconcile(call.executionKey, context(d, env, call, input.signal)),
-            input.signal,
-          );
+        if (readOnly) {
+          const evidenceRef = 'read-only:no-write-side-effect';
+          if (cancelled || stopReason || call.attempts.length >= env.config.retry.toolMaxAttemptsPerCall) {
+            decision = {
+              kind: 'completed',
+              evidenceRef,
+              result: {
+                toolCallId: call.call.id,
+                effect: 'none',
+                outcome: {
+                  status: cancelled ? 'cancelled' : 'error',
+                  error: {
+                    code: cancelled ? 'CANCELLED' : 'TOOL_READ_RESULT_UNAVAILABLE',
+                    message: cancelled
+                      ? 'Run cancelled before the read result was available'
+                      : 'Read result could not be recovered within the Run retry or execution budget',
+                    retryable: false,
+                  },
+                },
+              },
+            };
+          } else decision = { kind: 'not_applied', evidenceRef };
+        } else if (call.definition.supportsReconcile) {
+          const { handler } = await d.registry.resolveFrozen(call.definition);
+          if (handler.reconcile)
+            decision = await abortable(
+              handler.reconcile(call.executionKey, context(d, env, call, input.signal)),
+              input.signal,
+            );
+        }
         if (decision)
           await reconcile(
             call.call.id,
@@ -1212,6 +1240,14 @@ async function invokeObservation(
       return;
     }
   } catch (error) {
+    if (definition.effects === 'read' && input.signal.aborted)
+      return {
+        effect: 'none',
+        outcome: {
+          status: 'cancelled',
+          error: { code: 'CANCELLED', message: 'Read invocation cancelled', retryable: false },
+        },
+      };
     const diagnosticId = d.id();
     reportDiagnostic(d.logger, error, diagnosticId, 'TOOL_INVOCATION_FAILED', {
       runId: call.runId,

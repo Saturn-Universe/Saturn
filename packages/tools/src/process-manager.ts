@@ -39,6 +39,12 @@ export interface ProcessReadOptions {
   readonly yieldSignal?: AbortSignal;
 }
 type CapturedOutput = Awaited<ReturnType<ProcessOutput['finish']>>;
+interface SupervisorError {
+  readonly phase: string;
+  readonly name: string;
+  readonly code?: string;
+  readonly message: string;
+}
 export interface ProcessSnapshot {
   readonly processId: string;
   readonly scope: ProcessScope;
@@ -58,11 +64,19 @@ export interface ProcessSnapshot {
   readonly capturedOutput?: CapturedOutput;
   readonly stopReason?: string;
   readonly startError?: string;
+  readonly exitedBeforeStop?: boolean;
+  readonly outputComplete?: boolean;
 }
 export interface ProcessManagerOptions {
   readonly directory: string;
   readonly getRunDeadline?: (runId: string) => number | undefined | Promise<number | undefined>;
   readonly onRecordError?: (processId: string, message: string) => void;
+  readonly onSupervisorError?: (
+    processId: string,
+    scope: ProcessScope,
+    executionKey: string,
+    error: SupervisorError,
+  ) => void;
 }
 export interface ProcessManager {
   start(
@@ -118,6 +132,9 @@ interface ProcessRecord {
   capturedOutput?: CapturedOutput;
   stopReason?: string;
   startError?: string;
+  exitedBeforeStop?: boolean;
+  outputComplete?: boolean;
+  supervisorError?: SupervisorError;
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -127,6 +144,12 @@ const processOutputModule = new URL(
 ).href;
 const matchesScope = (record: ProcessRecord, scope: Partial<ProcessScope>) =>
   Object.entries(scope).every(([key, value]) => record.scope[key as keyof ProcessScope] === value);
+const sameReservation = (record: ProcessRecord, other: ProcessRecord) =>
+  record.processId === other.processId &&
+  record.fingerprint === other.fingerprint &&
+  record.executionKey === other.executionKey &&
+  record.token === other.token &&
+  matchesScope(other, record.scope);
 
 const processEnvironmentKeys = [
   'SystemRoot',
@@ -178,6 +201,7 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
   const starts = new Map<string, Promise<ProcessSnapshot>>();
   const startFingerprints = new Map<string, string>();
   const stoppedRuns = new Set<string>();
+  const reportedErrors = new Map<string, string>();
   let closed = false;
   const idFor = (scope: ProcessScope, executionKey: string) =>
     createHash('sha256')
@@ -188,15 +212,40 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
       throw new RuntimeError('PROCESS_NOT_FOUND', 'Process handle is unavailable');
     return path.join(directory, id + '.json');
   };
-  const load = async (id: string): Promise<ProcessRecord | undefined> => {
+  const readRecord = async (id: string, suffix = ''): Promise<ProcessRecord | undefined> => {
     try {
-      const value = JSON.parse(await readFile(filename(id), 'utf8')) as ProcessRecord;
+      const value = JSON.parse(await readFile(filename(id) + suffix, 'utf8')) as ProcessRecord;
       if (value.version !== 1 || value.processId !== id) throw new Error('Invalid process record');
       return value;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
       throw new RuntimeError('PROCESS_RECORD_INVALID', 'Process record cannot be read safely');
     }
+  };
+  const report = (record: ProcessRecord): ProcessRecord => {
+    if (record.supervisorError && options.onSupervisorError) {
+      const signature = JSON.stringify(record.supervisorError);
+      if (reportedErrors.get(record.processId) !== signature) {
+        reportedErrors.set(record.processId, signature);
+        options.onSupervisorError(
+          record.processId,
+          record.scope,
+          record.executionKey,
+          record.supervisorError,
+        );
+      }
+    }
+    return record;
+  };
+  const load = async (id: string): Promise<ProcessRecord | undefined> => {
+    const record = await readRecord(id);
+    if (!record) return;
+    if (record.status === 'exited' || record.status === 'unknown') return report(record);
+    const result = await readRecord(id, '.result');
+    if (!result) return report(record);
+    if (!sameReservation(record, result) || (result.status !== 'exited' && result.status !== 'unknown'))
+      throw new RuntimeError('PROCESS_RECORD_INVALID', 'Process result does not match its reservation');
+    return report(result);
   };
   const scoped = async (id: string, scope: ProcessScope) => {
     validateScope(scope, 'handle');
@@ -209,15 +258,24 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
     return record;
   };
   const refresh = async (record: ProcessRecord): Promise<ProcessRecord> => {
-    if (record.status === 'exited' || record.status === 'unknown') return record;
-    try {
-      return await request(record, 'read');
-    } catch {
-      const latest = (await load(record.processId)) ?? record;
-      return latest.status === 'exited'
-        ? latest
-        : { ...latest, status: 'unknown', terminationConfirmed: false };
+    let latest = record;
+    for (const [index, delay] of [25, 75, 150, 0].entries()) {
+      if (latest.status === 'exited' || latest.status === 'unknown') return latest;
+      try {
+        return report(await request(latest, 'read', {}, index === 0 ? 2000 : 250));
+      } catch (error) {
+        const stored = await load(record.processId);
+        if (stored && sameReservation(record, stored)) latest = stored;
+        if (error instanceof RuntimeError && error.code === 'PROCESS_SUPERVISOR_MISMATCH') break;
+        if (delay && latest.status !== 'exited' && latest.status !== 'unknown') await sleep(delay);
+      }
     }
+    // The supervisor can finish during the last reconnect attempt.
+    const final = await load(record.processId);
+    if (final && sameReservation(record, final)) latest = final;
+    return latest.status === 'exited' || latest.status === 'unknown'
+      ? latest
+      : { ...latest, status: 'unknown', terminationConfirmed: false };
   };
   const list = async (scope: Partial<ProcessScope> = {}) => {
     let entries: string[];
@@ -537,6 +595,8 @@ function snapshot(record: ProcessRecord, options: ProcessReadOptions = {}): Proc
     ...(record.capturedOutput ? { capturedOutput: record.capturedOutput } : {}),
     ...(record.stopReason ? { stopReason: record.stopReason } : {}),
     ...(record.startError ? { startError: record.startError } : {}),
+    ...(record.exitedBeforeStop === undefined ? {} : { exitedBeforeStop: record.exitedBeforeStop }),
+    ...(record.outputComplete === undefined ? {} : { outputComplete: record.outputComplete }),
   };
 }
 
@@ -571,8 +631,9 @@ function request(
           record?: ProcessRecord;
           error?: string;
         };
-        if (response.token !== record.token || response.record?.processId !== record.processId)
-          throw new Error(response.error ?? 'Supervisor identity mismatch');
+        if (response.token !== record.token || (response.record && !sameReservation(record, response.record)))
+          throw new RuntimeError('PROCESS_SUPERVISOR_MISMATCH', 'Supervisor identity mismatch');
+        if (!response.record) throw new Error(response.error ?? 'Supervisor response is missing a record');
         resolve(response.record);
       } catch (error) {
         reject(error);

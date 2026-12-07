@@ -1236,6 +1236,10 @@ export async function handleSlashCommand(
           ? `Reconciled ${result.toolCallIds.length} unknown tool calls.`
           : `Reconciled tool call ${result.toolCallId}.`,
       );
+      if (('toolCallId' in result || result.toolCallIds.length) && !hooks.getFollowedRunId?.()) {
+        state.lastRunId = runId;
+        await hooks.followRun(runId, state.runCursors.get(runId) ?? '0');
+      }
       return 'continue';
     }
 
