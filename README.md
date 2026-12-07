@@ -49,7 +49,29 @@ saturn
 
 > 看看这个项目怎么启动，给第一次接手它的同事写一段本地运行说明。
 
-[其他安装方式](https://saturn-universe.github.io/Saturn-docs/guide/quickstart)
+<details>
+<summary>其他安装方式（含沙箱镜像一键脚本 / 源码构建）</summary>
+
+**一键安装 CLI 与容器镜像**（需先启动 Docker）：
+
+```bash
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.sh | bash
+```
+
+```powershell
+# Windows PowerShell
+irm https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.ps1 | iex
+```
+
+**从源码构建**（需 Git 与 pnpm `12.18.0`）：
+
+```bash
+git clone https://github.com/Saturn-Universe/Saturn.git && cd Saturn
+pnpm install --frozen-lockfile && pnpm build && pnpm link:cli
+```
+
+</details>
 
 ## 核心特色
 
