@@ -15,11 +15,12 @@ import {
 import { config } from './fixtures/event-fixtures.js';
 import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
 import { openSqliteStore } from '@saturn-universe/storage';
-import { resolveHostEndpoint } from '@saturn-universe/protocol';
+import { resolveHostEndpoint, workspaceConfigPath } from '@saturn-universe/protocol';
 import { request } from '../apps/cli/dist/client.js';
+import type { CliOutput } from '../apps/cli/src/results.js';
 import { parseProviderCatalog, formatProviderCatalog } from '../apps/runtime-host/src/provider-catalog.js';
 
-const { invokeCli } = await import(
+const { followCli, invokeCli } = await import(
   pathToFileURL(path.resolve('tests/fixtures/cli-process-fixture.mjs')).href
 );
 const { hostCommand } = await import(
@@ -225,6 +226,7 @@ describe('Host restart and recovery', () => {
       });
     return {
       root,
+      configPath,
       fixture,
       submit,
       sessionId: String(s.result.sessionId),
@@ -717,6 +719,80 @@ describe('Host restart and recovery', () => {
       await f.shutdown();
     } finally {
       await f.close();
+    }
+  }, 30000);
+
+  it('reattaches from the same cursor through a real Host crash when the CLI manages the Host', async () => {
+    let releaseFirstRequest!: () => void;
+    const firstRequest = new Promise<void>((resolve) => (releaseFirstRequest = resolve));
+    const f = await harness(async (_body, index) => {
+      if (index === 0) await firstRequest;
+      return { response: nativeResponse() };
+    });
+    const { epoch } = await f.owner.ready;
+    let observer: ReturnType<typeof followCli> | undefined;
+    try {
+      await writeFile(workspaceConfigPath(f.root), await readFile(f.configPath));
+      const runId = String((await f.submit()).result.runId);
+      observer = followCli(
+        f.root,
+        ['attach', runId, '--start-host', '--reconnect', '--poll-ms', '15', '--timeout-ms', '18000'],
+        { ...fixtureProcessEnvironment(), SATURN_FIXTURE_KEY: 'fixture-test-key' },
+      );
+      const frames: CliOutput[] = observer.frames;
+      await until(
+        async () =>
+          frames.some((frame) => frame.ok && frame.type === 'progress' && frame.result.events?.length),
+        (hasProgress) => hasProgress && f.fixture.requests.length === 1,
+      );
+      await f.crash();
+      const outcome = await observer.exited;
+      expect(outcome.exitCode, JSON.stringify(frames.filter((frame) => !frame.ok))).toBe(0);
+      const reconnect = frames.findIndex((frame) => frame.type === 'reconnecting');
+      expect(reconnect).toBeGreaterThan(0);
+      const lastPage = frames
+        .slice(0, reconnect)
+        .reverse()
+        .find((frame) => frame.ok && frame.type === 'progress');
+      const cursor = lastPage?.ok ? lastPage.result.cursor : undefined;
+      if (!cursor) throw new Error('Progress page before the Host crash had no cursor');
+      expect(frames[reconnect]).toMatchObject({ cursor });
+      const positions = frames
+        .slice(reconnect + 1)
+        .flatMap((frame) => (frame.ok && frame.type === 'progress' ? (frame.result.events ?? []) : []))
+        .map((event) => event.position);
+      expect(positions.length).toBeGreaterThan(0);
+      expect(new Set(positions).size).toBe(positions.length);
+      expect(positions.every((position) => BigInt(position) > BigInt(cursor))).toBe(true);
+      const replay = await ipc(f.root, { type: 'run.progress', runId, after: cursor, limit: 100 });
+      expect(positions).toEqual(
+        (replay.result.events as { position: string }[]).map((event) => event.position),
+      );
+      expect(await f.query(runId)).toMatchObject({ result: { runId, status: 'completed' } });
+      const replacementEpoch = Number((await ipc(f.root, { type: 'host.status' })).result.epoch);
+      expect(replacementEpoch).toBeGreaterThan(epoch);
+      await expect(
+        request(f.root, { type: 'host.shutdown', expectedEpoch: epoch }, randomUUID(), 2000),
+      ).resolves.toMatchObject({ ok: false, error: { code: 'HOST_EPOCH_MISMATCH' } });
+      expect(await ipc(f.root, { type: 'host.status' })).toMatchObject({
+        result: { epoch: replacementEpoch },
+      });
+    } finally {
+      releaseFirstRequest();
+      if (observer) {
+        if (observer.child.exitCode === null && observer.child.signalCode === null) observer.child.kill();
+        await observer.exited;
+      }
+      try {
+        const status = await request(f.root, { type: 'host.status' }, randomUUID(), 2000).catch(
+          () => undefined,
+        );
+        if (status?.ok && (status.result as { epoch: number }).epoch !== epoch) {
+          await request(f.root, { type: 'host.shutdown' }, randomUUID(), 2000);
+        }
+      } finally {
+        await f.close();
+      }
     }
   }, 30000);
 

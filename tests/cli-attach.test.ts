@@ -8,6 +8,7 @@ import { encodeReply, resolveHostEndpoint } from '@saturn-universe/protocol';
 import { attach } from '../apps/cli/src/attach.js';
 import { request } from '../apps/cli/src/client.js';
 import { argumentsFor, execute } from '../apps/cli/src/commands.js';
+import { createReplRunObserver } from '../apps/cli/src/repl-run-observer.js';
 import type { CliOutput } from '../apps/cli/src/results.js';
 
 // Resolve workspace packages to source; these tests must not depend on a prior build.
@@ -542,6 +543,76 @@ it('lets local observation recover failed storage and retain the Run cursor', as
     expect(recoverLocalHost).toHaveBeenCalledOnce();
     expect(recoverLocalHost).toHaveBeenCalledWith('STORAGE_UNAVAILABLE', expect.any(AbortSignal));
     expect(cursors).toEqual(['0', '7', '7']);
+  } finally {
+    await host.close();
+  }
+});
+
+it('recovers a second REPL outage after an unchanged progress page', async () => {
+  const cursors: string[] = [];
+  const host = await serve((request, socket) => {
+    cursors.push(request.command.after);
+    const call = cursors.length;
+    if (call === 1 || call === 5) return void socket.end(page(request.requestId, '7'));
+    if (call === 7) return void socket.end(page(request.requestId, '8', 'completed'));
+    socket.end(
+      encodeReply({
+        requestId: request.requestId,
+        ok: false,
+        error: {
+          code: call === 6 ? 'STORAGE_UNAVAILABLE' : 'HOST_TIMEOUT',
+          message: 'Unavailable',
+          retryable: true,
+        },
+      }),
+    );
+  });
+  const recoverLocalHost = vi.fn<(code: string, signal: AbortSignal) => Promise<void>>(async () => {});
+  const runCursors = new Map<string, string>();
+  const observer = createReplRunObserver(root, runCursors, recoverLocalHost);
+  try {
+    await expect(
+      observer.follow({
+        runId: 'run',
+        after: '0',
+        approvals: { resolved: 0, observe() {}, async finishPause() {} },
+        onReconnect() {},
+        onPage: () => false,
+      }),
+    ).resolves.toMatchObject({ cursor: '8', status: 'completed' });
+    expect(recoverLocalHost.mock.calls.map(([code]) => code)).toEqual([
+      'HOST_TIMEOUT',
+      'STORAGE_UNAVAILABLE',
+    ]);
+    expect(cursors).toEqual(['0', '7', '7', '7', '7', '7', '7']);
+    expect(runCursors.get('run')).toBe('8');
+  } finally {
+    observer.close();
+    await host.close();
+  }
+});
+
+it('only attempts one local Host recovery until progress is readable', async () => {
+  const host = await serve((request, socket) => {
+    socket.end(
+      encodeReply({
+        requestId: request.requestId,
+        ok: false,
+        error: { code: 'STORAGE_UNAVAILABLE', message: 'Storage fault', retryable: false },
+      }),
+    );
+  });
+  const recoverLocalHost = vi.fn(async () => {});
+  try {
+    await expect(
+      attach(
+        root,
+        { ...argumentsFor(['attach', 'run', '--reconnect', '--poll-ms', '1']), recoverLocalHost },
+        () => {},
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ code: 'STORAGE_UNAVAILABLE' });
+    expect(recoverLocalHost).toHaveBeenCalledOnce();
   } finally {
     await host.close();
   }

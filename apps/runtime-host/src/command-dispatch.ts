@@ -41,10 +41,12 @@ const commandLanes = {
 
 export function createCommandDispatch({
   execute,
+  epoch,
   status,
   shutdown,
 }: {
   execute(request: HostProtocolRequest, signal?: AbortSignal): Promise<JsonValue>;
+  epoch: number;
   status(): HostStatusSnapshot;
   shutdown(): void;
 }) {
@@ -60,6 +62,8 @@ export function createCommandDispatch({
     async submit(request: HostProtocolRequest, connection: AbortSignal): Promise<ProtocolReply> {
       const { requestId, command } = request;
       if (command.type === 'host.shutdown') {
+        if (command.expectedEpoch !== undefined && command.expectedEpoch !== epoch)
+          throw new RuntimeError('HOST_EPOCH_MISMATCH', 'Shutdown targets a different Host epoch');
         setImmediate(shutdown);
         return {
           requestId,

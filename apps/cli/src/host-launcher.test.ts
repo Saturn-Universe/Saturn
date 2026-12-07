@@ -6,6 +6,7 @@ import {
   DEFAULT_HOST_READY_TIMEOUT_MS,
   buildHostSpawnEnv,
   ensureHost,
+  recoverHost,
   resolveHostEntry,
   restartHost,
   resolveHostReadyTimeoutMs,
@@ -166,19 +167,157 @@ describe('Host restart and shutdown', () => {
     }
   });
 
+  it('asks the owned Host to shut down without relying on a healthy second status reply', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/host-owned-stop-'));
+    const script = path.join(root, 'host.mjs');
+    const shutdownMarker = path.join(root, 'shutdown');
+    await writeFile(
+      script,
+      `import { existsSync } from 'node:fs';
+const shutdownMarker = ${JSON.stringify(shutdownMarker)};
+console.log(JSON.stringify({ ready: true, status: ${JSON.stringify(hostStatusFixture({ epoch: 3 }))} }));
+const waiting = setInterval(() => { if (existsSync(shutdownMarker)) clearInterval(waiting); }, 10);
+setTimeout(() => clearInterval(waiting), 3000).unref();`,
+    );
+    vi.stubEnv('SATURN_HOST_ENTRY', script);
+    const request = vi.mocked(client.request);
+    request
+      .mockRejectedValueOnce(new CliError('HOST_UNAVAILABLE'))
+      .mockImplementation(async (_root, command) => {
+        if ((command as { type: string }).type === 'host.status') throw new CliError('STORAGE_UNAVAILABLE');
+        await writeFile(shutdownMarker, '');
+        return { requestId: 'shutdown', ok: true, result: { stopping: true } };
+      });
+    try {
+      await stopHost(root, await ensureHost(root));
+      expect(request.mock.calls.slice(-2).map(([, command]) => command)).toEqual([
+        { type: 'host.status' },
+        { type: 'host.shutdown', expectedEpoch: 3 },
+      ]);
+    } finally {
+      request.mockReset();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('fails restart when the old Host still answers after the shutdown deadline', async () => {
     const request = vi.mocked(client.request);
-    request.mockImplementation(async (_root, command) => ({
-      requestId: 'response',
-      ok: true,
-      result:
-        (command as { type: string }).type === 'host.shutdown' ? { stopping: true } : hostStatusFixture({}),
-    }));
+    let elapsed = 0;
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => elapsed);
+    request.mockImplementation(async (_root, command) => {
+      if ((command as { type: string }).type === 'host.shutdown')
+        return { requestId: 'response', ok: true, result: { stopping: true } };
+      elapsed = 15_000;
+      return { requestId: 'response', ok: true, result: hostStatusFixture({}) };
+    });
     try {
       await expect(restartHost(process.cwd(), undefined, {})).rejects.toMatchObject({ code: 'HOST_TIMEOUT' });
     } finally {
+      now.mockRestore();
       request.mockReset();
     }
+  });
+
+  it('keeps observing a slow shutdown past the old three-second cutoff', async () => {
+    let elapsed = 0;
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => elapsed);
+    const request = vi.mocked(client.request);
+    request
+      .mockResolvedValueOnce({ requestId: 'shutdown', ok: true, result: { stopping: true } })
+      .mockImplementationOnce(async () => {
+        elapsed = 3500;
+        return { requestId: 'waiting', ok: true, result: hostStatusFixture({}) };
+      })
+      .mockRejectedValueOnce(new CliError('HOST_UNAVAILABLE'));
+    try {
+      await expect(stopHost(process.cwd())).resolves.toBeUndefined();
+    } finally {
+      now.mockRestore();
+      request.mockReset();
+    }
+  });
+
+  it('replaces an owned Host when a progress timeout is followed by an unresponsive status probe', async () => {
+    const request = vi.mocked(client.request);
+    const stop = vi.fn(async () => {});
+    request
+      .mockRejectedValueOnce(new CliError('HOST_TIMEOUT'))
+      .mockResolvedValueOnce({ requestId: 'replacement', ok: true, result: hostStatusFixture({ epoch: 2 }) });
+    try {
+      await expect(
+        recoverHost(
+          process.cwd(),
+          { owned: true, status: hostStatusFixture({ epoch: 1 }), stop },
+          {},
+          'HOST_TIMEOUT',
+          new AbortController().signal,
+        ),
+      ).resolves.toMatchObject({ status: { epoch: 2 } });
+      expect(stop).toHaveBeenCalledOnce();
+    } finally {
+      request.mockReset();
+    }
+  });
+
+  it('retains ownership when the status probe finds the original healthy Host', async () => {
+    const request = vi.mocked(client.request);
+    const stop = vi.fn(async () => {});
+    request.mockResolvedValueOnce({
+      requestId: 'healthy',
+      ok: true,
+      result: hostStatusFixture({ epoch: 1 }),
+    });
+    try {
+      await expect(
+        recoverHost(
+          process.cwd(),
+          { owned: true, status: hostStatusFixture({ epoch: 1 }), stop },
+          {},
+          'HOST_TIMEOUT',
+          new AbortController().signal,
+        ),
+      ).resolves.toMatchObject({ owned: true, status: { epoch: 1 }, stop });
+      expect(stop).not.toHaveBeenCalled();
+    } finally {
+      request.mockReset();
+    }
+  });
+
+  it('adopts the replacement when an unowned Host rejects shutdown for the old epoch', async () => {
+    const request = vi.mocked(client.request);
+    request
+      .mockResolvedValueOnce({
+        requestId: 'stale-shutdown',
+        ok: false,
+        error: new CliError('HOST_EPOCH_MISMATCH'),
+      })
+      .mockResolvedValueOnce({ requestId: 'replacement', ok: true, result: hostStatusFixture({ epoch: 2 }) });
+    try {
+      await expect(
+        restartHost(process.cwd(), { owned: false, status: hostStatusFixture({ epoch: 1 }) }, {}),
+      ).resolves.toMatchObject({ owned: false, status: { epoch: 2 } });
+      expect(request.mock.calls.slice(-2).map(([, command]) => command)).toEqual([
+        { type: 'host.shutdown', expectedEpoch: 1 },
+        { type: 'host.status' },
+      ]);
+    } finally {
+      request.mockReset();
+    }
+  });
+
+  it('cancels recovery while awaiting the owned Host child exit', async () => {
+    const controller = new AbortController();
+    const stop = vi.fn(() => new Promise<void>(() => {}));
+    const restarting = restartHost(
+      process.cwd(),
+      { owned: true, status: hostStatusFixture({}), stop },
+      {},
+      controller.signal,
+    );
+    controller.abort(new Error('Observation ended'));
+
+    await expect(restarting).rejects.toThrow('Observation ended');
+    expect(stop).toHaveBeenCalledOnce();
   });
 
   it('retries startup while the old process is still releasing ownership', async () => {

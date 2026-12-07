@@ -406,6 +406,7 @@ export async function createSessionModeRuntime({
   }
 
   return {
+    logger,
     get status(): ModeRuntime['status'] {
       const defaultStatus = mounts.get(defaultRef)?.runtime.status;
       const driverFailures = [

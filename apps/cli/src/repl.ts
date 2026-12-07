@@ -1313,6 +1313,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     let pendingInputKey = initialInputKey;
     let terminalAt: number | undefined;
     const satellites: OrbitalSatellite[] = [{ id: 'main', role: 'main', status: 'running' }];
+    const pendingSubspawns = new Set<string>();
     let inboxCount = 0;
     let searchActive = false;
     let searchRollouts = 0;
@@ -1484,7 +1485,15 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       satellites.filter(
         (s) =>
           s.role === 'worker' &&
-          ['running', 'running:ro', 'queued', 'waiting', 'waiting_approval'].includes(s.status),
+          [
+            'running',
+            'running:ro',
+            'queued',
+            'waiting',
+            'waiting_approval',
+            'delegating',
+            'waiting_children',
+          ].includes(s.status),
       ).length;
     const formatTeamOrbitLabel = (count: number) =>
       count === 1 ? 'Coordinator Idle · 1 Worker Active' : `Coordinator Idle · ${count} Workers Active`;
@@ -1500,6 +1509,31 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     });
 
     try {
+      if (initialAfter !== '0') {
+        // The plan and earlier turns may precede the cursor when the user reattaches.
+        const team = await sendHostCommand(
+          state.workdir,
+          { type: 'team.query', runId },
+          { signal: modelRead.signal, timeoutMs: 1000 },
+        ).catch(() => undefined);
+        if (team?.members?.length) {
+          const parentIds = new Set(team.members.map(({ parent }) => parent));
+          const tasks = new Map(team.tasks.map(({ memberId, task }) => [memberId, task]));
+          for (const member of team.members) {
+            if (member.id === 'main') continue;
+            const status =
+              member.status === 'waiting' && parentIds.has(member.id) ? 'waiting_children' : member.status;
+            upsertSatellite({
+              id: member.id,
+              role: 'worker',
+              status: status === 'stopped' ? 'interrupted' : status,
+              task: tasks.get(member.id),
+              parentMemberId: member.parent ?? undefined,
+            });
+          }
+          tui.updateTelemetry({ satellites: [...satellites] });
+        }
+      }
       const result = await runObserver.follow({
         runId,
         after: initialAfter,
@@ -1581,6 +1615,14 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
                     parentMemberId: member.parent,
                   });
                 }
+                const parentIds = new Set(event.team.members.map(({ parent }) => parent));
+                for (const id of parentIds) {
+                  if (!id || id === 'main') continue;
+                  pendingSubspawns.delete(id);
+                  const parent = satellites.find((satellite) => satellite.id === id);
+                  if (!parent || ['queued', 'delegating', 'completed'].includes(parent.status))
+                    upsertSatellite({ id, role: 'worker', status: 'waiting_children' });
+                }
                 telemetryDirty = true;
               }
             } else if (event.type === 'run.search.started') {
@@ -1642,10 +1684,18 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
               const existing = satellites.find((s) => s.id === event.memberId);
               const role = existing?.role ?? (event.memberId === 'main' ? 'main' : 'worker');
               if (
+                role === 'worker' &&
+                event.type === 'tool.call.settled' &&
+                event.toolName === 'spawn_team' &&
+                event.toolStatus === 'success'
+              )
+                pendingSubspawns.add(event.memberId);
+              if (
                 event.type === 'turn.started' ||
                 event.type === 'turn.resumed' ||
                 event.type === 'tool.call.requested'
               ) {
+                if (event.type === 'turn.started') pendingSubspawns.delete(event.memberId);
                 upsertSatellite({ id: event.memberId, role, status: 'running' });
                 telemetryDirty = true;
               } else if (event.type === 'turn.paused') {
@@ -1656,9 +1706,11 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
                 });
                 telemetryDirty = true;
               } else if (event.type === 'turn.interrupted') {
+                pendingSubspawns.delete(event.memberId);
                 upsertSatellite({ id: event.memberId, role, status: 'interrupted' });
                 telemetryDirty = true;
               } else if (event.type === 'turn.failed') {
+                pendingSubspawns.delete(event.memberId);
                 upsertSatellite({ id: event.memberId, role, status: 'failed' });
                 telemetryDirty = true;
               } else if (
@@ -1666,7 +1718,14 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
                 role === 'worker' &&
                 !['solved', 'promising', 'pruned', 'winner'].includes(existing?.status ?? '')
               ) {
-                upsertSatellite({ id: event.memberId, role, status: 'completed' });
+                // A successful tool result records a request. The scheduler decides admission after this turn.
+                const status =
+                  existing?.status === 'waiting_children'
+                    ? 'waiting_children'
+                    : pendingSubspawns.has(event.memberId)
+                      ? 'delegating'
+                      : 'completed';
+                upsertSatellite({ id: event.memberId, role, status });
                 telemetryDirty = true;
               } else if (event.type === 'turn.completed' && role === 'main') {
                 clearDraft();
@@ -1684,6 +1743,12 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
             }
 
             if (event.type === 'run.team.message.sent') {
+              const sender = satellites.find(({ id }) => id === event.from);
+              if (sender?.status === 'delegating' && event.to === (sender.parentMemberId ?? 'main')) {
+                // The parent turn may produce a final report without an admitted subteam.
+                pendingSubspawns.delete(sender.id);
+                upsertSatellite({ ...sender, status: 'completed' });
+              }
               inboxCount += 1;
               telemetryDirty = true;
             }
@@ -1990,7 +2055,9 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
               ...sat,
               status: pauseReason ? 'paused' : terminalStatus === 'failed' ? 'failed' : 'idle',
             };
-          } else if (sat.status === 'running' || sat.status === 'running:ro' || sat.status === 'queued') {
+          } else if (
+            ['running', 'running:ro', 'queued', 'delegating', 'waiting_children'].includes(sat.status)
+          ) {
             satellites[i] = {
               ...sat,
               status: pauseReason

@@ -569,6 +569,127 @@ it('uses the worker turn state and leaves unresolved workers idle on detach', as
   expect(model.satellites.find(({ id }) => id === 'other')?.status).toBe('idle');
 });
 
+it('keeps a delegating worker visible across progress pages until its follow-up turn finishes', async () => {
+  const statusOf = (id: string) => model.satellites.find((satellite) => satellite.id === id)?.status;
+  mocks.attach.mockImplementationOnce(async (_root, _args, output) => {
+    progress(output, { position: '1', type: 'turn.started', memberId: 'reviewer' });
+    progress(output, {
+      position: '2',
+      type: 'tool.call.settled',
+      memberId: 'reviewer',
+      toolName: 'spawn_team',
+      toolStatus: 'success',
+    });
+    progress(output, { position: '3', type: 'turn.completed', memberId: 'reviewer' });
+    expect(statusOf('reviewer')).toBe('delegating');
+
+    progress(output, {
+      position: '4',
+      type: 'run.team.planned',
+      decision: 'team',
+      team: {
+        members: [
+          { id: 'docs', parent: 'reviewer', task: 'Review docs' },
+          { id: 'tests', parent: 'reviewer', task: 'Review tests' },
+        ],
+      },
+    });
+    progress(output, { position: '5', type: 'turn.started', memberId: 'docs' });
+    expect(statusOf('reviewer')).toBe('waiting_children');
+    const frame = renderOrbitalFrame({ ...model, showSidebar: true }, 140, 28);
+    const reviewer = frame.sidebarTargets.find(({ memberId }) => memberId === 'reviewer');
+    expect(reviewer && frame.lines[reviewer.row - 1]).toContain('waiting on children');
+
+    progress(output, { position: '6', type: 'turn.completed', memberId: 'docs' });
+    expect(statusOf('docs')).toBe('completed');
+    expect(statusOf('reviewer')).toBe('waiting_children');
+    progress(output, { position: '7', type: 'turn.started', memberId: 'tests' });
+    progress(output, { position: '8', type: 'turn.completed', memberId: 'tests' });
+    progress(output, { position: '9', type: 'run.team.message.sent', from: 'tests', to: 'reviewer' });
+    expect(statusOf('tests')).toBe('completed');
+    expect(statusOf('reviewer')).toBe('waiting_children');
+
+    progress(output, { position: '10', type: 'turn.started', memberId: 'reviewer' });
+    expect(statusOf('reviewer')).toBe('running');
+    progress(output, { position: '11', type: 'turn.completed', memberId: 'reviewer' });
+    expect(statusOf('reviewer')).toBe('completed');
+    return { cursor: '11', status: 'completed' };
+  });
+  await startRepl({ workdir: process.cwd() });
+});
+
+it.each(['rejected', 'not admitted'])('lets a worker finish when its delegation is %s', async (admission) => {
+  const status = () => model.satellites.find(({ id }) => id === 'reviewer')?.status;
+  mocks.attach.mockImplementationOnce(async (_root, _args, output) => {
+    progress(output, { position: '1', type: 'turn.started', memberId: 'reviewer' });
+    progress(output, {
+      position: '2',
+      type: 'tool.call.settled',
+      memberId: 'reviewer',
+      toolName: 'spawn_team',
+      toolStatus: 'success',
+    });
+    progress(output, { position: '3', type: 'turn.completed', memberId: 'reviewer' });
+    expect(status()).toBe('delegating');
+    if (admission === 'rejected') {
+      progress(output, {
+        position: '4',
+        type: 'run.team.message.sent',
+        from: '@runtime',
+        to: 'reviewer',
+        text: 'Team limit reached',
+      });
+      progress(output, { position: '5', type: 'turn.started', memberId: 'reviewer' });
+      expect(status()).toBe('running');
+      progress(output, { position: '6', type: 'turn.completed', memberId: 'reviewer' });
+    } else {
+      progress(output, { position: '6', type: 'run.team.message.sent', from: 'reviewer', to: 'main' });
+    }
+    expect(status()).toBe('completed');
+    return { cursor: '6', status: 'completed' };
+  });
+  await startRepl({ workdir: process.cwd() });
+});
+
+it('restores a waiting parent and child from the team projection when attaching after the plan', async () => {
+  submissions = ['/attach run-1 --after 4', null];
+  mocks.slash.mockImplementationOnce(async (_line, _state, hooks) => {
+    await hooks.followRun('run-1', '4');
+    return 'continue';
+  });
+  const send = mocks.send.getMockImplementation()!;
+  mocks.send.mockImplementation(async (root, command, options) => {
+    if (command.type !== 'team.query') return send(root, command, options);
+    return {
+      runId: 'run-1',
+      members: [
+        { id: 'reviewer', parent: 'main', status: 'waiting' },
+        { id: 'tests', parent: 'reviewer', status: 'running' },
+      ],
+      tasks: [{ memberId: 'tests', task: 'Review tests' }],
+    };
+  });
+  mocks.attach.mockImplementationOnce(async (_root, _args, output) => {
+    expect(model.satellites).toEqual([
+      { id: 'main', role: 'main', status: 'running' },
+      expect.objectContaining({ id: 'reviewer', parentMemberId: 'main', status: 'waiting_children' }),
+      expect.objectContaining({
+        id: 'tests',
+        parentMemberId: 'reviewer',
+        task: 'Review tests',
+        status: 'running',
+      }),
+    ]);
+    progress(output, { position: '5', type: 'turn.completed', memberId: 'tests' });
+    expect(model.satellites.find(({ id }) => id === 'reviewer')?.status).toBe('waiting_children');
+    progress(output, { position: '6', type: 'turn.started', memberId: 'reviewer' });
+    progress(output, { position: '7', type: 'turn.completed', memberId: 'reviewer' });
+    expect(model.satellites.find(({ id }) => id === 'reviewer')?.status).toBe('completed');
+    return { cursor: '7', status: 'completed' };
+  });
+  await startRepl({ workdir: process.cwd() });
+});
+
 it.each(['y', 'd'] as const)(
   'handles approval %s without mislabeling active approval as paused',
   async (decision) => {
