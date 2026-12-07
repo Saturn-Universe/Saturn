@@ -74,6 +74,8 @@ interface ModeRuntime {
   pluginGenerations(): PluginStatus;
   drainPlugins(): Promise<PluginStatus>;
   close(): Promise<void>;
+  readonly hasActiveWork: boolean;
+  stopAdmission(): void;
   stopRuns(): Promise<void>;
   wakeTeam(runId: RunId): Promise<void> | undefined;
   spawnWorkerChildren: ReturnType<typeof createRunLoop>['spawnWorkerChildren'];
@@ -483,6 +485,16 @@ export async function createSessionModeRuntime({
     pluginGenerations: () => mounts.get(defaultRef)?.runtime.pluginGenerations() ?? [],
     drainPlugins: () =>
       serialize(async () => (await serializeMount(() => open(defaultRef))).runtime.drainPlugins()),
+    prepareIdleShutdown: () =>
+      serialize(() =>
+        serializeMount(async () => {
+          const runtimes = [...mounts.values()].map(({ runtime }) => runtime);
+          if (runtimes.some(({ hasActiveWork }) => hasActiveWork))
+            throw new RuntimeError('HOST_ACTIVE_RUNS', 'The Host still has active Runs');
+          closing = true;
+          for (const runtime of runtimes) runtime.stopAdmission();
+        }),
+      ),
     close() {
       closing = true;
       for (const timer of operatorTimers.values()) clearTimeout(timer);

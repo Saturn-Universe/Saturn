@@ -23,7 +23,7 @@ const fields = {
   'session.btw': ['sessionId', 'agentSessionId', 'question'],
   'workspace.query': [],
   'host.status': [],
-  'session.list': ['workspaceId', 'limit'],
+  'session.list': ['workspaceId', 'limit', 'offset'],
   'session.query': ['sessionId'],
   'session.history': ['sessionId', 'agentSessionId', 'before', 'through', 'limit'],
   'session.history.message': ['sessionId', 'agentSessionId', 'position', 'offset'],

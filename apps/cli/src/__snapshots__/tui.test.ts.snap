@@ -6,13 +6,13 @@ exports[`renders reviewed wide and narrow text snapshots > 40x12 1`] = `
             o  .' ::: '.
            .--'  :::::  '--.
           (=================)
-           '--.. ::::: ..--'
 ╭─ Saturn ─────────────────────────────╮
 │ ◎ > 输入任务或 / 命令...             │
 ╰──────────────────────────────────────╯
 luna (gpt-6-luna)        CTX -- · TPS --
-已暂停 · tool_outcome_unknown
-/resume /reconcile"
+已暂停 · 工具操作结果待核对
+/reconcile 核对工具操作
+/cancel 结束任务"
 `;
 
 exports[`renders reviewed wide and narrow text snapshots > 120x22 1`] = `

@@ -404,7 +404,18 @@ describe('ContainerSandboxBackend & security guards', () => {
         await options.onStdout(Buffer.from('X'.repeat(70 * 1024)));
         return { launched: true, exitCode: 0, signal: null };
       },
-      async execCaptureBuffer(_containerId, command) {
+      async execCaptureBuffer(_containerId, command, options) {
+        if (command.at(-1) === '/etc/paged') {
+          const offset = command[0] === 'cat' ? 0 : Number(command.at(-2)) - 1;
+          const file = Buffer.from('x'.repeat(32 * 1024 - 1) + '文\n' + 'y\n'.repeat(200_000));
+          const stdout = file.subarray(offset, offset + (options?.maxBytes ?? file.length));
+          return {
+            exitCode: 0,
+            stdout,
+            stderr: Buffer.alloc(0),
+            truncated: offset + stdout.length < file.length,
+          };
+        }
         if (command.includes('/etc/os-release')) {
           return {
             exitCode: 0,
@@ -491,6 +502,23 @@ describe('ContainerSandboxBackend & security guards', () => {
 
     // read_file reads container system file via docker exec without touching host FS
     const readTool = byName.get('read_file')!;
+    const pagedCtx = { ...mainCtx, resources: ['container_ro:/etc/paged'] };
+    const bytePage = await readTool.handler.invoke({ path: '/etc/paged', byte_offset: 0 }, pagedCtx);
+    expect(bytePage.outcome).toMatchObject({ status: 'success', data: { next_byte_offset: 32 * 1024 - 1 } });
+    const next = await readTool.handler.invoke({ path: '/etc/paged', byte_offset: 32 * 1024 - 1 }, pagedCtx);
+    expect(next.outcome).toMatchObject({
+      status: 'success',
+      content: [{ text: expect.stringMatching(/^文/) }],
+    });
+    const linePage = await readTool.handler.invoke(
+      { path: '/etc/paged', offset: 150_000, limit: 1 },
+      pagedCtx,
+    );
+    expect(linePage.outcome).toMatchObject({
+      status: 'success',
+      data: { totalLines: 200_001, startLine: 150_000, hasMore: true },
+      content: [{ text: '150000: y' }],
+    });
     const roSysRes = await readTool.handler.resolveResources!({ path: '/etc/os-release' }, hostRoot, mainCtx);
     expect(roSysRes).toEqual(['container_ro:/etc/os-release']);
     const roSysOut = await readTool.handler.invoke(

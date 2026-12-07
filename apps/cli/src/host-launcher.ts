@@ -308,9 +308,14 @@ export async function ensureHost(
   return { owned: true, status, stop };
 }
 
-export async function stopHost(root: string, currentHost?: ManagedHost, signal?: AbortSignal): Promise<void> {
+export async function stopHost(
+  root: string,
+  currentHost?: ManagedHost,
+  signal?: AbortSignal,
+  ifIdle = false,
+): Promise<void> {
   signal?.throwIfAborted();
-  if (currentHost?.owned && currentHost.stop) {
+  if (!ifIdle && currentHost?.owned && currentHost.stop) {
     // The owned child handle identifies the old process even if another Host binds the endpoint.
     const stopped = currentHost.stop();
     const timeout = AbortSignal.timeout(HOST_SHUTDOWN_TIMEOUT_MS + 1000);
@@ -335,7 +340,11 @@ export async function stopHost(root: string, currentHost?: ManagedHost, signal?:
   try {
     await sendHostCommand(
       root,
-      { type: 'host.shutdown', ...(currentHost && { expectedEpoch: currentHost.status.epoch }) },
+      {
+        type: 'host.shutdown',
+        ...(currentHost && { expectedEpoch: currentHost.status.epoch }),
+        ...(ifIdle && { ifIdle: true }),
+      },
       { timeoutMs: HOST_SHUTDOWN_REQUEST_TIMEOUT_MS, signal },
     );
   } catch (error) {
@@ -388,10 +397,14 @@ export async function restartHost(
   signal?: AbortSignal,
 ): Promise<ManagedHost> {
   try {
-    await stopHost(root, currentHost, signal);
+    await stopHost(root, currentHost, signal, true);
   } catch (error) {
     if (!(error instanceof CliError) || error.code !== 'HOST_UNAVAILABLE') throw error;
   }
+  return connectWithRetry(root, options, signal);
+}
+
+async function connectWithRetry(root: string, options: HostLaunchOptions, signal?: AbortSignal) {
   const deadline = performance.now() + HOST_SHUTDOWN_TIMEOUT_MS;
   for (;;) {
     signal?.throwIfAborted();
@@ -433,5 +446,6 @@ export async function recoverHost(
     )
       throw error;
   }
-  return restartHost(root, currentHost, options, signal);
+  if (code === 'STORAGE_UNAVAILABLE') return restartHost(root, currentHost, options, signal);
+  return connectWithRetry(root, options, signal);
 }

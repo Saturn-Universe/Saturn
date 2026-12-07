@@ -42,6 +42,18 @@ vi.mock('../src/process-worker.js', async (importOriginal) => {
       return end.call(this, chunk, ...args);
     };
   }
+  if (executionKey === 'fault-write-ack') {
+    const socket = require('node:net').Socket.prototype;
+    const end = socket.end;
+    socket.end = function (chunk, ...args) {
+      if (typeof chunk === 'string' && chunk.includes('"stdinApplied":')) {
+        socket.end = end;
+        this.destroy();
+        return this;
+      }
+      return end.call(this, chunk, ...args);
+    };
+  }
   if (executionKey === 'fault-supervisor-close') {
     const cp = require('node:child_process');
     const spawn = cp.spawn;
@@ -170,6 +182,40 @@ it('rechecks the same supervisor after it drops a status response', async () => 
   expect(await poll(manager, started.processId, (p) => p.stdout.includes('READY'))).toMatchObject({
     status: 'running',
     pid: started.pid,
+  });
+});
+
+it('checks a lost stdin acknowledgement after restart without sending stdin again', async () => {
+  const { root, directory, manager } = await fixture();
+  const started = await manager.start(
+    { program: process.execPath, args: ['-e', 'process.stdin.pipe(process.stdout)'], cwd: root },
+    scope,
+    'fault-write-ack',
+  );
+  const key = 'saturn:workspace:input-attempt';
+  await expect(
+    manager.write(started.processId, scope, { input: 'RETAINED\n', eof: true }, key),
+  ).rejects.toMatchObject({ code: 'PROCESS_INPUT_UNKNOWN' });
+  const replacement = createProcessManager({ directory });
+  managers.push(replacement);
+  const binding = createWorkspaceTools(root, false, { processManager: replacement }).find(
+    ({ definition }) => definition.name === 'write_process',
+  )!;
+  const context = { ...scope, signal: new AbortController().signal } as ToolContext;
+  const input = { process_id: started.processId };
+  expect(binding.definition.supportsReconcile).toBe(true);
+  await expect(binding.handler.reconcile!(key, context, input)).resolves.toMatchObject({
+    kind: 'completed',
+    result: { toolCallId: 'input-attempt', effect: 'applied' },
+  });
+  await expect(
+    binding.handler.reconcile!('saturn:workspace:missing', context, input),
+  ).resolves.toBeUndefined();
+  await expect(
+    binding.handler.reconcile!(key, { ...context, agentId: 'elsewhere' as ToolContext['agentId'] }, input),
+  ).rejects.toMatchObject({ code: 'PROCESS_NOT_FOUND' });
+  expect(await poll(replacement, started.processId, ({ status }) => status === 'exited')).toMatchObject({
+    stdout: 'RETAINED\n',
   });
 });
 

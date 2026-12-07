@@ -29,7 +29,12 @@ import {
 } from './host-command.js';
 import { stopHost } from './host-launcher.js';
 import type { ManagedHost } from './host-launcher.js';
-import { reconciliationCommand, reconciliationOptions } from './reconcile-command.js';
+import {
+  reconciliationCommand,
+  reconciliationOptions,
+  toolReconciliationDecision,
+  toolReconciliationPrompt,
+} from './reconcile-command.js';
 import { applyReplMode, applyReplSessionMode } from './repl-host.js';
 import type { ReplHostState } from './repl-host.js';
 import {
@@ -163,6 +168,7 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
     takesArgs: true,
     submitWithoutArgs: true,
   },
+  { command: '/reconcile', summary: '核对结果未确认的工具操作', takesArgs: true, submitWithoutArgs: true },
   { command: '/compact', summary: '压缩上下文', takesArgs: true },
   { command: '/usage', summary: '查看上下文占用、Token、速率与花费', takesArgs: false },
   {
@@ -334,6 +340,12 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
 ];
 
 export const SLASH_COMMAND_NAMES = SLASH_COMMAND_HINTS.map((item) => item.command);
+export const MORE_RESUME_SESSIONS = 'saturn:more-resume-sessions';
+
+export interface ResumeSessionPage {
+  readonly canLoadMore: boolean;
+  readonly focusedId?: string | undefined;
+}
 
 export interface ReplState extends ReplHostState {
   sessionId?: string | undefined;
@@ -381,16 +393,18 @@ export interface ReplHooks {
   showSideQuestion?(question: string, ask: (signal?: AbortSignal) => Promise<string>): void;
   showInfoOverlay?(title: string, load: (signal?: AbortSignal) => Promise<string>, subtitle?: string): void;
   isPausedOrCheckpointedRun?(): boolean;
+  retrySubmission?(): Promise<boolean>;
   prepareResume?(previewList: boolean): Promise<readonly SessionListItem[] | 'startup-failed' | undefined>;
-  pickSession?(sessions: readonly SessionListItem[]): Promise<string | null>;
+  pickSession?(sessions: readonly SessionListItem[], page?: ResumeSessionPage): Promise<string | null>;
   promptChoice?(prompt: ChoicePrompt): Promise<string | null>;
+  promptReconciliation?(prompt: ChoicePrompt): Promise<string | null>;
   openProviderWizard?(): Promise<ProviderWizardResult>;
   switchMode?(targetMode: string): Promise<HostStatusSnapshot>;
   restartHost?(): Promise<HostStatusSnapshot>;
   promptMcpSecret?(label: string): Promise<string | null>;
   persistDefaults?(patch: UserConfigDefaultsPatch): Promise<SaveUserConfigResult>;
   getLiveMemberSession?(sessionId: string): SessionSummary | undefined;
-  onSessionChanged?(info: SessionSummary): void;
+  onSessionChanged?(info: SessionSummary): void | Promise<void>;
   onRunCancelRequested?(runId: string): void;
   checkSessionSwitch?(info: SessionSummary): void;
   getNavigationSignal?(): AbortSignal | undefined;
@@ -452,13 +466,13 @@ export async function ensureWorkspaceId(state: ReplState): Promise<string> {
   return state.workspaceId;
 }
 
-function selectSession(state: ReplState, hooks: ReplHooks, sessionId: string, summary: SessionSummary): void {
+async function selectSession(state: ReplState, hooks: ReplHooks, sessionId: string, summary: SessionSummary) {
   state.sessionId = sessionId;
   state.member = summary.member;
   applyReplSessionMode(state, summary.modeRef);
   state.lastRunId = summary.latestRun?.id;
   state.hasRunHistory = (summary.runCount ?? 0) > 0 || state.lastRunId !== undefined;
-  hooks.onSessionChanged?.({ ...summary, id: sessionId });
+  await hooks.onSessionChanged?.({ ...summary, id: sessionId });
 }
 
 async function switchSession(
@@ -473,7 +487,7 @@ async function switchSession(
     live ?? (await sendHostCommand(state.workdir, { type: 'session.query', sessionId }, { signal }));
   if (signal?.aborted) return;
   hooks.checkSessionSwitch?.(session);
-  selectSession(state, hooks, sessionId, session);
+  await selectSession(state, hooks, sessionId, session);
 }
 
 export async function ensureSessionId(state: ReplState, title = 'CLI session'): Promise<string> {
@@ -629,6 +643,20 @@ async function presentReadOnly(
   }
   hooks.writeLine(await load());
   return 'continue';
+}
+
+async function openProviderWizard(hooks: ReplHooks) {
+  const result = await hooks.openProviderWizard?.();
+  if (!result?.saved || !result.defaultProfile) return;
+  const status = {
+    active: '当前模型已切换。',
+    deferred: '任务结束后可重新加载配置。',
+    failed: 'Host 重新加载失败。重新启动 Host 后可选择此模型。',
+    shadowed: '当前 Host 配置优先，请检查同名 Provider 或显式配置文件。',
+    reloading: '',
+    saved: '',
+  }[result.reloadState ?? 'saved'];
+  hooks.writeLine(`已保存 Provider ${result.provider ?? ''}（${result.defaultProfile}）。${status}`);
 }
 
 export async function handleSlashCommand(
@@ -1021,7 +1049,7 @@ export async function handleSlashCommand(
         workspaceId,
         title,
       });
-      selectSession(state, hooks, created.sessionId, {
+      await selectSession(state, hooks, created.sessionId, {
         id: created.sessionId,
         runCount: 0,
         turnCount: 0,
@@ -1073,29 +1101,46 @@ export async function handleSlashCommand(
 
     case '/resume': {
       const target = args[0]?.trim();
+      if (!target && (await hooks.retrySubmission?.())) return 'continue';
       // An explicitly restored session may turn out to have a paused run once the Host is ready.
       const preview = await hooks.prepareResume?.(
         !target && !state.sessionId && !state.lastRunId && Boolean(hooks.pickSession),
       );
       if (preview === 'startup-failed') return 'continue';
       if (!target && hooks.pickSession && !hooks.isPausedOrCheckpointedRun?.()) {
-        let sessions = preview;
-        if (!sessions) {
+        const readPage = async (offset = 0) => {
           await hooks.ensureConnected();
-          sessions = await sendHostCommand(state.workdir, {
+          return sendHostCommand(state.workdir, {
             type: 'session.list',
             workspaceId: await ensureWorkspaceId(state),
             limit: DEFAULT_SESSION_LIST_LIMIT,
+            ...(offset ? { offset } : {}),
           });
-        }
+        };
+        let sessions = preview ?? (await readPage());
         if (!sessions.length) {
           hooks.writeLine('当前工作区没有可恢复的历史会话。');
           return 'continue';
         }
-        const picked = await hooks.pickSession(sessions);
-        if (!picked) return 'continue';
-        if (preview && (await hooks.prepareResume?.(false)) === 'startup-failed') return 'continue';
-        return handleSlashCommand('/session ' + picked, state, hooks);
+        let offset = sessions.length;
+        let canLoadMore = sessions.length === DEFAULT_SESSION_LIST_LIMIT;
+        let focusedId: string | undefined;
+        let usingPreview = preview !== undefined;
+        for (;;) {
+          const picked = await hooks.pickSession(sessions, { canLoadMore, focusedId });
+          if (!picked) return 'continue';
+          if (usingPreview && (await hooks.prepareResume?.(false)) === 'startup-failed') return 'continue';
+          usingPreview = false;
+          if (picked !== MORE_RESUME_SESSIONS) return handleSlashCommand('/session ' + picked, state, hooks);
+          if (!canLoadMore) return 'continue';
+          const page = await readPage(offset);
+          offset += page.length;
+          canLoadMore = page.length === DEFAULT_SESSION_LIST_LIMIT;
+          const shown = new Set(sessions.map(({ id }) => id));
+          const added = page.filter(({ id }) => !shown.has(id));
+          focusedId = added[0]?.id ?? sessions.at(-1)?.id;
+          sessions = [...sessions, ...added];
+        }
       }
       const runId = target || requireRunId(undefined, state);
       await hooks.ensureConnected();
@@ -1109,9 +1154,27 @@ export async function handleSlashCommand(
         });
         if (session) {
           hooks.checkSessionSwitch?.(session);
-          selectSession(state, hooks, target, session);
+          await selectSession(state, hooks, target, session);
           return 'continue';
         }
+      }
+      if (hooks.getFollowedRunId?.() === runId) return 'continue';
+      const run = await sendHostCommand(state.workdir, { type: 'run.query', runId });
+      if (
+        run?.tools?.some(({ status }) => status === 'outcome_unknown') ||
+        run?.pauseReason === 'tool_outcome_unknown'
+      )
+        return handleSlashCommand('/reconcile ' + runId, state, hooks);
+      if (run?.status === 'completed' || run?.status === 'cancelled') {
+        hooks.writeLine(run.status === 'completed' ? '当前任务已完成。' : '当前任务已取消。');
+        return 'continue';
+      }
+      if (
+        run?.pauseReason === 'approval' ||
+        ['created', 'running', 'cancelling'].includes(run?.status ?? '')
+      ) {
+        await hooks.followRun(runId, state.runCursors.get(runId) ?? '0');
+        return 'continue';
       }
       const result = await sendHostCommand(state.workdir, { type: 'run.resume', runId });
       state.lastRunId = result.runId;
@@ -1227,6 +1290,30 @@ export async function handleSlashCommand(
       });
       if (positionals.length > 1) throw new Error('/reconcile accepts at most one run ID');
       const runId = requireRunId(positionals[0], state);
+      const prompt = hooks.promptReconciliation ?? hooks.promptChoice;
+      if (Object.keys(values).length === 0 && prompt) {
+        await hooks.ensureConnected();
+        const run = await sendHostCommand(state.workdir, { type: 'run.query', runId });
+        const unknown = run.tools?.filter(({ status }) => status === 'outcome_unknown') ?? [];
+        if (!unknown.length) {
+          hooks.writeLine('当前任务没有需要核对的工具操作。');
+          return 'continue';
+        }
+        for (const tool of unknown) {
+          const selected = await prompt(toolReconciliationPrompt(tool));
+          const decision = toolReconciliationDecision(selected);
+          if (!decision) return 'continue';
+          await sendHostCommand(state.workdir, {
+            type: 'tool.reconcile',
+            toolCallId: tool.call.id,
+            decision,
+          });
+          if (selected === 'applied') hooks.writeLine('已记录操作生效的核对结论。完整工具结果仍未取回。');
+        }
+        state.lastRunId = runId;
+        if (!hooks.getFollowedRunId?.()) await hooks.followRun(runId, state.runCursors.get(runId) ?? '0');
+        return 'continue';
+      }
       const command = reconciliationCommand(values);
       if ('error' in command) throw new Error(command.error);
       await hooks.ensureConnected();
@@ -1282,14 +1369,7 @@ export async function handleSlashCommand(
       if (!hooks.openProviderWizard) {
         throw new UsageError('添加 Provider 需要交互式终端，请运行 saturn provider add。');
       }
-      const result = await hooks.openProviderWizard();
-      if (result.saved && result.defaultProfile) {
-        hooks.writeLine(
-          result.deferredReload
-            ? `已保存 Provider ${result.provider ?? ''}（默认：${result.defaultProfile}） · 当前任务结束后生效。`
-            : `已保存 Provider ${result.provider ?? ''}（当前默认：${result.defaultProfile}） · 使用 /model 随时切换。`,
-        );
-      }
+      await openProviderWizard(hooks);
       return 'continue';
     }
 
@@ -1323,16 +1403,7 @@ export async function handleSlashCommand(
             subtitle: '当前没有可用模型',
             options: [{ id: addProviderId, label: '+ 添加 Provider' }],
           });
-          if (picked === addProviderId) {
-            const result = await hooks.openProviderWizard();
-            if (result.saved && result.defaultProfile) {
-              hooks.writeLine(
-                result.deferredReload
-                  ? `已保存 Provider ${result.provider ?? ''}（默认：${result.defaultProfile}） · 当前任务结束后生效。`
-                  : `已保存 Provider ${result.provider ?? ''}（当前默认：${result.defaultProfile}） · 使用 /model 随时切换。`,
-              );
-            }
-          }
+          if (picked === addProviderId) await openProviderWizard(hooks);
           return 'continue';
         }
         const selected = await hooks.promptChoice({
@@ -1348,14 +1419,7 @@ export async function handleSlashCommand(
           ],
         });
         if (selected === addProviderId && hooks.openProviderWizard) {
-          const result = await hooks.openProviderWizard();
-          if (result.saved && result.defaultProfile) {
-            hooks.writeLine(
-              result.deferredReload
-                ? `已保存 Provider ${result.provider ?? ''}（默认：${result.defaultProfile}） · 当前任务结束后生效。`
-                : `已保存 Provider ${result.provider ?? ''}（当前默认：${result.defaultProfile}） · 使用 /model 随时切换。`,
-            );
-          }
+          await openProviderWizard(hooks);
           return 'continue';
         }
         const profile = available.find((item) => item.name === selected);

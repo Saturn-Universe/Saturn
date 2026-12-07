@@ -1,7 +1,7 @@
 import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import path from 'node:path';
 import { it, expect, vi } from 'vitest';
-import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import type { HostCommand, CommandId, RunId, WorkspaceId, SessionId } from '@saturn-universe/core';
@@ -16,7 +16,11 @@ import {
   catalogRegistrations,
   formatProviderCatalog,
 } from '../apps/runtime-host/src/provider-catalog.js';
-import { loadHostConfiguration, parseHostArguments } from '../apps/runtime-host/src/host-configuration.js';
+import {
+  loadHostConfiguration,
+  loadProviderConfiguration,
+  parseHostArguments,
+} from '../apps/runtime-host/src/host-configuration.js';
 import { composeRuntime } from '../apps/runtime-host/src/composition.js';
 import {
   callItem,
@@ -28,6 +32,8 @@ import {
 import { spawn } from 'node:child_process';
 import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
 import { Sqlite } from '../packages/storage/src/driver.js';
+import { saveProviderLogin } from '../apps/cli/src/auth-config.js';
+import { runProviderCommand } from '../apps/cli/src/provider.js';
 
 const example = `version = 1
 default_profile = "reasoning"
@@ -433,6 +439,112 @@ it('freezes Host selection at startup, persists actual binding and changes defau
     await host.close();
     await store.close();
     await fixture.close();
+  }
+}, 15000);
+
+it('uses the same effective workspace and saved user Provider routes for tests and the next Host turn', async () => {
+  const workspaceProvider = await modelFixture(() => ({ response: nativeResponse([textItem('OK')]) }));
+  const addedProvider = await modelFixture(() => ({ response: nativeResponse([textItem('OK')]) }));
+  const root = await mkdtemp(path.resolve('.tmp/provider-workspace-'));
+  const home = path.join(root, 'saturn-home');
+  const data = path.join(root, '.saturn');
+  await mkdir(data);
+  const configFile = path.join(data, 'config.toml');
+  const workspaceConfig = formatProviderCatalog(
+    parseProviderCatalog({
+      version: 1,
+      default_profile: 'fixture/fixed',
+      providers: {
+        fixture: {
+          base_url: workspaceProvider.baseURL,
+          credential_ref: 'env:WORKSPACE_FIXTURE_KEY',
+          models: ['fixed'],
+        },
+      },
+    }),
+  );
+  await writeFile(configFile, workspaceConfig);
+  const previousHome = process.env.SATURN_HOME;
+  process.env.SATURN_HOME = home;
+  const env = { SATURN_HOME: home, WORKSPACE_FIXTURE_KEY: 'synthetic-workspace-fixture' };
+  await writeFile(path.join(root, '.env'), 'WORKSPACE_FIXTURE_KEY=synthetic-workspace-fixture\n');
+  let host: Awaited<ReturnType<typeof composeRuntime>> | undefined;
+  const store = await openSqliteStore({
+    filename: path.join(data, 'runtime.sqlite'),
+    instanceId: randomUUID(),
+  });
+  const args = {
+    baseUrl: addedProvider.baseURL,
+    protocol: 'openai-responses' as const,
+    models: ['fixed'],
+    discovered: [],
+    defaultModel: 'fixed',
+    apiKey: 'synthetic-added-fixture',
+  };
+  try {
+    await saveProviderLogin({ ...args, providerId: 'fixture' }, env);
+    await saveProviderLogin({ ...args, providerId: 'added-provider' }, env);
+    for (const profile of ['fixture/fixed', 'added-provider/fixed']) {
+      await runProviderCommand(['test', profile], { root, env, writeLine: () => {} });
+    }
+    const explicit = await loadHostConfiguration(root, configFile, env);
+    expect(explicit.catalog?.profiles.map(({ name }) => name)).toEqual(['fixture/fixed']);
+    const explicitUser = await loadProviderConfiguration(root, path.join(home, 'config.toml'), env);
+    expect(explicitUser.configSource).toBe('explicit');
+    expect(explicitUser.userProfileNames.has('added-provider/fixed')).toBe(true);
+    await expect(
+      runProviderCommand(['test', 'added-provider/fixed', '--config', configFile], {
+        root,
+        env,
+        writeLine: () => {},
+      }),
+    ).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
+
+    host = await composeRuntime(store, root);
+    expect(host.status.defaultProfile).toBe('fixture/fixed');
+    expect(host.status.profiles?.map(({ name }) => name)).toEqual(['fixture/fixed', 'added-provider/fixed']);
+    const send = (command: HostCommand) =>
+      host!.handle({
+        protocolVersion: 1,
+        requestId: randomUUID(),
+        commandId: randomUUID() as CommandId,
+        command,
+      });
+    const { workspaceId } = (await send({ type: 'workspace.create', rootUri: pathToFileURL(root).href })) as {
+      workspaceId: WorkspaceId;
+    };
+    const { sessionId } = (await send({
+      type: 'session.create',
+      workspaceId,
+      title: 'Existing workspace',
+    })) as { sessionId: SessionId };
+    const { runId } = (await send({
+      type: 'run.submit',
+      input: {
+        workspaceId,
+        sessionId,
+        profile: 'added-provider/fixed',
+        content: [{ type: 'text', text: 'Next turn' }],
+      },
+    })) as { runId: RunId };
+    await expect
+      .poll(async () => (await store.stateReader.run(runId)).status, { timeout: 5000 })
+      .toBe('completed');
+    expect(workspaceProvider.requests.map((entry) => entry.headers.authorization)).toEqual([
+      'Bearer synthetic-workspace-fixture',
+    ]);
+    expect(addedProvider.requests.map((entry) => entry.headers.authorization)).toEqual([
+      'Bearer synthetic-added-fixture',
+      'Bearer synthetic-added-fixture',
+    ]);
+    expect(await readFile(configFile, 'utf8')).toBe(workspaceConfig);
+  } finally {
+    if (previousHome === undefined) delete process.env.SATURN_HOME;
+    else process.env.SATURN_HOME = previousHome;
+    await host?.close();
+    await store.close();
+    await Promise.all([workspaceProvider.close(), addedProvider.close()]);
+    await rm(root, { recursive: true, force: true });
   }
 }, 15000);
 

@@ -53,7 +53,11 @@ export function createReplHostConnection(state: ReplHostState, initialOptions: H
       throw error;
     }
     if (!isCurrent() || !status) return undefined;
-    const current = accept({ ...previous, status: merge ? { ...previous.status, ...status } : status });
+    const current = accept(
+      previous.status.epoch === status.epoch
+        ? { ...previous, status: merge ? { ...previous.status, ...status } : status }
+        : { owned: false, status },
+    );
     return { previous, current };
   }
 

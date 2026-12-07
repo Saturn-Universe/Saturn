@@ -2,6 +2,7 @@
 export const processWorkerSource = String.raw`
 const fs = require('node:fs');
 const net = require('node:net');
+const { createHash } = require('node:crypto');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const filename = process.argv[1];
@@ -253,7 +254,9 @@ const server = net.createServer(socket => {
           // Reserve before awaiting a stream callback: concurrent retries share it.
           const operation = (async () => {
             if (request.input) await new Promise((resolve, reject) => child.stdin.write(request.input, error => error ? reject(error) : resolve()));
-            if (request.eof) child.stdin.end();
+            if (request.eof) await new Promise((resolve, reject) => child.stdin.end(error => error ? reject(error) : resolve()));
+            (record.stdinApplied ??= []).push(createHash('sha256').update(request.executionKey).digest('hex'));
+            if (!await persist()) throw new Error('Process input acknowledgement could not be saved');
           })();
           appliedWrites.set(request.executionKey, { fingerprint, operation });
           await operation;

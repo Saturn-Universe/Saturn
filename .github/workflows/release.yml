@@ -29,8 +29,16 @@ jobs:
           cache: pnpm
           registry-url: https://registry.npmjs.org
       - run: pnpm install --frozen-lockfile
-      - run: pnpm build
-      - run: pnpm -r publish --access public --no-git-checks --tag latest
+      - name: Verify the tagged workspace
+        run: pnpm verify
+      - name: Publish packages on the matching npm channel
+        shell: bash
+        run: |
+          version=$(node -p "require('./package.json').version")
+          [[ "$GITHUB_REF_NAME" == "v$version" ]]
+          channel=latest
+          if [[ "$version" == *-* ]]; then channel=dev; fi
+          pnpm -r publish --access public --no-git-checks --tag "$channel"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 

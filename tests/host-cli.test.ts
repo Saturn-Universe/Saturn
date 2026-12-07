@@ -29,7 +29,7 @@ function headlessEnvironment(root: string, baseURL: string): NodeJS.ProcessEnv {
   };
 }
 
-it('exec runs from environment-only configuration, streams progress, and reaps its Host', async () => {
+it('exec runs from environment-only configuration, streams progress, and keeps the shared Host online', async () => {
   const root = await mkdtemp(path.resolve('.tmp/host-headless-owned-'));
   const fixture = await modelFixture((body, index) => {
     if (!index)
@@ -69,8 +69,9 @@ it('exec runs from environment-only configuration, streams progress, and reaps i
     expect(fixture.requests.every(({ url }) => url.endsWith('/responses'))).toBe(true);
     expect(JSON.stringify(fixture.requests[0]!.body.tools)).not.toContain('ask_operator');
     expect(stdout + stderr).not.toContain(env.SATURN_PROVIDER_API_KEY);
-    await expect(ipc(root, { type: 'host.status' })).rejects.toMatchObject({ code: 'HOST_UNAVAILABLE' });
+    await expect(ipc(root, { type: 'host.status' })).resolves.toMatchObject({ ok: true });
   } finally {
+    await stopHost(root).catch(() => undefined);
     await fixture.close();
   }
 }, 25000);
@@ -185,17 +186,17 @@ it('checks discovered Modes offline, selects a short name, and switches to a dis
     code: 'ENOENT',
   });
 
-  const selected = run('--mode', 'example');
-  selected.child.stdin!.end('/mode\n/exit\n');
-  expect((await selected).stdout).toContain('Active mode: Example (example@1)');
-
-  const switched = run('--mode', 'default');
-  switched.child.stdin!.end('/mode example\n/mode\n/exit\n');
-  expect((await switched).stdout).toContain('已切换至模式: Example (example@1)');
-
-  const owner = host(root, env, ['--mode', 'example']);
   try {
-    await owner.ready;
+    const selected = run('--mode', 'example');
+    selected.child.stdin!.end('/mode\n/exit\n');
+    expect((await selected).stdout).toContain('Active mode: Example (example@1)');
+    expect(JSON.parse((await run('status', '--json')).stdout).result.activeMode.ref).toBe('example@1');
+    await stopHost(root);
+
+    const switched = run('--mode', 'default');
+    switched.child.stdin!.end('/mode example\n/mode\n/exit\n');
+    expect((await switched).stdout).toContain('已切换至模式: Example (example@1)');
+
     expect((await readFile(runtimeFile)).subarray(0, 15).toString()).toBe('SQLite format 3');
     await expect(readFile(path.join(root, '.saturn', 'runtime.sqlite'))).rejects.toMatchObject({
       code: 'ENOENT',
@@ -203,13 +204,8 @@ it('checks discovered Modes offline, selects a short name, and switches to a dis
     const status = JSON.parse((await run('status', '--json')).stdout).result;
     expect(status.activeMode.ref).toBe('example@1');
     expect(status.availableModes).toContainEqual(status.activeMode);
-    await run('shutdown', '--json');
-    expect(await owner.exited).toBe(0);
   } finally {
-    if (owner.child.exitCode === null) {
-      owner.child.kill('SIGKILL');
-      await owner.exited;
-    }
+    await stopHost(root).catch(() => undefined);
   }
 }, 45000);
 

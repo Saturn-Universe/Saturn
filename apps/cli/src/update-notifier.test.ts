@@ -20,7 +20,7 @@ it('uses only the dev tag and limits background refreshes to one per day', async
   await refreshUpdateCache(env, '0.1.3-dev.1', request);
   await refreshUpdateCache(env, '0.1.3-dev.1', request);
   expect(request).toHaveBeenCalledTimes(1);
-  expect(cachedUpdateNotice(env)).toBe('0.9.0-dev.1');
+  expect(cachedUpdateNotice(env, '0.1.3-dev.1')).toBe('0.9.0-dev.1');
   expect(JSON.parse(await readFile(path.join(home, 'update-check.json'), 'utf8'))).toMatchObject({
     channel: 'dev',
     latestVersion: '0.9.0-dev.1',

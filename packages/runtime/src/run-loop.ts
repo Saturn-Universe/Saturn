@@ -99,6 +99,7 @@ export function createRunLoop(
       member: TeamMemberConfig,
     ) => Promise<RunConfig>;
     verifyPluginVersions?: (runId: RunId) => Promise<void>;
+    beforeComplete?: (runId: RunId) => Promise<RuntimeFailure | undefined>;
     completionPolicy?: RunCompletionPolicy;
     completionGuard?: (config: RunConfig, agentSessionId: AgentSessionId) => RuntimeHooks['guardCompletion'];
     createCheckpoint?: (input: AgentInput, prior?: RunCheckpoint) => Promise<RunCheckpoint | undefined>;
@@ -892,15 +893,22 @@ export function createRunLoop(
     }
 
     if (decision === 'pause' || !finalResult) return;
+    if (decision === 'complete' && finalResult.status === 'completed') {
+      const error = await d.beforeComplete?.(runId);
+      if (error) {
+        decision = 'fail';
+        finalResult = { status: 'failed', turnId: finalResult.turnId, usage: finalResult.usage, error };
+      }
+    }
     const events: EventIntent[] = [];
-    if (decision === 'complete' && finalResult.status === 'completed')
+    if (decision === 'complete' && finalResult.status === 'completed') {
       events.push(
         d.journal.event('run.completed', scope, {
           resultMessageId: finalResult.finalMessageId,
           usage: current.chargedUsage,
         }),
       );
-    else if (decision === 'cancel') {
+    } else if (decision === 'cancel') {
       const searches = (await d.state.searches?.(runId)) ?? [];
       const branchSessions = new Set(
         searches

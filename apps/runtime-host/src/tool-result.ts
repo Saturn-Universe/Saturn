@@ -1,4 +1,5 @@
 import { freezeSnapshot, RuntimeError } from '@saturn-universe/core';
+import { stripVTControlCharacters } from 'node:util';
 import type {
   ContentPart,
   JsonValue,
@@ -12,7 +13,75 @@ import type {
 } from '@saturn-universe/core';
 import { toolResultTextPage } from '@saturn-universe/context';
 import type { SqliteStore } from '@saturn-universe/storage';
+import type { RunDetails } from '@saturn-universe/storage';
+import type { ToolReconciliationPreview } from '@saturn-universe/protocol';
 import { redactExportValue } from './logger.js';
+
+const credentialKey =
+  /authorization|api[_-]?key|token|secret|pass(?:word|wd)?|cookie|credential|private[_-]?key|(?:^|[._-])key(?:$|[._-])/i;
+
+function fields(value: unknown): Readonly<Record<string, unknown>> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Readonly<Record<string, unknown>>)
+    : undefined;
+}
+
+function secretValues(entries: Readonly<Record<string, unknown>> | undefined): string[] {
+  return Object.entries(entries ?? {}).flatMap(([name, value]) => {
+    if (!credentialKey.test(name) || typeof value !== 'string' || !value.trim()) return [];
+    const authorization = /^(?:Bearer|Basic)\s+(.+)$/i.exec(value)?.[1];
+    return authorization ? [value, authorization] : [value];
+  });
+}
+
+export function runQueryTools(
+  tools: RunDetails['tools'],
+  hostSecrets: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+) {
+  const secrets = [...hostSecrets, ...secretValues(env)];
+  for (const { call } of tools) {
+    const args = call.arguments.kind === 'json' ? fields(call.arguments.value) : undefined;
+    secrets.push(
+      ...secretValues(args),
+      ...secretValues(fields(args?.auth)),
+      ...secretValues(fields(args?.env)),
+      ...secretValues(fields(args?.headers)),
+    );
+  }
+  const preview = (value: unknown): string | undefined => {
+    if (typeof value !== 'string') return;
+    const text = (redactExportValue(stripVTControlCharacters(value), secrets) as string)
+      .replace(
+        /([\w.-]*(?:authorization|api[_-]?key|token|secret|pass(?:word|wd)?|cookie|credential|private[_-]?key)[\w.-]*["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&]+)/gi,
+        '$1[REDACTED]',
+      )
+      .replace(/[\p{Cc}\p{Cf}]/gu, ' ')
+      .trim();
+    return text.length > 240 ? text.slice(0, 239).replace(/[\uD800-\uDBFF]$/, '') + '…' : text || undefined;
+  };
+  return tools.map(({ unknownEvidence, ...tool }) => {
+    if (tool.status !== 'outcome_unknown') return tool;
+    const { arguments: args, ...call } = tool.call;
+    const argsValue = args.kind === 'json' ? fields(args.value) : undefined;
+    const observation = unknownEvidence?.observation;
+    const outcome = observation?.outcome;
+    const data = fields(outcome?.data);
+    const textPart =
+      outcome?.status === 'success' ? outcome.content.find((part) => part.type === 'text') : undefined;
+    const reconciliationPreview: ToolReconciliationPreview = {
+      target: preview(argsValue?.path),
+      reason: preview(unknownEvidence?.reason),
+      reference: preview(observation?.evidenceRef),
+      handle: preview(data?.process_id ?? data?.handle ?? data?.receipt_id ?? argsValue?.process_id),
+      error: preview(outcome && 'error' in outcome ? outcome.error.message : undefined),
+      stdout: preview(data?.stdout),
+      stderr: preview(data?.stderr),
+      output: preview(data?.partial_output ?? data?.output ?? textPart?.text),
+    };
+    return { ...tool, call, reconciliationPreview };
+  });
+}
 
 export function createPluginToolExecutionReader(
   reader: Pick<SqliteStore['toolReader'], 'settled'>,
@@ -105,7 +174,8 @@ export function createToolResultReader(reader: ToolExecutionReader): ToolBinding
           throw error;
         });
         context.signal.throwIfAborted();
-        if (!call?.result || call.agentSessionId !== context.agentSessionId || call.status !== 'settled')
+        const unknown = call?.status === 'outcome_unknown' ? call.unknownEvidence : undefined;
+        if (call?.agentSessionId !== context.agentSessionId || (!call.result && !unknown))
           return {
             effect: 'none',
             outcome: {
@@ -117,7 +187,12 @@ export function createToolResultReader(reader: ToolExecutionReader): ToolBinding
               },
             },
           };
-        const page = toolResultTextPage(call.result.outcome, {
+        const outcome = call.result?.outcome ??
+          unknown?.observation?.outcome ?? {
+            status: 'error',
+            error: { code: 'TOOL_OUTCOME_UNKNOWN', message: unknown!.reason, retryable: false },
+          };
+        const page = toolResultTextPage(outcome, {
           ...(byte_offset !== undefined ? { byteOffset: byte_offset } : {}),
           ...(max_bytes !== undefined ? { maxBytes: max_bytes } : {}),
           ...(line_offset !== undefined ? { lineOffset: line_offset } : {}),
@@ -150,6 +225,16 @@ export function createToolResultReader(reader: ToolExecutionReader): ToolBinding
               ...(page.nextLineOffset !== undefined ? { next_line_offset: page.nextLineOffset } : {}),
               total_bytes: page.totalBytes,
               total_lines: page.totalLines,
+              ...(unknown
+                ? {
+                    effect: 'unknown',
+                    attempt_id: unknown.attemptId,
+                    reason: unknown.reason,
+                    ...(unknown.observation?.evidenceRef !== undefined
+                      ? { evidence_ref: unknown.observation.evidenceRef }
+                      : {}),
+                  }
+                : {}),
               ...(page.matchedLines !== undefined ? { matched_lines: page.matchedLines } : {}),
             },
           },

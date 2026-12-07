@@ -85,7 +85,8 @@ describe('protocol planner schemas', () => {
       maxMembers: 4,
       concurrency: 2,
     });
-    expect(() => parsePlannerConfig({ mode: 'auto', maxMembers: 16 })).toThrow(
+    expect(parsePlannerConfig({ mode: 'auto', maxMembers: 16 }).maxMembers).toBe(16);
+    expect(() => parsePlannerConfig({ mode: 'auto', maxMembers: 0 })).toThrow(
       expect.objectContaining({ code: 'INVALID_TEAM_CONFIG' }),
     );
   });

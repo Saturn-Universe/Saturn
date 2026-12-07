@@ -1051,6 +1051,7 @@ export function readSessionList(
     ...(workspaceId ? [workspaceId] : []),
     ...(sessionIds ? [JSON.stringify(sessionIds)] : []),
     limit,
+    command.offset ?? 0,
   ];
   const sessionRows = db
     .prepare(
@@ -1059,7 +1060,7 @@ export function readSessionList(
        FROM sessions s
        WHERE s.generation = ?${workspaceFilter}${sessionFilter}
        ORDER BY updated_at DESC, s.rowid DESC
-       LIMIT ?`,
+       LIMIT ? OFFSET ?`,
     )
     .all(...parameters);
 

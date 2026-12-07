@@ -22,6 +22,7 @@ it('skips disconnected satellite reads queued before the latest selection', asyn
       return {};
     },
     status: vi.fn(),
+    prepareIdleShutdown: vi.fn().mockResolvedValue(undefined),
     shutdown: vi.fn(),
   });
   function read(id: string, connection = new AbortController()) {
@@ -84,6 +85,7 @@ it('serves context and history reads while progress is awaiting storage', async 
       return command.type;
     },
     status: vi.fn(),
+    prepareIdleShutdown: vi.fn().mockResolvedValue(undefined),
     shutdown: vi.fn(),
   });
   function submit(command: HostCommand) {

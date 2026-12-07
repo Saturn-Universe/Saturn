@@ -9,6 +9,20 @@ import {
 } from './wire-shapes.js';
 
 const toolError = z.object({ code: z.string(), message: z.string() });
+const previewText = z.string().max(240).optional();
+const reconciliationPreview = z.strictObject({
+  target: previewText,
+  reason: previewText,
+  reference: previewText,
+  handle: previewText,
+  error: previewText,
+  stdout: previewText,
+  stderr: previewText,
+  output: previewText,
+});
+
+export type ToolReconciliationPreview = Readonly<z.output<typeof reconciliationPreview>>;
+
 const toolDetails = z
   .object({
     call: z.object({
@@ -18,6 +32,7 @@ const toolDetails = z
     }),
     status: z.string(),
     memberId: z.string().optional(),
+    reconciliationPreview: reconciliationPreview.optional(),
     result: z
       .object({
         effect: z.string().optional(),

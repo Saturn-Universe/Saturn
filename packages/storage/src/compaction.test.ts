@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { canonicalJson, slimModelRequest } from '@saturn-universe/core';
+import { canonicalJson, eventPositionCodec, slimModelRequest } from '@saturn-universe/core';
 import type {
   AgentId,
   AgentSessionId,
@@ -719,14 +719,25 @@ describe('storage & projection compaction regression', () => {
         true,
       );
 
-      const history = (await store.sessionHistory({
+      const latest = await store.sessionHistory({
         type: 'session.history',
         sessionId,
         limit: 50,
-      })) as { messages: readonly { id: string }[] };
-      expect(history.messages.map((m) => m.id)).toEqual([
+      });
+      if (!('messages' in latest) || !latest.nextBefore) throw new Error('Expected another history page');
+      const older = await store.sessionHistory({
+        type: 'session.history',
+        sessionId,
+        through: latest.through,
+        before: eventPositionCodec.parse(latest.nextBefore),
+        limit: 50,
+      });
+      if (!('messages' in older)) throw new Error('Expected history messages');
+      expect(older.nextBefore).toBeUndefined();
+      expect([...older.messages, ...latest.messages].map((m) => m.id)).toEqual([
         userMessageId,
-        ...Array.from({ length: steps }, (_, i) => `req-${i}`),
+        ...Array.from({ length: steps - 1 }, (_, i) => [`req-${i}`, `msg-tool-${i}`]).flat(),
+        `req-${steps - 1}`,
         `msg-asst-${steps - 1}`,
       ]);
     } finally {

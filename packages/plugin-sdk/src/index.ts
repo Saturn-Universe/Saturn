@@ -30,7 +30,7 @@ export type {
 } from '@saturn-universe/core';
 
 export const SATURN_PLUGIN_API_VERSION = 1;
-export const SATURN_PLUGIN_SDK_VERSION = '0.1.3';
+export const SATURN_PLUGIN_SDK_VERSION = '0.1.4-dev.1';
 export const SUPPORTED_CORDIS_VERSION = '4.1.0';
 
 const { major, minor } = new semver.SemVer(SATURN_PLUGIN_SDK_VERSION);

@@ -134,8 +134,8 @@ export function adaptSaturnPlugin<Config>(
               invoke: (input, context) =>
                 runScope.run(context.runId, () => handler.invoke(input, context), context.signal),
               ...(handler.reconcile && {
-                reconcile: (key, context) =>
-                  runScope.run(context.runId, () => handler.reconcile!(key, context), context.signal),
+                reconcile: (key, context, input) =>
+                  runScope.run(context.runId, () => handler.reconcile!(key, context, input), context.signal),
               }),
             };
             return track(

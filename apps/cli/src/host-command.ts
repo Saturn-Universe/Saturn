@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { HostCommandInput, HostCommandResults } from '@saturn-universe/protocol';
-import { CliError } from './cli-diagnostics.js';
+import { CliError, isHostConnectionError, SubmissionReceiptError } from './cli-diagnostics.js';
 import { request, type HostTarget } from './client.js';
 import type { ReconciliationSelection } from './reconcile-command.js';
 
@@ -20,6 +21,27 @@ export async function sendHostCommand<Type extends keyof HostCommandResults>(
   if (!reply.ok) throw reply.error;
   // The client validates the reply against the decoded command before returning it.
   return reply.result as unknown as HostCommandResults[Type];
+}
+
+export async function retryRunSubmission<T>(
+  commandId: string,
+  send: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  for (let retry = false; ; retry = true) {
+    try {
+      return await send();
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (
+        !(error instanceof CliError) ||
+        (!isHostConnectionError(error.code) && error.code !== 'INVALID_REPLY')
+      )
+        throw error;
+      if (retry) throw new SubmissionReceiptError(commandId, error);
+      await delay(150, undefined, { signal });
+    }
+  }
 }
 
 export async function ensureHostWorkspace(

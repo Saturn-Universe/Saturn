@@ -268,6 +268,17 @@ it('preserves historical snapshot bytes across all six tool plugin mount orders'
       );
       const currentConfig = { modeRef: 'default@1', toolSetVersion: current } as RunConfig;
       const admitted = tools.freeze(currentConfig, undefined, false, { admission: true });
+      expect(currentSnapshot.definitions).toContainEqual(
+        expect.objectContaining({ name: 'write_process', version: '1', supportsReconcile: false }),
+      );
+      const writeProcess = admitted.toolSnapshot?.definitions.find(({ name }) => name === 'write_process');
+      expect(writeProcess).toMatchObject({ version: '2', supportsReconcile: true });
+      expect(admitted.pluginBindings.tools).toContainEqual(
+        expect.objectContaining({ name: 'write_process', version: '2' }),
+      );
+      await expect(tools.registry.resolveFrozen(writeProcess!)).resolves.toMatchObject({
+        handler: { reconcile: expect.any(Function) },
+      });
       expect(currentSnapshot.definitions).not.toContainEqual(
         expect.objectContaining({ name: 'ask_operator' }),
       );

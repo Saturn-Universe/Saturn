@@ -98,6 +98,11 @@ export interface ProcessManager {
     executionKey: string,
   ): Promise<ProcessSnapshot>;
   stop(processId: string, scope: ProcessScope): Promise<ProcessSnapshot>;
+  reconcileWrite(
+    processId: string,
+    scope: ProcessScope,
+    executionKey: string,
+  ): Promise<ProcessSnapshot | undefined>;
   reconcile(executionKey: string, scope: ProcessScope): Promise<ProcessSnapshot | undefined>;
   recover(scope?: Partial<ProcessScope>): Promise<ProcessSnapshot[]>;
   stopRun(runId: string): Promise<ProcessSnapshot[]>;
@@ -135,6 +140,7 @@ interface ProcessRecord {
   exitedBeforeStop?: boolean;
   outputComplete?: boolean;
   supervisorError?: SupervisorError;
+  stdinApplied?: string[];
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -487,12 +493,18 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
       } catch {
         throw new RuntimeError(
           'PROCESS_INPUT_UNKNOWN',
-          'Input could not be confirmed; reuse the same execution key to reconcile, never repeat with a new key',
+          'Input could not be confirmed; check the existing write outcome before sending more input',
         );
       }
     },
     async stop(id, scope) {
       return stopRecord(await scoped(id, scope));
+    },
+    async reconcileWrite(id, scope, executionKey) {
+      validateScope(scope, executionKey);
+      const record = await scoped(id, scope);
+      const key = createHash('sha256').update(executionKey).digest('hex');
+      return record.stdinApplied?.includes(key) ? snapshot(record) : undefined;
     },
     async reconcile(key, scope) {
       validateScope(scope, key);

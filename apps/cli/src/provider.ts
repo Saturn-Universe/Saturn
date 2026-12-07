@@ -41,9 +41,7 @@ import {
 import { customProtocols, providerWizard } from './provider-wizard.js';
 import { createVisionProbe } from './provider-vision.js';
 
-export const addPresets: readonly ProviderPreset[] = providerPresets.filter(
-  ({ id }) => id !== 'anthropic' && id !== 'google',
-);
+export const addPresets = providerPresets;
 
 export interface ProviderPresetStatus {
   readonly preset: ProviderPreset;
@@ -216,10 +214,15 @@ function parseProviderArgs(args: string[]) {
       const { positionals, values } = parseArgs({
         args: rest,
         allowPositionals: true,
-        options: { vision: { type: 'boolean' } },
+        options: { vision: { type: 'boolean' }, config: { type: 'string' } },
       });
       if (positionals.length <= 1)
-        return { action, profile: positionals[0], vision: !!values.vision } as const;
+        return {
+          action,
+          profile: positionals[0],
+          vision: !!values.vision,
+          configFile: values.config,
+        } as const;
     }
     if (action === 'remove') {
       const { positionals, values } = parseArgs({
@@ -326,6 +329,7 @@ export async function runProviderCommand(args: string[], options: ProviderOption
       }
       case 'use':
       case 'test': {
+        const configFile = command.action === 'test' ? command.configFile : undefined;
         let profile = command.profile;
         if (!profile) {
           if (!prompt)
@@ -333,7 +337,9 @@ export async function runProviderCommand(args: string[], options: ProviderOption
               `请指定模型。运行 saturn provider ${command.action} --help 查看用法。`,
               'USAGE',
             );
-          const items = (await profiles()).filter((p) => p.configured && supportsTextModel({ id: p.model }));
+          const items = (await listProviderLogins(env, root, configFile)).filter(
+            (p) => p.configured && supportsTextModel({ id: p.model }),
+          );
           const index = await chooseFromPages(
             prompt,
             print,
@@ -346,10 +352,13 @@ export async function runProviderCommand(args: string[], options: ProviderOption
           profile = items[index]!.profile;
         }
         if (command.action === 'use') {
-          await chooseDefault(profile, root, env);
-          return result({ profile }, '已设置默认模型。');
+          const active = await chooseDefault(profile, root, env);
+          return result(
+            { profile, active },
+            active ? '已设置默认模型。' : '已设置用户默认模型，当前 Host 仍按其模型配置运行。',
+          );
         }
-        const entry = await configuredEndpoint(profile, root, env);
+        const entry = await configuredEndpoint(profile, root, env, configFile);
         if (command.vision) {
           const vision = await (options.testVision ?? testModelVision)(
             entry.baseUrl,

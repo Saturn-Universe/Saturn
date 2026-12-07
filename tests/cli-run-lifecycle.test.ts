@@ -1,6 +1,6 @@
 import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { expect, it } from 'vitest';
-import { mkdir, mkdtemp, writeFile, readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
@@ -9,9 +9,18 @@ import { createHash } from 'node:crypto';
 import { modelFixture, nativeResponse, callItem, textItem } from './fixtures/responses-fixtures.js';
 import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
 import { formatProviderCatalog, parseProviderCatalog } from '../apps/runtime-host/src/provider-catalog.js';
-import { decodeCommand } from '@saturn-universe/protocol';
+import {
+  decodeCommand,
+  encodeIpcFrame,
+  IpcFrameReader,
+  maxFrameBytes,
+  resolveHostEndpoint,
+  type HostCommandInput,
+} from '@saturn-universe/protocol';
 import { openSqliteStore } from '@saturn-universe/storage';
-import { sendHostCommand } from '../apps/cli/src/host-command.js';
+import { ensureHostWorkspace, retryRunSubmission, sendHostCommand } from '../apps/cli/src/host-command.js';
+import { CliError } from '../apps/cli/src/cli-diagnostics.js';
+import { hostStatusFixture } from '../apps/cli/test-fixtures/host-status.js';
 
 const { invokeCli, followCli } = await import(
   pathToFileURL(path.resolve('tests/fixtures/cli-process-fixture.mjs')).href
@@ -87,6 +96,121 @@ async function setup(handler?: Parameters<typeof modelFixture>[0]) {
     },
   };
 }
+
+it('recovers the original completed submission after losing its receipt and admits independent identical input', async () => {
+  const f = await setup(() => ({ response: nativeResponse([textItem('Completed')]) }));
+  try {
+    const { workspaceId } = await ensureHostWorkspace(f.root);
+    const { sessionId } = await sendHostCommand(f.root, {
+      type: 'session.create',
+      workspaceId,
+      title: 'Retry',
+    });
+    const command = {
+      type: 'run.submit',
+      input: { workspaceId, sessionId, content: [{ type: 'text', text: 'Same task' }] },
+    } satisfies Extract<HostCommandInput, { type: 'run.submit' }>;
+    const commandId = randomUUID();
+    const waitForCompletion = (runId: string) =>
+      expect
+        .poll(async () => (await sendHostCommand(f.root, { type: 'run.query', runId })).status, {
+          timeout: 8000,
+        })
+        .toBe('completed');
+    let lost: Awaited<ReturnType<typeof sendHostCommand<'run.submit'>>> | undefined;
+    const received = await retryRunSubmission(commandId, async () => {
+      const receipt = await sendHostCommand(f.root, command, { commandId });
+      if (lost) return receipt;
+      lost = receipt;
+      await waitForCompletion(receipt.runId);
+      throw new CliError('HOST_DISCONNECTED');
+    });
+    expect(received).toEqual(lost);
+    expect(f.fixture.requests).toHaveLength(1);
+
+    const independent = await sendHostCommand(f.root, command);
+    expect(independent.runId).not.toBe(received.runId);
+    await waitForCompletion(independent.runId);
+    expect(f.fixture.requests).toHaveLength(2);
+  } finally {
+    await f.close();
+  }
+}, 20_000);
+
+it('lists older sessions through the Host after the first page', async () => {
+  const f = await setup();
+  try {
+    const { workspaceId } = await ensureHostWorkspace(f.root);
+    const sessionIds: string[] = [];
+    for (let i = 0; i < 11; i++) {
+      const { sessionId } = await sendHostCommand(f.root, {
+        type: 'session.create',
+        workspaceId,
+        title: `Session ${i + 1}`,
+      });
+      sessionIds.push(sessionId);
+    }
+    const latest = await sendHostCommand(f.root, { type: 'session.list', workspaceId, limit: 10 });
+    const earlier = await sendHostCommand(f.root, {
+      type: 'session.list',
+      workspaceId,
+      limit: 10,
+      offset: 10,
+    });
+    expect([...latest, ...earlier].map(({ id }) => id)).toEqual(sessionIds.reverse());
+    expect(earlier).toHaveLength(1);
+  } finally {
+    await f.close();
+  }
+}, 20_000);
+
+it('leaves an admitted exec run alone when only progress connections fail', async () => {
+  const root = await realpath(await mkdtemp(path.resolve('.tmp/m5-exec-reconnect-')));
+  await mkdir(path.join(root, '.saturn'));
+  const { endpoint } = resolveHostEndpoint(root);
+  const commands: string[] = [];
+  const replies = {
+    'host.status': hostStatusFixture({}),
+    'workspace.query': [{ id: 'workspace' }],
+    'session.create': { sessionId: 'session' },
+    'run.submit': { runId: 'exec-run', turnId: 'turn' },
+  };
+  const server = createServer((socket) => {
+    socket.setEncoding('utf8');
+    const frames = new IpcFrameReader(maxFrameBytes);
+    socket.on('data', (chunk) => {
+      frames.append(String(chunk));
+      const frame = frames.take();
+      if (!frame) return;
+      const { requestId, command } = decodeCommand(frame);
+      commands.push(command.type);
+      const result = replies[command.type as keyof typeof replies];
+      if (result === undefined) socket.destroy();
+      else socket.end(encodeIpcFrame({ requestId, ok: true, result }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(endpoint, resolve));
+  try {
+    const result = await invokeCli(
+      root,
+      ['exec', '--text', 'task', '--poll-ms', '10'],
+      fixtureProcessEnvironment(),
+    );
+    expect(result).toMatchObject({
+      exitCode: 3,
+      frames: [
+        { type: 'submitted', result: { runId: 'exec-run' } },
+        { type: 'reconnecting', error: { code: 'HOST_DISCONNECTED' } },
+        { ok: false, error: { code: 'HOST_DISCONNECTED' } },
+      ],
+    });
+    expect(commands.filter((type) => type === 'run.submit')).toHaveLength(1);
+    expect(commands).not.toContain('run.cancel');
+    expect(commands).not.toContain('host.shutdown');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}, 20_000);
 
 it('submits from an empty workspace, retries without extra session/model/effect, and reconnects approval after Host restart', async () => {
   const f = await setup();

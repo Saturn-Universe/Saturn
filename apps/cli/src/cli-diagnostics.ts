@@ -6,6 +6,7 @@ export interface CliDiagnostic {
   readonly diagnosticId: string;
   readonly retryable?: boolean;
   readonly commandDetail?: CommandErrorDetail | undefined;
+  readonly submissionId?: string | undefined;
 }
 
 export class CliError extends Error implements CliDiagnostic {
@@ -16,6 +17,15 @@ export class CliError extends Error implements CliDiagnostic {
     readonly commandDetail?: CommandErrorDetail,
   ) {
     super(code);
+  }
+}
+
+export class SubmissionReceiptError extends CliError {
+  constructor(
+    readonly submissionId: string,
+    cause: CliError,
+  ) {
+    super('HOST_SUBMISSION_UNCONFIRMED', cause.diagnosticId, true);
   }
 }
 
@@ -44,6 +54,8 @@ export function formatDiagnosticReference(error: CliDiagnostic): string {
 
 export function formatCommandDiagnostic(error: CliDiagnostic, reconcile = 'saturn reconcile'): string {
   const reference = formatDiagnosticReference(error);
+  if (error.submissionId)
+    return `${reference}\nThe submission receipt could not be confirmed. Repeat the same command with --command-id ${JSON.stringify(error.submissionId)} to recover the original submission.`;
   const detail = error.commandDetail;
   if (detail?.kind === 'run_transition') return reference + '\n' + detail.reason;
   if (detail?.kind === 'session_busy')

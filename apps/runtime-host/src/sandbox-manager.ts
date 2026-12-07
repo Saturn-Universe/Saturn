@@ -172,6 +172,7 @@ export interface SandboxManager {
     agentSessionId: AgentSessionId,
     sessionId?: string,
     signal?: AbortSignal,
+    options?: { readonly preserveJobOutputs?: boolean },
   ): Promise<void>;
   syncMainWorkspaceSubpaths(
     runId: RunId,
@@ -369,8 +370,13 @@ async function resolveWorkSubpathSource(
   const sourceRoot = scopedHost ? await realpath(workspaceRoot) : workspaceRoot;
   if (sessionId) {
     const { assetsDir } = resolveSessionPaths(sourceRoot, sessionId);
-    if (scopedHost && path.relative(assetsDir, await assertSandboxPathContained(sourceRoot, assetsDir))) {
-      throw new RuntimeError('SANDBOX_SYMLINK_ESCAPE', 'The session assets directory has moved');
+    if (scopedHost) {
+      const anchor =
+        workspaceDataDir(sourceRoot) === path.join(sourceRoot, '.saturn') ? sourceRoot : saturnHomeDir();
+      const canonicalAnchor = await realpath(anchor);
+      const expected = path.join(canonicalAnchor, path.relative(anchor, assetsDir));
+      if (path.relative(expected, await assertSandboxPathContained(canonicalAnchor, expected)))
+        throw new RuntimeError('SANDBOX_SYMLINK_ESCAPE', 'The session assets directory has moved');
     }
     const fromAssets = await resolveDirectory(assetsDir, subpath);
     if (fromAssets) return { subpath, sourceDir: fromAssets };
@@ -1181,6 +1187,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     sandboxProfile: WorkerSandboxProfile | 'main';
     workSubpath?: string;
     signal?: AbortSignal;
+    preserveJobOutputs?: boolean;
   }): Promise<void> {
     await pendingFinalizations.get(params.agentSessionId);
     if (disposed || state !== 'ready' || fallbackActive || !containerBackend || !resolvedImage) return;
@@ -1236,7 +1243,41 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           inheritedSubpath !== undefined
             ? await resolveWorkSubpathSource(root, inheritedSubpath, effectiveSessionId, mainWorkDir)
             : undefined;
-        if (resolvedSubpath) {
+        if (params.preserveJobOutputs) {
+          // An unacknowledged delivery may still need the original bind-mounted files.
+          // Verify the prior allocation before using it in a replacement container.
+          const invalid = () =>
+            new RuntimeError(
+              'JOB_EXPORT_FAILED',
+              'The original sandbox work directory could not be verified',
+            );
+          try {
+            if (
+              (sandboxConfig.network ?? 'none') !== 'none' ||
+              isTargetServicesEnabled() ||
+              path.relative(metaPath, await assertSandboxPathContained(dataDir, metaPath)) ||
+              path.relative(workDir, await assertSandboxPathContained(dataDir, workDir)) ||
+              !(await lstat(workDir)).isDirectory()
+            )
+              throw invalid();
+            const previous = JSON.parse(await readFile(metaPath, 'utf8')) as Partial<SandboxMetaRecord>;
+            if (
+              previous.version !== 1 ||
+              previous.workspaceHash !== workspaceHash ||
+              previous.modeRef !== mode.ref ||
+              previous.runId !== params.runId ||
+              previous.sessionId !== effectiveSessionId ||
+              previous.agentSessionId !== params.agentSessionId ||
+              previous.role !== 'main' ||
+              previous.workDir !== workDir ||
+              previous.network !== 'none' ||
+              previous.readonly !== false
+            )
+              throw invalid();
+          } catch {
+            throw invalid();
+          }
+        } else if (resolvedSubpath) {
           await snapshotWorkspaceToWorkDir(resolvedSubpath.sourceDir, workDir, softLimitBytes);
         } else if (asyncCoordinator && params.role === 'main' && effectiveSessionId) {
           const assetsDir = resolveSessionPaths(root, effectiveSessionId).assetsDir;
@@ -1776,7 +1817,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       }
     },
 
-    async ensureMainSandbox(runId, agentSessionId, sessionId, signal) {
+    async ensureMainSandbox(runId, agentSessionId, sessionId, signal, options) {
       await allocateMemberSandbox({
         runId,
         ...(sessionId !== undefined ? { sessionId } : {}),
@@ -1785,6 +1826,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         agentSessionId,
         sandboxProfile: 'main',
         ...(signal ? { signal } : {}),
+        ...(options?.preserveJobOutputs ? { preserveJobOutputs: true } : {}),
       });
     },
 

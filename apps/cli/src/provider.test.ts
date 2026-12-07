@@ -272,7 +272,7 @@ describe('saturn provider', () => {
   it('saves only the chosen model using a hidden key', async () => {
     const question = vi
       .fn()
-      .mockResolvedValueOnce('6')
+      .mockResolvedValueOnce('8')
       .mockResolvedValueOnce('')
       .mockResolvedValueOnce('https://relay.example/v1')
       .mockResolvedValueOnce('')
@@ -314,14 +314,16 @@ describe('saturn provider', () => {
       ['API Key: ', true],
       [expect.stringContaining('搜索')],
     ]);
-    expect(writeLine.mock.calls.slice(0, 8).flat()).toEqual([
+    expect(writeLine.mock.calls.slice(0, 10).flat()).toEqual([
       'Provider',
       '  1. OpenAI',
-      '  2. DeepSeek',
-      '  3. OpenRouter',
-      '  4. OpenCode Go Subscription',
-      '  5. OpenCode Zen',
-      '  6. Custom',
+      '  2. Anthropic',
+      '  3. Google Gemini',
+      '  4. DeepSeek',
+      '  5. OpenRouter',
+      '  6. OpenCode Go Subscription',
+      '  7. OpenCode Zen',
+      '  8. Custom',
       'Protocol',
     ]);
     expect(probe).toHaveBeenCalledWith('https://relay.example/v1', secret, {
@@ -953,6 +955,8 @@ describe('provider add TTY wizard', () => {
       message: 'Select provider',
       options: [
         { label: 'OpenAI' },
+        { label: 'Anthropic' },
+        { label: 'Google Gemini' },
         { label: 'DeepSeek' },
         { label: 'OpenRouter' },
         { label: 'OpenCode Go Subscription' },

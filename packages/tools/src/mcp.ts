@@ -106,12 +106,18 @@ function safeJson(value: unknown): string | undefined {
   }
 }
 
-function failure(code: string, effect: ToolObservation['effect'], message?: string): ToolObservation {
+function failure(
+  code: string,
+  effect: ToolObservation['effect'],
+  message?: string,
+  data?: Fields[string],
+): ToolObservation {
   return {
     effect,
     outcome: {
       status: 'error',
       error: { code, message: message ?? code.replaceAll('_', ' '), retryable: false },
+      ...(data !== undefined ? { data } : {}),
     },
   };
 }
@@ -130,11 +136,8 @@ function toolErrorMessage(reply: Fields): string {
 }
 
 function isExplicitRejection(error: McpError): boolean {
-  return (
-    (error.httpStatus !== undefined && explicitHttpRejections.has(error.httpStatus)) ||
-    (error.rpcCode !== undefined &&
-      ([-32600, -32601, -32602].includes(error.rpcCode) || error.rpcCode <= -32000))
-  );
+  if (error.rpcCode !== undefined) return [-32700, -32600, -32601, -32602].includes(error.rpcCode);
+  return error.httpStatus !== undefined && explicitHttpRejections.has(error.httpStatus);
 }
 
 async function observation(
@@ -149,7 +152,13 @@ async function observation(
     (reply.isError !== undefined && typeof reply.isError !== 'boolean')
   )
     return failure('MCP_INVALID_RESULT', read ? 'none' : 'unknown');
-  if (reply.isError) return failure('MCP_TOOL_ERROR', 'none', toolErrorMessage(reply));
+  if (reply.isError)
+    return failure(
+      'MCP_TOOL_ERROR',
+      read ? 'none' : 'unknown',
+      toolErrorMessage(reply),
+      reply.structuredContent,
+    );
   const effect = read ? 'none' : 'applied';
   const parts: ({ type: 'text'; text: string } | { type: 'image'; bytes: Buffer; mediaType: string })[] = [];
   let remainingImageBytes = maxToolImageBytes;
@@ -318,7 +327,12 @@ async function discover(
                     sanitizeMessage(error.message) || 'MCP REQUEST REJECTED',
                   );
                 // A remote write may have happened even if its response or connection is lost.
-                return failure('MCP_CALL_UNCONFIRMED', read ? 'none' : 'unknown');
+                return failure(
+                  'MCP_CALL_UNCONFIRMED',
+                  read ? 'none' : 'unknown',
+                  undefined,
+                  error instanceof McpError ? error.rpcErrorData : undefined,
+                );
               }
             },
           },

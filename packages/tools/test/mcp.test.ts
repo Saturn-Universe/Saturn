@@ -78,7 +78,7 @@ it('does not trust a destructive readOnlyHint annotation', async () => {
   });
 });
 
-it('preserves MCP tool error messages without marking non-read tools as unknown', async () => {
+it('preserves MCP write error messages while leaving the effect unknown', async () => {
   const cwd = await mkdtemp(path.resolve('.tmp/mcp-tool-error-'));
   const mcp = await openMcpServer(
     'demo',
@@ -93,7 +93,7 @@ it('preserves MCP tool error messages without marking non-read tools as unknown'
   cleanups.push(mcp.close);
   expect(mcp.bindings[0]!.definition.timeoutMs).toBe(60000);
   expect(await mcp.bindings[0]!.handler.invoke({}, context())).toMatchObject({
-    effect: 'none',
+    effect: 'unknown',
     outcome: {
       status: 'error',
       error: { code: 'MCP_TOOL_ERROR', message: expect.stringContaining('instance quota reached') },
@@ -216,10 +216,15 @@ it('cancels pending stdio requests and records uncertain writes without sending 
 });
 
 it.each([
-  { label: 'HTTP 400', status: 400 },
-  { label: 'HTTP 409', status: 409 },
-  { label: 'JSON-RPC -32602', rpcCode: -32602 },
-])('treats $label as an explicit MCP rejection', async ({ status, rpcCode }) => {
+  { label: 'HTTP 400', status: 400, applied: false },
+  { label: 'HTTP 409', status: 409, applied: false },
+  { label: 'JSON-RPC -32602', rpcCode: -32602, applied: false },
+  { label: 'JSON-RPC -32603 after a write', rpcCode: -32603, applied: true },
+  { label: 'JSON-RPC -32001 after a write', rpcCode: -32001, applied: true },
+  { label: 'HTTP 500 after a write', status: 500, applied: true },
+  { label: 'tool-level error after a write', applied: true },
+])('classifies the effect of $label', async ({ status, rpcCode, applied }) => {
+  let effects = 0;
   const server = createServer(async (req, res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
@@ -249,6 +254,7 @@ it.each([
       return;
     }
     if (message.method === 'tools/call') {
+      if (applied) effects++;
       if (rpcCode !== undefined) {
         res.writeHead(200, { 'content-type': 'application/json' }).end(
           JSON.stringify({
@@ -257,7 +263,13 @@ it.each([
             error: { code: rpcCode, message: 'Invalid params' },
           }),
         );
-      } else res.writeHead(status!).end();
+      } else if (status !== undefined) res.writeHead(status).end();
+      else
+        respond({
+          isError: true,
+          content: [{ type: 'text', text: 'write failed afterward' }],
+          structuredContent: { receipt: 'existing-write' },
+        });
     }
   });
   server.listen(0, '127.0.0.1');
@@ -275,9 +287,20 @@ it.each([
   );
   cleanups.push(mcp.close);
   expect(await mcp.bindings[0]!.handler.invoke({}, context())).toMatchObject({
-    effect: 'none',
-    outcome: { status: 'error', error: { code: 'MCP_REQUEST_REJECTED' } },
+    effect: applied ? 'unknown' : 'none',
+    outcome: {
+      status: 'error',
+      error: {
+        code: !applied
+          ? 'MCP_REQUEST_REJECTED'
+          : status || rpcCode
+            ? 'MCP_CALL_UNCONFIRMED'
+            : 'MCP_TOOL_ERROR',
+      },
+      ...(status || rpcCode ? {} : { data: { receipt: 'existing-write' } }),
+    },
   });
+  expect(effects).toBe(applied ? 1 : 0);
 });
 
 it.each([

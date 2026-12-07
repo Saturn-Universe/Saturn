@@ -62,7 +62,7 @@ const topics: Readonly<Record<string, HelpTopic>> = {
       list: ['[--json]', '列出已配置的服务和模型。'],
       use: ['[<provider/model>]', '设置默认模型。'],
       test: [
-        '[<provider/model>] [--vision] [--json]',
+        '[<provider/model>] [--config FILE] [--vision] [--json]',
         '测试模型连接。使用 --vision 发送合成图片验证视觉输入。',
       ],
       remove: ['<provider> [--keep-config]', '移除服务或只移除密钥。'],
@@ -212,7 +212,7 @@ export const advancedHelp = [
   '工作区选项：-C 目录。查询结果可使用 --json。',
   '归档发行包：saturn backup --help / saturn restore --help。',
   '运行观察：progress、attach、wait。单次命令可指定 --start-host。',
-  '无人值守：saturn exec --text "任务"。默认不限观察时间，仅回收本次启动的 Host。',
+  '无人值守：saturn exec --text "任务"。默认不限观察时间。工作区空闲后可用 saturn shutdown 关闭 Host。',
   '幂等重试：--command-id ID。进度分页：--after CURSOR。',
   '退出码：0 成功，1 请求被拒绝，2 参数错误，3 连接失败，4 任务失败，5 已取消，6 已暂停（exec），124 超时（exec），130 已中断，143 已终止（exec）。',
   reconciliationUsage('reconcile RUN'),

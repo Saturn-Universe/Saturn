@@ -6,13 +6,14 @@ import {
   MAX_RUN_PROGRESS_PAGE_SIZE,
   parseTeamConfig,
 } from '@saturn-universe/protocol';
-import type { PermissionMode } from '@saturn-universe/protocol';
+import type { HostCommandInput, PermissionMode } from '@saturn-universe/protocol';
 import { CliError } from './cli-diagnostics.js';
 import { compactionArguments, compactionOptions } from './compaction-command.js';
 import {
   ensureHostWorkspace,
   reconcileRunTool,
   resolveRunApproval,
+  retryRunSubmission,
   sendHostCommand,
 } from './host-command.js';
 import { reconciliationCommand, reconciliationOptions } from './reconcile-command.js';
@@ -277,32 +278,33 @@ export async function execute(
               )
             ).sessionId
           : String(values.session);
-      const result = await sendHostCommand(
-        root,
-        {
-          type: 'run.submit',
-          input: {
-            workspaceId: w.workspaceId,
-            sessionId,
-            content: [{ type: 'text', text: values.text! }],
-            ...(values.profile ? { profile: values.profile } : {}),
-            ...(values['task-profile'] ? { taskProfile: values['task-profile'] } : {}),
-            ...(values.mode || team
-              ? {
-                  config: {
-                    ...(values.mode ? { modeRef: values.mode } : {}),
-                    ...(team ? { team: { ...team, members: [...team.members] } } : {}),
-                  },
-                }
-              : {}),
-            ...(args.skillRefs ? { skillRefs: args.skillRefs } : {}),
-            ...(teamHint ? { teamHint } : {}),
-            ...(values['team-preset'] ? { teamPreset: values['team-preset'] } : {}),
-            ...(args.permissionMode ? { permissionMode: args.permissionMode } : {}),
-            ...(name === 'exec' || values['non-interactive'] ? { nonInteractive: true } : {}),
-          },
+      const command = {
+        type: 'run.submit' as const,
+        input: {
+          workspaceId: w.workspaceId,
+          sessionId,
+          content: [{ type: 'text', text: values.text! }],
+          ...(values.profile ? { profile: values.profile } : {}),
+          ...(values['task-profile'] ? { taskProfile: values['task-profile'] } : {}),
+          ...(values.mode || team
+            ? {
+                config: {
+                  ...(values.mode ? { modeRef: values.mode } : {}),
+                  ...(team ? { team: { ...team, members: [...team.members] } } : {}),
+                },
+              }
+            : {}),
+          ...(args.skillRefs ? { skillRefs: args.skillRefs } : {}),
+          ...(teamHint ? { teamHint } : {}),
+          ...(values['team-preset'] ? { teamPreset: values['team-preset'] } : {}),
+          ...(args.permissionMode ? { permissionMode: args.permissionMode } : {}),
+          ...(name === 'exec' || values['non-interactive'] ? { nonInteractive: true } : {}),
         },
-        options,
+      } satisfies Extract<HostCommandInput, { type: 'run.submit' }>;
+      const result = await retryRunSubmission(
+        commandId,
+        () => sendHostCommand(root, command, options),
+        signal,
       );
       return { ...result, sessionId };
     }
