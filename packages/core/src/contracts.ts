@@ -613,7 +613,8 @@ export interface Usage {
 
 export type SessionUsageCounts = Required<
   Pick<Usage, 'inputTokens' | 'cachedInputTokens' | 'outputTokens' | 'reasoningTokens'>
-> & Pick<Usage, 'cacheWriteInputTokens'>;
+> &
+  Pick<Usage, 'cacheWriteInputTokens'>;
 
 export interface SessionUsageBucket extends SessionUsageCounts {
   readonly requests: number;
@@ -1348,7 +1349,10 @@ export interface ProviderProfile {
   readonly codecVersion: number;
   readonly models: Readonly<Record<string, ModelCapabilities>>;
   readonly modelRoutes?: Readonly<
-    Record<string, Partial<Pick<ProviderProfile, 'protocol' | 'baseURL' | 'connectTimeoutMs' | 'promptCache'>>>
+    Record<
+      string,
+      Partial<Pick<ProviderProfile, 'protocol' | 'baseURL' | 'connectTimeoutMs' | 'promptCache'>>
+    >
   >;
 }
 export interface ProviderBinding {
