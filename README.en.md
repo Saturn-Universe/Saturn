@@ -38,51 +38,25 @@
 
 ## Quickstart
 
-Requires **Node.js >= 26**. Install globally and start in any project directory:
+With Node.js 26 or later installed, run these two commands in your project directory.
 
 ```bash
 npm install -g @saturn-universe/cli
 saturn
 ```
 
-To install the development build, run `npm install -g @saturn-universe/cli@dev`.
+On first launch, follow the prompt to connect a model. Then give Saturn a task in your own words.
 
-Type `/provider` on first launch for the interactive provider wizard (OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, OpenCode Go / Zen, or custom endpoints). Saturn starts in `default@1` on your host — **no Docker required**.
+> Find out how to run this project locally and write a short guide for a teammate who's just joined.
 
-<details>
-<summary>Other installation options (sandbox image installer / build from source)</summary>
-
-**Install CLI + sandbox image** (start Docker first):
-
-```bash
-# macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.sh | bash
-```
-
-```powershell
-# Windows PowerShell
-irm https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.ps1 | iex
-```
-
-**Build from source** (requires Git and pnpm `12.18.0`):
-
-```bash
-git clone https://github.com/Saturn-Universe/Saturn.git && cd Saturn
-pnpm install --frozen-lockfile && pnpm build && pnpm link:cli
-```
-
-</details>
-
-In CI or a managed container, inject `SATURN_PROVIDER_BASE_URL`, `SATURN_PROVIDER_PROTOCOL`, `SATURN_PROVIDER_MODEL`, and `SATURN_PROVIDER_API_KEY`, then run `saturn exec --text "task" --json`. To use a key injected under another name, set `SATURN_PROVIDER_CREDENTIAL_REF` to `env:VARIABLE_NAME`. `exec` streams progress and leaves the workspace Host running. Use `saturn shutdown` when the workspace is idle.
+[Other installation options](https://saturn-universe.github.io/Saturn-docs/en/guide/quickstart)
 
 ## Highlights
 
-| Pillar | Capabilities |
-| --- | --- |
-| **Everything is a Mode** | Bundle prompts, domain tools, sandbox policies, per-worker model routes & budgets, Completion Guards, and live Web Boards into **Mode Bundle v1** modules that hot-swap cleanly inside isolated Cordis scopes. |
-| **Multi-Agent & Steerable** | Parallel subagent teams, multimodal vision (`view_image` and MCP images), snapshot `/resume`, live `/steer`, and `/btw` side questions. Interactive Runs with `default` permissions can use `ask_operator` to request a response and resume after a restart. |
-| **Role-Based Remote Teams** | Expose a workspace gateway via `saturn serve` with `observer` / `collaborator` / `lead` RBAC, session & subagent allowlists, Run-scoped board actions (`board.action`), and two-account OS isolation. |
-| **Zero-Secret Sandboxes** | Docker / gVisor / Sysbox with `per_run_and_worker` isolation and optional single-GPU passthrough; `strict_proxy` enforces domain allowlists while keeping API keys strictly on the Host (`fail_closed` by default). |
+- Switch **Modes** to suit the task. Use the built-in Mode to edit code or the knowledge wiki Mode to turn project notes into documentation with sources.
+- Ask **subagents** to review the code and tests in parallel. Follow their progress and give them new information or change direction as they work.
+- Invite teammates into a **shared workspace** to follow progress, assign tasks, or approve actions according to their role.
+- Run tools in a **container sandbox** when a task needs isolation. Model credentials stay on the host.
 
 ## Modes & Hot-Swap
 
