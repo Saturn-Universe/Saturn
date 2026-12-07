@@ -1,9 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis';
 import {
+  compactMcpToolSetPrefix,
   compactToolSetVersion,
   configForDerivedAgent,
   isAsyncCoordinatorConfig,
   isCompactToolSet,
+  legacyCompactToolSetVersion,
   RuntimeError,
 } from '@saturn-universe/core';
 import type {
@@ -27,6 +29,7 @@ import {
   spawnTeamToolName,
   askOperatorToolName,
   teamNotifyParentToolName,
+  teamWaitToolName,
   isTeamMemberControlTool,
   todoWriteToolName,
 } from '@saturn-universe/tools';
@@ -165,6 +168,7 @@ const compactBuiltinCandidates = new Set([
   'counter',
   spawnTeamToolName,
   teamNotifyParentToolName,
+  teamWaitToolName,
   skillToolName,
   ...sandboxTargetToolNames,
   ...webToolNames,
@@ -182,7 +186,10 @@ function compactRoleTool(name: string, config: RunConfig, role: ContributionTarg
   if (name === 'apply_patch') return Boolean(patch);
   if (name === 'edit_file' || name === 'write_file') return !patch;
   if (name === teamNotifyParentToolName)
-    return role === 'worker' && (isAsyncCoordinatorConfig(config) || !!allowed?.includes(name));
+    return (
+      role === 'worker' &&
+      (config.teamAsyncWorkers || isAsyncCoordinatorConfig(config) || !!allowed?.includes(name))
+    );
   return true;
 }
 
@@ -226,6 +233,7 @@ function createToolsService(
     '4',
     ...workspaceVersions,
     compactToolSetVersion,
+    legacyCompactToolSetVersion,
     'planner',
     dataReviewToolSet,
   ];
@@ -333,6 +341,7 @@ function createToolsService(
   let mcpVersions: string[] = [];
   let currentMcpVersion: string | undefined;
   let compactMcpVersion: string | undefined;
+  let legacyCompactMcpVersion: string | undefined;
   let phaseTwoMcpVersion: string | undefined;
   const workspaceNames = new Set<string>();
   const workspaceReady = readiness<void>();
@@ -395,9 +404,15 @@ function createToolsService(
           );
       }
       currentMcpVersion = streamlinedMcpVersion ?? phaseTwoMcpVersion;
-      if (hasActiveMcp)
-        compactMcpVersion = 'mcp-compact-' + hash({ servers: activeMcpServers, definitions: remote });
-      const compactVersions = [compactToolSetVersion, ...(compactMcpVersion ? [compactMcpVersion] : [])];
+      if (hasActiveMcp) {
+        const digest = hash({ servers: activeMcpServers, definitions: remote });
+        compactMcpVersion = compactMcpToolSetPrefix + digest;
+        legacyCompactMcpVersion = 'mcp-compact-' + digest;
+      }
+      const compactMcpVersions = [compactMcpVersion, legacyCompactMcpVersion].filter(
+        (version): version is string => version !== undefined,
+      );
+      const compactVersions = [compactToolSetVersion, legacyCompactToolSetVersion, ...compactMcpVersions];
       const legacyMcpVersions = [
         ...new Set([legacyVersion, legacyReaderVersion].filter((value): value is string => Boolean(value))),
       ];
@@ -407,7 +422,7 @@ function createToolsService(
           ...[modernMcpVersion, phaseOneMcpVersion, phaseTwoMcpVersion, currentMcpVersion].filter(
             (value): value is string => value !== undefined,
           ),
-          ...(compactMcpVersion ? [compactMcpVersion] : []),
+          ...compactMcpVersions,
         ]),
       ];
       supportedVersions.push(...mcpVersions);
@@ -440,6 +455,7 @@ function createToolsService(
       const defaultVersions = [
         '4',
         compactToolSetVersion,
+        legacyCompactToolSetVersion,
         ...(config.workspaceTools
           ? [
               previousWorkspaceToolSetVersion,
@@ -582,6 +598,7 @@ function createToolsService(
         definition.name === spawnTeamToolName ||
         definition.name === todoWriteToolName ||
         definition.name === teamNotifyParentToolName ||
+        definition.name === teamWaitToolName ||
         isTeamMemberControlTool(definition.name)
       )
         return { decision: 'allow' };
@@ -670,11 +687,13 @@ function createToolsService(
       '4',
       'planner',
       compactToolSetVersion,
+      legacyCompactToolSetVersion,
       phaseTwoToolSetVersion,
       workspaceToolSetVersion,
       phaseTwoMcpVersion,
       currentMcpVersion,
       compactMcpVersion,
+      legacyCompactMcpVersion,
     ];
     if (
       admission &&
@@ -850,12 +869,13 @@ function createToolsService(
       const teamMaxDepth = runConfig.teamMaxDepth ?? 1;
       const agentDepth = options?.depth ?? (runConfig.agentDepth ?? 0) + 1;
       const allowSpawnTeam = agentDepth < teamMaxDepth;
-      const allowNotifyParent = agentDepth === 1;
+      const asyncWorker = workerBase.teamAsyncWorkers === true;
+      const allowNotifyParent = agentDepth === 1 || asyncWorker;
       const allowTargetServices = Boolean(config.workerAllowTargetServices);
       const filtered = configForToolRole(workerBase, 'worker');
       const { allowedTools, deniedTools } = filtered.contextExtensions?.mode ?? {};
       const snapshot = await registry.snapshot(filtered);
-      const definitions = snapshot.definitions
+      let definitions = snapshot.definitions
         .filter(
           ({ name }) =>
             (!allowedTools || allowedTools.includes(name)) &&
@@ -868,6 +888,23 @@ function createToolsService(
             (!isCompactToolSet(runConfig.toolSetVersion) || compactRoleTool(name, filtered, 'worker')),
         )
         .map((definition) => teamVariant(definition, runConfig.toolSetVersion));
+      if (asyncWorker) {
+        const replace = async (name: string, version: string) => {
+          if (!registry.isActive(name, version)) return;
+          const { definition } = await registry.resolve(name, version);
+          definitions = definitions.map((tool) => (tool.name === name ? definition : tool));
+        };
+        if (allowSpawnTeam && definitions.some(({ name }) => name === spawnTeamToolName)) {
+          await replace(spawnTeamToolName, '8');
+          if (
+            (!allowedTools || allowedTools.includes(teamWaitToolName)) &&
+            !deniedTools?.includes(teamWaitToolName) &&
+            registry.isActive(teamWaitToolName, '1')
+          )
+            definitions.push((await registry.resolve(teamWaitToolName, '1')).definition);
+        }
+        await replace(teamNotifyParentToolName, '2');
+      }
       const parentBindings = new Map(pluginBindings?.tools.map((binding) => [binding.name, binding]));
       for (const definition of definitions) await registry.resolveFrozen(definition);
       return {

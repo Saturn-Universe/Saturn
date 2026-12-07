@@ -3,10 +3,10 @@ import {
   coordinatorPollIntervalMs,
   earlierDeadline,
   isAsyncCoordinatorConfig,
-  isTeamNotifyMessageId,
   isTerminalRunStatus,
   resolveEffectiveTeamConcurrency,
   RuntimeError,
+  teamChildReport,
   teamRootId,
   teamSpawnRejectionMessageId,
   teamSpawnRejectionSender,
@@ -40,9 +40,10 @@ import type {
   WorkerSandboxProfile,
 } from '@saturn-universe/core';
 
-import { spawnRejectionInput, spawnTeam } from './team-admission.js';
+import { spawnRejectionInput, type AdmitTeam } from './team-admission.js';
 
 interface Dependencies {
+  admitTeam: AdmitTeam;
   agent: AgentLoop;
   environment: ExecutionEnvironmentReader;
   state: RuntimeStateReader;
@@ -303,7 +304,9 @@ export async function driveTeam(
       const main = team.members.find((member) => member.id === teamRootId)!;
       const stoppingMember = team.members.find(
         (member) =>
-          member.stopRequest && ['running', 'paused'].includes(member.status) && !inFlight.has(member.id),
+          member.stopRequest &&
+          ['queued', 'running', 'paused'].includes(member.status) &&
+          !inFlight.has(member.id),
       );
       if (stoppingMember) {
         // A persisted request can outlive its original driver or race with a tool pause.
@@ -432,8 +435,7 @@ export async function driveTeam(
           const mainSurface = await d.surface.read(main.agentSessionId);
           const spawnReq = extractSpawnTeamCall(mainSurface, main.turnId);
           if (spawnReq) {
-            const result = await spawnTeam(
-              d,
+            const result = await d.admitTeam(
               scope,
               `team:${runId}:spawn:${main.turnId}`,
               mainEnv.config,
@@ -478,8 +480,7 @@ export async function driveTeam(
                 const parentWorkSubpath = memberEnv.config.team?.members.find(
                   (m) => m.id === member.id,
                 )?.workSubpath;
-                const result = await spawnTeam(
-                  d,
+                const result = await d.admitTeam(
                   scope,
                   `team:${runId}:subspawn:${member.id}:${member.turnId}`,
                   memberEnv.config,
@@ -505,10 +506,11 @@ export async function driveTeam(
             member.status === 'stopped' &&
             member.parent &&
             !inFlight.has(member.id) &&
+            !team.members.some((child) => child.parent === member.id && !hasFinalReport(team.inbox, child)) &&
             !hasFinalReport(team.inbox, member)
           ) {
             await finishWorker(member, 'interrupted');
-            const pending = await d.state.pendingTools(member.turnId!);
+            const pending = member.turnId ? await d.state.pendingTools(member.turnId) : [];
             const text = JSON.stringify({
               status: 'stopped',
               memberId: member.id,
@@ -518,11 +520,12 @@ export async function driveTeam(
               ...(pending.length ? { unresolvedToolCallIds: pending.map(({ call }) => call.id) } : {}),
             });
             const recipients = new Set([teamRootId, member.parent]);
+            const stopId = member.turnId ?? member.id;
             await d.journal.append(
-              `team:${runId}:stop-report:${member.turnId}`,
+              `team:${runId}:stop-report:${stopId}`,
               [...recipients].map((to) =>
                 d.journal.event('run.team.message.sent', scope, {
-                  messageId: `${member.turnId}:stop-report:${to}`,
+                  messageId: `${stopId}:stop-report:${to}`,
                   from: member.id,
                   to,
                   text,
@@ -676,17 +679,22 @@ export async function driveTeam(
         const readyWorkers = latestTeam.members.filter(
           (member) =>
             (!asyncCoordinator || member.id !== teamRootId) &&
+            !latestTeam.pendingAdmission?.team.members.some(({ id }) => id === member.id) &&
             !inFlight.has(member.id) &&
             (['queued', 'waiting'].includes(member.status) ||
               (member.status === 'completed' && spawnRejectionFor(inbox, member))) &&
-            (waitingForInput.has(member.agentSessionId) ||
-              latestTeam.members
-                .filter((child) => child.parent === member.id)
-                .every(
-                  (child) =>
-                    (child.status === 'completed' || child.status === 'stopped' || degraded.has(child.id)) &&
-                    hasFinalReport(inbox, child),
-                )),
+            (member.childWait
+              ? childWaitSatisfied(inbox, member)
+              : waitingForInput.has(member.agentSessionId) ||
+                latestTeam.members
+                  .filter((child) => child.parent === member.id)
+                  .every(
+                    (child) =>
+                      (child.status === 'completed' ||
+                        child.status === 'stopped' ||
+                        degraded.has(child.id)) &&
+                      hasFinalReport(inbox, child),
+                  )),
         );
         const mainReady =
           asyncCoordinator &&
@@ -736,12 +744,15 @@ export async function driveTeam(
           const rejectedSpawn = spawnRejectionFor(inbox, member);
           const needsNewTurn =
             !member.turnId ||
+            member.childWait !== undefined ||
             (member.status === 'completed' && (member.id === teamRootId || rejectedSpawn !== undefined));
           // Reports arriving while the coordinator was blocked belong to a later input.
           // Resuming this Turn must keep both its existing input and its original prepare receipt.
-          const resumingCoordinator =
-            asyncCoordinator && member.id === teamRootId && member.status === 'running';
-          const unreadReports = resumingCoordinator
+          const resumingTurn =
+            member.status === 'running' &&
+            ((asyncCoordinator && member.id === teamRootId) ||
+              (member.parent !== null && mainEnv.config.teamAsyncWorkers));
+          const unreadReports = resumingTurn
             ? []
             : inbox.filter((message) => message.to === member.id && !message.readAt);
           const events: EventIntent[] = unreadReports.map((message) =>
@@ -817,6 +828,15 @@ export async function driveTeam(
                   'If another team wave is needed, use new member IDs. Every worker counts toward the Run member limit.',
                 ].join(' ')}`;
               }
+            } else if (member.childWait) {
+              const pending = latestTeam.members.filter(
+                ({ parent, id }) => parent === member.id && !teamChildReport(inbox, id, member.id),
+              );
+              taskText = `${reportsBlock}Continue your original task (${JSON.stringify(workerTask)}). ${
+                pending.length
+                  ? `Still working in the background: ${pending.map(({ id }) => id).join(', ')}. Keep progressing or wait for the remaining reports when needed.`
+                  : `Integrate the child results and return your verified report to ${member.parent}.`
+              }`;
             } else {
               taskText =
                 directReports.length > 0
@@ -1092,11 +1112,14 @@ function spawnRejectionFor(inbox: TeamState['inbox'], member: TeamMemberState) {
 }
 
 function hasFinalReport(inbox: TeamState['inbox'], member: Pick<TeamMemberState, 'id' | 'parent'>): boolean {
-  if (!member.parent) return false;
-  return inbox.some(
-    (message) =>
-      message.from === member.id && message.to === member.parent && !isTeamNotifyMessageId(message.messageId),
-  );
+  return member.parent !== null && teamChildReport(inbox, member.id, member.parent) !== undefined;
+}
+
+function childWaitSatisfied(inbox: TeamState['inbox'], member: TeamMemberState): boolean {
+  const wait = member.childWait;
+  if (!wait) return false;
+  const hasReport = (childId: string) => teamChildReport(inbox, childId, member.id) !== undefined;
+  return wait.mode === 'any' ? wait.memberIds.some(hasReport) : wait.memberIds.every(hasReport);
 }
 
 function reportText(value: string): string {

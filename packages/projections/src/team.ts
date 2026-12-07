@@ -5,6 +5,7 @@ import {
   maxRunTeamWorkers,
   resolveEffectiveTeamConcurrency,
   RuntimeError,
+  teamChildReport,
   teamConcurrency,
   teamRootId,
   teamSpawnRejectionMessageId,
@@ -62,7 +63,13 @@ export function planTeam(
   const spawnerMember = isWorkerSubSpawner
     ? current!.members.find((m) => m.agentSessionId === e.payload.plannerAgentSessionId)
     : undefined;
-  if (isWorkerSubSpawner && spawnerMember?.status !== 'completed') invalid('spawner worker is not completed');
+  const liveSubspawn =
+    plannerMembership.config.teamAsyncWorkers === true && spawnerMember?.status === 'running';
+  if (
+    isWorkerSubSpawner &&
+    (!spawnerMember || spawnerMember.stopRequest || (!liveSubspawn && spawnerMember.status !== 'completed'))
+  )
+    invalid('spawner worker is not eligible to dispatch');
   const asyncCoordinator = isAsyncCoordinatorConfig(mainMembership.config);
   if (
     current &&
@@ -129,13 +136,13 @@ export function planTeam(
         runId,
         concurrency: current!.concurrency,
         members: current!.members.map((m) =>
-          m.id === spawnerMember.id
+          !liveSubspawn && m.id === spawnerMember.id
             ? { id: m.id, parent: m.parent, agentSessionId: m.agentSessionId, status: 'waiting' as const }
             : m,
         ),
         tasks: [
           ...historicalTasks.map((t) =>
-            t.memberId === spawnerMember.id
+            !liveSubspawn && t.memberId === spawnerMember.id
               ? { memberId: t.memberId, task: t.task, status: 'waiting' as const }
               : t,
           ),
@@ -359,6 +366,17 @@ export function projectTeamTurn(s: ProjectionState, turn: Turn, e: TurnEvent): v
   const member = team.members.find(({ agentSessionId }) => agentSessionId === turn.agentSessionId);
   if (!member) invalid('turn requires team membership');
   const previousTurnId = member.turnId;
+  const asyncWorker = member.parent !== null && membership?.config.teamAsyncWorkers === true;
+  const resumingChildWait = e.type === 'turn.queued' && asyncWorker && member.childWait !== undefined;
+  if (resumingChildWait && member.childWait) {
+    const { mode, memberIds } = member.childWait;
+    const delivered = (id: string) => teamChildReport(team.inbox, id, member.id)?.readAt !== undefined;
+    if (
+      e.metadata.actor.kind !== 'runtime' ||
+      !(mode === 'any' ? memberIds.some(delivered) : memberIds.every(delivered))
+    )
+      invalid('team member is waiting for child reports');
+  }
   const retryRejectedSpawn =
     e.type === 'turn.queued' &&
     e.metadata.actor.kind === 'runtime' &&
@@ -374,6 +392,7 @@ export function projectTeamTurn(s: ProjectionState, turn: Turn, e: TurnEvent): v
     e.type === 'turn.queued'
       ? member.turnId !== undefined &&
         !(member.id === teamRootId && member.status === 'completed') &&
+        !resumingChildWait &&
         !retryRejectedSpawn
       : member.turnId !== turn.id
   )
@@ -405,7 +424,12 @@ export function projectTeamTurn(s: ProjectionState, turn: Turn, e: TurnEvent): v
   const hasDirectInput = s.runStates[turn.runId]?.deliveries?.some(
     (item) => item.agentSessionId === turn.agentSessionId && item.status === 'accepted',
   );
-  if (e.type === 'turn.started' && !hasDirectInput && !(member.id === teamRootId && asyncCoordinator)) {
+  if (
+    e.type === 'turn.started' &&
+    !hasDirectInput &&
+    !asyncWorker &&
+    !(member.id === teamRootId && asyncCoordinator)
+  ) {
     for (const child of team.members.filter(({ parent }) => parent === member.id)) {
       const childFinished =
         child.status === 'completed' || child.status === 'stopped' || isDegradedWorkerTurn(s, child.turnId);
@@ -425,17 +449,38 @@ export function projectTeamTurn(s: ProjectionState, turn: Turn, e: TurnEvent): v
   const stoppedByMain = e.type === 'turn.interrupted' && e.payload.stoppedByMain;
   if (stoppedByMain && (!member.stopRequest || e.payload.reason !== 'cancelled'))
     invalid('member stop requires a coordinator request');
-  const status = stoppedByMain && s.runStates[turn.runId]?.status !== 'cancelling' ? 'stopped' : turn.status;
+  const childWait = e.type === 'turn.completed' ? e.payload.childWait : undefined;
+  if (childWait) {
+    const direct = new Set(team.members.filter(({ parent }) => parent === member.id).map(({ id }) => id));
+    if (
+      !asyncWorker ||
+      !childWait.memberIds.length ||
+      new Set(childWait.memberIds).size !== childWait.memberIds.length ||
+      childWait.memberIds.some((id) => !direct.has(id))
+    )
+      invalid('invalid Worker child wait');
+  }
+  const status =
+    stoppedByMain && s.runStates[turn.runId]?.status !== 'cancelling'
+      ? 'stopped'
+      : childWait
+        ? 'waiting'
+        : turn.status;
   const progress = { turnId: turn.id, status } as const;
+  const { childWait: _priorWait, ...previousMember } = member;
   s.teams[turn.runId] = {
     ...team,
-    members: team.members.map((item) => (item === member ? { ...item, ...progress } : item)),
+    members: team.members.map((item) =>
+      item === member ? { ...previousMember, ...progress, ...(childWait ? { childWait } : {}) } : item,
+    ),
     tasks: team.tasks.map((task) =>
       task.memberId === member.id
         ? {
             ...task,
             ...progress,
-            ...(e.type === 'turn.completed' ? { resultMessageId: e.payload.finalMessageId } : {}),
+            ...(e.type === 'turn.completed' && !childWait
+              ? { resultMessageId: e.payload.finalMessageId }
+              : {}),
           }
         : task,
     ),
@@ -455,13 +500,15 @@ export function projectTeamStopRequest(
   const worker = team?.members.find(({ id }) => id === memberId);
   const actor = e.metadata.actor;
   const lead = 'memberId' in actor && actor.role === 'lead';
+  const asyncWorker = config?.teamAsyncWorkers === true;
+  const queuedOrWaiting = asyncWorker && (worker?.status === 'queued' || worker?.status === 'waiting');
   if (
     !team ||
     (run?.status !== 'running' && !(lead && run?.status === 'paused')) ||
     main?.agentSessionId !== requesterAgentSessionId ||
     (!lead && (main.status !== 'running' || !config || !isAsyncCoordinatorConfig(config))) ||
     !worker?.parent ||
-    !['running', 'paused'].includes(worker.status) ||
+    (!queuedOrWaiting && !['running', 'paused'].includes(worker.status)) ||
     worker.turnId !== turnId ||
     worker.stopRequest ||
     !reason.trim() ||
@@ -475,9 +522,16 @@ export function projectTeamStopRequest(
       requestedByActor: { kind: actor.kind, memberId: actor.memberId, name: actor.name, role: actor.role },
     }),
   };
+  const stopped = worker.status === 'waiting';
+  const { childWait: _priorWait, ...member } = worker;
   s.teams[runId] = {
     ...team,
-    members: team.members.map((member) => (member === worker ? { ...member, stopRequest } : member)),
+    members: team.members.map((item) =>
+      item === worker ? { ...member, stopRequest, ...(stopped ? { status: 'stopped' } : {}) } : item,
+    ),
+    tasks: stopped
+      ? team.tasks.map((task) => (task.memberId === worker.id ? { ...task, status: 'stopped' } : task))
+      : team.tasks,
   };
 }
 

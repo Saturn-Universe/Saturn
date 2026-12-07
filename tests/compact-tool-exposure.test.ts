@@ -23,7 +23,7 @@ vi.mock('@saturn-universe/tools', async (importOriginal) => ({
   openMcpServer: vi.fn(),
 }));
 
-it('exposes only discovered MCP tools and process and result tools after their references are issued', async () => {
+it('keeps built-in schemas stable and appends MCP discoveries across Runs', async () => {
   const lookup = vi.fn(async () => ({
     effect: 'none' as const,
     outcome: {
@@ -56,7 +56,7 @@ it('exposes only discovered MCP tools and process and result tools after their r
   });
   const fixture = await modelFixture((_body, index) => ({
     response:
-      index < 3
+      index < 4
         ? nativeResponse([
             index === 0
               ? callItem(
@@ -69,8 +69,10 @@ it('exposes only discovered MCP tools and process and result tools after their r
                   'start',
                 )
               : index === 1
-                ? callItem('tool_search', JSON.stringify({ query: 'lookup' }), 'discover')
-                : callItem('mcp_fixture_lookup', '{}', 'lookup'),
+                ? callItem('tool_search', JSON.stringify({ query: 'unrelated' }), 'discover_first')
+                : index === 2
+                  ? callItem('tool_search', JSON.stringify({ query: 'lookup' }), 'discover_second')
+                  : callItem('mcp_fixture_lookup', '{}', 'lookup'),
           ])
         : nativeResponse(),
   }));
@@ -138,13 +140,30 @@ it('exposes only discovered MCP tools and process and result tools after their r
     await expect
       .poll(async () => isTerminalRunStatus((await store.stateReader.run(runId)).status), { timeout: 9000 })
       .toBe(true);
-    const names = fixture.requests.map(({ body }) =>
-      (body.tools as { name: string }[]).map(({ name }) => name),
-    );
+    const next = (await send({
+      type: 'run.submit',
+      input: {
+        workspaceId,
+        sessionId,
+        permissionMode: 'full',
+        nonInteractive: true,
+        content: [{ type: 'text', text: 'Continue after the discoveries.' }],
+      },
+    })) as { runId: RunId };
+    await expect
+      .poll(async () => isTerminalRunStatus((await store.stateReader.run(next.runId)).status), {
+        timeout: 9000,
+      })
+      .toBe(true);
+    const wireRequests = fixture.requests.filter(({ body }) => Array.isArray(body.tools));
+    const names = wireRequests.map(({ body }) => (body.tools as { name: string }[]).map(({ name }) => name));
     expect(await store.stateReader.run(runId), JSON.stringify({ names, diagnostics })).toMatchObject({
       status: 'completed',
     });
-    expect(names).toHaveLength(4);
+    expect(await store.stateReader.run(next.runId), JSON.stringify({ names, diagnostics })).toMatchObject({
+      status: 'completed',
+    });
+    expect(names).toHaveLength(6);
     expect(names[0]).toEqual(
       expect.arrayContaining([
         'read_file',
@@ -153,23 +172,22 @@ it('exposes only discovered MCP tools and process and result tools after their r
         'edit_file',
         'write_file',
         'shell',
+        'read_process',
+        'write_process',
+        'stop_process',
+        'read_tool_result',
         'tool_search',
       ]),
     );
-    for (const hidden of [
-      'ask_operator',
-      'view_image',
-      'read_process',
-      'read_tool_result',
-      'mcp_fixture_lookup',
-    ])
+    for (const hidden of ['ask_operator', 'view_image', 'mcp_fixture_lookup', 'mcp_fixture_unrelated'])
       expect(names[0]).not.toContain(hidden);
-    expect(names[1]).toContain('read_process');
-    expect(names[1]).not.toContain('mcp_fixture_lookup');
-    expect(names[2]).toContain('mcp_fixture_lookup');
-    expect(names[2]).not.toContain('mcp_fixture_unrelated');
-    expect(names[2]).not.toContain('read_tool_result');
-    expect(names[3]).toContain('read_tool_result');
+    const initial = names[0]!;
+    const first = [...initial, 'mcp_fixture_unrelated'];
+    const second = [...first, 'mcp_fixture_lookup'];
+    expect(names.slice(1)).toEqual([initial, first, second, second, second]);
+    const previousInput = wireRequests[4]!.body.input as unknown[];
+    const nextInput = wireRequests[5]!.body.input as unknown[];
+    expect(nextInput.slice(0, previousInput.length)).toEqual(previousInput);
     expect(lookup).toHaveBeenCalledOnce();
     expect(ignored).not.toHaveBeenCalled();
   } finally {

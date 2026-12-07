@@ -25,6 +25,7 @@ import { maxCaptureBytes, observeBody, readBounded } from './wire.js';
 interface Connection {
   protocol: SdkProtocol;
   baseURL: string;
+  promptCache?: boolean;
   apiKey: string;
   headers: Record<string, string>;
   secrets: readonly string[];
@@ -135,6 +136,11 @@ export function createSdkSettings(
   streaming: boolean,
 ): Parameters<typeof generateText>[0] {
   const { protocol, baseURL, apiKey, secrets } = connection;
+  const url = new URL(baseURL);
+  const nativeEndpoint =
+    (protocol === 'anthropic' && url.origin === 'https://api.anthropic.com') ||
+    (protocol === 'openai-chat' && url.origin === 'https://api.openai.com');
+  const promptCache = connection.promptCache ?? nativeEndpoint;
   const modelId = request.model.modelId;
   const headers = new Headers(connection.headers);
   if (invocation.promptCacheOnly) {
@@ -143,7 +149,7 @@ export function createSdkSettings(
     headers.delete('x-codex-turn-state');
   }
   const provider = {
-    baseURL: new URL(baseURL).href.replace(/\/$/, ''),
+    baseURL: url.href.replace(/\/$/, ''),
     apiKey,
     headers: Object.fromEntries(headers),
     fetch: sdkFetch(
@@ -195,6 +201,7 @@ export function createSdkSettings(
           saturn: {
             ...(effort === undefined ? {} : { reasoningEffort: effort }),
             ...(parallel === undefined ? {} : { parallel_tool_calls: parallel }),
+            ...(promptCache ? { prompt_cache_key: request.agentSessionId } : {}),
           },
         }
       : protocol === 'anthropic'
@@ -202,6 +209,7 @@ export function createSdkSettings(
             anthropic: {
               ...(thinking ? { thinking } : {}),
               ...(parallel === undefined ? {} : { disableParallelToolUse: !parallel }),
+              ...(promptCache ? { cacheControl: { type: 'ephemeral' as const } } : {}),
             },
           }
         : capabilities.responses.reasoningModel
@@ -395,6 +403,7 @@ export function acceptSdkResponse(
   const input = tokenCount.safeParse(usage.inputTokens).data;
   const output = tokenCount.safeParse(usage.outputTokens).data;
   const cached = tokenCount.safeParse(usage.inputTokenDetails.cacheReadTokens).data;
+  const cacheWrite = tokenCount.safeParse(usage.inputTokenDetails.cacheWriteTokens).data;
   const reasoning = tokenCount.safeParse(usage.outputTokenDetails.reasoningTokens).data;
   return {
     requestId: request.id,
@@ -412,6 +421,9 @@ export function acceptSdkResponse(
       accuracy: input === undefined || output === undefined ? 'estimated' : 'reported',
       ...(cached !== undefined && input !== undefined && cached <= input
         ? { cachedInputTokens: cached }
+        : {}),
+      ...(cacheWrite !== undefined && input !== undefined && cacheWrite + (cached ?? 0) <= input
+        ? { cacheWriteInputTokens: cacheWrite }
         : {}),
       ...(reasoning !== undefined && output !== undefined && reasoning <= output
         ? { reasoningTokens: reasoning }

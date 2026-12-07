@@ -263,6 +263,7 @@ function configureMode(ref: string, raw: RawModeDefinition, builtin?: Registered
   const sandbox = mergeSandbox(base?.sandbox, raw.sandbox);
   const maxDepth = raw.team?.max_depth ?? base?.team?.maxDepth;
   const asyncCoordinator = raw.team?.async_coordinator ?? base?.team?.asyncCoordinator;
+  const asyncWorkers = raw.team?.async_workers ?? base?.team?.asyncWorkers;
   const coordinatorPollIntervalMs =
     raw.team?.coordinator_poll_interval_ms ?? base?.team?.coordinatorPollIntervalMs;
   const workerSoftCheckpointMs = raw.team?.worker_soft_checkpoint_ms ?? base?.team?.workerSoftCheckpointMs;
@@ -290,6 +291,7 @@ function configureMode(ref: string, raw: RawModeDefinition, builtin?: Registered
     defaultPreset !== undefined ||
     maxDepth !== undefined ||
     asyncCoordinator !== undefined ||
+    asyncWorkers !== undefined ||
     coordinatorPollIntervalMs !== undefined ||
     workerSoftCheckpointMs !== undefined ||
     maxActiveDepth1 !== undefined ||
@@ -299,6 +301,7 @@ function configureMode(ref: string, raw: RawModeDefinition, builtin?: Registered
           ...(maxDepth !== undefined ? { maxDepth } : {}),
           ...(defaultPreset !== undefined ? { defaultPreset } : {}),
           ...(asyncCoordinator !== undefined ? { asyncCoordinator } : {}),
+          ...(asyncWorkers !== undefined ? { asyncWorkers } : {}),
           ...(coordinatorPollIntervalMs !== undefined ? { coordinatorPollIntervalMs } : {}),
           ...(workerSoftCheckpointMs !== undefined ? { workerSoftCheckpointMs } : {}),
           ...(maxActiveDepth1 !== undefined ? { maxActiveDepth1 } : {}),

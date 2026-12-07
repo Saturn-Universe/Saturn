@@ -15,6 +15,8 @@ import {
   RuntimeError,
   shouldTriggerCompaction,
   slimModelRequest,
+  teamChildReport,
+  teamReportContext,
   turnStartBudget,
   validateStartedRun,
   waitForOperation,
@@ -62,6 +64,7 @@ import type {
   CommandId,
   RunId,
   AgentSessionId,
+  TeamChildWait,
 } from '@saturn-universe/core';
 import {
   autoCompactSurface,
@@ -212,6 +215,8 @@ export function createAgentLoop(d: AgentLoopDependencies) {
   ): Promise<AgentResult> {
     const env = await d.environment.load(input.runId, input.agentSessionId);
     const { route, config } = env;
+    const asyncMemberId =
+      config.teamAsyncWorkers && env.membership?.role === 'worker' ? env.membership.teamMemberId : undefined;
     const previous = await d.state.turnResult(input.turnId);
     if (previous && previous.status !== 'paused') return previous;
     const entry = await d.state.run(input.runId);
@@ -279,12 +284,13 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         continue;
       }
       if (last?.status === 'responded') {
-        const result = await consumePreviousResponse(input, signal, last, route, steering);
+        const result = await consumePreviousResponse(input, signal, last, route, steering, asyncMemberId);
         if (result) return result;
       }
       // Executing a tool batch can take arbitrarily long. Read the queue after it settles.
       const ready = last?.status === 'responded' ? await d.state.run(input.runId) : run;
       if (ready.deliveries) await drainDeliveries(input, route, ready.deliveries);
+      if (asyncMemberId) await drainChildReports(route, input, asyncMemberId);
       if (steering.pending.size) {
         if (signal.aborted || (await d.state.run(input.runId)).status === 'cancelling')
           return interrupt(input, 'cancelled', undefined, signal);
@@ -419,6 +425,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     last: Extract<ModelAttemptState, { status: 'responded' }>,
     route: AgentExecutionScope,
     steering: TurnSteering,
+    asyncMemberId?: string,
   ): Promise<AgentResult | undefined> {
     if (last.response.finishReason === 'length')
       return interrupt(input, 'limit', {
@@ -463,26 +470,51 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       const spawnCallIds = new Set(
         last.assistant.toolCalls.filter((call) => call.toolName === 'spawn_team').map((call) => call.id),
       );
-      if (spawnCallIds.size > 0 && !steering.pending.size) {
+      const waitCallIds = new Set(
+        last.assistant.toolCalls.filter((call) => call.toolName === 'team_wait').map((call) => call.id),
+      );
+      if ((spawnCallIds.size > 0 || waitCallIds.size > 0) && !steering.pending.size) {
         const surface = await d.surface.read(input.agentSessionId);
-        const settledSpawnTeam = surface.items.some((item) => {
+        let legacySpawn = false;
+        let childWait: TeamChildWait | undefined;
+        for (const item of surface.items) {
+          if (!item.active || item.message.role !== 'tool' || item.message.turnId !== input.turnId) continue;
+          const { toolCallId, outcome } = item.message.result;
           if (
-            !item.active ||
-            item.message.role !== 'tool' ||
-            item.message.turnId !== input.turnId ||
-            !spawnCallIds.has(item.message.result.toolCallId)
+            outcome.status !== 'success' ||
+            !outcome.data ||
+            typeof outcome.data !== 'object' ||
+            Array.isArray(outcome.data)
           )
-            return false;
-          const outcome = item.message.result.outcome;
-          return (
-            outcome.status === 'success' &&
-            Boolean(outcome.data) &&
-            typeof outcome.data === 'object' &&
-            !Array.isArray(outcome.data) &&
-            (outcome.data as Record<string, unknown>).kind === 'spawn_team'
-          );
-        });
-        if (settledSpawnTeam) {
+            continue;
+          const { kind, team, memberIds, mode } = outcome.data as Record<string, unknown>;
+          if (spawnCallIds.has(toolCallId) && kind === 'spawn_team' && team) legacySpawn = true;
+          if (
+            asyncMemberId &&
+            waitCallIds.has(toolCallId) &&
+            kind === 'team_wait' &&
+            Array.isArray(memberIds) &&
+            memberIds.length &&
+            memberIds.every((id) => typeof id === 'string') &&
+            (mode === 'all' || mode === 'any')
+          )
+            childWait = { memberIds, mode };
+        }
+        if (childWait && asyncMemberId) {
+          const team = await d.state.team?.(input.runId);
+          if (
+            team &&
+            (childWait.mode === 'all'
+              ? childWait.memberIds.every(
+                  (id) => teamChildReport(team.inbox, id, asyncMemberId)?.readAt !== undefined,
+                )
+              : childWait.memberIds.some(
+                  (id) => teamChildReport(team.inbox, id, asyncMemberId)?.readAt !== undefined,
+                ))
+          )
+            childWait = undefined;
+        }
+        if (legacySpawn || childWait) {
           const current = await d.state.run(input.runId);
           const usage = current.chargedUsage;
           if (
@@ -505,6 +537,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
               turnId: input.turnId,
               finalMessageId: last.assistant.id,
               usage,
+              ...(childWait ? { childWait } : {}),
             }),
           ]);
           return completed;
@@ -525,6 +558,16 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         if (surface.items.at(-1)?.message.role === 'user') return;
       }
       steering.accepting = false;
+      const team = asyncMemberId ? await d.state.team?.(input.runId) : undefined;
+      const pendingChildren =
+        team && asyncMemberId
+          ? team.members
+              .filter(
+                ({ id, parent }) =>
+                  parent === asyncMemberId && !teamChildReport(team.inbox, id, asyncMemberId)?.readAt,
+              )
+              .map(({ id }) => id)
+          : [];
       const result: AgentResult = {
         status: 'completed',
         turnId: input.turnId,
@@ -536,10 +579,48 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           turnId: input.turnId,
           finalMessageId: last.assistant.id,
           usage,
+          ...(pendingChildren?.length ? { childWait: { memberIds: pendingChildren, mode: 'all' } } : {}),
         }),
       ]);
       return result;
     }
+  }
+
+  async function drainChildReports(route: AgentExecutionScope, input: AgentInput, memberId: string) {
+    const team = await d.state.team?.(input.runId);
+    if (!team) return;
+    const direct = new Set(team.members.filter(({ parent }) => parent === memberId).map(({ id }) => id));
+    const unread = team.inbox.filter(
+      ({ from, to, readAt }) => to === memberId && direct.has(from) && !readAt,
+    );
+    if (!unread.length) return;
+    const { workspaceId, sessionId, runId, agentSessionId } = route;
+    const scope = { kind: 'run', workspaceId, sessionId, runId } as const;
+    const ids = unread.map(({ messageId }) => messageId);
+    await d.journal.append(
+      `team:${runId}:${memberId}:reports:${d.hash(ids)}`,
+      [
+        d.journal.event('message.user.added', route, {
+          teamReportIds: ids,
+          message: {
+            id: d.id() as MessageId,
+            agentSessionId,
+            runId,
+            turnId: input.turnId,
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: teamReportContext(unread),
+              },
+            ],
+          },
+        }),
+        ...ids.map((messageId) => d.journal.event('run.team.message.read', scope, { messageId, memberId })),
+      ],
+      undefined,
+      { agentSessionId, turnId: input.turnId, ids },
+    );
   }
 
   async function planRequest(
