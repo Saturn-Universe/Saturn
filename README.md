@@ -73,14 +73,6 @@ pnpm install --frozen-lockfile && pnpm build && pnpm link:cli
 
 在 CI 或托管容器里，可由任务环境注入 `SATURN_PROVIDER_BASE_URL`、`SATURN_PROVIDER_PROTOCOL`、`SATURN_PROVIDER_MODEL` 和 `SATURN_PROVIDER_API_KEY`，再运行 `saturn exec --text "任务" --json`。如果密钥已通过其他环境变量注入，可将 `SATURN_PROVIDER_CREDENTIAL_REF` 指向 `env:变量名`。`exec` 会持续输出进度，并在 Run 结束后回收它自行启动的 Host。
 
-## v0.1.3 更新
-
-- 支持异步子团队的 Mode 中，父 Worker 派发子 Worker 后可以继续自己的任务，并在收到报告后汇总结果。
-- 模型请求复用稳定的工具定义和已有对话历史。支持缓存的 Anthropic 和 OpenAI Chat 端点会收到对应的缓存参数。
-- 新工作区的运行数据保存在 `$SATURN_HOME/workspaces/` 下。已有数据库继续使用原来的位置，已结束的运行可在后台归档。
-
-升级已有工作区前请先备份运行数据。降级时使用升级前的备份，旧版 Host 无法读取已归档的数据库。查看 [完整更新日志](https://saturn-universe.github.io/Saturn-docs/changelog#v0-1-3)。
-
 ## 核心特色
 
 | 维度 | 核心能力 |
