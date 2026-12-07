@@ -30,6 +30,7 @@ base_url = "https://api.example.com/v1"
 protocol = "openai-responses"      # "openai-responses" | "openai-chat" | "anthropic" | "gemini"
 credential_ref = "env:SATURN_PROVIDER_API_KEY"
 models = ["example-model"]
+# prompt_cache = true              # Opt in on compatible Anthropic or OpenAI Chat endpoints
 
 # Optional: override model capabilities or pricing from the built-in catalog
 # [providers.example.model_overrides."example-model"]
@@ -37,6 +38,7 @@ models = ["example-model"]
 # max_output_tokens = 16384
 # reasoning_model = true
 # reasoning_efforts = ["low", "medium", "high"]
+# prompt_cache = false             # Override the provider setting for this model
 
 # Optional: global MCP servers
 # [mcp_servers.docs]
@@ -80,6 +82,10 @@ models = ["example-model"]
 # workspace_tools = true
 # permission_mode = "strict"
 # denied_tools = ["write_file", "edit_file", "apply_patch"]
+#
+# [modes."review@1".team]
+# max_depth = 2
+# async_workers = true             # Let Workers delegate to children and continue their own turn
 #
 # [modes."review@1".worker]
 # provider_id = "example"          # Optional: pin workers to a dedicated provider/model route
