@@ -16,7 +16,13 @@ import { argumentsFor, execute, integer, knownSubcommands, settingsSubcommands }
 import { helpTarget, requestedHelp } from './cli-help.js';
 import { attach } from './attach.js';
 import { sendHostCommand } from './host-command.js';
-import { buildHostSpawnEnv, ensureHost, resolveHostEntry, shouldEnableEnvProxy } from './host-launcher.js';
+import {
+  buildHostSpawnEnv,
+  ensureHost,
+  recoverHost,
+  resolveHostEntry,
+  shouldEnableEnvProxy,
+} from './host-launcher.js';
 import { renderModelFailure } from './renderer.js';
 import { runConfigCommand } from './config-cli.js';
 import type { CliOutput, CliResult } from './results.js';
@@ -379,19 +385,20 @@ async function runSubcommand(root: string, subArgv: string[]): Promise<void> {
   }
   const args = argumentsFor(subArgv);
   if (args.name === 'exec') return runManagedExec(root, args);
-  if (args.values['start-host'] && args.name !== 'help' && args.name !== 'shutdown') {
-    await ensureHost(root, {
-      detach: true,
-      ...(args.values.mode ? { mode: String(args.values.mode) } : {}),
-      ...(args.values['allow-unsafe-sandbox-fallback'] ? { allowUnsafeSandboxFallback: true } : {}),
-    });
-  }
+  const startHost = args.values['start-host'] && args.name !== 'help' && args.name !== 'shutdown';
+  const launchOptions = {
+    detach: true,
+    ...(args.values.mode ? { mode: String(args.values.mode) } : {}),
+    ...(args.values['allow-unsafe-sandbox-fallback'] ? { allowUnsafeSandboxFallback: true } : {}),
+  };
   if (args.name !== 'attach' && args.name !== 'wait') {
+    if (startHost) await ensureHost(root, launchOptions);
     const result = await execute(root, args);
     output({ ok: true, commandId: args.commandId, result });
     if (['query', 'refresh', 'progress'].includes(args.name)) runExit(result);
     return;
   }
+  let host = startHost ? await ensureHost(root, launchOptions) : undefined;
   const stop = new AbortController();
   const detach = () => stop.abort();
   process.once('SIGINT', detach);
@@ -399,7 +406,15 @@ async function runSubcommand(root: string, subArgv: string[]): Promise<void> {
   try {
     const result = await attach(
       root,
-      args,
+      {
+        ...args,
+        ...(startHost &&
+          args.values.reconnect && {
+            async recoverLocalHost(code, signal) {
+              host = await recoverHost(root, host, launchOptions, code, signal);
+            },
+          }),
+      },
       (frame) => {
         if (args.name === 'attach' || !frame.ok) output(frame);
       },

@@ -15,6 +15,7 @@ it('skips disconnected satellite reads queued before the latest selection', asyn
   const gate = new Promise<void>((resolve) => (release = resolve));
   const executed: string[] = [];
   const dispatch = createCommandDispatch({
+    epoch: 1,
     async execute(request) {
       executed.push(request.requestId);
       if (request.requestId === 'busy') await gate;
@@ -74,6 +75,7 @@ it('serves context and history reads while progress is awaiting storage', async 
   const gate = new Promise<void>((resolve) => (release = resolve));
   const stoppedAtProgress = new Promise<void>((resolve) => (started = resolve));
   const dispatch = createCommandDispatch({
+    epoch: 1,
     async execute({ command }) {
       if (command.type === 'run.progress') {
         started();

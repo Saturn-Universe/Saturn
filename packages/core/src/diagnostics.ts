@@ -25,6 +25,7 @@ export function reportDiagnostic(
   diagnosticId: string,
   code: string,
   fields: Readonly<Record<string, JsonValue>> = {},
+  message = 'Runtime diagnostic',
 ): void {
   logger.error(
     {
@@ -38,6 +39,6 @@ export function reportDiagnostic(
       causeMessage: error instanceof Error && error.cause instanceof Error ? error.cause.message : '',
       causeStack: error instanceof Error && error.cause instanceof Error ? (error.cause.stack ?? '') : '',
     },
-    'Runtime diagnostic',
+    message,
   );
 }

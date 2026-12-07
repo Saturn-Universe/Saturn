@@ -33,7 +33,9 @@ export async function attach(
   const finished = () => observation.aborted || performance.now() >= deadline;
   let cursor = String(args.values.after ?? '0');
   let last = '';
+  const recover = typeof root === 'string' ? args.recoverLocalHost : undefined;
   let connectionFailures = 0;
+  let attemptedRecovery = false;
   while (!finished()) {
     const requestTimeout = Math.min(
       MAX_HOST_REQUEST_TIMEOUT_MS,
@@ -47,6 +49,7 @@ export async function attach(
       });
       if (finished()) break;
       connectionFailures = 0;
+      attemptedRecovery = false;
       cursor = page.cursor;
       const marker = JSON.stringify([
         cursor,
@@ -76,7 +79,6 @@ export async function attach(
       if (page.hasMore) continue;
     } catch (error) {
       if (finished()) break;
-      const recover = args.recoverLocalHost;
       const storageFailed = error instanceof CliError && error.code === 'STORAGE_UNAVAILABLE';
       if (!(args.values.reconnect && (reconnectable(error) || (recover && storageFailed)))) throw error;
       nextPollMs = pollMs;
@@ -91,6 +93,10 @@ export async function attach(
       if (recover && (storageFailed || isHostConnectionError(error.code))) {
         connectionFailures++;
         if (storageFailed || error.code === 'HOST_UNAVAILABLE' || connectionFailures >= 3) {
+          // A restart or a healthy status probe alone does not mean progress is readable again.
+          if (attemptedRecovery) throw error;
+          attemptedRecovery = true;
+          connectionFailures = 0;
           try {
             await recover(error.code, observation);
           } catch (recoveryError) {
