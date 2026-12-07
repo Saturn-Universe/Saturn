@@ -150,12 +150,11 @@ export async function discoverProviderModels(options: {
   const result = await probe(baseUrl, apiKey, { preferredProtocol, ...(signal ? { signal } : {}) });
   signal?.throwIfAborted();
   const filtered = result.models.filter((model) => (id + '/' + model.id).length <= 200);
-  const discovered = openCodeModelsUrl
-    ? filtered
-    : signal
-      ? await prices(baseUrl, filtered, undefined, signal)
-      : await prices(baseUrl, filtered);
   const protocol = explicitProtocol ?? result.protocol;
+  const discovered =
+    openCodeModelsUrl && !needsAnthropicCacheLookup(filtered, protocol)
+      ? filtered
+      : await prices(baseUrl, filtered, undefined, signal, protocol);
   const candidates = discovered.filter(supportsTextModel);
   return {
     protocol,
@@ -164,6 +163,10 @@ export async function discoverProviderModels(options: {
     ...(result.warning ? { warning: result.warning } : {}),
     ...(result.authFailed ? { authFailed: true } : {}),
   };
+}
+
+function needsAnthropicCacheLookup(models: readonly DiscoveredModel[], protocol: ProviderProtocol): boolean {
+  return models.some((model) => (model.protocol ?? protocol) === 'anthropic' && !model.promptCacheAuto);
 }
 
 export function formatDiscoveredModelLabel(model: DiscoveredModel): string {
@@ -792,11 +795,11 @@ async function login(
       const result = await probe(baseUrl, apiKey, { preferredProtocol, ...(signal ? { signal } : {}) });
       signal?.throwIfAborted();
       const candidates = result.models.filter((model) => (id + '/' + model.id).length <= 200);
-      const models = openCodeModelsUrl
-        ? candidates
-        : signal
-          ? await prices(baseUrl, candidates, undefined, signal)
-          : await prices(baseUrl, candidates);
+      const detectedProtocol = explicitProtocol ?? result.protocol;
+      const models =
+        openCodeModelsUrl && !needsAnthropicCacheLookup(candidates, detectedProtocol)
+          ? candidates
+          : await prices(baseUrl, candidates, undefined, signal, detectedProtocol);
       return { ...result, models };
     };
     if (!wizard) line('读取模型…');
@@ -865,6 +868,11 @@ async function login(
     throw new AuthError('默认模型必须来自已选择的模型。', 'USAGE');
   if ((prompt || wizard) && (defaultModel === undefined || !selectable.includes(defaultModel)))
     throw new AuthError('请选择可用于对话的默认模型。', 'USAGE');
+  if (!flags['no-probe'] && (protocol === 'anthropic' || protocol === 'openai-chat')) {
+    const manual = models.filter((model) => !knownModel.has(model)).map((model) => ({ id: model }));
+    if (manual.length)
+      discovered = [...discovered, ...(await prices(baseUrl, manual, undefined, undefined, protocol))];
+  }
   await saveProviderLogin(
     {
       providerId: id,

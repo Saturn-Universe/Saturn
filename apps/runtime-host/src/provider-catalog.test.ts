@@ -32,6 +32,46 @@ connect_timeout_ms = 75000
   ).toEqual([45000, 75000]);
 });
 
+it('applies automatic cache metadata only to its recorded route and honors explicit overrides', () => {
+  const provider = {
+    protocol: 'anthropic',
+    base_url: 'https://opencode.ai/inference/anthropic/v1',
+    credential_ref: 'env:FIXTURE_KEY',
+  };
+  const prompt_cache_auto = {
+    base_url: provider.base_url,
+    protocol: provider.protocol,
+    mode: 'anthropic-messages',
+  };
+  const config = {
+    version: 1,
+    default_profile: 'relay/fixed',
+    providers: {
+      relay: {
+        ...provider,
+        models: {
+          fixed: { prompt_cache_auto },
+          moved: { base_url: 'https://relay.example/v1', prompt_cache_auto },
+          chat: { protocol: 'openai-chat', prompt_cache_auto },
+          disabled: { prompt_cache: false, prompt_cache_auto },
+          enabled: { prompt_cache: true, prompt_cache_auto },
+        },
+      },
+    },
+  };
+  const catalog = parseProviderToml(formatProviderCatalog(parseProviderCatalog(config)));
+  const registry = new ProviderRegistry();
+  for (const profile of catalogRegistrations(catalog)) registry.register(profile);
+  expect(
+    catalog.profiles.map((profile) => registry.resolve(profileModel(profile)).profile.promptCache),
+  ).toEqual(['anthropic-messages', undefined, undefined, false, true]);
+  const switched = parseProviderCatalog({
+    ...config,
+    providers: { relay: { ...config.providers.relay, base_url: 'https://new-relay.example/v1' } },
+  });
+  expect(switched.profiles.find(({ modelId }) => modelId === 'fixed')?.promptCache).toBeUndefined();
+});
+
 it.each([true, false])('rejects retired previousResponseId capability set to %s', (previousResponseId) => {
   const current = formatProviderCatalog({
     defaultProfile: 'fixture',

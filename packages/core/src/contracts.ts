@@ -1341,7 +1341,7 @@ export interface ProviderProfile {
   readonly protocol: ProviderProtocol;
   readonly baseURL: string;
   readonly connectTimeoutMs?: number;
-  readonly promptCache?: boolean;
+  readonly promptCache?: boolean | 'anthropic-messages';
   readonly apiKeyRef: string;
   readonly headers: Readonly<Record<string, ProviderHeader>>;
   readonly credentialScopeRef: string;

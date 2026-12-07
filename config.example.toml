@@ -30,7 +30,7 @@ base_url = "https://api.example.com/v1"
 protocol = "openai-responses"      # "openai-responses" | "openai-chat" | "anthropic" | "gemini"
 credential_ref = "env:SATURN_PROVIDER_API_KEY"
 models = ["example-model"]
-# prompt_cache = true              # Opt in on compatible Anthropic or OpenAI Chat endpoints
+# prompt_cache = true              # Override automatic cache settings only when required by this endpoint
 
 # Optional: override model capabilities or pricing from the built-in catalog
 # [providers.example.model_overrides."example-model"]

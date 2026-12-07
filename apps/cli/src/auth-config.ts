@@ -281,6 +281,15 @@ export async function saveProviderLogin(input: LoginConfig, env: NodeJS.ProcessE
             ? { default_reasoning_effort: model.defaultReasoningEffort }
             : {}),
           ...previous,
+          ...(model?.promptCacheAuto
+            ? {
+                prompt_cache_auto: {
+                  base_url: model.promptCacheAuto.baseUrl,
+                  protocol: model.promptCacheAuto.protocol,
+                  mode: model.promptCacheAuto.mode,
+                },
+              }
+            : {}),
           ...(pricing
             ? {
                 pricing: {

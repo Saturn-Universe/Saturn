@@ -14,6 +14,7 @@ import type {
   ModelRequest,
   ModelResponse,
   ModelStreamEvent,
+  ProviderProfile,
   ResponsesOutputItem,
 } from '@saturn-universe/core';
 import { decodeToolCalls, digest } from './codec.js';
@@ -25,7 +26,7 @@ import { maxCaptureBytes, observeBody, readBounded } from './wire.js';
 interface Connection {
   protocol: SdkProtocol;
   baseURL: string;
-  promptCache?: boolean;
+  promptCache?: ProviderProfile['promptCache'];
   apiKey: string;
   headers: Record<string, string>;
   secrets: readonly string[];
@@ -141,6 +142,21 @@ export function createSdkSettings(
     (protocol === 'anthropic' && url.origin === 'https://api.anthropic.com') ||
     (protocol === 'openai-chat' && url.origin === 'https://api.openai.com');
   const promptCache = connection.promptCache ?? nativeEndpoint;
+  const prompt = sdkMessages(request, protocol);
+  if (protocol === 'anthropic' && promptCache === 'anthropic-messages') {
+    for (let index = prompt.messages.length - 1; index >= 0; index--) {
+      const message = prompt.messages[index]!;
+      if (message.role !== 'user' && message.role !== 'tool') continue;
+      prompt.messages[index] = {
+        ...message,
+        providerOptions: {
+          ...message.providerOptions,
+          anthropic: { ...message.providerOptions?.anthropic, cacheControl: { type: 'ephemeral' } },
+        },
+      };
+      break;
+    }
+  }
   const modelId = request.model.modelId;
   const headers = new Headers(connection.headers);
   if (invocation.promptCacheOnly) {
@@ -201,7 +217,7 @@ export function createSdkSettings(
           saturn: {
             ...(effort === undefined ? {} : { reasoningEffort: effort }),
             ...(parallel === undefined ? {} : { parallel_tool_calls: parallel }),
-            ...(promptCache ? { prompt_cache_key: request.agentSessionId } : {}),
+            ...(promptCache === true ? { prompt_cache_key: request.agentSessionId } : {}),
           },
         }
       : protocol === 'anthropic'
@@ -209,7 +225,7 @@ export function createSdkSettings(
             anthropic: {
               ...(thinking ? { thinking } : {}),
               ...(parallel === undefined ? {} : { disableParallelToolUse: !parallel }),
-              ...(promptCache ? { cacheControl: { type: 'ephemeral' as const } } : {}),
+              ...(promptCache === true ? { cacheControl: { type: 'ephemeral' as const } } : {}),
             },
           }
         : capabilities.responses.reasoningModel
@@ -218,7 +234,7 @@ export function createSdkSettings(
 
   return {
     model,
-    ...sdkMessages(request, protocol),
+    ...prompt,
     tools: Object.fromEntries(
       request.tools.map((tool) => [
         tool.wireName,

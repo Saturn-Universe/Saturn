@@ -1,5 +1,14 @@
-import { normalizeProviderBaseUrl, providerPresets, type ModelPricing } from '@saturn-universe/protocol';
-import { textOutputFromModalities, type DiscoveredModel } from './provider-discovery.js';
+import {
+  normalizeProviderBaseUrl,
+  providerPresets,
+  type ModelPricing,
+  type ProviderProtocol,
+} from '@saturn-universe/protocol';
+import {
+  discoveredPromptCache,
+  textOutputFromModalities,
+  type DiscoveredModel,
+} from './provider-discovery.js';
 import { saturnUserAgent } from './version.js';
 
 function object(value: unknown): Record<string, unknown> {
@@ -76,30 +85,64 @@ function priceIndex(entries: Record<string, unknown>) {
   };
 }
 
+function openCodeCatalogId(endpoint: string | undefined): string | undefined {
+  if (!endpoint) return undefined;
+  const url = new URL(endpoint);
+  if (url.origin !== 'https://opencode.ai') return undefined;
+  const match = /^\/inference\/(go\/)?(?:openai|anthropic|google)\/v(?:1|1beta)$/.exec(url.pathname);
+  return match ? (match[1] ? 'opencode-go' : 'opencode') : undefined;
+}
+
 // Only the public catalog URL is sent. Endpoint, credentials and model IDs stay local.
 export async function enrichPrices(
   baseUrl: string,
   models: readonly DiscoveredModel[],
   request: typeof fetch = fetch,
   signal?: AbortSignal,
+  protocol?: ProviderProtocol,
 ): Promise<readonly DiscoveredModel[]> {
   if (!models.length) return models;
   const endpoint = normalizeProviderBaseUrl(baseUrl);
   const matchedPreset = providerPresets.find((p) => p.defaultBaseUrl && p.defaultBaseUrl === endpoint);
-  if (matchedPreset?.openCodeModelsUrl) return models;
+  const openCode = openCodeCatalogId(endpoint);
+  if (openCode && !protocol) return models;
   const preset = matchedPreset?.id;
-  try {
-    const timeout = AbortSignal.timeout(4000);
-    const response = await request('https://models.dev/api.json', {
-      headers: { 'User-Agent': saturnUserAgent },
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-      redirect: 'error',
-    });
-    if (!response.ok) {
+  const timeout = AbortSignal.timeout(4000);
+  const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const getCatalog = async (url: string): Promise<Record<string, unknown>> => {
+    try {
+      const response = await request(url, {
+        headers: { 'User-Agent': saturnUserAgent },
+        signal: requestSignal,
+        redirect: 'error',
+      });
+      if (response.ok) return object(await response.json());
       await response.body?.cancel();
-      return models;
+    } catch {
+      // Provider setup can continue without catalog enrichment.
     }
-    const catalog = object(await response.json());
+    return {};
+  };
+  const cacheRoutes =
+    protocol !== undefined &&
+    models.some(
+      ({ protocol: modelProtocol, baseUrl: modelBaseUrl, promptCacheAuto }) =>
+        !promptCacheAuto &&
+        ((modelProtocol ?? protocol) === 'anthropic' ||
+          ((modelProtocol ?? protocol) === 'openai-chat' &&
+            normalizeProviderBaseUrl(modelBaseUrl ?? baseUrl) === 'https://api.openai.com/v1')),
+    );
+  const loadShard = async (id: string | undefined) => {
+    if (!cacheRoutes || !id || !/^[a-z0-9_-]{1,60}$/.test(id)) return {};
+    const shard = await getCatalog(`https://models.dev/experimental/v2.0/providers/${id}.json`);
+    return shard.id === id ? shard : {};
+  };
+  const knownShard = openCode ?? preset;
+  const [catalog, knownMetadata]: [Record<string, unknown>, Record<string, unknown>] = await Promise.all([
+    openCode ? {} : getCatalog('https://models.dev/api.json'),
+    loadShard(knownShard),
+  ]);
+  try {
     const matchingProviders = Object.entries(catalog)
       .filter(([, value]) => {
         const api = object(value).api;
@@ -109,6 +152,17 @@ export async function enrichPrices(
       })
       .map(([id]) => id);
     const provider = preset ?? (matchingProviders.length === 1 ? matchingProviders[0] : undefined);
+    const origins =
+      !knownShard && !provider && endpoint && cacheRoutes
+        ? Object.entries(catalog).flatMap(([id, provider]) => {
+            const api = object(provider).api;
+            const base = typeof api === 'string' ? normalizeProviderBaseUrl(api) : undefined;
+            return base && new URL(base).origin === new URL(endpoint).origin ? [id] : [];
+          })
+        : [];
+    const cacheProvider = provider ?? (origins.length === 1 ? origins[0] : undefined);
+    const metadata = knownShard ? knownMetadata : await loadShard(cacheProvider);
+    if (!Object.keys(catalog).length && !Object.keys(metadata).length) return models;
     const indexes = new Map<string, ReturnType<typeof priceIndex>>();
     const providers = Object.entries(catalog).filter(([source]) => /^[a-z0-9_-]{1,60}$/i.test(source));
     const unqualifiedReference = (modelId: string) => {
@@ -122,7 +176,20 @@ export async function enrichPrices(
       const publisher = matches.filter(({ source }) => modelId.startsWith(source + '-'));
       return publisher.length === 1 ? publisher[0] : undefined;
     };
-    return models.map((model) => {
+    const supportedModels = object(metadata.models);
+    return models.map((candidate) => {
+      const automatic =
+        candidate.promptCacheAuto ??
+        (Object.hasOwn(supportedModels, candidate.id)
+          ? discoveredPromptCache(
+              candidate.id,
+              candidate.baseUrl ?? baseUrl,
+              candidate.protocol ?? protocol,
+              object(supportedModels[candidate.id]),
+            )
+          : undefined);
+      const model = automatic ? { ...candidate, promptCacheAuto: automatic } : candidate;
+      if (openCode) return model;
       const slash = model.id.indexOf('/');
       const source = provider ?? (slash > 0 ? model.id.slice(0, slash) : undefined);
       if (!source) {

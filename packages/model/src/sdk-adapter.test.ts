@@ -206,7 +206,7 @@ async function fixture(
   requestedEffort = 'low',
   transport?: typeof fetch,
   modelId: string = modelIds[protocol],
-  promptCache?: boolean,
+  promptCache?: ProviderProfile['promptCache'],
 ) {
   const model = { providerId: 'fixture', modelId, profileRef: 'fixture@1' };
   const registry = new ProviderRegistry();
@@ -343,6 +343,27 @@ it.each(['openai-chat', 'anthropic'] as const)(
       });
   },
 );
+
+it('marks the final Anthropic message block for a discovered compatible endpoint', async () => {
+  await using server = await mockServer((_request, response) => {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(responses.anthropic.text));
+  });
+  const { gateway, makeRequest, options } = await fixture(
+    'anthropic',
+    server.baseURL,
+    ['low'],
+    'low',
+    undefined,
+    modelIds.anthropic,
+    'anthropic-messages',
+  );
+  await gateway.generate(makeRequest(), options);
+  expect(server.requests[0]?.body).not.toHaveProperty('cache_control');
+  expect(server.requests[0]?.body).toHaveProperty('messages.0.content.0.cache_control', {
+    type: 'ephemeral',
+  });
+});
 
 it.each(['inference/go/openai', 'zen/go'])('keeps the OpenCode Go session stable on %s', async (route) => {
   const sent: Headers[] = [];
