@@ -1,8 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -18,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runProviderCommand, testModel, testModelVision } from './provider.js';
 import { probeProviderEndpoint } from './provider-discovery.js';
 import { syncUserConfigDefaults } from './user-config.js';
+import { listenLoopbackFixture } from '../test-fixtures/loopback-port.js';
 
 vi.mock('@clack/prompts', { spy: true });
 
@@ -828,9 +827,8 @@ output_per_million = 1.25
         if (head.length) socket.unshift(head);
         server.emit('connection', socket);
       });
-      server.listen(0, '127.0.0.1');
-      await once(server, 'listening');
-      const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      const { port } = await listenLoopbackFixture(server);
+      const endpoint = `http://127.0.0.1:${port}`;
       const entry = fileURLToPath(new URL('../dist/index.js', import.meta.url));
       const childEnv = Object.fromEntries(
         Object.entries(process.env).filter(

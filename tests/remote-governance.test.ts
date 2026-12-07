@@ -12,7 +12,7 @@ import { listenGateway } from '../apps/cli/src/gateway.js';
 import { sendHostCommand } from '../apps/cli/src/host-command.js';
 import { RemoteHostTransport } from '../apps/cli/src/remote-http.js';
 import { formatProviderCatalog, parseProviderCatalog } from '../apps/runtime-host/src/provider-catalog.js';
-import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
+import { fixtureProcessEnvironment, withLoopbackFixturePort } from './fixtures/fixture-server.js';
 import {
   callItem,
   modelFixture,
@@ -79,22 +79,24 @@ it('serializes Lead approvals, retries the winning receipt, and restores credent
   let drop: string | undefined;
   let dropped: unknown;
   const gateway = () =>
-    listenGateway({
-      credentials,
-      host: {
-        async exchange(request, timeout, signal) {
-          const reply = await ipc.exchange(request, timeout, signal);
-          if (request.commandId === drop && request.command.type === 'tool.approval.resolve') {
-            drop = undefined;
-            dropped = JSON.parse(reply).result;
-            throw new CliError('HOST_DISCONNECTED');
-          }
-          return reply;
+    withLoopbackFixturePort((port) =>
+      listenGateway({
+        credentials,
+        host: {
+          async exchange(request, timeout, signal) {
+            const reply = await ipc.exchange(request, timeout, signal);
+            if (request.commandId === drop && request.command.type === 'tool.approval.resolve') {
+              drop = undefined;
+              dropped = JSON.parse(reply).result;
+              throw new CliError('HOST_DISCONNECTED');
+            }
+            return reply;
+          },
         },
-      },
-      port: 0,
-      workspaceName: 'Governance',
-    });
+        port,
+        workspaceName: 'Governance',
+      }),
+    );
   let server = await gateway();
   const origin = () => 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
   const closeGateway = async () => {

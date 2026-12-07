@@ -11,7 +11,7 @@ import { gatewayHostTransport } from '../apps/cli/src/gateway-host.js';
 import { sendHostCommand } from '../apps/cli/src/host-command.js';
 import { RemoteHostTransport } from '../apps/cli/src/remote-http.js';
 import { formatProviderCatalog, parseProviderCatalog } from '../apps/runtime-host/src/provider-catalog.js';
-import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
+import { fixtureProcessEnvironment, withLoopbackFixturePort } from './fixtures/fixture-server.js';
 import { callItem, modelFixture, nativeResponse, textItem } from './fixtures/responses-fixtures.js';
 
 const { startHost, hostCommand, facts } = await import(
@@ -120,12 +120,14 @@ it('applies authenticated board actions in the granted Run and records their act
     children,
     ['--mode', 'board@1'],
   );
-  const server = await listenGateway({
-    port: 0,
-    credentials,
-    host: gatewayHostTransport(root),
-    workspaceName: 'Board',
-  });
+  const server = await withLoopbackFixturePort((port) =>
+    listenGateway({
+      port,
+      credentials,
+      host: gatewayHostTransport(root),
+      workspaceName: 'Board',
+    }),
+  );
   const origin = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
   const connect = (name: string, role: 'lead' | 'collaborator' | 'observer') => {
     const user = credentials.exchange(credentials.invite(name, role, 60_000));
