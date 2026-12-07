@@ -237,7 +237,7 @@ setTimeout(() => clearInterval(waiting), 3000).unref();`,
     }
   });
 
-  it('replaces an owned Host when a progress timeout is followed by an unresponsive status probe', async () => {
+  it('reconnects after a status timeout without stopping the previous Host', async () => {
     const request = vi.mocked(client.request);
     const stop = vi.fn(async () => {});
     request
@@ -253,7 +253,11 @@ setTimeout(() => clearInterval(waiting), 3000).unref();`,
           new AbortController().signal,
         ),
       ).resolves.toMatchObject({ status: { epoch: 2 } });
-      expect(stop).toHaveBeenCalledOnce();
+      expect(stop).not.toHaveBeenCalled();
+      expect(request.mock.calls.map(([, command]) => command)).toEqual([
+        { type: 'host.status' },
+        { type: 'host.status' },
+      ]);
     } finally {
       request.mockReset();
     }
@@ -297,7 +301,7 @@ setTimeout(() => clearInterval(waiting), 3000).unref();`,
         restartHost(process.cwd(), { owned: false, status: hostStatusFixture({ epoch: 1 }) }, {}),
       ).resolves.toMatchObject({ owned: false, status: { epoch: 2 } });
       expect(request.mock.calls.slice(-2).map(([, command]) => command)).toEqual([
-        { type: 'host.shutdown', expectedEpoch: 1 },
+        { type: 'host.shutdown', expectedEpoch: 1, ifIdle: true },
         { type: 'host.status' },
       ]);
     } finally {
@@ -305,13 +309,12 @@ setTimeout(() => clearInterval(waiting), 3000).unref();`,
     }
   });
 
-  it('cancels recovery while awaiting the owned Host child exit', async () => {
+  it('cancels explicit shutdown observation while awaiting the owned Host child exit', async () => {
     const controller = new AbortController();
     const stop = vi.fn(() => new Promise<void>(() => {}));
-    const restarting = restartHost(
+    const restarting = stopHost(
       process.cwd(),
       { owned: true, status: hostStatusFixture({}), stop },
-      {},
       controller.signal,
     );
     controller.abort(new Error('Observation ended'));

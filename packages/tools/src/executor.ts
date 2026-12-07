@@ -1,5 +1,6 @@
 import {
   agentExecutionRole,
+  canRunAlongsideBlockedTool,
   canonicalJson,
   earlierDeadline,
   isLimited,
@@ -19,6 +20,7 @@ import type {
   AgentSessionId,
   ArtifactReader,
   BudgetUsage,
+  ContentPart,
   LoggerPort,
   ToolExecutor,
   ToolBatchInput,
@@ -58,7 +60,12 @@ import type { Registry } from './registry.js';
 import { dataReviewToolName } from './data-review.js';
 import { askOperatorToolName, readOperatorPrompt } from './operator.js';
 import { isTeamMemberControlTool, spawnTeamToolName, teamNotifyParentToolName } from './team.js';
-import { normalizedWritePath, outsideWorkspacePrefix, processTimeoutMs } from './workspace.js';
+import {
+  managedShellVersion,
+  normalizedWritePath,
+  outsideWorkspacePrefix,
+  processTimeoutMs,
+} from './workspace.js';
 
 export const maxPluginTimeoutMs = 7_200_000;
 
@@ -147,28 +154,14 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
     let calls = (await d.reader.pending(input.turnId))
       .filter((call) => call.call.assistantMessageId === input.assistantMessageId)
       .sort((a, b) => a.call.callIndex - b.call.callIndex);
-    if (!input.signal.aborted && (await d.state.run(input.runId)).status !== 'cancelling') {
-      for (const call of calls) {
-        if (
-          call.definition &&
-          call.approval?.status !== 'denied' &&
-          (env.config.pluginBindings ||
-            env.config.toolSnapshot ||
-            call.approval ||
-            call.status === 'running' ||
-            call.status === 'outcome_unknown')
-        )
-          await d.registry.resolveFrozen(call.definition);
-      }
-    }
     for (const call of calls.filter((call) => call.status === 'running'))
       await unknown(d, env, call, 'Host lost an in-flight tool attempt');
-    calls = await reload(d, input, calls);
-    if (!stopReason) await reconcileUnknown(input, env, calls);
     calls = await reload(d, input, calls);
     const run = await d.state.run(input.runId);
     const stopped = input.signal.aborted || run.status === 'cancelling' ? 'cancelled' : stopReason;
     if (stopped) {
+      await reconcileUnknown(input, env, calls, stopReason);
+      calls = await reload(d, input, calls);
       for (const call of calls.filter(
         (call) => call.status !== 'outcome_unknown' && call.status !== 'settled',
       )) {
@@ -244,12 +237,12 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
           : undefined;
     const dynamicTeam = env.config.team ? undefined : await d.state.team?.(input.runId);
     const hasTeam = Boolean(env.config.team || dynamicTeam);
-    if (calls.some((call) => call.status === 'outcome_unknown'))
-      return pause(d, env, input, hasTeam, 'tool_outcome_unknown', calls);
+    const unresolved = calls.filter((call) => call.status === 'outcome_unknown');
     const validated = new Map<ToolCallId, import('@saturn-universe/core').JsonValue>();
     const approvals: EventIntent[] = [];
+    const unavailable = new Map<ToolCallId, RuntimeError>();
     for (const call of calls) {
-      if (call.status === 'settled') continue;
+      if (call.status === 'settled' || call.status === 'outcome_unknown') continue;
       if (call.approval?.status === 'pending') {
         if (Date.parse(d.clock.now()) >= Date.parse(call.approval.request.expiresAt))
           await resolveApproval(
@@ -290,22 +283,17 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
         );
         continue;
       }
+      if (unresolved.some((blocked) => !canRunAlongsideBlockedTool(current, blocked))) continue;
       const binding = current.definition
         ? await d.registry.resolveFrozen(current.definition).catch((error: unknown) => {
-            if (
-              error instanceof RuntimeError &&
-              error.code === 'PLUGIN_VERSION_UNAVAILABLE' &&
-              !env.config.pluginBindings &&
-              !env.config.toolSnapshot &&
-              !current.approval &&
-              !current.attempts.length
-            )
-              return undefined;
-            throw error;
+            if (!(error instanceof RuntimeError) || error.code !== 'PLUGIN_VERSION_UNAVAILABLE') throw error;
+            if (current.approval || current.attempts.length) unavailable.set(current.call.id, error);
+            return undefined;
           })
         : undefined;
       if (!binding || !current.definition) {
-        await reject(d, env, current, 'TOOL_UNAVAILABLE', 'Frozen tool version unavailable');
+        if (!unavailable.has(current.call.id))
+          await reject(d, env, current, 'TOOL_UNAVAILABLE', 'Frozen tool version unavailable');
         continue;
       }
       if (
@@ -342,8 +330,8 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
           );
         } catch (error) {
           if (input.signal.aborted) return executeBatch(input, stopReason);
-          if (!(error instanceof RuntimeError)) throw error;
-          await reject(d, env, current, error.code, error.message, true);
+          const failure = preflightError(d, current, error);
+          await reject(d, env, current, failure.code, failure.message, preflightDenied(failure.code));
           continue;
         }
         const request: ToolPermissionPolicyRequest = {
@@ -354,7 +342,15 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
           policyVersion: env.config.policyVersion,
           runId: env.route.runId,
         };
-        let permission = await d.policy.evaluate(request);
+        let permission: Awaited<ReturnType<ToolPermissionPolicy['evaluate']>>;
+        try {
+          permission = await d.policy.evaluate(request);
+        } catch (error) {
+          if (input.signal.aborted) return executeBatch(input, stopReason);
+          const failure = preflightError(d, current, error);
+          await reject(d, env, current, failure.code, failure.message);
+          continue;
+        }
         if (
           env.membership?.searchBranchId &&
           resources.some((value) => value.startsWith(outsideWorkspacePrefix))
@@ -447,9 +443,17 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
       }
     }
     calls = await reload(d, input, calls);
-    const pending = calls.filter((call) => call.status !== 'settled');
+    const pending = calls.filter((call) => call.status !== 'settled' && call.status !== 'outcome_unknown');
     const state = await d.state.run(input.runId);
-    const hasPendingApproval = calls.some((call) => call.approval?.status === 'pending');
+    const newApprovalIds = new Set(
+      approvals.flatMap((event) =>
+        event.type === 'tool.approval.requested' ? [event.payload.request.toolCallId] : [],
+      ),
+    );
+    const waiting = pending.filter(
+      (call) => call.approval?.status === 'pending' || newApprovalIds.has(call.call.id),
+    );
+    const hasPendingApproval = pending.some((call) => call.approval?.status === 'pending');
     const newCalls = pending.filter((call) => !call.attempts.length).length;
     const limits = env.config.limits;
     const budgets: BudgetUsage[] = [
@@ -495,7 +499,7 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
     const exhaustedBudget = budgets.find(({ used, max, required }) =>
       required === undefined ? used >= max : required > max,
     );
-    if (!hasPendingApproval && exhaustedBudget) {
+    if (!unresolved.length && !hasPendingApproval && !unavailable.size && exhaustedBudget) {
       for (const call of pending) await exhausted(d, env, call);
       return {
         status: 'interrupted',
@@ -504,18 +508,24 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
         callIds: calls.map((call) => call.call.id),
       };
     }
-    if (approvals.length || hasPendingApproval) {
-      const paused = await pause(d, env, input, hasTeam, 'approval', calls, approvals);
-      for (const event of approvals) {
-        if (event.type === 'tool.approval.requested' && event.payload.request.operator)
-          d.onOperatorRequest?.(input.runId, event.payload.request);
-      }
-      return paused;
+    if (state.status === 'paused') {
+      await reconcileUnknown(input, env, calls);
+      calls = await reload(d, input, calls);
+      return {
+        status: 'paused',
+        reason: state.pauseReason!,
+        callIds: calls.filter((call) => call.status !== 'settled').map((call) => call.call.id),
+      };
     }
-    if (state.status === 'paused')
-      return { status: 'paused', reason: state.pauseReason!, callIds: pending.map((call) => call.call.id) };
+    const blockers = [...unresolved, ...waiting, ...pending.filter((call) => unavailable.has(call.call.id))];
+    const runnable = exhaustedBudget
+      ? []
+      : pending.filter(
+          (call) =>
+            validated.has(call.call.id) &&
+            blockers.every((blocked) => canRunAlongsideBlockedTool(call, blocked)),
+        );
     let cursor = 0;
-    let blocked = false;
     const scope =
       (await d.toolPermitScope?.(env)) ??
       (d.isAgentIsolated?.(input.runId, input.agentSessionId)
@@ -526,10 +536,10 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
       ...(scope?.workspaceWriteDirectory ? { workspaceWriteDirectory: scope.workspaceWriteDirectory } : {}),
     };
     const workers = Array.from(
-      { length: Math.min(env.config.limits.maxParallelTools, pending.length) },
+      { length: Math.min(env.config.limits.maxParallelTools, runnable.length) },
       async () => {
-        while (cursor < pending.length && !blocked) {
-          const call = pending[cursor++]!;
+        while (cursor < runnable.length) {
+          const call = runnable[cursor++]!;
           const definition = call.definition!;
           const builtin = definition.source.kind === 'builtin';
           const outOfBand =
@@ -563,29 +573,38 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
           } finally {
             release?.();
           }
-          if ((await d.reader.read(call.call.id)).status === 'outcome_unknown') blocked = true;
         }
       },
     );
-    if (hasTeam) {
-      for (const result of await Promise.allSettled(workers))
-        if (result.status === 'rejected') throw result.reason;
-    } else await Promise.all(workers);
+    for (const result of await Promise.allSettled(workers))
+      if (result.status === 'rejected') throw result.reason;
     calls = await reload(d, input, calls);
-    if (input.signal.aborted || (await d.state.run(input.runId)).status === 'cancelling')
+    if (input.signal.aborted || (await d.state.run(input.runId)).status === 'cancelling') {
+      await reconcileUnknown(input, env, calls);
+      calls = await reload(d, input, calls);
       return {
         status: 'cancelled',
         unresolvedCallIds: calls
           .filter((call) => call.status === 'outcome_unknown')
           .map((call) => call.call.id),
       };
+    }
     if (calls.some((call) => call.status === 'outcome_unknown')) {
       await reconcileUnknown(input, env, calls);
       calls = await reload(d, input, calls);
-      if (calls.some((call) => call.status === 'outcome_unknown'))
-        return pause(d, env, input, hasTeam, 'tool_outcome_unknown', calls);
-      return executeBatch(input);
     }
+    const awaitingEvidence = calls.some((call) => call.status === 'outcome_unknown');
+    if (awaitingEvidence || approvals.length || calls.some((call) => call.approval?.status === 'pending')) {
+      const reason = awaitingEvidence ? 'tool_outcome_unknown' : 'approval';
+      const paused = await pause(d, env, input, hasTeam, reason, calls, approvals);
+      for (const event of approvals) {
+        if (event.type === 'tool.approval.requested' && event.payload.request.operator)
+          d.onOperatorRequest?.(input.runId, event.payload.request);
+      }
+      return paused;
+    }
+    if (unavailable.size) throw unavailable.values().next().value!;
+    if (calls.some((call) => call.status !== 'settled')) return executeBatch(input);
     if (deadlineAt && Date.parse(d.clock.now()) >= Date.parse(deadlineAt))
       return { status: 'interrupted', reason: 'timeout', callIds: calls.map((call) => call.call.id) };
     return { status: 'settled', callIds: calls.map((call) => call.call.id) };
@@ -594,20 +613,48 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
     input: ToolBatchInput,
     env: ExecutionEnvironment,
     calls: readonly ToolExecution[],
+    stopReason?: 'timeout' | 'limit',
   ): Promise<void> {
     for (const call of calls.filter((call) => call.status === 'outcome_unknown')) {
-      if (input.signal.aborted || (await d.state.run(input.runId)).status === 'cancelling') return;
+      const cancelled = input.signal.aborted || (await d.state.run(input.runId)).status === 'cancelling';
+      const readOnly = call.definition?.effects === 'read';
+      if (!readOnly && (cancelled || stopReason)) continue;
       try {
         if (!call.definition) continue;
-        const binding = await d.registry.resolveFrozen(call.definition);
         let decision: ReconciliationDecision | undefined;
-        if (call.definition?.effects === 'read')
-          decision = { kind: 'not_applied', evidenceRef: 'read-only:no-write-side-effect' };
-        else if (call.definition?.supportsReconcile && binding.handler.reconcile)
-          decision = await abortable(
-            binding.handler.reconcile(call.executionKey, context(d, env, call, input.signal)),
-            input.signal,
-          );
+        if (readOnly) {
+          const evidenceRef = 'read-only:no-write-side-effect';
+          if (cancelled || stopReason || call.attempts.length >= env.config.retry.toolMaxAttemptsPerCall) {
+            decision = {
+              kind: 'completed',
+              evidenceRef,
+              result: {
+                toolCallId: call.call.id,
+                effect: 'none',
+                outcome: {
+                  status: cancelled ? 'cancelled' : 'error',
+                  error: {
+                    code: cancelled ? 'CANCELLED' : 'TOOL_READ_RESULT_UNAVAILABLE',
+                    message: cancelled
+                      ? 'Run cancelled before the read result was available'
+                      : 'Read result could not be recovered within the Run retry or execution budget',
+                    retryable: false,
+                  },
+                },
+              },
+            };
+          } else decision = { kind: 'not_applied', evidenceRef };
+        } else if (call.definition.supportsReconcile) {
+          const { handler } = await d.registry.resolveFrozen(call.definition);
+          if (handler.reconcile && call.call.arguments.kind === 'json') {
+            const timeout = Math.min(call.definition.timeoutMs, env.config.limits.toolTimeoutMs);
+            const signal = AbortSignal.any([input.signal, AbortSignal.timeout(timeout)]);
+            decision = await abortable(
+              handler.reconcile(call.executionKey, context(d, env, call, signal), call.call.arguments.value),
+              signal,
+            );
+          }
+        }
         if (decision)
           await reconcile(
             call.call.id,
@@ -616,7 +663,6 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
           );
       } catch (error) {
         if (input.signal.aborted) return;
-        if (error instanceof RuntimeError && error.code === 'PLUGIN_VERSION_UNAVAILABLE') throw error;
         reportDiagnostic(d.logger, error, d.id(), 'TOOL_RECONCILIATION_FAILED', {
           toolCallId: call.call.id,
           runId: call.runId,
@@ -878,7 +924,12 @@ async function invoke(
   const { handler } = await d.registry.resolveFrozen(call.definition!);
   while (true) {
     const run = await d.state.run(input.runId);
-    if ((await d.state.pendingTools(input.turnId)).some((item) => item.status === 'outcome_unknown')) return;
+    if (
+      (await d.state.pendingTools(input.turnId)).some(
+        (item) => item.status === 'outcome_unknown' && !canRunAlongsideBlockedTool(call, item),
+      )
+    )
+      return;
     if (input.signal.aborted || run.status === 'cancelling') {
       await settle(
         d,
@@ -928,8 +979,9 @@ async function invoke(
           throw new RuntimeError('APPROVAL_SCOPE_CHANGED', 'Approved tool resources have changed');
       } catch (error) {
         if (input.signal.aborted) continue;
-        if (!(error instanceof RuntimeError)) throw error;
-        if (!call.attempts.length) await reject(d, env, call, error.code, error.message);
+        const failure = preflightError(d, call, error);
+        if (!call.attempts.length)
+          await reject(d, env, call, failure.code, failure.message, preflightDenied(failure.code));
         else
           await settle(
             d,
@@ -937,9 +989,9 @@ async function invoke(
             call,
             {
               status: 'error',
-              error: { code: error.code, message: error.message, retryable: false },
+              error: failure,
             },
-            'none',
+            call.lastFailure?.effect ?? 'none',
           );
         return;
       }
@@ -998,6 +1050,32 @@ async function resolveResources(
       throw new RuntimeError('TOOL_PREFLIGHT_TIMEOUT', 'Resolving tool resources timed out');
     throw error;
   }
+}
+
+function preflightError(d: ExecutorDependencies, call: ToolExecution, error: unknown) {
+  if (error instanceof RuntimeError) return { code: error.code, message: error.message, retryable: false };
+  const diagnosticId = d.id();
+  reportDiagnostic(d.logger, error, diagnosticId, 'TOOL_PREFLIGHT_FAILED', {
+    runId: call.runId,
+    turnId: call.turnId,
+    toolCallId: call.call.id,
+  });
+  return {
+    code: 'TOOL_PREFLIGHT_FAILED',
+    message: `Could not resolve tool resources (${diagnosticId})`,
+    retryable: false,
+  };
+}
+
+function preflightDenied(code: string): boolean {
+  return [
+    'APPROVAL_SCOPE_CHANGED',
+    'PERMISSION_DENIED',
+    'READONLY_COMMAND_DENIED',
+    'SANDBOX_READONLY',
+    'SANDBOX_SYMLINK_ESCAPE',
+    'WORKSPACE_PATH_INVALID',
+  ].includes(code);
 }
 
 async function waitForRetry(
@@ -1081,13 +1159,11 @@ async function startToolAttempt(
       );
       return;
     }
-    if (
-      current.status === 'paused' ||
-      (hasTeam
-        ? (await d.state.pendingTools(input.turnId)).some((item) => item.status === 'outcome_unknown')
-        : current.unresolvedCallIds.length)
-    )
-      return;
+    if (current.status === 'paused') return;
+    const unresolved = hasTeam
+      ? (await d.state.pendingTools(input.turnId)).filter((item) => item.status === 'outcome_unknown')
+      : await Promise.all(current.unresolvedCallIds.map((id) => d.reader.read(id)));
+    if (unresolved.some((item) => !canRunAlongsideBlockedTool(call, item))) return;
     if (
       (!call.attempts.length &&
         isLimited(env.config.limits.maxToolCalls) &&
@@ -1148,12 +1224,14 @@ async function invokeObservation(
   const { toolTimeoutMs, shellTimeoutMs } = env.config.limits;
   let invocationLimit = toolTimeoutMs;
   if (definition.name === 'shell' && definition.source.kind === 'builtin') {
-    const requested =
-      value && typeof value === 'object' && 'timeout_ms' in value ? value.timeout_ms : undefined;
-    // Shorter timeouts still apply to the child process after it acquires the workspace write queue.
-    const shellLimit =
-      typeof requested === 'number' ? Math.max(requested, processTimeoutMs) : processTimeoutMs;
-    invocationLimit = Math.min(shellLimit, shellTimeoutMs ?? toolTimeoutMs);
+    invocationLimit = shellTimeoutMs ?? toolTimeoutMs;
+    if (definition.version !== managedShellVersion) {
+      const requested =
+        value && typeof value === 'object' && 'timeout_ms' in value ? value.timeout_ms : undefined;
+      const shellLimit =
+        typeof requested === 'number' ? Math.max(requested, processTimeoutMs) : processTimeoutMs;
+      invocationLimit = Math.min(shellLimit, invocationLimit);
+    }
   } else if (definition.source.kind === 'plugin') {
     invocationLimit = maxPluginTimeoutMs;
   }
@@ -1169,41 +1247,22 @@ async function invokeObservation(
     observation = await abortable(
       handler.invoke(value, {
         ...context(d, env, call, signal),
+        invocationTimeoutSignal: timeoutController.signal,
         ...toolState,
         ...(resources ? { resources } : {}),
       }),
       signal,
       call.definition!.abortGraceMs,
     );
-    const validation = observationSchema.safeParse(observation);
-    if (!validation.success) {
-      const missingArtifact = validation.error.issues.every(
-        (issue) =>
-          issue.code === 'custom' &&
-          issue.path[0] === 'outcome' &&
-          issue.path[1] === 'content' &&
-          issue.path.at(-1) === 'artifact',
-      );
-      if (missingArtifact && observation.effect !== 'unknown')
-        return {
-          effect: observation.effect,
-          outcome: {
-            status: 'error',
-            error: {
-              code: 'ARTIFACT_REF_INVALID',
-              message: 'Tool content requires an artifact reference',
-              retryable: false,
-            },
-          },
-        };
-      await unknown(d, env, call, 'Adapter returned an invalid observation');
-      return;
-    }
-    if (observation.effect === 'unknown') {
-      await unknown(d, env, call, 'Adapter reported an unknown outcome');
-      return;
-    }
   } catch (error) {
+    if (definition.effects === 'read' && input.signal.aborted)
+      return {
+        effect: 'none',
+        outcome: {
+          status: 'cancelled',
+          error: { code: 'CANCELLED', message: 'Read invocation cancelled', retryable: false },
+        },
+      };
     const diagnosticId = d.id();
     reportDiagnostic(d.logger, error, diagnosticId, 'TOOL_INVOCATION_FAILED', {
       runId: call.runId,
@@ -1215,6 +1274,46 @@ async function invokeObservation(
     return;
   } finally {
     clearTimeout(timer);
+  }
+  const validation = observationSchema.safeParse(observation);
+  if (!validation.success) {
+    const missingArtifact = validation.error.issues.every(
+      (issue) =>
+        issue.code === 'custom' &&
+        issue.path[0] === 'outcome' &&
+        issue.path[1] === 'content' &&
+        issue.path.at(-1) === 'artifact',
+    );
+    if (missingArtifact && observation.effect !== 'unknown')
+      return {
+        effect: observation.effect,
+        outcome: {
+          status: 'error',
+          error: {
+            code: 'ARTIFACT_REF_INVALID',
+            message: 'Tool content requires an artifact reference',
+            retryable: false,
+          },
+        },
+      };
+    await unknown(d, env, call, 'Adapter returned an invalid observation');
+    return;
+  }
+  if (observation.effect === 'unknown') {
+    if (observation.outcome.status === 'success') {
+      const content: ContentPart[] = [];
+      for (const part of observation.outcome.content) {
+        try {
+          await verifyArtifacts(d, [part]);
+          content.push(part);
+        } catch {
+          // A bad artifact must not discard the rest of the observation.
+        }
+      }
+      observation = { ...observation, outcome: { ...observation.outcome, content } };
+    }
+    await unknown(d, env, call, 'Adapter reported an unknown outcome', observation);
+    return;
   }
   return observation;
 }
@@ -1349,6 +1448,7 @@ async function unknown(
   env: ExecutionEnvironment,
   call: ToolExecution,
   reason: string,
+  observation?: ToolObservation,
 ): Promise<void> {
   const attempt = call.attempts.at(-1)!;
   await d.journal.append(`recover:${attempt.id}:unknown`, [
@@ -1356,6 +1456,7 @@ async function unknown(
       toolCallId: call.call.id,
       attemptId: attempt.id,
       reason,
+      ...(observation ? { observation } : {}),
     }),
     d.journal.event('step.interrupted', env.route, { stepId: attempt.stepId, reason }),
   ]);
@@ -1503,9 +1604,8 @@ async function abortable<T>(work: Promise<T>, signal: AbortSignal, abortGraceMs 
     clearTimeout(timer);
   }
 }
-async function verifyArtifacts(d: ExecutorDependencies, result: ToolResult): Promise<void> {
-  if (result.outcome.status !== 'success' || result.outcome.content.length === 0) return;
-  for (const part of result.outcome.content)
+async function verifyArtifacts(d: ExecutorDependencies, content: readonly ContentPart[]): Promise<void> {
+  for (const part of content)
     if (part.type !== 'text') {
       if (!d.artifactReader)
         throw new RuntimeError('UNSUPPORTED_ARTIFACT', 'tool artifact reader is unavailable');
@@ -1527,5 +1627,5 @@ async function verifySuccessfulResult(
   const schema = call.definition?.outputSchema;
   if (schema && !z.fromJSONSchema(schema).safeParse(result.outcome.data ?? null).success)
     throw new RuntimeError('INVALID_TOOL_OUTPUT', 'Tool output schema rejected');
-  await verifyArtifacts(d, result);
+  await verifyArtifacts(d, result.outcome.content);
 }

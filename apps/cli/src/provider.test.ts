@@ -1,8 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -18,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runProviderCommand, testModel, testModelVision } from './provider.js';
 import { probeProviderEndpoint } from './provider-discovery.js';
 import { syncUserConfigDefaults } from './user-config.js';
+import { listenLoopbackFixture } from '../test-fixtures/loopback-port.js';
 
 vi.mock('@clack/prompts', { spy: true });
 
@@ -272,7 +271,7 @@ describe('saturn provider', () => {
   it('saves only the chosen model using a hidden key', async () => {
     const question = vi
       .fn()
-      .mockResolvedValueOnce('6')
+      .mockResolvedValueOnce('8')
       .mockResolvedValueOnce('')
       .mockResolvedValueOnce('https://relay.example/v1')
       .mockResolvedValueOnce('')
@@ -314,14 +313,16 @@ describe('saturn provider', () => {
       ['API Key: ', true],
       [expect.stringContaining('搜索')],
     ]);
-    expect(writeLine.mock.calls.slice(0, 8).flat()).toEqual([
+    expect(writeLine.mock.calls.slice(0, 10).flat()).toEqual([
       'Provider',
       '  1. OpenAI',
-      '  2. DeepSeek',
-      '  3. OpenRouter',
-      '  4. OpenCode Go Subscription',
-      '  5. OpenCode Zen',
-      '  6. Custom',
+      '  2. Anthropic',
+      '  3. Google Gemini',
+      '  4. DeepSeek',
+      '  5. OpenRouter',
+      '  6. OpenCode Go Subscription',
+      '  7. OpenCode Zen',
+      '  8. Custom',
       'Protocol',
     ]);
     expect(probe).toHaveBeenCalledWith('https://relay.example/v1', secret, {
@@ -826,9 +827,8 @@ output_per_million = 1.25
         if (head.length) socket.unshift(head);
         server.emit('connection', socket);
       });
-      server.listen(0, '127.0.0.1');
-      await once(server, 'listening');
-      const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      const { port } = await listenLoopbackFixture(server);
+      const endpoint = `http://127.0.0.1:${port}`;
       const entry = fileURLToPath(new URL('../dist/index.js', import.meta.url));
       const childEnv = Object.fromEntries(
         Object.entries(process.env).filter(
@@ -953,6 +953,8 @@ describe('provider add TTY wizard', () => {
       message: 'Select provider',
       options: [
         { label: 'OpenAI' },
+        { label: 'Anthropic' },
+        { label: 'Google Gemini' },
         { label: 'DeepSeek' },
         { label: 'OpenRouter' },
         { label: 'OpenCode Go Subscription' },

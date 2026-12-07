@@ -165,10 +165,13 @@ function newer(
   return Boolean(cache?.latestVersion && valid(installed) && gt(cache.latestVersion, installed));
 }
 
-export function cachedUpdateNotice(env: NodeJS.ProcessEnv = process.env): string | undefined {
+export function cachedUpdateNotice(
+  env: NodeJS.ProcessEnv = process.env,
+  installed = SATURN_CLI_VERSION,
+): string | undefined {
   if (!enabled(env)) return undefined;
-  const cached = readCache(env, channel(SATURN_CLI_VERSION));
-  return newer(cached, SATURN_CLI_VERSION) ? cached.latestVersion : undefined;
+  const cached = readCache(env, channel(installed));
+  return newer(cached, installed) ? cached.latestVersion : undefined;
 }
 
 export function watchUpdateNotice(onChange: (version: string | undefined) => void): () => void {

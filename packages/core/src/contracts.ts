@@ -987,11 +987,7 @@ export interface EventDataMap {
     readonly approvalId?: ApprovalId;
     readonly reason: string;
   };
-  'tool.call.outcome_unknown': {
-    readonly toolCallId: ToolCallId;
-    readonly attemptId: AttemptId;
-    readonly reason: string;
-  };
+  'tool.call.outcome_unknown': ToolOutcomeUnknown & { readonly toolCallId: ToolCallId };
   'tool.call.reconciled': {
     readonly toolCallId: ToolCallId;
     readonly attemptId: AttemptId;
@@ -1690,6 +1686,8 @@ export interface ToolContext {
   /** In-memory revisions from successful file tools, scoped to this Run and agent session. */
   readonly fileSnapshots?: Map<string, string>;
   readonly signal: AbortSignal;
+  /** Source of the invocation deadline within signal, distinct from Run cancellation. */
+  readonly invocationTimeoutSignal?: AbortSignal;
   readonly logger: LoggerPort;
 }
 export interface LoggerPort {
@@ -1703,12 +1701,21 @@ export interface ToolHandler {
     target?: { readonly runId: RunId; readonly agentSessionId: AgentSessionId },
   ): Promise<readonly string[]>;
   invoke(input: JsonValue, context: ToolContext): Promise<ToolObservation>;
-  reconcile?(executionKey: string, context: ToolContext): Promise<ReconciliationDecision>;
+  reconcile?(
+    executionKey: string,
+    context: ToolContext,
+    input: JsonValue,
+  ): Promise<ReconciliationDecision | undefined>;
 }
 export interface ToolObservation {
   readonly outcome: ToolOutcome;
   readonly effect: 'none' | 'applied' | 'unknown';
   readonly evidenceRef?: string;
+}
+export interface ToolOutcomeUnknown {
+  readonly attemptId: AttemptId;
+  readonly reason: string;
+  readonly observation?: ToolObservation;
 }
 export interface ToolSnapshot {
   readonly version: string;
@@ -1891,6 +1898,7 @@ export interface ToolExecution {
   readonly executionKey: string;
   readonly attempts: readonly ToolAttempt[];
   readonly result?: ToolResult;
+  readonly unknownEvidence?: ToolOutcomeUnknown;
   readonly retryAt?: ISODateTime;
   readonly lastFailure?: { readonly error: ToolError; readonly effect: 'none' | 'applied' };
   readonly approval?: ToolApprovalState;
@@ -2229,7 +2237,7 @@ export type RuntimeCommand =
   | { readonly type: 'surface.query'; readonly agentSessionId: AgentSessionId }
   | { readonly type: 'context.query'; readonly runId: RunId }
   | { readonly type: 'host.status' }
-  | { readonly type: 'host.shutdown'; readonly expectedEpoch?: number }
+  | { readonly type: 'host.shutdown'; readonly expectedEpoch?: number; readonly ifIdle?: boolean }
   | { readonly type: 'run.submit'; readonly input: Omit<SubmitTask, 'commandId'> }
   | { readonly type: 'run.cancel'; readonly runId: RunId; readonly reason: string }
   | { readonly type: 'run.resume'; readonly runId: RunId }
@@ -2358,6 +2366,7 @@ export type HostCommand =
       readonly type: 'session.list';
       readonly workspaceId?: WorkspaceId;
       readonly limit?: number;
+      readonly offset?: number;
     }
   | {
       readonly type: 'session.export';

@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { createTerminalPainter, stripAnsi } from './terminal-text.js';
 import {
   createProviderWizardSession,
@@ -7,6 +10,7 @@ import {
   type ProviderWizardResult,
 } from './tui-provider-wizard.js';
 import { addPresets } from './provider.js';
+import { saveProviderLogin } from './auth-config.js';
 import { handleSlashCommand, SLASH_COMMAND_HINTS, type ReplHooks, type ReplState } from './slash-commands.js';
 import { hostStatusFixture } from '../test-fixtures/host-status.js';
 
@@ -31,10 +35,10 @@ function typeText(controller: ReturnType<typeof createProviderWizardSession>, te
 }
 
 describe('TUI provider wizard', () => {
-  it('excludes anthropic and google from preset list and completes preset multi-select + optional connection test', async () => {
+  it('includes Anthropic and Gemini and completes preset multi-select and a connection test', async () => {
     const presetIds = addPresets.map((p) => p.id);
-    expect(presetIds).not.toContain('anthropic');
-    expect(presetIds).not.toContain('google');
+    expect(presetIds).toContain('anthropic');
+    expect(presetIds).toContain('google');
 
     const saveLogin = vi.fn().mockResolvedValue(undefined);
     const onSavedReload = vi.fn().mockResolvedValue(undefined);
@@ -190,6 +194,59 @@ describe('TUI provider wizard', () => {
     });
   });
 
+  it('saves a long credential once and retries only the failed Host reload', async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), 'saturn-provider-reload-'));
+    try {
+      const secret = 'fixture-key-' + 'k'.repeat(630);
+      const saveLogin = vi.fn(saveProviderLogin);
+      const onSavedReload = vi
+        .fn()
+        .mockRejectedValueOnce(new Error('reload failed'))
+        .mockResolvedValueOnce(undefined);
+      const model = { id: 'test-model' };
+      const onResolve = vi.fn();
+      const controller = createProviderWizardSession(
+        {
+          workdir: home,
+          env: { SATURN_HOME: home },
+          inspectPresets: async () => makePresetStatuses(),
+          discoverModels: async () => ({
+            protocol: 'openai-chat',
+            discovered: [model],
+            candidates: [model],
+          }),
+          saveLogin,
+          onSavedReload,
+        },
+        () => {},
+        onResolve,
+      );
+      await flush();
+      typeText(controller, 'openrouter');
+      controller.handleKey('\r', key('return'));
+      controller.handlePaste(secret + '\n');
+      expect(controller.view().apiKeyLength).toBe(secret.length);
+      controller.handleKey('\r', key('return'));
+      await flush();
+      controller.handleKey('\r', key('return'));
+      await expect.poll(() => controller.view().savedSummary?.reloadState).toBe('failed');
+      expect(controller.view()).toMatchObject({ step: 'done', doneFocus: 'reload', apiKeyLength: 0 });
+      expect(saveLogin).toHaveBeenCalledTimes(1);
+      expect(await readFile(path.join(home, 'credentials.env'), 'utf8')).toContain(secret);
+      const config = await readFile(path.join(home, 'config.toml'), 'utf8');
+      expect(config).toContain('openrouter/test-model');
+      expect(config).not.toContain(secret);
+      controller.handleKey('\r', key('return'));
+      await expect.poll(() => controller.view().savedSummary?.reloadState).toBe('active');
+      expect(saveLogin).toHaveBeenCalledTimes(1);
+      expect(onSavedReload).toHaveBeenCalledTimes(2);
+      controller.cancel();
+      expect(onResolve).toHaveBeenCalledWith(expect.objectContaining({ saved: true, reloadState: 'active' }));
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
   it('handles custom endpoint validation, fallback manual model entry, and auth failure recovery without saving on cancel', async () => {
     const saveLogin = vi.fn().mockResolvedValue(undefined);
     const discoverModels = vi
@@ -281,7 +338,7 @@ describe('TUI provider wizard', () => {
       provider: 'openai',
       defaultModel: 'gpt-5',
       defaultProfile: 'openai/gpt-5',
-      deferredReload: false,
+      reloadState: 'active',
     });
     const promptChoice = vi.fn().mockResolvedValue('__saturn_add_provider__');
     const lines: string[] = [];

@@ -45,7 +45,11 @@ npm install -g @saturn-universe/cli
 saturn
 ```
 
+To try **v0.1.4-dev.1**, run `npm install -g @saturn-universe/cli@0.1.4-dev.1`. Run `npm install -g @saturn-universe/cli@dev` to follow later development releases. The unqualified install tracks stable releases.
+
 Type `/provider` on first launch for the interactive provider wizard (OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, OpenCode Go / Zen, or custom endpoints). Saturn starts in `default@1` on your host — **no Docker required**.
+
+In v0.1.4-dev.1, you can leave the interactive UI while the workspace Host continues a submitted task. Open the session again to follow the same task. If the task paused, type `continue`. When a tool outcome needs review, `/reconcile` shows any retained handle, reason, or partial output. If you verify that the operation took effect, you can record that finding and continue while the full tool result remains unavailable. Retry only after verifying that the operation took no effect.
 
 <details>
 <summary>Other installation options (sandbox image installer / build from source)</summary>
@@ -71,7 +75,7 @@ pnpm install --frozen-lockfile && pnpm build && pnpm link:cli
 
 </details>
 
-In CI or a managed container, inject `SATURN_PROVIDER_BASE_URL`, `SATURN_PROVIDER_PROTOCOL`, `SATURN_PROVIDER_MODEL`, and `SATURN_PROVIDER_API_KEY`, then run `saturn exec --text "task" --json`. To use a key injected under another name, set `SATURN_PROVIDER_CREDENTIAL_REF` to `env:VARIABLE_NAME`. `exec` streams progress and stops the Host it started when the Run ends.
+In CI or a managed container, inject `SATURN_PROVIDER_BASE_URL`, `SATURN_PROVIDER_PROTOCOL`, `SATURN_PROVIDER_MODEL`, and `SATURN_PROVIDER_API_KEY`, then run `saturn exec --text "task" --json`. To use a key injected under another name, set `SATURN_PROVIDER_CREDENTIAL_REF` to `env:VARIABLE_NAME`. `exec` streams progress and leaves the workspace Host running. Use `saturn shutdown` when the workspace is idle.
 
 ## Highlights
 

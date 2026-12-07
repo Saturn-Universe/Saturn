@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { expect, it, describe, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
+import { RuntimeError } from '@saturn-universe/core';
 import type {
   CommandId,
   ToolBinding,
@@ -10,11 +11,13 @@ import type {
   AttemptId,
   ArtifactRef,
   ContentPart,
+  ToolContext,
 } from '@saturn-universe/core';
 import { toolHarness } from './fixtures/tool-fixtures.js';
 import { config } from './fixtures/event-fixtures.js';
 import { readFile, stat, rename, writeFile } from 'node:fs/promises';
 import { LocalArtifactStore } from '@saturn-universe/storage';
+import { createToolResultReader, runQueryTools } from '../apps/runtime-host/src/tool-result.js';
 
 const definition: ToolBinding['definition'] = {
   name: 'audit',
@@ -36,6 +39,160 @@ const definition: ToolBinding['definition'] = {
 };
 const success = { status: 'success' as const, content: [], data: { count: 1 } };
 const quiet = { info() {}, error() {} };
+
+it.each(['approval', 'tool_outcome_unknown'] as const)(
+  'runs the parallel read beside a call blocked by %s',
+  async (reason) => {
+    const badOutcome = {
+      effect: 'unknown',
+      evidenceRef: 'retained-receipt',
+      outcome: {
+        status: 'error',
+        error: { code: 'WRITE_UNCONFIRMED', message: 'acknowledgement lost', retryable: false },
+        data: {
+          process_id: 'original-process',
+          stdout: '\x1b[31mStarted with fixture-env-secret and fixture-input-secret ' + 'x'.repeat(25_000),
+          stderr: 'token=wire-only-secret',
+        },
+      },
+    } as const;
+    const write = vi.fn(async () => badOutcome);
+    const read = vi.fn(async () => ({ effect: 'none', outcome: success }) as const);
+    const otherWrite = vi.fn(async () => ({ effect: 'applied', outcome: success }) as const);
+    const f = await toolHarness({
+      bindings: [
+        {
+          definition: { ...definition, effects: 'non_idempotent_write', concurrency: 'serial_per_run' },
+          handler: { invoke: write },
+        },
+        { definition: { ...definition, name: 'reference', effects: 'read' }, handler: { invoke: read } },
+        {
+          definition: {
+            ...definition,
+            name: 'later-write',
+            effects: 'non_idempotent_write',
+            concurrency: 'serial_per_run',
+          },
+          handler: { invoke: otherWrite },
+        },
+      ],
+      calls: [
+        {
+          name: 'audit',
+          args: JSON.stringify({ path: 'output.txt', auth: { token: 'fixture-input-secret' } }),
+        },
+        { name: 'reference', args: '{}' },
+        { name: 'later-write', args: '{}' },
+      ],
+      policy: {
+        async evaluate({ definition }) {
+          return reason === 'approval' && definition.name === 'audit'
+            ? { decision: 'ask', reason: 'review' }
+            : { decision: 'allow' };
+        },
+      },
+      config: { ...config, limits: { ...config.limits, maxParallelTools: 1 } },
+    });
+    try {
+      expect(await f.executor.executeBatch(f.input)).toMatchObject({ status: 'paused', reason });
+      expect(read).toHaveBeenCalledOnce();
+      expect(otherWrite).not.toHaveBeenCalled();
+      const callId = f.toolCalls[0]!.id;
+      await f.reopen();
+      await f.store.rebuild();
+      await f.executor.recover(f.input);
+      expect(read).toHaveBeenCalledOnce();
+      expect(otherWrite).not.toHaveBeenCalled();
+      if (reason === 'approval') {
+        expect(write).not.toHaveBeenCalled();
+        expect((await f.store.toolReader.read(callId)).status).toBe('waiting_approval');
+        return;
+      }
+      expect(write).toHaveBeenCalledOnce();
+      expect(await f.store.toolReader.read(callId)).toMatchObject({
+        status: 'outcome_unknown',
+        unknownEvidence: { observation: badOutcome },
+      });
+      const queried = runQueryTools((await f.store.runDetails(f.input.runId)).tools, [], {
+        FIXTURE_TOKEN: 'fixture-env-secret',
+      }).find(({ call }) => call.id === callId)!;
+      expect(queried).not.toHaveProperty('unknownEvidence');
+      expect(queried.call).not.toHaveProperty('arguments');
+      expect(queried).toMatchObject({
+        reconciliationPreview: {
+          target: 'output.txt',
+          reference: 'retained-receipt',
+          handle: 'original-process',
+          error: 'acknowledgement lost',
+          stdout: expect.stringMatching(/^Started with \[REDACTED\] and \[REDACTED\].*…$/),
+          stderr: 'token=[REDACTED]',
+        },
+      });
+      if ('reconciliationPreview' in queried) expect(queried.reconciliationPreview?.stdout).toHaveLength(240);
+      expect(JSON.stringify(queried)).not.toMatch(/fixture-(?:env|input)-secret|wire-only-secret|\\u001b/);
+      const reader = createToolResultReader(f.store.toolReader).handler;
+      const ctx = { ...f.route, signal: f.input.signal } as unknown as ToolContext;
+      expect(await reader.invoke({ tool_call_id: callId }, ctx)).toMatchObject({
+        effect: 'none',
+        outcome: {
+          status: 'success',
+          content: [{ text: expect.stringContaining('Started with') }],
+          data: { effect: 'unknown', evidence_ref: 'retained-receipt' },
+        },
+      });
+      expect(
+        await reader.invoke(
+          { tool_call_id: callId },
+          { ...ctx, agentSessionId: 'other' as ToolContext['agentSessionId'] },
+        ),
+      ).toMatchObject({
+        outcome: { error: { code: 'NOT_FOUND' } },
+      });
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it.each([
+  {
+    error: new RuntimeError('TOOL_PREFLIGHT_TIMEOUT', 'resource lookup timed out'),
+    code: 'TOOL_PREFLIGHT_TIMEOUT',
+  },
+  { error: new Error('internal I/O failure'), code: 'TOOL_PREFLIGHT_FAILED' },
+])(
+  'records $code as a per-call error without invoking the tool or blocking the sibling',
+  async ({ error, code }) => {
+    const invoke = vi.fn(async () => ({ effect: 'none', outcome: success }) as const);
+    const f = await toolHarness({
+      logger: quiet,
+      bindings: [
+        {
+          definition,
+          handler: {
+            invoke,
+            async resolveResources() {
+              throw error;
+            },
+          },
+        },
+        { definition: { ...definition, name: 'reference', effects: 'read' }, handler: { invoke } },
+      ],
+      calls: ['audit', 'reference'].map((name) => ({ name, args: '{}' })),
+    });
+    try {
+      expect(await f.executor.executeBatch(f.input)).toMatchObject({ status: 'settled' });
+      expect(invoke).toHaveBeenCalledOnce();
+      expect(await f.store.toolReader.read(f.toolCalls[0]!.id)).toMatchObject({
+        status: 'settled',
+        attempts: [],
+        result: { effect: 'none', outcome: { status: 'error', error: { code } } },
+      });
+    } finally {
+      await f.close();
+    }
+  },
+);
 
 it.each([
   { kind: 'plugin', declared: 120_000, configured: 30_000, wallTimeMs: 0, expected: 120_000 },
@@ -162,9 +319,10 @@ it('automatically reconciles a live read unknown and retries with the same execu
   }
 });
 
-it('bounds repeated unknown read retries by the frozen tool attempt limit', async () => {
+it.each([1, 3])('settles repeated unknown reads with the frozen tool attempt limit %s', async (limit) => {
   let invocations = 0;
   const f = await toolHarness({
+    config: { ...config, retry: { ...config.retry, toolMaxAttemptsPerCall: limit } },
     bindings: [
       {
         definition: { ...definition, effects: 'read' },
@@ -181,9 +339,44 @@ it('bounds repeated unknown read retries by the frozen tool attempt limit', asyn
   });
   try {
     expect(await f.executor.executeBatch(f.input)).toMatchObject({ status: 'settled' });
-    const env = await f.environment.load(f.task.runId);
-    expect(invocations).toBe(env.config.retry.toolMaxAttemptsPerCall);
-    expect((await f.store.toolReader.read(f.toolCalls[0]!.id)).result?.outcome.status).toBe('error');
+    expect(invocations).toBe(limit);
+    expect((await f.store.toolReader.read(f.toolCalls[0]!.id)).result).toMatchObject({
+      effect: 'none',
+      outcome: { status: 'error', error: { code: 'TOOL_READ_RESULT_UNAVAILABLE' } },
+    });
+    expect((await f.store.readForRuns([f.task.runId], [])).some(({ type }) => type === 'run.paused')).toBe(
+      false,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+it('settles a cancelled read without leaving an unknown outcome blocker', async () => {
+  const controller = new AbortController();
+  const f = await toolHarness({
+    bindings: [
+      {
+        definition: { ...definition, effects: 'read' },
+        handler: {
+          async invoke() {
+            controller.abort();
+            throw controller.signal.reason;
+          },
+        },
+      },
+    ],
+    calls: [{ name: 'audit', args: '{}' }],
+  });
+  try {
+    expect(await f.executor.executeBatch({ ...f.input, signal: controller.signal })).toMatchObject({
+      status: 'cancelled',
+      unresolvedCallIds: [],
+    });
+    expect((await f.store.toolReader.read(f.toolCalls[0]!.id)).result).toMatchObject({
+      effect: 'none',
+      outcome: { status: 'cancelled', error: { code: 'CANCELLED' } },
+    });
   } finally {
     await f.close();
   }

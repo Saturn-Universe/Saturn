@@ -4,7 +4,7 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, expect, it, vi } from 'vitest';
-import { compactToolSetVersion, slimModelRequest } from '@saturn-universe/core';
+import { compactToolSetVersion, RuntimeError, slimModelRequest } from '@saturn-universe/core';
 import type {
   AgentSessionId,
   CommandId,
@@ -134,6 +134,32 @@ const requestToolNames = (body: Record<string, unknown>) =>
   (body.tools as { name: string }[]).map(({ name }) => name);
 const requestInput = (body: Record<string, unknown>) =>
   body.input as { type: string; call_id?: string; output?: string }[];
+
+it('never sends another model request when storage rejected the in-flight response commit', async () => {
+  const f = await setup(() => ({ response: nativeResponse() }));
+  try {
+    const append = f.store.appendJournal.bind(f.store);
+    const respond = vi.spyOn(f.store, 'appendJournal').mockImplementation((request) => {
+      if (request.events.some(({ type }) => type === 'model.responded'))
+        return Promise.reject(new RuntimeError('STORAGE_BUSY', 'response commit queue pressure'));
+      return append(request);
+    });
+    const { runId, turnId } = await f.submit();
+    await f.status(runId, 'failed');
+    expect(f.fixture.requests).toHaveLength(1);
+    expect(
+      respond.mock.calls.filter(([request]) => request.events.some(({ type }) => type === 'model.responded')),
+    ).toHaveLength(1);
+    expect(await f.store.stateReader.modelAttempts(turnId)).toEqual([
+      expect.objectContaining({
+        status: 'failed',
+        error: expect.objectContaining({ code: 'response_not_committed', outcomeUnknown: true }),
+      }),
+    ]);
+  } finally {
+    await f.close();
+  }
+});
 
 function captureTools(prepare?: (registry: Registry) => void) {
   const start = hostContext.startHostContext;
@@ -1415,9 +1441,8 @@ it.each(['pending', 'approved', 'outcome_unknown', 'manual_reconcile', 'soft_unk
           status: 'settled',
           result: { evidenceRef: 'original-write-receipt' },
         });
-        expect((await f.state(runId)).pluginBlock?.code).toBe('PLUGIN_VERSION_UNAVAILABLE');
-        await f.send({ type: 'run.cancel', runId, reason: 'Explicitly close after reconciliation' });
-        await f.status(runId, 'cancelled');
+        await f.status(runId, 'completed');
+        expect(invoke).toHaveBeenCalledOnce();
         expect((await f.state(runId)).pluginBlock).toBeUndefined();
         return;
       }

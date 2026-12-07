@@ -1,6 +1,6 @@
 {
   "name": "@saturn-universe/core-runtime",
-  "version": "0.1.3",
+  "version": "0.1.4-dev.1",
   "private": true,
   "license": "AGPL-3.0-only",
   "type": "module",
@@ -22,7 +22,7 @@
     "clean:test-artifacts": "node scripts/clean-test-artifacts.mjs",
     "link:cli": "node scripts/link-cli.mjs",
     "package:npm": "pnpm build && python scripts/package-npm.py --output dist/npm --force",
-    "publish:npm": "pnpm build && pnpm -r publish --access public --no-git-checks",
+    "publish:npm": "pnpm verify && node scripts/publish-npm.mjs",
     "mode:create": "node scripts/create-mode.mjs",
     "version:bump": "node scripts/bump-version.mjs",
     "format": "node scripts/lint.mjs --write"

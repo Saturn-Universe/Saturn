@@ -23,6 +23,7 @@ import {
 } from '../apps/cli/src/renderer.js';
 import { createTerminalInput } from '../apps/cli/src/terminal-input.js';
 import { renderOrbitalFrame } from '../apps/cli/src/tui.js';
+import { sendHostCommand } from '../apps/cli/src/host-command.js';
 import type { OrbitalViewModel } from '../apps/cli/src/tui.js';
 import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
 import { callItem, modelFixture, nativeResponse, textItem } from './fixtures/responses-fixtures.js';
@@ -36,7 +37,8 @@ function lastUserText(body: Record<string, unknown>): string {
     const item = input[i];
     if (!item || typeof item !== 'object') continue;
     const record = item as Record<string, unknown>;
-    if (record.role === 'user') return JSON.stringify(record.content ?? '');
+    const content = JSON.stringify(record.content ?? '');
+    if (record.role === 'user' && !content.includes('<environment_context>')) return content;
   }
   return JSON.stringify(input);
 }
@@ -71,13 +73,26 @@ async function runCliOnce(
   }
 }
 
-it('interactive REPL auto-starts Host, handles multi-turn chat, team, inline approval, /config check, and stops Host on /exit', async () => {
+it('auto-starts the Host, chats and approves tools, and preserves another client’s run across reload and exit', async () => {
   const secretValue = 'v01-repl-super-secret-value';
   const mainRequests: Record<string, unknown>[] = [];
+  let onPeerStarted!: () => void;
+  let finishPeer!: () => void;
+  const peerStarted = new Promise<void>((resolve) => {
+    onPeerStarted = resolve;
+  });
+  const blockedPeer = new Promise<void>((resolve) => {
+    finishPeer = resolve;
+  });
 
   const fixture = await modelFixture(async (body) => {
     const record = body as unknown as Record<string, unknown>;
     const promptText = lastUserText(record);
+    if (promptText.includes('PEER_TASK')) {
+      onPeerStarted();
+      await blockedPeer;
+      return { response: nativeResponse([textItem('PEER_DONE')]) };
+    }
 
     if (promptText.includes('WORKER_TASK')) {
       return { response: nativeResponse([textItem('WORKER_DONE')]) };
@@ -331,6 +346,15 @@ it('interactive REPL auto-starts Host, handles multi-turn chat, team, inline app
     expect(listing).not.toContain('runtime.sqlite');
     expect(listing).not.toContain('.saturn');
 
+    const peer = await runCliOnce(['submit', '--text', 'PEER_TASK', '--json'], { cwd: workspace, env });
+    expect(peer.exitCode).toBe(0);
+    const { runId } = JSON.parse(peer.stdout).result;
+    await peerStarted;
+    const connected = await sendHostCommand(workspace, { type: 'host.status' });
+    await expect(
+      sendHostCommand(workspace, { type: 'host.shutdown', ifIdle: true, expectedEpoch: connected.epoch }),
+    ).rejects.toMatchObject({ code: 'HOST_ACTIVE_RUNS' });
+
     child.stdin.write('/exit\n');
     const code = await exited;
     expect(code).toBe(0);
@@ -341,10 +365,17 @@ it('interactive REPL auto-starts Host, handles multi-turn chat, team, inline app
     expect(stdout).not.toContain('submitted.');
 
     const afterExit = await runCliOnce(['status', '--json'], { cwd: workspace, env });
-    expect(afterExit.exitCode).toBe(3);
-    expect(JSON.parse(afterExit.stdout)).toMatchObject({ ok: false, error: { code: 'HOST_UNAVAILABLE' } });
+    expect(afterExit.exitCode).toBe(0);
+    expect(JSON.parse(afterExit.stdout)).toMatchObject({ ok: true, result: { epoch: connected.epoch } });
+    expect((await sendHostCommand(workspace, { type: 'run.query', runId })).status).toBe('running');
+    finishPeer();
+    const completed = await runCliOnce(['wait', runId, '--json'], { cwd: workspace, env });
+    expect(completed.exitCode).toBe(0);
+    expect(JSON.parse(completed.stdout)).toMatchObject({ ok: true, result: { runId, status: 'completed' } });
   } finally {
+    finishPeer();
     if (child.exitCode === null) child.kill();
+    await runCliOnce(['shutdown', '--json'], { cwd: workspace, env });
     await fixture.close();
   }
 }, 60000);
@@ -522,7 +553,7 @@ it('groups tool successes, preserves detailed history, and anchors history as ne
     { kind: 'thinking' as const, ...reason },
   ];
   const compact = renderOrbitalFrame(makeBaseOrbitalModel({ entries }), 120, 30).lines.join('\n');
-  expect(compact).toContain('已列出 1 个目录 · 已读取 1 个文件 · 已搜索 1 次');
+  expect(compact).toContain('探索 · 列 1 目录 · 读 1 文件 · 搜 1 次');
   expect(compact).toContain('provider summary');
   expect(compact).not.toContain('private output');
   const expanded = renderOrbitalFrame(
@@ -531,7 +562,7 @@ it('groups tool successes, preserves detailed history, and anchors history as ne
     30,
   ).lines.join('\n');
   expect(expanded).not.toContain('Ctrl+T 摘要');
-  expect(renderReplHelp()).toContain('/shortcuts');
+  expect(renderReplHelp()).toContain('全屏终端快捷键');
   expect(expanded).toContain('provider summary');
   expect(expanded).toContain('private output');
 
@@ -596,8 +627,7 @@ it('renders Style 2 Orbital TUI frame across wide, narrow, slash palette, and te
   expect(slashPText).not.toContain('/plan');
   expect(slashPText).not.toContain('/planner');
   expect(slashPText).toContain('/permission');
-  expect(slashPText).toContain('/profile');
-  expect(slashPText).toContain('/pwd');
+  expect(slashPText).toContain('/provider');
 
   const cleared = renderOrbitalFrame(makeBaseOrbitalModel({ buffer: '', cursor: 0 }), 120, 34);
   expect(cleared.lines.join('\n')).not.toContain('Commands (');
@@ -635,8 +665,8 @@ it('renders Style 2 Orbital TUI frame across wide, narrow, slash palette, and te
   expect(teamText).toContain('SATELLITES (2)');
   expect(teamText).toContain('researcher');
   expect(teamText).toContain('TODO (1/2)');
-  expect(teamText).toContain('当前轮次 5');
-  expect(teamText).toContain('累计步数 116');
+  expect(teamText).toContain('轮次 5');
+  expect(teamText).toContain('步数 116');
   expect(teamText).toContain('◎ Saturn');
 });
 
@@ -655,7 +685,6 @@ it('renders Scheme A thinking animation with elapsed timer and hides it during a
   expect(thinkingText).toContain('⠹');
   expect(thinkingText).toContain('Saturn 正在思考');
   expect(thinkingText).toContain('Saturn 正在思考 · 3s');
-  expect(thinkingText).toContain('Esc 中断 · Ctrl+C 分离');
 
   const approvalFrame = renderOrbitalFrame(
     makeBaseOrbitalModel({
@@ -680,7 +709,7 @@ it('renders Scheme A thinking animation with elapsed timer and hides it during a
   expect(approvalText).not.toContain('Esc 中断 · Ctrl+C 分离');
 });
 
-it('renders command badges and interactive argument palettes for /p, /permission, and /profile', () => {
+it('renders command badges and interactive argument palettes for /p, /permission, and /model', () => {
   const slashP = renderOrbitalFrame(
     makeBaseOrbitalModel({
       buffer: '/p',
@@ -694,7 +723,12 @@ it('renders command badges and interactive argument palettes for /p, /permission
   expect(slashP).toContain('Commands (/p)');
   expect(slashP).not.toContain('/planner');
   expect(slashP).toMatch(/\/permission.*\[当前:/);
-  expect(slashP).toMatch(/\/profile.*\[当前:/);
+  const slashM = renderOrbitalFrame(
+    makeBaseOrbitalModel({ buffer: '/m', cursor: 2, profileName: 'luna' }),
+    120,
+    34,
+  ).lines.join('\n');
+  expect(slashM).toMatch(/\/model.*\[当前:/);
 
   const permissionPalette = renderOrbitalFrame(
     makeBaseOrbitalModel({
@@ -711,8 +745,8 @@ it('renders command badges and interactive argument palettes for /p, /permission
 
   const profilePalette = renderOrbitalFrame(
     makeBaseOrbitalModel({
-      buffer: '/profile ',
-      cursor: 9,
+      buffer: '/model ',
+      cursor: 7,
       profileName: 'luna',
       availableProfiles: [
         { name: 'luna', modelId: 'gpt-6-luna', ready: true },

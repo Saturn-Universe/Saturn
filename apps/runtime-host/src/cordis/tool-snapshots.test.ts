@@ -246,7 +246,7 @@ it('preserves historical snapshot bytes across all six tool plugin mount orders'
       const currentSnapshot = await tools.registry.snapshot({ toolSetVersion: current } as RunConfig);
       expect(currentSnapshot.definitions).toEqual(
         expect.arrayContaining([
-          expect.objectContaining({ name: 'shell', version: '2' }),
+          expect.objectContaining({ name: 'shell', version: '3' }),
           expect.objectContaining({ name: 'read_file', version: '6' }),
           expect.objectContaining({ name: 'write_file', version: '3' }),
           expect.objectContaining({ name: 'edit_file', version: '5' }),
@@ -268,6 +268,17 @@ it('preserves historical snapshot bytes across all six tool plugin mount orders'
       );
       const currentConfig = { modeRef: 'default@1', toolSetVersion: current } as RunConfig;
       const admitted = tools.freeze(currentConfig, undefined, false, { admission: true });
+      expect(currentSnapshot.definitions).toContainEqual(
+        expect.objectContaining({ name: 'write_process', version: '1', supportsReconcile: false }),
+      );
+      const writeProcess = admitted.toolSnapshot?.definitions.find(({ name }) => name === 'write_process');
+      expect(writeProcess).toMatchObject({ version: '2', supportsReconcile: true });
+      expect(admitted.pluginBindings.tools).toContainEqual(
+        expect.objectContaining({ name: 'write_process', version: '2' }),
+      );
+      await expect(tools.registry.resolveFrozen(writeProcess!)).resolves.toMatchObject({
+        handler: { reconcile: expect.any(Function) },
+      });
       expect(currentSnapshot.definitions).not.toContainEqual(
         expect.objectContaining({ name: 'ask_operator' }),
       );

@@ -17,8 +17,15 @@ export async function createRunCheckpoint(
     ),
   );
   const results = messages.filter((message) => message.role === 'tool');
-  if (!results.some(({ result }) => result.outcome.status === 'success' || result.effect === 'applied'))
-    return;
+  const hasToolProgress = results.some(
+    ({ result }) => result.outcome.status === 'success' || result.effect === 'applied',
+  );
+  const lastNote = messages
+    .filter((m) => m.role === 'assistant')
+    .map(text)
+    .filter(Boolean)
+    .at(-1);
+  if (!hasToolProgress && !lastNote) return;
   const resultLines = results.map(({ result }) => {
     const call = calls.get(result.toolCallId);
     const args = call?.arguments.kind === 'json' ? clipped(canonicalJson(call.arguments.value), 130) : '';
@@ -29,17 +36,17 @@ export async function createRunCheckpoint(
         : outcome.error.code;
     return `${call?.toolName ?? 'tool'} ${args} [${result.effect}/${outcome.status}] id=${result.toolCallId} ${clipped(excerpt, 140)}`;
   });
-  const lastNote = messages
-    .filter((m) => m.role === 'assistant')
-    .map(text)
-    .filter(Boolean)
-    .at(-1);
   const summary = [
-    'A previous run reached a budget boundary. These are recorded observations. Continue the original task from completed work. Verify workspace state before attempting another write.',
-    ...(prior ? [`Previous checkpoint excerpt: ${clipped(prior.summary, 576)}`] : []),
-    ...(lastNote ? [`Last assistant observation: ${clipped(lastNote, 384)}`] : []),
-    `${results.length} tools settled in this run. Recent results (use read_tool_result for full results where available):`,
-    ...resultLines.slice(-8),
+    'A previous run reached a budget boundary. Continue the original task from the recorded progress and follow the original constraints.',
+    ...(prior ? [`Previous checkpoint excerpt: ${clipped(prior.summary, 768)}`] : []),
+    ...(lastNote ? [`Last assistant text (may be unfinished):\n${clipped(lastNote, 4096)}`] : []),
+    ...(results.length
+      ? [
+          'Verify workspace state before attempting another write.',
+          `${results.length} tools settled in this run. Recent results (use read_tool_result for full results where available):`,
+          ...resultLines.slice(-8),
+        ]
+      : []),
   ].join('\n');
   return {
     sourceRunId: input.runId,
@@ -53,13 +60,21 @@ function clipped(value: string, limit: number) {
   return bytes.length <= limit
     ? value
     : bytes
-        .subarray(0, limit)
+        .subarray(0, Math.floor(limit / 2))
         .toString('utf8')
-        .replace(/\uFFFD$/, '') + '…';
+        .replace(/\uFFFD$/, '') +
+        '\n…\n' +
+        bytes
+          .subarray(-Math.floor(limit / 2))
+          .toString('utf8')
+          .replace(/^\uFFFD+/, '');
 }
 
 function text(message: Message): string {
   return message.role === 'tool'
     ? ''
-    : message.content.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join('\n');
+    : message.content
+        .flatMap((part) => (part.type === 'text' ? [part.text] : []))
+        .join('\n')
+        .trim();
 }

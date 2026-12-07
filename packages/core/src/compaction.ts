@@ -1,4 +1,5 @@
 import type { JsonValue, SessionSurface, SurfaceItem, ToolCallId, ToolOutcome, TurnId } from './contracts.js';
+import { estimateStringTokens } from './token-estimator.js';
 
 export const DEFAULT_PRUNER_MAX_TOOL_CHARS = 8192;
 export const DEFAULT_PRUNER_HEAD_CHARS = 2048;
@@ -85,6 +86,25 @@ export function estimateItemChars(item: SurfaceItem): number {
   }
 }
 
+function estimateItemTokens({ message }: SurfaceItem): number {
+  if (message.role === 'tool') return 10 + estimateStringTokens(JSON.stringify(message.result.outcome));
+  const content = message.content.reduce(
+    (sum, part) => sum + (part.type === 'text' ? estimateStringTokens(part.text) : 4096),
+    10,
+  );
+  if (message.role === 'user') return content;
+  return message.toolCalls.reduce(
+    (sum, call) =>
+      sum +
+      estimateStringTokens(call.toolName) +
+      estimateStringTokens(
+        call.arguments.kind === 'json' ? JSON.stringify(call.arguments.value) : call.arguments.raw,
+      ) +
+      10,
+    content,
+  );
+}
+
 export function groupSurfaceUnits(activeItems: readonly SurfaceItem[]): readonly SurfaceUnit[] {
   const units: SurfaceUnit[] = [];
   let i = 0;
@@ -97,7 +117,7 @@ export function groupSurfaceUnits(activeItems: readonly SurfaceItem[]): readonly
         turnId: current.message.turnId,
         items: [current],
         estimatedChars: chars,
-        estimatedTokens: estimateTextTokens(chars),
+        estimatedTokens: estimateItemTokens(current),
       });
       i += 1;
       continue;
@@ -121,7 +141,7 @@ export function groupSurfaceUnits(activeItems: readonly SurfaceItem[]): readonly
         turnId: current.message.turnId,
         items: groupItems,
         estimatedChars: chars,
-        estimatedTokens: estimateTextTokens(chars),
+        estimatedTokens: groupItems.reduce((sum, item) => sum + estimateItemTokens(item), 0),
       });
       i = j;
       continue;
@@ -133,7 +153,7 @@ export function groupSurfaceUnits(activeItems: readonly SurfaceItem[]): readonly
       turnId: current.message.turnId,
       items: [current],
       estimatedChars: chars,
-      estimatedTokens: estimateTextTokens(chars),
+      estimatedTokens: estimateItemTokens(current),
     });
     i += 1;
   }

@@ -7,6 +7,7 @@ import { workspaceRoot } from './client.js';
 import {
   AuthError,
   CliError,
+  SubmissionReceiptError,
   UsageError,
   exitCode,
   formatCommandDiagnostic,
@@ -443,18 +444,15 @@ async function runManagedExec(root: string, args: ReturnType<typeof argumentsFor
   const terminate = () => stop.abort(143);
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', terminate);
-  let host: Awaited<ReturnType<typeof ensureHost>> | undefined;
   let runId: string | undefined;
   const progress = (frame: CliOutput) => output(frame, process.stderr);
   try {
-    host = await ensureHost(
-      root,
-      {
-        ...(args.values.mode ? { mode: args.values.mode } : {}),
-        ...(args.values['allow-unsafe-sandbox-fallback'] ? { allowUnsafeSandboxFallback: true } : {}),
-      },
-      signal,
-    );
+    const launchOptions = {
+      detach: true,
+      ...(args.values.mode ? { mode: args.values.mode } : {}),
+      ...(args.values['allow-unsafe-sandbox-fallback'] ? { allowUnsafeSandboxFallback: true } : {}),
+    };
+    let host = await ensureHost(root, launchOptions, signal);
     signal.throwIfAborted();
     // Once submission starts, wait for its receipt so an interrupt can cancel the admitted Run.
     const submitted = await execute(root, args);
@@ -463,7 +461,14 @@ async function runManagedExec(root: string, args: ReturnType<typeof argumentsFor
     progress({ ok: true, type: 'submitted', commandId: args.commandId, result: submitted });
     const result = await attach(
       root,
-      { ...args, runId, values: { ...args.values, 'timeout-ms': '0' } },
+      {
+        ...args,
+        runId,
+        values: { ...args.values, 'timeout-ms': '0', reconnect: true },
+        async recoverLocalHost(code, signal) {
+          host = await recoverHost(root, host, launchOptions, code, signal);
+        },
+      },
       progress,
       signal,
     );
@@ -473,17 +478,13 @@ async function runManagedExec(root: string, args: ReturnType<typeof argumentsFor
     if (result.status === 'paused') process.exitCode = 6;
     else runExit(result);
   } catch (error) {
-    if (runId)
+    if (runId && signal.aborted)
       await sendHostCommand(
         root,
         {
           type: 'run.cancel',
           runId,
-          reason: !signal.aborted
-            ? 'Managed execution disconnected'
-            : typeof signal.reason === 'number'
-              ? 'Managed execution interrupted'
-              : 'Execution timeout',
+          reason: typeof signal.reason === 'number' ? 'Managed execution interrupted' : 'Execution timeout',
         },
         { timeoutMs: 5000 },
       ).catch(() => undefined);
@@ -496,12 +497,8 @@ async function runManagedExec(root: string, args: ReturnType<typeof argumentsFor
       process.exitCode = 124;
     }
   } finally {
-    try {
-      if (host?.owned) await host.stop?.();
-    } finally {
-      process.off('SIGINT', interrupt);
-      process.off('SIGTERM', terminate);
-    }
+    process.off('SIGINT', interrupt);
+    process.off('SIGTERM', terminate);
   }
 }
 
@@ -581,7 +578,13 @@ function runExit(result: Pick<CliResult, 'status'>): void {
 
 function errorValue(error: CliError) {
   const { code, diagnosticId, retryable, commandDetail } = error;
-  return { code, diagnosticId, retryable, ...(commandDetail ? { commandDetail } : {}) };
+  return {
+    code,
+    diagnosticId,
+    retryable,
+    ...(commandDetail ? { commandDetail } : {}),
+    ...(error instanceof SubmissionReceiptError ? { submissionId: error.submissionId } : {}),
+  };
 }
 
 main()

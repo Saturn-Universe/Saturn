@@ -156,15 +156,31 @@ export class Registry implements ToolRegistry {
       definitionDigest: this.hash(definition),
     };
   }
-  async verifyBound(config: RunConfig): Promise<void> {
+  async verifyBound(config: RunConfig, options?: { deferToolAvailability?: boolean }): Promise<void> {
     const definitions = config.toolSnapshot ? (await this.snapshot(config)).definitions : undefined;
     if (config.pluginBindings) {
+      if (options?.deferToolAvailability && definitions) {
+        const bindings = config.pluginBindings.tools;
+        if (
+          definitions.length !== bindings.length ||
+          definitions.some((definition, index) => {
+            const { definitionDigest, ...pinned } = bindings[index]!;
+            const { definitionDigest: digest, ...actual } = this.pin(definition);
+            return (
+              canonicalJson(actual) !== canonicalJson(pinned) ||
+              (definitionDigest !== undefined && digest !== definitionDigest)
+            );
+          })
+        )
+          throw new RuntimeError('PLUGIN_VERSION_UNAVAILABLE', 'Frozen tools disagree with Run bindings');
+        return;
+      }
       const pinned = await Promise.all(
         config.pluginBindings.tools.map((binding) => this.resolvePinned(binding)),
       );
       if (definitions && canonicalJson(definitions) !== canonicalJson(pinned))
         throw new RuntimeError('PLUGIN_VERSION_UNAVAILABLE', 'Frozen tools disagree with Run bindings');
-    } else if (definitions) {
+    } else if (definitions && !options?.deferToolAvailability) {
       for (const definition of definitions) await this.resolveFrozen(definition);
     }
   }

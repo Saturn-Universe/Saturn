@@ -5,6 +5,7 @@ import { stringDisplayWidth, stripAnsi } from './terminal-text.js';
 import * as terminalText from './terminal-text.js';
 import { renderConversationEvent, renderReplHelp, renderSaturnLogo, renderShortcutHelp } from './renderer.js';
 import { handleSlashCommand, SLASH_COMMAND_HINTS } from './slash-commands.js';
+import { toolReconciliationPrompt } from './reconcile-command.js';
 import type { ReplHooks, ReplState } from './slash-commands.js';
 import { createOrbitalTui, renderOrbitalFrame } from './tui.js';
 import type { OrbitalEntry, OrbitalViewModel } from './tui.js';
@@ -420,7 +421,7 @@ it('keeps narrow paused actions, active thinking and connection errors visible',
   );
   expect(paused.lines).toHaveLength(10);
   const text = paused.lines.join('\n');
-  for (const label of ['已暂停', '/resume', '/reconcile', 'CTX --']) expect(text).toContain(label);
+  for (const label of ['已暂停', '/reconcile', '/cancel', 'CTX --']) expect(text).toContain(label);
   expect(text).not.toContain('/query');
   expect(paused.cursorRow).toBeLessThan(10);
   for (const line of paused.lines) expect(stringDisplayWidth(line)).toBeLessThanOrEqual(20);
@@ -451,6 +452,36 @@ it('keeps narrow paused actions, active thinking and connection errors visible',
   expect(defaultThinking).toContain('Saturn Orbiting');
   expect(defaultThinking).not.toContain('Saturn Orbiting.');
 });
+
+it.each([true, false])(
+  'renders the reconciliation evidence and actions (retained evidence: %s)',
+  (retained) => {
+    const prompt = toolReconciliationPrompt({
+      call: { id: 'tool-call', toolName: 'write_process' },
+      status: 'outcome_unknown',
+      ...(retained && {
+        reconciliationPreview: {
+          handle: 'retained-process',
+          reason: 'lost acknowledgement',
+          stdout: 'partial output [REDACTED]',
+        },
+      }),
+    });
+    const frame = renderOrbitalFrame(
+      model({ choicePicker: { ...prompt, selectedIndex: 0 } }),
+      120,
+      31,
+    ).lines.join('\n');
+    expect(frame).toContain('稍后核对');
+    expect(frame).toContain('已确认生效，记录核对结论并继续');
+    expect(frame).toContain('已确认未生效，允许重新执行');
+    if (retained) {
+      expect(frame).toContain('retained-process');
+      expect(frame).toContain('lost acknowledgement');
+      expect(frame).toContain('partial output [REDACTED]');
+    } else expect(frame).toContain('未保留可核对的句柄或输出');
+  },
+);
 
 it('fits a combining character at the end of a full composer line', () => {
   const buffer = '12345678901e\u0301';

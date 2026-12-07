@@ -4,12 +4,79 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import net from 'node:net';
 import { createHash } from 'node:crypto';
+import type { ToolContext } from '@saturn-universe/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CONTAINER_PROCESS_LAUNCH_SCRIPT, CONTAINER_PROCESS_STOP_SCRIPT } from '../src/container-sandbox.js';
 import { createHostExecutionBackend } from '../src/execution-backend.js';
 import { createProcessManager, processEnvironment } from '../src/process-manager.js';
 import type { ProcessManager, ProcessScope, ProcessSnapshot } from '../src/process-manager.js';
 import { ProcessOutput } from '../src/process-output.js';
+import { createWorkspaceTools } from '../src/workspace.js';
+
+vi.mock('../src/process-worker.js', async (importOriginal) => {
+  const { processWorkerSource } = await importOriginal<typeof import('../src/process-worker.js')>();
+  return {
+    processWorkerSource:
+      String.raw`
+{
+  const fs = require('node:fs');
+  const filename = process.argv[1];
+  const { executionKey } = JSON.parse(fs.readFileSync(filename, 'utf8'));
+  if (executionKey === 'fault-terminal-rename') {
+    const rename = fs.promises.rename.bind(fs.promises);
+    fs.promises.rename = async (source, target) => {
+      if (target === filename && JSON.parse(await fs.promises.readFile(source, 'utf8')).status === 'exited')
+        throw Object.assign(new Error('fixture: journal destination is locked'), { code: 'EPERM' });
+      return rename(source, target);
+    };
+  }
+  if (executionKey === 'fault-first-read') {
+    const socket = require('node:net').Socket.prototype;
+    const end = socket.end;
+    socket.end = function (chunk, ...args) {
+      if (typeof chunk === 'string' && chunk.includes('"record":')) {
+        socket.end = end;
+        this.destroy(Object.assign(new Error('fixture: Host connection reset'), { code: 'ECONNRESET' }));
+        return this;
+      }
+      return end.call(this, chunk, ...args);
+    };
+  }
+  if (executionKey === 'fault-write-ack') {
+    const socket = require('node:net').Socket.prototype;
+    const end = socket.end;
+    socket.end = function (chunk, ...args) {
+      if (typeof chunk === 'string' && chunk.includes('"stdinApplied":')) {
+        socket.end = end;
+        this.destroy();
+        return this;
+      }
+      return end.call(this, chunk, ...args);
+    };
+  }
+  if (executionKey === 'fault-supervisor-close') {
+    const cp = require('node:child_process');
+    const spawn = cp.spawn;
+    cp.spawn = (...args) => {
+      const child = spawn(...args);
+      child.prependOnceListener('close', () => {
+        throw Object.assign(new Error('fixture: unhandled close exception'), { code: 'EIO' });
+      });
+      return child;
+    };
+  }
+  if (executionKey === 'fault-windows-taskkill') {
+    const cp = require('node:child_process');
+    const spawn = cp.spawn;
+    cp.spawn = (program, args, options) =>
+      require('node:path').basename(program).toLowerCase() === 'taskkill.exe'
+        ? spawn(process.execPath, ['-e', 'process.exit(1)'], options)
+        : spawn(program, args, options);
+  }
+}
+` + processWorkerSource,
+  };
+});
 
 const managers: ProcessManager[] = [];
 const directories: string[] = [];
@@ -60,6 +127,134 @@ async function poll(
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
 }
+
+it('recovers a completed process and its output when Windows-style rename contention prevents replacing the journal', async () => {
+  const { root, directory, manager } = await fixture();
+  const key = 'fault-terminal-rename';
+  const started = await manager.start(
+    {
+      program: process.execPath,
+      args: ['-e', "console.log('DURABLE_OUTPUT'); process.exitCode = 7"],
+      cwd: root,
+    },
+    scope,
+    key,
+  );
+  const signalError = vi.fn();
+  const replacement = createProcessManager({ directory, onSupervisorError: signalError });
+  managers.push(replacement);
+  expect(await poll(replacement, started.processId, (p) => p.status === 'exited')).toMatchObject({
+    status: 'exited',
+    exitCode: 7,
+    stdout: 'DURABLE_OUTPUT\n',
+    outputComplete: true,
+  });
+  const filename = path.join(directory, started.processId + '.json');
+  expect(JSON.parse(await readFile(filename, 'utf8')).status).toBe('running');
+  expect(JSON.parse(await readFile(filename + '.result', 'utf8'))).toMatchObject({
+    status: 'exited',
+    exitCode: 7,
+  });
+  expect(await replacement.reconcile(key, scope)).toMatchObject({ status: 'exited', exitCode: 7 });
+  expect(signalError).toHaveBeenCalledExactlyOnceWith(
+    started.processId,
+    scope,
+    key,
+    expect.objectContaining({
+      phase: 'publish-record',
+      code: 'EPERM',
+    }),
+  );
+}, 10_000);
+
+it('rechecks the same supervisor after it drops a status response', async () => {
+  const { root, manager } = await fixture();
+  const started = await manager.start(
+    {
+      program: process.execPath,
+      args: ['-e', "console.log('READY'); setInterval(() => {}, 1000)"],
+      cwd: root,
+    },
+    scope,
+    'fault-first-read',
+  );
+  expect(started.status).toBe('running');
+  expect(await poll(manager, started.processId, (p) => p.stdout.includes('READY'))).toMatchObject({
+    status: 'running',
+    pid: started.pid,
+  });
+});
+
+it('checks a lost stdin acknowledgement after restart without sending stdin again', async () => {
+  const { root, directory, manager } = await fixture();
+  const started = await manager.start(
+    { program: process.execPath, args: ['-e', 'process.stdin.pipe(process.stdout)'], cwd: root },
+    scope,
+    'fault-write-ack',
+  );
+  const key = 'saturn:workspace:input-attempt';
+  await expect(
+    manager.write(started.processId, scope, { input: 'RETAINED\n', eof: true }, key),
+  ).rejects.toMatchObject({ code: 'PROCESS_INPUT_UNKNOWN' });
+  const replacement = createProcessManager({ directory });
+  managers.push(replacement);
+  const binding = createWorkspaceTools(root, false, { processManager: replacement }).find(
+    ({ definition }) => definition.name === 'write_process',
+  )!;
+  const context = { ...scope, signal: new AbortController().signal } as ToolContext;
+  const input = { process_id: started.processId };
+  expect(binding.definition.supportsReconcile).toBe(true);
+  await expect(binding.handler.reconcile!(key, context, input)).resolves.toMatchObject({
+    kind: 'completed',
+    result: { toolCallId: 'input-attempt', effect: 'applied' },
+  });
+  await expect(
+    binding.handler.reconcile!('saturn:workspace:missing', context, input),
+  ).resolves.toBeUndefined();
+  await expect(
+    binding.handler.reconcile!(key, { ...context, agentId: 'elsewhere' as ToolContext['agentId'] }, input),
+  ).rejects.toMatchObject({ code: 'PROCESS_NOT_FOUND' });
+  expect(await poll(replacement, started.processId, ({ status }) => status === 'exited')).toMatchObject({
+    stdout: 'RETAINED\n',
+  });
+});
+
+it('retains an observed exit and the original supervisor exception if output finalization is interrupted', async () => {
+  const { root, directory, manager } = await fixture();
+  const key = 'fault-supervisor-close';
+  const shell = createWorkspaceTools(root, false, { processManager: manager, streamlined: true }).find(
+    ({ definition }) => definition.name === 'shell',
+  )!;
+  const input = { command: 'echo PARTIAL_OUTPUT' };
+  const observation = await shell.handler.invoke(input, {
+    ...scope,
+    executionKey: key,
+    workingDirectory: root,
+    signal: new AbortController().signal,
+    resources: await shell.handler.resolveResources!(input, root),
+  } as unknown as ToolContext);
+  expect(observation).toMatchObject({
+    effect: 'applied',
+    outcome: {
+      status: 'error',
+      error: { code: 'PROCESS_OUTPUT_INCOMPLETE', retryable: false },
+      data: { exit_code: 0, output_complete: false, stdout: expect.stringContaining('PARTIAL_OUTPUT') },
+    },
+  });
+  const restarted = createProcessManager({ directory, onSupervisorError: vi.fn() });
+  managers.push(restarted);
+  const recovered = await restarted.reconcile(key, scope);
+  expect(recovered).toMatchObject({ exitCode: 0, exitedBeforeStop: true, stopReason: 'supervisor-shutdown' });
+  expect(
+    JSON.parse(await readFile(path.join(directory, recovered!.processId + '.json'), 'utf8')),
+  ).toMatchObject({
+    supervisorError: {
+      code: 'EIO',
+      phase: 'supervisor-exception',
+      message: 'fixture: unhandled close exception',
+    },
+  });
+});
 
 describe('host process environment', () => {
   it('canonicalizes PATH and excludes credentials and arbitrary variables', () => {
@@ -369,35 +564,39 @@ describe('durable process manager', () => {
     expect(process.kill(process.pid, 0)).toBe(true);
   });
 
-  it('enforces an independent hard deadline and Run deadline across manager replacement', async () => {
-    const { root, directory } = await fixture();
-    // The deadline includes supervisor/target startup. Leave enough time for
-    // those OS operations under concurrent Host tests, then allow the bounded
-    // 3-second tree cleanup to finish before asserting its confirmed result.
-    const runDeadline = Date.now() + 2500;
-    const limited = createProcessManager({ directory, getRunDeadline: async () => runDeadline });
-    managers.push(limited);
-    const started = await limited.start(
-      {
-        program: process.execPath,
-        args: ['-e', "console.log('DEADLINE_OUTPUT'); setInterval(() => {}, 1000)"],
-        cwd: root,
-        timeoutMs: 10000,
-      },
-      scope,
-      'deadline',
-    );
-    expect(started.deadlineAt).toBe(runDeadline);
-    const restarted = createProcessManager({ directory });
-    managers.push(restarted);
-    expect(
-      await poll(restarted, started.processId, (value) => value.status === 'exited', scope, 8000),
-    ).toMatchObject({
-      terminationConfirmed: true,
-      stopReason: 'deadline',
-      stdout: 'DEADLINE_OUTPUT\n',
-    });
-  }, 15000);
+  it.each([10_000, null])(
+    'enforces the Run deadline across manager replacement with timeout %s',
+    async (timeoutMs) => {
+      const { root, directory } = await fixture();
+      // The deadline includes supervisor/target startup. Leave enough time for
+      // those OS operations under concurrent Host tests, then allow the bounded
+      // 3-second tree cleanup to finish before asserting its confirmed result.
+      const runDeadline = Date.now() + 2500;
+      const limited = createProcessManager({ directory, getRunDeadline: async () => runDeadline });
+      managers.push(limited);
+      const started = await limited.start(
+        {
+          program: process.execPath,
+          args: ['-e', "console.log('DEADLINE_OUTPUT'); setInterval(() => {}, 1000)"],
+          cwd: root,
+          timeoutMs,
+        },
+        scope,
+        'deadline',
+      );
+      expect(started.deadlineAt).toBe(runDeadline);
+      const restarted = createProcessManager({ directory });
+      managers.push(restarted);
+      expect(
+        await poll(restarted, started.processId, (value) => value.status === 'exited', scope, 8000),
+      ).toMatchObject({
+        terminationConfirmed: true,
+        stopReason: 'deadline',
+        stdout: 'DEADLINE_OUTPUT\n',
+      });
+    },
+    15000,
+  );
 
   it('stops descendants and restricts lifecycle cleanup to the requested Run', async () => {
     const { root, manager } = await fixture();
@@ -486,7 +685,6 @@ describe('durable process manager', () => {
     'kills the direct child but preserves unknown tree status when Windows tree termination is unavailable',
     async () => {
       const { root, manager } = await fixture();
-      vi.stubEnv('SystemRoot', root);
       const started = await manager.start(
         {
           program: process.execPath,
@@ -494,7 +692,7 @@ describe('durable process manager', () => {
           cwd: root,
         },
         scope,
-        'fallback',
+        'fault-windows-taskkill',
       );
       const stopped = await manager.stop(started.processId, scope);
       expect(stopped).toMatchObject({ status: 'unknown', terminationConfirmed: false });

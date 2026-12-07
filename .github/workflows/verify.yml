@@ -48,38 +48,8 @@ jobs:
         env:
           PYTHONUTF8: '1'
       - run: pnpm verify --workspace
-      - name: Verify workspace boundaries and runtime contracts
-        run: >-
-          pnpm test
-          tests/boundaries.test.ts
-          packages/core/src/core.test.ts
-          packages/protocol/src/skills.test.ts
-          packages/tools/src/container-sandbox.test.ts
-          apps/runtime-host/src/sandbox-job.test.ts
-          tests/sandbox-execution-layer.test.ts
-          packages/tools/test/process-manager.test.ts
-          packages/tools/test/workspace.test.ts
-          tests/storage-artifacts.test.ts
-          tests/storage-regressions.test.ts
-          tests/host-admission.test.ts
-          tests/host-configuration.test.ts
-          tests/host-cli.test.ts
-          packages/storage/src/store.test.ts
-          apps/cli/src/provider.test.ts
-          apps/cli/src/client.test.ts
-          apps/cli/src/config-lock.test.ts
-          apps/cli/src/export.test.ts
-          apps/cli/src/host-launcher.test.ts
-          apps/cli/src/repl.test.ts
-          apps/cli/src/skill-cli.test.ts
-          tests/single-host-mode.test.ts
-          tests/request-context-pinning.test.ts
-          tests/host-context-extensions.test.ts
-          apps/runtime-host/src/skills-runtime.test.ts
-          apps/runtime-host/src/provider-catalog.test.ts
-          apps/runtime-host/src/cordis/plugin-loader.test.ts
-          apps/runtime-host/src/cordis/tools/web-search-tools-plugin.test.ts
-          --maxWorkers 1
+      - name: Run the full test suite
+        run: pnpm test
 
   core-runtime:
     strategy:
@@ -105,3 +75,6 @@ jobs:
       - name: Verify the platform archive
         shell: bash
         run: python -B scripts/verify-release.py dist/release/*.zip --scenarios
+      - name: Run the full Windows test suite
+        if: runner.os == 'Windows'
+        run: pnpm test

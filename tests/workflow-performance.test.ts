@@ -113,7 +113,7 @@ async function sample(cliEntry: string) {
       samples.push({ kind, first, final, requests: requestCount });
     }
     expect(JSON.stringify(fixture.requests.at(-1)?.body.input)).toContain('BENCH_DONE_files');
-    child.stdin.end('/exit\n');
+    child.stdin.end('/shutdown\n/exit\n');
     await exited;
     const events: {
       event_type: string;
@@ -153,7 +153,7 @@ async function sample(cliEntry: string) {
     };
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
-      child.stdin.end('/exit\n');
+      child.stdin.end('/shutdown\n/exit\n');
       await exited.catch(() => {});
     }
     await fixture.close();

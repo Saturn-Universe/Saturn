@@ -1,5 +1,6 @@
 import { readFile, rm } from 'node:fs/promises';
 import { parse, stringify, type TomlTable } from 'smol-toml';
+import { loadProviderConfiguration, parseProviderToml } from '@saturn-universe/runtime-host';
 import {
   credentialRefSchema,
   lookupModelMetadata,
@@ -322,6 +323,7 @@ export async function saveProviderLogin(input: LoginConfig, env: NodeJS.ProcessE
     if (input.defaultModel || !profiles.some((p) => p.name === config.default_profile)) {
       config.default_profile = `${input.providerId}/${input.defaultModel ?? models[0]}`;
     }
+    parseProviderToml(stringify(config));
     if (input.credentialRef) await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
     else await commitAuthUpdate(env, credentialKey, input.apiKey, config);
   });
@@ -402,9 +404,13 @@ export async function removeProviderLogin(
   });
 }
 
-export async function listProviderLogins(env: NodeJS.ProcessEnv, root: string) {
-  const config = await readConfig(env);
-  const profiles = configuredProfiles(config);
+export async function listProviderLogins(env: NodeJS.ProcessEnv, root: string, configFile?: string) {
+  const { catalog, environmentProfile, userProfileNames } = await loadProviderConfiguration(
+    root,
+    configFile,
+    env,
+  );
+  const profiles = catalog?.profiles ?? [];
   if (!profiles.length) return [];
   const { values } = await resolveCredentialMap(root, env);
   const secrets = profiles
@@ -420,8 +426,8 @@ export async function listProviderLogins(env: NodeJS.ProcessEnv, root: string) {
     model: clean(p.modelId),
     configured: Boolean(values.get(p.credentialRef.slice(4))?.trim()),
     supported: true,
-    selected: p.name === config.default_profile,
-    removable: p.layered,
+    selected: p.name === (environmentProfile ?? env.SATURN_PROVIDER_PROFILE ?? catalog?.defaultProfile),
+    removable: userProfileNames.has(p.name) && p.protocol !== undefined,
   }));
 }
 
@@ -430,21 +436,36 @@ export async function chooseDefault(profile: string, root: string, env: NodeJS.P
     const config = await readConfig(env);
     const item = configuredProfiles(config).find((p) => p.name === profile);
     if (!item || !(await resolveCredentialMap(root, env)).values.get(item.credentialRef.slice(4))?.trim())
-      throw new AuthError('这个模型尚未就绪，请先检查服务和密钥。');
+      throw new AuthError('请从用户配置中选择已配置密钥的模型。');
     config.default_profile = profile;
     await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
   });
+  const { catalog, environmentProfile, userProfileNames } = await loadProviderConfiguration(
+    root,
+    undefined,
+    env,
+  );
+  return (
+    userProfileNames.has(profile) &&
+    (environmentProfile ?? env.SATURN_PROVIDER_PROFILE ?? catalog?.defaultProfile) === profile
+  );
 }
 
-export async function configuredEndpoint(profile: string, root: string, env: NodeJS.ProcessEnv) {
-  const item = configuredProfiles(await readConfig(env)).find((p) => p.name === profile);
+export async function configuredEndpoint(
+  profile: string,
+  root: string,
+  env: NodeJS.ProcessEnv,
+  configFile?: string,
+) {
+  const { catalog } = await loadProviderConfiguration(root, configFile, env);
+  const item = catalog?.profiles.find((p) => p.name === profile);
   if (!item) throw new AuthError('请选择支持对话的模型。');
   const key = (await resolveCredentialMap(root, env)).values.get(item.credentialRef.slice(4));
   if (!key?.trim()) throw new AuthError('尚未填写这个服务的密钥。');
   return {
-    baseUrl: item.modelRoute?.base_url ?? item.baseUrl,
+    baseUrl: item.baseURL,
     model: item.modelId,
     key,
-    protocol: item.modelRoute?.protocol ?? item.protocol,
+    protocol: item.protocol ?? 'openai-responses',
   };
 }
