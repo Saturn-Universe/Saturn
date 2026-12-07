@@ -49,7 +49,7 @@ To try **v0.1.4-dev.1**, run `npm install -g @saturn-universe/cli@0.1.4-dev.1`. 
 
 Type `/provider` on first launch for the interactive provider wizard (OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, OpenCode Go / Zen, or custom endpoints). Saturn starts in `default@1` on your host — **no Docker required**.
 
-In v0.1.4-dev.1, exiting the terminal detaches it from the workspace Host. Open the session again to follow the same task. If the task paused, type `continue`. When a tool outcome needs review, `/reconcile` shows any retained handle, reason, or partial output. If you verify that the operation took effect, you can record that finding and continue while the full tool result remains unavailable. Retry only after verifying that the operation took no effect.
+In v0.1.4-dev.1, you can leave the interactive UI while the workspace Host continues a submitted task. Open the session again to follow the same task. If the task paused, type `continue`. When a tool outcome needs review, `/reconcile` shows any retained handle, reason, or partial output. If you verify that the operation took effect, you can record that finding and continue while the full tool result remains unavailable. Retry only after verifying that the operation took no effect.
 
 <details>
 <summary>Other installation options (sandbox image installer / build from source)</summary>

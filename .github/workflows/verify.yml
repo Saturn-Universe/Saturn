@@ -75,3 +75,6 @@ jobs:
       - name: Verify the platform archive
         shell: bash
         run: python -B scripts/verify-release.py dist/release/*.zip --scenarios
+      - name: Run the full Windows test suite
+        if: runner.os == 'Windows'
+        run: pnpm test
