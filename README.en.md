@@ -27,6 +27,7 @@
 <p>
   <a href="https://saturn-universe.github.io/Saturn-docs/en/">Docs Site</a> ·
   <a href="#quickstart">Quickstart</a> ·
+  <a href="https://saturn-universe.github.io/Saturn-docs/en/changelog">Changelog</a> ·
   <a href="#modes--hot-swap">Modes</a> ·
   <a href="#remote-team-collaboration">Remote Teams</a> ·
   <a href="#zero-secret-sandboxes">Sandboxes</a> ·

@@ -16,6 +16,7 @@ import {
   type ProviderPresetStatus,
 } from './provider.js';
 import { customProtocols } from './provider-wizard.js';
+import { enrichPrices } from './provider-pricing.js';
 import {
   padEndDisplay,
   segmentGraphemes,
@@ -48,6 +49,7 @@ export interface ProviderWizardDeps {
   readonly inspectPresets?: typeof inspectProviderPresets;
   readonly suggestName?: typeof suggestCustomProviderName;
   readonly discoverModels?: typeof discoverProviderModels;
+  readonly enrichModels?: typeof enrichPrices;
   readonly saveLogin?: typeof saveProviderLogin;
   readonly resolveEndpoint?: typeof configuredEndpoint;
   readonly runModelTest?: typeof testModel;
@@ -683,6 +685,21 @@ export function createProviderWizardSession(
     const keyToSave = apiKey;
     const refToSave = credentialRef;
     void (async () => {
+      const manual = models.filter((id) => !discovered.some((model) => model.id === id));
+      let metadata: readonly DiscoveredModel[] = [];
+      if (manual.length && (protocol === 'anthropic' || protocol === 'openai-chat')) {
+        const controller = new AbortController();
+        activeAbort = controller;
+        metadata = await (deps.enrichModels ?? enrichPrices)(
+          resolvedBaseUrl(),
+          manual.map((id) => ({ id })),
+          undefined,
+          controller.signal,
+          protocol,
+        );
+        if (closed || activeAbort !== controller || controller.signal.aborted) return;
+        activeAbort = undefined;
+      }
       await saveLogin(
         {
           providerId: id,
@@ -691,7 +708,7 @@ export function createProviderWizardSession(
           apiKey: keyToSave,
           ...(refToSave ? { credentialRef: refToSave } : {}),
           models,
-          discovered,
+          discovered: [...discovered, ...metadata],
           ...(expectedExisting === undefined ? {} : { expectedExisting }),
           defaultModel,
         },

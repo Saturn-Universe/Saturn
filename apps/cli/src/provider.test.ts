@@ -542,6 +542,45 @@ output_per_million = 1.25
     });
   });
 
+  it('records automatic cache evidence for the selected provider model without an extra prompt', async () => {
+    const baseUrl = 'https://api.anthropic.com/v1';
+    const prices = vi
+      .fn<typeof import('./provider-pricing.js').enrichPrices>()
+      .mockImplementation(async (_, models) =>
+        models.map((model) => ({
+          ...model,
+          promptCacheAuto: { baseUrl, protocol: 'anthropic', mode: 'anthropic-messages' },
+        })),
+      );
+    const probe = vi.fn<typeof probeProviderEndpoint>();
+    await runProviderCommand(['add', 'anthropic', '--api-key', secret, '--models', 'claude-fable-5'], {
+      env,
+      root,
+      prices,
+      probe,
+      writeLine: () => {},
+    });
+    expect(probe).not.toHaveBeenCalled();
+    expect(prices).toHaveBeenCalledExactlyOnceWith(
+      baseUrl,
+      [{ id: 'claude-fable-5' }],
+      undefined,
+      undefined,
+      'anthropic',
+    );
+    expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
+      providers: {
+        anthropic: {
+          model_overrides: {
+            'claude-fable-5': {
+              prompt_cache_auto: { base_url: baseUrl, protocol: 'anthropic', mode: 'anthropic-messages' },
+            },
+          },
+        },
+      },
+    });
+  });
+
   it('writes only checked models and keeps the first checked model as the default', async () => {
     const probe = vi.fn<typeof probeProviderEndpoint>().mockResolvedValue({
       protocol: 'openai-responses',

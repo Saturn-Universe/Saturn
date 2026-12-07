@@ -12,6 +12,7 @@ import {
 import type {
   JsonValue,
   RunId,
+  TeamChildWait,
   TeamConfig,
   TeamMemberActionResult,
   ToolBinding,
@@ -21,6 +22,15 @@ import type {
 
 export const spawnTeamToolName = 'spawn_team';
 export const teamNotifyParentToolName = 'team_notify_parent';
+export const teamWaitToolName = 'team_wait';
+
+export type SpawnWorkerChildren = (
+  context: ToolContext,
+  reason: string,
+  team: TeamConfig,
+) => Promise<
+  { readonly status: 'admitted' | 'replayed' } | { readonly status: 'rejected'; readonly message: string }
+>;
 
 export interface SpawnTeamCallerContext {
   readonly memberId: string;
@@ -41,6 +51,7 @@ export interface CreateSpawnTeamToolOptions {
   readonly includeWorkerExecution?: boolean;
   readonly resolveCaller?: (ctx: ToolContext) => Promise<SpawnTeamCallerContext>;
   readonly resolveModeRef?: (selector: string) => string | undefined;
+  readonly spawnWorkerChildren?: SpawnWorkerChildren;
 }
 
 interface SpawnTeamInput {
@@ -68,14 +79,17 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
   const resolveModeRef = options?.resolveModeRef;
   const extended = includeSandboxProfile || includeWorkSubpath;
   const legacyLimits = options?.legacyLimits === true;
-  const version = includeWorkerExecution ? 7 : resolveModeRef ? 6 : extended ? 5 : 4;
+  const dispatch = options?.spawnWorkerChildren;
+  const version = dispatch ? 8 : includeWorkerExecution ? 7 : resolveModeRef ? 6 : extended ? 5 : 4;
   return {
     definition: {
       name: spawnTeamToolName,
       version: String(legacyLimits ? version - 3 : version),
-      description: extended
-        ? "Default to handling single-file, single-binary, simple linear verification, or short-command tasks directly as a single agent; do NOT spawn workers for simple static checks, a single debugging session, or short validation scripts. Call spawn_team only when the task genuinely contains 2+ time-consuming, independent modules or subsystems (e.g., separate services, frontend/backend splits, or parallel multi-module analysis in a large codebase) where you need parallel coverage while occupied elsewhere. Give each worker a strictly non-overlapping scope and concrete deliverable so teammates do not repeat identical baseline checks. members[].parent is optional and defaults to the current caller ('main' for the main session, or your own member ID for a Depth-1 worker; main-session aliases 'coordinator', 'root', and 'self' automatically normalize to 'main'). End your turn immediately with NO further tool calls after calling this tool so the runtime executes the team workers and returns their reports in the next turn."
-        : 'Default to handling single-file, single-binary, simple linear verification, or short-command tasks directly as a single agent; do NOT spawn workers for simple static checks, a single debugging session, or short validation scripts. Call spawn_team only when the task genuinely contains 2+ time-consuming, independent modules or subsystems (e.g., separate services, frontend/backend splits, or parallel multi-module analysis in a large codebase) where you need parallel coverage while occupied elsewhere. Give each worker a strictly non-overlapping scope and concrete deliverable so teammates do not repeat identical baseline checks. End your turn immediately with NO further tool calls after calling this tool so the runtime executes the team workers and returns their reports in the next turn.',
+      description: dispatch
+        ? 'Delegate independent parts of your task to background child workers. Give each child a focused task and an ID. Continue your own work immediately. Use team_wait when you need a result before proceeding.'
+        : extended
+          ? "Default to handling single-file, single-binary, simple linear verification, or short-command tasks directly as a single agent; do NOT spawn workers for simple static checks, a single debugging session, or short validation scripts. Call spawn_team only when the task genuinely contains 2+ time-consuming, independent modules or subsystems (e.g., separate services, frontend/backend splits, or parallel multi-module analysis in a large codebase) where you need parallel coverage while occupied elsewhere. Give each worker a strictly non-overlapping scope and concrete deliverable so teammates do not repeat identical baseline checks. members[].parent is optional and defaults to the current caller ('main' for the main session, or your own member ID for a Depth-1 worker; main-session aliases 'coordinator', 'root', and 'self' automatically normalize to 'main'). End your turn immediately with NO further tool calls after calling this tool so the runtime executes the team workers and returns their reports in the next turn."
+          : 'Default to handling single-file, single-binary, simple linear verification, or short-command tasks directly as a single agent; do NOT spawn workers for simple static checks, a single debugging session, or short validation scripts. Call spawn_team only when the task genuinely contains 2+ time-consuming, independent modules or subsystems (e.g., separate services, frontend/backend splits, or parallel multi-module analysis in a large codebase) where you need parallel coverage while occupied elsewhere. Give each worker a strictly non-overlapping scope and concrete deliverable so teammates do not repeat identical baseline checks. End your turn immediately with NO further tool calls after calling this tool so the runtime executes the team workers and returns their reports in the next turn.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -159,7 +173,7 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
       },
       source: { kind: 'builtin' },
       effects: 'read',
-      supportsIdempotencyKey: false,
+      supportsIdempotencyKey: Boolean(dispatch),
       supportsReconcile: false,
       concurrency: 'serial_per_run',
       timeoutMs: 10000,
@@ -257,7 +271,7 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
             rootId: caller.memberId,
             maxDepth: caller.maxDepth - caller.depth,
           });
-          if (caller.historicalMemberIds || caller.maxRunWorkers !== undefined)
+          if (!dispatch && (caller.historicalMemberIds || caller.maxRunWorkers !== undefined))
             validateSpawnTeamRunLimits(
               team,
               caller.historicalMemberIds ?? new Set(),
@@ -274,6 +288,18 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
             };
           }
           throw err;
+        }
+        if (dispatch) {
+          const result = await dispatch(ctx, reason, team);
+          if (result.status === 'rejected') return invalidTeam(result.message);
+          return {
+            effect: 'applied',
+            outcome: {
+              status: 'success',
+              content: [{ type: 'text', text: 'Child workers accepted. Continue your own task.' }],
+              data: { kind: spawnTeamToolName, memberIds: team.members.map(({ id }) => id) },
+            },
+          };
         }
         const teamData: { [key: string]: JsonValue } = {
           members: members.map((member) => ({ ...member })),
@@ -302,6 +328,50 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
   };
 }
 
+export function createTeamWaitTool(
+  children: (context: ToolContext) => Promise<readonly string[]>,
+): ToolBinding {
+  return {
+    definition: {
+      name: teamWaitToolName,
+      version: '1',
+      description:
+        'Yield while you need reports from your direct child workers. Omit memberIds to wait for all direct children. Use mode any to resume as soon as a selected child reports.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          memberIds: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'string' } },
+          mode: { type: 'string', enum: ['any', 'all'] },
+        },
+        additionalProperties: false,
+      },
+      source: { kind: 'builtin' },
+      effects: 'read',
+      supportsIdempotencyKey: false,
+      supportsReconcile: false,
+      concurrency: 'parallel',
+      timeoutMs: 5000,
+    },
+    handler: {
+      async invoke(input, context): Promise<ToolObservation> {
+        const direct = await children(context);
+        const selection = input as unknown as Partial<TeamChildWait>;
+        const memberIds = [...(selection.memberIds ?? direct)];
+        if (!memberIds.length || memberIds.some((id) => !direct.includes(id)))
+          return invalidTeam('team_wait requires at least one direct child worker belonging to this Run.');
+        return {
+          effect: 'none',
+          outcome: {
+            status: 'success',
+            content: [{ type: 'text', text: 'Waiting for the selected child reports where required.' }],
+            data: { kind: teamWaitToolName, memberIds, mode: selection.mode ?? 'all' },
+          },
+        };
+      },
+    },
+  };
+}
+
 function invalidTeam(message: string): ToolObservation {
   return {
     effect: 'none',
@@ -316,6 +386,7 @@ export interface TeamNotifyParentCallerContext {
   readonly memberId: string;
   readonly parentId?: string | null;
   readonly depth: number;
+  readonly asyncWorker?: boolean;
 }
 
 export interface TeamNotifyParentDelivery {
@@ -330,6 +401,7 @@ export interface TeamNotifyParentDelivery {
 export interface CreateTeamNotifyParentToolOptions {
   readonly resolveCaller?: (ctx: ToolContext) => Promise<TeamNotifyParentCallerContext>;
   readonly notifyParent?: (delivery: TeamNotifyParentDelivery) => Promise<void>;
+  readonly asyncWorkers?: boolean;
 }
 
 interface TeamNotifyParentInput {
@@ -341,9 +413,10 @@ export function createTeamNotifyParentTool(options?: CreateTeamNotifyParentToolO
   return {
     definition: {
       name: teamNotifyParentToolName,
-      version: '1',
-      description:
-        'Depth-1 Worker only: send a lightweight non-blocking incremental update to your parent coordinator (main) without terminating or interrupting your own turn. Use this to report key milestones, remote instance quota/cooldown blocks, or cross-challenge clues.',
+      version: options?.asyncWorkers ? '2' : '1',
+      description: options?.asyncWorkers
+        ? 'Send a non-blocking progress update to your direct parent. Continue your current work after sending it.'
+        : 'Depth-1 Worker only: send a lightweight non-blocking incremental update to your parent coordinator (main) without terminating or interrupting your own turn. Use this to report key milestones, remote instance quota/cooldown blocks, or cross-challenge clues.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -385,7 +458,11 @@ export function createTeamNotifyParentTool(options?: CreateTeamNotifyParentToolO
         const caller = options?.resolveCaller
           ? await options.resolveCaller(ctx)
           : { memberId: 'main', parentId: null, depth: 0 };
-        if (caller.depth !== 1 || caller.memberId === 'main' || !caller.parentId) {
+        if (
+          (caller.depth !== 1 && !(options?.asyncWorkers && caller.asyncWorker)) ||
+          caller.memberId === 'main' ||
+          !caller.parentId
+        ) {
           return notifyError(
             'TEAM_NOTIFY_FORBIDDEN',
             `team_notify_parent is only available to Depth-1 workers (caller "${caller.memberId}" has depth=${caller.depth})`,

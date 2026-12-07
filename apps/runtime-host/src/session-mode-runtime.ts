@@ -54,6 +54,7 @@ export interface WorkerModeMounts {
   find(runId: RunId, agentSessionId: AgentSessionId): WorkerModeRuntime | undefined;
   release(runId: RunId, agentSessionId?: AgentSessionId): Promise<void>;
   wake(runId: RunId): Promise<void>;
+  spawnWorkerChildren: ReturnType<typeof createRunLoop>['spawnWorkerChildren'];
   watchOperatorRequest(runId: RunId, request: ToolApprovalRequest): void;
   unwatchOperatorRequest(requestId: ApprovalId): void;
 }
@@ -75,6 +76,7 @@ interface ModeRuntime {
   close(): Promise<void>;
   stopRuns(): Promise<void>;
   wakeTeam(runId: RunId): Promise<void> | undefined;
+  spawnWorkerChildren: ReturnType<typeof createRunLoop>['spawnWorkerChildren'];
   expireOperatorRequest(runId: RunId, requestId: ApprovalId): Promise<void>;
   readonly worker: WorkerModeRuntime;
 }
@@ -188,6 +190,13 @@ export async function createSessionModeRuntime({
       const { config } = await store.environmentReader.load(runId);
       const ref = resolveModeSelector(config.modeRef, availableModes)?.ref ?? defaultRef;
       await mounts.get(ref)?.runtime.wakeTeam(runId);
+    },
+    async spawnWorkerChildren(caller, reason, team) {
+      const { config } = await store.environmentReader.load(caller.runId);
+      const ref = resolveModeSelector(config.modeRef, availableModes)?.ref ?? defaultRef;
+      const owner = mounts.get(ref)?.runtime;
+      if (!owner) throw new RuntimeError('INVALID_RUN_STATE', 'Run Mode is unavailable for child dispatch');
+      return owner.spawnWorkerChildren(caller, reason, team);
     },
   };
 

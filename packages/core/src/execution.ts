@@ -98,10 +98,20 @@ export function agentExecutionRole(config: RunConfig, membership?: RunAgent): Ag
   return primaryAgentRole(config);
 }
 
-export const compactToolSetVersion = '10';
+export const legacyCompactToolSetVersion = '10';
+export const compactToolSetVersion = '11';
+export const compactMcpToolSetPrefix = 'mcp-compact-v2-';
 
 export function isCompactToolSet(version: string): boolean {
-  return version === compactToolSetVersion || version.startsWith('mcp-compact-');
+  return (
+    version === legacyCompactToolSetVersion ||
+    version === compactToolSetVersion ||
+    version.startsWith('mcp-compact-')
+  );
+}
+
+export function hasStableCompactTools(version: string): boolean {
+  return version === compactToolSetVersion || version.startsWith(compactMcpToolSetPrefix);
 }
 
 export function configForDerivedAgent(
@@ -250,7 +260,11 @@ export function slimResponsesPlan(
     .join('\n\n');
   const initialBackground = messages.filter(
     (message): message is BackgroundHistoryMessage =>
-      message.role === 'user' && 'sourceBackgroundId' in message,
+      message.role === 'user' &&
+      'sourceBackgroundId' in message &&
+      !plan.appendedBackground?.some(
+        ({ sourceBackgroundId }) => sourceBackgroundId === message.sourceBackgroundId,
+      ),
   );
   return {
     ...rest,

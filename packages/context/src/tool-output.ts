@@ -17,6 +17,7 @@ const queryContextLines = 2;
 export interface ModelToolOutcomeOptions {
   readonly contextWindow?: number;
   readonly inlineLimit?: number;
+  readonly canReadRetainedResult?: boolean;
 }
 
 export interface ToolResultTextPageOptions {
@@ -153,7 +154,11 @@ export function modelToolOutcome(result: ToolResult, options?: ModelToolOutcomeO
   const textBuf = Buffer.from(rawText, 'utf8');
   const totalBytes = textBuf.length;
   const totalLines = rawText.length === 0 ? 0 : rawText.split(/\r?\n/).length;
-  const pointer = `Output truncated (${totalBytes} bytes, ${totalLines} lines). Read with read_tool_result, tool_call_id=${toolCallId}, byte_offset=0 (supports max_bytes, line_offset, line_count, query).`;
+  const omission = `Output truncated (${totalBytes} bytes, ${totalLines} lines).`;
+  const pointer =
+    options?.canReadRetainedResult === false
+      ? omission
+      : `${omission} Read with read_tool_result, tool_call_id=${toolCallId}, byte_offset=0 (supports max_bytes, line_offset, line_count, query).`;
 
   if (outcome.status !== 'success') {
     const { data: originalData, ...base } = outcome;

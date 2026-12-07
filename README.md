@@ -27,6 +27,7 @@
 <p>
   <a href="https://saturn-universe.github.io/Saturn-docs/">官方文档站</a> ·
   <a href="#快速开始">快速开始</a> ·
+  <a href="https://saturn-universe.github.io/Saturn-docs/changelog">更新日志</a> ·
   <a href="#mode-生态与热切换">Mode 生态</a> ·
   <a href="#多角色远程团队协作">远程协作</a> ·
   <a href="#零凭据容器沙箱">沙箱隔离</a> ·

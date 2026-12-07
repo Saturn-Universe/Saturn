@@ -1522,7 +1522,9 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
           for (const member of team.members) {
             if (member.id === 'main') continue;
             const status =
-              member.status === 'waiting' && parentIds.has(member.id) ? 'waiting_children' : member.status;
+              member.status === 'waiting' && (member.childWait || parentIds.has(member.id))
+                ? 'waiting_children'
+                : member.status;
             upsertSatellite({
               id: member.id,
               role: 'worker',
@@ -1687,7 +1689,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
                 role === 'worker' &&
                 event.type === 'tool.call.settled' &&
                 event.toolName === 'spawn_team' &&
-                event.toolStatus === 'success'
+                event.toolStatus === 'success' &&
+                !event.asyncChildDispatch
               )
                 pendingSubspawns.add(event.memberId);
               if (
@@ -1720,7 +1723,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
               ) {
                 // A successful tool result records a request. The scheduler decides admission after this turn.
                 const status =
-                  existing?.status === 'waiting_children'
+                  existing?.status === 'waiting_children' || event.waitingOnChildren
                     ? 'waiting_children'
                     : pendingSubspawns.has(event.memberId)
                       ? 'delegating'

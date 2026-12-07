@@ -12,6 +12,11 @@ export interface DiscoveredModel {
   readonly id: string;
   readonly protocol?: ProviderProtocol;
   readonly baseUrl?: string;
+  readonly promptCacheAuto?: {
+    readonly baseUrl: string;
+    readonly protocol: 'anthropic' | 'openai-chat';
+    readonly mode: 'off' | 'anthropic-messages';
+  };
   readonly tools?: boolean;
   readonly structuredOutput?: boolean;
   readonly images?: boolean;
@@ -57,6 +62,36 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+}
+
+export function discoveredPromptCache(
+  id: string,
+  baseUrl: string,
+  protocol: ProviderProtocol | undefined,
+  row: Record<string, unknown>,
+): DiscoveredModel['promptCacheAuto'] {
+  if ((protocol !== 'anthropic' && protocol !== 'openai-chat') || (row.id !== undefined && row.id !== id))
+    return undefined;
+  const route = protocol === 'anthropic' ? 'messages' : 'chat-completions';
+  const api = record(record(row.api)?.[route]);
+  const endpoint = normalizeProviderBaseUrl(baseUrl);
+  if (
+    endpoint === undefined ||
+    typeof api?.base_url !== 'string' ||
+    normalizeProviderBaseUrl(api.base_url) !== endpoint
+  )
+    return undefined;
+  const cache = record(row.capabilities)?.cache;
+  if (cache === false) return { baseUrl: endpoint, protocol, mode: 'off' };
+  // Implicit caching does not establish support for an additional Chat Completions wire field.
+  if (protocol !== 'anthropic') return undefined;
+  const implicit = record(cache)?.implicit;
+  const explicit = record(cache)?.explicit;
+  const targets = record(explicit)?.targets;
+  if (Array.isArray(targets) && targets.includes('messages'))
+    return { baseUrl: endpoint, protocol, mode: 'anthropic-messages' };
+  if (explicit === undefined && (implicit === true || record(implicit)))
+    return { baseUrl: endpoint, protocol, mode: 'off' };
 }
 
 export function textOutputFromModalities(value: unknown): boolean | undefined {
@@ -364,11 +399,13 @@ function openCodeModels(value: unknown, catalogUrl: string, apiKey: string): Dis
     const contextWindow = tokenLimit(limit?.context);
     const maxOutputTokens = tokenLimit(limit?.output);
     const pricing = openCodePricing(row.cost);
+    const promptCacheAuto = discoveredPromptCache(id, route.baseUrl, route.protocol, row);
     const displayName = safeDisplayName(row.name, apiKey);
     models.set(id, {
       id,
       protocol: route.protocol,
       baseUrl: route.baseUrl,
+      ...(promptCacheAuto ? { promptCacheAuto } : {}),
       textOutput: true,
       ...(displayName ? { displayName } : {}),
       ...(contextWindow === undefined ? {} : { contextWindow, contextSource: 'gateway' }),

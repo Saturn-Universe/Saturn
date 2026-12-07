@@ -20,6 +20,7 @@ const member = z.object({
   agentSessionId: brandedId<'agent-session'>(),
   turnId: brandedId<'turn'>().optional(),
   status: workStatus,
+  childWait: z.object({ memberIds: z.array(id), mode: z.enum(['any', 'all']) }).optional(),
   stopRequest: z
     .object({
       requestedBy: z.literal('main'),

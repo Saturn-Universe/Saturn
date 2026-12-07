@@ -83,6 +83,10 @@ describe('tool-output', () => {
       expect(text).toContain('tool_call_id=call-big, byte_offset=0');
       expect(text).toContain('query');
     }
+    const withoutReader = JSON.stringify(modelToolOutcome(largeResult, { canReadRetainedResult: false }));
+    expect(Buffer.byteLength(withoutReader)).toBeLessThanOrEqual(8192);
+    expect(withoutReader).toContain('Output truncated');
+    expect(withoutReader).not.toContain('read_tool_result');
   });
 
   it('keeps UTF-8 boundaries safe in head+tail previews', () => {

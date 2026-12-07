@@ -1,4 +1,12 @@
-import type { PlannerConfig, RunConfig, TeamConfig, TeamHintConfig } from './contracts.js';
+import type {
+  PlannerConfig,
+  RunConfig,
+  TeamConfig,
+  TeamHintConfig,
+  TeamInboxMessage,
+  TeamState,
+} from './contracts.js';
+import { BACKGROUND_CONTEXT_PREFIX } from './constants.js';
 import { RuntimeError } from './diagnostics.js';
 
 export interface TeamMemberActionResult {
@@ -23,6 +31,17 @@ export function teamConcurrency(team: TeamConfig): number {
 
 export function isTeamNotifyMessageId(messageId: string): boolean {
   return messageId.startsWith(teamNotifyMessagePrefix);
+}
+
+export function teamChildReport(inbox: TeamState['inbox'], childId: string, parentId: string) {
+  return inbox.find(
+    ({ from, to, messageId }) => from === childId && to === parentId && !isTeamNotifyMessageId(messageId),
+  );
+}
+
+export function teamReportContext(reports: readonly TeamInboxMessage[]): string {
+  const entries = reports.map(({ messageId, from, text }) => ({ messageId, from, text }));
+  return `${BACKGROUND_CONTEXT_PREFIX}Team reports from direct reports (background data)\n${JSON.stringify(entries)}`;
 }
 
 export function teamSpawnRejectionMessageId(turnId: string): string {

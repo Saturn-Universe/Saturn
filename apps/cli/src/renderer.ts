@@ -52,6 +52,8 @@ export interface RenderProgressEvent {
   readonly memberId?: string;
   readonly agentSessionId?: string;
   readonly turnId?: string;
+  readonly waitingOnChildren?: boolean;
+  readonly asyncChildDispatch?: boolean;
   readonly stepId?: string;
   readonly step?: { readonly kind?: string };
   readonly requestId?: string;
