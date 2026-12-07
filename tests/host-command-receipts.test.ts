@@ -1,3 +1,4 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { mkdir, mkdtemp, writeFile, rename } from 'node:fs/promises';
@@ -357,7 +358,7 @@ it('deduplicates the caller command across configuration, restart, lost reply, r
     ).toMatchObject({ ok: false, error: { code: 'IDEMPOTENCY_CONFLICT' } });
     await shutdown();
     const store = await openSqliteStore({
-      filename: path.join(root, '.saturn/runtime.sqlite'),
+      filename: path.join(workspaceDataDir(root), 'runtime.sqlite'),
       instanceId: 'identity-audit',
     });
     const backup = path.join(root, 'identity-backup.sqlite');
@@ -401,8 +402,14 @@ it('deduplicates the caller command across configuration, restart, lost reply, r
       await restoredStore.close();
     }
     // Host intentionally binds a database to its original workspace root.
-    await rename(path.join(root, '.saturn/runtime.sqlite'), path.join(root, '.saturn/before-restore.sqlite'));
-    await rename(path.join(restored, '.saturn/runtime.sqlite'), path.join(root, '.saturn/runtime.sqlite'));
+    await rename(
+      path.join(workspaceDataDir(root), 'runtime.sqlite'),
+      path.join(workspaceDataDir(root), 'before-restore.sqlite'),
+    );
+    await rename(
+      path.join(restored, '.saturn/runtime.sqlite'),
+      path.join(workspaceDataDir(root), 'runtime.sqlite'),
+    );
     host = startHost(root, file, env, children);
     await host.ready;
     expect(await send(command, id)).toEqual(result);

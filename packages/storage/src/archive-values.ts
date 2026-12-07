@@ -1,0 +1,230 @@
+import { createHash } from 'node:crypto';
+import { packStrings, unpackStrings } from './archive-strings.js';
+import { compressArchive, decodeVector, encodeVector, expandArchive } from './archive-vectors.js';
+
+type Primitive = null | number | boolean;
+type ColumnGroup = { keys: number[]; cols: number[] };
+type VariableGroup = { lengths: number; data: number };
+interface Directory {
+  groups: (ColumnGroup | VariableGroup)[];
+  ids: number;
+  idSizes: number;
+  textSizes: number;
+  primitives: number;
+  shapes: number;
+  roots: number;
+  sizes: number[];
+}
+type DecodedGroup = { keys: string[]; columns: number[][] } | { offsets: number[]; children: number[] };
+const magic = Buffer.from('SATPACK1');
+const checksum = (bytes: Buffer) => createHash('sha256').update(bytes).digest();
+
+// Tokens are integer indices tagged modulo three: string, scalar or container.
+// Store one copy of each distinct container. Common object shapes share a column
+// per key. Arrays and wide maps use variable-length rows.
+export class ArchiveWriter {
+  private readonly strings = new Map<string, number>();
+  private readonly primitives = new Map<Primitive, number>();
+  private readonly nodeShapes: number[] = [];
+  private readonly shapes = new Map<string, number>();
+  private readonly groups: { keys: number[]; rows: number[][]; seen: Map<string, number> }[] = [];
+  readonly roots: number[] = [];
+
+  constructor() {
+    this.shape('array', []);
+    this.shape('map', []);
+  }
+
+  private shape(key: string, keys: number[]) {
+    let index = this.shapes.get(key);
+    if (index === undefined) {
+      index = this.groups.length;
+      this.shapes.set(key, index);
+      this.groups.push({ keys, rows: [], seen: new Map() });
+    }
+    return index;
+  }
+
+  private string(text: string) {
+    const known = this.strings.get(text);
+    if (known !== undefined) return known * 3;
+    const index = this.strings.size;
+    this.strings.set(text, index);
+    return index * 3;
+  }
+
+  add(value: unknown): number {
+    if (typeof value === 'string') return this.string(value);
+    if (value === null || typeof value === 'number' || typeof value === 'boolean') {
+      const known = this.primitives.get(value);
+      if (known !== undefined) return known;
+      const token = this.primitives.size * 3 + 1;
+      this.primitives.set(value, token);
+      return token;
+    }
+    if (typeof value !== 'object') throw new Error('Expected a JSON value in archive');
+    let shape: number;
+    let children: number[];
+    if (Array.isArray(value)) {
+      shape = 0;
+      children = Array.from(value, (child) => this.add(child ?? null));
+    } else {
+      const record = value as Record<string, unknown>;
+      const keys = Object.keys(record).filter((key) => record[key] !== undefined);
+      if (keys.length > 32) {
+        shape = 1;
+        children = [];
+        for (const key of keys) children.push(this.string(key), this.add(record[key]));
+      } else {
+        const names = keys.map((key) => this.string(key));
+        shape = this.shape(names.join(','), names);
+        children = keys.map((key) => this.add(record[key]));
+      }
+    }
+    const group = this.groups[shape]!;
+    const signature = children.join(',');
+    const known = group.seen.get(signature);
+    if (known !== undefined) return known;
+    const token = this.nodeShapes.length * 3 + 2;
+    group.seen.set(signature, token);
+    group.rows.push(children);
+    this.nodeShapes.push(shape);
+    return token;
+  }
+
+  finish(): Buffer {
+    const parts: Buffer[] = [];
+    const append = (bytes: Buffer) => parts.push(bytes) - 1;
+    const vector = (values: readonly number[], delta = false) => append(encodeVector(values, delta));
+    const strings = packStrings(this.strings);
+    const map = (token: number) => (token % 3 === 0 ? strings.remap[token / 3]! * 3 : token);
+    const groups = this.groups.map(({ rows, keys }, i) => {
+      if (i < 2) {
+        const flat: number[] = [];
+        for (const row of rows) for (const child of row) flat.push(map(child));
+        return { lengths: vector(rows.map((row) => row.length)), data: vector(flat, true) };
+      }
+      return {
+        keys: keys.map(map),
+        cols: keys.map((_, col) =>
+          vector(
+            rows.map((row) => map(row[col]!)),
+            true,
+          ),
+        ),
+      };
+    });
+    const directory: Directory = {
+      groups,
+      ids: append(strings.ids),
+      idSizes: vector(strings.idSizes),
+      textSizes: vector(strings.textSizes),
+      primitives: append(Buffer.from(JSON.stringify([...this.primitives.keys()]))),
+      shapes: vector(this.nodeShapes),
+      roots: vector(this.roots.map(map), true),
+      sizes: parts.map((b) => b.length),
+    };
+    const header = Buffer.from(JSON.stringify(directory));
+    const length = Buffer.alloc(4);
+    length.writeUInt32LE(header.length);
+    const structure = compressArchive(Buffer.concat([length, header, ...parts]), 15);
+    const text = compressArchive(strings.text, 16);
+    const sizes = Buffer.alloc(8);
+    sizes.writeUInt32LE(structure.length);
+    sizes.writeUInt32LE(text.length, 4);
+    const data = Buffer.concat([magic, sizes, structure, text]);
+    return Buffer.concat([data, checksum(data)]);
+  }
+}
+
+export class ArchiveReader {
+  private readonly strings: string[];
+  private readonly primitives: Primitive[];
+  private readonly shapes: number[];
+  private readonly rows: number[];
+  private readonly groups: DecodedGroup[];
+  readonly roots: number[];
+
+  constructor(data: Buffer) {
+    if (
+      !data.subarray(0, 8).equals(magic) ||
+      data.length < 48 ||
+      !checksum(data.subarray(0, -32)).equals(data.subarray(-32))
+    )
+      throw new Error('Invalid Saturn archive digest');
+    const structureSize = data.readUInt32LE(8);
+    if (16 + structureSize + data.readUInt32LE(12) + 32 !== data.length)
+      throw new Error('Invalid archive lengths');
+    const structure = expandArchive(data.subarray(16, 16 + structureSize));
+    const text = expandArchive(data.subarray(16 + structureSize, -32));
+    let offset = 4 + structure.readUInt32LE(0);
+    const directory = JSON.parse(structure.toString('utf8', 4, offset)) as Directory;
+    const parts = directory.sizes.map((size) => {
+      const part = structure.subarray(offset, offset + size);
+      offset += size;
+      return part;
+    });
+    if (offset !== structure.length) throw new Error('Invalid Saturn archive directory');
+    const vector = (id: number, delta = false) => decodeVector(parts[id]!, delta);
+    this.strings = unpackStrings(
+      parts[directory.ids]!,
+      vector(directory.idSizes),
+      text,
+      vector(directory.textSizes),
+    );
+    this.primitives = JSON.parse(parts[directory.primitives]!.toString());
+    this.shapes = vector(directory.shapes);
+    this.roots = vector(directory.roots, true);
+    this.groups = directory.groups.map((group) => {
+      if ('keys' in group)
+        return {
+          keys: group.keys.map((key) => this.strings[key / 3]!),
+          columns: group.cols.map((col) => vector(col, true)),
+        };
+      const offsets = [0];
+      for (const length of vector(group.lengths)) offsets.push(offsets[offsets.length - 1]! + length);
+      return { offsets, children: vector(group.data, true) };
+    });
+    const counts = this.groups.map(() => 0);
+    this.rows = this.shapes.map((id) => {
+      const next = counts[id]!;
+      counts[id] = next + 1;
+      return next;
+    });
+  }
+
+  // Row columns can be indexed without decoding an event body.
+  column(token: number, index: number): number {
+    const node = Math.floor(token / 3);
+    const group = this.groups[this.shapes[node]!]!;
+    if (!('columns' in group)) throw new Error('Expected an archive row');
+    return group.columns[index]![this.rows[node]!]!;
+  }
+
+  get(token: number): unknown {
+    const index = Math.floor(token / 3);
+    if (token % 3 === 0) return this.strings[index];
+    if (token % 3 === 1) return this.primitives[index];
+    const shape = this.shapes[index]!;
+    const group = this.groups[shape]!;
+    const row = this.rows[index]!;
+    if ('columns' in group) {
+      const result: Record<string, unknown> = Object.create(null);
+      group.keys.forEach((key, i) => {
+        result[key] = this.get(group.columns[i]![row]!);
+      });
+      return result;
+    }
+    const start = group.offsets[row]!;
+    const end = group.offsets[row + 1]!;
+    if (shape === 0) {
+      const result: unknown[] = [];
+      for (let i = start; i < end; i++) result.push(this.get(group.children[i]!));
+      return result;
+    }
+    const result: Record<string, unknown> = Object.create(null);
+    for (let i = start; i < end; i += 2)
+      result[String(this.get(group.children[i]!))] = this.get(group.children[i + 1]!);
+    return result;
+  }
+}
