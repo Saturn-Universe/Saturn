@@ -1647,7 +1647,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
             upsertSatellite({
               id: member.id,
               role: 'worker',
-              status: status === 'stopped' ? 'interrupted' : status,
+              status: status === 'stopped' ? 'cancelled' : status,
               task: tasks.get(member.id),
               parentMemberId: member.parent ?? undefined,
             });
@@ -1829,7 +1829,11 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
                 telemetryDirty = true;
               } else if (event.type === 'turn.interrupted') {
                 pendingSubspawns.delete(event.memberId);
-                upsertSatellite({ id: event.memberId, role, status: 'interrupted' });
+                upsertSatellite({
+                  id: event.memberId,
+                  role,
+                  status: event.reason === 'cancelled' ? 'cancelled' : 'interrupted',
+                });
                 telemetryDirty = true;
               } else if (event.type === 'turn.failed') {
                 pendingSubspawns.delete(event.memberId);

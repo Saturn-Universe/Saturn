@@ -419,9 +419,9 @@ function progressEvent(event: RuntimeEvent, memberBySession: ReadonlyMap<string,
     if (event.payload.mergedFiles !== undefined) summary.mergedFiles = [...event.payload.mergedFiles];
   }
   if (event.type === 'run.paused' || event.type === 'turn.paused') summary.reason = event.payload.reason;
-  if (event.type === 'turn.interrupted' && event.payload.budget) {
+  if (event.type === 'turn.interrupted') {
     summary.reason = event.payload.reason;
-    summary.limit = { ...event.payload.budget };
+    if (event.payload.budget) summary.limit = { ...event.payload.budget };
   }
   if (event.type === 'turn.resumed') {
     summary.reason = event.payload.reason;

@@ -117,23 +117,29 @@ function isTerminalSatelliteStatus(status: string): boolean {
   return TERMINAL_SATELLITE_STATUSES.has(status);
 }
 
-function formatSatelliteHeader(visibleCount: number, satellites: readonly OrbitalSatellite[]): string {
-  let doneWorkers = 0;
-  let failedWorkers = 0;
+function satelliteHeaderLines(visibleCount: number, satellites: readonly OrbitalSatellite[], width: number) {
+  const counts = new Map<string, number>();
   for (const sat of satellites) {
-    if (sat.role !== 'worker') continue;
-    if (sat.status === 'completed') doneWorkers += 1;
-    else if (isTerminalSatelliteStatus(sat.status)) failedWorkers += 1;
+    if (sat.role === 'worker' && isTerminalSatelliteStatus(sat.status))
+      counts.set(sat.status, (counts.get(sat.status) ?? 0) + 1);
   }
-  const suffix =
-    doneWorkers > 0 && failedWorkers > 0
-      ? ` · ${doneWorkers}✓ ${failedWorkers}✕`
-      : doneWorkers > 0
-        ? ` · ${doneWorkers} done`
-        : failedWorkers > 0
-          ? ` · ${failedWorkers} failed`
-          : '';
-  return `SATELLITES (${visibleCount}${suffix})`;
+  const groups = [...TERMINAL_SATELLITE_STATUSES]
+    .filter((status) => counts.has(status))
+    .map((status) => `${counts.get(status)} ${status === 'completed' ? 'done' : status}`);
+  const summary = groups.join(' · ');
+  const heading = `SATELLITES (${visibleCount}${summary ? ' · ' + summary : ''})`;
+  if (stringDisplayWidth(heading) <= width) return [heading];
+  const rows = [`SATELLITES (${visibleCount})`];
+  let row = '';
+  for (const group of groups) {
+    if (row && stringDisplayWidth(row + ' · ' + group) > width) {
+      rows.push(row);
+      row = '';
+    }
+    row += (row ? ' · ' : '') + group;
+  }
+  if (row) rows.push(row);
+  return rows;
 }
 
 function satelliteTree(satellites: readonly OrbitalSatellite[]) {
@@ -769,7 +775,8 @@ function renderSidebarLines(
     0,
     sats.findIndex(({ id }) => id === model.focusedSatelliteId),
   );
-  const satReserve = Math.max(3, sats.length + 1);
+  const satHeader = satelliteHeaderLines(sats.length, model.satellites, inner);
+  const satReserve = Math.max(3, sats.length + satHeader.length);
   if (model.collaboration && lines.length < height - 2) {
     const collaboration = model.collaboration;
     const rows = [` ${p.gold('COLLABORATION')}`];
@@ -823,8 +830,8 @@ function renderSidebarLines(
 
   if (lines.length < height) {
     const sidebarFocused = model.focusArea === 'sidebar' && sats.length > 0 && lines.length + 1 < height;
-    const satHeader = formatSatelliteHeader(sats.length, model.satellites);
-    lines.push(` ${sidebarFocused ? p.brightCyan(truncateDisplay(satHeader, inner)) : p.gold(satHeader)}`);
+    for (const line of satHeader.slice(0, Math.max(1, height - lines.length - 1)))
+      lines.push(` ${sidebarFocused ? p.brightCyan(line) : p.gold(line)}`);
     const now = model.nowMs ?? Date.now();
     const frame = Math.max(0, Math.floor(model.spinnerFrame ?? 0));
     const states = sats.map((sat) => satelliteStatus(sat, model.liveAgents?.[sat.id], frame, p));

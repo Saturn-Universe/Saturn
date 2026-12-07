@@ -996,7 +996,7 @@ it('renders one color-coded orbit-tree row and click target per active satellite
     ['idle', 'idle', '\x1b[2m·'],
     ['queued', 'queued', '\x1b[2m·'],
   ] as const;
-  const finishedWorkers = ['completed', 'failed', 'interrupted'] as const;
+  const finishedWorkers = ['completed', 'failed', 'interrupted', 'cancelled'] as const;
   const main = { id: 'main', role: 'main' as const, status: 'idle' };
   const satellites = [
     main,
@@ -1016,7 +1016,8 @@ it('renders one color-coded orbit-tree row and click target per active satellite
   const view = model({ color: true, showSidebar: true, satellites, spinnerFrame: 2 });
   const frame = renderOrbitalFrame(view, 120, 30);
   const plain = stripAnsi(frame.lines.join('\n'));
-  expect(plain).toContain(`SATELLITES (${1 + activeWorkers.length} · 1✓ 2✕)`);
+  expect(plain).toContain(`SATELLITES (${1 + activeWorkers.length})`);
+  for (const status of ['done', 'failed', 'interrupted', 'cancelled']) expect(plain).toContain('1 ' + status);
   expect(frame.sidebarTargets.map((target) => target.memberId)).toEqual([
     main.id,
     ...activeWorkers.map((_, index) => `worker${index}`),
