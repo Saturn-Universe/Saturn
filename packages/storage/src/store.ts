@@ -132,6 +132,7 @@ export interface SqliteStoreOptions {
   maxQueue?: number;
   artifactRoot?: string;
   checkpointInterval?: number;
+  autoCompact?: boolean;
   stallTimeoutMs?: number;
 }
 
@@ -150,6 +151,7 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
       instanceId: options.instanceId,
       artifactRoot,
       checkpointInterval,
+      autoCompact: options.autoCompact ?? false,
       explicitCheckpointInterval: options.checkpointInterval !== undefined,
     } satisfies SqliteWorkerOptions,
   });

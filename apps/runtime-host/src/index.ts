@@ -14,6 +14,7 @@ import {
   waitForOperation,
 } from '@saturn-universe/core';
 import { openSqliteStore } from '@saturn-universe/storage/open';
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { resolveHostEndpoint } from '@saturn-universe/protocol/host-bootstrap';
 import type { HostStatusSnapshot } from '@saturn-universe/protocol';
 import { acquireOwnership } from './ownership.js';
@@ -40,10 +41,12 @@ async function main(): Promise<void> {
     );
     return;
   }
-  const dataDir = path.join(root, '.saturn');
-  await mkdir(dataDir, { recursive: true });
+  const lockDir = path.join(root, '.saturn');
+  await mkdir(lockDir, { recursive: true });
   const { key, endpoint } = resolveHostEndpoint(root);
-  const ownership = await acquireOwnership(key, dataDir);
+  const dataDir = workspaceDataDir(root);
+  await mkdir(dataDir, { recursive: true, mode: 0o700 });
+  const ownership = await acquireOwnership(key, lockDir);
   const diagnostics = openHostDiagnostics(dataDir);
   const startupLogger = createHostLogger([], diagnostics.destination);
   const ownedSockets = new Map<string, { dev: bigint; ino: bigint }>();
@@ -68,6 +71,7 @@ async function main(): Promise<void> {
       artifactRoot: path.join(dataDir, 'artifacts'),
       instanceId: randomUUID(),
       stallTimeoutMs: 30_000,
+      autoCompact: true,
     }).then((store) => ({ store, storageMs: Math.round(performance.now() - opening) }));
     // Both must settle so that a successful store open is always paired with close on failure.
     const [opened, composition] = await Promise.allSettled([storage, import('./composition.js')]);

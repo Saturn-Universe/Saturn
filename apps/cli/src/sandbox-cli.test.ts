@@ -1,3 +1,4 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -22,8 +23,8 @@ async function makeTempWorkspace(): Promise<string> {
 describe('saturn sandbox CLI & TUI status display', () => {
   it('lists and cleans sandboxes by status, age (--older-than), and --all', async () => {
     const root = await makeTempWorkspace();
-    const oldRunDir = path.join(root, '.saturn', 'sandboxes', 'run-old', 'main');
-    const newRunDir = path.join(root, '.saturn', 'sandboxes', 'run-new', 'workers', 'w1');
+    const oldRunDir = path.join(workspaceDataDir(root), 'sandboxes', 'run-old', 'main');
+    const newRunDir = path.join(workspaceDataDir(root), 'sandboxes', 'run-new', 'workers', 'w1');
     await mkdir(path.join(oldRunDir, 'work'), { recursive: true });
     await mkdir(path.join(newRunDir, 'work'), { recursive: true });
     await writeFile(path.join(oldRunDir, 'work', 'a.bin'), Buffer.alloc(1024));
@@ -81,8 +82,8 @@ describe('saturn sandbox CLI & TUI status display', () => {
     await expect(access(newRunDir)).rejects.toThrow();
 
     // Per-session sandboxes under .saturn/sessions/<sessionId>/sandboxes/
-    const sess1Dir = path.join(root, '.saturn', 'sessions', 'sess-one', 'sandboxes', 'run-1', 'main');
-    const sess2Dir = path.join(root, '.saturn', 'sessions', 'sess-two', 'sandboxes', 'run-2', 'main');
+    const sess1Dir = path.join(workspaceDataDir(root), 'sessions', 'sess-one', 'sandboxes', 'run-1', 'main');
+    const sess2Dir = path.join(workspaceDataDir(root), 'sessions', 'sess-two', 'sandboxes', 'run-2', 'main');
     await mkdir(path.join(sess1Dir, 'work'), { recursive: true });
     await mkdir(path.join(sess2Dir, 'work'), { recursive: true });
     await writeFile(path.join(sess1Dir, 'work', 'x.bin'), Buffer.alloc(512));

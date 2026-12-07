@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, realpath, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -15,14 +15,18 @@ async function main() {
   )
     throw new Error('Use the archive for this platform and the Node.js ABI listed in release.json');
   const [action, ...args] = process.argv.slice(2);
-  const archiveCommands = ['backup', 'restore'];
+  const archiveCommands = ['backup', 'restore', 'export-sqlite', 'compact'];
   const archiveTopic = action === 'help' ? args[0] : action;
   if (
     archiveCommands.includes(archiveTopic) &&
     args.length === 1 &&
     (action === 'help' || ['--help', '-h'].includes(args[0]))
   ) {
-    console.log(`saturn ${archiveTopic} WORKSPACE BACKUP_DB`);
+    console.log(
+      archiveTopic === 'compact'
+        ? 'saturn compact WORKSPACE'
+        : `saturn ${archiveTopic} WORKSPACE ${archiveTopic === 'export-sqlite' ? 'OUTPUT_DB' : 'BACKUP_DB'}`,
+    );
     return;
   }
   if (action === 'host') {
@@ -40,20 +44,36 @@ async function main() {
     await import(new URL('./node_modules/@saturn-universe/cli/dist/index.js', entry));
     return;
   }
-  if (args.length !== 2) throw new Error(`See saturn ${action} --help`);
+  if (args.length !== (action === 'compact' ? 1 : 2)) throw new Error(`See saturn ${action} --help`);
   const root = await realpath(args[0]);
-  const dataDir = path.join(root, '.saturn');
-  const filename = path.join(dataDir, 'runtime.sqlite');
-  const backupFile = path.resolve(args[1]);
-  if (action === 'backup') await stat(filename);
-  else await mkdir(dataDir, { recursive: true });
+  const { workspaceDataDir } = await import('@saturn-universe/storage/workspace-paths');
+  const { resolveHostEndpoint } = await import('@saturn-universe/protocol/host-bootstrap');
+  const lockDir = path.join(root, '.saturn');
+  const backupFile = args[1] && path.resolve(args[1]);
+  await mkdir(lockDir, { recursive: true });
   const { acquireOwnership } = await import('./node_modules/@saturn-universe/runtime-host/dist/ownership.js');
-  const { openSqliteStore, restoreSqliteBackup } = await import('@saturn-universe/storage');
-  const key = createHash('sha256')
-    .update(process.platform === 'win32' ? root.toLowerCase() : root)
-    .digest('hex');
-  const owner = await acquireOwnership(key, dataDir);
+  const { compactSqliteHistory, exportSqliteHistory, openSqliteStore, restoreSqliteBackup } = await import(
+    '@saturn-universe/storage'
+  );
+  if (action === 'export-sqlite') {
+    console.log(
+      JSON.stringify(
+        await exportSqliteHistory(path.join(workspaceDataDir(root), 'runtime.sqlite'), backupFile),
+      ),
+    );
+    return;
+  }
+  const owner = await acquireOwnership(resolveHostEndpoint(root).key, lockDir);
   try {
+    const dataDir = workspaceDataDir(root);
+    const filename = path.join(dataDir, 'runtime.sqlite');
+    if (action === 'compact') {
+      console.log(JSON.stringify(await compactSqliteHistory(filename)));
+      return;
+    }
+
+    if (action === 'backup') await stat(filename);
+    else await mkdir(dataDir, { recursive: true, mode: 0o700 });
     if (action === 'restore') {
       console.log(
         JSON.stringify(

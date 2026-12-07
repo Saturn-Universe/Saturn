@@ -17,13 +17,14 @@ const load = (name) =>
     pathToFileURL(path.join(release, 'node_modules', '@saturn-universe', name, 'dist', 'index.js')).href
   );
 const Database = createRequire(launcher)('better-sqlite3');
-const { openSqliteStore } = await load('storage');
+const { openSqliteStore, workspaceDataDir } = await load('storage');
 const { createCommandHandler } = await load('runtime');
 const { canonicalJson } = await load('core');
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
-const database = (workspace) => path.join(workspace, '.saturn', 'runtime.sqlite');
+const database = (workspace) => path.join(workspaceDataDir(workspace), 'runtime.sqlite');
 const open = (workspace) => openSqliteStore({ filename: database(workspace), instanceId: randomUUID() });
 const root = await mkdtemp(path.join(tmpdir(), 'saturn-release-compat-'));
+process.env.SATURN_HOME = path.join(root, 'home');
 
 function run(action, workspace, backup, expectedError) {
   const input = spawnSync(process.execPath, [launcher, action, workspace, backup], {
@@ -55,8 +56,8 @@ function inspect(filename) {
 
 async function verifyRetiredDatabase() {
   const legacyWorkspace = path.join(root, 'legacy');
-  await mkdir(path.dirname(database(legacyWorkspace)), { recursive: true });
-  const filename = database(legacyWorkspace);
+  const filename = path.join(legacyWorkspace, '.saturn', 'runtime.sqlite');
+  await mkdir(path.dirname(filename), { recursive: true });
   const fixture = new URL('../packages/storage/test/fixtures/projection-v4/backup.sqlite', import.meta.url);
   await copyFile(fixture, filename);
   const originalBytes = await readFile(filename);
@@ -167,9 +168,9 @@ async function verifyArtifactBackup() {
   await mkdir(failedRestore);
   run('restore', failedRestore, backup, 'ARTIFACT_NOT_FOUND');
   assert.equal(existsSync(database(failedRestore)), false);
-  assert.equal(existsSync(path.join(failedRestore, '.saturn', 'artifacts')), false);
+  assert.equal(existsSync(path.join(workspaceDataDir(failedRestore), 'artifacts')), false);
 
-  await unlink(path.join(workspace, '.saturn', 'artifacts', 'sha256', artifact.sha256));
+  await unlink(path.join(workspaceDataDir(workspace), 'artifacts', 'sha256', artifact.sha256));
   const failedBackup = path.join(root, 'missing-source-object', 'runtime.sqlite');
   run('backup', workspace, failedBackup, 'ARTIFACT_NOT_FOUND');
   for (const suffix of ['', '.artifacts', '.complete', '.manifest.json'])

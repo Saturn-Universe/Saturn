@@ -1,3 +1,4 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import path from 'node:path';
 import { it, expect, describe } from 'vitest';
 import { spawn, execFile } from 'node:child_process';
@@ -68,7 +69,7 @@ it.each(['exception', 'rejection'])(
       }),
     ).rejects.toMatchObject({ code: 1 });
 
-    const log = await readFile(path.join(root, '.saturn', 'host-diagnostics.jsonl'), 'utf8');
+    const log = await readFile(path.join(workspaceDataDir(root), 'host-diagnostics.jsonl'), 'utf8');
     const records = log
       .trim()
       .split('\n')
@@ -309,7 +310,7 @@ describe('Host restart and recovery', () => {
       );
       expect(JSON.stringify(f.fixture.requests[1]!.body.input)).toContain('Summarize the saved note');
       await f.shutdown();
-      const bytes = await readFile(path.join(f.root, '.saturn/runtime.sqlite'));
+      const bytes = await readFile(path.join(workspaceDataDir(f.root), 'runtime.sqlite'));
       expect(bytes.includes(Buffer.from('fixture-test-key'))).toBe(false);
       await writeFile(
         path.join(f.root, 'fixture-evidence.json'),
@@ -885,7 +886,7 @@ it.each(['exit', 'stall'] as const)(
   `,
     );
     const child = spawn(process.execPath, ['--require', preload, 'apps/runtime-host/dist/index.js', root], {
-      env: { ...fixtureProcessEnvironment(), SATURN_HOME: path.join(root, 'home') },
+      env: fixtureProcessEnvironment(),
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -897,7 +898,7 @@ it.each(['exit', 'stall'] as const)(
         expect(query).toMatchObject({ ok: false, error: { code: 'STORAGE_UNAVAILABLE' } });
         const status = await request(root, { type: 'host.status' }, randomUUID(), 3000);
         expect(status).toMatchObject({ ok: false, error: { code: 'STORAGE_UNAVAILABLE' } });
-        const log = await readFile(path.join(root, '.saturn/host-diagnostics.jsonl'), 'utf8');
+        const log = await readFile(path.join(workspaceDataDir(root), 'host-diagnostics.jsonl'), 'utf8');
         if (!status.ok) expect(log).toContain(status.error.diagnosticId);
       } else {
         await expect(
@@ -919,7 +920,7 @@ it.each(['exit', 'stall'] as const)(
       } finally {
         clearTimeout(watchdog);
       }
-      const log = await readFile(path.join(root, '.saturn/host-diagnostics.jsonl'), 'utf8');
+      const log = await readFile(path.join(workspaceDataDir(root), 'host-diagnostics.jsonl'), 'utf8');
       expect(log).toContain('Host shutdown stage failed');
       expect(log).not.toContain('Unhandled Host rejection');
     } finally {
@@ -1098,7 +1099,7 @@ describe('Frozen Provider profiles across restart', () => {
       await until(second.query, 'completed');
       await shutdown();
       const store = await openSqliteStore({
-        filename: path.join(root, '.saturn/runtime.sqlite'),
+        filename: path.join(workspaceDataDir(root), 'runtime.sqlite'),
         instanceId: 'm4c-audit',
       });
       try {

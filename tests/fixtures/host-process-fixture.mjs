@@ -1,8 +1,9 @@
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { Sqlite as Database } from '../../packages/storage/dist/driver.js';
+import { openHistoryReader } from '../../packages/storage/dist/archive-database.js';
 import { request } from '../../apps/cli/dist/client.js';
 import { CliError } from '../../apps/cli/dist/cli-diagnostics.js';
 import { fixtureEntrypoint } from './cli-process-fixture.mjs';
@@ -46,8 +47,8 @@ export function startHost(root, config, env, children, extraArgs = []) {
   return observeHost(child, children);
 }
 
-export function facts(root) {
-  const db = new Database(path.join(root, '.saturn/runtime.sqlite'), { readonly: true });
+export function facts(root, env = process.env) {
+  const db = openHistoryReader(path.join(workspaceDataDir(root, env), 'runtime.sqlite'));
   try {
     return db
       .prepare(

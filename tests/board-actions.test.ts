@@ -285,7 +285,9 @@ it('applies authenticated board actions in the granted Run and records their act
       }),
     );
     expect(
-      facts(root).filter((event: { event_type: string }) => event.event_type === 'tool.approval.resolved'),
+      facts(root, { SATURN_HOME: root }).filter(
+        (event: { event_type: string }) => event.event_type === 'tool.approval.resolved',
+      ),
     ).toHaveLength(1);
   } finally {
     release();

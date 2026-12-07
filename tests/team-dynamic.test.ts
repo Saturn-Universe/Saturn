@@ -1,3 +1,5 @@
+import { seedPackedHistory } from './fixtures/packed-history.js';
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -20,7 +22,7 @@ import type {
   ToolCallId,
   WorkspaceId,
 } from '@saturn-universe/core';
-import { openSqliteStore } from '@saturn-universe/storage';
+import { openSqliteStore, readWorkspaceSessionPreview } from '@saturn-universe/storage';
 import { composeRuntime } from '../apps/runtime-host/src/composition.js';
 import { authorizeMemberScope } from '../apps/runtime-host/src/remote-access.js';
 import {
@@ -159,7 +161,7 @@ async function setupTeamHost(
   });
   await writeFile(path.join(root, '.saturn/config.toml'), formatProviderCatalog(catalog));
 
-  const dbPath = path.join(root, '.saturn/runtime.sqlite');
+  const dbPath = path.join(workspaceDataDir(root), 'runtime.sqlite');
   let store = await openSqliteStore({ filename: dbPath, instanceId: randomUUID() });
   const { diagnostics } = options;
   const diagnosticDestination = diagnostics
@@ -1883,7 +1885,13 @@ it('expands teamPreset {{prompt}} and rejects unknown teamPreset', async () => {
   }
 }, 20000);
 
-it('recovers cleanly across Host restarts mid-worker after dynamic spawn_team', async () => {
+it.each([false, true])(
+  'recovers cleanly across Host restarts mid-worker after dynamic spawn_team (packed=%s)',
+  checkWorkerCrashRecovery,
+  45000,
+);
+
+async function checkWorkerCrashRecovery(packed: boolean) {
   let workerGate!: () => void;
   let workerEntered!: () => void;
   const workerGatePromise = new Promise<void>((r) => {
@@ -1949,12 +1957,16 @@ it('recovers cleanly across Host restarts mid-worker after dynamic spawn_team', 
     SATURN_HOME: home,
     SATURN_V01_TEAM_KEY: 'synthetic-v01-team-key',
   };
+  if (packed) await seedPackedHistory(root, env);
   const children = new Set<unknown>();
   let host = startHost(root, catalogPath, env, children);
   await host.ready;
 
   try {
-    const ws = (await hostCommand(root, { type: 'workspace.create', rootUri: pathToFileURL(root).href })) as {
+    const ws = (await hostCommand(root, {
+      type: 'workspace.create',
+      rootUri: pathToFileURL(root).href,
+    })) as {
       workspaceId: WorkspaceId;
     };
     const sess = (await hostCommand(root, {
@@ -1975,6 +1987,14 @@ it('recovers cleanly across Host restarts mid-worker after dynamic spawn_team', 
     const callsBeforeCrash = spawnCalls;
     host.child.kill('SIGKILL');
     await host.exited;
+    if (packed) {
+      vi.stubEnv('SATURN_HOME', home);
+      expect(readWorkspaceSessionPreview(root)?.find((item) => item.id === sess.sessionId)).toMatchObject({
+        runCount: 1,
+        latestRunId: runId,
+        title: 'crash-recovery',
+      });
+    }
 
     workerGate();
     host = startHost(root, catalogPath, env, children);
@@ -2002,7 +2022,7 @@ it('recovers cleanly across Host restarts mid-worker after dynamic spawn_team', 
     await fixture.close();
     expect(children.size).toBe(0);
   }
-}, 45000);
+}
 
 it('pages large shell output as plain text and filters with query via read_tool_result', async () => {
   const seenOutputs: Record<string, string> = {};
