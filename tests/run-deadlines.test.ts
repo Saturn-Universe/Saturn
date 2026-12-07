@@ -8,12 +8,15 @@ import {
   RuntimeError,
   type CommandId,
   type EventPosition,
+  type RuntimeLimits,
   type StartedRunState,
   type RunState,
 } from '@saturn-universe/core';
 import { runtimeHarness } from './fixtures/runtime-fixtures.js';
 import { callItem, nativeResponse, textItem } from './fixtures/responses-fixtures.js';
 import { recoverRuntime } from '@saturn-universe/runtime';
+import { resolveActiveMode } from '../apps/runtime-host/src/modes.js';
+import { resolveRunDefaults } from '../apps/runtime-host/src/provider-catalog.js';
 import { config, hash } from './fixtures/event-fixtures.js';
 
 it('extends a paused worker deadline past its old limit, caps it at the Run deadline and replays it', async () => {
@@ -537,6 +540,12 @@ it('isolates a single worker hitting subagentMaxModelAttempts while sibling work
       const text = JSON.stringify(body);
       if (text.includes('Keep calling counter until guarded')) {
         runawayCalls += 1;
+        if (runawayCalls === 2)
+          return {
+            status: 429,
+            response: { error: { code: 'rate_limit_exceeded' } },
+            headers: { 'retry-after': '0' },
+          };
         return {
           response: nativeResponse([
             textItem(`Partial progress on attempt ${runawayCalls}`),
@@ -563,18 +572,21 @@ it('isolates a single worker hitting subagentMaxModelAttempts while sibling work
     expect(runaway.status).toBe('interrupted');
     expect(healthy.status).toBe('completed');
     expect(main.status).toBe('completed');
-    expect(runawayCalls).toBe(2);
+    expect(runawayCalls).toBe(3);
     expect(healthyCalls).toBe(1);
     const runawayResult = await f.store.stateReader.turnResult(runaway.turnId!);
     expect(runawayResult).toMatchObject({
       status: 'interrupted',
       reason: 'limit',
       unresolvedCallIds: [],
-      budget: { resource: 'modelAttempts', used: 2, max: 2 },
+      budget: { resource: 'modelAttempts', used: 2, max: 2, scope: 'worker' },
     });
+    const attempts = await f.store.stateReader.modelAttempts(runaway.turnId!);
+    expect(attempts.map((attempt) => attempt.status)).toEqual(['responded', 'failed', 'responded']);
+    expect(finalRun.modelAttempts).toBe(runawayCalls + healthyCalls + 1);
     const runawayReport = team!.inbox.find((msg) => msg.from === 'runaway' && msg.to === 'main');
     expect(runawayReport?.text).toContain('modelAttempts (2/2)');
-    expect(runawayReport?.text).toContain('Partial progress on attempt 2');
+    expect(runawayReport?.text).toContain('Partial progress on attempt 3');
     expect(runawayReport?.text).toContain('Observed tool evidence');
     const healthyReport = team!.inbox.find((msg) => msg.from === 'healthy' && msg.to === 'main');
     expect(healthyReport?.text).toContain('Healthy sibling succeeded');
@@ -583,24 +595,48 @@ it('isolates a single worker hitting subagentMaxModelAttempts while sibling work
   }
 }, 45000);
 
-it('allows unlimited worker and helper execution when subagent limits and wall times are 0', async () => {
-  const baseConfig = (await import('./fixtures/event-fixtures.js')).config;
-  const { wallTimeMs: _omitted, ...baseLimits } = baseConfig.limits;
+it('reports persistent worker rate limits when per-request retries are exhausted', async () => {
+  let calls = 0;
+  const f = await runtimeHarness({
+    config: {
+      ...config,
+      limits: { ...config.limits, subagentMaxModelAttempts: 1 },
+      retry: { ...config.retry, modelMaxAttemptsPerCall: 2 },
+      team: { members: [{ id: 'writer', parent: 'main', task: 'Read the draft' }] },
+    },
+    model: (body) => {
+      if (JSON.stringify(body).includes('Read the draft')) {
+        calls++;
+        return {
+          status: 429,
+          response: { error: { code: 'rate_limit_exceeded' } },
+          headers: { 'retry-after': '0' },
+        };
+      }
+      return { response: nativeResponse([textItem('Worker could not read the draft')]) };
+    },
+  });
+  try {
+    await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+    const team = await f.store.stateReader.team?.(f.task.runId);
+    const writer = team!.members.find((member) => member.id === 'writer')!;
+    expect(await f.store.stateReader.turnResult(writer.turnId!)).toMatchObject({
+      status: 'failed',
+      error: { code: 'rate_limit' },
+    });
+    expect(calls).toBe(2);
+  } finally {
+    await f.close();
+  }
+});
+
+async function verifyLongWorkerTurn(limits: RuntimeLimits) {
   let workerAttempts = 0;
   const f = await runtimeHarness({
     config: {
-      ...baseConfig,
+      ...config,
       teamMaxDepth: 2,
-      limits: {
-        ...baseLimits,
-        maxModelAttempts: 0,
-        maxToolCalls: 0,
-        maxSteps: 0,
-        maxTotalTokens: 0,
-        subagentMaxModelAttempts: 0,
-        wallTimeMs: 0,
-        subagentWallTimeMs: 0,
-      },
+      limits,
       team: {
         concurrency: 1,
         members: [{ id: 'deep-worker', parent: 'main', task: 'Run 28 model attempts past old 25 cap' }],
@@ -610,7 +646,7 @@ it('allows unlimited worker and helper execution when subagent limits and wall t
       const text = JSON.stringify(body);
       if (text.includes('Run 28 model attempts past old 25 cap')) {
         workerAttempts += 1;
-        if (workerAttempts === 1) {
+        if (workerAttempts === 1 && limits.subagentWallTimeMs === 0) {
           // Advance clock past DEFAULT_SUBAGENT_WALL_TIME_MS (900_000ms) mid-worker turn
           f.advance(2_000_000);
         }
@@ -623,7 +659,7 @@ it('allows unlimited worker and helper execution when subagent limits and wall t
         }
         return { response: nativeResponse([textItem('Worker completed 28 attempts without truncation')]) };
       }
-      return { response: nativeResponse([textItem('Main received unlimited worker report')]) };
+      return { response: nativeResponse([textItem('Main received worker report')]) };
     },
   });
   try {
@@ -636,10 +672,26 @@ it('allows unlimited worker and helper execution when subagent limits and wall t
     const worker = team!.members.find((m) => m.id === 'deep-worker')!;
     expect(worker.status).toBe('completed');
     const workerTurn = await f.store.stateReader.turn(worker.turnId!);
-    expect(workerTurn.deadlineAt).toBeUndefined();
+    if (limits.subagentWallTimeMs === 0) expect(workerTurn.deadlineAt).toBeUndefined();
+    else expect(workerTurn.deadlineAt).toBeDefined();
     const report = team!.inbox.find((msg) => msg.from === 'deep-worker' && msg.to === 'main');
     expect(report?.text).toContain('Worker completed 28 attempts without truncation');
   } finally {
     await f.close();
   }
+}
+
+const defaultLimits = resolveRunDefaults(config.model, undefined, resolveActiveMode(undefined)).limits;
+
+it('allows unlimited worker rounds and wall time when both limits are 0', async () => {
+  await verifyLongWorkerTurn({
+    ...defaultLimits,
+    wallTimeMs: 0,
+    subagentMaxModelAttempts: 0,
+    subagentWallTimeMs: 0,
+  });
+}, 45000);
+
+it('lets a default-mode worker finish a 28-round task', async () => {
+  await verifyLongWorkerTurn(defaultLimits);
 }, 45000);

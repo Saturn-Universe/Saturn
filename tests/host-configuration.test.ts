@@ -263,6 +263,19 @@ it('exposes only default@1 before external packages are discovered', () => {
   expect(BUILTIN_MODES.map(({ ref }) => ref)).toEqual(['default@1']);
 });
 
+it('allows 100 worker responses in default mode and respects configured global and mode limits', () => {
+  const model = profileModel(catalog.profiles[0]!);
+  const { modeBudget } = resolveActiveMode(catalog);
+  expect(resolveRunDefaults(model, undefined, { modeBudget }).limits.subagentMaxModelAttempts).toBe(100);
+  const defaults = { subagent_max_model_attempts: 7 };
+  expect(resolveRunDefaults(model, defaults, { modeBudget }).limits.subagentMaxModelAttempts).toBe(7);
+  const overridden = resolveActiveMode({
+    ...catalog,
+    modes: { 'default@1': { limits: { subagent_max_model_attempts: 0 } } },
+  });
+  expect(resolveRunDefaults(model, defaults, overridden).limits.subagentMaxModelAttempts).toBe(0);
+});
+
 it('discovers sorted Mode packages and loads their local or legacy plugin entries', async () => {
   const root = await mkdtemp(path.resolve('.tmp/discovered-mode-'));
   const home = path.join(root, 'home');

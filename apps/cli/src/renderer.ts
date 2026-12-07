@@ -620,6 +620,8 @@ export function renderProgressEvent(event: RenderProgressEvent): string | undefi
       return event.memberId ? `${green(`[${event.memberId}]`)} running` : undefined;
     case 'turn.interrupted': {
       const { limit } = event;
+      if (event.reason === 'limit' && limit?.scope === 'worker' && limit.resource === 'modelAttempts')
+        return `${yellow(`[Worker${actor}]`)} 已达到子代理模型轮数上限 · ${limit.used}/${limit.max}`;
       if (
         event.reason !== 'limit' ||
         limit?.resource !== 'tokens' ||

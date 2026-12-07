@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import {
   contextExtensionRefPattern,
   MAX_RUN_PROGRESS_PAGE_SIZE,
+  modeSelectorPattern,
   parseTeamConfig,
 } from '@saturn-universe/protocol';
 import type { HostCommandInput, PermissionMode } from '@saturn-universe/protocol';
@@ -164,7 +165,7 @@ export function argumentsFor(args: string[]) {
   )
     throw new CliError('USAGE');
   if (
-    (values.mode !== undefined && !contextExtensionRefPattern.test(String(values.mode))) ||
+    (values.mode !== undefined && !modeSelectorPattern.test(String(values.mode))) ||
     skillRefs?.some((ref) => !contextExtensionRefPattern.test(ref))
   )
     throw new CliError('USAGE');
