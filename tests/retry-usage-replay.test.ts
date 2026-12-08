@@ -15,7 +15,7 @@ import {
 } from '../apps/runtime-host/src/provider-catalog.js';
 import { Sqlite } from '../packages/storage/src/driver.js';
 import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
-import { modelFixture, nativeResponse, textItem } from './fixtures/responses-fixtures.js';
+import { callItem, modelFixture, nativeResponse } from './fixtures/responses-fixtures.js';
 
 const runCli = promisify(execFile);
 
@@ -137,12 +137,15 @@ it(
       usageAttempts++;
       if (usageAttempts <= 17)
         return {
-          response: nativeResponse([textItem('Continuing the fixture', 'commentary')], {
-            usage:
-              usageAttempts === 17
-                ? { input_tokens: 3900, output_tokens: 5884, total_tokens: 9784 }
-                : { input_tokens: 40000, output_tokens: 2500, total_tokens: 42500 },
-          }),
+          response: nativeResponse(
+            [callItem('read_file', '{"path":"config.toml"}', `read-${usageAttempts}`)],
+            {
+              usage:
+                usageAttempts === 17
+                  ? { input_tokens: 3900, output_tokens: 5884, total_tokens: 9784 }
+                  : { input_tokens: 40000, output_tokens: 2500, total_tokens: 42500 },
+            },
+          ),
         };
       if (usageAttempts === 18)
         return {

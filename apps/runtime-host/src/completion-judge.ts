@@ -1,8 +1,10 @@
-import { modelConfiguration } from '@saturn-universe/core';
+import { setTimeout as delay } from 'node:timers/promises';
+import { estimateResponsesInputTokens, modelConfiguration, waitForOperation } from '@saturn-universe/core';
 import type {
   AgentSessionId,
   Hash,
   ModelGateway,
+  ModelGatewayError,
   ModelRequest,
   RequestId,
   ResponsesInputItem,
@@ -42,6 +44,7 @@ function buildJudgeUserPrompt(input: SemanticCompletionJudgeInput): string {
     '',
     '## Recent Tool Calls',
     bounded(input.toolSummary || '(none)', 1800),
+    ...(input.teamReport ? ['', '## Final Worker Reports', bounded(input.teamReport, 2200)] : []),
     '',
     '## Agent Proposed Final Response',
     bounded(input.finalAssistantText, 2500),
@@ -88,8 +91,17 @@ export function createSemanticCompletionJudge(deps: {
 }): SemanticCompletionJudge {
   const timeoutMs = deps.timeoutMs ?? 25_000;
   return async (input) => {
-    if (deps.signal.aborted) return undefined;
-    const { binding, capabilities } = await deps.gateway.describe(input.config.model);
+    const maxAttempts = Math.min(2, input.remainingAttempts ?? 2);
+    if (deps.signal.aborted || maxAttempts < 1) return undefined;
+    const cutoff = performance.now() + (input.remainingTimeMs ?? Infinity);
+    const requestTimeout = () =>
+      Math.floor(Math.min(timeoutMs, input.config.limits.modelTimeoutMs, cutoff - performance.now()));
+    const describeTimeout = requestTimeout();
+    if (describeTimeout < 1) return undefined;
+    const { binding, capabilities } = await waitForOperation(
+      AbortSignal.any([deps.signal, AbortSignal.timeout(describeTimeout)]),
+      () => deps.gateway.describe(input.config.model),
+    );
     const placement = capabilities.responses.instructionPlacement;
     const userPrompt = buildJudgeUserPrompt(input);
     const fullInput: ResponsesInputItem[] = [
@@ -112,7 +124,7 @@ export function createSemanticCompletionJudge(deps: {
       capabilities.responses.reasoningModel && capabilities.responses.reasoningEfforts.includes('low')
         ? { effort: 'low' as const }
         : undefined;
-    const requestId = deps.id() as RequestId;
+    const callGroupId = deps.id() as RequestId;
     const judgeSessionId = `judge-${input.runId}` as AgentSessionId;
     const configurationDigest = deps.hash(
       modelConfiguration({
@@ -125,10 +137,17 @@ export function createSemanticCompletionJudge(deps: {
       }),
     );
     const fullInputDigest = deps.hash(fullInput);
-    const request: ModelRequest = {
-      id: requestId,
-      callGroupId: requestId,
-      attempt: 1,
+    const instructions = placement === 'instructions' ? JUDGE_SYSTEM_PROMPT : undefined;
+    const estimatedInputTokens = estimateResponsesInputTokens({
+      responses: { ...(instructions ? { instructions } : {}), fullInput },
+      tools: [],
+    });
+    const tokenWindow = capabilities.contextWindow - estimatedInputTokens;
+    let remainingTokens = input.remainingTokens ?? Infinity;
+    const request = (id: RequestId, attempt: number, maxOutputTokens: number): ModelRequest => ({
+      id,
+      callGroupId,
+      attempt,
       agentSessionId: judgeSessionId,
       runId: input.runId,
       turnId: input.turnId,
@@ -143,7 +162,7 @@ export function createSemanticCompletionJudge(deps: {
         binding,
         epochId: deps.hash({ judgeSessionId, turnId: input.turnId, configurationDigest, fullInputDigest }),
         decision: { kind: 'new' },
-        ...(placement === 'instructions' ? { instructions: JUDGE_SYSTEM_PROMPT } : {}),
+        ...(instructions ? { instructions } : {}),
         fullInput,
         fullInputDigest,
         configurationDigest,
@@ -156,10 +175,10 @@ export function createSemanticCompletionJudge(deps: {
       },
       tools: [],
       output: { kind: 'text' },
-      maxOutputTokens: Math.min(512, capabilities.maxOutputTokens),
+      maxOutputTokens,
       budget: {
-        estimatedInputTokens: Math.ceil((JUDGE_SYSTEM_PROMPT.length + userPrompt.length) / 3),
-        reservedTotalTokens: Math.ceil((JUDGE_SYSTEM_PROMPT.length + userPrompt.length) / 3) + 512,
+        estimatedInputTokens,
+        reservedTotalTokens: estimatedInputTokens + maxOutputTokens,
         accuracy: 'conservative_estimate',
       },
       context: {
@@ -168,12 +187,56 @@ export function createSemanticCompletionJudge(deps: {
         assemblyHash: fullInputDigest,
         providerVersions: {},
       },
-    };
-    const response = await deps.gateway.generate(request, {
-      signal: deps.signal,
-      timeoutMs: Math.min(timeoutMs, input.config.limits.modelTimeoutMs),
     });
-    const text = response.content.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join('\n');
-    return parseSemanticVerdict(text);
+    const reasoningModel = capabilities.responses.reasoningModel;
+    let desiredOutput = reasoningModel ? 4096 : 1024;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const attemptTimeout = requestTimeout();
+      const maxOutput = Math.min(
+        desiredOutput,
+        capabilities.maxOutputTokens,
+        tokenWindow,
+        remainingTokens - estimatedInputTokens,
+      );
+      if (deps.signal.aborted || attemptTimeout < 1 || maxOutput < (reasoningModel ? 256 : 128))
+        return undefined;
+      const input = request(attempt === 1 ? callGroupId : (deps.id() as RequestId), attempt, maxOutput);
+      const signal = AbortSignal.any([deps.signal, AbortSignal.timeout(attemptTimeout)]);
+      try {
+        const response = await waitForOperation(signal, () =>
+          deps.gateway.generate(input, { signal, timeoutMs: attemptTimeout }),
+        );
+        const output = response.content
+          .flatMap((part) => (part.type === 'text' ? [part.text] : []))
+          .join('\n');
+        if (response.finishReason === 'stop') {
+          const verdict = parseSemanticVerdict(output);
+          if (verdict) return verdict;
+        }
+        if (response.finishReason !== 'length' && response.finishReason !== 'stop') return undefined;
+        const { usage } = response;
+        remainingTokens -=
+          usage.accuracy === 'reported'
+            ? usage.inputTokens + usage.outputTokens
+            : input.budget.reservedTotalTokens;
+        if (reasoningModel && (response.finishReason === 'length' || !output.trim())) desiredOutput = 8192;
+      } catch (error) {
+        const providerError = (error as Partial<ModelGatewayError> | undefined)?.error;
+        if (deps.signal.aborted || !(providerError?.retryable || signal.aborted)) return undefined;
+        const usage = providerError?.usage;
+        remainingTokens -=
+          usage?.accuracy === 'reported'
+            ? usage.inputTokens + usage.outputTokens
+            : input.budget.reservedTotalTokens;
+      }
+      if (attempt < maxAttempts && cutoff - performance.now() > 250) {
+        try {
+          await delay(250, undefined, { signal: deps.signal });
+        } catch {
+          return undefined;
+        }
+      }
+    }
+    return undefined;
   };
 }

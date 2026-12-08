@@ -61,6 +61,7 @@ import type {
   BudgetUsage,
   LiveAgentTelemetry,
   Usage,
+  JsonValue,
   HostCommand,
   CommandId,
   RunId,
@@ -568,12 +569,19 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       last.response.toolCalls.some((call) => !completeCallInTruncatedResponse(last.response, call))
     )
       return outputLimit();
-    const responsesWithReason = attempts.filter(
-      (attempt) => attempt.status === 'responded' && attempt.response.finishReason === reason,
-    ).length;
+    const consecutiveResponses = (matching: (response: ModelResponse) => boolean, limit: number) => {
+      let count = 0;
+      for (let index = attempts.length - 1; index >= 0; index--) {
+        const attempt = attempts[index]!;
+        if (attempt.status !== 'responded') continue;
+        if (!matching(attempt.response)) break;
+        if (++count === limit) break;
+      }
+      return count;
+    };
     if (
       reason === 'content_filter' &&
-      (responsesWithReason > 1 || last.response.continuation.outputItems.length > 0)
+      consecutiveResponses((response) => response.finishReason === 'content_filter', 2) === 2
     )
       return failTurn(input, {
         code: 'CONTENT_FILTER',
@@ -608,6 +616,54 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         return { status: 'paused', turnId: input.turnId, reason: result.reason };
       if (result.status === 'cancelled') return interrupt(input, 'cancelled', undefined, signal);
       if (result.status === 'interrupted') return interrupt(input, result.reason, result.budget);
+      const recentCalls = attempts
+        .flatMap((attempt) => (attempt.status === 'responded' ? attempt.assistant.toolCalls : []))
+        .slice(-10);
+      if (recentCalls.length >= 3) {
+        const recentIds = new Set(recentCalls.map(({ id }) => id));
+        const surface = await d.surface.read(input.agentSessionId);
+        const outcomes = new Map(
+          surface.items.flatMap(({ message }) =>
+            message.role === 'tool' && recentIds.has(message.result.toolCallId)
+              ? [[message.result.toolCallId, message.result.outcome] as const]
+              : [],
+          ),
+        );
+        const failures: string[] = [];
+        for (const call of recentCalls.reverse()) {
+          const outcome = outcomes.get(call.id);
+          if (!outcome) break;
+          const data = outcome.status === 'success' ? outcome.data : undefined;
+          const fields =
+            data && typeof data === 'object' && !Array.isArray(data)
+              ? (data as Readonly<Record<string, JsonValue>>)
+              : undefined;
+          const exitCode = fields?.exitCode ?? fields?.exit_code;
+          const code =
+            outcome.status !== 'success'
+              ? outcome.error.code
+              : typeof exitCode === 'number' && exitCode !== 0
+                ? 'NONZERO_EXIT'
+                : undefined;
+          if (!code) break;
+          failures.push(d.hash([call.toolName, call.arguments, code]));
+        }
+        const repeated = failures.findIndex((key) => key !== failures[0]);
+        const same = repeated === -1 ? failures.length : repeated;
+        if (same >= 5 || failures.length >= 10)
+          return failTurn(input, {
+            code: 'TOOL_NO_PROGRESS',
+            message: 'Repeated tool failures prevented further progress',
+            retryable: false,
+          });
+        if (same === 3 || failures.length === 8)
+          await promptForProgress(
+            input,
+            route,
+            last.request.id,
+            'Recent tool calls have all failed. Read the error details and try a different approach before repeating a tool call.',
+          );
+      }
       const spawnCallIds = new Set(
         last.assistant.toolCalls.filter((call) => call.toolName === 'spawn_team').map((call) => call.id),
       );
@@ -726,7 +782,11 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       return result;
     }
     if (reason === 'length' || reason === 'content_filter') {
-      if (reason === 'length' && responsesWithReason > 2) return outputLimit();
+      if (
+        reason === 'length' &&
+        consecutiveResponses((response) => response.finishReason === 'length', 3) === 3
+      )
+        return outputLimit();
       await d.journal.append(`request:${last.request.id}:output-recovery`, [
         d.journal.event('message.user.added', route, {
           steering: true,
@@ -748,7 +808,49 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           },
         }),
       ]);
+    } else if (!last.response.toolCalls.length && last.response.turnDisposition === 'continue') {
+      const count = consecutiveResponses(
+        (response) =>
+          !response.toolCalls.length &&
+          response.turnDisposition === 'continue' &&
+          response.finishReason === 'stop',
+        4,
+      );
+      if (count === 4)
+        return failTurn(input, {
+          code: 'MODEL_NO_PROGRESS',
+          message: 'The model repeatedly returned without a tool call or final answer',
+          retryable: false,
+        });
+      if (count === 2)
+        await promptForProgress(
+          input,
+          route,
+          last.request.id,
+          'Provide a final answer if the task is done, or issue the tool call needed for the next concrete step.',
+        );
     }
+  }
+
+  async function promptForProgress(
+    input: AgentInput,
+    route: AgentExecutionScope,
+    requestId: RequestId,
+    text: string,
+  ) {
+    await d.journal.append(`request:${requestId}:progress-recovery`, [
+      d.journal.event('message.user.added', route, {
+        steering: true,
+        message: {
+          id: d.id() as MessageId,
+          agentSessionId: input.agentSessionId,
+          runId: input.runId,
+          turnId: input.turnId,
+          role: 'user',
+          content: [{ type: 'text', text: `[Runtime] ${text}` }],
+        },
+      }),
+    ]);
   }
 
   async function drainChildReports(route: AgentExecutionScope, input: AgentInput, memberId: string) {

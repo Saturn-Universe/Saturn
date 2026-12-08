@@ -111,7 +111,7 @@ export async function createSessionModeRuntime({
   const defaultRef = activeMode.ref;
   const mounts = new Map<string, Mount>();
   const workerMounts = new Map<RunId, Map<AgentSessionId, { ref: string; mount: Mount }>>();
-  const operatorTimers = new Map<ApprovalId, ReturnType<typeof setTimeout>>();
+  const approvalTimers = new Map<ApprovalId, { runId: RunId; timer: ReturnType<typeof setTimeout> }>();
   let queue = Promise.resolve();
   let mountQueue = Promise.resolve();
   let closing = false;
@@ -135,13 +135,13 @@ export async function createSessionModeRuntime({
 
   const workers: WorkerModeMounts = {
     watchOperatorRequest(runId, request) {
-      if (closing || operatorTimers.has(request.approvalId)) return;
+      if (closing || approvalTimers.has(request.approvalId)) return;
       const requestId = request.approvalId;
       const remaining = Math.min(2_147_483_647, Math.max(1, Date.parse(request.expiresAt) - Date.now()));
-      operatorTimers.set(
-        requestId,
-        setTimeout(() => {
-          operatorTimers.delete(requestId);
+      approvalTimers.set(requestId, {
+        runId,
+        timer: setTimeout(() => {
+          approvalTimers.delete(requestId);
           if (closing) return;
           if (Date.now() < Date.parse(request.expiresAt)) {
             workers.watchOperatorRequest(runId, request);
@@ -150,14 +150,14 @@ export async function createSessionModeRuntime({
           void serialize(async () => {
             if (!closing) await (await runRuntime(runId)).expireOperatorRequest(runId, requestId);
           }).catch((error) =>
-            reportDiagnostic(logger, error, randomUUID(), 'OPERATOR_EXPIRY_FAILED', { runId, requestId }),
+            reportDiagnostic(logger, error, randomUUID(), 'APPROVAL_EXPIRY_FAILED', { runId, requestId }),
           );
         }, remaining).unref(),
-      );
+      });
     },
     unwatchOperatorRequest(requestId) {
-      clearTimeout(operatorTimers.get(requestId));
-      operatorTimers.delete(requestId);
+      clearTimeout(approvalTimers.get(requestId)?.timer);
+      approvalTimers.delete(requestId);
     },
     acquire: (ref, runId, agentSessionId) =>
       serializeMount(async () => {
@@ -171,8 +171,11 @@ export async function createSessionModeRuntime({
         return mount.runtime.worker;
       }),
     find: (runId, agentSessionId) => workerMounts.get(runId)?.get(agentSessionId)?.mount.runtime.worker,
-    release: (runId, agentSessionId) =>
-      !workerMounts.has(runId)
+    release: (runId, agentSessionId) => {
+      if (agentSessionId === undefined)
+        for (const [requestId, entry] of approvalTimers)
+          if (entry.runId === runId) workers.unwatchOperatorRequest(requestId);
+      return !workerMounts.has(runId)
         ? Promise.resolve()
         : serializeMount(async () => {
             const entries = workerMounts.get(runId);
@@ -187,7 +190,8 @@ export async function createSessionModeRuntime({
               }
             }
             if (entries.size === 0) workerMounts.delete(runId);
-          }),
+          });
+    },
     async wake(runId) {
       const { config } = await store.environmentReader.load(runId);
       const ref = resolveModeSelector(config.modeRef, availableModes)?.ref ?? defaultRef;
@@ -459,8 +463,7 @@ export async function createSessionModeRuntime({
           try {
             const runtime = await runRuntime(runId);
             for (const { approval } of await store.pendingApprovals(runId)) {
-              if (approval?.status === 'pending' && approval.request.operator)
-                workers.watchOperatorRequest(runId, approval.request);
+              if (approval?.status === 'pending') workers.watchOperatorRequest(runId, approval.request);
             }
             if (!closing) await runtime.recoverRun(runId, release);
           } catch (error) {
@@ -497,8 +500,8 @@ export async function createSessionModeRuntime({
       ),
     close() {
       closing = true;
-      for (const timer of operatorTimers.values()) clearTimeout(timer);
-      operatorTimers.clear();
+      for (const { timer } of approvalTimers.values()) clearTimeout(timer);
+      approvalTimers.clear();
       return (closeTask ??= (async () => {
         await queue;
         try {

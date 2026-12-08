@@ -32,6 +32,7 @@ export { createTodoWriteTool, todoWriteToolName } from './todo.js';
 export { createDataReviewTool, dataReviewToolName, dataReviewToolSet } from './data-review.js';
 export type { TodoItem, TodoStatus } from '@saturn-universe/core';
 export {
+  confirmWorkspaceContainerStopped,
   createWorkspaceTools,
   containerReadonlyPrefix,
   maxShellTimeoutMs,

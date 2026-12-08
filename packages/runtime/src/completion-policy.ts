@@ -1,4 +1,9 @@
-import { isLimited, settledModelTokens } from '@saturn-universe/core';
+import {
+  canonicalJson,
+  COMPACTION_SUMMARY_MARKER,
+  isLimited,
+  settledModelTokens,
+} from '@saturn-universe/core';
 import type {
   AgentSessionId,
   ContentPart,
@@ -12,6 +17,8 @@ import type {
   SessionSurface,
   SurfaceItem,
   ToolCall,
+  ToolDefinition,
+  ToolOutcome,
   TurnId,
 } from '@saturn-universe/core';
 
@@ -25,6 +32,10 @@ export interface SemanticCompletionJudgeInput {
   readonly todos: readonly { readonly id: string; readonly content: string; readonly status: string }[];
   readonly toolSummary: string;
   readonly continuationTurnsUsed: number;
+  readonly teamReport?: string;
+  readonly remainingTokens?: number;
+  readonly remainingTimeMs?: number;
+  readonly remainingAttempts?: number;
 }
 
 export interface SemanticCompletionVerdict {
@@ -42,18 +53,20 @@ export interface ContinuationCompletionPolicyOptions {
   readonly defaultMaxTurns?: number;
   readonly now?: () => number;
   readonly semanticJudge?: SemanticCompletionJudge;
-  readonly semanticJudgeMinToolCalls?: number;
 }
 
 interface RecordedToolCall {
+  readonly turnId: TurnId;
   readonly toolName: string;
   readonly arguments: ToolCall['arguments'];
   readonly status: 'success' | 'error' | 'denied' | 'cancelled' | 'pending';
   readonly failed: boolean;
-  readonly verificationObserved: boolean;
+  readonly verification?: 'passed' | 'failed';
+  readonly substantive: boolean;
+  readonly workspaceEdit: boolean;
+  readonly blocker?: string;
   readonly target?: string;
   readonly errorCode?: string;
-  readonly outcomeText?: string;
   readonly todos?: readonly RecordedTodo[];
 }
 
@@ -81,6 +94,7 @@ const activeExecutionToolNames = new Set([
   'write_process',
   'sandbox_target_up',
   'sandbox_target_down',
+  'spawn_team',
 ]);
 
 export function createContinuationCompletionPolicy(
@@ -89,8 +103,6 @@ export function createContinuationCompletionPolicy(
   const defaultMaxTurns = options.defaultMaxTurns ?? 5;
   const now = options.now ?? (() => Date.now());
   const semanticJudge = options.semanticJudge;
-  const semanticJudgeMinToolCalls = options.semanticJudgeMinToolCalls ?? 4;
-
   return {
     async decide(state, result, context): Promise<RunCompletionDecisionKind | RunCompletionDecision> {
       if (state.status === 'cancelling') return 'cancel';
@@ -99,40 +111,55 @@ export function createContinuationCompletionPolicy(
       if (result.status !== 'completed') return 'fail';
       if (state.status !== 'running' || !context?.surface) return 'complete';
 
-      if (context.config.continuation?.enabled === false) return 'complete';
       const maxTurns =
         context.config.continuation?.maxTurns ?? context.maxContinuationTurns ?? defaultMaxTurns;
-      if (maxTurns <= 0 || context.continuationTurnsUsed >= maxTurns) return 'complete';
-
-      if (!hasSufficientBudget(state, context, now())) return 'complete';
-
+      const nowMs = now();
+      const canContinue =
+        context.config.continuation?.enabled !== false &&
+        context.continuationTurnsUsed < maxTurns &&
+        hasSufficientBudget(state, context, nowMs);
       const { turnOrder, callsByTurn, assistantTextByTurn, latestTodos, initialUserGoal } = analyzeRunSurface(
         context.surface,
         context.runId,
+        context.config.toolSnapshot?.definitions,
       );
       const turnCalls = callsByTurn.get(context.turnId) ?? [];
       const runCalls = turnOrder.flatMap((turnId) => callsByTurn.get(turnId) ?? []);
       const finalAssistantText = assistantTextByTurn.get(context.turnId) ?? '';
+      const continuation = context.completionContinuation ?? context.continuationTurnsUsed > 0;
+      const emptyContinuation = continuation && turnCalls.length === 0;
+      const priorTurnId = turnOrder[turnOrder.indexOf(context.turnId) - 1];
+      const repeatedEmptyContinuation =
+        emptyContinuation &&
+        context.continuationTurnsUsed > 1 &&
+        priorTurnId !== undefined &&
+        callsByTurn.get(priorTurnId)?.length === 0;
 
-      if (hasExternalBlocker(finalAssistantText, turnCalls, runCalls)) {
-        return 'complete';
-      }
+      const partialGoalSurrender = matchesPartialGoalSurrender(finalAssistantText);
+      const prematureBailout = matchesPrematureBailout(finalAssistantText);
+      const externalBlocker = unresolvedExternalBlocker(
+        runCalls,
+        partialGoalSurrender || prematureBailout || reportsBlockedTask(finalAssistantText),
+      );
+      if (externalBlocker) return { kind: 'fail', code: 'COMPLETION_BLOCKED', reason: externalBlocker };
 
-      const stagnant = isStagnantContinuation(context.continuationTurnsUsed, turnOrder, callsByTurn);
       const search = context.config.search;
       const triggers = search?.triggers ?? ['stagnation', 'consecutive_failures'];
-      const canSearch = search?.mode === 'selective' && !context.searchesUsed && initialUserGoal.length > 0;
-      if (canSearch) {
-        // Successful reads between verification attempts do not resolve a verification failure.
-        const checks = runCalls.filter((call) => call.verificationObserved);
-        const failures =
-          turnCalls.some((call) => call.failed) &&
-          ((checks.length >= 2 && checks.slice(-2).every((call) => call.failed)) ||
-            (runCalls.length >= 2 && runCalls.slice(-2).every((call) => call.failed)));
+      const canSearch =
+        canContinue && search?.mode === 'selective' && !context.searchesUsed && initialUserGoal.length > 0;
+      if (canSearch && !repeatedEmptyContinuation) {
+        const checks = runCalls.filter((call) => call.verification !== undefined);
+        const failedChecks =
+          checks.length >= 2 && checks.slice(-2).every((call) => call.verification === 'failed');
+        const failedCalls = runCalls.length >= 2 && runCalls.slice(-2).every((call) => call.failed);
         const trigger =
-          failures && triggers.includes('consecutive_failures')
+          turnCalls.some((call) => call.failed) &&
+          (failedChecks || failedCalls) &&
+          triggers.includes('consecutive_failures')
             ? 'consecutive_failures'
-            : stagnant && triggers.includes('stagnation')
+            : continuation &&
+                isStagnantContinuation(context.continuationTurnsUsed, turnOrder, callsByTurn) &&
+                triggers.includes('stagnation')
               ? 'stagnation'
               : undefined;
         if (trigger) {
@@ -149,97 +176,129 @@ export function createContinuationCompletionPolicy(
           };
         }
       }
-      if (stagnant) {
-        return 'complete';
-      }
 
-      const canVerify = hasVerificationToolsAvailable(context);
-
-      // Case B1: current turn wrote files without running a verification/execution tool afterward.
-      const lastTurnWriteIndex = findLastIndex(
-        turnCalls,
-        (call) => writeToolNames.has(call.toolName) && call.status === 'success',
-      );
-      if (lastTurnWriteIndex !== -1 && canVerify && !hasVerificationAfter(turnCalls, lastTurnWriteIndex)) {
-        const editedPaths = collectTargets(turnCalls.slice(0, lastTurnWriteIndex + 1));
-        return {
-          kind: 'continue',
-          reason: 'unverified_edits',
-          input: buildUnverifiedEditsPrompt(editedPaths),
-        };
-      }
-
-      const canSearchOnUnresolvedGoal =
-        canSearch && triggers.includes('stagnation') && context.continuationTurnsUsed >= 1;
       const continueUnresolved = (reason: string, input: string): RunCompletionDecision =>
-        canSearchOnUnresolvedGoal
+        canSearch && continuation && !repeatedEmptyContinuation && triggers.includes('stagnation')
           ? { kind: 'branch', trigger: 'stagnation', reason, goal: initialUserGoal, input }
           : { kind: 'continue', reason, input };
+      const requireEvidence = (reason: string, input: string): RunCompletionDecision =>
+        !canContinue || repeatedEmptyContinuation
+          ? { kind: 'fail', code: 'COMPLETION_UNVERIFIED', reason }
+          : continueUnresolved(reason, input);
 
-      // Case C1: todo_write checklist still has untouched pending items (or unfinished items with bailout phrasing).
+      const lastWriteIndex = findLastIndex(runCalls, (call) => call.workspaceEdit);
+      const latestCheckIndex = findLastIndex(
+        runCalls,
+        (call) =>
+          call.verification !== undefined &&
+          (lastWriteIndex >= 0 || isVerificationAttempt(call, initialUserGoal)),
+      );
+      const latestCheck = latestCheckIndex > lastWriteIndex ? runCalls[latestCheckIndex] : undefined;
+      if (
+        (lastWriteIndex >= 0 && latestCheck?.verification !== 'passed') ||
+        (lastWriteIndex === -1 && latestCheck?.verification === 'failed')
+      ) {
+        const editedPaths = collectTargets(runCalls.slice(0, lastWriteIndex + 1));
+        const reason = lastWriteIndex >= 0 ? 'unverified_edits' : 'verification_failed';
+        const input =
+          latestCheck?.verification === 'failed'
+            ? buildFailedVerificationPrompt(latestCheck, editedPaths)
+            : buildUnverifiedEditsPrompt(editedPaths);
+        return lastWriteIndex >= 0 && canContinue && !repeatedEmptyContinuation
+          ? { kind: 'continue', reason, input }
+          : requireEvidence(reason, input);
+      }
+
       const incompleteTodos = latestTodos.filter(
         (todo) => todo.status === 'pending' || todo.status === 'in_progress',
       );
-      const hasPendingTodos = latestTodos.some((todo) => todo.status === 'pending');
-      const partialGoalSurrender = matchesPartialGoalSurrender(finalAssistantText);
-      const prematureBailout = matchesPrematureBailout(finalAssistantText);
-      if (incompleteTodos.length > 0 && (hasPendingTodos || prematureBailout || partialGoalSurrender)) {
-        return continueUnresolved(
+      if (incompleteTodos.length > 0) {
+        return requireEvidence(
           'incomplete_todos',
           buildIncompleteTodosPrompt(incompleteTodos, context.continuationTurnsUsed),
         );
       }
-
-      // Case C2: self-cancelled todo items without a tool-verified external blocker.
       const cancelledTodos = latestTodos.filter((todo) => todo.status === 'cancelled');
-      const hadTaskWork = runCalls.length > 0;
-      if (hadTaskWork && cancelledTodos.length > 0) {
-        return continueUnresolved(
+      if (cancelledTodos.length > 0) {
+        return requireEvidence(
           'incomplete_todos',
           buildCancelledTodosPrompt(cancelledTodos, context.continuationTurnsUsed),
         );
       }
 
-      // Case A: fast-path detection of partial-goal surrender or premature bail-out.
-      if (hadTaskWork && partialGoalSurrender) {
+      const substantiveTask = Boolean(context.teamReport) || runCalls.some((call) => call.substantive);
+      if (canContinue && !repeatedEmptyContinuation && runCalls.length > 0 && partialGoalSurrender) {
         return continueUnresolved(
           'premature_bailout',
           buildPartialGoalSurrenderPrompt(context.continuationTurnsUsed),
         );
       }
-      if (hadTaskWork && prematureBailout) {
-        const readonlyOnly = !runCalls.some((call) => activeExecutionToolNames.has(call.toolName));
+      if (canContinue && !repeatedEmptyContinuation && runCalls.length > 0 && prematureBailout) {
         return continueUnresolved(
           'premature_bailout',
-          buildPrematureBailoutPrompt(readonlyOnly, context.continuationTurnsUsed),
+          buildPrematureBailoutPrompt(!substantiveTask, context.continuationTurnsUsed),
         );
       }
 
-      // Case D: semantic LLM completion judge as the final stop-gate for substantive multi-step runs.
-      const substantiveTask =
-        runCalls.length >= semanticJudgeMinToolCalls &&
-        runCalls.some((call) => activeExecutionToolNames.has(call.toolName));
-      if (semanticJudge && substantiveTask && initialUserGoal.trim() && finalAssistantText.trim()) {
-        try {
-          const verdict = await semanticJudge({
-            runId: context.runId,
-            agentSessionId: context.agentSessionId,
-            turnId: context.turnId,
-            config: context.config,
-            userGoal: initialUserGoal,
-            finalAssistantText,
-            todos: latestTodos,
-            toolSummary: summarizeRunCalls(runCalls),
-            continuationTurnsUsed: context.continuationTurnsUsed,
-          });
-          if (verdict && !verdict.goalAchieved && !verdict.isGenuineExternalBlocker) {
+      if (semanticJudge && substantiveTask) {
+        let verdict: SemanticCompletionVerdict | undefined;
+        const { limits } = context.config;
+        if (initialUserGoal.trim() && finalAssistantText.trim()) {
+          try {
+            verdict = await semanticJudge({
+              runId: context.runId,
+              agentSessionId: context.agentSessionId,
+              turnId: context.turnId,
+              config: context.config,
+              userGoal: initialUserGoal,
+              finalAssistantText,
+              todos: latestTodos,
+              toolSummary: summarizeRunCalls(runCalls),
+              continuationTurnsUsed: context.continuationTurnsUsed,
+              ...(context.teamReport ? { teamReport: context.teamReport } : {}),
+              ...(isLimited(limits.maxTotalTokens)
+                ? {
+                    remainingTokens: Math.max(
+                      0,
+                      limits.maxTotalTokens - settledModelTokens(state) - state.reservedTokens,
+                    ),
+                  }
+                : {}),
+              ...(state.deadlineAt
+                ? { remainingTimeMs: Math.max(0, Date.parse(state.deadlineAt) - nowMs) }
+                : {}),
+              ...(isLimited(limits.maxModelAttempts)
+                ? { remainingAttempts: Math.max(0, limits.maxModelAttempts - state.modelAttempts) }
+                : {}),
+            });
+          } catch {
+            // A failed optional review leaves the deterministic evidence intact.
+          }
+        }
+        if (!verdict) {
+          return {
+            kind: 'complete',
+            warning: {
+              code: 'judge_unavailable',
+              message:
+                'Deterministic checks passed, but the semantic completion judge could not return a verdict.',
+            },
+          };
+        }
+        if (!verdict.goalAchieved) {
+          if (canContinue && !repeatedEmptyContinuation)
             return continueUnresolved(
               'premature_bailout',
               buildSemanticJudgePrompt(verdict, context.continuationTurnsUsed),
             );
-          }
-        } catch {
-          // Fail open if the lightweight semantic judge errors or times out.
+          return {
+            kind: 'complete',
+            warning: {
+              code: 'judge_incomplete',
+              message:
+                'Deterministic checks passed, but the semantic completion judge flagged missing criteria.',
+            },
+          };
         }
       }
 
@@ -273,11 +332,29 @@ function hasSufficientBudget(
   return true;
 }
 
-function analyzeRunSurface(surface: SessionSurface, runId: RunCompletionContext['runId']) {
+function analyzeRunSurface(
+  surface: SessionSurface,
+  runId: RunCompletionContext['runId'],
+  definitions: readonly ToolDefinition[] | undefined,
+) {
+  const effectByTool = new Map(
+    definitions?.map(({ name, version, effects }) => [`${name}:${version}`, effects]),
+  );
+  const compactionEvents = new Set(
+    surface.items.flatMap((item) => (item.supersededBy ? [item.supersededBy] : [])),
+  );
   const turnOrder: TurnId[] = [];
   const itemsByTurn = new Map<TurnId, SurfaceItem[]>();
   for (const item of surface.items) {
-    if (!item.active || item.message.runId !== runId) continue;
+    if (item.message.runId !== runId) continue;
+    if (
+      item.message.role === 'user' &&
+      compactionEvents.has(item.sourceEventId) &&
+      item.message.content.some(
+        (part) => part.type === 'text' && part.text.includes(COMPACTION_SUMMARY_MARKER),
+      )
+    )
+      continue;
     const list = itemsByTurn.get(item.message.turnId);
     if (list) list.push(item);
     else {
@@ -307,14 +384,19 @@ function analyzeRunSurface(surface: SessionSurface, runId: RunCompletionContext[
       } else if (msg.role === 'assistant') {
         for (const call of msg.toolCalls) {
           const target = extractTarget(call.arguments);
+          const effect = effectByTool.get(`${call.toolName}:${call.toolVersion}`);
           const todos = call.toolName === 'todo_write' ? extractTodosFromArgs(call.arguments) : undefined;
           callIndexById.set(call.id, calls.length);
           calls.push({
+            turnId,
             toolName: call.toolName,
             arguments: call.arguments,
             status: 'pending',
             failed: false,
-            verificationObserved: false,
+            substantive:
+              activeExecutionToolNames.has(call.toolName) ||
+              (call.toolName !== 'todo_write' && effect !== undefined && effect !== 'read'),
+            workspaceEdit: false,
             ...(target ? { target } : {}),
             ...(todos ? { todos } : {}),
           });
@@ -338,22 +420,18 @@ function analyzeRunSurface(surface: SessionSurface, runId: RunCompletionContext[
             (prev.toolName === 'shell' && typeof data?.process_id === 'string');
           const exitedProcess = managedProcess && data?.status === 'exited';
           const exitCode = managedProcess ? data?.exit_code : data?.exitCode;
-          const failed =
-            outcome.status === 'error' ||
-            (verificationToolNames.has(prev.toolName) &&
-              (!managedProcess || exitedProcess) &&
-              typeof exitCode === 'number' &&
-              exitCode !== 0);
-          const verificationObserved =
-            verificationToolNames.has(prev.toolName) &&
-            (managedProcess
-              ? outcome.status === 'success' && exitedProcess && typeof exitCode === 'number'
-              : outcome.status !== 'denied');
+          const verificationTool = verificationToolNames.has(prev.toolName);
           const errorCode = outcome.status === 'success' ? undefined : outcome.error.code;
-          const outcomeText =
-            outcome.status === 'success'
-              ? renderText(outcome.content)
-              : `${outcome.error.code}: ${outcome.error.message}`;
+          const verification =
+            verificationTool && typeof exitCode === 'number' && (!managedProcess || exitedProcess)
+              ? exitCode === 0
+                ? 'passed'
+                : 'failed'
+              : verificationTool && outcome.status === 'error' && !validationErrors.has(outcome.error.code)
+                ? 'failed'
+                : undefined;
+          const failed = outcome.status === 'error' || verification === 'failed';
+          const blocker = externalBlockerCode(outcome, verificationTool);
           const todosFromOutcome =
             prev.toolName === 'todo_write' && outcome.status === 'success'
               ? (extractTodosFromData(data) ?? prev.todos)
@@ -365,8 +443,13 @@ function analyzeRunSurface(surface: SessionSurface, runId: RunCompletionContext[
             ...prev,
             status: outcome.status,
             failed,
-            verificationObserved,
-            outcomeText,
+            substantive:
+              prev.toolName !== 'todo_write' &&
+              (msg.result.effect !== 'none' ||
+                (prev.substantive && !writeToolNames.has(prev.toolName) && outcome.status === 'success')),
+            workspaceEdit: writeToolNames.has(prev.toolName) && msg.result.effect !== 'none',
+            ...(verification && !blocker ? { verification } : {}),
+            ...(blocker ? { blocker } : {}),
             ...(errorCode ? { errorCode } : {}),
             ...(todosFromOutcome ? { todos: todosFromOutcome } : {}),
           };
@@ -397,8 +480,8 @@ function isStagnantContinuation(
     const currentSig = toolSignature(currentCalls);
     const prevSig = toolSignature(prevCalls);
     if (currentSig === prevSig) return true;
-    const currentSuccesses = currentCalls.filter((c) => c.status === 'success').length;
-    const prevSuccesses = prevCalls.filter((c) => c.status === 'success').length;
+    const currentSuccesses = currentCalls.filter((c) => c.status === 'success' && !c.failed).length;
+    const prevSuccesses = prevCalls.filter((c) => c.status === 'success' && !c.failed).length;
     if (currentSuccesses === 0 && prevSuccesses === 0) return true;
   }
   return false;
@@ -408,85 +491,128 @@ function toolSignature(calls: readonly RecordedToolCall[]): string {
   return calls.map((c) => `${c.toolName}:${c.status}:${JSON.stringify(c.arguments)}`).join('|');
 }
 
-function hasVerificationToolsAvailable(context: RunCompletionContext): boolean {
-  const allowed = context.config.contextExtensions?.mode?.allowedTools;
-  const snapshot = context.config.toolSnapshot?.definitions;
-  if (allowed && snapshot) {
-    const allowedSet = new Set(allowed);
-    return snapshot.some((def) => allowedSet.has(def.name) && verificationToolNames.has(def.name));
-  }
-  if (snapshot) return snapshot.some((def) => verificationToolNames.has(def.name));
-  if (allowed) return allowed.some((name) => verificationToolNames.has(name));
-  return true;
-}
-
-function hasVerificationAfter(calls: readonly RecordedToolCall[], afterIndex: number): boolean {
-  for (let i = afterIndex + 1; i < calls.length; i++) {
-    const call = calls[i]!;
-    if (call.verificationObserved) return true;
-  }
-  return false;
-}
-
-const externalBlockerPattern =
-  /(permission denied|access denied|approval denied|user denied|missing credentials?|no credentials?|api[_ ]?key|unauthorized|\b401\b|\b403\b|\b451\b|AUTH_REQUIRED|authentication required|SANDBOX_DISK_LIMIT_EXCEEDED|SANDBOX_UNAVAILABLE|SANDBOX_CONTAINER_LIMIT_EXCEEDED|PLATFORM_AUTH_FAILED|unreachable|connection refused|ECONNREFUSED|ENOTFOUND|权限不足|没有权限|未获批准|拒绝访问|缺少凭据|缺少凭证|缺少密钥|未配置密钥|认证失败|无法连接|网络不可达|基础设施故障|沙箱.*(?:不可恢复|未重建|已终止))/i;
-
 const externalBlockerErrorCodes = new Set([
+  'APPROVAL_DENIED',
+  'PERMISSION_DENIED',
+  'AUTH_REQUIRED',
+  'UNAUTHORIZED',
+  'FORBIDDEN',
+  'PLATFORM_AUTH_FAILED',
+  'MCP_AUTH_REQUIRED',
   'SANDBOX_DISK_LIMIT_EXCEEDED',
   'SANDBOX_UNAVAILABLE',
   'SANDBOX_CONTAINER_LIMIT_EXCEEDED',
-  'PLATFORM_AUTH_FAILED',
 ]);
 
-const structuredBlockerOutcomePattern =
-  /("code"\s*:\s*"(?:AUTH_REQUIRED|UNAVAILABLE|FORBIDDEN|UNAUTHORIZED|PLATFORM_AUTH_FAILED|SANDBOX_DISK_LIMIT_EXCEEDED|SANDBOX_UNAVAILABLE)"|authentication required|SANDBOX_DISK_LIMIT_EXCEEDED|SANDBOX_UNAVAILABLE|HTTP\s*(?:401|403|451))/i;
-
-const localValidationErrorCodes = new Set([
-  'WORKSPACE_PATH_INVALID',
+const blockersRequiringConfirmation = new Set([
+  'APPROVAL_DENIED',
+  'PERMISSION_DENIED',
+  'SANDBOX_DISK_LIMIT_EXCEEDED',
+  'SANDBOX_UNAVAILABLE',
+  'SANDBOX_CONTAINER_LIMIT_EXCEEDED',
+]);
+const validationErrors = new Set([
+  'APPROVAL_EXPIRED',
+  'APPROVAL_SCOPE_CHANGED',
   'INVALID_ARGUMENTS',
+  'READONLY_COMMAND_DENIED',
   'TOOL_UNAVAILABLE',
-  'INVALID_TEAM_CONFIG',
+  'WORKSPACE_PATH_INVALID',
 ]);
 
-function isPermissionDeniedCall(call: RecordedToolCall): boolean {
-  return call.status === 'denied' && !localValidationErrorCodes.has(call.errorCode ?? '');
+function isVerificationAttempt(call: RecordedToolCall, goal: string): boolean {
+  const input = call.arguments.kind === 'json' ? call.arguments.value : undefined;
+  if (input && typeof input === 'object' && !Array.isArray(input)) {
+    const { program, command, description, args } = input as Readonly<Record<string, JsonValue>>;
+    const values = [program, command, description, ...(Array.isArray(args) ? args : [])];
+    if (
+      values.some(
+        (value) =>
+          typeof value === 'string' &&
+          /(?:\b(?:tests?|lint|typecheck|verify|validate|build|vitest|jest|pytest)\b|测试|验证|核实|构建)/i.test(
+            value,
+          ),
+      )
+    )
+      return true;
+  }
+  return /(?:\b(?:verify|validate|assert|tests?|lint|typecheck|build)\b|核实|验证|测试|编译|构建)/i.test(
+    goal,
+  );
 }
 
-function hasExternalBlocker(
-  text: string,
-  turnCalls: readonly RecordedToolCall[],
+function externalBlockerCode(outcome: ToolOutcome, commandOutput: boolean): string | undefined {
+  if (outcome.status !== 'success')
+    return !outcome.error.retryable && externalBlockerErrorCodes.has(outcome.error.code)
+      ? outcome.error.code
+      : undefined;
+  const structured = structuredBlockerCode(outcome.data);
+  if (structured || !commandOutput) return structured;
+
+  // Some local command adapters return structured service errors through stdout even on exit 0.
+  for (const line of renderText(outcome.content).split('\n')) {
+    if (!line.trimStart().startsWith('{')) continue;
+    try {
+      const code = structuredBlockerCode(JSON.parse(line));
+      if (code) return code;
+    } catch {
+      // Ordinary diagnostic output is not structured blocker evidence.
+    }
+  }
+  return undefined;
+}
+
+function structuredBlockerCode(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const result = value as { ok?: boolean; error?: { code?: string } };
+  const code = result.error?.code;
+  return result.ok === false && typeof code === 'string' && externalBlockerErrorCodes.has(code)
+    ? code
+    : undefined;
+}
+
+function unresolvedExternalBlocker(
   runCalls: readonly RecordedToolCall[],
-): boolean {
-  if (turnCalls.some(isPermissionDeniedCall)) {
-    if (/(denied|approval|permission|拒绝|未批准|审批|权限)/i.test(text)) return true;
-  }
+  reportedBlocked: boolean,
+): string | undefined {
   if (
-    runCalls.some((call) => call.errorCode && externalBlockerErrorCodes.has(call.errorCode)) &&
-    externalBlockerPattern.test(text)
-  ) {
-    return true;
-  }
-  if (
-    runCalls.some(
-      (call) => call.outcomeText !== undefined && structuredBlockerOutcomePattern.test(call.outcomeText),
-    ) &&
-    externalBlockerPattern.test(text)
-  ) {
-    return true;
-  }
-  const observedFailure = runCalls.some((call) => isPermissionDeniedCall(call) || call.failed);
-  if (!observedFailure) return false;
-  if (
-    runCalls.some(
-      (call) =>
-        (isPermissionDeniedCall(call) || call.failed) &&
-        call.outcomeText !== undefined &&
-        externalBlockerPattern.test(call.outcomeText),
+    !runCalls.some(
+      ({ blocker }) => blocker && (reportedBlocked || !blockersRequiringConfirmation.has(blocker)),
     )
-  ) {
-    return true;
+  )
+    return undefined;
+  const pending = new Map<string, string>();
+  const completedInTurn = new Set<string>();
+  for (const call of runCalls) {
+    if (!call.blocker && (call.status !== 'success' || call.failed)) continue;
+    const key = `${call.toolName}:${canonicalJson(call.arguments)}`;
+    const turnKey = `${call.turnId}:${key}`;
+    if (call.blocker) {
+      if (
+        blockersRequiringConfirmation.has(call.blocker) &&
+        (!reportedBlocked || completedInTurn.has(turnKey))
+      )
+        continue;
+      pending.set(key, `${call.blocker} from ${call.toolName}`);
+    } else {
+      completedInTurn.add(turnKey);
+      pending.delete(key);
+    }
   }
-  return externalBlockerPattern.test(text);
+  return Array.from(pending.values()).at(-1);
+}
+
+function reportsBlockedTask(text: string): boolean {
+  return /(?:\b(?:cannot|can't|could not|unable to)\s+\S.{0,72}\b(?:approval|permission|access|quota|disk space)\b|\bblocked\s+by\b|(?:无法|未能).{0,16}(?:完成|执行|继续).{0,16}(?:权限|审批|拒绝|配额|磁盘)|(?:权限|审批|拒绝|配额|磁盘).{0,16}(?:导致|因此).{0,12}(?:无法|不能)(?:完成|执行|继续))/i.test(
+    text,
+  );
+}
+
+function buildFailedVerificationPrompt(call: RecordedToolCall, editedPaths: readonly string[]): string {
+  return [
+    `The latest verification attempt (${call.toolName}) failed. Investigate the recorded tool result, address the failure, and run a successful verification before completing the task.`,
+    ...(editedPaths.length ? [`Changed paths: ${editedPaths.join(', ')}`] : []),
+  ].join('\n');
 }
 
 function matchesPartialGoalSurrender(text: string): boolean {
@@ -633,7 +759,7 @@ function parseTodoArray(value: unknown): readonly RecordedTodo[] | undefined {
 function collectTargets(calls: readonly RecordedToolCall[]): readonly string[] {
   const seen = new Set<string>();
   for (const call of calls) {
-    if (writeToolNames.has(call.toolName) && call.status === 'success' && call.target) {
+    if (call.workspaceEdit && call.target) {
       seen.add(call.target);
     }
   }

@@ -431,7 +431,7 @@ describe('Host restart and recovery', () => {
       expect(call).toMatchObject({
         status: 'settled',
         approval: { status: 'denied' },
-        result: { outcome: { status: 'denied', error: { code: 'APPROVAL_EXPIRED' } } },
+        result: { outcome: { status: 'error', error: { code: 'APPROVAL_EXPIRED' } } },
       });
       await f.shutdown();
     } finally {
@@ -904,7 +904,7 @@ describe('Host restart and recovery', () => {
       )[0]!;
       expect(call).toMatchObject({
         approval: { status: 'denied' },
-        result: { outcome: { status: 'denied', error: { code: 'APPROVAL_EXPIRED' } } },
+        result: { outcome: { status: 'error', error: { code: 'APPROVAL_EXPIRED' } } },
       });
       await f.shutdown();
     } finally {

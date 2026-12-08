@@ -1075,12 +1075,14 @@ it('injects host environment snapshot, updates todos via todo_write, and returns
         workspaceId: f.workspaceId,
         sessionId: f.sessionId,
         content: [{ type: 'text', text: 'Track progress and finish run 1.' }],
+        config: { continuation: { enabled: false } },
       },
     })) as { runId: RunId };
 
     await expect
       .poll(async () => (await f.store.stateReader.run(run1.runId)).status, { timeout: 10000 })
-      .toBe('completed');
+      .toBe('failed');
+    expect((await f.store.runDetails(run1.runId)).error?.code).toBe('COMPLETION_UNVERIFIED');
 
     expect(seenInstructions[0]).toContain('Use read_file for a known path');
     expect(seenInstructions[0]).not.toContain('<environment_context>');
@@ -2219,11 +2221,9 @@ it('triggers verification-gated continuation turn on premature mid-task bail-out
       }
       if (index === 2) {
         return call(
-          'run_readonly_command',
+          'shell',
           {
-            program: process.platform === 'win32' ? 'findstr' : 'grep',
-            args: ['VERIFIED_OK', 'check.txt'],
-            cwd: '.',
+            command: `${process.platform === 'win32' ? 'findstr' : 'grep'} VERIFIED_OK check.txt`,
           },
           'verify_cmd',
         );
@@ -2241,6 +2241,7 @@ it('triggers verification-gated continuation turn on premature mid-task bail-out
         workspaceId: f.workspaceId,
         sessionId: f.sessionId,
         content: [{ type: 'text', text: 'Inspect check.txt and verify STATUS.' }],
+        permissionMode: 'full',
       },
     })) as { runId: RunId };
 
@@ -2253,6 +2254,8 @@ it('triggers verification-gated continuation turn on premature mid-task bail-out
     const turns = await f.store.stateReader.turns(runId);
     expect(turns).toHaveLength(2);
     expect(turns.every((t) => t.status === 'completed')).toBe(true);
+    const checked = (await f.store.runDetails(runId)).tools.find(({ call }) => call.toolName === 'shell');
+    expect(checked?.result?.outcome).toMatchObject({ status: 'success', data: { exitCode: 0 } });
   } finally {
     await f.close();
   }

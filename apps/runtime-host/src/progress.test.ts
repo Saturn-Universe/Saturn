@@ -146,7 +146,24 @@ it(
     vi.stubGlobal(
       'fetch',
       vi.fn<typeof globalThis.fetch>(async (_url, init) => {
-        const { input, reasoning: requestReasoning } = JSON.parse(String(init?.body));
+        const { input, instructions, reasoning: requestReasoning } = JSON.parse(String(init?.body));
+        if (typeof instructions === 'string' && instructions.includes('strict completion verifier')) {
+          const text = JSON.stringify({
+            goalAchieved: true,
+            isGenuineExternalBlocker: false,
+            missingCriteria: [],
+            nextConcreteAction: '',
+          });
+          return Response.json({
+            id: 'resp_review',
+            object: 'response',
+            model: 'fixed',
+            created_at: 1,
+            status: 'completed',
+            output: [{ ...message, content: [{ type: 'output_text', text, annotations: [] }] }],
+            usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 },
+          });
+        }
         const prompt = JSON.stringify(input);
         if (prompt.includes('TELEMETRY_THINK_TASK') && !prompt.includes('TELEMETRY_ROOT_TASK')) {
           efforts.set('think', requestReasoning?.effort);

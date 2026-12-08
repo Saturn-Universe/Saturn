@@ -527,6 +527,7 @@ backend = "host"
     let root = '';
     const workerToolOutputs: string[] = [];
     let didMainWrite = false;
+    let didMainCheck = false;
     const workerSteps = [
       ['read_file', { path: 'input.txt' }],
       ['write_file', { path: 'output.txt', content: 'worker output' }],
@@ -564,6 +565,16 @@ backend = "host"
                 'main-write',
               ),
             ]),
+          };
+        }
+        if (!didMainCheck) {
+          didMainCheck = true;
+          const command =
+            process.platform === 'win32'
+              ? "if ((Get-Content -Raw main-output.txt) -ne 'main output') { exit 1 }"
+              : 'test "$(cat main-output.txt)" = "main output"';
+          return {
+            response: nativeResponse([callItem('shell', JSON.stringify({ command }), 'verify-main-write')]),
           };
         }
         return { response: nativeResponse() };

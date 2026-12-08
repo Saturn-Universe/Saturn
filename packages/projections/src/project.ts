@@ -927,6 +927,9 @@ function reduceRunEvent(
         ...rest,
         status,
         ...(e.type === 'run.paused' ? { pauseReason: e.payload.reason } : {}),
+        ...(e.type === 'run.completed' && e.payload.completionWarning
+          ? { completionWarning: e.payload.completionWarning }
+          : {}),
         ...(pluginBlock && status !== 'cancelling' && !isTerminalRunStatus(status) ? { pluginBlock } : {}),
         ...(completionGuardReason && status === 'running' ? { completionGuardReason } : {}),
       };
@@ -998,9 +1001,14 @@ function reduceTurnEvent(
         inputMessageId: p.inputMessageId,
         ordinal: p.ordinal,
         status: 'queued',
+        ...(p.completionContinuation ? { completionContinuation: true } : {}),
       });
       projectTeamTurn(s, s.turns[p.turnId]!, e);
-      r = { ...r!, activeTurnIds: [...r!.activeTurnIds, p.turnId] };
+      r = {
+        ...r!,
+        activeTurnIds: [...r!.activeTurnIds, p.turnId],
+        ...(p.completionContinuation ? { continuationTurnsUsed: (r!.continuationTurnsUsed ?? 0) + 1 } : {}),
+      };
       break;
     }
     case 'turn.started':

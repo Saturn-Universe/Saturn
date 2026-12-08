@@ -40,6 +40,7 @@ export type ToolBlock =
   | { readonly kind: 'web_fetch'; readonly url: string };
 
 export interface RenderProgressEvent {
+  readonly completionWarning?: { readonly code: string; readonly message: string };
   readonly approvalId?: string;
   readonly decidedBy?: string;
   readonly actor?: NonNullable<SessionHistoryMessage['actor']>;
@@ -636,7 +637,9 @@ export function renderProgressEvent(event: RenderProgressEvent): string | undefi
       return `${yellow(`[Worker${actor}]`)} 模型请求未发送 · 至少需预留 ${required} token · 剩余 ${available} token`;
     }
     case 'run.completed':
-      return `${green('[Run]')} completed`;
+      return event.completionWarning
+        ? `${green('[Run]')} completed · ${yellow(event.completionWarning.message)}`
+        : `${green('[Run]')} completed`;
     case 'run.cancelled':
       return `${yellow('[Run]')} cancelled${event.reason ? `: ${event.reason}` : ''}`;
     case 'run.failed':
@@ -1209,6 +1212,8 @@ export function renderConversationEvent(event: RenderProgressEvent): Conversatio
       const text = `${reason}${unknown}${recovery}`;
       return { text, detail: [text, rendered].filter(Boolean).join('\n') };
     }
+    case 'run.completed':
+      return event.completionWarning ? { text: event.completionWarning.message, tone: 'warn' } : undefined;
     case 'run.cancelled':
       return { text: '运行已取消', ...(rendered ? { detail: rendered } : {}) };
     case 'turn.interrupted':

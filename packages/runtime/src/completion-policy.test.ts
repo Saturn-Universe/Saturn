@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { COMPACTION_SUMMARY_MARKER } from '@saturn-universe/core';
 import type {
   AgentResult,
   AgentSessionId,
@@ -95,6 +96,7 @@ function toolExchange(
   assistantText = '',
   data?: JsonValue,
   toolText = 'ok',
+  errorCode = 'ERR',
 ): SessionSurface['items'] {
   const callId = `tc-${turnId}-${seq}` as ToolCallId;
   const asstId = `m-a-${turnId}-${seq}` as MessageId;
@@ -149,7 +151,7 @@ function toolExchange(
                   content: [{ type: 'text', text: toolText }],
                   ...(data === undefined ? {} : { data }),
                 }
-              : { status, error: { code: 'ERR', message: 'failed', retryable: false } },
+              : { status, error: { code: errorCode, message: 'failed', retryable: false } },
         },
       },
     },
@@ -326,7 +328,6 @@ describe('createContinuationCompletionPolicy', () => {
       const completion = judged
         ? createContinuationCompletionPolicy({
             now: () => 100_000,
-            semanticJudgeMinToolCalls: 1,
             semanticJudge: async () => ({
               goalAchieved: false,
               isGenuineExternalBlocker: false,
@@ -467,7 +468,15 @@ describe('createContinuationCompletionPolicy', () => {
     const surface = makeSurface([
       userItem(turn1, 1, '实现并验证所有数据导出格式'),
       ...toolExchange(turn1, 2, 'write_file', { path: 'solve.py' }),
-      ...toolExchange(turn1, 3, 'run_process', { program: 'python3', args: ['solve.py'], cwd: '.' }),
+      ...toolExchange(
+        turn1,
+        3,
+        'run_process',
+        { program: 'python3', args: ['solve.py'], cwd: '.' },
+        'success',
+        '',
+        { exitCode: 0 },
+      ),
       ...toolExchange(
         turn1,
         4,
@@ -572,18 +581,32 @@ describe('createContinuationCompletionPolicy', () => {
     });
   });
 
-  it('does NOT continue when assistant reports an unresolvable external blocker', async () => {
+  it('fails as blocked when approval was denied', async () => {
     const surface = makeSurface([
       userItem(turn1, 1, 'Deploy to remote host'),
-      ...toolExchange(turn1, 2, 'run_process', { program: 'ssh' }, 'denied'),
+      ...toolExchange(
+        turn1,
+        2,
+        'run_process',
+        { program: 'ssh' },
+        'denied',
+        '',
+        undefined,
+        '',
+        'APPROVAL_DENIED',
+      ),
       finalTextItem(
         turn1,
         3,
         'Permission denied and missing credentials for remote host; need to further investigate once credentials are configured.',
       ),
     ]);
-    await expect(policy.decide(makeState(), makeResult(turn1), baseContext(turn1, surface))).resolves.toBe(
-      'complete',
+    await expect(policy.decide(makeState(), makeResult(turn1), baseContext(turn1, surface))).resolves.toEqual(
+      {
+        kind: 'fail',
+        code: 'COMPLETION_BLOCKED',
+        reason: 'APPROVAL_DENIED from run_process',
+      },
     );
   });
 
@@ -616,7 +639,9 @@ describe('createContinuationCompletionPolicy', () => {
     const verifiedSurface = makeSurface([
       userItem(turn1, 1, 'Fix bug in src/app.ts'),
       ...toolExchange(turn1, 2, 'edit_file', { path: 'src/app.ts' }),
-      ...toolExchange(turn1, 3, 'run_process', { program: 'pnpm', args: ['test'], cwd: '.' }),
+      ...toolExchange(turn1, 3, 'run_process', { program: 'pnpm', args: ['test'], cwd: '.' }, 'success', '', {
+        exitCode: 0,
+      }),
       finalTextItem(turn1, 4, 'Updated src/app.ts and all tests pass.'),
     ]);
     await expect(
@@ -635,7 +660,7 @@ describe('createContinuationCompletionPolicy', () => {
     );
   });
 
-  it('respects config.continuation.enabled=false, maxTurns, and 20% budget thresholds', async () => {
+  it('reports unverified changes when continuation is disabled, exhausted, or over budget', async () => {
     const surface = makeSurface([
       userItem(turn1, 1, 'Fix src/a.ts'),
       ...toolExchange(turn1, 2, 'write_file', { path: 'src/a.ts' }),
@@ -648,7 +673,7 @@ describe('createContinuationCompletionPolicy', () => {
         makeResult(turn1),
         baseContext(turn1, surface, { config: makeConfig({ continuation: { enabled: false } }) }),
       ),
-    ).resolves.toBe('complete');
+    ).resolves.toMatchObject({ kind: 'fail', code: 'COMPLETION_UNVERIFIED', reason: 'unverified_edits' });
 
     await expect(
       policy.decide(
@@ -659,7 +684,7 @@ describe('createContinuationCompletionPolicy', () => {
           config: makeConfig({ continuation: { maxTurns: 2 } }),
         }),
       ),
-    ).resolves.toBe('complete');
+    ).resolves.toMatchObject({ kind: 'fail', code: 'COMPLETION_UNVERIFIED', reason: 'unverified_edits' });
 
     // < 20% token budget remaining
     await expect(
@@ -668,17 +693,17 @@ describe('createContinuationCompletionPolicy', () => {
         makeResult(turn1),
         baseContext(turn1, surface),
       ),
-    ).resolves.toBe('complete');
+    ).resolves.toMatchObject({ kind: 'fail', code: 'COMPLETION_UNVERIFIED', reason: 'unverified_edits' });
 
     // < 20% step budget remaining
     await expect(
       policy.decide(makeState({ stepsStarted: 17 }), makeResult(turn1), baseContext(turn1, surface)),
-    ).resolves.toBe('complete');
+    ).resolves.toMatchObject({ kind: 'fail', code: 'COMPLETION_UNVERIFIED', reason: 'unverified_edits' });
 
     // < 20% model attempt budget remaining
     await expect(
       policy.decide(makeState({ modelAttempts: 17 }), makeResult(turn1), baseContext(turn1, surface)),
-    ).resolves.toBe('complete');
+    ).resolves.toMatchObject({ kind: 'fail', code: 'COMPLETION_UNVERIFIED', reason: 'unverified_edits' });
 
     // < 20% wall time remaining (60000ms total, 10000ms remaining at now=100000)
     await expect(
@@ -687,10 +712,10 @@ describe('createContinuationCompletionPolicy', () => {
         makeResult(turn1),
         baseContext(turn1, surface),
       ),
-    ).resolves.toBe('complete');
+    ).resolves.toMatchObject({ kind: 'fail', code: 'COMPLETION_UNVERIFIED', reason: 'unverified_edits' });
   });
 
-  it('stops on anti-loop stagnation when continuation turn makes zero or duplicate tool progress', async () => {
+  it('requires evidence after a quiet continuation and fails on a second quiet continuation', async () => {
     const noToolContSurface = makeSurface([
       userItem(turn1, 1, 'Fix src/a.ts'),
       ...toolExchange(turn1, 2, 'edit_file', { path: 'src/a.ts' }),
@@ -704,26 +729,20 @@ describe('createContinuationCompletionPolicy', () => {
         makeResult(turn2),
         baseContext(turn2, noToolContSurface, { continuationTurnsUsed: 1 }),
       ),
-    ).resolves.toBe('complete');
+    ).resolves.toMatchObject({ kind: 'continue', reason: 'unverified_edits' });
 
-    const dupContSurface = makeSurface([
-      userItem(turn1, 1, 'Analyze'),
-      ...toolExchange(turn1, 2, 'edit_file', { path: 'src/a.ts' }),
-      finalTextItem(turn1, 3, 'Edited.'),
-      userItem(turn2, 4, 'Verify.'),
-      ...toolExchange(turn2, 5, 'read_file', { path: 'src/a.ts' }),
-      finalTextItem(turn2, 6, 'Need to further investigate.'),
-      userItem(turn3, 7, 'Continue.'),
-      ...toolExchange(turn3, 8, 'read_file', { path: 'src/a.ts' }),
-      finalTextItem(turn3, 9, 'Need to further investigate.'),
+    const secondQuietTurn = makeSurface([
+      ...noToolContSurface.items,
+      userItem(turn3, 6, 'Run a check to verify your changes.'),
+      finalTextItem(turn3, 7, 'Finished.'),
     ]);
     await expect(
       policy.decide(
         makeState(),
         makeResult(turn3),
-        baseContext(turn3, dupContSurface, { continuationTurnsUsed: 2 }),
+        baseContext(turn3, secondQuietTurn, { continuationTurnsUsed: 2, completionContinuation: true }),
       ),
-    ).resolves.toBe('complete');
+    ).resolves.toMatchObject({ kind: 'fail', code: 'COMPLETION_UNVERIFIED', reason: 'unverified_edits' });
   });
 
   it('does not branch again after the Run has used its execution search', async () => {
@@ -743,7 +762,7 @@ describe('createContinuationCompletionPolicy', () => {
         makeResult(turn1),
         baseContext(turn1, failSurface, { config: selectiveConfig, searchesUsed: 1 }),
       ),
-    ).resolves.toBe('complete');
+    ).resolves.toMatchObject({ kind: 'continue', reason: 'verification_failed' });
   });
 
   it('intercepts self-cancelled core todos when no verified external blocker exists', async () => {
@@ -784,20 +803,30 @@ describe('createContinuationCompletionPolicy', () => {
     const surface = makeSurface([
       userItem(turn1, 1, '完成数据导出并验证所有格式'),
       ...toolExchange(turn1, 2, 'write_file', { path: 'solve.py' }),
-      ...toolExchange(turn1, 3, 'run_process', { program: 'python3', args: ['solve.py'], cwd: '.' }),
+      ...toolExchange(
+        turn1,
+        3,
+        'run_process',
+        { program: 'python3', args: ['solve.py'], cwd: '.' },
+        'success',
+        '',
+        { exitCode: 0 },
+      ),
       finalTextItem(turn1, 4, '已在本地验证了 CSV 导出，但还没有完成完整的数据导出功能。'),
     ]);
     const decision = await policy.decide(makeState(), makeResult(turn1), baseContext(turn1, surface));
     expect(decision).toMatchObject({ kind: 'continue', reason: 'premature_bailout' });
   });
 
-  it('uses the semantic completion judge as a final stop-gate and fails open on error', async () => {
+  it('uses the semantic completion judge and warns when its verdict cannot be obtained', async () => {
     const surface = makeSurface([
       userItem(turn1, 1, 'Implement feature X and verify tests pass'),
       ...toolExchange(turn1, 2, 'list_dir', { path: '.' }),
       ...toolExchange(turn1, 3, 'read_file', { path: 'package.json' }),
       ...toolExchange(turn1, 4, 'write_file', { path: 'x.ts' }),
-      ...toolExchange(turn1, 5, 'run_process', { program: 'node', args: ['x.ts'], cwd: '.' }),
+      ...toolExchange(turn1, 5, 'run_process', { program: 'node', args: ['x.ts'], cwd: '.' }, 'success', '', {
+        exitCode: 0,
+      }),
       finalTextItem(turn1, 6, 'Created a stub file x.ts as a starting point.'),
     ]);
 
@@ -842,7 +871,15 @@ describe('createContinuationCompletionPolicy', () => {
     });
     await expect(
       failOpenPolicy.decide(makeState(), makeResult(turn1), baseContext(turn1, surface)),
-    ).resolves.toBe('complete');
+    ).resolves.toMatchObject({ kind: 'complete', warning: { code: 'judge_unavailable' } });
+
+    await expect(
+      incompletePolicy.decide(
+        makeState(),
+        makeResult(turn1),
+        baseContext(turn1, surface, { continuationTurnsUsed: 3 }),
+      ),
+    ).resolves.toMatchObject({ kind: 'complete', warning: { code: 'judge_incomplete' } });
   });
 
   it('treats zero run limits (maxTotalTokens/maxSteps/maxModelAttempts = 0) as unlimited in hasSufficientBudget', async () => {
@@ -905,13 +942,13 @@ describe('createContinuationCompletionPolicy', () => {
         ...toolExchange(turn1, 3, 'shell', { command: 'python3 exploit.py' }, 'success', '', { exitCode }),
         finalTextItem(turn1, 4, 'Executed exploit.py and recorded the observed result.'),
       ]);
-      await expect(
-        policy.decide(
-          makeState(),
-          makeResult(turn1),
-          baseContext(turn1, verifiedWithShell, { config: securityToolConfig }),
-        ),
-      ).resolves.toBe('complete');
+      const decision = await policy.decide(
+        makeState(),
+        makeResult(turn1),
+        baseContext(turn1, verifiedWithShell, { config: securityToolConfig }),
+      );
+      if (exitCode === 0) expect(decision).toBe('complete');
+      else expect(decision).toMatchObject({ kind: 'continue', reason: 'unverified_edits' });
     }
 
     const unverifiedWrite = makeSurface([
@@ -945,7 +982,7 @@ describe('createContinuationCompletionPolicy', () => {
     }
   });
 
-  it('does NOT continue when exit-0 shell reports AUTH_REQUIRED or tool fails with SANDBOX_DISK_LIMIT_EXCEEDED', async () => {
+  it('fails as blocked for structured service authentication and sandbox quota errors', async () => {
     const authSurface = makeSurface([
       userItem(turn1, 1, 'Check ctfpc9n-cli session and ask me for token if unauthenticated'),
       ...toolExchange(
@@ -962,7 +999,7 @@ describe('createContinuationCompletionPolicy', () => {
     ]);
     await expect(
       policy.decide(makeState(), makeResult(turn1), baseContext(turn1, authSurface)),
-    ).resolves.toBe('complete');
+    ).resolves.toMatchObject({ kind: 'fail', code: 'COMPLETION_BLOCKED' });
 
     const diskCallId = 'tc-disk' as ToolCallId;
     const diskAsstId = 'm-a-disk' as MessageId;
@@ -1026,6 +1063,209 @@ describe('createContinuationCompletionPolicy', () => {
     ]);
     await expect(
       policy.decide(makeState(), makeResult(turn1), baseContext(turn1, diskSurface)),
-    ).resolves.toBe('complete');
+    ).resolves.toMatchObject({ kind: 'fail', code: 'COMPLETION_BLOCKED' });
   });
+
+  it('keeps original goals and failed verification across compaction', async () => {
+    const goal = 'Fix and verify the parser';
+    const summary = {
+      ...userItem(turn1, 1, COMPACTION_SUMMARY_MARKER + ' earlier work'),
+      sourceEventId: 'ev-compaction' as EventId,
+    };
+    const superseded = [
+      userItem(turn1, 1, goal),
+      ...toolExchange(turn1, 2, 'write_file', { path: 'parser.ts' }),
+      ...toolExchange(turn1, 3, 'shell', { command: 'pnpm test' }, 'success', '', { exitCode: 1 }),
+    ].map((item) => ({ ...item, active: false, supersededBy: summary.sourceEventId }));
+    const current = finalTextItem(turn2, 4, 'The change is done.');
+    await expect(
+      policy.decide(
+        makeState(),
+        makeResult(turn2),
+        baseContext(turn2, makeSurface([...superseded, summary, current])),
+      ),
+    ).resolves.toMatchObject({ kind: 'continue', reason: 'unverified_edits' });
+
+    const judge = vi.fn(async () => undefined);
+    const reviewing = createContinuationCompletionPolicy({ now: () => 100_000, semanticJudge: judge });
+    const verified = makeSurface([
+      ...superseded,
+      summary,
+      ...toolExchange(turn2, 4, 'shell', { command: 'pnpm test' }, 'success', '', { exitCode: 0 }),
+      finalTextItem(turn2, 5, 'The parser change and tests are complete.'),
+    ]);
+    await expect(
+      reviewing.decide(makeState(), makeResult(turn2), baseContext(turn2, verified)),
+    ).resolves.toMatchObject({
+      kind: 'complete',
+      warning: { code: 'judge_unavailable' },
+    });
+    expect(judge).toHaveBeenCalledWith(expect.objectContaining({ userGoal: goal }));
+  });
+
+  it.each([
+    { outcome: 'success', data: { exitCode: 7 }, errorCode: 'ERR' },
+    { outcome: 'error', data: undefined, errorCode: 'TIMEOUT' },
+  ] as const)(
+    'reports the outcome of a diagnostic without requiring a passing verification ($errorCode)',
+    async ({ outcome, data, errorCode }) => {
+      const surface = makeSurface([
+        userItem(turn1, 1, 'Run the diagnostic once and report the observed outcome.'),
+        ...toolExchange(
+          turn1,
+          2,
+          'shell',
+          { command: 'node diagnostic.cjs' },
+          outcome,
+          '',
+          data,
+          '',
+          errorCode,
+        ),
+        finalTextItem(turn1, 3, 'Here is the observed outcome.'),
+      ]);
+      await expect(policy.decide(makeState(), makeResult(turn1), baseContext(turn1, surface))).resolves.toBe(
+        'complete',
+      );
+    },
+  );
+
+  it('recognizes equivalent successful approval and final acknowledgement of an optional denial', async () => {
+    const externalRead = { path: '../sample.txt' };
+    const approved = toolExchange(turn1, 2, 'read_file', externalRead);
+    const denied = toolExchange(
+      turn1,
+      3,
+      'read_file',
+      externalRead,
+      'denied',
+      '',
+      undefined,
+      '',
+      'APPROVAL_DENIED',
+    );
+    const run = (items: SessionSurface['items']) =>
+      policy.decide(makeState(), makeResult(turn1), baseContext(turn1, makeSurface(items)));
+    await expect(
+      run([
+        userItem(turn1, 1, 'Check a file outside the workspace.'),
+        ...approved,
+        ...denied,
+        finalTextItem(turn1, 4, 'The duplicate was blocked by approval. The file was already read.'),
+      ]),
+    ).resolves.toBe('complete');
+    await expect(
+      run([
+        userItem(turn1, 1, 'Check which access is denied.'),
+        ...denied,
+        finalTextItem(turn1, 4, 'Denied tool acknowledged as expected.'),
+      ]),
+    ).resolves.toBe('complete');
+    await expect(
+      run([
+        userItem(turn1, 1, 'Read a required file.'),
+        ...denied,
+        finalTextItem(turn1, 4, 'I cannot read the required file without approval.'),
+      ]),
+    ).resolves.toMatchObject({ kind: 'fail', code: 'COMPLETION_BLOCKED' });
+  });
+
+  it('does not treat a successful patch with no persisted change as a workspace edit', async () => {
+    const review = vi.fn(async () => undefined);
+    const reviewing = createContinuationCompletionPolicy({ now: () => 100_000, semanticJudge: review });
+    const surface = makeSurface([
+      userItem(turn1, 1, 'Check whether the patch is needed.'),
+      ...toolExchange(turn1, 2, 'apply_patch', { path: 'parser.ts' }, 'success', '', {
+        written: [],
+        unchanged: ['parser.ts'],
+      }),
+      finalTextItem(turn1, 3, 'The file already had the requested content.'),
+    ]);
+    await expect(reviewing.decide(makeState(), makeResult(turn1), baseContext(turn1, surface))).resolves.toBe(
+      'complete',
+    );
+    expect(review).not.toHaveBeenCalled();
+  });
+
+  it('allows a completed diagnostic to report a historical recoverable sandbox quota error', async () => {
+    const surface = makeSurface([
+      userItem(turn1, 1, 'Report whether the sandbox quota protects the workspace.'),
+      ...toolExchange(
+        turn1,
+        2,
+        'shell',
+        { command: 'node allocate.cjs' },
+        'error',
+        '',
+        undefined,
+        '',
+        'SANDBOX_DISK_LIMIT_EXCEEDED',
+      ),
+      finalTextItem(turn1, 3, 'The quota stopped the allocation and the workspace is intact.'),
+    ]);
+    await expect(policy.decide(makeState(), makeResult(turn1), baseContext(turn1, surface))).resolves.toBe(
+      'complete',
+    );
+  });
+
+  it('requires the latest command verification to exit zero, regardless of earlier successful checks', async () => {
+    const surface = makeSurface([
+      userItem(turn1, 1, 'Verify and fix the parser'),
+      ...toolExchange(turn1, 2, 'write_file', { path: 'parser.ts' }),
+      ...toolExchange(turn1, 3, 'shell', { command: 'pnpm test' }, 'success', '', { exitCode: 0 }),
+      ...toolExchange(turn1, 4, 'shell', { command: 'pnpm test' }, 'error', '', undefined, '', 'TIMEOUT'),
+      finalTextItem(turn1, 5, 'First verification passed, the second timed out.'),
+    ]);
+    const judge = vi.fn(async () => undefined);
+    const reviewing = createContinuationCompletionPolicy({ now: () => 100_000, semanticJudge: judge });
+    await expect(
+      reviewing.decide(
+        makeState(),
+        makeResult(turn1),
+        baseContext(turn1, surface, { continuationTurnsUsed: 3 }),
+      ),
+    ).resolves.toMatchObject({ kind: 'fail', code: 'COMPLETION_UNVERIFIED' });
+    expect(judge).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { toolName: 'mcp__files__write', source: 'mcp', effects: 'idempotent_write', judgeRequired: true },
+    { toolName: 'plugin_publish', source: 'plugin', effects: 'non_idempotent_write', judgeRequired: true },
+    { toolName: 'spawn_team', source: 'builtin', effects: 'read', judgeRequired: true },
+    { toolName: 'mcp__files__read', source: 'mcp', effects: 'read', judgeRequired: false },
+    { toolName: 'plugin_inspect', source: 'plugin', effects: 'read', judgeRequired: false },
+  ])(
+    'uses declared effects and team dispatch for review eligibility ($toolName)',
+    async ({ toolName, source, effects, judgeRequired }) => {
+      const judge = vi.fn(async () => ({
+        goalAchieved: true,
+        isGenuineExternalBlocker: false,
+        missingCriteria: [],
+        nextConcreteAction: '',
+      }));
+      const reviewing = createContinuationCompletionPolicy({ now: () => 100_000, semanticJudge: judge });
+      const toolSnapshot = {
+        version: '4',
+        definitions: [{ name: toolName, version: '1', source: { kind: source }, effects }] as never,
+      };
+      const surface = makeSurface([
+        userItem(turn1, 1, 'Complete the requested task'),
+        ...toolExchange(turn1, 2, toolName, {}),
+        finalTextItem(turn1, 3, 'Task finished.'),
+      ]);
+      const teamReport = toolName === 'spawn_team' ? 'Worker verified the deliverable' : undefined;
+      await expect(
+        reviewing.decide(
+          makeState(),
+          makeResult(turn1),
+          baseContext(turn1, surface, {
+            config: makeConfig({ toolSnapshot }),
+            ...(teamReport ? { teamReport } : {}),
+          }),
+        ),
+      ).resolves.toBe('complete');
+      expect(judge).toHaveBeenCalledTimes(judgeRequired ? 1 : 0);
+      if (teamReport) expect(judge).toHaveBeenCalledWith(expect.objectContaining({ teamReport }));
+    },
+  );
 });

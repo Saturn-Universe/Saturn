@@ -1570,7 +1570,7 @@ async function assembleRuntime(
       const { status } = await store.stateReader.run(runId);
       if (isTerminalRunStatus(status) || status === 'cancelling') return;
       if (await executor.expireOperatorRequest(requestId))
-        await maybeResume(runId, `operator:${requestId}:expired:resume`);
+        await maybeResume(runId, `approval:${requestId}:expired:resume`);
     },
     worker,
     activePlugins: () => lifecycle.activePlugins(),
@@ -2254,6 +2254,7 @@ async function assembleRuntime(
               false,
               actor,
             );
+            workers.unwatchOperatorRequest(command.decision.approvalId);
             if (outcome === 'resolved' && command.resume !== false)
               await maybeResume(call.runId, `approval:${command.decision.approvalId}:resume`);
             const event = await store.approvalResolution(call.runId, command.decision.approvalId);
@@ -2278,6 +2279,7 @@ async function assembleRuntime(
             commandId,
             command.resume,
           );
+          workers.unwatchOperatorRequest(command.decision.approvalId);
           if (command.resume !== false)
             await maybeResume(call.runId, `approval:${command.decision.approvalId}:resume`);
           return {

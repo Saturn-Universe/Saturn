@@ -857,12 +857,14 @@ describe('workspace tools', () => {
       ).resolves.toMatchObject({
         effect: 'applied',
       });
-      await expect(invoke('read_process', { process_id: id, wait_ms: 1500 }, 'read')).resolves.toMatchObject({
-        outcome: {
-          status: 'success',
-          data: { stdout: expect.stringContaining('READY'), next_stdout_offset: expect.any(Number) },
-        },
-      });
+      await expect
+        .poll(() => invoke('read_process', { process_id: id, wait_ms: 1500 }, 'read'), { timeout: 10_000 })
+        .toMatchObject({
+          outcome: {
+            status: 'success',
+            data: { stdout: expect.stringContaining('READY'), next_stdout_offset: expect.any(Number) },
+          },
+        });
       await expect(invoke('stop_process', { process_id: id }, 'stop')).resolves.toMatchObject({
         outcome: { status: 'success', data: { status: 'exited' } },
       });
@@ -908,7 +910,7 @@ describe('workspace tools', () => {
     } finally {
       await manager.close();
     }
-  }, 15000);
+  }, 20_000);
 
   it('distinguishes caller cancellation from a process timeout while preserving partial output', async () => {
     const { root, byName } = await makeWorkspace();

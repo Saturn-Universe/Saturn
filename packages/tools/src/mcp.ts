@@ -21,6 +21,7 @@ const legacyVersions = ['2025-11-25', '2025-06-18', '2025-03-26'];
 const maxTools = 256;
 const maxErrorMessageLength = 1000;
 const explicitHttpRejections = new Set([400, 401, 403, 404, 409, 422, 429]);
+const transientHttpStatuses = new Set([408, 429, 499, 500, 502, 503, 504]);
 const digest = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex');
 
 function wireName(serverId: string, name: string): string {
@@ -111,12 +112,13 @@ function failure(
   effect: ToolObservation['effect'],
   message?: string,
   data?: Fields[string],
+  retryable = false,
 ): ToolObservation {
   return {
     effect,
     outcome: {
       status: 'error',
-      error: { code, message: message ?? code.replaceAll('_', ' '), retryable: false },
+      error: { code, message: message ?? code.replaceAll('_', ' '), retryable },
       ...(data !== undefined ? { data } : {}),
     },
   };
@@ -138,6 +140,21 @@ function toolErrorMessage(reply: Fields): string {
 function isExplicitRejection(error: McpError): boolean {
   if (error.rpcCode !== undefined) return [-32700, -32600, -32601, -32602].includes(error.rpcCode);
   return error.httpStatus !== undefined && explicitHttpRejections.has(error.httpStatus);
+}
+
+function isTransientCallError(error: unknown): boolean {
+  if (error instanceof McpError)
+    return (
+      (error.httpStatus !== undefined && transientHttpStatuses.has(error.httpStatus)) ||
+      (error.rpcCode === undefined &&
+        /^(?:MCP server disconnected|MCP server unavailable|MCP stream ended before its result)$/.test(
+          error.message,
+        ))
+    );
+  return (
+    (error instanceof TypeError && /fetch failed|network|terminated|socket/i.test(error.message)) ||
+    (error instanceof Error && error.name === 'TimeoutError')
+  );
 }
 
 async function observation(
@@ -320,11 +337,14 @@ async function discover(
                 );
                 return observation(result, read, artifacts, context.signal);
               } catch (error) {
+                const retryable = read && !context.signal.aborted && isTransientCallError(error);
                 if (error instanceof McpError && isExplicitRejection(error))
                   return failure(
                     'MCP_REQUEST_REJECTED',
                     'none',
                     sanitizeMessage(error.message) || 'MCP REQUEST REJECTED',
+                    undefined,
+                    retryable,
                   );
                 // A remote write may have happened even if its response or connection is lost.
                 const detail =
@@ -342,6 +362,7 @@ async function discover(
                   read ? 'none' : 'unknown',
                   detail ? sanitizeMessage(`MCP call outcome could not be confirmed (${detail})`) : undefined,
                   error instanceof McpError ? error.rpcErrorData : undefined,
+                  retryable,
                 );
               }
             },
@@ -418,8 +439,14 @@ export async function openMcpServer(
               await (refresh ??= reconnect().finally(() => {
                 refresh = undefined;
               }));
-            } catch {
-              return failure('MCP_TOOL_UNAVAILABLE', 'none');
+            } catch (error) {
+              return failure(
+                'MCP_TOOL_UNAVAILABLE',
+                'none',
+                undefined,
+                undefined,
+                definition.effects === 'read' && !context.signal.aborted && isTransientCallError(error),
+              );
             }
           }
           const active = live;

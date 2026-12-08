@@ -73,6 +73,7 @@ function createRunLoopHarness(options: {
   search?: RunConfig['search'];
   completionPolicy?: Parameters<typeof createRunLoop>[0]['completionPolicy'];
   completionGuard?: Parameters<typeof createRunLoop>[0]['completionGuard'];
+  createCheckpoint?: Parameters<typeof createRunLoop>[0]['createCheckpoint'];
   toolTimeoutMs?: number;
   onResumeTurn: (
     turn: Turn,
@@ -164,6 +165,7 @@ function createRunLoopHarness(options: {
   } satisfies AgentLoop & Pick<Parameters<typeof createRunLoop>[0]['agent'], 'steer'>;
 
   const loop = createRunLoop({
+    ...(options.createCheckpoint ? { createCheckpoint: options.createCheckpoint } : {}),
     commit: {
       async commit() {
         throw new Error('unused');
@@ -351,7 +353,7 @@ it('cancels a guarded Run even if its guard throws', async () => {
   expect(h.loop.wakeCoordinator(runId)).toBe(false);
 });
 
-it('reports a guard timeout and rechecks it after an explicit wake', async () => {
+it('reports a guard timeout and retries after the prior invocation exits', async () => {
   let blocked: AbortSignal | undefined;
   const h = createRunLoopHarness({
     toolTimeoutMs: 25,
@@ -360,16 +362,79 @@ it('reports a guard timeout and rechecks it after an explicit wake', async () =>
       ({ signal }) => {
         if (blocked) return { kind: 'allow' };
         blocked = signal;
-        return new Promise<never>(() => {});
+        return new Promise<never>((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
       },
     onResumeTurn: (turn) => ({ items: [], finalMessageId: turn.id as string as MessageId }),
   });
   const drive = h.loop.drive(runId, new AbortController().signal);
   await expect.poll(() => h.getRunState().completionGuardReason).toBe('Completion guard timed out');
   expect(blocked?.aborted).toBe(true);
-  h.loop.wakeCoordinator(runId);
   await drive;
   expect(h.getRunState().status).toBe('completed');
+});
+
+it('bounds a non-cooperative guard without overlapping calls and saves a checkpoint', async () => {
+  let calls = 0;
+  const h = createRunLoopHarness({
+    toolTimeoutMs: 25,
+    completionGuard: () => () => {
+      calls++;
+      return new Promise<never>(() => {});
+    },
+    createCheckpoint: async (input) => ({
+      sourceRunId: input.runId,
+      originalInputId: input.inputMessageId,
+      summary: 'Work completed before the guard stopped responding',
+    }),
+    onResumeTurn: (turn) => ({ items: [], finalMessageId: turn.id as string as MessageId }),
+  });
+  await h.loop.drive(runId, new AbortController().signal);
+  expect(calls).toBe(1);
+  expect(h.committed.flatMap(({ events }) => events)).toContainEqual(
+    expect.objectContaining({
+      type: 'run.failed',
+      payload: expect.objectContaining({
+        error: expect.objectContaining({
+          code: 'COMPLETION_GUARD_FAILED',
+          checkpoint: expect.objectContaining({ sourceRunId: runId }),
+        }),
+      }),
+    }),
+  );
+}, 20_000);
+
+it.each(['COMPLETION_BLOCKED', 'COMPLETION_UNVERIFIED'] as const)(
+  'keeps %s on the failed Run event',
+  async (code) => {
+    const h = createRunLoopHarness({
+      completionPolicy: { decide: () => ({ kind: 'fail', code, reason: 'Required evidence missing' }) },
+      onResumeTurn: (turn) => ({ items: [], finalMessageId: turn.id as string as MessageId }),
+    });
+    await h.loop.drive(runId, new AbortController().signal);
+    expect(h.committed.flatMap(({ events }) => events)).toContainEqual(
+      expect.objectContaining({
+        type: 'run.failed',
+        payload: expect.objectContaining({ error: expect.objectContaining({ code }) }),
+      }),
+    );
+  },
+);
+
+it('completes with an explicit warning when the auxiliary judge is unavailable', async () => {
+  const warning = { code: 'judge_unavailable', message: 'Judge unavailable' } as const;
+  const h = createRunLoopHarness({
+    completionPolicy: { decide: () => ({ kind: 'complete', warning }) },
+    onResumeTurn: (turn) => ({ items: [], finalMessageId: turn.id as string as MessageId }),
+  });
+  await h.loop.drive(runId, new AbortController().signal);
+  expect(h.committed.flatMap(({ events }) => events)).toContainEqual(
+    expect.objectContaining({
+      type: 'run.completed',
+      payload: expect.objectContaining({ completionWarning: warning }),
+    }),
+  );
 });
 
 it('routes coordinator steering only to an active worker in the same Run', async () => {
@@ -534,7 +599,11 @@ describe('createRunLoop multi-turn continuation', () => {
                 result: {
                   toolCallId: callId,
                   effect: 'none',
-                  outcome: { status: 'success', content: [{ type: 'text', text: '10 passed' }] },
+                  outcome: {
+                    status: 'success',
+                    content: [{ type: 'text', text: '10 passed' }],
+                    data: { exitCode: 0 },
+                  },
                 },
               },
             },
@@ -564,6 +633,7 @@ describe('createRunLoop multi-turn continuation', () => {
     expect(h.turns[1]).toMatchObject({ ordinal: 2, status: 'completed' });
     const contCommit = h.committed.find((c) => c.key === `run:${runId}:continue:2`);
     expect(contCommit?.events.map((e) => e.type)).toEqual(['turn.queued', 'message.user.added']);
+    expect(contCommit?.events[0]?.payload).toMatchObject({ completionContinuation: true });
     const terminalCommit = h.committed.find((c) => c.key === `run:${runId}:terminal`);
     expect(terminalCommit?.events[0]).toMatchObject({
       type: 'run.completed',

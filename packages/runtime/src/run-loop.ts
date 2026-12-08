@@ -16,6 +16,7 @@ import type {
   RunLoop,
   RunId,
   CommandId,
+  CompletionWarning,
   AgentLoop,
   AgentInput,
   AgentResult,
@@ -525,7 +526,7 @@ export function createRunLoop(
       (candidate) => candidate.agentSessionId === route.agentSessionId,
     );
     let currentTurn: Turn = mainTurns.at(-1)!;
-    let continuationTurnsUsed = Math.max(0, mainTurns.length - 1);
+    let continuationTurnsUsed = run.continuationTurnsUsed ?? 0;
     const scope = { kind: 'run' as const, workspaceId: route.workspaceId, sessionId: route.sessionId, runId };
     if (run.status === 'created') {
       try {
@@ -574,8 +575,13 @@ export function createRunLoop(
     let decision: RunCompletionDecisionKind = 'fail';
     let current = await d.state.run(runId);
     let finalResult: AgentResult | undefined;
+    let completionWarning: CompletionWarning | undefined;
 
-    const admitFollowupTurn = async (key: string, text: string, command?: unknown): Promise<boolean> => {
+    const admitFollowupTurn = async (
+      key: string,
+      text: string,
+      options: { command?: unknown; completionContinuation?: true } = {},
+    ): Promise<boolean> => {
       const nextOrdinal = currentTurn.ordinal + 1;
       const nextTurnId = d.id() as TurnId;
       const nextMessageId = d.id() as MessageId;
@@ -587,6 +593,7 @@ export function createRunLoop(
               turnId: nextTurnId,
               ordinal: nextOrdinal,
               inputMessageId: nextMessageId,
+              ...(options.completionContinuation ? { completionContinuation: true } : {}),
             }),
             d.journal.event('message.user.added', route, {
               message: {
@@ -600,7 +607,7 @@ export function createRunLoop(
             }),
           ],
           undefined,
-          command,
+          options.command,
         );
         const queued = receipt.events.find((event) => event.type === 'turn.queued')!;
         currentTurn = {
@@ -610,6 +617,7 @@ export function createRunLoop(
           inputMessageId: queued.payload.inputMessageId,
           ordinal: queued.payload.ordinal,
           status: 'queued',
+          ...(queued.payload.completionContinuation ? { completionContinuation: true } : {}),
         };
         currentInput = {
           workspaceId: route.workspaceId,
@@ -711,14 +719,13 @@ export function createRunLoop(
           });
           if (result.status === 'rejected') {
             const admitted = await admitFollowupTurn(`${key}:rejected`, spawnRejectionInput(result.message), {
-              turnId: currentTurn.id,
+              command: { turnId: currentTurn.id },
             });
             if (!admitted) {
               if (isTerminalRunStatus((await d.state.run(runId)).status)) return;
               finalResult = stepResult;
               break;
             }
-            continuationTurnsUsed += 1;
             continue;
           }
           if (result.status === 'admitted' || !teamCompleted) {
@@ -750,16 +757,25 @@ export function createRunLoop(
       const searchesUsed = searches.filter(
         (tree) => tree.searchId.startsWith('execution-') && tree !== priorSearch,
       ).length;
+      const reports = teamState
+        ? (await d.state.team?.(runId))?.inbox
+            .filter(({ to }) => to === teamRootId)
+            .slice(-8)
+            .map(({ from, text }) => `${from}: ${text.slice(0, 1000)}`)
+            .join('\n')
+        : undefined;
       const completionContext: RunCompletionContext = {
         runId,
         agentSessionId: route.agentSessionId,
         turnId: currentInput.turnId,
         continuationTurnsUsed,
+        completionContinuation: currentTurn.completionContinuation === true,
         maxContinuationTurns,
         searchesUsed,
         config: env.config,
         ...(surface ? { surface } : {}),
         ...(teamState?.plan ? { plan: teamState.plan } : {}),
+        ...(reports ? { teamReport: reports } : {}),
       };
       let rawDecision =
         priorSearch?.trigger === 'stagnation' || priorSearch?.trigger === 'consecutive_failures'
@@ -787,6 +803,7 @@ export function createRunLoop(
           }
           if (
             result.kind === 'timeout' ||
+            result.kind === 'failed' ||
             (result.kind === 'continue' && continuationTurnsUsed >= maxContinuationTurns)
           ) {
             decision = 'fail';
@@ -801,7 +818,11 @@ export function createRunLoop(
                       message: 'Run deadline reached while waiting for completion guard',
                       retryable: false,
                     }
-                  : { code: 'COMPLETION_GUARD_LIMIT', message: result.reason, retryable: false },
+                  : {
+                      code: result.kind === 'failed' ? 'COMPLETION_GUARD_FAILED' : 'COMPLETION_GUARD_LIMIT',
+                      message: result.reason,
+                      retryable: false,
+                    },
             };
             break;
           }
@@ -815,7 +836,20 @@ export function createRunLoop(
       }
       if (rawDecision.kind !== 'continue' && rawDecision.kind !== 'branch') {
         decision = rawDecision.kind;
-        finalResult = stepResult;
+        if (rawDecision.kind === 'complete') completionWarning = rawDecision.warning;
+        finalResult =
+          rawDecision.kind === 'fail' && rawDecision.code
+            ? {
+                status: 'failed',
+                turnId: currentTurn.id,
+                usage: current.chargedUsage,
+                error: {
+                  code: rawDecision.code,
+                  message: rawDecision.reason ?? rawDecision.code,
+                  retryable: false,
+                },
+              }
+            : stepResult;
         break;
       }
       if (current.status !== 'running' || signal.aborted || stepResult.status !== 'completed') {
@@ -885,6 +919,7 @@ export function createRunLoop(
       const admitted = await admitFollowupTurn(
         `run:${runId}:continue:${currentTurn.ordinal + 1}`,
         nextInput!,
+        { completionContinuation: true },
       );
       if (!admitted) {
         if (isTerminalRunStatus((await d.state.run(runId)).status)) return;
@@ -908,6 +943,7 @@ export function createRunLoop(
         d.journal.event('run.completed', scope, {
           resultMessageId: finalResult.finalMessageId,
           usage: current.chargedUsage,
+          ...(completionWarning ? { completionWarning } : {}),
         }),
       );
     } else if (decision === 'cancel') {
@@ -960,12 +996,27 @@ export function createRunLoop(
                 ? { budget: finalResult.budget }
                 : {}),
             };
-      const checkpoint =
-        !team &&
-        !teamState &&
+      const guardFailed = error.code === 'COMPLETION_GUARD_FAILED';
+      const canCheckpoint =
         !current.unresolvedCallIds.length &&
-        (error.budget || error.code === 'context_overflow') &&
-        (await d.createCheckpoint?.(currentInput, env.config.checkpoint));
+        (guardFailed || (!team && !teamState && (error.budget || error.code === 'context_overflow')));
+      const originalInputId = env.config.checkpoint?.originalInputId ?? mainTurns[0]!.inputMessageId;
+      let checkpoint: RunCheckpoint | undefined;
+      if (canCheckpoint) {
+        const summary = await d.createCheckpoint?.(currentInput, env.config.checkpoint).catch((cause) => {
+          if (!guardFailed) throw cause;
+          return undefined;
+        });
+        if (summary) checkpoint = { ...summary, originalInputId };
+        else if (guardFailed) {
+          checkpoint = {
+            sourceRunId: runId,
+            originalInputId,
+            summary:
+              'The task reached its final response but the completion guard stopped responding. Review the previous work and verify the remaining completion conditions before repeating any writes.',
+          };
+        }
+      }
       events.push(
         d.journal.event('run.failed', scope, {
           error: checkpoint ? { ...error, checkpoint } : error,
@@ -1011,11 +1062,16 @@ export function createRunLoop(
     context: RunCompletionContext,
     initial: Awaited<ReturnType<RuntimeStateReader['run']>>,
     signal: AbortSignal,
-  ): Promise<RunCompletionGuardDecision | { kind: 'timeout' } | { kind: 'cancel' }> {
+  ): Promise<
+    RunCompletionGuardDecision | { kind: 'timeout' } | { kind: 'cancel' } | { kind: 'failed'; reason: string }
+  > {
     const { runId, agentSessionId, turnId } = context;
     const { route } = await d.environment.load(runId);
     const scope = { kind: 'run' as const, workspaceId: route.workspaceId, sessionId: route.sessionId, runId };
     let state = initial;
+    const retryDelays = [1_000, 3_000, 8_000];
+    let failures = 0;
+    let pending: Promise<RunCompletionGuardDecision> | undefined;
     while (!signal.aborted && state.status === 'running') {
       const remaining = state.deadlineAt ? Date.parse(state.deadlineAt) - Date.parse(d.now()) : Infinity;
       if (remaining <= 0) return { kind: 'timeout' };
@@ -1030,11 +1086,29 @@ export function createRunLoop(
         AbortSignal.timeout(Math.min(context.config.limits.toolTimeoutMs, 5_000)),
       ]);
       try {
-        let verdict: RunCompletionGuardDecision;
+        let verdict: RunCompletionGuardDecision | undefined;
+        let failureReason: string | undefined;
         try {
-          verdict = await waitForOperation(check, () =>
+          // A timed-out hook may still be running. Discard its result and wait for it
+          // to leave before invoking the hook again, within this check's own deadline.
+          const prior = pending;
+          if (prior)
+            await waitForOperation(check, () =>
+              prior.then(
+                () => undefined,
+                () => undefined,
+              ),
+            );
+          check.throwIfAborted();
+          const invocation = Promise.resolve().then(() =>
             guard({ runId, agentSessionId, turnId, signal: check }),
           );
+          pending = invocation;
+          const clear = () => {
+            if (pending === invocation) pending = undefined;
+          };
+          void invocation.then(clear, clear);
+          verdict = await waitForOperation(check, () => invocation);
           const valid =
             verdict?.kind === 'allow' ||
             (typeof verdict?.reason === 'string' &&
@@ -1049,18 +1123,37 @@ export function createRunLoop(
             throw new RuntimeError('INVALID_COMPLETION_GUARD', 'Invalid completion guard decision');
           }
         } catch {
-          verdict = {
-            kind: 'wait',
-            reason: check.aborted ? 'Completion guard timed out' : 'Completion guard failed',
-          };
+          if (life.aborted) return { kind: signal.aborted ? 'cancel' : 'timeout' };
+          verdict = undefined;
+          failureReason = check.aborted ? 'Completion guard timed out' : 'Completion guard failed';
         }
         if (!life.aborted) {
-          const reason = verdict.kind === 'wait' ? verdict.reason : undefined;
+          if (verdict) failures = 0;
+          const reason = failureReason ?? (verdict?.kind === 'wait' ? verdict.reason : undefined);
           if (state.completionGuardReason !== reason)
             await d.journal.append(`run:${runId}:completion-guard:${state.lastRunSeq}`, [
               d.journal.event('run.completion_guard', scope, { reason: reason ?? null }),
             ]);
-          if (verdict.kind !== 'wait') return verdict;
+          if (verdict && verdict.kind !== 'wait') return verdict;
+          if (failureReason) {
+            const retryDelay = retryDelays[failures++];
+            if (retryDelay === undefined)
+              return { kind: 'failed', reason: `${failureReason} after ${failures} checks.` };
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              await waitForOperation(
+                life,
+                () =>
+                  new Promise<void>((resolve) => {
+                    timer = setTimeout(resolve, retryDelay);
+                  }),
+              ).catch(() => {});
+            } finally {
+              clearTimeout(timer);
+            }
+            state = await d.state.run(runId);
+            continue;
+          }
         }
         const wait = AbortSignal.any([life, wake.signal]);
         await waitForOperation(wait, () => new Promise<never>(() => {})).catch(() => {});

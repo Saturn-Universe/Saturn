@@ -138,13 +138,38 @@ export async function modelFixture(
     headers: Record<string, unknown>;
     raw: string;
   }[] = [];
+  const completionReviews: typeof requests = [];
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk);
     const raw = Buffer.concat(chunks).toString('utf8');
     const body = JSON.parse(raw) as Record<string, unknown>;
-    requests.push({ url: req.url!, method: req.method!, body, headers: req.headers, raw });
-    const result = await handler(body, requests.length - 1);
+    const request = { url: req.url!, method: req.method!, body, headers: req.headers, raw };
+    const completionReview = JSON.stringify([body.instructions, body.input]).includes(
+      'You are a strict completion verifier for an autonomous coding/engineering agent.',
+    );
+    let result: FixtureReply;
+    if (completionReview) {
+      completionReviews.push(request);
+      result = {
+        response: nativeResponse(
+          [
+            textItem(
+              JSON.stringify({
+                goalAchieved: true,
+                isGenuineExternalBlocker: false,
+                missingCriteria: [],
+                nextConcreteAction: '',
+              }),
+            ),
+          ],
+          { model: String(body.model) },
+        ),
+      };
+    } else {
+      requests.push(request);
+      result = await handler(body, requests.length - 1);
+    }
     if (result.delayMs) await new Promise((resolve) => setTimeout(resolve, result.delayMs));
     res.writeHead(result.status ?? 200, {
       'content-type': result.sse ? 'text/event-stream' : 'application/json',
@@ -167,6 +192,7 @@ export async function modelFixture(
   const baseURL = `http://127.0.0.1:${address.port}/custom/v1`;
   return {
     requests,
+    completionReviews,
     ...(await responsesFixtureModel(baseURL)),
     baseURL,
     async close() {

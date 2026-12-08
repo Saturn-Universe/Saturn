@@ -30,6 +30,12 @@ const runEventPage = {
   ...runResultIdentity,
   pluginBlock: runStopDetailsSchema.shape.pluginBlock,
   completionGuardReason: z.string().optional(),
+  completionWarning: z
+    .object({
+      code: z.enum(['judge_unavailable', 'judge_incomplete']),
+      message: z.string(),
+    })
+    .optional(),
 };
 const runEvents = z.array(z.object({ type: z.string().min(1), position }));
 const id = z.string().min(1);

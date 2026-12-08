@@ -525,6 +525,8 @@ function output(value: CliOutput, destination: NodeJS.WritableStream = process.s
   if (result.compactionId)
     destination.write('Compaction ' + result.compactionId + ' replaced=' + result.replacedCount + '\n');
   if (result.pauseReason) destination.write('Paused: ' + result.pauseReason + '\n');
+  if (result.completionWarning)
+    destination.write('Completion warning: ' + result.completionWarning.message + '\n');
   if (result.error) process.stderr.write(formatDiagnosticReference(result.error) + '\n');
   for (const turn of result.turns ?? []) destination.write('Turn ' + turn.id + ' ' + turn.status + '\n');
   for (const step of result.steps ?? [])
