@@ -448,4 +448,113 @@ describe('TUI provider wizard', () => {
     await handleSlashCommand('/provider add', state, hooks);
     expect(openProviderWizard).toHaveBeenCalledTimes(3);
   });
+
+  it('keeps model-select errors unclipped on short terminals, shows done button navigation hint, and handles Ctrl+U/W', () => {
+    const p = createTerminalPainter(false);
+    const modelLines = renderProviderWizardOverlay(
+      {
+        step: 'model-select',
+        custom: false,
+        presets: makePresetStatuses(),
+        providerQuery: '',
+        selectedIndex: 0,
+        protocol: 'openai-responses',
+        baseUrl: 'https://api.openai.com/v1',
+        providerName: 'openai',
+        nameSuggestion: 'openai',
+        apiKeyLength: 10,
+        pastedTrimmed: false,
+        discovered: [],
+        candidates: Array.from({ length: 10 }, (_, idx) => ({ id: `model-${idx + 1}` })),
+        modelQuery: '',
+        checkedModels: new Set(),
+        manualModel: '',
+        error: '保存配置失败：权限不足',
+        doneFocus: 'finish',
+        testState: { kind: 'idle' },
+      },
+      76,
+      10,
+      0,
+      p,
+    );
+    expect(modelLines.join('\n')).toContain('保存配置失败：权限不足');
+
+    const doneLines = renderProviderWizardOverlay(
+      {
+        step: 'done',
+        custom: false,
+        presets: makePresetStatuses(),
+        providerQuery: '',
+        selectedIndex: 0,
+        protocol: 'openai-responses',
+        baseUrl: 'https://api.openai.com/v1',
+        providerName: 'openai',
+        nameSuggestion: 'openai',
+        apiKeyLength: 0,
+        pastedTrimmed: false,
+        discovered: [],
+        candidates: [],
+        modelQuery: '',
+        checkedModels: new Set(),
+        manualModel: '',
+        savedSummary: {
+          provider: 'openai',
+          defaultModel: 'gpt-5',
+          defaultProfile: 'openai/gpt-5',
+          modelCount: 1,
+          reloadState: 'active',
+        },
+        doneFocus: 'finish',
+        testState: { kind: 'idle' },
+      },
+      76,
+      14,
+      0,
+      p,
+    );
+    expect(doneLines.join('\n')).toContain('←/→ 或 Tab 切换按钮');
+  });
+
+  it('supports Ctrl+W and Ctrl+U word/line editing in wizard text steps', async () => {
+    const controller = createProviderWizardSession(
+      {
+        workdir: process.cwd(),
+        inspectPresets: vi.fn().mockResolvedValue(makePresetStatuses()),
+        suggestName: vi.fn().mockResolvedValue({ suggestion: 'example-com', used: new Set<string>() }),
+        discoverModels: vi
+          .fn()
+          .mockResolvedValue({ protocol: 'openai-chat', discovered: [], candidates: [] }),
+        saveLogin: vi.fn(),
+      },
+      () => {},
+      () => {},
+    );
+    await flush();
+
+    // Enter Custom -> default protocol -> custom-endpoint
+    typeText(controller, 'custom');
+    controller.handleKey('\r', key('return'));
+    controller.handleKey('\r', key('return'));
+    expect(controller.view().step).toBe('custom-endpoint');
+
+    typeText(controller, 'https://example.com/v1');
+    controller.handleKey(undefined, key('w', { ctrl: true }));
+    expect(controller.view().baseUrl).toBe('https://example.com/');
+    controller.handleKey(undefined, key('u', { ctrl: true }));
+    expect(controller.view().baseUrl).toBe('');
+
+    // Re-enter endpoint -> accept name -> api-key
+    typeText(controller, 'https://example.com/v1');
+    controller.handleKey('\r', key('return'));
+    await flush();
+    controller.handleKey('\r', key('return'));
+    expect(controller.view().step).toBe('api-key');
+
+    typeText(controller, 'sk-alpha beta');
+    controller.handleKey(undefined, key('w', { ctrl: true }));
+    expect(controller.view().apiKeyLength).toBe('sk-alpha '.length);
+    controller.handleKey(undefined, key('u', { ctrl: true }));
+    expect(controller.view().apiKeyLength).toBe(0);
+  });
 });

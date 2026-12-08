@@ -52,7 +52,7 @@ On first launch, follow the prompt to connect a model. Then give Saturn a task i
 <details>
 <summary>Other installation options (sandbox image installer / build from source)</summary>
 
-**Install CLI + sandbox image** (start Docker first):
+**Install CLI + sandbox image** (Docker is optional for host-only execution; if Docker is unavailable the installer warns and skips image pull, or pass `--no-docker` / `-NoDocker` to skip and `--registry` / `-Registry` for a custom npm registry):
 
 ```bash
 # macOS / Linux
@@ -91,6 +91,7 @@ pnpm install --frozen-lockfile && pnpm build && pnpm link:cli
 | **[Knowledge Wiki](https://github.com/Saturn-Universe/knowledge-wiki)** | Reviewable, source-traceable local wiki built from raw documents | Host / optional sandbox |
 
 ```bash
+saturn mode create my-mode
 saturn mode install https://github.com/Saturn-Universe/knowledge-wiki
 saturn --mode wiki-build@1
 ```

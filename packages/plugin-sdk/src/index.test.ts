@@ -80,4 +80,39 @@ describe('validatePluginCompatibility', () => {
       error: { code, message: expect.any(String) },
     });
   });
+
+  it('allows registerTool without source/version/idempotency boilerplate and accepts typed Cordis context', () => {
+    const simplified = defineSaturnPlugin({
+      id: 'minimal',
+      version: '1.0.0',
+      setup(api) {
+        api.registerTool(
+          {
+            name: 'minimal_ping',
+            description: 'Ping without boilerplate',
+            inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+            effects: 'read',
+            concurrency: 'parallel',
+            timeoutMs: 1000,
+          },
+          {
+            async invoke() {
+              return { effect: 'none', outcome: { status: 'success', content: [] } };
+            },
+          },
+        );
+      },
+    });
+    const typedCordis = defineCordisPlugin<{ flag: boolean }, HostContext>({
+      id: 'typed-cordis',
+      version: '1.0.0',
+      cordisVersion: SUPPORTED_CORDIS_VERSION,
+      cordisContextClass: HostContext,
+      plugin(_ctx: HostContext, config) {
+        return config.flag;
+      },
+    });
+    expect(simplified.kind).toBe('saturn-registrar');
+    expect(typedCordis.kind).toBe('cordis');
+  });
 });

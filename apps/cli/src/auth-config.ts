@@ -193,15 +193,21 @@ async function readOptional(file: string): Promise<string | undefined> {
 }
 
 async function readConfig(env: NodeJS.ProcessEnv): Promise<TomlTable> {
+  const filePath = userConfigPath(env);
   try {
-    const text = await readOptional(userConfigPath(env));
+    const text = await readOptional(filePath);
     if (text === undefined) return { version: 1 };
     const config = parse(text);
     if (config.version === 1) return config;
-  } catch {
-    // TOML errors may include snippets of the source file.
+    throw new AuthError(`无法读取 ${filePath}：version 字段必须为 1。`);
+  } catch (error) {
+    if (error instanceof AuthError) throw error;
+    const loc = error as { line?: unknown; column?: unknown } | null;
+    if (typeof loc?.line === 'number' && typeof loc?.column === 'number') {
+      throw new AuthError(`无法解析 ${filePath}（第 ${loc.line} 行第 ${loc.column} 列）：请检查 TOML 语法。`);
+    }
+    throw new AuthError(`无法解析 ${filePath}：请检查 TOML 语法。`);
   }
-  throw new AuthError('Could not read config.toml.');
 }
 
 function updateCredential(text: string, key: string, value?: string): string {

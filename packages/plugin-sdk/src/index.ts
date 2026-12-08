@@ -133,6 +133,12 @@ export interface SandboxJob {
   }>;
 }
 
+export type PluginToolDefinition = Omit<
+  ToolDefinition,
+  'source' | 'version' | 'supportsIdempotencyKey' | 'supportsReconcile'
+> &
+  Partial<Pick<ToolDefinition, 'source' | 'version' | 'supportsIdempotencyKey' | 'supportsReconcile'>>;
+
 export interface SaturnPluginRegistrarV1 {
   readonly pluginId: string;
   readonly pluginVersion: string;
@@ -175,7 +181,7 @@ export interface SaturnPluginRegistrarV1 {
   /** Delegate this Run's board actions to an authenticated Saturn gateway request. */
   createBoardActionGrant?(runId: RunId): Promise<{ readonly grant: string; readonly expiresAt: string }>;
   registerTool(
-    definition: ToolDefinition,
+    definition: PluginToolDefinition,
     handler: ToolHandler,
     options?: ToolRegistrationOptions & SaturnPluginScopeOptionsV1,
   ): () => void;
@@ -191,10 +197,10 @@ export interface SaturnPluginV1<Config = unknown> extends PluginV1 {
 }
 
 /** Cordis accepts functions, classes and objects. The Host supplies the verified Context. */
-export type SaturnCordisPluginEntrypoint<Config> = (
-  | ((ctx: never, config: Config) => unknown)
-  | (new (ctx: never, config: Config) => object)
-  | { apply(ctx: never, config: Config): unknown }
+export type SaturnCordisPluginEntrypoint<Config, Context = never> = (
+  | ((ctx: Context, config: Config) => unknown)
+  | (new (ctx: Context, config: Config) => object)
+  | { apply(ctx: Context, config: Config): unknown }
 ) & {
   readonly name?: string;
   readonly inject?: unknown;
@@ -203,12 +209,12 @@ export type SaturnCordisPluginEntrypoint<Config> = (
   readonly intercept?: unknown;
 };
 
-export interface SaturnCordisPluginV1<Config = unknown> extends PluginV1 {
+export interface SaturnCordisPluginV1<Config = unknown, Context = never> extends PluginV1 {
   readonly kind: 'cordis';
   readonly cordisVersion: string;
   /** The actual constructor from the plugin's Cordis module resolution. */
   readonly cordisContextClass?: abstract new (...args: never[]) => object;
-  readonly plugin: SaturnCordisPluginEntrypoint<Config>;
+  readonly plugin: SaturnCordisPluginEntrypoint<Config, Context>;
 }
 
 type PluginDeclaration<T extends PluginV1 & { kind: string }> = Omit<T, 'kind' | 'apiVersion'> &
@@ -220,9 +226,9 @@ export function defineSaturnPlugin<Config>(
   return { ...declaration, kind: 'saturn-registrar', apiVersion: SATURN_PLUGIN_API_VERSION };
 }
 
-export function defineCordisPlugin<Config>(
-  declaration: PluginDeclaration<SaturnCordisPluginV1<Config>>,
-): SaturnCordisPluginV1<Config> {
+export function defineCordisPlugin<Config, Context = never>(
+  declaration: PluginDeclaration<SaturnCordisPluginV1<Config, Context>>,
+): SaturnCordisPluginV1<Config, Context> {
   return { ...declaration, kind: 'cordis', apiVersion: SATURN_PLUGIN_API_VERSION };
 }
 

@@ -323,15 +323,15 @@ For an existing Mode that still needs the previous tool schemas, set `tool_set_v
 ### Constants & Helpers
 
 - `SATURN_PLUGIN_API_VERSION` = `1`
-- `SATURN_PLUGIN_SDK_VERSION` = `'0.1.0'`
+- `SATURN_PLUGIN_SDK_VERSION` = `'0.1.4-dev.2'` (package dependency checks pass `{ includePrerelease: true }`; `devDependencies` is exempted)
 - `SUPPORTED_CORDIS_VERSION` = `'4.1.0'`
 - `defineSaturnPlugin(declaration)` — creates a `kind: 'saturn-registrar'` descriptor
-- `defineCordisPlugin(declaration)` — creates a `kind: 'cordis'` descriptor (must resolve the Host's `@deepseek-ai/cordis` `Context` instance)
+- `defineCordisPlugin<Config, Context>(declaration)` — creates a `kind: 'cordis'` descriptor (must resolve the Host's `@deepseek-ai/cordis` `Context` instance)
 - `validatePluginCompatibility(input)` — checks API, SDK, and Cordis compatibility
 
 ### Minimal registrar
 
-A registrar exports its Plugin identity and a `setup(api)` function. Register the implementation with `api.registerTool(definition, { invoke })`. The definition identifies its source as `{ kind: 'plugin', sourceId: api.pluginId }`. The handler returns an `effect` and an `outcome`. Grant the tool by name in the active Mode’s Plugin table. For a complete, runnable read-only example, see [the notes Mode walkthrough](mode-quickstart.zh-CN.md).
+A registrar exports its Plugin identity and a `setup(api)` function. Register tools with `api.registerTool(definition, { invoke })`. `source`, `version`, `supportsIdempotencyKey`, and `supportsReconcile` are optional and default to `{ kind: 'plugin', sourceId: api.pluginId }`, `'1.0.0'`, `false`, and `Boolean(handler.reconcile)`. Grant the tool by name in the active Mode’s Plugin table. For a complete, runnable read-only example, see [the notes Mode walkthrough](mode-quickstart.zh-CN.md).
 
 ```js
 export default {
@@ -343,13 +343,9 @@ export default {
     api.registerTool(
       {
         name: 'audit_ping',
-        version: '1',
-        source: { kind: 'plugin', sourceId: api.pluginId },
         description: 'Report whether the audit helper plugin is active.',
         inputSchema: { type: 'object', properties: {}, additionalProperties: false },
         effects: 'read',
-        supportsIdempotencyKey: true,
-        supportsReconcile: false,
         concurrency: 'parallel',
         timeoutMs: 1000,
       },
@@ -371,11 +367,22 @@ export default {
 | Member                                                 | Purpose                                                                                                  |
 | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
 | `pluginId`, `pluginVersion`, `workspaceRoot`, `logger` | Plugin identity, bound workspace root, and structured Pino logger                                        |
-| `registerTool(definition, handler, options?)`          | Registers a tool; supports `scope` (`global`, `role`, `agentSession`) and returns an unregister disposer |
+| `registerTool(definition, handler, options?)`          | Registers a tool (`source`/`version`/`supportsIdempotencyKey`/`supportsReconcile` optional); returns disposer |
 | `registerModelProfile(profile)`                        | Contributes a `ProviderProfile`                                                                          |
 | `registerContextProvider(provider, options?)`          | Injects prompt or background sections during context assembly                                            |
 | `registerHook(hook, options?)`                         | Registers `RuntimeHooks` (e.g., `evaluateToolPermission` for monotonic permission tightening)            |
-| `queryToolExecutions(query?)`                           | Reads a redacted page of settled tools in the Run of the current Host callback                           |
+| `registerCompletionGuard(id, guard)`                   | Registers a Run completion guard (`allow` / `wait` / `continue`)                                         |
+| `bindCoordinatorWake(runId?)`                          | Captures a Coordinator wake handle for waking a waiting Run from async plugin callbacks                  |
+| `queryToolExecutions(query?)`                          | Reads a redacted page of settled tools in the Run of the current Host callback                           |
+| `defineSandboxJob(definition)`                         | Binds an offline sandbox executable (`start`/`read`/`stop`/`publish` with durable receipts)              |
+| `registerSandboxConfigProvider(provider)`              | Contributes per-session or per-run sandbox `proxyUrl`, `env`, `readonlyMounts`, and `extraHosts`         |
+| `resolveSessionPaths(sessionId)`                       | Resolves workspace-contained session, asset, and plugin data directories                                 |
+| `resolveWorkspaceAssignment(context)`                  | Returns the caller's role (`main` / `worker`) and optional assigned `workSubpath`                        |
+| `syncWorkspaceSubpaths(context, subpaths)`             | Mirrors newly created Host workspace paths into an active sandboxed main container                       |
+| `onWorkerLifecycle(listener)`                          | Subscribes to Worker sandbox lifecycle events (`started` / `completed`)                                  |
+| `registerSecret(value)` / `redactValue(value)`         | Registers secrets with the Host redactor and sanitizes structured values before logging or export        |
+| `reportStatus(status)`                                 | Reports non-sensitive plugin status fields (e.g., `boardUrl`) for `/board` and TUI sidebar display      |
+| `createBoardActionGrant(runId)`                        | Issues a short-lived gateway grant for authorized board actions in the Run                               |
 | `onDispose(cleanup)`                                   | Registers async cleanup invoked when the plugin deactivates or the Host shuts down                       |
 
 Valid `SaturnPluginScopeV1` shapes:
@@ -483,12 +490,13 @@ Modes can combine three complementary Skill mechanisms:
 
 ### Local Registration & Launch
 
-1. Create a starter with `pnpm mode:create code-audit` from the Saturn repository, then edit the bundle under `modes/code-audit/`. Put each bundled Skill in `skills/<skill-name>/SKILL.md` with `name` and `description` frontmatter and a Markdown body.
-2. Check and install the bundle, then verify it appears in the list.
+1. Create a starter bundle anywhere with `saturn mode create code-audit` (or inside the Saturn checkout with `pnpm mode:create code-audit`). Put each bundled Skill in `skills/<skill-name>/SKILL.md` with `name` and `description` frontmatter and a Markdown body.
+2. Check, install, and inspect the bundle:
    ```bash
-   saturn mode check ./modes/code-audit
-   saturn mode install ./modes/code-audit
+   saturn mode check ./code-audit
+   saturn mode install ./code-audit
    saturn mode list --json
+   saturn mode show code-audit --json
    saturn mode check
    ```
 3. Build any custom sandbox image if using `docker`/`gvisor`/`sysbox`, then launch:
@@ -500,11 +508,11 @@ Modes can combine three complementary Skill mechanisms:
    saturn status --json
    ```
 
-`saturn mode list` shows the built-in refs and each installed bundle's directory name, version, refs, and Skills. `saturn mode check [path]` checks manifests, prompts, plugin entry paths, and Skills offline. It reports warnings separately from validation errors. With no path it scans installed bundles.
+`saturn mode list` shows the built-in refs and each installed bundle's directory name, version, refs, and Skills. `saturn mode show <name|ref>` displays full details for either built-in Modes or installed bundles. `saturn mode create <name> [--dir <path>] [--mode-id <id>]` scaffolds a valid bundle with `mode.toml`, prompts, starter plugin, skill, and `package.json`. `saturn mode check [path]` validates manifests, prompts, plugin entry paths, `package.json` SDK/Cordis dependency compatibility, sandbox warnings, and Skills offline.
 
-`saturn mode install <source> [--ref <branch-or-tag>] [--name <dir-name>] [--force]` takes a local directory or a Git URL (`https://`, `http://`, `ssh://`, `git@host:path`, or `file://`). Git sources require Git and are shallow-cloned into a temporary directory. You can select a branch or tag with `--ref`; otherwise Git checks out the default branch. The bundle's `mode.toml` must be at the repository root.
+`saturn mode install <source> [--ref <branch-or-tag>] [--name <dir-name>] [--force]` takes a local directory, `github:owner/repo[/subpath]` shorthand, or a Git URL (`https://`, `http://`, `ssh://`, `git@host:path`, or `file://`). Git sources require Git and are shallow-cloned into a temporary directory. You can select a branch or tag with `--ref`; otherwise Git checks out the default branch.
 
-For both sources, Saturn validates the bundle offline and prints its refs, plugin entries, and sandbox backends. The target name comes from `--name`, then `bundle.name`, then the local directory name or repository name with any `.git` suffix removed. Use `--force` to replace an existing bundle. The copy excludes `.git`, `node_modules`, `.saturn`, `.tmp`, and `.env` files. `saturn mode remove <name>` removes the bundle by its installed directory name. Both commands leave `$SATURN_HOME/config.toml` intact.
+For both sources, Saturn validates the bundle offline and prints its refs, plugin entries, and sandbox backends. The target name comes from `--name`, then `bundle.name`, then the local directory name or repository name with any `.git` suffix removed. Use `--force` to replace an existing bundle. The copy excludes `.git`, `node_modules` (emitting a warning if present), `.saturn`, `.tmp`, and `.env` files. `saturn mode remove <name>` (alias `rm`) removes the bundle by its installed directory name. All subcommands support `--json` and leave `$SATURN_HOME/config.toml` intact.
 
 ```sh
 saturn mode install https://github.com/example/code-audit.git --ref v1.2.0

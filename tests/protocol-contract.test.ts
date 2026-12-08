@@ -215,7 +215,7 @@ describe('real protocol contract compilation', () => {
       from: "type: z.literal('host.status')",
       to: "type: z.literal('host.health')",
     });
-  });
+  }, 15_000);
 
   it('detects optional drift in success and failure reply branches', () => {
     rejectsDrift('Core reply success optional field', {

@@ -1,5 +1,6 @@
 export { modeBundleNamePattern, readModeBundle, type ModeBundle } from './mode-configuration.js';
 export { resolvePluginEntry } from './mode-plugin-entry.js';
+export { verifyPackageDependencies as checkPluginPackageDependencies } from './cordis/plugin-loader.js';
 export { BUILTIN_MODES } from './modes.js';
 export { parseProviderToml } from './provider-catalog.js';
 export { loadProviderConfiguration } from './host-configuration.js';

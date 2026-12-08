@@ -358,3 +358,69 @@ it('removes a bundle safely and rejects traversal and linked destinations', asyn
   expect(await readFile(path.join(workdir, 'outside', 'mode.toml'), 'utf8')).toBe(manifest);
   expect(await readFile(path.join(home, 'config.toml'), 'utf8')).toBe(originalConfig);
 });
+
+it('creates, checks, shows, and removes Mode bundles via create/show/rm and --json flags', async () => {
+  const created = await run('create', 'code-audit', '--json');
+  expect(created.code).toBe(0);
+  const createdJson = JSON.parse(created.stdout) as { ok: boolean; name: string; modeRef: string };
+  expect(createdJson).toMatchObject({ ok: true, name: 'code-audit', modeRef: 'code-audit@1' });
+
+  const checked = await run('check', 'code-audit', '--json');
+  expect(checked.code).toBe(0);
+  expect(JSON.parse(checked.stdout)).toMatchObject({
+    ok: true,
+    results: [expect.objectContaining({ ok: true })],
+  });
+
+  await write('code-audit/node_modules/pkg/index.js', 'module.exports = {};');
+  const installed = await run('install', 'code-audit');
+  expect(installed).toMatchObject({
+    code: 0,
+    stderr: expect.stringContaining('node_modules was excluded'),
+  });
+
+  const shownBuiltin = await run('show', 'default', '--json');
+  expect(shownBuiltin.code).toBe(0);
+  expect(JSON.parse(shownBuiltin.stdout)).toMatchObject({ ok: true, kind: 'builtin', ref: 'default@1' });
+
+  const shownBundle = await run('show', 'code-audit@1', '--json');
+  expect(shownBundle.code).toBe(0);
+  expect(JSON.parse(shownBundle.stdout)).toMatchObject({
+    ok: true,
+    kind: 'bundle',
+    directory: 'code-audit',
+    modeRefs: ['code-audit@1'],
+    skills: ['code-audit-guide'],
+  });
+
+  const removed = await run('rm', 'code-audit', '--json');
+  expect(removed.code).toBe(0);
+  expect(JSON.parse(removed.stdout)).toEqual({ ok: true, removed: 'code-audit' });
+});
+
+it('detects incompatible SDK ranges, strict_proxy+host warnings, and invalid github: refs statically', async () => {
+  await bundle(
+    'strict-host',
+    manifest.replace(
+      '[modes."review@1".sandbox]\nbackend = "host"',
+      '[modes."review@1".sandbox]\nbackend = "host"\nnetwork = "strict_proxy"',
+    ),
+  );
+  const strictWarn = await run('check', 'strict-host');
+  expect(strictWarn).toMatchObject({
+    code: 0,
+    stderr: expect.stringContaining('strict_proxy'),
+  });
+
+  await bundle('bad-sdk');
+  await write(
+    'bad-sdk/package.json',
+    JSON.stringify({ name: 'bad-sdk', dependencies: { '@saturn-universe/plugin-sdk': '^99.0.0' } }),
+  );
+  expect(await run('check', 'bad-sdk')).toMatchObject({
+    code: 1,
+    stderr: expect.stringContaining('plugin-sdk'),
+  });
+
+  await expect(run('install', 'github:-evil/repo')).rejects.toMatchObject({ code: 'USAGE' });
+});

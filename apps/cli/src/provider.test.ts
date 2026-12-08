@@ -1410,4 +1410,14 @@ describe('provider add TTY wizard', () => {
     expect(clack.password).not.toHaveBeenCalled();
     expect(await readFile(configPath, 'utf8')).toContain('credential_ref = "none"');
   });
+
+  it('reports line/column diagnostics for malformed config.toml without echoing file contents', async () => {
+    await writeFile(configPath, 'version = 1\nsecret_sentinel = "do-not-echo"\nbroken = [\n');
+    await expect(run('remove', 'openai')).rejects.toMatchObject({
+      detail: expect.stringMatching(/第 \d+ 行第 \d+ 列.*TOML 语法/),
+    });
+    await expect(run('remove', 'openai')).rejects.not.toMatchObject({
+      detail: expect.stringContaining('do-not-echo'),
+    });
+  });
 });

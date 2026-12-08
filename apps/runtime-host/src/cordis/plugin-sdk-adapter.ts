@@ -73,8 +73,15 @@ export function adaptSaturnPlugin<Config>(
           for (const { stop, release } of cleanups.splice(0).reverse()) {
             try {
               await stop();
-            } catch {
-              logger.error({ pluginId: id, code: 'PLUGIN_CLEANUP_FAILED' }, 'Plugin cleanup failed');
+            } catch (error) {
+              logger.error(
+                {
+                  pluginId: id,
+                  code: 'PLUGIN_CLEANUP_FAILED',
+                  error: error instanceof Error ? error.message : String(error),
+                },
+                'Plugin cleanup failed',
+              );
             } finally {
               if (rollback) release?.();
             }
@@ -125,8 +132,15 @@ export function adaptSaturnPlugin<Config>(
           }),
           registerTool(definition, handler, { scope = globalScope, ...options } = {}) {
             requireSetup();
-            const snapshot = structuredClone(definition);
-            if (snapshot.source?.kind !== 'plugin' || snapshot.source.sourceId !== id)
+            const cloned = structuredClone(definition);
+            const snapshot = {
+              ...cloned,
+              version: cloned.version ?? '1.0.0',
+              source: cloned.source ?? { kind: 'plugin' as const, sourceId: id },
+              supportsIdempotencyKey: cloned.supportsIdempotencyKey ?? false,
+              supportsReconcile: cloned.supportsReconcile ?? Boolean(handler.reconcile),
+            };
+            if (snapshot.source.kind !== 'plugin' || snapshot.source.sourceId !== id)
               throw new RuntimeError('INVALID_PLUGIN_TOOL_SOURCE', `Tool source must be plugin ${id}`);
             const validated = validateContributionScope(scope);
             const scopedHandler: ToolHandler = {
