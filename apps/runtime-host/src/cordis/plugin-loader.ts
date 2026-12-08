@@ -205,8 +205,15 @@ async function importPlugin(id: string, entryUrl: string, timeoutMs: number) {
     const exports: { default?: unknown; plugin?: unknown } = await Promise.race([
       import(/* @vite-ignore */ nativeImportModule)
         .then(({ load }) => load(entry.href))
-        .catch(() => {
-          throw new RuntimeError('PLUGIN_IMPORT_FAILED', `Could not import plugin ${id}`);
+        .catch((error: unknown) => {
+          const code = (error as NodeJS.ErrnoException | null)?.code;
+          const reason =
+            error instanceof SyntaxError
+              ? 'invalid JavaScript syntax'
+              : code === 'ERR_MODULE_NOT_FOUND' || code === 'MODULE_NOT_FOUND'
+                ? 'a referenced module or package could not be resolved'
+                : 'module initialization failed';
+          throw new RuntimeError('PLUGIN_IMPORT_FAILED', `Could not import plugin ${id}: ${reason}`);
         }),
       timeout,
     ]);
@@ -218,18 +225,20 @@ async function importPlugin(id: string, entryUrl: string, timeoutMs: number) {
 }
 
 function validateDescriptor(id: string, value: unknown): PluginDescriptor {
-  const invalid = () => new RuntimeError('INVALID_PLUGIN_DESCRIPTOR', `Invalid descriptor for plugin ${id}`);
-  if (!isRecord(value)) throw invalid();
+  const invalid = (field: string, expected: string) =>
+    new RuntimeError(
+      'INVALID_PLUGIN_DESCRIPTOR',
+      `Invalid descriptor for plugin ${id}: ${field} must be ${expected}`,
+    );
+  if (!isRecord(value)) throw invalid('export', 'an object');
   const { kind, apiVersion, sdkVersion, version, cordisVersion, cordisContextClass, plugin } = value;
-  if (
-    typeof value.id !== 'string' ||
-    typeof version !== 'string' ||
-    !version.trim() ||
-    version !== version.trim() ||
-    typeof apiVersion !== 'number' ||
-    (sdkVersion !== undefined && typeof sdkVersion !== 'string')
-  )
-    throw invalid();
+  if (typeof value.id !== 'string') throw invalid('id', 'a string');
+  if (typeof version !== 'string' || !version.trim() || version !== version.trim())
+    throw invalid('version', 'a non-empty trimmed string');
+  if (typeof apiVersion !== 'number') throw invalid('apiVersion', 'a number');
+  if (sdkVersion !== undefined && typeof sdkVersion !== 'string') throw invalid('sdkVersion', 'a string');
+  if (typeof sdkVersion === 'string' && !semver.valid(sdkVersion))
+    throw new RuntimeError('PLUGIN_SDK_INCOMPATIBLE', `Plugin ${id} sdkVersion must be a semantic version`);
   if (value.id !== id)
     throw new RuntimeError(
       'PLUGIN_ID_MISMATCH',
@@ -237,21 +246,28 @@ function validateDescriptor(id: string, value: unknown): PluginDescriptor {
     );
 
   const common = { apiVersion, ...(sdkVersion !== undefined ? { sdkVersion } : {}) };
+  if (kind !== 'saturn-registrar' && kind !== 'cordis') throw invalid('kind', 'saturn-registrar or cordis');
+  if (kind === 'saturn-registrar' && typeof value.setup !== 'function') throw invalid('setup', 'a function');
+  if (kind === 'cordis') {
+    if (typeof cordisVersion !== 'string') throw invalid('cordisVersion', 'a string');
+    if (!semver.valid(cordisVersion))
+      throw new RuntimeError(
+        'PLUGIN_CORDIS_INCOMPATIBLE',
+        `Plugin ${id} cordisVersion must be a semantic version`,
+      );
+    if (typeof plugin !== 'function' && (!isRecord(plugin) || typeof plugin.apply !== 'function'))
+      throw invalid('plugin', 'a function or an object with an apply function');
+  }
   const compatibility =
-    kind === 'saturn-registrar' && typeof value.setup === 'function'
+    kind === 'saturn-registrar'
       ? validatePluginCompatibility({ ...common, kind })
-      : kind === 'cordis' &&
-          typeof cordisVersion === 'string' &&
-          (typeof plugin === 'function' || (isRecord(plugin) && typeof plugin.apply === 'function'))
-        ? validatePluginCompatibility({
-            ...common,
-            kind,
-            cordisVersion,
-            cordisContextClass,
-            hostCordisContextClass: Context,
-          })
-        : undefined;
-  if (!compatibility) throw invalid();
+      : validatePluginCompatibility({
+          ...common,
+          kind,
+          cordisVersion: cordisVersion as string,
+          cordisContextClass,
+          hostCordisContextClass: Context,
+        });
   if (!compatibility.ok) throw new RuntimeError(compatibility.error.code, compatibility.error.message);
   return value as unknown as PluginDescriptor;
 }
@@ -305,7 +321,7 @@ async function verifyPackageDependencies(id: string, filename: string, directory
     throw new RuntimeError('PLUGIN_PACKAGE_INVALID', `Could not read package metadata for plugin ${id}`);
   }
   for (const manifest of manifests) {
-    for (const field of ['dependencies', 'peerDependencies', 'optionalDependencies', 'devDependencies']) {
+    for (const field of ['dependencies', 'peerDependencies', 'optionalDependencies']) {
       const dependencies = manifest?.[field];
       if (!isRecord(dependencies)) continue;
       for (const [name, version, code] of [
@@ -314,10 +330,10 @@ async function verifyPackageDependencies(id: string, filename: string, directory
       ] as const) {
         if (!Object.hasOwn(dependencies, name)) continue;
         const range = dependencies[name];
-        if (typeof range !== 'string' || !semver.satisfies(version, range))
+        if (typeof range !== 'string' || !semver.satisfies(version, range, { includePrerelease: true }))
           throw new RuntimeError(
             code,
-            `Plugin ${id} must declare a ${name} range compatible with ${version}`,
+            `Plugin ${id} must declare a ${name} range in ${field} compatible with ${version}`,
           );
       }
     }

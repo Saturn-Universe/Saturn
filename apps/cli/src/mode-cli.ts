@@ -17,6 +17,8 @@ import {
   type ModeBundle,
 } from '@saturn-universe/runtime-host';
 import { CliError } from './cli-diagnostics.js';
+import { unknownCommand } from './cli-help.js';
+import { withSqliteWriteLock } from './config-lock.js';
 
 interface ModeBundleSummary {
   readonly directory: string;
@@ -30,6 +32,8 @@ const portableDirectoryName = new RegExp(modeBundleNamePattern.source, 'i');
 const gitUrl = /^(?:https?|ssh|file):\/\//i;
 const gitScpUrl = /^git@(?:\[[^\]]+\]|[^:/\s]+):(.+)$/;
 const execFileAsync = promisify(execFile);
+const legacyWriteLockGraceMs = 10 * 60_000;
+const modeTargetMarker = '.saturn-mode-target-';
 
 function missing(error: unknown) {
   return (error as NodeJS.ErrnoException).code === 'ENOENT';
@@ -173,21 +177,79 @@ async function modesRoot(env: NodeJS.ProcessEnv, create = false) {
   return root;
 }
 
-async function withModeWrite<T>(root: string, name: string, action: (destination: string) => Promise<T>) {
-  const lock = path.join(root, `.mode-write-${name.toLowerCase()}`);
-  try {
-    await mkdir(lock);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new Error(`Another update is in progress for Mode "${name}".`);
+async function recoverModeWrite(root: string, name: string, transaction: string, busy: () => Error) {
+  const info = await lstatIfPresent(transaction);
+  if (!info) return;
+  if (!info.isDirectory() || path.relative(transaction, await realpath(transaction)) !== '') throw busy();
+
+  const entries = await readdir(transaction, { withFileTypes: true });
+  if (!entries.length) {
+    // Legacy writers only created a directory. Leave fresh markers to those processes.
+    if (Date.now() - info.mtimeMs < legacyWriteLockGraceMs) throw busy();
+    await rmdir(transaction);
+    return;
+  }
+
+  const markers = entries.filter((entry) => entry.isDirectory() && entry.name.startsWith(modeTargetMarker));
+  const marker = markers[0]?.name;
+  if (
+    markers.length !== 1 ||
+    !marker ||
+    entries.some(
+      (entry) => !entry.isDirectory() || ![marker, 'package', 'previous', 'removed'].includes(entry.name),
+    )
+  )
+    throw busy();
+  const destinationName = directoryName(marker.slice(modeTargetMarker.length));
+  if (destinationName.toLowerCase() !== name.toLowerCase()) throw busy();
+  const destination = path.join(root, destinationName);
+  const backup = path.join(transaction, 'previous');
+  if ((await existingModeDirectory(backup)) && !(await existingModeDirectory(destination))) {
+    try {
+      await rename(backup, destination);
+    } catch {
+      throw new Error(`Could not roll back Mode "${destinationName}". The previous package is at ${backup}.`);
     }
-    throw error;
   }
-  try {
-    return await action(path.join(root, name));
-  } finally {
-    await rmdir(lock);
+  for (const entry of entries) {
+    if (entry.name !== marker)
+      await rm(path.join(transaction, entry.name), { recursive: true, force: true, maxRetries: 3 });
   }
+  await rmdir(path.join(transaction, marker));
+  await rmdir(transaction);
+}
+
+async function withModeWrite<T>(
+  root: string,
+  name: string,
+  action: (destination: string, transaction: string) => Promise<T>,
+) {
+  const normalizedName = name.toLowerCase();
+  const lockRoot = path.join(path.dirname(root), '.mode-locks');
+  await mkdir(lockRoot, { recursive: true, mode: 0o700 });
+  if (path.relative(lockRoot, await realpath(lockRoot)) !== '')
+    throw new Error('SATURN_HOME/.mode-locks must be a real directory.');
+
+  const transaction = path.join(root, `.mode-write-${normalizedName}`);
+  const busy = () => new Error(`Another update is in progress or needs recovery for Mode "${name}".`);
+  const filename = path.join(lockRoot, `${normalizedName}.sqlite`);
+  const existingLock = await lstatIfPresent(filename);
+  if (existingLock && !existingLock.isFile()) throw busy();
+  return withSqliteWriteLock(filename, busy, async () => {
+    await recoverModeWrite(root, name, transaction, busy);
+    try {
+      await mkdir(transaction);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw busy();
+      throw error;
+    }
+    await mkdir(path.join(transaction, modeTargetMarker + name));
+    try {
+      return await action(path.join(root, name), transaction);
+    } finally {
+      await recoverModeWrite(root, name, transaction, busy);
+    }
+  });
 }
 
 async function existingModeDirectory(destination: string) {
@@ -262,42 +324,19 @@ async function installModeBundle(
   ) {
     throw new Error('Source and installation paths overlap.');
   }
-  if ((await existingModeDirectory(destination)) && !options.force) {
-    throw new Error(`Mode "${name}" already exists. Pass --force to replace it.`);
-  }
-
-  report(checked);
   await mkdir(home, { recursive: true, mode: 0o700 });
-  const staging = await mkdtemp(path.join(await realpath(home), '.mode-install-'));
-  const next = path.join(staging, 'package');
-  const previous = path.join(staging, 'previous');
-  let keepBackup = false;
-  try {
+  await withModeWrite(await modesRoot(options.env, true), name, async (target, transaction) => {
+    const exists = await existingModeDirectory(target);
+    if (exists && !options.force)
+      throw new Error(`Mode "${name}" already exists. Pass --force to replace it.`);
+    report(checked);
+    const next = path.join(transaction, 'package');
     await copyModeTree(sourceDir, next);
     await checkModeBundle(next);
-    await withModeWrite(await modesRoot(options.env, true), name, async (target) => {
-      const exists = await existingModeDirectory(target);
-      if (exists && !options.force)
-        throw new Error(`Mode "${name}" already exists. Pass --force to replace it.`);
-      if (exists) await rename(target, previous);
-      try {
-        await rename(next, target);
-      } catch (error) {
-        if (exists) {
-          try {
-            await rename(previous, target);
-          } catch {
-            keepBackup = true;
-            throw new Error(`Could not roll back Mode "${name}". The previous package is at ${previous}.`);
-          }
-        }
-        throw error;
-      }
-    });
-    return { destination, inPlace: false };
-  } finally {
-    if (!keepBackup) await rm(staging, { recursive: true, force: true });
-  }
+    if (exists) await rename(target, path.join(transaction, 'previous'));
+    await rename(next, target);
+  });
+  return { destination, inPlace: false };
 }
 
 async function cloneModeSource(
@@ -331,14 +370,9 @@ async function removeModeBundle(rawName: string, env: NodeJS.ProcessEnv) {
     if (missing(error)) throw new Error(`Mode "${name}" is not installed.`);
     throw error;
   });
-  await withModeWrite(root, name, async (destination) => {
+  await withModeWrite(root, name, async (destination, transaction) => {
     if (!(await existingModeDirectory(destination))) throw new Error(`Mode "${name}" is not installed.`);
-    const staging = await mkdtemp(path.join(root, '.mode-remove-'));
-    try {
-      await rename(destination, path.join(staging, 'package'));
-    } finally {
-      await rm(staging, { recursive: true, force: true });
-    }
+    await rename(destination, path.join(transaction, 'removed'));
   });
 }
 
@@ -348,7 +382,8 @@ export async function runModeCommand(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<number> {
   const [action = 'list', ...tail] = args;
-  if (!['list', 'check', 'install', 'remove'].includes(action)) throw new CliError('USAGE');
+  const actions = ['list', 'check', 'install', 'remove'];
+  if (!actions.includes(action)) throw unknownCommand(action, actions, 'saturn mode');
   let parsed;
   try {
     parsed = parseArgs({

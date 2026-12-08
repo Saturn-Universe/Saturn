@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ModelCapabilities } from '@saturn-universe/core';
 import {
   catalogRegistrations,
+  environmentProvider,
   formatProviderCatalog,
   hardLimits,
   parseProviderCatalog,
@@ -12,6 +13,51 @@ import {
 } from './provider-catalog.js';
 import { ProviderRegistry } from '@saturn-universe/model';
 import { defaultCapabilities } from './configuration.js';
+
+it('supports credential-free loopback routes and validates model endpoint overrides', () => {
+  const local = {
+    base_url: 'http://127.0.0.1:11434/v1',
+    protocol: 'openai-chat',
+    models: ['demo'],
+    credential_ref: 'none',
+  };
+  const config = { version: 1, default_profile: 'local/demo', providers: { local } };
+  const catalog = parseProviderCatalog(config);
+  expect(parseProviderToml(formatProviderCatalog(catalog))).toEqual(catalog);
+  expect(catalogRegistrations(catalog)[0]?.apiKeyRef).toBe('none');
+  expect(() =>
+    parseProviderCatalog({
+      ...config,
+      providers: {
+        local: { ...local, models: { demo: { base_url: 'http://127.0.0.1.example/v1' } } },
+      },
+    }),
+  ).toThrow(/loopback/);
+});
+
+it('selects explicit, Saturn, and native credentials for environment routes in order', () => {
+  const env = {
+    SATURN_PROVIDER_BASE_URL: 'https://api.openai.com/v1',
+    SATURN_PROVIDER_PROTOCOL: 'openai-chat',
+    SATURN_PROVIDER_MODEL: 'demo',
+    OPENAI_API_KEY: 'fixture',
+    SATURN_PROVIDER_OPENAI_API_KEY: 'saturn-fixture',
+  };
+  expect(environmentProvider(undefined, env)?.credentialRef).toBe('env:SATURN_PROVIDER_OPENAI_API_KEY');
+  expect(environmentProvider(undefined, { ...env, SATURN_PROVIDER_OPENAI_API_KEY: '' })?.credentialRef).toBe(
+    'env:OPENAI_API_KEY',
+  );
+  expect(
+    environmentProvider(undefined, { ...env, SATURN_PROVIDER_CREDENTIAL_REF: 'env:EXPLICIT' })?.credentialRef,
+  ).toBe('env:EXPLICIT');
+  expect(
+    environmentProvider(undefined, {
+      ...env,
+      SATURN_PROVIDER_BASE_URL: 'http://[::1]:11434/v1',
+      SATURN_PROVIDER_CREDENTIAL_REF: 'none',
+    })?.credentialRef,
+  ).toBe('none');
+});
 
 it('round trips provider and per-model connection timeouts into the model registry', () => {
   const parsed = parseProviderToml(`version = 1

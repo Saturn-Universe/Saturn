@@ -18,7 +18,9 @@ import type {
   SessionListItem,
   SessionSummary,
 } from '@saturn-universe/protocol';
-import { CliError, UsageError } from './cli-diagnostics.js';
+import { CliError, CommandError, UsageError } from './cli-diagnostics.js';
+import { closestCommand } from './cli-help.js';
+import { configActions, inspectCliConfig } from './config-cli.js';
 import { compactionArguments, compactionOptions, compactionOptionUsage } from './compaction-command.js';
 import type { ChoicePrompt, SlashCommandHint } from './composer.js';
 import {
@@ -48,7 +50,6 @@ import {
 } from './renderer.js';
 import {
   initUserConfig,
-  inspectUserConfig,
   syncUserConfigDefaults,
   type SaveUserConfigResult,
   type UserConfigDefaultsPatch,
@@ -1806,31 +1807,33 @@ export async function handleSlashCommand(
 
     case '/config': {
       const sub = (args[0] ?? 'show').toLowerCase();
+      const usage = '用法：/config [show|check|init]，--force 仅用于 init。';
       if (sub === 'init') {
-        const force = args.includes('--force');
-        const result = await initUserConfig(force);
+        if (args.length > 2 || (args.length === 2 && args[1] !== '--force')) throw new UsageError(usage);
+        const result = await initUserConfig(args[1] === '--force');
         hooks.writeLine(renderConfigInit(result));
         return 'continue';
       }
       if (sub === 'show' || sub === 'check') {
+        if (args.length > 1) throw new UsageError(usage);
         return presentReadOnly(hooks, sub === 'check' ? '配置检查' : '当前配置', async (signal) => {
-          const inspection = await inspectUserConfig(state.workdir);
-          let status: HostStatusSnapshot | undefined;
           try {
-            status = await sendHostCommand(
+            const { inspection, status, availableModes } = await inspectCliConfig(
               state.workdir,
-              { type: 'host.status' },
-              signal ? { signal } : undefined,
+              sub === 'check',
+              signal,
             );
-          } catch {
-            // Host may be stopped; still show file existence inspection.
+            return sub === 'check'
+              ? renderConfigCheck(inspection, status, availableModes)
+              : renderConfigSummary(inspection, status);
+          } catch (error) {
+            if (error instanceof CommandError) return `[Config] 配置检查失败 · ${error.detail}`;
+            throw error;
           }
-          return sub === 'check'
-            ? renderConfigCheck(inspection, status)
-            : renderConfigSummary(inspection, status);
         });
       }
-      throw new Error('Usage: /config [show|check|init] [--force]');
+      const suggestion = closestCommand(sub, configActions);
+      throw new UsageError(suggestion ? `你是想运行 /config ${suggestion} 吗？${usage}` : usage);
     }
 
     case '/shutdown': {

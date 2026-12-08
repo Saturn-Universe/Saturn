@@ -2,7 +2,17 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { cachedUpdateNotice, checkForUpdate, refreshUpdateCache } from './update-notifier.js';
+import {
+  cachedUpdateNotice,
+  checkForUpdate,
+  refreshUpdateCache,
+  scheduleUpdateCheck,
+} from './update-notifier.js';
+
+vi.mock('node:child_process', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:child_process')>()),
+  spawn: vi.fn(),
+}));
 
 let home: string;
 let env: NodeJS.ProcessEnv;
@@ -12,6 +22,29 @@ beforeEach(async () => {
   env = { SATURN_HOME: home };
 });
 afterEach(() => rm(home, { recursive: true, force: true }));
+
+it('enables the environment proxy in the background updater and respects an explicit opt-out', () => {
+  const unref = vi.fn();
+  vi.mocked(spawn).mockReturnValue({ on: vi.fn(), unref } as unknown as ChildProcess);
+  const proxy = 'http://127.0.0.1:8800';
+  scheduleUpdateCheck({ ...env, HTTPS_PROXY: proxy });
+  expect(spawn).toHaveBeenLastCalledWith(
+    process.execPath,
+    expect.any(Array),
+    expect.objectContaining({
+      env: { ...env, HTTPS_PROXY: proxy, NODE_USE_ENV_PROXY: '1' },
+    }),
+  );
+  scheduleUpdateCheck({ ...env, HTTPS_PROXY: proxy, NODE_USE_ENV_PROXY: '0' });
+  expect(spawn).toHaveBeenLastCalledWith(
+    process.execPath,
+    expect.any(Array),
+    expect.objectContaining({
+      env: { ...env, HTTPS_PROXY: proxy, NODE_USE_ENV_PROXY: '0' },
+    }),
+  );
+  expect(unref).toHaveBeenCalledTimes(2);
+});
 
 it('uses only the dev tag and limits background refreshes to one per day', async () => {
   const request = vi
@@ -90,3 +123,4 @@ it('does not contact either source when explicitly disabled', async () => {
   );
   expect(request).not.toHaveBeenCalled();
 });
+import { spawn, type ChildProcess } from 'node:child_process';

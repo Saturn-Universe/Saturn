@@ -166,6 +166,72 @@ it('exec honors a workspace permission default without a CLI flag', async () => 
   }
 }, 25000);
 
+it.each(['workspace', 'environment'])(
+  'exec sends no Authorization for a local keyless provider from %s',
+  async (source) => {
+    const root = await mkdtemp(path.resolve('.tmp/host-local-keyless-provider-'));
+    const fixture = await modelFixture(() => ({
+      response: {
+        id: 'local-keyless-chat',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'Ready.' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 8, completion_tokens: 2, total_tokens: 10 },
+      },
+    }));
+    const env = fixtureProcessEnvironment({ ...process.env, SATURN_HOME: path.join(root, 'user') });
+    env.NO_PROXY = env.no_proxy = '127.0.0.1,localhost';
+    try {
+      if (source === 'workspace') {
+        await mkdir(path.join(root, '.saturn'));
+        await writeFile(
+          path.join(root, '.saturn', 'config.toml'),
+          `
+version = 1
+default_profile = "ollama/fixed"
+
+[providers.ollama]
+protocol = "openai-chat"
+base_url = ${JSON.stringify(fixture.baseURL)}
+credential_ref = "none"
+models = ["fixed"]
+`,
+        );
+      } else {
+        env.SATURN_PROVIDER_BASE_URL = fixture.baseURL;
+        env.SATURN_PROVIDER_PROTOCOL = 'openai-chat';
+        env.SATURN_PROVIDER_MODEL = 'fixed';
+        env.SATURN_PROVIDER_CREDENTIAL_REF = 'none';
+      }
+      const { stdout } = await execute(
+        process.execPath,
+        [
+          'apps/cli/dist/index.js',
+          '-C',
+          root,
+          'exec',
+          '--text',
+          'Are you ready?',
+          '--permission-mode',
+          'strict',
+          '--json',
+        ],
+        { env, windowsHide: true, timeout: 18000 },
+      );
+      expect(JSON.parse(stdout.trim().split('\n').at(-1)!)).toMatchObject({
+        ok: true,
+        type: 'result',
+        result: { status: 'completed' },
+      });
+      expect(
+        fixture.requests.map(({ url, headers }) => ({ url, authorization: headers.authorization })),
+      ).toEqual([{ url: '/custom/v1/chat/completions', authorization: undefined }]);
+    } finally {
+      await stopHost(root).catch(() => undefined);
+      await fixture.close();
+    }
+  },
+  25000,
+);
+
 it('exec times out and cancels its Run while leaving a pre-existing Host online', async () => {
   const root = await mkdtemp(path.resolve('.tmp/host-headless-existing-'));
   const fixture = await modelFixture(() => ({ response: nativeResponse(), delayMs: 3500 }));

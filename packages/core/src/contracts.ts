@@ -207,6 +207,7 @@ export interface SandboxConfig extends SandboxLaunchConfig {
   readonly tmpfsSizeMb?: number;
   readonly resources?: SandboxResourceLimits;
   readonly retention?: SandboxRetentionPolicy;
+  readonly snapshotExclude?: readonly string[];
   readonly fallbackPolicy?: SandboxFallbackPolicy;
   readonly allowTargetServices?: boolean;
   readonly workerAllowTargetServices?: boolean;

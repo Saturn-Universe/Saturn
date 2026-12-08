@@ -84,7 +84,8 @@ export async function accessCli(args: string[], workspace: string) {
       args: rest,
       options: { remote: { type: 'string' }, as: { type: 'string' }, 'token-stdin': { type: 'boolean' } },
     });
-    if (!values.remote || !values.as) throw new CliError('USAGE');
+    if (!values.remote || !values.as)
+      throw new UsageError('用法：saturn access login --remote URL --as 别名 [--token-stdin]');
     const origin = remoteOrigin(values.remote);
     const filename = aliasFile(await accessDirectory(), values.as);
     const invite = await readToken(!!values['token-stdin'], '一次性邀请码：');
@@ -115,7 +116,10 @@ export async function accessCli(args: string[], workspace: string) {
         options: { name: { type: 'string' }, role: { type: 'string' }, ttl: { type: 'string' } },
       });
       const ttl = /^(\d+)(s|m|h|d)$/.exec(values.ttl ?? '1h');
-      if (!values.name || !values.role || !ttl) throw new CliError('USAGE');
+      if (!values.name || !values.role || !['lead', 'collaborator', 'observer'].includes(values.role) || !ttl)
+        throw new UsageError(
+          '用法：saturn access invite --name 姓名 --role lead|collaborator|observer [--ttl 1h]',
+        );
       const unit = { s: 1000, m: 60000, h: 3600000, d: 86400000 }[ttl[2]!]!;
       const invite = store.invite(values.name, values.role as Member['role'], Number(ttl[1]) * unit);
       process.stdout.write(invite + '\n');
@@ -123,7 +127,7 @@ export async function accessCli(args: string[], workspace: string) {
       process.stdout.write(JSON.stringify(store.list(), null, 2) + '\n');
     } else if (action === 'revoke') {
       const { values } = parseArgs({ args: rest, options: { device: { type: 'string' } } });
-      if (!values.device) throw new CliError('USAGE');
+      if (!values.device) throw new UsageError('用法：saturn access revoke --device 设备 ID');
       store.revoke(values.device);
       process.stdout.write('设备已撤销。\n');
     } else if (action === 'grant' || action === 'revoke-scope') {
@@ -146,7 +150,9 @@ export async function accessCli(args: string[], workspace: string) {
         (allAgents && values.agent) ||
         (action === 'revoke-scope' && (allSessions || allAgents))
       )
-        throw new CliError('USAGE');
+        throw new UsageError(
+          `用法：saturn access ${action} --member 成员 --session 会话 ID 或 --agent 代理 ID`,
+        );
       const scope = store.changeScope(values.member, action, {
         ...(allSessions || values.session ? { sessionIds: allSessions ? null : values.session! } : {}),
         ...(allAgents || values.agent ? { agentTargets: allAgents ? null : values.agent! } : {}),
@@ -159,9 +165,9 @@ export async function accessCli(args: string[], workspace: string) {
       });
       const limit = Number(values.limit ?? '100');
       if (!/^\d+$/.test(values.limit ?? '100') || !Number.isSafeInteger(limit) || limit < 1)
-        throw new CliError('USAGE');
+        throw new UsageError('--limit 必须是正整数。');
       process.stdout.write(JSON.stringify(store.audit(limit, values.member), null, 2) + '\n');
-    } else throw new CliError('USAGE');
+    } else throw new UsageError('用法：saturn access invite|login|list|revoke|grant|revoke-scope|audit');
   } finally {
     store.close();
   }
@@ -178,19 +184,20 @@ export async function serveCli(args: string[], workspace: string) {
       'host-identity': { type: 'string' },
     },
   });
-  const bind = values.bind ?? '127.0.0.1:4096';
-  const match = /^(?:\[([\da-f:]+)\]|([A-Za-z\d.-]+))(?::(\d+))?$/i.exec(bind);
-  const port = Number(match?.[3] ?? 4096);
-  if (!match || !(port >= 1 && port <= 65535) || !!values['tls-cert'] !== !!values['tls-key'])
-    throw new CliError('USAGE');
+  const { hostname, port, authority } = parseGatewayBind(values.bind);
+  if (!!values['tls-cert'] !== !!values['tls-key'])
+    throw new UsageError('--tls-cert 与 --tls-key 必须一起提供。');
   const root = await workspaceRoot(workspace);
   const tls =
     values['tls-cert'] && values['tls-key']
       ? { cert: await readFile(values['tls-cert']), key: await readFile(values['tls-key']) }
       : undefined;
-  if (!tls && !values['unsafe-http'] && !isLoopback((match[1] ?? match[2])!))
+  if (!tls && !values['unsafe-http'] && !isLoopback(hostname))
     throw new UsageError('非回环监听需要 TLS 证书或显式 --unsafe-http。');
-  const host = gatewayHostTransport(root, values['host-identity']);
+  let listening = false;
+  const host = gatewayHostTransport(root, values['host-identity'], (error) => {
+    if (listening) process.stderr.write(`Saturn gateway · ${error.detail}\n`);
+  });
   const status = values['host-identity']
     ? await sendHostCommand(host, { type: 'host.status' })
     : (await ensureHost(root, { detach: true })).status;
@@ -212,13 +219,14 @@ export async function serveCli(args: string[], workspace: string) {
       credentials: store,
       host,
       workspaceName: path.basename(root),
-      hostname: (match[1] ?? match[2])!,
+      hostname,
       port,
       ...(tls ? { tls } : {}),
       unsafeHttp: !!values['unsafe-http'],
       onMemberActivity: (member) => presence?.touch(member),
     });
-    const address = (tls ? 'https' : 'http') + '://' + bind;
+    listening = true;
+    const address = (tls ? 'https' : 'http') + '://' + authority;
     presence = startGatewayPresence(root, address);
     process.stderr.write('Saturn gateway ' + address + '\n');
     const close = () => {
@@ -234,4 +242,12 @@ export async function serveCli(args: string[], workspace: string) {
     store.close();
     await presence?.close();
   }
+}
+
+export function parseGatewayBind(bind = '127.0.0.1') {
+  const match = /^(?:\[([\da-f:]+)\]|([A-Za-z\d.-]+))(?::(\d+))?$/i.exec(bind);
+  const port = Number(match?.[3] ?? 4096);
+  if (!match || !(port >= 1 && port <= 65535)) throw new UsageError('--bind 需要主机名和有效端口。');
+  const hostname = (match[1] ?? match[2])!;
+  return { hostname, port, authority: `${match[1] ? `[${hostname}]` : hostname}:${port}` };
 }

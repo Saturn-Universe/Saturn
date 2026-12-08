@@ -165,6 +165,19 @@ const sandboxRetentionSchema = z.strictObject({
     .optional(),
 });
 
+export const sandboxSnapshotExcludeSchema = z
+  .array(
+    z
+      .string()
+      .trim()
+      .min(1)
+      .max(255)
+      .refine((name) => name !== '.' && name !== '..' && !/[\0\r\n/\\]/.test(name), {
+        message: 'Use a directory name without path separators',
+      }),
+  )
+  .max(128);
+
 export const modeSandboxSchema = z.strictObject({
   backend: z.enum(['host', 'docker', 'gvisor', 'sysbox']).optional(),
   scope: z.enum(['none', 'per_run_and_worker']).optional(),
@@ -189,6 +202,7 @@ export const modeSandboxSchema = z.strictObject({
   tmpfs_size_mb: z.number().int().positive().max(65536).optional(),
   resources: sandboxResourcesSchema.optional(),
   retention: sandboxRetentionSchema.optional(),
+  snapshot_exclude: sandboxSnapshotExcludeSchema.optional(),
   fallback_policy: z.enum(['fail_closed', 'allow_host_fallback']).optional(),
   allow_target_services: z.boolean().optional(),
   worker_allow_target_services: z.boolean().optional(),

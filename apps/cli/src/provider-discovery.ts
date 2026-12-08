@@ -1,4 +1,5 @@
 import {
+  isLoopbackProviderEndpoint,
   lookupModelMetadata,
   normalizeProviderBaseUrl,
   openCodeClientHeaders,
@@ -129,11 +130,16 @@ function tokenLimit(...values: unknown[]): number | undefined {
 }
 
 function safeModelId(id: string, apiKey: string): boolean {
-  return Boolean(id) && id.length <= 200 && !/[\u0000-\u001f\u007f-\u009f]/.test(id) && !id.includes(apiKey);
+  return (
+    Boolean(id) &&
+    id.length <= 200 &&
+    !/[\u0000-\u001f\u007f-\u009f]/.test(id) &&
+    (!apiKey || !id.includes(apiKey))
+  );
 }
 
 function safeDisplayName(value: unknown, apiKey: string): string | undefined {
-  return typeof value === 'string' && !value.includes(apiKey)
+  return typeof value === 'string' && (!apiKey || !value.includes(apiKey))
     ? value.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').slice(0, 200) || undefined
     : undefined;
 }
@@ -255,7 +261,7 @@ function codexModels(value: unknown, apiKey: string): DiscoveredModel[] | undefi
               const effort = record(level)?.effort;
               return typeof effort === 'string' &&
                 /^[a-z][a-z0-9_-]{0,39}$/.test(effort) &&
-                !effort.includes(apiKey)
+                (!apiKey || !effort.includes(apiKey))
                 ? [effort]
                 : [];
             }),
@@ -443,7 +449,7 @@ export async function probeProviderEndpoint(
     models: [],
     warning: 'Could not discover models. Confirm the protocol and enter model IDs manually.',
   };
-  if (!endpoint || !apiKey.trim()) return unavailable;
+  if (!endpoint || (!apiKey.trim() && !isLoopbackProviderEndpoint(endpoint))) return unavailable;
   const request = options.fetch ?? fetch;
   const timeout = AbortSignal.timeout(8000);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
@@ -470,9 +476,9 @@ export async function probeProviderEndpoint(
     }
   }
   const headersFor = {
-    openai: { Authorization: `Bearer ${apiKey}` },
-    anthropic: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
-    gemini: { 'x-goog-api-key': apiKey },
+    openai: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+    anthropic: { ...(apiKey ? { 'x-api-key': apiKey } : {}), 'anthropic-version': '2023-06-01' },
+    gemini: apiKey ? { 'x-goog-api-key': apiKey } : {},
   };
   const formats = new Set<ModelListProtocol>([modelListProtocol(fallback), 'openai', 'anthropic', 'gemini']);
   let sawAuthError = false;

@@ -18,6 +18,7 @@ import {
   normalizeFileUriForPlatform,
   reportDiagnostic,
   defaultTeamConcurrency,
+  NO_PROVIDER_CREDENTIAL,
   validateTeamConfig,
   validateTeamHintConfig,
   validateWorkSubpath,
@@ -244,7 +245,11 @@ async function assembleRuntime(
   const environmentProvider = catalog?.profiles.find(
     ({ name }) => name === hostConfiguration.environmentProfile,
   );
-  if (environmentProvider && !credential(environmentProvider.credentialRef)?.trim())
+  if (
+    environmentProvider &&
+    environmentProvider.credentialRef !== NO_PROVIDER_CREDENTIAL &&
+    !credential(environmentProvider.credentialRef)?.trim()
+  )
     throw new RuntimeError('CREDENTIAL_UNAVAILABLE', 'Environment Provider credential reference unavailable');
   const webSearch = hostConfiguration.webSearch;
   const webSearchKey = resolveWebSearchKey(webSearch, credentialMap.values);

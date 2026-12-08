@@ -11,6 +11,7 @@ import {
 } from '@saturn-universe/protocol';
 import type { PermissionMode } from '@saturn-universe/protocol';
 import { atomicWriteText } from './config-file.js';
+import { CommandError } from './cli-diagnostics.js';
 import { withUserConfigLock } from './config-lock.js';
 
 export interface ConfigFileStatus {
@@ -210,9 +211,14 @@ export async function updateUserConfigToml(
       created = true;
     }
 
-    const parsed = parse(existingText ?? STARTER_CONFIG_TOML);
+    let parsed: TomlTable;
+    try {
+      parsed = parse(existingText ?? STARTER_CONFIG_TOML);
+    } catch {
+      throw new CommandError('INVALID_CONFIG', `TOML 语法无效 · ${configPath}`);
+    }
     if (parsed.version !== undefined && parsed.version !== 1) {
-      throw new Error('Unsupported config.toml version');
+      throw new CommandError('INVALID_CONFIG', 'Unsupported config.toml version.');
     }
     const config: TomlTable = { version: 1, ...parsed };
     mutate(config);

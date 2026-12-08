@@ -1,5 +1,5 @@
 import { maxReplyBodyBytes, type MemberScope } from '@saturn-universe/protocol';
-import { CliError } from './cli-diagnostics.js';
+import { CliError, CommandError } from './cli-diagnostics.js';
 import type { HostTransport } from './client.js';
 import { decodeRemoteCommand, remoteOrigin } from './remote-policy.js';
 
@@ -45,6 +45,8 @@ export async function remoteRequest(
           throw new CliError('DEVICE_UNAUTHORIZED');
         case 403:
           throw new CliError('REMOTE_FORBIDDEN');
+        case 413:
+          throw new CommandError('BODY_TOO_LARGE', '请求超过网关的 16 KiB 上限，请缩短或分开提交。');
         case 429:
           throw new CliError('HOST_BUSY', undefined, true);
         case 502:

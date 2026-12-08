@@ -13,7 +13,7 @@ import * as clack from '@clack/prompts';
 import { resolveCredentialMap } from '@saturn-universe/protocol';
 import { saturnUserAgent } from './version.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { runProviderCommand, testModel, testModelVision } from './provider.js';
+import { inspectProviderPresets, runProviderCommand, testModel, testModelVision } from './provider.js';
 import { probeProviderEndpoint } from './provider-discovery.js';
 import { syncUserConfigDefaults } from './user-config.js';
 import { listenLoopbackFixture } from '../test-fixtures/loopback-port.js';
@@ -373,7 +373,7 @@ describe('saturn provider', () => {
     expect(question.mock.calls).toEqual([
       ['EndPoint: '],
       ['Enter provider name [custom-1]: '],
-      ['API Key: ', true],
+      ['API Key（按 Enter 跳过）：', true],
     ]);
     expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
       providers: { 'custom-1': { protocol: 'gemini', models: ['custom-model'] } },
@@ -797,6 +797,132 @@ output_per_million = 1.25
   });
 
   it.each([
+    ['openai', 'OPENAI_API_KEY'],
+    ['anthropic', 'ANTHROPIC_API_KEY'],
+    ['google', 'GEMINI_API_KEY'],
+    ['deepseek', 'DEEPSEEK_API_KEY'],
+    ['openrouter', 'OPENROUTER_API_KEY'],
+  ])('reuses the standard environment key for %s without copying the secret', async (provider, apiKey) => {
+    env[apiKey] = secret;
+    expect(await inspectProviderPresets(root, env)).toContainEqual(
+      expect.objectContaining({ preset: expect.objectContaining({ id: provider }), envKey: apiKey }),
+    );
+    await run('add', provider, '--model', 'demo', '--no-probe');
+    expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
+      providers: {
+        [provider]: { credential_ref: `env:${apiKey}` },
+      },
+    });
+    await expect(stat(credentialPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('prefers the Saturn preset key unless an explicit reference is supplied', async () => {
+    env.OPENAI_API_KEY = 'standard-fixture';
+    env.SATURN_PROVIDER_OPENAI_API_KEY = 'saturn-fixture';
+    env.EXPLICIT_KEY = 'explicit-fixture';
+    await run('add', 'openai', '--model', 'demo', '--no-probe');
+    expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
+      providers: {
+        openai: { credential_ref: 'env:SATURN_PROVIDER_OPENAI_API_KEY' },
+      },
+    });
+    await run('add', 'openai', '--model', 'demo', '--no-probe', '--credential-ref', 'env:EXPLICIT_KEY');
+    expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
+      providers: {
+        openai: { credential_ref: 'env:EXPLICIT_KEY' },
+      },
+    });
+  });
+
+  it('adds and tests a local Ollama model without an authorization header or credential file', async () => {
+    await run(
+      'add',
+      '--name',
+      'ollama',
+      '--base-url',
+      'http://127.0.0.1:11434/v1',
+      '--protocol',
+      'openai-chat',
+      '--model',
+      'llama3',
+      '--no-auth',
+      '--no-probe',
+    );
+    expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
+      providers: {
+        ollama: { credential_ref: 'none' },
+      },
+    });
+    await expect(stat(credentialPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await run('list')).toContain('ollama/llama3 · 当前默认 · 已配置');
+    await run('use', 'ollama/llama3');
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValue(Response.json({ choices: [{ message: { content: 'OK' } }] }));
+    vi.stubGlobal('fetch', fetch);
+    try {
+      await run('test', 'ollama/llama3');
+      expect(fetch.mock.calls[0]![0]).toBe('http://127.0.0.1:11434/v1/chat/completions');
+      expect(new Headers(fetch.mock.calls[0]![1]?.headers).has('authorization')).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    await expect(run('add', 'openai', '--model', 'demo', '--no-auth', '--no-probe')).rejects.toMatchObject({
+      code: 'USAGE',
+      detail: expect.stringContaining('loopback'),
+    });
+  });
+
+  it('uses partial flags to prompt only for missing fields and reports missing noninteractive flags', async () => {
+    const question = vi.fn().mockResolvedValue(secret);
+    await runProviderCommand(
+      [
+        'add',
+        'relay',
+        '--base-url',
+        'https://relay.example/v1',
+        '--protocol',
+        'anthropic',
+        '--model',
+        'demo',
+        '--no-probe',
+      ],
+      {
+        env,
+        root,
+        prompt: { question, close() {} },
+        writeLine() {},
+      },
+    );
+    expect(question.mock.calls).toEqual([['API Key: ', true]]);
+    await expect(run('add', '--protocol', 'anthropic', '--no-probe')).rejects.toMatchObject({
+      code: 'USAGE',
+      detail: expect.stringMatching(/--name.*--base-url.*--model/),
+    });
+  });
+
+  it('reports discovery authentication failure instead of offering a manual model', async () => {
+    const probe = vi.fn<typeof probeProviderEndpoint>().mockResolvedValue({
+      protocol: 'openai-responses',
+      confidence: 'unknown',
+      models: [],
+      authFailed: true,
+    });
+    await expect(
+      runProviderCommand(['add', 'openai', '--api-key', secret], { env, root, probe, writeLine() {} }),
+    ).rejects.toMatchObject({ detail: expect.stringContaining('鉴权失败') });
+    await expect(stat(configPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('removes the credential named by a renamed provider and frees the old name', async () => {
+    await run(...loginArgs('old'));
+    await run('rename', 'old', 'renamed');
+    await run('remove', 'renamed');
+    expect(await readFile(credentialPath, 'utf8')).toBe('');
+    await expect(run(...loginArgs('old'))).resolves.toContain('已保存');
+  });
+
+  it.each([
     { name: 'uses the proxy', overrides: {}, proxied: true },
     { name: 'honors NO_PROXY', overrides: { NO_PROXY: '127.0.0.1' }, proxied: false },
     { name: 'honors explicit opt-out', overrides: { NODE_USE_ENV_PROXY: '0' }, proxied: false },
@@ -1132,5 +1258,35 @@ describe('provider add TTY wizard', () => {
     await run('add', '--provider=openai', '--api-key=' + secret, '--model=demo');
     expect(clack.intro).not.toHaveBeenCalled();
     expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({ default_profile: 'openai/demo' });
+  });
+
+  it('supplements missing arguments on a TTY even when the protocol is supplied', async () => {
+    await run('add', 'openai', '--protocol', 'openai-chat', '--model', 'demo', '--no-probe');
+    expect(clack.intro).toHaveBeenCalledOnce();
+    expect(clack.password).toHaveBeenCalledOnce();
+    expect(clack.select).not.toHaveBeenCalled();
+    expect(clack.text).not.toHaveBeenCalled();
+    expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
+      providers: { openai: { protocol: 'openai-chat', models: ['demo'] } },
+    });
+  });
+
+  it('lets the TTY wizard skip credentials on a loopback endpoint', async () => {
+    vi.mocked(clack.select).mockResolvedValueOnce(true);
+    await run(
+      'add',
+      '--name',
+      'ollama',
+      '--base-url',
+      'http://[::1]:11434/v1',
+      '--protocol',
+      'openai-chat',
+      '--model',
+      'llama3',
+      '--no-probe',
+    );
+    expect(clack.select).toHaveBeenCalledWith(expect.objectContaining({ message: '本机端点的凭据方式' }));
+    expect(clack.password).not.toHaveBeenCalled();
+    expect(await readFile(configPath, 'utf8')).toContain('credential_ref = "none"');
   });
 });

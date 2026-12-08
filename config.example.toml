@@ -46,6 +46,12 @@ models = ["example-model"]
 # url = "https://api.example.com/mcp"
 # read_only_tools = ["search_docs"]
 
+# Optional: recursively exclude directory names from new container snapshots.
+# [sandbox]
+# snapshot_exclude = ["node_modules", ".venv", "target"]  # Default when omitted
+# Override in [modes."review@1".sandbox]. An empty list includes these directories.
+# Saturn state and .env files always stay outside the snapshot.
+
 # Optional: Host web tools across built-in and custom modes (runs on Host; sandboxes keep their own network policy).
 # Configure in ~/.saturn/config.toml or a file passed via --config.
 # Both tools are hidden when the key is absent from the Host process environment.

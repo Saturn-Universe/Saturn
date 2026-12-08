@@ -8,9 +8,11 @@ import { resolve } from 'import-meta-resolve';
 
 const hostRequire = createRequire(import.meta.url);
 
+class PluginEntryError extends Error {}
+
 async function bundledEntry(directory: string, entry: string, legacy: boolean) {
   const local = path.resolve(directory, entry);
-  if (!isInsideSkillDir(directory, local)) throw new Error('Entry is outside the Mode directory');
+  if (!isInsideSkillDir(directory, local)) throw new PluginEntryError('entry is outside the Mode directory');
   if (legacy && entry.startsWith('./modes/')) {
     try {
       await lstat(local);
@@ -18,7 +20,8 @@ async function bundledEntry(directory: string, entry: string, legacy: boolean) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       const modes = path.dirname(directory);
       const supplied = path.resolve(path.dirname(modes), entry);
-      if (!isInsideSkillDir(modes, supplied)) throw new Error('Entry is outside the user modes directory');
+      if (!isInsideSkillDir(modes, supplied))
+        throw new PluginEntryError('entry is outside the user modes directory');
       return { supplied, boundary: modes };
     }
   }
@@ -35,17 +38,17 @@ export async function resolvePluginEntry(
     // Drive-relative paths would otherwise fall back to that drive's working directory on Windows.
     const root = path.parse(entry).root;
     if (process.platform === 'win32' && root && (!path.isAbsolute(entry) || root.length === 1))
-      throw new Error('A Windows absolute path requires a drive or network share');
+      throw new PluginEntryError('a Windows absolute path requires a drive or network share');
     const { supplied, boundary } = bundled
       ? await bundledEntry(directory, entry, bundled === 'legacy')
       : { supplied: path.resolve(directory, entry), boundary: undefined };
     const target = await realpath(supplied);
     if (boundary && !isInsideSkillDir(boundary, target))
-      throw new Error('Entry resolves outside its directory');
+      throw new PluginEntryError('entry resolves outside its directory');
     if ((await stat(target)).isFile()) return { filename: target };
     const directoryManifest = path.join(target, 'package.json');
     if (boundary && !isInsideSkillDir(boundary, await realpath(directoryManifest)))
-      throw new Error('Package manifest resolves outside its directory');
+      throw new PluginEntryError('package manifest resolves outside its directory');
     const manifest = await readManifest(directoryManifest);
     const entryFile =
       typeof manifest?.name === 'string' && manifest.exports !== undefined && manifest.exports !== null
@@ -53,21 +56,29 @@ export async function resolvePluginEntry(
         : hostRequire.resolve(target);
     const filename = await realpath(entryFile);
     if (boundary && !isInsideSkillDir(boundary, filename))
-      throw new Error('Entry resolves outside its directory');
+      throw new PluginEntryError('entry resolves outside its directory');
     if ((await stat(filename)).isFile()) return { filename, directoryManifest };
-  } catch {
-    // Keep filesystem paths and contents out of startup diagnostics.
+    throw new PluginEntryError('resolved entry is not a regular file');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    const reason =
+      error instanceof PluginEntryError
+        ? error.message
+        : error instanceof SyntaxError || code === 'ERR_INVALID_PACKAGE_CONFIG'
+          ? 'package.json is invalid'
+          : code === 'ENOENT' || code === 'MODULE_NOT_FOUND' || code === 'ERR_MODULE_NOT_FOUND'
+            ? 'entry or package manifest was not found'
+            : code === 'ERR_PACKAGE_PATH_NOT_EXPORTED' || code === 'ERR_INVALID_PACKAGE_TARGET'
+              ? 'package exports do not resolve to an entry module'
+              : 'could not read the local module or package entry';
+    throw new RuntimeError('PLUGIN_ENTRY_INVALID', `Plugin ${id}: ${reason}`);
   }
-  throw new RuntimeError(
-    'PLUGIN_ENTRY_INVALID',
-    `Plugin ${id} requires an existing local module or package entry`,
-  );
 }
 
 export async function readManifest(filename: string): Promise<Record<string, unknown> | undefined> {
   try {
     const manifest: unknown = JSON.parse(await readFile(filename, 'utf8'));
-    if (!isRecord(manifest)) throw new Error('Invalid package manifest');
+    if (!isRecord(manifest)) throw new SyntaxError('Invalid package manifest');
     return manifest;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;

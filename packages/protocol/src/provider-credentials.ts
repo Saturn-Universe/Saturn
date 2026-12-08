@@ -1,14 +1,23 @@
 import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
 import {
+  NO_PROVIDER_CREDENTIAL,
   normalizeProviderBaseUrl,
   normalizeProviderProtocol,
   providerIdPattern,
+  providerPresetCredentialKeys,
+  providerPresets,
   providerProtocolInputs,
   RuntimeError,
 } from '@saturn-universe/core';
 import os from 'node:os';
 import path from 'node:path';
+
+export {
+  isLoopbackProviderEndpoint,
+  NO_PROVIDER_CREDENTIAL,
+  providerPresetCredentialKeys,
+} from '@saturn-universe/core';
 
 export function saturnHomeDir(env: NodeJS.ProcessEnv = process.env): string {
   const custom = env.SATURN_HOME?.trim();
@@ -62,7 +71,11 @@ export const providerModelRouteSchema = z.object({
   protocol: z.enum(providerProtocolInputs).transform(normalizeProviderProtocol).optional(),
   base_url: providerBaseUrlSchema.optional(),
 });
-export const credentialRefSchema = z.string().regex(new RegExp(`^env:${envKeyNameSource}$`));
+const credentialRefPattern = new RegExp(`^env:${envKeyNameSource}$`);
+export const credentialRefSchema = z
+  .string()
+  .refine((value) => value === NO_PROVIDER_CREDENTIAL || credentialRefPattern.test(value));
+const knownProviderEnvKeys = new Set(providerPresets.flatMap(providerPresetCredentialKeys));
 const credentialsSchema = z.strictObject({
   version: z.literal(1),
   credentials: z.record(z.string().regex(envKeyPattern), z.string()),
@@ -170,7 +183,12 @@ export async function resolveCredentialMap(
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) continue;
     values.set(key, value);
-    if ((fileKeys.has(key) || key === 'SATURN_PROVIDER_API_KEY') && value.trim()) {
+    if (
+      (fileKeys.has(key) ||
+        knownProviderEnvKeys.has(key) ||
+        /^SATURN_PROVIDER_(?:[A-Z0-9_]+_)?API_KEY$/.test(key)) &&
+      value.trim()
+    ) {
       secrets.add(value);
     }
   }

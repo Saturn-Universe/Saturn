@@ -5,9 +5,12 @@ import type { WebSearchConfig } from './user-config.js';
 import { parse, stringify } from 'smol-toml';
 import {
   DEFAULT_MODE_REF,
+  NO_PROVIDER_CREDENTIAL,
   RuntimeError,
+  isLoopbackProviderEndpoint,
   lookupModelMetadata,
   openCodeClientHeaders,
+  providerPresetCredentialKeys,
   providerPresets,
   validateTeamConfig,
   validateWorkSubpath,
@@ -31,7 +34,11 @@ import type {
 } from '@saturn-universe/core';
 import { capabilities, defaultCapabilities } from './configuration.js';
 import { mcpServersSchema } from './mcp-configuration.js';
-import { modeDefinitionsSchema, skillDefinitionsSchema } from './context-extensions.js';
+import {
+  modeDefinitionsSchema,
+  sandboxSnapshotExcludeSchema,
+  skillDefinitionsSchema,
+} from './context-extensions.js';
 import { configurationTable } from './plugin-configuration.js';
 import {
   configuredRunBudgetShape,
@@ -155,6 +162,7 @@ const catalogSchema = z.strictObject({
   task_profiles: z.record(id, id).optional(),
   run_defaults: runDefaults.optional(),
   workspace_tools: z.boolean().optional(),
+  sandbox: z.strictObject({ snapshot_exclude: sandboxSnapshotExcludeSchema.optional() }).optional(),
   web_search: webSearchConfig.optional(),
   mcp_servers: mcpServersSchema.optional(),
   trusted_mcp_workspaces: z.array(z.string().trim().min(1).max(4096)).max(256).optional(),
@@ -193,6 +201,7 @@ export interface ProviderCatalog {
   readonly checkUpdates?: boolean;
   readonly runDefaults?: z.output<typeof runDefaults>;
   readonly workspaceTools?: boolean;
+  readonly sandboxSnapshotExclude?: readonly string[];
   readonly webSearch?: WebSearchConfig;
   readonly mcpServers?: z.output<typeof mcpServersSchema>;
   readonly trustedMcpWorkspaces?: readonly string[];
@@ -218,6 +227,17 @@ export function environmentProvider(
 
   const selection = profileName ?? catalog?.defaultProfile;
   const base = catalog?.profiles.find(({ name }) => name === selection);
+  const endpoint = providerBaseUrlSchema.safeParse(baseURL ?? base?.baseURL);
+  const preset = endpoint.success
+    ? (providerPresets.find(({ defaultBaseUrl }) => defaultBaseUrl === endpoint.data) ??
+      providerPresets.find(
+        ({ defaultBaseUrl, standardEnvKey }) =>
+          standardEnvKey &&
+          defaultBaseUrl &&
+          new URL(defaultBaseUrl).origin === new URL(endpoint.data).origin,
+      ))
+    : undefined;
+  const presetKey = preset && providerPresetCredentialKeys(preset).find((key) => env[key]?.trim());
   const modelId = providerModelIdSchema.safeParse(model ?? base?.modelId);
   const route = provider.safeParse({
     base_url: baseURL ?? base?.baseURL,
@@ -225,7 +245,9 @@ export function environmentProvider(
     models: [model ?? base?.modelId],
     credential_ref:
       credentialRef ??
-      (env.SATURN_PROVIDER_API_KEY === undefined ? base?.credentialRef : undefined) ??
+      (env.SATURN_PROVIDER_API_KEY?.trim() ? 'env:SATURN_PROVIDER_API_KEY' : undefined) ??
+      base?.credentialRef ??
+      (presetKey ? `env:${presetKey}` : undefined) ??
       'env:SATURN_PROVIDER_API_KEY',
   });
   if (
@@ -311,7 +333,7 @@ export function parseProviderCatalog(value: unknown): ProviderCatalog {
       throw invalid();
     for (const modelId of models) profiles.push(expandProfile(providerId, modelId, value));
   }
-  if (!data.providers && !data.profiles && !data.modes) throw invalid();
+  if (!data.providers && !data.profiles && !data.modes && !data.sandbox) throw invalid();
   const names = new Set<string>();
   const identities = new Set<string>();
   const revisions = new Map<string, string>();
@@ -323,6 +345,8 @@ export function parseProviderCatalog(value: unknown): ProviderCatalog {
     identities.add(identity);
     const revisionRef = `${p.providerId}@${p.revision}`;
     const route = providerRoute(p, data.providers);
+    validateProviderCredential(p.credentialRef, route.baseURL);
+    validateProviderCredential(p.credentialRef, p.baseURL);
     const binding = JSON.stringify([route.baseURL, p.credentialRef, p.codecVersion, route.protocol]);
     if (revisions.has(revisionRef) && revisions.get(revisionRef) !== binding) throw invalid();
     revisions.set(revisionRef, binding);
@@ -343,6 +367,9 @@ export function parseProviderCatalog(value: unknown): ProviderCatalog {
     ...(data.check_updates === undefined ? {} : { checkUpdates: data.check_updates }),
     ...(data.run_defaults ? { runDefaults: data.run_defaults } : {}),
     ...(data.workspace_tools === undefined ? {} : { workspaceTools: data.workspace_tools }),
+    ...(data.sandbox?.snapshot_exclude === undefined
+      ? {}
+      : { sandboxSnapshotExclude: data.sandbox.snapshot_exclude }),
     ...(data.web_search ? { webSearch: data.web_search } : {}),
     ...(data.mcp_servers ? { mcpServers: data.mcp_servers } : {}),
     ...(data.trusted_mcp_workspaces ? { trustedMcpWorkspaces: data.trusted_mcp_workspaces } : {}),
@@ -352,6 +379,11 @@ export function parseProviderCatalog(value: unknown): ProviderCatalog {
     ...(data.counter ? { counter: data.counter } : {}),
   };
   return result;
+}
+
+function validateProviderCredential(ref: string, baseURL: string) {
+  if (ref === NO_PROVIDER_CREDENTIAL && !isLoopbackProviderEndpoint(baseURL))
+    throw invalid('Credential-free Provider endpoints must use localhost or a loopback IP address');
 }
 function expandProfile(
   providerId: string,
@@ -381,6 +413,7 @@ function expandProfile(
   const effort = override?.default_reasoning_effort ?? value.default_reasoning_effort;
   const connectTimeoutMs = override.connect_timeout_ms ?? value.connect_timeout_ms;
   const baseURL = override.base_url ?? value.base_url;
+  validateProviderCredential(value.credential_ref, baseURL);
   const detected = override.prompt_cache_auto;
   const automatic =
     detected?.base_url === baseURL && detected.protocol === protocol
@@ -485,6 +518,9 @@ export function formatProviderCatalog(catalog: ProviderCatalog): string {
     ...(catalog.checkUpdates === undefined ? {} : { check_updates: catalog.checkUpdates }),
     ...(catalog.runDefaults ? { run_defaults: catalog.runDefaults } : {}),
     ...(catalog.workspaceTools === undefined ? {} : { workspace_tools: catalog.workspaceTools }),
+    ...(catalog.sandboxSnapshotExclude === undefined
+      ? {}
+      : { sandbox: { snapshot_exclude: [...catalog.sandboxSnapshotExclude] } }),
     ...(catalog.webSearch ? { web_search: catalog.webSearch } : {}),
     ...(catalog.mcpServers ? { mcp_servers: catalog.mcpServers } : {}),
     ...(catalog.trustedMcpWorkspaces ? { trusted_mcp_workspaces: [...catalog.trustedMcpWorkspaces] } : {}),

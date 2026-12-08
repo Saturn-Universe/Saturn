@@ -1,13 +1,33 @@
 import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { hostStatusFixture } from '../test-fixtures/host-status.js';
 import { cleanSandboxes, listSandboxes } from './sandbox-cli.js';
 import { renderBanner } from './renderer.js';
 import { renderOrbitalFrame, type OrbitalViewModel } from './tui.js';
 
 const tempDirs: string[] = [];
+const { execDocker } = vi.hoisted(() => ({
+  execDocker: vi.fn<(args: string[]) => Promise<{ stdout: string }>>(),
+}));
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...actual,
+    execFile: Object.assign(actual.execFile.bind(undefined), {
+      [Symbol.for('nodejs.util.promisify.custom')]: (command: string, args: string[]) => {
+        if (command !== 'docker') throw new Error('Unexpected subprocess in sandbox CLI test');
+        return execDocker(args);
+      },
+    }),
+  };
+});
+
+beforeEach(() => {
+  execDocker.mockReset().mockResolvedValue({ stdout: '' });
+});
 
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -18,6 +38,14 @@ async function makeTempWorkspace(): Promise<string> {
   const dir = await mkdtemp(path.resolve('.tmp', 'sandbox-cli-'));
   tempDirs.push(dir);
   return dir;
+}
+
+async function writeSandboxFixture(root: string, member: string[], meta: Record<string, unknown>) {
+  const directory = path.join(workspaceDataDir(root), 'sandboxes', ...member);
+  await mkdir(path.join(directory, 'work'), { recursive: true });
+  await writeFile(path.join(directory, 'work', 'fixture.txt'), 'output');
+  await writeFile(path.join(directory, 'meta.json'), JSON.stringify(meta));
+  return directory;
 }
 
 describe('saturn sandbox CLI & TUI status display', () => {
@@ -185,5 +213,135 @@ describe('saturn sandbox CLI & TUI status display', () => {
     });
     expect(banner).toContain('Sandbox:');
     expect(banner).toContain('docker');
+  });
+
+  it('lists targets and preserves Docker-unknown directories even with explicit --all', async () => {
+    const root = await makeTempWorkspace();
+    const target = await writeSandboxFixture(root, ['run-one', 'targets', 'owner', 'service'], {
+      role: 'target',
+      status: 'running',
+      containerId: 'a'.repeat(64),
+    });
+    execDocker.mockRejectedValue(new Error('Docker unavailable'));
+    const listing = await listSandboxes(root);
+    expect(listing).toMatchObject({ dockerStatus: 'unavailable', activeContainers: null });
+    expect(listing.sandboxes).toEqual([
+      expect.objectContaining({
+        role: 'target',
+        memberId: 'service',
+        containerState: 'unknown',
+        containerRunning: null,
+      }),
+    ]);
+    await expect(cleanSandboxes(root, { all: true, yes: true })).resolves.toMatchObject({
+      removedSandboxes: 0,
+      removedContainers: 0,
+      dockerStatus: 'unavailable',
+    });
+    await expect(access(target)).resolves.toBeUndefined();
+    expect(execDocker.mock.calls.every(([args]) => args[0] === 'ps')).toBe(true);
+  });
+
+  it('removes stopped orphans without force and preserves active or unexpired TTL records', async () => {
+    const root = await makeTempWorkspace();
+    const exited = '1'.repeat(64);
+    const running = '2'.repeat(64);
+    const retained = '3'.repeat(64);
+    const orphan = await writeSandboxFixture(root, ['orphan', 'targets', 'owner', 'server'], {
+      role: 'target',
+      status: 'running',
+      containerId: exited,
+    });
+    const live = await writeSandboxFixture(root, ['live', 'main'], {
+      role: 'main',
+      status: 'completed',
+      containerId: running,
+    });
+    const ttl = await writeSandboxFixture(root, ['ttl', 'main'], {
+      role: 'main',
+      status: 'completed',
+      containerId: retained,
+      expiresAt: new Date(Date.now() + 3600000).toISOString(),
+    });
+    execDocker.mockImplementation(async ([command]) => ({
+      stdout:
+        command === 'ps'
+          ? [
+              { ID: exited, State: 'exited' },
+              { ID: running, State: 'running' },
+              { ID: retained, State: 'exited' },
+            ]
+              .map((entry) => JSON.stringify(entry))
+              .join('\n')
+          : '',
+    }));
+
+    await expect(cleanSandboxes(root)).resolves.toMatchObject({ removedSandboxes: 1, removedContainers: 1 });
+    expect(execDocker.mock.calls.filter(([args]) => args[0] === 'rm')).toEqual([[['rm', exited]]]);
+    await expect(access(orphan)).rejects.toThrow();
+    await expect(access(live)).resolves.toBeUndefined();
+    await expect(access(ttl)).resolves.toBeUndefined();
+  });
+
+  it('plans cleanup without side effects and needs consent before removing a live container', async () => {
+    const root = await makeTempWorkspace();
+    const id = 'a'.repeat(64);
+    const live = await writeSandboxFixture(root, ['live', 'main'], {
+      role: 'main',
+      status: 'running',
+      containerId: id,
+    });
+    execDocker.mockImplementation(async ([command]) => ({
+      stdout: command === 'ps' ? JSON.stringify({ ID: id, State: 'running' }) : '',
+    }));
+
+    await expect(cleanSandboxes(root, { all: true, dryRun: true })).resolves.toMatchObject({
+      planned: { sandboxes: 1, containers: 1 },
+      removedSandboxes: 0,
+      removedContainers: 0,
+    });
+    await expect(cleanSandboxes(root, { all: true })).rejects.toMatchObject({
+      code: 'USAGE',
+      detail: expect.stringContaining('--all --yes'),
+    });
+    expect(execDocker.mock.calls.some(([args]) => args[0] === 'rm')).toBe(false);
+    await expect(access(live)).resolves.toBeUndefined();
+    await expect(cleanSandboxes(root, { all: true, yes: true })).resolves.toMatchObject({
+      removedSandboxes: 1,
+      removedContainers: 1,
+    });
+    expect(execDocker.mock.calls.filter(([args]) => args[0] === 'rm')).toEqual([[['rm', '-f', id]]]);
+    await expect(access(live)).rejects.toThrow();
+  });
+
+  it('removes only empty networks with both Saturn labels and the matching workspace hash', async () => {
+    const root = await makeTempWorkspace();
+    const { workspaceHash } = await listSandboxes(root);
+    const available = 'a'.repeat(64);
+    const attached = 'b'.repeat(64);
+    const foreign = 'c'.repeat(64);
+    execDocker.mockImplementation(async ([command, subcommand, id]) => {
+      if (command === 'network' && subcommand === 'ls')
+        return { stdout: [available, attached, foreign].join('\n') };
+      if (command === 'network' && subcommand === 'inspect')
+        return {
+          stdout: JSON.stringify([
+            {
+              Id: id,
+              Name: 'saturn-net-test',
+              Labels: {
+                'saturn.managed': 'true',
+                'saturn.workspace': id === foreign ? 'foreign' : workspaceHash,
+              },
+              Containers: id === attached ? { ['d'.repeat(64)]: {} } : {},
+            },
+          ]),
+        };
+      return { stdout: '' };
+    });
+    await expect(cleanSandboxes(root)).resolves.toMatchObject({ removedNetworks: 1 });
+    expect(execDocker.mock.calls.filter(([args]) => args[1] === 'rm')).toEqual([
+      [['network', 'rm', available]],
+    ]);
   });
 });

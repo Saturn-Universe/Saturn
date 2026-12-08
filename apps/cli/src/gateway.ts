@@ -147,9 +147,7 @@ export async function listenGateway(options: GatewayOptions) {
             (type) =>
               gatewayRoleAllows(type, member.role) &&
               (type !== 'session.create' || member.memberScope.sessionIds === undefined) &&
-              (type === 'session.btw' ||
-                status.availableModes.some((mode) => mode.remoteWrite) ||
-                status.activeMode.remoteWrite),
+              (type === 'session.btw' || status.activeMode.remoteWrite),
           ),
         ],
       };

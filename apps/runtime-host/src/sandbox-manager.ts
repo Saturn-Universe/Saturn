@@ -10,9 +10,12 @@ import {
   open,
   readdir,
   readFile,
+  readlink,
   realpath,
   rename,
   rm,
+  rmdir,
+  symlink,
   unlink,
 } from 'node:fs/promises';
 import path from 'node:path';
@@ -221,10 +224,15 @@ const DEFAULT_IMAGES: Record<ContainerBackendKind, string> = {
   sysbox: 'saturn-sandbox:latest',
 };
 
-const SKIPPED_SNAPSHOT_ENTRIES = new Set(['.saturn']);
+const defaultSnapshotExclusions = ['node_modules', '.venv', 'target'];
 
-function isExcludedSnapshotName(name: string): boolean {
-  return SKIPPED_SNAPSHOT_ENTRIES.has(name) || /^\.env(?:\..*)?$/i.test(name);
+function isProtectedSnapshotName(name: string): boolean {
+  const normalized = name.toLowerCase();
+  return normalized === '.saturn' || normalized.startsWith('.env');
+}
+
+function snapshotDirectoryName(name: string): string {
+  return process.platform === 'win32' ? name.toLowerCase() : name;
 }
 
 export function sanitizeSandboxSegment(value: string): string {
@@ -260,6 +268,7 @@ async function writeMetaAtomic(metaPath: string, record: SandboxMetaRecord): Pro
 async function snapshotWorkspaceToWorkDir(
   workspaceRoot: string,
   workDir: string,
+  excludedDirectories: ReadonlySet<string>,
   softLimitBytes?: number,
 ): Promise<void> {
   const canonicalRoot = await realpath(workspaceRoot);
@@ -271,7 +280,9 @@ async function snapshotWorkspaceToWorkDir(
   async function walk(srcDir: string, destDir: string): Promise<void> {
     const entries = await readdir(srcDir, { withFileTypes: true });
     for (const entry of entries) {
-      if (isExcludedSnapshotName(entry.name)) continue;
+      if (isProtectedSnapshotName(entry.name)) continue;
+      const excludedDirectory = excludedDirectories.has(snapshotDirectoryName(entry.name));
+      if (excludedDirectory && entry.isDirectory()) continue;
       const srcPath = path.join(srcDir, entry.name);
       if (srcPath === homeDir || srcPath === workDir) continue;
       const destPath = path.join(destDir, entry.name);
@@ -282,11 +293,34 @@ async function snapshotWorkspaceToWorkDir(
         continue;
       }
       if (info.isSymbolicLink()) {
+        const link = await readlink(srcPath).catch(() => undefined);
+        if (!link || path.isAbsolute(link)) continue;
+        const target = path.resolve(srcDir, link);
+        if (!isContainedPath(canonicalRoot, target)) continue;
+        if (isContainedPath(homeDir, target) || isContainedPath(workDir, target)) continue;
         const real = await realpath(srcPath).catch(() => undefined);
-        if (!real || !isContainedPath(canonicalRoot, real)) continue;
+        if (!real || snapshotDirectoryName(real) !== snapshotDirectoryName(target)) continue;
+        const targetInfo = await lstat(real).catch(() => undefined);
+        if (!targetInfo || (!targetInfo.isDirectory() && !targetInfo.isFile())) continue;
+        const segments = path.relative(canonicalRoot, real).split(path.sep);
+        if (segments.some(isProtectedSnapshotName)) continue;
+        const directorySegments = targetInfo.isDirectory() ? segments : segments.slice(0, -1);
+        if (directorySegments.some((part) => excludedDirectories.has(snapshotDirectoryName(part)))) continue;
+        if (excludedDirectory && targetInfo.isDirectory()) continue;
+        try {
+          await symlink(
+            path.relative(srcDir, real) || '.',
+            destPath,
+            targetInfo.isDirectory() ? 'dir' : 'file',
+          );
+        } catch (error) {
+          if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+          // Windows may require developer mode to preserve relative symlinks.
+        }
         continue;
       }
       if (info.isDirectory()) {
+        if (excludedDirectory) continue;
         await mkdir(destPath, { recursive: true });
         await walk(srcPath, destPath);
       } else if (info.isFile()) {
@@ -475,6 +509,15 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     scope: 'none',
     fallbackPolicy: 'fail_closed',
   };
+  const snapshotExclusions = new Set(
+    (sandboxConfig.snapshotExclude ?? defaultSnapshotExclusions).map(snapshotDirectoryName),
+  );
+  const ttlHours =
+    sandboxConfig.retention?.mode === 'ttl' ? (sandboxConfig.retention.ttlHours ?? 24) : undefined;
+  const retentionExpiry = (now: string) =>
+    ttlHours === undefined
+      ? {}
+      : { expiresAt: new Date(Date.parse(now) + ttlHours * 3600 * 1000).toISOString() };
   const backend = sandboxConfig.backend;
   const scope = sandboxConfig.scope ?? (backend === 'host' ? 'none' : 'per_run_and_worker');
   const scopeHostWorkers = backend === 'host' && scope === 'per_run_and_worker';
@@ -1092,119 +1135,60 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
   }
 
   async function collectRunMetaPaths(runDir: string): Promise<string[]> {
-    const metas = [path.join(runDir, 'main', 'meta.json')];
-    try {
-      const workersDir = path.join(runDir, 'workers');
-      for (const worker of await readdir(workersDir)) {
-        metas.push(path.join(workersDir, worker, 'meta.json'));
-      }
-    } catch {
-      // No workers directory
-    }
-    try {
-      const targetsDir = path.join(runDir, 'targets');
-      for (const targetOrMember of await readdir(targetsDir)) {
-        const directMeta = path.join(targetsDir, targetOrMember, 'meta.json');
-        if (existsSync(directMeta)) {
-          metas.push(directMeta);
-        } else {
-          try {
-            for (const subTarget of await readdir(path.join(targetsDir, targetOrMember))) {
-              metas.push(path.join(targetsDir, targetOrMember, subTarget, 'meta.json'));
-            }
-          } catch {
-            // Ignore non-directory target entries
+    const metas: string[] = [];
+    const directories = async (dir: string) =>
+      (await readdir(dir, { withFileTypes: true }).catch(() => [])).filter((entry) => entry.isDirectory());
+    for (const entry of await directories(runDir)) {
+      const dir = path.join(runDir, entry.name);
+      if (entry.name === 'main') metas.push(path.join(dir, 'meta.json'));
+      else if (entry.name === 'workers') {
+        for (const worker of await directories(dir)) metas.push(path.join(dir, worker.name, 'meta.json'));
+      } else if (entry.name === 'targets') {
+        for (const targetOrMember of await directories(dir)) {
+          const targetDir = path.join(dir, targetOrMember.name);
+          const directMeta = path.join(targetDir, 'meta.json');
+          if (existsSync(directMeta)) metas.push(directMeta);
+          else {
+            for (const subTarget of await directories(targetDir))
+              metas.push(path.join(targetDir, subTarget.name, 'meta.json'));
           }
         }
       }
-    } catch {
-      // No targets directory
     }
     return metas;
   }
 
   async function cleanExpiredRunsInRoot(baseRoot: string): Promise<void> {
-    let runDirs: string[];
-    try {
-      runDirs = await readdir(baseRoot);
-    } catch {
-      return;
-    }
+    const runDirs = await readdir(baseRoot, { withFileTypes: true }).catch(() => []);
     const now = Date.now();
     for (const runEntry of runDirs) {
       if (disposed) return;
-      const runDir = path.join(baseRoot, runEntry);
+      if (!runEntry.isDirectory()) continue;
+      const runDir = path.join(baseRoot, runEntry.name);
       const metas = await collectRunMetaPaths(runDir);
-      let allExpiredOrCleaned = true;
-      let sawAnyMeta = false;
       for (const metaPath of metas) {
         if (disposed) return;
         try {
+          if (!(await lstat(metaPath)).isFile()) continue;
           const parsed = JSON.parse(await readFile(metaPath, 'utf8')) as Partial<SandboxMetaRecord>;
-          sawAnyMeta = true;
           const expired = parsed.expiresAt !== undefined && Date.parse(parsed.expiresAt) <= now;
-          if (parsed.status === 'running' || !expired) {
-            allExpiredOrCleaned = false;
-          } else {
-            await rm(path.dirname(metaPath), { recursive: true, force: true }).catch(() => {});
+          if (parsed.status && parsed.status !== 'running' && expired) {
+            const memberDir = path.dirname(metaPath);
+            await rm(memberDir, { recursive: true, force: true });
+            for (let parent = path.dirname(memberDir); parent !== baseRoot; parent = path.dirname(parent)) {
+              // Only remove empty directories. A sibling can belong to a different retention policy.
+              if (
+                !(await rmdir(parent).then(
+                  () => true,
+                  () => false,
+                ))
+              )
+                break;
+            }
           }
         } catch {
           // Ignore missing/unreadable meta
         }
-      }
-      if (!disposed && sawAnyMeta && allExpiredOrCleaned) {
-        await rm(runDir, { recursive: true, force: true }).catch(() => {});
-      }
-    }
-  }
-
-  async function pruneRetainedRunWorkDirs(baseRoot: string, keepRecent = 2): Promise<void> {
-    if (disposed || sandboxConfig.retention?.mode !== 'ttl') return;
-    let runDirs: string[];
-    try {
-      runDirs = await readdir(baseRoot);
-    } catch {
-      return;
-    }
-    const completedRuns: { runDir: string; updatedAtMs: number; metas: string[] }[] = [];
-    for (const runEntry of runDirs) {
-      if (disposed) return;
-      const runDir = path.join(baseRoot, runEntry);
-      const metas = await collectRunMetaPaths(runDir);
-      let anyRunning = false;
-      let latestMs = 0;
-      let hasMeta = false;
-      for (const metaPath of metas) {
-        try {
-          const parsed = JSON.parse(await readFile(metaPath, 'utf8')) as Partial<SandboxMetaRecord>;
-          if (parsed.modeRef ? parsed.modeRef !== mode.ref : !parsed.expiresAt) {
-            anyRunning = true;
-            break;
-          }
-          hasMeta = true;
-          if (
-            parsed.status === 'running' ||
-            (parsed.runId && runMemberSessions.get(parsed.runId as RunId)?.size)
-          ) {
-            anyRunning = true;
-            break;
-          }
-          const ts = Date.parse(parsed.updatedAt ?? parsed.createdAt ?? '');
-          if (Number.isFinite(ts) && ts > latestMs) latestMs = ts;
-        } catch {
-          // Ignore missing/unreadable meta
-        }
-      }
-      if (hasMeta && !anyRunning) {
-        completedRuns.push({ runDir, updatedAtMs: latestMs, metas });
-      }
-    }
-    completedRuns.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-    for (const oldRun of completedRuns.slice(keepRecent)) {
-      if (disposed) return;
-      for (const metaPath of oldRun.metas) {
-        if (disposed) return;
-        await rm(path.join(path.dirname(metaPath), 'work'), { recursive: true, force: true }).catch(() => {});
       }
     }
   }
@@ -1215,8 +1199,6 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     for (const baseRoot of roots) {
       if (disposed) return;
       await cleanExpiredRunsInRoot(baseRoot);
-      if (disposed) return;
-      await pruneRetainedRunWorkDirs(baseRoot);
     }
   }
 
@@ -1229,7 +1211,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     activeCleanup = (async () => {
       try {
         if (targetRoot) {
-          await pruneRetainedRunWorkDirs(targetRoot);
+          await cleanExpiredRunsInRoot(targetRoot);
         } else {
           await cleanExpiredTtlDirectories();
         }
@@ -1339,17 +1321,22 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
             throw invalid();
           }
         } else if (resolvedSubpath) {
-          await snapshotWorkspaceToWorkDir(resolvedSubpath.sourceDir, workDir, softLimitBytes);
+          await snapshotWorkspaceToWorkDir(
+            resolvedSubpath.sourceDir,
+            workDir,
+            snapshotExclusions,
+            softLimitBytes,
+          );
         } else if (asyncCoordinator && params.role === 'main' && effectiveSessionId) {
           const assetsDir = resolveSessionPaths(root, effectiveSessionId).assetsDir;
           if (existsSync(assetsDir) && (await lstat(assetsDir).catch(() => undefined))?.isDirectory()) {
-            await snapshotWorkspaceToWorkDir(assetsDir, workDir, softLimitBytes);
+            await snapshotWorkspaceToWorkDir(assetsDir, workDir, snapshotExclusions, softLimitBytes);
           } else {
             await rm(workDir, { recursive: true, force: true });
             await mkdir(workDir, { recursive: true });
           }
         } else {
-          await snapshotWorkspaceToWorkDir(root, workDir, softLimitBytes);
+          await snapshotWorkspaceToWorkDir(root, workDir, snapshotExclusions, softLimitBytes);
         }
 
         const readonly = params.sandboxProfile === 'readonly';
@@ -1375,8 +1362,6 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         signal.throwIfAborted();
 
         const nowIso = new Date().toISOString();
-        const ttlHours =
-          sandboxConfig.retention?.mode === 'ttl' ? (sandboxConfig.retention.ttlHours ?? 24) : undefined;
         const meta: SandboxMetaRecord = {
           version: 1,
           workspaceRoot: root,
@@ -1401,9 +1386,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
             : {}),
           createdAt: nowIso,
           updatedAt: nowIso,
-          ...(ttlHours !== undefined
-            ? { expiresAt: new Date(Date.now() + ttlHours * 3600 * 1000).toISOString() }
-            : {}),
+          ...retentionExpiry(nowIso),
           status: 'running',
         };
         await writeMetaAtomic(metaPath, meta);
@@ -1664,10 +1647,12 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     if (targets?.size === 0) memberTargets.delete(entry.ownerAgentSessionId);
     dispatchSlots();
     await rm(entry.seedDir, { recursive: true, force: true }).catch(() => {});
+    const updatedAt = new Date().toISOString();
     const updated: SandboxMetaRecord = {
       ...entry.meta,
       status: 'cleaned',
-      updatedAt: new Date().toISOString(),
+      updatedAt,
+      ...retentionExpiry(updatedAt),
     };
     entry.meta = updated;
     await writeMetaAtomic(entry.metaPath, updated).catch(() => {});
@@ -1750,6 +1735,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       ...entry.meta,
       status: terminalStatus,
       updatedAt: nowIso,
+      ...retentionExpiry(nowIso),
     };
     entry.meta = updated;
     await writeMetaAtomic(entry.metaPath, updated).catch(() => {});
@@ -1954,7 +1940,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         const walkSync = async (srcDir: string, targetDir: string): Promise<void> => {
           const entries = await readdir(srcDir, { withFileTypes: true });
           for (const entry of entries) {
-            if (isExcludedSnapshotName(entry.name)) continue;
+            if (isProtectedSnapshotName(entry.name)) continue;
             const srcPath = path.join(srcDir, entry.name);
             const destPath = path.join(targetDir, entry.name);
             let info: Awaited<ReturnType<typeof lstat>>;
@@ -2198,7 +2184,12 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         signal.throwIfAborted();
         if (sessionsByAgentSession.get(ownerSessionId) !== ownerEntry || pendingRunTeardowns.has(input.runId))
           throw new RuntimeError('SANDBOX_UNAVAILABLE', 'The target owner sandbox is being closed');
-        await snapshotWorkspaceToWorkDir(ownerEntry.session.hostWorkDir, workDir, softLimitBytes);
+        await snapshotWorkspaceToWorkDir(
+          ownerEntry.session.hostWorkDir,
+          workDir,
+          snapshotExclusions,
+          softLimitBytes,
+        );
         if (process.platform !== 'win32' && validatedCaps.length > 0) {
           await chmod(workDir, 0o777).catch(() => {});
         }
@@ -2282,8 +2273,6 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           .catch(() => ({ logs: '', truncated: false }));
 
         const nowIso = new Date().toISOString();
-        const ttlHours =
-          sandboxConfig.retention?.mode === 'ttl' ? (sandboxConfig.retention.ttlHours ?? 24) : undefined;
         const meta: SandboxMetaRecord = {
           version: 1,
           workspaceRoot: root,
@@ -2305,9 +2294,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           port: input.port,
           createdAt: nowIso,
           updatedAt: nowIso,
-          ...(ttlHours !== undefined
-            ? { expiresAt: new Date(Date.now() + ttlHours * 3600 * 1000).toISOString() }
-            : {}),
+          ...retentionExpiry(nowIso),
           status: 'running',
         };
         await writeMetaAtomic(metaPath, meta);

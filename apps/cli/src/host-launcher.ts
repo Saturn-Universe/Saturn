@@ -88,15 +88,17 @@ function parseHostStartupError(stderrText: string): CliError | undefined {
   return undefined;
 }
 
-export async function inspectHostModes(root: string): Promise<readonly ModeSummary[]> {
+export async function inspectHostModes(root: string, signal?: AbortSignal): Promise<readonly ModeSummary[]> {
   const hostEntry = await resolveHostEntry();
   try {
     const { stdout } = await promisify(execFile)(process.execPath, [hostEntry, root, '--inspect-modes'], {
       timeout: resolveHostReadyTimeoutMs(),
       windowsHide: true,
+      signal,
     });
     return JSON.parse(stdout) as ModeSummary[];
   } catch (error) {
+    signal?.throwIfAborted();
     const { stderr } = error as { stderr?: string };
     throw (stderr && parseHostStartupError(stderr)) || new CliError('HOST_UNAVAILABLE');
   }

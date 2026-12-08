@@ -334,6 +334,38 @@ it.each([
   await expect(loadConfiguredModePlugins(await loadHostConfiguration(root))).rejects.toMatchObject({ code });
 });
 
+it('accepts a compatible SDK prerelease and ignores development-only package ranges', async () => {
+  const [major, minor] = SATURN_PLUGIN_SDK_VERSION.split('.');
+  await writeFile(
+    path.join(home, 'package.json'),
+    JSON.stringify({
+      peerDependencies: { '@saturn-universe/plugin-sdk': `^${major}.${minor}.0` },
+      devDependencies: { '@saturn-universe/plugin-sdk': '^99.0.0', '@deepseek-ai/cordis': '^99.0.0' },
+    }),
+  );
+  await writeFile(path.join(home, 'example.mjs'), registrar('example'));
+  await configure({ example: { enabled: true, entry: './example.mjs' } });
+  expect(await loadConfiguredModePlugins(await loadHostConfiguration(root))).toHaveLength(1);
+});
+
+it.each([
+  ['import "./private-missing-module.mjs";', /could not be resolved/],
+  ['export default {', /invalid JavaScript syntax/],
+  ['throw new Error("private-fixture-value");', /module initialization failed/],
+] as const)(
+  'identifies plugin import failures without revealing module contents',
+  async (source, message) => {
+    await writeFile(path.join(home, 'example.mjs'), source);
+    await configure({ example: { enabled: true, entry: './example.mjs' } });
+    const loaded = loadConfiguredModePlugins(await loadHostConfiguration(root));
+    await expect(loaded).rejects.toMatchObject({
+      code: 'PLUGIN_IMPORT_FAILED',
+      message: expect.stringMatching(message),
+    });
+    await expect(loaded).rejects.not.toThrow(/private-(missing-module|fixture-value)/);
+  },
+);
+
 it('waits for shared Cordis startup and disposes mixed external fibers before built-ins', async () => {
   await shareCordis(home);
   const marker = path.join(home, 'lifecycle');

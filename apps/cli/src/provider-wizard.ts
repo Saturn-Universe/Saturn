@@ -95,6 +95,17 @@ export const providerWizard = {
       }),
     );
   },
+  useLocalWithoutKey() {
+    return answer(
+      select({
+        message: '本机端点的凭据方式',
+        options: [
+          { value: true, label: '跳过 API Key' },
+          { value: false, label: '手动输入 API Key' },
+        ],
+      }),
+    );
+  },
   apiKey() {
     return answer(
       password({
@@ -114,7 +125,9 @@ export const providerWizard = {
       }),
     );
   },
-  async fetchModels<T>(load: (signal: AbortSignal) => Promise<T>): Promise<T | undefined> {
+  async fetchModels<T extends { readonly authFailed?: boolean }>(
+    load: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T | undefined> {
     const input = process.stdin;
     const wasRaw = Boolean(input.isRaw);
     const wasFlowing = input.readableFlowing === true;
@@ -139,7 +152,7 @@ export const providerWizard = {
       progress.start('Fetching models...');
       const result = await load(controller.signal).catch(() => undefined);
       if (controller.signal.aborted) throw CANCEL_SYMBOL;
-      progress.stop(result ? 'Model discovery finished' : 'Model list unavailable');
+      progress.stop(result?.authFailed ? '鉴权失败' : result ? '已读取模型列表' : '无法读取模型列表');
       return result;
     } finally {
       progress.clear();
