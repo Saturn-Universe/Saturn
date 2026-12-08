@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { expect, it, describe, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 import { RuntimeError } from '@saturn-universe/core';
 import type {
   CommandId,
@@ -14,10 +15,13 @@ import type {
   ToolContext,
 } from '@saturn-universe/core';
 import { toolHarness } from './fixtures/tool-fixtures.js';
-import { config } from './fixtures/event-fixtures.js';
+import { config, hash } from './fixtures/event-fixtures.js';
+import { listenLoopbackFixture } from './fixtures/fixture-server.js';
 import { readFile, stat, rename, writeFile } from 'node:fs/promises';
 import { LocalArtifactStore } from '@saturn-universe/storage';
+import { openMcpServer } from '@saturn-universe/tools';
 import { createToolResultReader, runQueryTools } from '../apps/runtime-host/src/tool-result.js';
+import { resolveRetryPolicy } from '../apps/runtime-host/src/runtime-tuning.js';
 
 const definition: ToolBinding['definition'] = {
   name: 'audit',
@@ -39,6 +43,160 @@ const definition: ToolBinding['definition'] = {
 };
 const success = { status: 'success' as const, content: [], data: { count: 1 } };
 const quiet = { info() {}, error() {} };
+
+it('settles proof of no effect without retrying a tool from a terminal Turn in a live Run', async () => {
+  const invoke = vi.fn(
+    async () =>
+      ({
+        effect: 'unknown',
+        outcome: {
+          status: 'error',
+          error: { code: 'WRITE_UNCONFIRMED', message: 'The response was lost', retryable: false },
+        },
+      }) as const,
+  );
+  const f = await toolHarness({
+    config: { ...config, retry: { ...config.retry, toolMaxAttemptsPerCall: 1 } },
+    calls: [{ name: definition.name, args: '{}' }],
+    bindings: [{ definition, handler: { invoke } }],
+  });
+  try {
+    const callId = f.toolCalls[0]!.id;
+    expect(await f.executor.executeBatch(f.input)).toMatchObject({ status: 'paused' });
+    const run = await f.store.stateReader.run(f.task.runId);
+    await f.journal.append('end-turn', [
+      f.journal.event('turn.failed', f.route, {
+        turnId: f.task.turnId,
+        error: { code: 'WORKER_FAILED', message: 'The worker ended', retryable: false },
+        usage: run.chargedUsage,
+      }),
+    ]);
+    await f.executor.reconcile(
+      callId,
+      { kind: 'not_applied', evidenceRef: 'Verified no side effect' },
+      randomUUID() as CommandId,
+    );
+    const call = await f.store.toolReader.read(callId);
+    expect(call).toMatchObject({
+      status: 'settled',
+      result: { effect: 'none', outcome: { status: 'cancelled', error: { code: 'CANCELLED' } } },
+    });
+    expect(call.retryGranted).toBeUndefined();
+    expect(invoke).toHaveBeenCalledOnce();
+  } finally {
+    await f.close();
+  }
+});
+
+it.each([
+  ['business error', 'MCP_TOOL_ERROR', 'quota reached', { limit: 'fixture' }],
+  ['JSON-RPC error', 'MCP_CALL_UNCONFIRMED', 'JSON-RPC -32603', { action: 'inspect' }],
+  ['503', 'MCP_CALL_UNCONFIRMED', 'HTTP 503', undefined],
+  ['read-only 503', 'MCP_CALL_UNCONFIRMED', 'HTTP 503', undefined],
+  ['timeout', 'MCP_CALL_UNCONFIRMED', 'unconfirmed', undefined],
+  ['disconnect', 'MCP_CALL_UNCONFIRMED', 'unconfirmed', undefined],
+] as const)(
+  'settles an MCP %s for the agent without pausing or replaying the call',
+  async (kind, code, detail, data) => {
+    let requests = 0;
+    const server = createServer(async (req, res) => {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      const { id, method } = JSON.parse(body);
+      const respond = (payload: object) =>
+        res.writeHead(200, { 'content-type': 'application/json' }).end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            ...payload,
+          }),
+        );
+      if (method === 'server/discover') {
+        respond({ result: { supportedVersions: ['2026-07-28'], capabilities: { tools: {} } } });
+        return;
+      }
+      if (method === 'tools/list') {
+        respond({ result: { tools: [{ name: 'write', inputSchema: { type: 'object' } }] } });
+        return;
+      }
+      requests++;
+      if (kind === 'business error')
+        respond({
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: 'quota reached' }],
+            structuredContent: data,
+          },
+        });
+      else if (kind === 'JSON-RPC error')
+        respond({ error: { code: -32603, message: 'Internal error', data } });
+      else if (kind === '503' || kind === 'read-only 503') res.writeHead(503).end();
+      else if (kind === 'disconnect') res.destroy();
+    });
+    const { port } = await listenLoopbackFixture(server);
+    try {
+      const mcp = await openMcpServer(
+        'probe',
+        {
+          transport: 'http',
+          url: `http://127.0.0.1:${port}/mcp`,
+          timeoutMs: 500,
+          ...(kind === 'read-only 503' ? { readOnlyTools: ['write'] } : {}),
+        },
+        process.cwd(),
+      );
+      try {
+        const f = await toolHarness({
+          bindings: mcp.bindings,
+          calls: [{ name: 'mcp_probe_write', args: '{}' }],
+          config: { ...config, retry: resolveRetryPolicy() },
+          logger: quiet,
+        });
+        try {
+          const callId = f.toolCalls[0]!.id;
+          expect(await f.executor.executeBatch(f.input)).toEqual({ status: 'settled', callIds: [callId] });
+          expect(requests).toBe(1);
+          const settled = await f.store.toolReader.read(callId);
+          expect(settled).toMatchObject({
+            status: 'settled',
+            definition: { effects: kind === 'read-only 503' ? 'read' : 'non_idempotent_write' },
+            attempts: [{ number: 1 }],
+            unknownEvidence: { observation: { effect: 'unknown' } },
+            result: {
+              effect: 'unknown',
+              outcome: {
+                status: 'error',
+                error: { code, message: expect.stringContaining(detail), retryable: false },
+                ...(data === undefined ? {} : { data }),
+              },
+            },
+          });
+          expect((await f.store.stateReader.run(f.task.runId)).unresolvedCallIds).toEqual([]);
+          const events = await f.store.readForRuns([f.task.runId], []);
+          const unknown = events.find((event) => event.type === 'tool.call.outcome_unknown')!;
+          expect(events.find((event) => event.type === 'tool.call.settled')).toMatchObject({
+            metadata: { causationId: unknown.id },
+            payload: { message: { result: { unknownDisposition: 'agent_first' } } },
+          });
+          expect(events.some(({ type }) => type === 'turn.paused' || type === 'run.paused')).toBe(false);
+          const before = hash((await f.store.snapshot()).state);
+          await f.reopen();
+          await f.store.rebuild();
+          expect(hash((await f.store.snapshot()).state)).toBe(before);
+          expect(await f.store.toolReader.read(callId)).toEqual(settled);
+          expect(requests).toBe(1);
+        } finally {
+          await f.close();
+        }
+      } finally {
+        await mcp.close();
+      }
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  },
+);
 
 it.each(['approval', 'tool_outcome_unknown'] as const)(
   'runs the parallel read beside a call blocked by %s',
@@ -1195,54 +1353,65 @@ describe('Tool execution and approvals', () => {
     }
   });
 
-  it('retries a proven not-applied unknown with the same execution key and a new attempt', async () => {
-    const f = await toolHarness();
-    try {
-      const call = await f.store.toolReader.read(f.toolCalls[0]!.id);
-      const stepId = randomUUID() as StepId;
-      const attemptId = randomUUID() as AttemptId;
-      await f.journal.append(
-        'start-before-crash',
-        [
-          f.journal.event('step.started', f.route, {
-            step: { id: stepId, turnId: f.task.turnId, ordinal: 0, kind: 'tool', status: 'running' },
-          }),
-          f.journal.event('tool.call.started', f.route, {
-            attempt: {
-              id: attemptId,
-              toolCallId: call.call.id,
-              stepId,
-              number: 1,
-              executionKey: call.executionKey,
-              executorInstanceId: 'crashed',
-              hostEpoch: f.store.epoch,
-              startedAt: f.clock.now(),
-            },
-          }),
-        ],
-        f.task.turnId,
-      );
-      await f.reopen();
-      await f.executor.recover(f.input);
-      expect((await f.store.toolReader.read(call.call.id)).status).toBe('outcome_unknown');
-      await f.executor.reconcile(
-        call.call.id,
-        { kind: 'not_applied', evidenceRef: 'No ledger entry exists' },
-        randomUUID() as CommandId,
-      );
-      await f.resume();
-      await f.executor.recover(f.input);
-      const result = await f.store.toolReader.read(call.call.id);
-      expect(result.attempts.map((attempt) => attempt.number)).toEqual([1, 2]);
-      expect(new Set(result.attempts.map((attempt) => attempt.executionKey)).size).toBe(1);
-      expect(result.status).toBe('settled');
-      expect(
-        (await readFile(path.join(f.root, 'counter/effects.jsonl'), 'utf8')).trim().split('\n'),
-      ).toHaveLength(1);
-    } finally {
-      await f.close();
-    }
-  });
+  it.each([1, 3])(
+    'retries a proven not-applied unknown with the same execution key at cap %d',
+    async (limit) => {
+      const f = await toolHarness({
+        config: { ...config, retry: { ...config.retry, toolMaxAttemptsPerCall: limit } },
+      });
+      try {
+        const call = await f.store.toolReader.read(f.toolCalls[0]!.id);
+        const stepId = randomUUID() as StepId;
+        const attemptId = randomUUID() as AttemptId;
+        await f.journal.append(
+          'start-before-crash',
+          [
+            f.journal.event('step.started', f.route, {
+              step: { id: stepId, turnId: f.task.turnId, ordinal: 0, kind: 'tool', status: 'running' },
+            }),
+            f.journal.event('tool.call.started', f.route, {
+              attempt: {
+                id: attemptId,
+                toolCallId: call.call.id,
+                stepId,
+                number: 1,
+                executionKey: call.executionKey,
+                executorInstanceId: 'crashed',
+                hostEpoch: f.store.epoch,
+                startedAt: f.clock.now(),
+              },
+            }),
+          ],
+          f.task.turnId,
+        );
+        await f.reopen();
+        await f.executor.recover(f.input);
+        expect((await f.store.toolReader.read(call.call.id)).status).toBe('outcome_unknown');
+        await f.executor.reconcile(
+          call.call.id,
+          { kind: 'not_applied', evidenceRef: 'No ledger entry exists' },
+          randomUUID() as CommandId,
+        );
+        expect((await f.store.toolReader.read(call.call.id)).retryGranted).toBe(
+          limit === 1 ? true : undefined,
+        );
+        await f.resume();
+        await f.executor.recover(f.input);
+        const result = await f.store.toolReader.read(call.call.id);
+        expect(result.attempts.map((attempt) => attempt.number)).toEqual([1, 2]);
+        expect(new Set(result.attempts.map((attempt) => attempt.executionKey)).size).toBe(1);
+        expect(result.status).toBe('settled');
+        expect(
+          (await readFile(path.join(f.root, 'counter/effects.jsonl'), 'utf8')).trim().split('\n'),
+        ).toHaveLength(1);
+        const before = hash((await f.store.snapshot()).state);
+        await f.store.rebuild();
+        expect(hash((await f.store.snapshot()).state)).toBe(before);
+      } finally {
+        await f.close();
+      }
+    },
+  );
 });
 
 describe('Artifact results', () => {

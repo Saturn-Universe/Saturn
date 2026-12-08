@@ -398,6 +398,7 @@ function findCause(event: EventIntent, current: CausalFact, lookup: CausalBatch)
     case 'tool.call.denied':
       return sameCall(['tool.approval.resolved']) ?? sameCall(['tool.call.requested']);
     case 'tool.call.settled':
+      if (event.payload.message.result.unknownDisposition) return sameCall(['tool.call.outcome_unknown']);
       return (
         sameCall([
           'tool.call.completed',

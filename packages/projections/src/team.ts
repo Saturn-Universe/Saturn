@@ -2,6 +2,7 @@ import {
   canonicalJson,
   isAsyncCoordinatorConfig,
   isTeamNotifyMessageId,
+  isWorkerLocalFailure,
   maxRunTeamWorkers,
   resolveEffectiveTeamConcurrency,
   RuntimeError,
@@ -576,7 +577,27 @@ export function finishTeam(team: TeamState): TeamState {
 
 export function isDegradedWorkerTurn(s: ProjectionState, turnId: string | undefined): boolean {
   if (!turnId) return false;
-  if (s.turns[turnId]?.status === 'failed') {
+  const turn = s.turns[turnId];
+  if (!turn) return false;
+  const mainAgentSessionId = s.indexes.mainMembershipByRun[turn.runId];
+  const mainConfig = s.memberships[`${turn.runId}:${mainAgentSessionId}`]?.config;
+  if (mainConfig?.retry.toolOutcomePolicy !== undefined) {
+    const runDeadlineAt = s.runStates[turn.runId]?.deadlineAt;
+    if (turn.status === 'failed') {
+      const { error } = s.terminal[turnId] as RuntimeEvent<'turn.failed'>['payload'];
+      return isWorkerLocalFailure({ status: 'failed', error }, turn.deadlineAt, runDeadlineAt);
+    }
+    if (turn.status === 'interrupted') {
+      const { reason, budget } = s.terminal[turnId] as RuntimeEvent<'turn.interrupted'>['payload'];
+      return isWorkerLocalFailure(
+        { status: 'interrupted', reason, ...(budget ? { budget } : {}) },
+        turn.deadlineAt,
+        runDeadlineAt,
+      );
+    }
+    return false;
+  }
+  if (turn.status === 'failed') {
     const { error } = s.terminal[turnId] as RuntimeEvent<'turn.failed'>['payload'];
     return (
       !error.budget &&

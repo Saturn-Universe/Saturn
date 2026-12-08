@@ -1725,7 +1725,12 @@ it('resumes an exhausted coordinator on the same Run and keeps the completed wor
         content: [{ type: 'text', text: 'COORDINATOR_TRANSPORT_FIXTURE' }],
         config: {
           team: { members: [{ id: 'one', parent: 'main', task: 'WORKER_TRANSPORT_FIXTURE' }] },
-          retry: { modelMaxAttemptsPerCall: 2, transportBaseDelayMs: 1, transportMaxDelayMs: 2 },
+          retry: {
+            toolOutcomePolicy: 'manual_review',
+            modelMaxAttemptsPerCall: 2,
+            transportBaseDelayMs: 1,
+            transportMaxDelayMs: 2,
+          },
         },
       },
     })) as { runId: RunId; turnId: import('@saturn-universe/core').TurnId };

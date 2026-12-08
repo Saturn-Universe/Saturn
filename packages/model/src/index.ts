@@ -641,8 +641,6 @@ function accept(
   );
   const toolCalls = decodeToolCalls(request, outputItems);
   const nativeText = content.map((part) => part.text).join('');
-  if (capture.source !== 'wire_sse' || capabilities.responses.encryptedReasoning === 'required')
-    validateSdkResponse(raw, sdk, toolCalls, nativeText);
   const usage = raw.usage;
   if (sdk.usage.inputTokens !== usage.input_tokens || sdk.usage.outputTokens !== usage.output_tokens)
     throw new GatewayError('invalid_output');
@@ -666,6 +664,12 @@ function accept(
             )
           ? 'content_filter'
           : 'stop';
+  if (finishReason === 'length' || finishReason === 'content_filter') {
+    // A terminal incomplete envelope is authoritative. The SDK may omit its partial output.
+    if (sdk.response.id !== raw.id) throw new GatewayError('continuation_mismatch');
+  } else if (capture.source !== 'wire_sse' || capabilities.responses.encryptedReasoning === 'required') {
+    validateSdkResponse(raw, sdk, toolCalls, nativeText);
+  }
   const messageItems = outputItems.filter((item) => item.kind === 'message');
   const hasCommentary = messageItems.some((item) => item.value.phase === 'commentary');
   const hasFinalAnswer = messageItems.some((item) => item.value.phase === 'final_answer');

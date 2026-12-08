@@ -12,7 +12,7 @@ import {
 import { ContinuationBudgetError } from './history.js';
 import { extensionProviders } from './extensions.js';
 import { buildCoreSystemPrompt } from './prompts.js';
-import { formatModelToolOutcome, modelToolOutcome } from './tool-output.js';
+import { formatModelToolOutcome, modelToolOutcome, modelToolOutcomeWithEvidence } from './tool-output.js';
 import type {
   Hash,
   ContextProvider,
@@ -599,7 +599,7 @@ export function createContextComposer(
           : undefined;
       const format = await toolFormatter(input);
       if (format) return (result) => formatModelToolOutcome(result, format, preview);
-      return (result) => (preview ? modelToolOutcome(result, preview) : result.outcome);
+      return (result) => (preview ? modelToolOutcome(result, preview) : modelToolOutcomeWithEvidence(result));
     },
     assembleSideContext(input, snapshot, previous) {
       const { surface } = snapshot;

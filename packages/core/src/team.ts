@@ -1,4 +1,6 @@
 import type {
+  AgentResult,
+  BudgetUsage,
   PlannerConfig,
   RunConfig,
   TeamConfig,
@@ -37,6 +39,28 @@ export function teamChildReport(inbox: TeamState['inbox'], childId: string, pare
   return inbox.find(
     ({ from, to, messageId }) => from === childId && to === parentId && !isTeamNotifyMessageId(messageId),
   );
+}
+
+export function isWorkerLocalFailure(
+  result:
+    | Pick<Extract<AgentResult, { status: 'failed' }>, 'status' | 'error'>
+    | Pick<Extract<AgentResult, { status: 'interrupted' }>, 'status' | 'reason' | 'budget'>,
+  workerDeadlineAt: string | undefined,
+  runDeadlineAt: string | undefined,
+): boolean {
+  const isLocalBudget = (budget: BudgetUsage) =>
+    budget.scope === 'worker' || budget.resource === 'modelOutput' || budget.resource === 'context';
+  if (result.status === 'failed')
+    return (
+      result.error.code !== 'RUN_BUDGET_EXCEEDED' &&
+      (!result.error.budget || isLocalBudget(result.error.budget))
+    );
+  if (result.reason === 'timeout')
+    return (
+      !runDeadlineAt ||
+      (workerDeadlineAt !== undefined && Date.parse(workerDeadlineAt) < Date.parse(runDeadlineAt))
+    );
+  return result.reason === 'limit' && (!result.budget || isLocalBudget(result.budget));
 }
 
 export function teamReportContext(reports: readonly TeamInboxMessage[]): string {

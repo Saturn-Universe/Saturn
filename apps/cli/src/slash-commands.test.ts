@@ -96,6 +96,35 @@ it.each([undefined, 'run-reconcile'])(
   },
 );
 
+it.each([
+  ['/reconcile', 'run-followed'],
+  ['/reconcile run-explicit', 'run-explicit'],
+] as const)('uses the intended Run for %s while following', async (command, runId) => {
+  const state = { ...createState(), lastRunId: 'run-saved' };
+  const { hooks } = createHooks();
+  hooks.getFollowedRunId = () => 'run-followed';
+  hooks.promptChoice = vi.fn().mockResolvedValue('retry');
+  vi.mocked(client.request)
+    .mockResolvedValueOnce({
+      requestId: 'query',
+      ok: true,
+      result: {
+        runId,
+        tools: [{ call: { id: 'call-1', toolName: 'write_file' }, status: 'outcome_unknown' }],
+      },
+    })
+    .mockResolvedValueOnce({
+      requestId: 'decision',
+      ok: true,
+      result: { toolCallId: 'call-1', cursor: '42' },
+    });
+
+  await expect(handleSlashCommand(command, state, hooks)).resolves.toBe('continue');
+  expect(vi.mocked(client.request).mock.calls[0]?.[1]).toEqual({ type: 'run.query', runId });
+  expect(hooks.followRun).not.toHaveBeenCalled();
+  expect(state.lastRunId).toBe('run-saved');
+});
+
 it.each(['later', 'abandon', 'applied', 'retry'] as const)(
   'routes /resume at an unknown tool outcome to guided reconciliation (%s)',
   async (choice) => {

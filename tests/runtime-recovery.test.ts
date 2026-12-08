@@ -11,9 +11,16 @@ import {
 import type { CommandId, SessionId, ToolBinding, ModelRequest, StepId } from '@saturn-universe/core';
 import { createRunLoop, createAgentLoop, recoverRuntime } from '@saturn-universe/runtime';
 import { createCounterTool, createToolExecutor, Registry } from '@saturn-universe/tools';
+import { resolveRetryPolicy } from '../apps/runtime-host/src/runtime-tuning.js';
 import { runtimeHarness } from './fixtures/runtime-fixtures.js';
 import { toolHarness } from './fixtures/tool-fixtures.js';
-import { callItem, nativeResponse, textItem, reasoningItem } from './fixtures/responses-fixtures.js';
+import {
+  callItem,
+  nativeResponse,
+  textItem,
+  reasoningItem,
+  sseResponse,
+} from './fixtures/responses-fixtures.js';
 import { config, hash } from './fixtures/event-fixtures.js';
 
 it('reports delivery failure instead of completing a run with missing sandbox outputs', async () => {
@@ -726,34 +733,47 @@ for (const code of ['RUN_BUDGET_EXCEEDED', 'CONTEXT_BUDGET_EXCEEDED'])
     }
   });
 
-it('settles a tool from a length-limited response without invoking it', async () => {
-  const f = await runtimeHarness({
-    model: () => ({
-      response: nativeResponse([callItem('counter', '{"delta":1}')], {
-        status: 'incomplete',
-        incomplete_details: { reason: 'max_output_tokens' },
-      }),
-    }),
-  });
-  try {
-    await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
-    const run = await f.store.runDetails(f.task.runId);
-    expect(run).toMatchObject({ status: 'failed', toolCallsStarted: 0, error: { code: 'LIMIT' } });
-    const timeline = await f.store.readRunTimeline(
-      f.task.runId,
-      eventPositionCodec.parse('0'),
-      await f.store.head(),
-      32,
-    );
-    expect(timeline.at(-1)?.type).toBe('run.failed');
-    expect(run.tools).toMatchObject([
-      { status: 'settled', attempts: [], result: { outcome: { status: 'error', error: { code: 'LIMIT' } } } },
-    ]);
-    await expect(stat(path.join(f.root, 'counter/effects.jsonl'))).rejects.toMatchObject({ code: 'ENOENT' });
-  } finally {
-    await f.close();
-  }
-});
+it.each([false, true])(
+  'continues a truncated response with complete calls (streaming: %s)',
+  async (stream) => {
+    const f = await runtimeHarness({
+      config: { ...config, streamText: stream },
+      model: (_body, index) => {
+        const response =
+          index === 0
+            ? nativeResponse(
+                [
+                  { ...callItem('counter', '{"delta":90}', 'partial'), status: 'in_progress' },
+                  callItem('counter', '{"delta":1}', 'complete'),
+                ],
+                { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } },
+              )
+            : nativeResponse([textItem('Recovered')]);
+        return stream ? { sse: true, text: sseResponse(response) } : { response };
+      },
+    });
+    try {
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      const run = await f.store.runDetails(f.task.runId);
+      expect(run).toMatchObject({ status: 'completed', toolCallsStarted: 1 });
+      expect(run.tools).toMatchObject([
+        {
+          status: 'settled',
+          call: { providerCallId: 'complete' },
+          result: { outcome: { status: 'success' } },
+        },
+      ]);
+      expect(f.fixture.requests).toHaveLength(2);
+      const replay = JSON.stringify(f.fixture.requests[1]?.body);
+      expect(replay).not.toContain('partial');
+      expect(replay.match(/function_call_output/g)).toHaveLength(1);
+      const effects = await readFile(path.join(f.root, 'counter/effects.jsonl'), 'utf8');
+      expect(effects.trim().split('\n')).toHaveLength(1);
+    } finally {
+      await f.close();
+    }
+  },
+);
 
 it('finishes recovery initialization before a recovered tool settles and aborts that tool on Run cancellation', async () => {
   const f = await runtimeHarness({
@@ -1481,7 +1501,7 @@ describe('Durable model and tool execution', () => {
     }
   });
 
-  it('continues commentary-only output and explicitly terminates length/content_filter responses', async () => {
+  it('continues commentary-only output and bounds recovery of output-limited or filtered responses', async () => {
     const f = await runtimeHarness({
       model: (_body, index) => ({
         response: nativeResponse([
@@ -1504,6 +1524,7 @@ describe('Durable model and tool execution', () => {
       });
       try {
         await t.runtime.loop.drive(t.task.runId, new AbortController().signal);
+        expect(t.fixture.requests).toHaveLength(reason === 'content_filter' ? 2 : 3);
         expect((await t.store.stateReader.run(t.task.runId)).status).toBe('failed');
         expect((await t.store.stateReader.turn(t.task.turnId)).status).toBe(
           reason === 'content_filter' ? 'failed' : 'interrupted',
@@ -1511,6 +1532,102 @@ describe('Durable model and tool execution', () => {
       } finally {
         await t.close();
       }
+    }
+  });
+
+  it('recovers from one filtered response without replaying its content or invoking its calls', async () => {
+    const f = await runtimeHarness({
+      model: (_body, index) => ({
+        response:
+          index === 0
+            ? nativeResponse([textItem('filtered fragment'), callItem('counter', '{"delta":70}')], {
+                status: 'incomplete',
+                incomplete_details: { reason: 'content_filter' },
+              })
+            : nativeResponse([textItem('Finished an alternative step')]),
+      }),
+    });
+    try {
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      expect(await f.store.runDetails(f.task.runId)).toMatchObject({
+        status: 'completed',
+        toolCallsStarted: 0,
+      });
+      expect(f.fixture.requests).toHaveLength(2);
+      const replay = JSON.stringify(f.fixture.requests[1]?.body);
+      expect(replay).toContain('previous response is unavailable');
+      expect(replay).not.toContain('filtered fragment');
+    } finally {
+      await f.close();
+    }
+  });
+
+  it.each([30_000, 60_000])('continues after a %i ms provider outage', async (outageMs) => {
+    const nowMs = Date.parse('2026-11-10T06:00:00Z');
+    let elapsedMs = 0;
+    const f = await runtimeHarness({
+      config: { ...config, retry: resolveRetryPolicy() },
+      clock: {
+        now: () => new Date(nowMs + elapsedMs).toISOString(),
+        async delay(delayMs, signal) {
+          signal.throwIfAborted();
+          elapsedMs += delayMs;
+        },
+      },
+      model: (_body, index) =>
+        elapsedMs < outageMs
+          ? {
+              status: index % 2 === 0 ? 429 : 503,
+              response: { error: { code: 'temporarily_unavailable' } },
+              ...(outageMs === 60_000 ? { headers: { 'retry-after': '0' } } : {}),
+            }
+          : { response: nativeResponse([textItem('Recovered')]) },
+    });
+    try {
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      expect((await f.store.stateReader.run(f.task.runId)).status).toBe('completed');
+      expect(elapsedMs).toBeGreaterThanOrEqual(outageMs);
+      expect(f.fixture.requests.length).toBeLessThanOrEqual(resolveRetryPolicy().modelMaxAttemptsPerCall);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it.each([
+    { wallTimeMs: 60_000, expectedAttempts: 2, expectedStatus: 'completed', expectedElapsedMs: 25_000 },
+    { wallTimeMs: 20_000, expectedAttempts: 1, expectedStatus: 'failed', expectedElapsedMs: 0 },
+  ])('honors Retry-After within a $wallTimeMs ms Run deadline', async (data) => {
+    const nowMs = Date.parse('2026-11-10T06:00:00Z');
+    let elapsedMs = 0;
+    const f = await runtimeHarness({
+      config: {
+        ...config,
+        limits: { ...config.limits, wallTimeMs: data.wallTimeMs },
+        retry: resolveRetryPolicy(),
+      },
+      clock: {
+        now: () => new Date(nowMs + elapsedMs).toISOString(),
+        async delay(delayMs, signal) {
+          signal.throwIfAborted();
+          elapsedMs += delayMs;
+        },
+      },
+      model: (_body, index) =>
+        index === 0
+          ? {
+              status: 429,
+              headers: { 'retry-after': '25' },
+              response: { error: { code: 'rate_limit_exceeded' } },
+            }
+          : { response: nativeResponse([textItem('Recovered')]) },
+    });
+    try {
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      expect((await f.store.stateReader.run(f.task.runId)).status).toBe(data.expectedStatus);
+      expect(elapsedMs).toBe(data.expectedElapsedMs);
+      expect(f.fixture.requests).toHaveLength(data.expectedAttempts);
+    } finally {
+      await f.close();
     }
   });
 

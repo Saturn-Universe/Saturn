@@ -1070,6 +1070,11 @@ async function assembleRuntime(
       },
     },
     tools: store.toolReader,
+    async settleWorkerUnknown(runId, turnId) {
+      const turn = await store.stateReader.turn(turnId);
+      const { executor } = await workerRuntime(runId, turn.agentSessionId);
+      return executor.settleUnknown(runId, turnId);
+    },
     surface: store.surfaceReader,
     freezeWorkerConfig: freezeWorker,
     verifyPluginVersions: verifyRunVersions,

@@ -537,6 +537,7 @@ export interface FrozenSkill {
 export interface RetryPolicy {
   readonly modelMaxAttemptsPerCall: number;
   readonly toolMaxAttemptsPerCall: number;
+  readonly toolOutcomePolicy?: 'agent_first' | 'manual_review';
   readonly baseDelayMs: number;
   readonly maxDelayMs: number;
   readonly transportBaseDelayMs?: number;
@@ -688,6 +689,7 @@ export interface ToolResult {
   readonly outcome: ToolOutcome;
   readonly effect: 'none' | 'applied' | 'unknown';
   readonly evidenceRef?: string;
+  readonly unknownDisposition?: ToolUnknownDisposition;
 }
 export interface ToolMessage extends MessageBase {
   readonly role: 'tool';
@@ -999,6 +1001,7 @@ export interface EventDataMap {
     readonly toolCallId: ToolCallId;
     readonly attemptId: AttemptId;
     readonly decision: ReconciliationDecision;
+    readonly retryGranted?: true;
   };
   'tool.call.settled': { readonly message: ToolMessage };
   'surface.compacted': { readonly compaction: SurfaceCompaction };
@@ -1736,6 +1739,7 @@ export interface ToolOutcomeUnknown {
   readonly reason: string;
   readonly observation?: ToolObservation;
 }
+export type ToolUnknownDisposition = 'agent_first' | 'worker_stopped';
 export interface ToolSnapshot {
   readonly version: string;
   readonly definitions: readonly ToolDefinition[];
@@ -1784,6 +1788,7 @@ export type ToolBatchResult =
 export interface ToolExecutor {
   executeBatch(input: ToolBatchInput, stopReason?: 'timeout' | 'limit'): Promise<ToolBatchResult>;
   recover(input: ToolBatchInput): Promise<ToolBatchResult>;
+  settleUnknown?(runId: RunId, turnId: TurnId): Promise<readonly ToolExecution[]>;
 }
 
 export type AgentExecutionRole = 'main' | 'worker' | 'planner' | 'search';
@@ -1918,6 +1923,7 @@ export interface ToolExecution {
   readonly attempts: readonly ToolAttempt[];
   readonly result?: ToolResult;
   readonly unknownEvidence?: ToolOutcomeUnknown;
+  readonly retryGranted?: true;
   readonly retryAt?: ISODateTime;
   readonly lastFailure?: { readonly error: ToolError; readonly effect: 'none' | 'applied' };
   readonly approval?: ToolApprovalState;

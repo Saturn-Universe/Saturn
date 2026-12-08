@@ -7,6 +7,26 @@ function successOutcome(text: string): ToolOutcome {
 }
 
 describe('tool-output', () => {
+  it('includes evidence in new unknown tool results and preserves legacy model history', () => {
+    const result: ToolResult = {
+      toolCallId: 'write-call' as ToolCallId,
+      effect: 'unknown',
+      evidenceRef: 'receipt',
+      outcome: {
+        status: 'error',
+        error: { code: 'WRITE_UNCONFIRMED', message: 'Verify the write', retryable: false },
+        data: { output: 'x'.repeat(20_000) },
+      },
+    };
+    expect(modelToolOutcome(result)).not.toHaveProperty('effect');
+    expect(modelToolOutcome(result)).not.toHaveProperty('evidence_ref');
+    expect(modelToolOutcome({ ...result, unknownDisposition: 'agent_first' })).toMatchObject({
+      effect: 'unknown',
+      evidence_ref: 'receipt',
+      error: { code: 'WRITE_UNCONFIRMED' },
+    });
+  });
+
   it('preserves managed process handles and output cursors when truncating a large result', () => {
     const projected = modelToolOutcome({
       toolCallId: 'managed-output' as ToolCallId,

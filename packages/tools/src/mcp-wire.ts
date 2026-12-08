@@ -31,6 +31,7 @@ export class McpError extends Error {
     readonly authScheme?: string,
     readonly errorCode?: string,
     readonly rpcErrorData?: JsonValue,
+    readonly rpcErrorMessage?: string,
   ) {
     super(message);
     this.kind =
@@ -71,6 +72,7 @@ export function responseResult(message: RpcMessage, id: number, status?: number)
       undefined,
       undefined,
       message.error.data,
+      typeof message.error.message === 'string' ? message.error.message : undefined,
     );
   if (!object(message.result)) throw new McpError('Invalid MCP result', undefined, status);
   return message.result;

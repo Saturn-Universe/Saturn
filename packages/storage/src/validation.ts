@@ -112,7 +112,8 @@ function validatePayloadNumbers(
     }
     if (config.workerLimits?.maxTotalTokens !== undefined) count(config.workerLimits.maxTotalTokens);
     if (config.workerLimits?.maxTurns !== undefined) count(config.workerLimits.maxTurns);
-    Object.values(config.retry).forEach((value) => count(value, true));
+    const { toolOutcomePolicy: _toolOutcomePolicy, ...retryCounts } = config.retry;
+    Object.values(retryCounts).forEach((value) => count(value, true));
     if (config.team !== undefined) validateTeamConfig(config.team);
     if (config.teamMaxDepth !== undefined) count(config.teamMaxDepth, true);
     if (config.agentDepth !== undefined) count(config.agentDepth, false);
