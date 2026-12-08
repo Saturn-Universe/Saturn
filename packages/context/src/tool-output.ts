@@ -146,8 +146,16 @@ export function toolResultTextPage(
   };
 }
 
+export function modelToolOutcomeWithEvidence(result: ToolResult) {
+  const { effect, evidenceRef, outcome, unknownDisposition } = result;
+  return unknownDisposition
+    ? { ...outcome, effect, ...(evidenceRef === undefined ? {} : { evidence_ref: evidenceRef }) }
+    : outcome;
+}
+
 export function modelToolOutcome(result: ToolResult, options?: ModelToolOutcomeOptions): ToolOutcome {
-  const { outcome, toolCallId } = result;
+  const { toolCallId } = result;
+  const outcome = modelToolOutcomeWithEvidence(result);
   const inlineLimit = resolveInlineLimit(options);
   if (Buffer.byteLength(canonicalJson(outcome)) <= inlineLimit) return outcome;
   const rawText = extractOutcomeText(outcome);
@@ -189,7 +197,7 @@ export async function formatModelToolOutcome(
   format: NonNullable<RuntimeHooks['formatToolResult']>,
   preview?: ModelToolOutcomeOptions,
 ): Promise<ToolOutcome> {
-  const outcome = preview ? modelToolOutcome(result, preview) : result.outcome;
+  const outcome = preview ? modelToolOutcome(result, preview) : modelToolOutcomeWithEvidence(result);
   const text = outcome.status === 'success' ? extractOutcomeText(outcome) : outcome.error.message;
   const replacement = await format(structuredClone(result), text);
   if (replacement === undefined) return outcome;

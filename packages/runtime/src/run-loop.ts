@@ -30,6 +30,7 @@ import type {
   RunCompletionDecisionKind,
   RunCompletionPolicy,
   ToolExecutionReader,
+  ToolExecutor,
   EventIntent,
   EventDataMap,
   SurfaceReader,
@@ -90,6 +91,7 @@ export function createRunLoop(
         >
       >;
     tools: ToolExecutionReader;
+    settleWorkerUnknown?: ToolExecutor['settleUnknown'];
     surface?: SurfaceReader;
     freezeWorkerConfig?: (
       runId: RunId,

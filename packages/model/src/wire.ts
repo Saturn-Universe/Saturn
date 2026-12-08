@@ -216,6 +216,7 @@ export function createWireBridge(
     const sdkOutput = normalizeSdkOutput(capture.response.output);
     const sdkNeedsRewrite =
       request.binding.codecVersion !== 1 ||
+      capture.response.status === 'incomplete' ||
       capabilities.responses.encryptedReasoning !== 'required' ||
       sdkOutput.some((item, index) => item !== capture.response!.output[index]);
     return new Response(
@@ -344,6 +345,7 @@ function decodeResponse(
   value: unknown,
   binding: ProviderBinding,
   encryptedReasoning: ModelCapabilities['responses']['encryptedReasoning'],
+  streamedItems?: ReadonlyMap<number, ProtocolJsonObject>,
 ): NativeResponse {
   const decoded = responseSchema.safeParse(value);
   if (!decoded.success) throw new GatewayError('invalid_output');
@@ -355,8 +357,19 @@ function decodeResponse(
   )
     throw new GatewayError('invalid_output');
   const strict = encryptedReasoning === 'required';
-  const retained = raw.output
+  const providerOutput =
+    raw.status === 'incomplete' && raw.incomplete_details?.reason === 'content_filter' ? [] : raw.output;
+  const retained = providerOutput
     .map((value, index) => ({ value, index }))
+    .filter(
+      ({ value, index }) =>
+        raw.status !== 'incomplete' ||
+        value.type !== 'function_call' ||
+        (value.status === 'completed' &&
+          typeof value.arguments === 'string' &&
+          validJson(value.arguments) &&
+          (!streamedItems || canonicalJson(streamedItems.get(index)) === canonicalJson(value))),
+    )
     .filter(
       ({ value }) =>
         strict ||
@@ -366,7 +379,12 @@ function decodeResponse(
     !strict && raw.output.some((value) => value.type === 'reasoning' && !hasEncryptedReasoning(value));
   const removedPaths: string[] = [];
   const codec = responsesCodecs.get(binding.codecId, binding.codecVersion);
-  const strictOutputItems = strict ? codec.decodeOutput(raw.output, binding) : undefined;
+  const strictOutputItems = strict
+    ? codec.decodeOutput(
+        retained.map(({ value }) => value),
+        binding,
+      )
+    : undefined;
   const output = retained.map(({ value, index }) => {
     if (strict && binding.codecVersion === 1) return value;
     const normalized = normalizeReasoning(value, strict);
@@ -387,7 +405,7 @@ function decodeResponse(
     throw new GatewayError('native_capture_incomplete');
   const reasoningSummary =
     omittedReasoning || removedPaths.length > 0
-      ? raw.output
+      ? providerOutput
           .flatMap((value) => (value.type === 'reasoning' ? reasoningSummaryParts(value, !strict) : []))
           .join('\n')
           .slice(0, maxModelReasoningSummaryLength)
@@ -401,6 +419,15 @@ function decodeResponse(
       ? { normalization: { version: 2 as const, removedPaths, reason: 'private_reasoning_excluded' } }
       : {}),
   };
+}
+
+function validJson(value: string): boolean {
+  try {
+    JSON.parse(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 const eventSchema = z.object({
@@ -536,11 +563,27 @@ function captureSse(
         hasTools: request.tools.length > 0,
       });
     if (event.type === 'response.completed' || event.type === 'response.incomplete') {
-      const response = decodeResponse(event.response, binding, capabilities.responses.encryptedReasoning);
+      const response = decodeResponse(
+        event.response,
+        binding,
+        capabilities.responses.encryptedReasoning,
+        strict ? done : undefined,
+      );
       const output = [...done.entries()].sort(([a], [b]) => a - b);
+      const missingRetainedItem =
+        strict &&
+        response.status === 'incomplete' &&
+        response.output.some(
+          (item) =>
+            item.status !== 'in_progress' &&
+            item.status !== 'incomplete' &&
+            !output.some(([, value]) => value.id === item.id && canonicalJson(value) === canonicalJson(item)),
+        );
       if (
         response.status !== (event.type === 'response.completed' ? 'completed' : 'incomplete') ||
+        missingRetainedItem ||
         (strict &&
+          response.status === 'completed' &&
           (added.size !== done.size ||
             output.some(([index], i) => index !== i) ||
             canonicalJson(response.output) !== canonicalJson(output.map(([, value]) => value))))

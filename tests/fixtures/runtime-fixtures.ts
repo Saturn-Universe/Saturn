@@ -28,6 +28,7 @@ import type {
   RuntimeClock,
   ModelGateway,
   RuntimeHooks,
+  ToolBinding,
   TokenCounter,
 } from '@saturn-universe/core';
 import { modelFixture } from './responses-fixtures.js';
@@ -42,6 +43,7 @@ export async function runtimeHarness(
     gateway?: (gateway: ModelGateway) => ModelGateway;
     hooks?: RuntimeHooks;
     tokenCounter?: TokenCounter;
+    bindings?: readonly ToolBinding[];
   } = {},
 ) {
   const root = await mkdtemp(path.resolve('.tmp/m2-runtime-'));
@@ -61,6 +63,12 @@ export async function runtimeHarness(
   const registry = new Registry();
   const counter = createCounterTool(path.join(root, 'counter'));
   registry.register(counter.definition, counter.handler);
+  for (const { definition, handler } of options.bindings ?? []) registry.register(definition, handler);
+  const runConfig = options.config ?? {
+    ...config,
+    retry: { ...config.retry, baseDelayMs: 1, maxDelayMs: 2 },
+  };
+  const contextTools = await registry.specs(runConfig);
   const environment: ExecutionEnvironmentReader = {
     async load(runId, agentSessionId) {
       const result = await store.environmentReader.load(runId, agentSessionId);
@@ -94,15 +102,7 @@ export async function runtimeHarness(
           },
         },
       }),
-      providers: createBuiltinProviders([
-        {
-          canonicalName: 'counter',
-          wireName: 'counter',
-          version: '1',
-          description: counter.definition.description,
-          inputSchema: counter.definition.inputSchema,
-        },
-      ]),
+      providers: createBuiltinProviders(contextTools),
       desiredOutputTokens: 100,
     });
     const executor = createToolExecutor({
@@ -147,6 +147,7 @@ export async function runtimeHarness(
       environment,
       agent,
       tools: store.toolReader,
+      settleWorkerUnknown: executor.settleUnknown,
       surface: store.surfaceReader,
     });
     return { deps, handler, journal, composer, executor, agent, loop };
@@ -161,10 +162,6 @@ export async function runtimeHarness(
     workspaceId: w.workspaceId,
     title: 'runtime',
   })) as { sessionId: SessionId };
-  const runConfig = options.config ?? {
-    ...config,
-    retry: { ...config.retry, baseDelayMs: 1, maxDelayMs: 2 },
-  };
   const submit = () =>
     runtime.loop.submit({
       commandId: randomUUID() as CommandId,

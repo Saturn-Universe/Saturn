@@ -1606,6 +1606,18 @@ function reduceToolEvent(
       if (e.type === 'tool.call.reconciled') {
         attempt.reconciliation = e.payload.decision;
         if (e.payload.decision.kind === 'completed') attempt.result = e.payload.decision.result;
+        if (e.payload.retryGranted) {
+          const { retry } = required(s.memberships, `${call.runId}:${call.agentSessionId}`).config;
+          if (
+            e.payload.decision.kind !== 'not_applied' ||
+            call.retryGranted ||
+            call.attempts.length !== retry.toolMaxAttemptsPerCall ||
+            ['completed', 'failed', 'interrupted'].includes(required(s.turns, call.turnId).status) ||
+            r!.status === 'cancelling' ||
+            isTerminalRunStatus(r!.status)
+          )
+            invalid('invalid manual tool retry grant');
+        }
       }
       const retryAt = 'retryAt' in e.payload ? e.payload.retryAt : undefined;
       if (retryAt) attempt.retryAt = retryAt;
@@ -1618,6 +1630,7 @@ function reduceToolEvent(
         ...(e.type === 'tool.call.failed'
           ? { lastFailure: { error: e.payload.error, effect: e.payload.effect } }
           : {}),
+        ...(e.type === 'tool.call.reconciled' && e.payload.retryGranted ? { retryGranted: true } : {}),
         ...(e.type === 'tool.call.outcome_unknown'
           ? {
               unknownEvidence: {
@@ -1647,14 +1660,37 @@ function reduceToolEvent(
     case 'tool.call.settled': {
       const result = e.payload.message.result;
       const call = required(s.calls, result.toolCallId);
-      if (call.status === 'settled' || call.status === 'running' || call.status === 'outcome_unknown')
+      const disposition = result.unknownDisposition;
+      if (
+        call.status === 'settled' ||
+        call.status === 'running' ||
+        (call.status === 'outcome_unknown' && !disposition)
+      )
         invalid('call cannot settle');
+      if (disposition) {
+        const membership = required(s.memberships, `${call.runId}:${call.agentSessionId}`);
+        if (
+          call.status !== 'outcome_unknown' ||
+          result.effect !== 'unknown' ||
+          result.outcome.status !== 'error' ||
+          result.outcome.error.retryable ||
+          (disposition === 'agent_first' && membership.config.retry.toolOutcomePolicy !== 'agent_first') ||
+          (disposition === 'worker_stopped' &&
+            (membership.role !== 'worker' ||
+              !['failed', 'interrupted'].includes(required(s.turns, call.turnId).status)))
+        )
+          invalid('invalid unknown tool settlement');
+      }
       const observation = call.attempts.length ? s.attempts[call.attempts.at(-1)!.id] : undefined;
       if (observation?.result && canonicalJson(observation.result) !== canonicalJson(result))
         invalid('settlement differs from observed result');
       if (result.outcome.status === 'success' && !observation?.result)
         invalid('success requires an observed result');
-      if (result.effect === 'unknown' && observation?.reconciliation?.kind !== 'abandon_unknown')
+      if (
+        result.effect === 'unknown' &&
+        !disposition &&
+        observation?.reconciliation?.kind !== 'abandon_unknown'
+      )
         invalid('unknown outcome requires explicit risk acceptance');
       if (
         observation?.error &&
@@ -2044,8 +2080,14 @@ function checkLimits(s: ProjectionState, runId: string, r: RunState, e: RuntimeE
   }
   if (e.type === 'model.requested' && e.payload.request.attempt > config.retry.modelMaxAttemptsPerCall)
     invalid('model attempt limit');
-  if (e.type === 'tool.call.started' && e.payload.attempt.number > config.retry.toolMaxAttemptsPerCall)
-    invalid('tool attempt limit');
+  if (e.type === 'tool.call.started') {
+    const call = required(s.calls, e.payload.attempt.toolCallId);
+    const toolLimit = call.retryGranted
+      ? required(s.memberships, `${call.runId}:${call.agentSessionId}`).config.retry.toolMaxAttemptsPerCall +
+        1
+      : config.retry.toolMaxAttemptsPerCall;
+    if (e.payload.attempt.number > toolLimit) invalid('tool attempt limit');
+  }
 }
 function responsesComparisonView(plan: PersistedResponsesHistoryPlan): PersistedResponsesHistoryPlan {
   const { initialSystemPrompt: _initialSystemPrompt, initialBackground: _initialBackground, ...rest } = plan;

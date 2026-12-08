@@ -43,6 +43,13 @@ it('uses Retry-After directly, including zero and a delay above the backoff cap'
   for (const delay of [0, 1000, 15000]) expect(modelRetryDelayMs(retry, 2, delay, () => 1)).toBe(delay);
 });
 
+it('treats Retry-After as a lower bound for transient provider retries in agent-first runs', () => {
+  const autonomousRetry = { ...retry, toolOutcomePolicy: 'agent_first' as const };
+  expect(modelRetryDelayMs(autonomousRetry, 2, 0, () => 0.5, true)).toBe(4000);
+  expect(modelRetryDelayMs(autonomousRetry, 2, 15000, () => 0.5, true)).toBe(15000);
+  expect(modelRetryDelayMs(retry, 2, 0, () => 0.5, true)).toBe(0);
+});
+
 describe('workerSoftCheckpointMs reminder', () => {
   async function runWithClock(
     agentDepth: number,

@@ -56,6 +56,7 @@ import {
   ensureWorkspaceId,
   handleSlashCommand,
   isOperatorResponseCommand,
+  isReconciliationCommand,
   MORE_RESUME_SESSIONS,
 } from './slash-commands.js';
 import type { ReplHooks, ReplState, SubmitRunOptions } from './slash-commands.js';
@@ -963,6 +964,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   let operatorRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   const answeredOperatorRequests = new Set<string>();
   const activeOperatorResponses = new Map<Promise<unknown>, string>();
+  let activeReconciliation: { runId: string; result: Promise<boolean> } | undefined;
+  let reconciliationsResolved = 0;
 
   function scheduleOperatorRefresh() {
     clearTimeout(operatorRefreshTimer);
@@ -1420,6 +1423,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     if (followingRun) throw new Error('当前正在跟随一个任务');
     state.lastRunId = runId;
     followingRun = runId;
+    reconciliationsResolved = 0;
     if (operatorRequestRunId !== runId) updateOperatorRequests(runId, []);
     else scheduleOperatorRefresh();
     if (!viewedMembers.has('main')) viewedMembers.set('main', { member: undefined });
@@ -1432,6 +1436,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     let pendingInputKey = initialInputKey;
     let terminalAt: number | undefined;
     const satellites: OrbitalSatellite[] = [{ id: 'main', role: 'main', status: 'running' }];
+    const pendingReconciliation = new Set<string>();
     const pendingSubspawns = new Set<string>();
     let inboxCount = 0;
     let searchActive = false;
@@ -1475,18 +1480,6 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
           }, 2000)
         : undefined;
     sandboxTimer?.unref();
-    if (initialAfter !== '0' && !runStarts.has(runId)) {
-      void sendHostCommand(state.workdir, { type: 'run.query', runId }, { signal: modelRead.signal })
-        .then((details) => {
-          if (!exiting && !modelRead.signal.aborted && details?.startedAt) {
-            const startedAt = Date.parse(details.startedAt);
-            runStarts.set(runId, startedAt);
-            tui.updateTelemetry({ runStartedAt: startedAt });
-          }
-        })
-        .catch(() => {});
-    }
-
     function clearDraft() {
       if (activeDraft) timelineFor('main').removeEntry(`assistant:${activeDraft.requestId}`);
       activeDraft = undefined;
@@ -1620,6 +1613,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     tui.updateTelemetry({
       activeRun: true,
       pauseReason: undefined,
+      reconciliationPending: false,
       completionGuardReason: undefined,
       thinking: currentThinking,
       runStartedAt: runStarts.get(runId),
@@ -1630,11 +1624,17 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     try {
       if (initialAfter !== '0') {
         // The plan and earlier turns may precede the cursor when the user reattaches.
-        const team = await sendHostCommand(
-          state.workdir,
-          { type: 'team.query', runId },
-          { signal: modelRead.signal, timeoutMs: 1000 },
-        ).catch(() => undefined);
+        const options = { signal: modelRead.signal, timeoutMs: 1000 };
+        const [team, details] = await Promise.all([
+          sendHostCommand(state.workdir, { type: 'team.query', runId }, options).catch(() => undefined),
+          sendHostCommand(state.workdir, { type: 'run.query', runId }, options).catch(() => undefined),
+        ]);
+        for (const tool of details?.tools ?? []) {
+          if (tool.status === 'outcome_unknown') pendingReconciliation.add(tool.call.id);
+        }
+        if (details?.startedAt && !runStarts.has(runId)) {
+          runStarts.set(runId, Date.parse(details.startedAt));
+        }
         if (team?.members?.length) {
           const parentIds = new Set(team.members.map(({ parent }) => parent));
           const tasks = new Map(team.tasks.map(({ memberId, task }) => [memberId, task]));
@@ -1652,8 +1652,12 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
               parentMemberId: member.parent ?? undefined,
             });
           }
-          tui.updateTelemetry({ satellites: [...satellites] });
         }
+        tui.updateTelemetry({
+          satellites: [...satellites],
+          runStartedAt: runStarts.get(runId),
+          reconciliationPending: pendingReconciliation.size > 0,
+        });
       }
       const result = await runObserver.follow({
         runId,
@@ -1662,13 +1666,16 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         approvals: {
           observe: approvals.observe,
           get resolved() {
-            return approvals.resolved + answeredOperatorRequests.size;
+            return approvals.resolved + answeredOperatorRequests.size + reconciliationsResolved;
           },
           async finishPause(id, reason, signal) {
             await approvals.finishPause(id, reason, signal);
             await Promise.all(
               [...activeOperatorResponses].flatMap(([response, run]) => (run === id ? [response] : [])),
             );
+            if (activeReconciliation?.runId === id) {
+              await activeReconciliation.result.catch(() => false);
+            }
           },
         },
         onReconnect(message) {
@@ -1703,6 +1710,17 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
           let reportedError = false;
 
           for (const event of newEvents) {
+            if (event.toolCallId) {
+              if (
+                event.type === 'tool.call.outcome_unknown' &&
+                !pendingReconciliation.has(event.toolCallId)
+              ) {
+                pendingReconciliation.add(event.toolCallId);
+                telemetryDirty = true;
+              } else if (event.type === 'tool.call.reconciled' || event.type === 'tool.call.settled') {
+                telemetryDirty = pendingReconciliation.delete(event.toolCallId) || telemetryDirty;
+              }
+            }
             if (event.type === 'run.failed' && event.error) reportedError = true;
             if (event.type === 'run.failed') resumableCheckpoint = Boolean(event.checkpoint);
             if (event.occurredAt) {
@@ -2083,6 +2101,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
               todos: [...todos],
               thinking: currentThinking,
               completionGuardReason,
+              reconciliationPending: pendingReconciliation.size > 0,
               liveAgents: page.liveAgents,
               usage: retainedContextTelemetry,
             });
@@ -2200,6 +2219,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
           activeRun: false,
           detaching: false,
           pauseReason,
+          reconciliationPending: false,
           completionGuardReason: undefined,
           statusHint: undefined,
           thinking: undefined,
@@ -2411,6 +2431,21 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       tui.updateTelemetry({ pauseReason: undefined });
     },
     promptChoice: (prompt) => tui.promptChoice(prompt),
+    async runReconciliation(runId, reconcile) {
+      if (activeReconciliation) return false;
+      const request = {
+        runId,
+        result: reconcile(() => {
+          if (followingRun === runId) reconciliationsResolved++;
+        }),
+      };
+      activeReconciliation = request;
+      try {
+        return await request.result;
+      } finally {
+        activeReconciliation = undefined;
+      }
+    },
     openProviderWizard: () =>
       tui.openProviderWizard({
         workdir: state.workdir,
@@ -2541,7 +2576,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   tui.onImmediateSubmission((value) => {
     const runId = followingRun;
     const respond = isOperatorResponseCommand(value);
-    if (respond && !runId) return false;
+    if (!runId && (respond || isReconciliationCommand(value))) return false;
     const submitted = handleSlashCommand(value, state, hooks).catch((error) => {
       if (!exiting) tui.appendEntry('error', formatCliError(error));
     });

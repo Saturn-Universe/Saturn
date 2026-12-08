@@ -45,7 +45,12 @@ function hostNodeScript(filename: string): string {
     : `exec '${process.execPath.replaceAll("'", "'\\''")}' '${filename}'`;
 }
 
-async function setup(handler: Handler, defaults: Record<string, number | string> = {}, packed = false) {
+async function setup(
+  handler: Handler,
+  defaults: Record<string, number | string> = {},
+  packed = false,
+  manualToolReview = false,
+) {
   const fixture = await modelFixture(handler);
   const root = await mkdtemp(path.resolve('.tmp/m5-b-workspace-'));
   await mkdir(path.join(root, '.saturn'));
@@ -58,6 +63,9 @@ async function setup(handler: Handler, defaults: Record<string, number | string>
         default_profile: 'fixture',
         workspace_tools: true,
         run_defaults: defaults,
+        ...(manualToolReview
+          ? { modes: { 'default@1': { retry: { tool_outcome_policy: 'manual_review' } } } }
+          : {}),
         profiles: {
           fixture: {
             provider_id: 'fixture',
@@ -519,13 +527,13 @@ it('restores a budget checkpoint after Host restart without starting the settled
   }
 }, 45000);
 
-it('continues a partial writing response after a budget stop and Host restart', async () => {
+it('continues a partial writing response after automatic continuations are exhausted and the Host restarts', async () => {
   const prompt = '撰写会议纪要，保留中文标题并列出待办事项。';
   const draft = '## 会议纪要\n本次会议讨论了发布排期，并确定由李宁核对验收记录。';
   const f = await setup((_body, index) => ({
     response:
-      index === 0
-        ? nativeResponse([textItem(draft)], {
+      index < 3
+        ? nativeResponse([textItem(draft, 'final_answer', `msg_draft_${index}`)], {
             status: 'incomplete',
             incomplete_details: { reason: 'max_output_tokens' },
           })
@@ -539,6 +547,7 @@ it('continues a partial writing response after a budget stop and Host restart', 
       budget: { resource: 'modelOutput' },
       checkpoint: { summary: expect.stringContaining(draft) },
     });
+    expect(f.fixture.requests).toHaveLength(3);
     await f.crash();
     await f.start();
     const resume = () => f.cli('resume', original.runId, '--command-id', 'resume-writing');
@@ -551,8 +560,8 @@ it('continues a partial writing response after a budget stop and Host restart', 
       ok: false,
       error: { code: 'CHECKPOINT_ALREADY_RESUMED' },
     });
-    expect(f.fixture.requests).toHaveLength(2);
-    const continuedText = (f.fixture.requests[1]!.body.input as { content?: { text?: string }[] }[])
+    expect(f.fixture.requests).toHaveLength(4);
+    const continuedText = (f.fixture.requests[3]!.body.input as { content?: { text?: string }[] }[])
       .flatMap(({ content }) => content?.map(({ text }) => text) ?? [])
       .join('\n');
     expect(continuedText).toContain(prompt);
@@ -993,6 +1002,8 @@ it.each(['cancel', 'timeout', 'crash'])(
         response: nativeResponse([index === 0 ? tool('run_process', program) : textItem('Reconciled')]),
       }),
       { tool_set_version: '4', tool_timeout_ms: mode === 'timeout' ? 1200 : 8000 },
+      false,
+      true,
     );
     try {
       const marker = path.join(f.root, 'effect.txt');

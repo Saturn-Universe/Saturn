@@ -30,7 +30,7 @@ import type {
   ToolOutcome,
   ToolResult,
 } from '@saturn-universe/core';
-import { formatModelToolOutcome, modelToolOutcome } from './tool-output.js';
+import { formatModelToolOutcome, modelToolOutcome, modelToolOutcomeWithEvidence } from './tool-output.js';
 import { projectRemovedToolHistory, type RemovedToolHistory } from './removed-tool-history.js';
 
 type BackgroundMessage = BackgroundHistoryMessage;
@@ -164,7 +164,7 @@ export function createHistoryBuilder(d: {
           ? { contextWindow: input.capabilities.contextWindow, canReadRetainedResult }
           : undefined;
       const defaultOutcome = (result: ToolResult) =>
-        preview ? modelToolOutcome(result, preview) : result.outcome;
+        preview ? modelToolOutcome(result, preview) : modelToolOutcomeWithEvidence(result);
       const presented = new Map<ToolResult, ToolOutcome>();
       const basePresent = formatToolResult
         ? async (result: ToolResult) => {

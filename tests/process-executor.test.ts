@@ -38,6 +38,7 @@ import {
   nativeResponse,
 } from './fixtures/responses-fixtures.js';
 import { decodeStoredRuntimeEvent } from '../packages/storage/src/validation.js';
+import { resolveRetryPolicy } from '../apps/runtime-host/src/runtime-tuning.js';
 
 const definition: ToolBinding['definition'] = {
   name: 'controlled_process',
@@ -188,6 +189,56 @@ for (const mode of [
       await f.close();
     }
   });
+
+it.each([
+  ['stop_process', 'PROCESS_STOP_UNCONFIRMED', 'Inspect the managed process and its descendants'],
+  ['write_process', 'PROCESS_INPUT_UNKNOWN', 'Inspect the managed process status and output'],
+] as const)('settles an unconfirmed %s and closes the model tool group', async (name, code, guidance) => {
+  let attempts = 0;
+  const f = await toolHarness({
+    logger: quiet,
+    calls: [{ name, args: '{}' }],
+    config: { ...config, retry: resolveRetryPolicy() },
+    bindings: [
+      {
+        definition: { ...definition, name },
+        handler: {
+          async invoke() {
+            attempts++;
+            return {
+              effect: 'unknown',
+              evidenceRef: 'managed-handle',
+              outcome: {
+                status: 'error',
+                error: { code, message: 'Managed process effect could not be verified', retryable: true },
+                data: { process_id: 'fixture' },
+              },
+            };
+          },
+        },
+      },
+    ],
+  });
+  try {
+    expect(await f.executor.executeBatch(f.input)).toMatchObject({ status: 'settled' });
+    expect(await f.store.toolReader.read(f.toolCalls[0]!.id)).toMatchObject({
+      status: 'settled',
+      result: {
+        effect: 'unknown',
+        evidenceRef: 'managed-handle',
+        outcome: {
+          status: 'error',
+          error: { code, message: expect.stringContaining(guidance), retryable: false },
+          data: { process_id: 'fixture' },
+        },
+      },
+    });
+    expect(attempts).toBe(1);
+    expect((await f.store.surfaceReader.read(f.route.agentSessionId)).groups[0]!.complete).toBe(true);
+  } finally {
+    await f.close();
+  }
+});
 
 it('settles cancellation cleanup once while preserving the cancelled batch result', async () => {
   let started!: () => void;

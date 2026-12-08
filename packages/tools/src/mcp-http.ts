@@ -223,7 +223,16 @@ export function httpTransport(
           return receive(decodeMessage(buffer));
         } catch (error) {
           if (error instanceof McpError)
-            throw new McpError(error.message, error.rpcCode, response.status, method);
+            throw new McpError(
+              error.message,
+              error.rpcCode,
+              response.status,
+              method,
+              error.authScheme,
+              error.errorCode,
+              error.rpcErrorData,
+              error.rpcErrorMessage,
+            );
           if (error instanceof TypeError && !signal.aborted)
             throw new McpError('Invalid MCP HTTP response', undefined, response.status, method);
           throw error;

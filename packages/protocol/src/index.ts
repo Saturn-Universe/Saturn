@@ -225,6 +225,7 @@ const config = z.strictObject({
     .strictObject({
       modelMaxAttemptsPerCall: positive,
       toolMaxAttemptsPerCall: positive,
+      toolOutcomePolicy: z.enum(['agent_first', 'manual_review']),
       baseDelayMs: positive,
       maxDelayMs: positive,
       transportBaseDelayMs: positive.optional(),
@@ -272,6 +273,7 @@ const toolResult = z.strictObject({
   toolCallId: brandedId<'tool-call'>(),
   effect: z.enum(['none', 'applied', 'unknown']),
   evidenceRef: z.string().optional(),
+  unknownDisposition: z.enum(['agent_first', 'worker_stopped']).optional(),
   outcome: z.discriminatedUnion('status', [
     z.strictObject({ status: z.literal('success'), content, data: z.json().optional() }),
     z.strictObject({

@@ -42,6 +42,7 @@ import type { ConversationEntry, PendingApprovalView, ToolActivity } from './ren
 import {
   isImmediateSlashCommand,
   isOperatorResponseCommand,
+  isReconciliationCommand,
   MORE_RESUME_SESSIONS,
   SLASH_COMMAND_HINTS,
 } from './slash-commands.js';
@@ -236,6 +237,7 @@ export interface OrbitalViewModel extends SlashCommandContext {
   readonly activeRun: boolean;
   readonly detaching?: boolean | undefined;
   readonly pauseReason?: string | undefined;
+  readonly reconciliationPending?: boolean;
   readonly completionGuardReason?: string | undefined;
   readonly thinking?: ThinkingPhase | undefined;
   readonly nowMs?: number | undefined;
@@ -589,6 +591,8 @@ function renderActivityLine(model: OrbitalViewModel, cols: number, p: Painter): 
 
 function renderDockStatus(model: OrbitalViewModel, cols: number, p: Painter, hideBoard = false): string[] {
   const lines: string[] = [];
+  if (model.activeRun && model.reconciliationPending)
+    lines.push(fitCell(p.yellow('/reconcile · 工具操作结果待核对'), cols));
   if (!model.activeRun && !model.thinking && (model.queuedCount ?? 0) > 0) {
     lines.push(fitCell(p.dim(`排队 ${model.queuedCount} 条消息等待发送`), cols));
   }
@@ -2695,9 +2699,10 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       resolve(value);
     } else {
       submissionQueue.push(value);
-      if (isPrompt(value) && (telemetry.activeRun || telemetry.thinking)) {
-        const queued = submissionQueue.filter(isPrompt).length;
-        statusHint = `已加入队列（${queued}）`;
+      if (value?.trim() && (telemetry.activeRun || telemetry.thinking)) {
+        statusHint = isPrompt(value)
+          ? `已加入队列（${submissionQueue.filter(isPrompt).length}）`
+          : '命令已加入队列，当前任务暂停或结束后执行';
         renderNow();
       }
     }
@@ -2868,6 +2873,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
           !sideQuestion &&
           !choicePicker &&
           (!approvalPrompt ||
+            (telemetry.activeRun && isReconciliationCommand(content)) ||
             (telemetry.operatorRequests?.length &&
               (isSlashDraft(buffer) || isOperatorResponseCommand(content))))
         )

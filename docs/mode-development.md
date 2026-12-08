@@ -237,8 +237,9 @@ shell_timeout_ms = 60000
 max_parallel_tools = 4
 
 [modes."code-audit@1".retry]
-model_max_attempts_per_call = 3
-tool_max_attempts_per_call = 1
+model_max_attempts_per_call = 7
+tool_max_attempts_per_call = 3
+tool_outcome_policy = "agent_first"
 base_delay_ms = 2000
 max_delay_ms = 5000
 
@@ -256,7 +257,9 @@ summary_timeout_ms = 30000
 ```
 
 - The limits apply to individual model calls, stream idle time, total model request time, shell invocation time, and in-flight tool concurrency. Set positive integers within the Host hard limits. Each value resolves from the explicit Run setting, the Mode's `limits`, `[run_defaults]`, then the runtime default. Existing `model_idle_timeout_ms` and `model_total_timeout_ms` keys in `[run_defaults]` remain supported.
-- Retry settings merge per field from the explicit Run setting, the Mode's `retry`, then the Host defaults. Set positive integers and keep `base_delay_ms` at or below `max_delay_ms`. Tool retries still follow the executor's existing rules for retryable operations.
+- Retry settings merge per field from the explicit Run setting, the Mode's `retry`, then the Host defaults. Set positive integers and keep `base_delay_ms` at or below `max_delay_ms`. The tool attempt count includes the first invocation. Tool retries require a retryable error and a known absence of side effects. A user's explicit confirmation that an operation took no effect can authorize an extra attempt within the Run budget.
+- Transient model failures use `transport_base_delay_ms` and `transport_max_delay_ms`, which default to 2,000 and 30,000 milliseconds. In `agent_first`, `Retry-After` can extend the backoff. The Run or Turn deadline still caps the time available for recovery.
+- The default `tool_outcome_policy` is `"agent_first"`. An inconclusive tool error, including a lost response from an external MCP server, returns to the model with its unknown effect and available evidence. The model can inspect state or take another path. Set `"manual_review"` to pause for reconciliation when a tool's effect cannot be determined. Both settings honor operations configured to require approval.
 - Compaction settings control automatic compaction, context pressure, recent-history protection, summary preflight sizing, and the summary call timeout. Ratios are between zero and one. `threshold_ratio` and `preflight_window_ratio` must be greater than zero. The summary timeout is a positive integer in milliseconds and uses the runtime's existing clamp against the model timeout. Explicit Run settings override Mode fields. Unspecified fields use the runtime defaults. Manual compaction remains available when automatic compaction is disabled.
 - These values are frozen in the Run and agent configurations. A cross-Mode worker applies explicit Run tuning to the target Mode's settings.
 

@@ -120,6 +120,7 @@ async function fixture(
           profiles: { default: defaultProfile },
           modes: {
             'default@1': {
+              ...(unknown ? { retry: { tool_outcome_policy: 'manual_review' } } : {}),
               plugins: {
                 [pluginId]: {
                   enabled,

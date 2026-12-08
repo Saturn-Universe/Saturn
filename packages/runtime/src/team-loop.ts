@@ -4,6 +4,7 @@ import {
   earlierDeadline,
   isAsyncCoordinatorConfig,
   isTerminalRunStatus,
+  isWorkerLocalFailure,
   resolveEffectiveTeamConcurrency,
   RuntimeError,
   teamChildReport,
@@ -35,6 +36,7 @@ import type {
   TeamMemberConfig,
   TeamMemberState,
   TeamState,
+  ToolExecutor,
   Turn,
   TurnId,
   WorkerSandboxProfile,
@@ -49,6 +51,7 @@ interface Dependencies {
   state: RuntimeStateReader;
   journal: RuntimeJournal;
   surface?: SurfaceReader;
+  settleWorkerUnknown?: ToolExecutor['settleUnknown'];
   resumeAutomatically(runId: RunState['runId'], commandId: CommandId): Promise<boolean>;
   freezeWorkerConfig?: (
     runId: RunId,
@@ -301,6 +304,7 @@ export async function driveTeam(
 
       const team = await readTeam();
       const asyncCoordinator = isAsyncCoordinatorConfig(mainEnv.config);
+      const isolateWorkerFailures = mainEnv.config.retry.toolOutcomePolicy !== undefined;
       const main = team.members.find((member) => member.id === teamRootId)!;
       const stoppingMember = team.members.find(
         (member) =>
@@ -330,17 +334,25 @@ export async function driveTeam(
         const result = await d.state.turnResult(member.turnId!);
         if (result?.status !== 'failed' && result?.status !== 'interrupted')
           throw new RuntimeError('INVALID_RUN_STATE', 'Team Turn result missing');
-        if (
-          member.parent !== null &&
-          (result.status === 'interrupted'
-            ? (result.reason === 'timeout' || result.reason === 'limit') &&
-              result.unresolvedCallIds.length === 0
-            : !result.error.budget &&
-              !['LIMIT', 'RUN_BUDGET_EXCEEDED'].includes(result.error.code) &&
-              !(await d.state.pendingTools(result.turnId)).some(({ status }) => status === 'outcome_unknown'))
-        ) {
-          degraded.set(member.id, result);
-          continue;
+        if (member.parent !== null) {
+          const canDegrade = isolateWorkerFailures
+            ? isWorkerLocalFailure(
+                result,
+                (await d.state.turn(result.turnId)).deadlineAt,
+                startedRun.deadlineAt,
+              )
+            : result.status === 'interrupted'
+              ? (result.reason === 'timeout' || result.reason === 'limit') &&
+                result.unresolvedCallIds.length === 0
+              : !result.error.budget &&
+                !['LIMIT', 'RUN_BUDGET_EXCEEDED'].includes(result.error.code) &&
+                !(await d.state.pendingTools(result.turnId)).some(
+                  ({ status }) => status === 'outcome_unknown',
+                );
+          if (canDegrade) {
+            degraded.set(member.id, result);
+            continue;
+          }
         }
         stop.abort();
         await cleanup(AbortSignal.abort());
@@ -509,15 +521,29 @@ export async function driveTeam(
             !team.members.some((child) => child.parent === member.id && !hasFinalReport(team.inbox, child)) &&
             !hasFinalReport(team.inbox, member)
           ) {
-            await finishWorker(member, 'interrupted');
             const pending = member.turnId ? await d.state.pendingTools(member.turnId) : [];
+            if (
+              isolateWorkerFailures &&
+              member.turnId &&
+              pending.some(({ status }) => status === 'outcome_unknown')
+            )
+              await d.settleWorkerUnknown?.(runId, member.turnId);
+            const unconfirmed =
+              isolateWorkerFailures && member.turnId
+                ? (await turnToolEvidence(d.surface, member.agentSessionId, member.turnId, runId)).unconfirmed
+                : [];
+            await finishWorker(member, 'interrupted');
+            const unresolvedToolCallIds = isolateWorkerFailures
+              ? unconfirmed.map(({ toolCallId }) => toolCallId)
+              : pending.map(({ call }) => call.id);
             const text = JSON.stringify({
               status: 'stopped',
               memberId: member.id,
               requestedBy: member.stopRequest!.requestedByActor ?? member.stopRequest!.requestedBy,
               reason: member.stopRequest!.reason,
-              cleanup: pending.length ? 'tool_outcome_unconfirmed' : 'complete',
-              ...(pending.length ? { unresolvedToolCallIds: pending.map(({ call }) => call.id) } : {}),
+              cleanup: unresolvedToolCallIds.length ? 'tool_outcome_unconfirmed' : 'complete',
+              ...(unresolvedToolCallIds.length ? { unresolvedToolCallIds } : {}),
+              ...(unconfirmed.length ? { unconfirmedTools: unconfirmed } : {}),
             });
             const recipients = new Set([teamRootId, member.parent]);
             const stopId = member.turnId ?? member.id;
@@ -533,15 +559,17 @@ export async function driveTeam(
               ),
             );
           }
+          const failure = degraded.get(member.id);
           if (
             member.parent &&
             !rejectedSpawn &&
             ['completed', 'failed', 'interrupted'].includes(member.status)
           ) {
             await inFlight.get(member.id);
+            if (failure && isolateWorkerFailures && !hasFinalReport(team.inbox, member))
+              await d.settleWorkerUnknown?.(runId, failure.turnId);
             await finishWorker(member, member.status as 'completed' | 'failed' | 'interrupted');
           }
-          const failure = degraded.get(member.id);
           if (
             !member.parent ||
             (member.status !== 'completed' && !failure) ||
@@ -565,28 +593,45 @@ export async function driveTeam(
                 ? 'The result contains non-text output.'
                 : JSON.stringify(final.assistant.structuredOutput))
             : '';
+          const evidence = failure
+            ? await turnToolEvidence(
+                d.surface,
+                member.agentSessionId,
+                failure.turnId,
+                isolateWorkerFailures ? runId : undefined,
+              )
+            : { recent: [], unconfirmed: [] };
           const text =
             failure?.status === 'failed'
-              ? await failureReport(d.surface, member, failure, extracted)
+              ? failureReport(member, failure, extracted, evidence)
               : failure?.status === 'interrupted' && failure.reason === 'limit'
-                ? await limitReport(d.surface, member, failure, extracted)
-                : reportText(
-                    failure
-                      ? extracted
-                        ? `[Subagent "${member.id}" reached its time limit]\n${extracted}`
-                        : `[Subagent "${member.id}" reached its time limit before producing a summary.]`
-                      : extracted,
-                  );
-          await d.journal.append(`team:${runId}:report:${member.id}`, [
-            d.journal.event('run.team.message.sent', scope, {
-              messageId: failure
-                ? `${member.turnId}:${failure.status === 'failed' ? 'failure' : failure.reason}-report`
-                : final!.assistant.id,
-              from: member.id,
-              to: member.parent,
-              text,
-            }),
-          ]);
+                ? limitReport(member, failure, extracted, evidence)
+                : failure
+                  ? withUnconfirmedTools(
+                      reportText(
+                        extracted
+                          ? `[Subagent "${member.id}" reached its time limit]\n${extracted}`
+                          : `[Subagent "${member.id}" reached its time limit before producing a summary.]`,
+                      ),
+                      evidence.unconfirmed,
+                    )
+                  : reportText(extracted);
+          const messageId = failure
+            ? `${member.turnId}:${failure.status === 'failed' ? 'failure' : failure.reason}-report`
+            : final!.assistant.id;
+          const recipients = [member.parent];
+          if (evidence.unconfirmed.length && member.parent !== teamRootId) recipients.push(teamRootId);
+          await d.journal.append(
+            `team:${runId}:report:${member.id}`,
+            recipients.map((to) =>
+              d.journal.event('run.team.message.sent', scope, {
+                messageId: to === member.parent ? messageId : `${messageId}:${to}`,
+                from: member.id,
+                to,
+                text,
+              }),
+            ),
+          );
         }
         const latestTeam = await readTeam();
         const latestMain = latestTeam.members.find((member) => member.id === teamRootId)!;
@@ -647,6 +692,7 @@ export async function driveTeam(
             );
           const latestRun = await d.state.run(runId);
           if (
+            !isolateWorkerFailures &&
             latestTeam.members.some(({ status }) => status === 'stopped') &&
             latestRun.unresolvedCallIds.length
           ) {
@@ -1028,20 +1074,22 @@ export function approvalResumeDeadline(turn: Turn, run: RunState, now: string): 
   return earlierDeadline(new Date(Date.parse(turn.deadlineAt) + pauseMs).toISOString(), run.deadlineAt);
 }
 
-async function recentTurnToolEvidence(
+async function turnToolEvidence(
   surface: SurfaceReader | undefined,
   agentSessionId: TeamMemberState['agentSessionId'],
   turnId: TurnId,
+  runId?: RunId,
 ) {
   const messages = (await surface?.read(agentSessionId))?.items ?? [];
   const toolNames = new Map(
     messages.flatMap(({ message }) =>
-      message.role === 'assistant' && message.turnId === turnId
+      message.role === 'assistant' &&
+      (message.turnId === turnId || (runId !== undefined && message.runId === runId))
         ? message.toolCalls.map(({ id, toolName }) => [id, toolName] as const)
         : [],
     ),
   );
-  return messages
+  const recent = messages
     .flatMap(({ message }) => {
       if (message.role !== 'tool' || message.turnId !== turnId) return [];
       const { toolCallId, outcome, evidenceRef } = message.result;
@@ -1056,31 +1104,54 @@ async function recentTurnToolEvidence(
       ];
     })
     .slice(-4);
+  const unconfirmed = runId
+    ? messages.flatMap(({ message }) => {
+        if (message.role !== 'tool' || message.runId !== runId || message.result.effect !== 'unknown')
+          return [];
+        const { toolCallId, outcome, evidenceRef } = message.result;
+        return [
+          {
+            toolCallId,
+            toolName: toolNames.get(toolCallId),
+            effect: 'unknown' as const,
+            status: outcome.status,
+            evidenceRef: evidenceRef ?? `tool-call:${toolCallId}`,
+            evidence: JSON.stringify(outcome).slice(0, 500),
+          },
+        ];
+      })
+    : [];
+  return { recent, unconfirmed };
 }
 
-async function failureReport(
-  surface: SurfaceReader | undefined,
+type WorkerToolEvidence = Awaited<ReturnType<typeof turnToolEvidence>>;
+
+function withUnconfirmedTools(text: string, unconfirmed: WorkerToolEvidence['unconfirmed']): string {
+  return unconfirmed.length ? `${text}\nUnconfirmed tools:\n${JSON.stringify(unconfirmed)}` : text;
+}
+
+function failureReport(
   member: TeamMemberState,
   failure: Extract<AgentResult, { status: 'failed' }>,
   summary: string,
-): Promise<string> {
-  const tools = await recentTurnToolEvidence(surface, member.agentSessionId, failure.turnId);
+  { recent: tools, unconfirmed }: WorkerToolEvidence,
+): string {
   return JSON.stringify({
     status: 'failed',
     memberId: member.id,
     error: { code: failure.error.code, message: failure.error.message.slice(0, 500) },
     summary: summary.slice(0, 800),
     tools,
+    ...(unconfirmed.length ? { unconfirmedTools: unconfirmed } : {}),
   });
 }
 
-async function limitReport(
-  surface: SurfaceReader | undefined,
+function limitReport(
   member: TeamMemberState,
   interrupted: Extract<AgentResult, { status: 'interrupted' }>,
   summary: string,
-): Promise<string> {
-  const tools = await recentTurnToolEvidence(surface, member.agentSessionId, interrupted.turnId);
+  { recent: tools, unconfirmed }: WorkerToolEvidence,
+): string {
   const { budget } = interrupted;
   const parts: string[] = [];
   if (budget?.resource === 'tokens' && budget.required !== undefined && budget.required > budget.max) {
@@ -1099,7 +1170,7 @@ async function limitReport(
   }
   if (summary.trim()) parts.push(summary.trim());
   if (tools.length) parts.push(`Observed tool evidence:\n${JSON.stringify(tools)}`);
-  return reportText(parts.join('\n'));
+  return withUnconfirmedTools(reportText(parts.join('\n')), unconfirmed);
 }
 
 function spawnRejectionFor(inbox: TeamState['inbox'], member: TeamMemberState) {

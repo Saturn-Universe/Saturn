@@ -667,7 +667,7 @@ credential_ref = "env:SATURN_PROVIDER_API_KEY"
     const configured = resolveRunDefaults(model, parsed.runDefaults);
     expect(configured.limits.modelTimeoutMs).toBe(300000);
     expect(configured.limits.streamIdleTimeoutMs).toBeUndefined();
-    expect(configured.retry).toMatchObject({ modelMaxAttemptsPerCall: 3, baseDelayMs: 2000 });
+    expect(configured.retry).toMatchObject({ modelMaxAttemptsPerCall: 7, baseDelayMs: 2000 });
     expect(configured.limits.wallTimeMs).toBeUndefined();
     expect(configured.limits.subagentWallTimeMs).toBe(120000);
     expect(configured.limits.subagentMaxModelAttempts).toBe(12);

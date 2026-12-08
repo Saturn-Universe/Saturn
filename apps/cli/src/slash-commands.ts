@@ -398,6 +398,7 @@ export interface ReplHooks {
   pickSession?(sessions: readonly SessionListItem[], page?: ResumeSessionPage): Promise<string | null>;
   promptChoice?(prompt: ChoicePrompt): Promise<string | null>;
   promptReconciliation?(prompt: ChoicePrompt): Promise<string | null>;
+  runReconciliation?(runId: string, reconcile: (record: () => void) => Promise<boolean>): Promise<boolean>;
   openProviderWizard?(): Promise<ProviderWizardResult>;
   switchMode?(targetMode: string): Promise<HostStatusSnapshot>;
   restartHost?(): Promise<HostStatusSnapshot>;
@@ -622,11 +623,15 @@ export function isOperatorResponseCommand(line: string): boolean {
   return /^\/respond(?:\s|$)/i.test(line.trim());
 }
 
-export function isImmediateSlashCommand(line: string, canRespondImmediately = false): boolean {
+export function isReconciliationCommand(line: string): boolean {
+  return /^\/reconcile(?:\s|$)/i.test(line.trim());
+}
+
+export function isImmediateSlashCommand(line: string, followingRun = false): boolean {
   const trimmed = line.trim();
   return (
     immediateSlash.test(trimmed) ||
-    (canRespondImmediately && isOperatorResponseCommand(trimmed)) ||
+    (followingRun && (isOperatorResponseCommand(trimmed) || isReconciliationCommand(trimmed))) ||
     /^\/update(?:\s|$)/i.test(trimmed) ||
     isReadOnlyImmediateSlash(trimmed)
   );
@@ -1289,41 +1294,48 @@ export async function handleSlashCommand(
         options: reconciliationOptions,
       });
       if (positionals.length > 1) throw new Error('/reconcile accepts at most one run ID');
-      const runId = requireRunId(positionals[0], state);
+      const runId = requireRunId(positionals[0] ?? hooks.getFollowedRunId?.(), state);
       const prompt = hooks.promptReconciliation ?? hooks.promptChoice;
-      if (Object.keys(values).length === 0 && prompt) {
+      const reconcile = async (record: () => void): Promise<boolean> => {
+        if (Object.keys(values).length === 0 && prompt) {
+          await hooks.ensureConnected();
+          const run = await sendHostCommand(state.workdir, { type: 'run.query', runId });
+          const unknown = run.tools?.filter(({ status }) => status === 'outcome_unknown') ?? [];
+          if (!unknown.length) {
+            hooks.writeLine('当前任务没有需要核对的工具操作。');
+            return false;
+          }
+          for (const tool of unknown) {
+            const selected = await prompt(toolReconciliationPrompt(tool));
+            const decision = toolReconciliationDecision(selected);
+            if (!decision) return false;
+            await sendHostCommand(state.workdir, {
+              type: 'tool.reconcile',
+              toolCallId: tool.call.id,
+              decision,
+            });
+            record();
+            if (selected === 'applied') hooks.writeLine('已记录操作生效的核对结论。完整工具结果仍未取回。');
+          }
+          return true;
+        }
+        const command = reconciliationCommand(values);
+        if ('error' in command) throw new Error(command.error);
         await hooks.ensureConnected();
-        const run = await sendHostCommand(state.workdir, { type: 'run.query', runId });
-        const unknown = run.tools?.filter(({ status }) => status === 'outcome_unknown') ?? [];
-        if (!unknown.length) {
-          hooks.writeLine('当前任务没有需要核对的工具操作。');
-          return 'continue';
-        }
-        for (const tool of unknown) {
-          const selected = await prompt(toolReconciliationPrompt(tool));
-          const decision = toolReconciliationDecision(selected);
-          if (!decision) return 'continue';
-          await sendHostCommand(state.workdir, {
-            type: 'tool.reconcile',
-            toolCallId: tool.call.id,
-            decision,
-          });
-          if (selected === 'applied') hooks.writeLine('已记录操作生效的核对结论。完整工具结果仍未取回。');
-        }
-        state.lastRunId = runId;
-        if (!hooks.getFollowedRunId?.()) await hooks.followRun(runId, state.runCursors.get(runId) ?? '0');
-        return 'continue';
-      }
-      const command = reconciliationCommand(values);
-      if ('error' in command) throw new Error(command.error);
-      await hooks.ensureConnected();
-      const result = await reconcileRunTool(state.workdir, runId, command);
-      hooks.writeLine(
-        'toolCallIds' in result
-          ? `Reconciled ${result.toolCallIds.length} unknown tool calls.`
-          : `Reconciled tool call ${result.toolCallId}.`,
-      );
-      if (('toolCallId' in result || result.toolCallIds.length) && !hooks.getFollowedRunId?.()) {
+        const result = await reconcileRunTool(state.workdir, runId, command);
+        const count = 'toolCallIds' in result ? result.toolCallIds.length : 1;
+        if (count) record();
+        hooks.writeLine(
+          'toolCallIds' in result
+            ? `Reconciled ${count} unknown tool calls.`
+            : `Reconciled tool call ${result.toolCallId}.`,
+        );
+        return count > 0;
+      };
+      const reconciled = hooks.runReconciliation
+        ? await hooks.runReconciliation(runId, reconcile)
+        : await reconcile(() => {});
+      if (reconciled && !hooks.getFollowedRunId?.()) {
         state.lastRunId = runId;
         await hooks.followRun(runId, state.runCursors.get(runId) ?? '0');
       }

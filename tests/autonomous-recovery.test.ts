@@ -1,0 +1,130 @@
+import { mkdtemp, readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { expect, it } from 'vitest';
+import { openMcpServer } from '@saturn-universe/tools';
+import { resolveRetryPolicy } from '../apps/runtime-host/src/runtime-tuning.js';
+import { config } from './fixtures/event-fixtures.js';
+import { callItem, nativeResponse, textItem } from './fixtures/responses-fixtures.js';
+import { runtimeHarness } from './fixtures/runtime-fixtures.js';
+
+it('finishes a long unattended Team Run across tool errors, filtering, a worker failure and an upstream outage', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/autonomous-mcp-'));
+  const log = path.join(root, 'requests.log');
+  const mcp = await openMcpServer(
+    'autonomy',
+    {
+      transport: 'stdio',
+      command: process.execPath,
+      args: [path.resolve('packages/tools/test/mcp-fixture.mjs'), 'legacy', log],
+      tools: ['error'],
+    },
+    root,
+  );
+  const epoch = Date.parse('2026-11-10T06:00:00Z');
+  const outageStartsAt = 28 * 60_000;
+  const outageDuration = 60_000;
+  let elapsedMs = 0;
+  let healthyRequests = 0;
+  let failingRequests = 0;
+  let mainRequests = 0;
+  let coordinatorContext = '';
+  let unknownResult: unknown;
+  const filtered = () => ({
+    response: nativeResponse([], { status: 'incomplete', incomplete_details: { reason: 'content_filter' } }),
+  });
+  const f = await runtimeHarness({
+    bindings: mcp.bindings,
+    config: {
+      ...config,
+      limits: { ...config.limits, subagentWallTimeMs: 0, wallTimeMs: 30 * 60_000 },
+      retry: resolveRetryPolicy(),
+      team: {
+        concurrency: 2,
+        members: [
+          { id: 'unavailable', parent: 'main', task: 'UNAVAILABLE_WORKER_TASK' },
+          { id: 'healthy', parent: 'main', task: 'HEALTHY_WORKER_TASK' },
+        ],
+      },
+    },
+    clock: {
+      now: () => new Date(epoch + elapsedMs).toISOString(),
+      async delay(ms, signal) {
+        signal.throwIfAborted();
+        elapsedMs += ms;
+      },
+    },
+    model(body) {
+      const input = body.input as readonly { type?: string; call_id?: string; output?: string }[];
+      const task = JSON.stringify(input[0]);
+      if (task.includes('UNAVAILABLE_WORKER_TASK')) {
+        failingRequests++;
+        const output = input.find(
+          ({ type, call_id }) => type === 'function_call_output' && call_id === 'write_with_uncertain_effect',
+        )?.output;
+        if (output) unknownResult = JSON.parse(output);
+        return failingRequests === 1
+          ? {
+              response: nativeResponse([callItem('mcp_autonomy_error', '{}', 'write_with_uncertain_effect')]),
+            }
+          : filtered();
+      }
+      if (task.includes('HEALTHY_WORKER_TASK')) {
+        healthyRequests++;
+        if (healthyRequests === 1) elapsedMs = outageStartsAt;
+        return elapsedMs < outageStartsAt + outageDuration
+          ? { status: 503, response: { error: { code: 'server_error' } } }
+          : { response: nativeResponse([textItem('Verified the deliverable by the alternate path')]) };
+      }
+      coordinatorContext += JSON.stringify(input);
+      return ++mainRequests === 1
+        ? filtered()
+        : { response: nativeResponse([textItem('Completed using the independently verified deliverable')]) };
+    },
+  }).catch(async (error) => {
+    await mcp.close();
+    throw error;
+  });
+  const { runId } = f.task;
+  try {
+    await f.runtime.loop.drive(runId, new AbortController().signal);
+    const run = await f.store.stateReader.run(runId);
+    const team = await f.store.stateReader.team!(runId);
+    const unavailable = team!.members.find(({ id }) => id === 'unavailable')!;
+    expect(run).toMatchObject({ status: 'completed', unresolvedCallIds: [] });
+    expect(team!.members).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: 'healthy', status: 'completed' }),
+        expect.objectContaining({ id: 'unavailable', status: 'failed' }),
+      ]),
+    );
+    expect(failingRequests).toBe(3);
+    expect(healthyRequests).toBeGreaterThan(3);
+    expect(mainRequests).toBe(2);
+    expect(elapsedMs).toBeGreaterThanOrEqual(outageStartsAt + outageDuration);
+    expect(elapsedMs).toBeLessThan(30 * 60_000);
+    expect(coordinatorContext).toContain('Verified the deliverable by the alternate path');
+    expect(coordinatorContext).toContain('unconfirmedTools');
+    expect(coordinatorContext).toContain('MCP_TOOL_ERROR');
+    expect(unknownResult).toMatchObject({ effect: 'unknown', evidence_ref: expect.any(String) });
+    const events = await f.store.readForRuns([runId], []);
+    expect(events.some(({ type }) => type === 'run.paused' || type === 'turn.paused')).toBe(false);
+    const call = events
+      .filter((event) => event.type === 'tool.call.settled')
+      .find((event) => event.payload.message.turnId === unavailable.turnId);
+    expect(call?.payload.message.result).toMatchObject({
+      effect: 'unknown',
+      outcome: { status: 'error', error: { code: 'MCP_TOOL_ERROR' } },
+    });
+    await f.reopen();
+    await f.store.rebuild();
+    await f.runtime.loop.drive(runId, new AbortController().signal);
+    expect(await f.store.stateReader.run(runId)).toEqual(run);
+    expect(await f.store.stateReader.team!(runId)).toEqual(team);
+    expect(
+      (await readFile(log, 'utf8')).split(/\r?\n/).filter((method) => method === 'tools/call'),
+    ).toHaveLength(1);
+  } finally {
+    await f.close();
+    await mcp.close();
+  }
+});

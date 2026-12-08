@@ -31,7 +31,7 @@ const { startHost, until, facts, effects } = await import(
 
 const submittedCommand = (text: string) => ['submit', '--text', text, '--command-id', randomUUID()];
 
-async function setup(handler?: Parameters<typeof modelFixture>[0]) {
+async function setup(handler?: Parameters<typeof modelFixture>[0], modelMaxAttemptsPerCall?: number) {
   const fixture = await modelFixture(
     handler ??
       ((body) => ({
@@ -51,6 +51,9 @@ async function setup(handler?: Parameters<typeof modelFixture>[0]) {
       parseProviderCatalog({
         version: 1,
         default_profile: 'fixture',
+        ...(modelMaxAttemptsPerCall === undefined
+          ? {}
+          : { modes: { 'default@1': { retry: { model_max_attempts_per_call: modelMaxAttemptsPerCall } } } }),
         profiles: {
           fixture: {
             provider_id: 'fixture',
@@ -436,7 +439,7 @@ it('keeps a running task alive when the observer disconnects, catches up once, a
 }, 30000);
 
 it('reports safe usage, unavailable Host, invalid cursor and failed Run diagnostics in JSON and text', async () => {
-  const f = await setup(() => ({ status: 500, text: 'synthetic-private-response' }));
+  const f = await setup(() => ({ status: 500, text: 'synthetic-private-response' }), 1);
   try {
     const usage = await f.cli(['submit', '--text', 'secret-input', '--unknown']);
     expect(usage).toMatchObject({

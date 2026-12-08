@@ -179,7 +179,8 @@ async function setup(
     metadata = false,
     maxActiveDepth1,
     webTools = false,
-  }: { metadata?: boolean; maxActiveDepth1?: number; webTools?: boolean } = {},
+    manualToolReview = false,
+  }: { metadata?: boolean; maxActiveDepth1?: number; webTools?: boolean; manualToolReview?: boolean } = {},
 ) {
   const fixture = await modelFixture(model);
   const root = await mkdtemp(path.resolve('.tmp/cordis-bindings-'));
@@ -220,10 +221,13 @@ async function setup(
                     display_name: 'Async Team Mode',
                     sandbox: { backend: 'host', scope: 'none' },
                     team: { async_coordinator: true, max_active_depth1: maxActiveDepth1 },
+                    ...(manualToolReview ? { retry: { tool_outcome_policy: 'manual_review' } } : {}),
                   },
                 },
               }
-            : {}),
+            : manualToolReview
+              ? { modes: { 'default@1': { retry: { tool_outcome_policy: 'manual_review' } } } }
+              : {}),
           profiles: {
             fixture: {
               provider_id: 'fixture',
@@ -1177,7 +1181,7 @@ it.each(['tool_outcome_unknown', 'approval'] as const)(
         }
         return { response: nativeResponse([textItem('Waiting.', 'final_answer', `msg_wait_${index}`)]) };
       },
-      { maxActiveDepth1: 1 },
+      { maxActiveDepth1: 1, manualToolReview: unknown },
     );
 
     try {
@@ -1233,7 +1237,19 @@ it.each(['tool_outcome_unknown', 'approval'] as const)(
         requestedBy: 'main',
         reason: stopReason,
         cleanup: unknown ? 'tool_outcome_unconfirmed' : 'complete',
-        ...(unknown ? { unresolvedToolCallIds: [pending!.call.id] } : {}),
+        ...(unknown
+          ? {
+              unresolvedToolCallIds: [pending!.call.id],
+              unconfirmedTools: [
+                expect.objectContaining({
+                  toolCallId: pending!.call.id,
+                  toolName: 'counter',
+                  effect: 'unknown',
+                  evidence: expect.stringContaining('No receipt'),
+                }),
+              ],
+            }
+          : {}),
       });
       expect(await f.events(runId)).toContainEqual(
         expect.objectContaining({
@@ -1246,7 +1262,14 @@ it.each(['tool_outcome_unknown', 'approval'] as const)(
         }),
       );
       expect(invoke).toHaveBeenCalledTimes(unknown ? 1 : 0);
-      if (!unknown) {
+      if (unknown) {
+        expect(await f.store.toolReader.read(pending!.call.id)).toMatchObject({
+          status: 'settled',
+          result: { effect: 'unknown', outcome: { status: 'error' } },
+          unknownEvidence: expect.objectContaining({ attemptId: pending!.attempts[0]!.id }),
+        });
+        expect((await f.state(runId)).unresolvedCallIds).toEqual([]);
+      } else {
         expect(await f.store.toolReader.read(pending!.call.id)).toMatchObject({
           status: 'settled',
           approval: { status: 'denied' },
@@ -1255,17 +1278,7 @@ it.each(['tool_outcome_unknown', 'approval'] as const)(
       }
 
       finishReplacement.resolve();
-      await f.status(runId, unknown ? 'failed' : 'completed');
-      if (unknown) {
-        expect(await f.events(runId)).toContainEqual(
-          expect.objectContaining({
-            type: 'run.failed',
-            payload: expect.objectContaining({
-              error: expect.objectContaining({ code: 'WORKER_STOP_OUTCOME_UNKNOWN' }),
-            }),
-          }),
-        );
-      }
+      await f.status(runId, 'completed');
       expect((await member('replacement'))?.status).toBe('completed');
       const [beforeTeam, beforeRun] = await Promise.all([team(), f.state(runId)]);
       await f.store.rebuild();
@@ -1383,7 +1396,9 @@ it.each(['pending', 'approved', 'outcome_unknown', 'manual_reconcile', 'soft_unk
         );
       if (!missing) r.register(counterVersion, handler, currentWorkspaceVersions);
     });
-    const f = await setup((_, index) => ({ response: index === 0 ? counterCall() : nativeResponse() }));
+    const f = await setup((_, index) => ({ response: index === 0 ? counterCall() : nativeResponse() }), {
+      manualToolReview: unknown,
+    });
     try {
       const { runId, turnId } = await f.submit(f.sessionId, unknown ? 'full' : undefined);
       await f.status(runId, 'paused');

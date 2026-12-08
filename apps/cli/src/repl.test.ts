@@ -2607,6 +2607,106 @@ it('keeps the original observer across a pause while an immediate operator respo
   expect(appendEntry).toHaveBeenCalledWith('system', 'Operator response sent · operator-request-1');
 });
 
+it.each([false, true])(
+  'reconciles a team member during a follow with a concurrent Run pause of %s',
+  async (runPauses) => {
+    const original = await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
+    mocks.slash
+      .mockImplementationOnce(original.handleSlashCommand)
+      .mockImplementationOnce(original.handleSlashCommand);
+    const originalSend = mocks.send.getMockImplementation()!;
+    let choose!: (selection: string) => void;
+    promptChoice.mockImplementationOnce(() => new Promise<string>((resolve) => (choose = resolve)));
+    let acknowledge!: () => void;
+    const pending = new Promise<void>((resolve) => (acknowledge = resolve));
+    mocks.send.mockImplementation(async (...args) => {
+      const [, command] = args;
+      if (command.type === 'run.query') {
+        return {
+          runId: command.runId,
+          status: 'running',
+          tools: [
+            {
+              call: { id: 'call-worker', toolName: 'write_file' },
+              status: 'outcome_unknown',
+              memberId: 'workerA',
+            },
+          ],
+        };
+      }
+      if (command.type === 'tool.reconcile') {
+        await pending;
+        return { toolCallId: command.toolCallId, cursor: '6' };
+      }
+      return originalSend(...args);
+    });
+    const reconciled = (output: (frame: CliOutput) => void) => {
+      progress(output, {
+        position: '6',
+        type: 'tool.call.reconciled',
+        toolCallId: 'call-worker',
+        memberId: 'workerA',
+      });
+      expect(model.reconciliationPending).toBe(false);
+      return { cursor: '6', status: 'completed' };
+    };
+    mocks.attach.mockImplementationOnce(async (_root, _args, output) => {
+      progress(output, { position: '1', type: 'turn.started', memberId: 'workerA' });
+      progress(output, { position: '2', type: 'turn.started', memberId: 'workerB' });
+      progress(output, {
+        position: '3',
+        type: 'tool.call.outcome_unknown',
+        toolCallId: 'call-worker',
+        memberId: 'workerA',
+      });
+      progress(output, {
+        position: '4',
+        type: 'turn.paused',
+        reason: 'tool_outcome_unknown',
+        memberId: 'workerA',
+      });
+      expect(model.activeRun).toBe(true);
+      expect(model.satellites.find(({ id }) => id === 'workerB')?.status).toBe('running');
+      expect(renderOrbitalFrame(model, 100, 22).lines.join('\n')).toContain(
+        '/reconcile · 工具操作结果待核对',
+      );
+
+      immediateHandler!('/reconcile');
+      immediateHandler!('/reconcile');
+      await vi.waitFor(() =>
+        expect(promptChoice).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ title: '核对工具操作 · workerA / write_file' }),
+        ),
+      );
+      choose('retry');
+      await vi.waitFor(() =>
+        expect(mocks.send).toHaveBeenCalledWith(
+          process.cwd(),
+          expect.objectContaining({ type: 'tool.reconcile', toolCallId: 'call-worker' }),
+        ),
+      );
+      if (runPauses) {
+        setImmediate(acknowledge);
+        return { cursor: '4', status: 'paused', pauseReason: 'tool_outcome_unknown' };
+      }
+      acknowledge();
+      return reconciled(output);
+    });
+    if (runPauses) {
+      mocks.attach.mockImplementationOnce(async (_root, args, output) => {
+        expect(args.values.after).toBe('4');
+        expect(model.activeRun).toBe(true);
+        expect(model.pauseReason).toBeUndefined();
+        return reconciled(output);
+      });
+    }
+    await startRepl({ workdir: process.cwd() });
+    expect(mocks.attach).toHaveBeenCalledTimes(runPauses ? 2 : 1);
+    expect(promptChoice).toHaveBeenCalledTimes(1);
+    expect(mocks.send.mock.calls.filter(([, command]) => command.type === 'tool.reconcile')).toHaveLength(1);
+  },
+);
+
 it('shows detaching immediately and returns to input before background status refresh completes', async () => {
   const originalSend = mocks.send.getMockImplementation()!;
   let refreshOutstanding = false;

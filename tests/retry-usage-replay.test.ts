@@ -209,6 +209,7 @@ it(
             config: {
               limits: { ...resolveRunDefaults(model, defaults).limits, ...limits },
               continuation: { enabled: false },
+              retry: { modelMaxAttemptsPerCall: 3 },
             },
           },
         });

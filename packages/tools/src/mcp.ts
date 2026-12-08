@@ -327,10 +327,20 @@ async function discover(
                     sanitizeMessage(error.message) || 'MCP REQUEST REJECTED',
                   );
                 // A remote write may have happened even if its response or connection is lost.
+                const detail =
+                  error instanceof McpError
+                    ? [
+                        error.httpStatus === undefined ? undefined : `HTTP ${error.httpStatus}`,
+                        error.rpcCode === undefined ? undefined : `JSON-RPC ${error.rpcCode}`,
+                        error.rpcErrorMessage,
+                      ]
+                        .filter(Boolean)
+                        .join(', ')
+                    : '';
                 return failure(
                   'MCP_CALL_UNCONFIRMED',
                   read ? 'none' : 'unknown',
-                  undefined,
+                  detail ? sanitizeMessage(`MCP call outcome could not be confirmed (${detail})`) : undefined,
                   error instanceof McpError ? error.rpcErrorData : undefined,
                 );
               }

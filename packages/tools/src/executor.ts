@@ -40,6 +40,7 @@ import type {
   ToolResult,
   ToolOutcome,
   ToolObservation,
+  ToolUnknownDisposition,
   ToolAttempt,
   ToolHandler,
   ToolCallId,
@@ -51,6 +52,7 @@ import type {
   ApprovalId,
   MessageId,
   RunId,
+  TurnId,
   RunConfig,
   RuntimeHooks,
   ToolPermissionPolicyRequest,
@@ -115,6 +117,7 @@ export interface Executor extends ToolExecutor {
   ): Promise<'resolved' | 'already_processed'>;
   expireOperatorRequest(requestId: ApprovalId): Promise<boolean>;
   reconcile(callId: ToolCallId, decision: ReconciliationDecision, commandId: CommandId): Promise<void>;
+  settleUnknown(runId: RunId, turnId: TurnId): Promise<readonly ToolExecution[]>;
 }
 const artifact = z.unknown().refine((value) => value !== undefined, 'artifact is required');
 const toolContent = z.array(
@@ -237,6 +240,10 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
           : undefined;
     const dynamicTeam = env.config.team ? undefined : await d.state.team?.(input.runId);
     const hasTeam = Boolean(env.config.team || dynamicTeam);
+    if (env.config.retry.toolOutcomePolicy === 'agent_first' && calls.some(isUnknownCall)) {
+      await reconcileUnknown(input, env, calls);
+      calls = await reload(d, input, calls);
+    }
     const unresolved = calls.filter((call) => call.status === 'outcome_unknown');
     const validated = new Map<ToolCallId, import('@saturn-universe/core').JsonValue>();
     const approvals: EventIntent[] = [];
@@ -660,6 +667,7 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
             call.call.id,
             decision,
             `recover:${call.attempts.at(-1)!.id}:reconcile` as CommandId,
+            false,
           );
       } catch (error) {
         if (input.signal.aborted) return;
@@ -668,7 +676,24 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
           runId: call.runId,
         });
       }
+      if (
+        env.config.retry.toolOutcomePolicy === 'agent_first' &&
+        !cancelled &&
+        !stopReason &&
+        !input.signal.aborted
+      ) {
+        const remaining = await d.reader.read(call.call.id);
+        if (isUnknownCall(remaining)) await settleUnknownCall(d, env, remaining, 'agent_first');
+      }
     }
+  }
+  async function settleUnknown(runId: RunId, turnId: TurnId): Promise<readonly ToolExecution[]> {
+    const turn = await d.state.turn(turnId);
+    if (turn.runId !== runId) throw new RuntimeError('RECONCILE_CONFLICT', 'Turn is not part of this Run');
+    const calls = (await d.reader.pending(turnId)).filter(isUnknownCall);
+    if (!calls.length) return [];
+    const env = await d.environment.load(runId, turn.agentSessionId);
+    return Promise.all(calls.map((call) => settleUnknownCall(d, env, call, 'worker_stopped')));
   }
   async function resolveApproval(
     decision: ApprovalChoice,
@@ -810,6 +835,7 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
     callId: ToolCallId,
     decision: ReconciliationDecision,
     commandId: CommandId,
+    manual = true,
   ): Promise<void> {
     const command = { type: 'tool.reconcile', toolCallId: callId, decision };
     if (await d.journal.receipt(commandId, command)) return;
@@ -827,18 +853,25 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
         'Reconciliation must describe a known result for the same call',
       );
     if (decision.kind === 'completed') await verifySuccessfulResult(d, call, decision.result);
+    const run = await d.state.run(env.route.runId);
+    const runStopped = ['cancelling', 'cancelled', 'failed', 'completed'].includes(run.status);
+    const turnStopped = ['completed', 'failed', 'interrupted'].includes(turn.status);
+    const retryGranted =
+      manual &&
+      decision.kind === 'not_applied' &&
+      !runStopped &&
+      !turnStopped &&
+      !call.retryGranted &&
+      call.attempts.length === env.config.retry.toolMaxAttemptsPerCall;
     const events = [
       d.journal.event('tool.call.reconciled', env.route, {
         toolCallId: callId,
         attemptId: call.attempts.at(-1)!.id,
         decision,
+        ...(retryGranted ? { retryGranted: true } : {}),
       }),
     ];
-    const run = await d.state.run(env.route.runId);
-    if (
-      decision.kind === 'not_applied' &&
-      ['cancelling', 'cancelled', 'failed', 'completed'].includes(run.status)
-    )
+    if (decision.kind === 'not_applied' && (runStopped || turnStopped))
       events.push(
         settlement(d, env, call, {
           toolCallId: callId,
@@ -846,7 +879,7 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
             status: 'cancelled',
             error: {
               code: 'CANCELLED',
-              message: 'Reconciled as not applied after the Run stopped',
+              message: `Reconciled as not applied after the ${runStopped ? 'Run' : 'Turn'} stopped`,
               retryable: false,
             },
           },
@@ -880,6 +913,7 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
     resolveOperatorResponse,
     expireOperatorRequest,
     reconcile,
+    settleUnknown,
     clearFileSnapshots: (runId) => fileSnapshotsByRun.delete(runId),
     clearRun(runId) {
       fileSnapshotsByRun.delete(runId);
@@ -944,7 +978,7 @@ async function invoke(
       return;
     }
     if (
-      call.attempts.length >= env.config.retry.toolMaxAttemptsPerCall ||
+      call.attempts.length >= env.config.retry.toolMaxAttemptsPerCall + Number(call.retryGranted === true) ||
       (!call.attempts.length &&
         isLimited(env.config.limits.maxToolCalls) &&
         run.toolCallsStarted >= env.config.limits.maxToolCalls) ||
@@ -1270,7 +1304,9 @@ async function invokeObservation(
       toolCallId: call.call.id,
       attemptId,
     });
-    await unknown(d, env, call, `Tool invocation ended without a known result (${diagnosticId})`);
+    const reason = `Tool invocation ended without a known result (${diagnosticId})`;
+    const code = definition.source.kind === 'mcp' ? 'MCP_CALL_UNCONFIRMED' : 'TOOL_INVOCATION_FAILED';
+    await unknown(d, env, call, reason, unknownError(code, reason), input.signal);
     return;
   } finally {
     clearTimeout(timer);
@@ -1296,10 +1332,17 @@ async function invokeObservation(
           },
         },
       };
-    await unknown(d, env, call, 'Adapter returned an invalid observation');
+    const reason = 'Adapter returned an invalid observation';
+    await unknown(d, env, call, reason, unknownError('TOOL_INVALID_OBSERVATION', reason), input.signal);
     return;
   }
-  if (observation.effect === 'unknown') {
+  const unconfirmedMcp =
+    env.config.retry.toolOutcomePolicy === 'agent_first' &&
+    definition.source.kind === 'mcp' &&
+    observation.outcome.status === 'error' &&
+    observation.outcome.error.code === 'MCP_CALL_UNCONFIRMED';
+  if (observation.effect === 'unknown' || unconfirmedMcp) {
+    if (unconfirmedMcp) observation = { ...observation, effect: 'unknown' };
     if (observation.outcome.status === 'success') {
       const content: ContentPart[] = [];
       for (const part of observation.outcome.content) {
@@ -1312,7 +1355,7 @@ async function invokeObservation(
       }
       observation = { ...observation, outcome: { ...observation.outcome, content } };
     }
-    await unknown(d, env, call, 'Adapter reported an unknown outcome', observation);
+    await unknown(d, env, call, 'Adapter reported an unknown outcome', observation, input.signal);
     return;
   }
   return observation;
@@ -1449,9 +1492,10 @@ async function unknown(
   call: ToolExecution,
   reason: string,
   observation?: ToolObservation,
+  invocationSignal?: AbortSignal,
 ): Promise<void> {
   const attempt = call.attempts.at(-1)!;
-  await d.journal.append(`recover:${attempt.id}:unknown`, [
+  const events = [
     d.journal.event('tool.call.outcome_unknown', env.route, {
       toolCallId: call.call.id,
       attemptId: attempt.id,
@@ -1459,7 +1503,79 @@ async function unknown(
       ...(observation ? { observation } : {}),
     }),
     d.journal.event('step.interrupted', env.route, { stepId: attempt.stepId, reason }),
-  ]);
+  ];
+  const unconfirmedMcp =
+    call.definition?.source.kind === 'mcp' &&
+    observation?.outcome.status === 'error' &&
+    observation.outcome.error.code === 'MCP_CALL_UNCONFIRMED';
+  if (
+    env.config.retry.toolOutcomePolicy === 'agent_first' &&
+    invocationSignal &&
+    !invocationSignal.aborted &&
+    (call.definition?.effects !== 'read' || unconfirmedMcp)
+  )
+    events.push(settlement(d, env, call, unknownToolResult(call, 'agent_first', reason, observation)));
+  await d.journal.append(`recover:${attempt.id}:unknown`, events);
+}
+
+function isUnknownCall(call: ToolExecution): boolean {
+  return call.status === 'outcome_unknown';
+}
+
+function unknownError(code: string, message: string): ToolObservation {
+  return { effect: 'unknown', outcome: { status: 'error', error: { code, message, retryable: false } } };
+}
+
+function unknownToolResult(
+  call: ToolExecution,
+  disposition: ToolUnknownDisposition,
+  reason: string,
+  observation?: ToolObservation,
+): ToolResult {
+  const outcome = observation?.outcome;
+  const failure = outcome && outcome.status !== 'success' ? outcome.error : undefined;
+  const evidenceRef = observation?.evidenceRef ?? `tool-call:${call.call.id}`;
+  const inspect =
+    call.call.toolName === 'stop_process'
+      ? 'Inspect the managed process and its descendants.'
+      : call.call.toolName === 'write_process'
+        ? 'Inspect the managed process status and output.'
+        : 'Inspect the affected resource using an available read or status operation.';
+  return {
+    toolCallId: call.call.id,
+    effect: 'unknown',
+    evidenceRef,
+    unknownDisposition: disposition,
+    outcome: {
+      status: 'error',
+      error: {
+        code: failure?.code ?? 'TOOL_OUTCOME_UNKNOWN',
+        message: `${failure?.message ?? reason} Side effects are unconfirmed. ${inspect} Verify the state before repeating the operation. Evidence: ${evidenceRef}.`,
+        retryable: false,
+      },
+      ...(outcome?.data === undefined ? {} : { data: outcome.data }),
+    },
+  };
+}
+
+async function settleUnknownCall(
+  d: ExecutorDependencies,
+  env: ExecutionEnvironment,
+  call: ToolExecution,
+  disposition: ToolUnknownDisposition,
+): Promise<ToolExecution> {
+  const reason = call.unknownEvidence?.reason ?? 'The tool outcome is unconfirmed.';
+  const result = unknownToolResult(call, disposition, reason, call.unknownEvidence?.observation);
+  try {
+    await d.journal.append(`attempt:${call.attempts.at(-1)!.id}:settle-unknown`, [
+      settlement(d, env, call, result),
+    ]);
+  } catch (error) {
+    const latest = await d.reader.read(call.call.id);
+    if (isUnknownCall(latest)) throw error;
+    return latest;
+  }
+  return d.reader.read(call.call.id);
 }
 function context(
   d: ExecutorDependencies,

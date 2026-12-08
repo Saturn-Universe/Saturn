@@ -386,6 +386,7 @@ it('allows main agent to run without a wall-clock deadline while enforcing subag
     config: {
       ...(await import('./fixtures/event-fixtures.js')).config,
       limits: unlimitedLimits,
+      retry: { ...config.retry, toolOutcomePolicy: 'agent_first' },
       team: {
         concurrency: 1,
         members: [
@@ -519,6 +520,7 @@ it('isolates a single worker hitting subagentMaxModelAttempts while sibling work
   const f = await runtimeHarness({
     config: {
       ...baseConfig,
+      retry: { ...baseConfig.retry, toolOutcomePolicy: 'agent_first' },
       limits: {
         ...baseLimits,
         maxModelAttempts: 0,

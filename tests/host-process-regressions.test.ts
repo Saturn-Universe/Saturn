@@ -176,7 +176,7 @@ describe('Host restart and recovery', () => {
   async function harness(
     model?: Parameters<typeof modelFixture>[0],
     counter: { approval: 'ask' | 'allow' | 'deny'; holdAfterApply?: boolean } = { approval: 'ask' },
-    limits: { wallTimeMs?: number } = {},
+    { manualToolReview = false, ...limits }: { wallTimeMs?: number; manualToolReview?: boolean } = {},
   ) {
     const root = await mkdtemp(path.resolve('.tmp/m2-host-'));
     const fixture = await modelFixture(model);
@@ -221,7 +221,12 @@ describe('Host restart and recovery', () => {
           config: {
             ...config,
             limits: { ...config.limits, maxTotalTokens: 1000000, modelTimeoutMs: 5000, ...limits },
-            retry: { ...config.retry, baseDelayMs: 1, maxDelayMs: 2 },
+            retry: {
+              ...config.retry,
+              baseDelayMs: 1,
+              maxDelayMs: 2,
+              ...(manualToolReview ? { toolOutcomePolicy: 'manual_review' } : {}),
+            },
           },
         },
       });
@@ -482,7 +487,7 @@ describe('Host restart and recovery', () => {
         ),
       }),
       { approval: 'allow', holdAfterApply: true },
-      { wallTimeMs: 7_000 * restartTimeScale },
+      { wallTimeMs: 7_000 * restartTimeScale, manualToolReview: true },
     );
     try {
       const task = await f.submit();
@@ -528,6 +533,7 @@ describe('Host restart and recovery', () => {
         ),
       }),
       { approval: 'allow', holdAfterApply: true },
+      { manualToolReview: true },
     );
     try {
       const task = await f.submit();
@@ -614,12 +620,54 @@ describe('Host restart and recovery', () => {
     }
   }, 30000);
 
+  it('recovers a Host crash in agent-first mode without replaying a write', async () => {
+    const f = await harness(
+      (_body, index) => ({
+        response: nativeResponse([index === 0 ? callItem('counter', '{"delta":1}') : textItem('Recovered')]),
+      }),
+      { approval: 'allow', holdAfterApply: true },
+    );
+    try {
+      const {
+        result: { runId },
+      } = await f.submit();
+      const ledger = path.join(f.root, '.saturn/counter/effects.jsonl');
+      await until(
+        () => readFile(ledger, 'utf8').catch(() => ''),
+        (text) => text.includes('executionKey'),
+      );
+      await f.crash();
+      expect((await f.restart()).epoch).toBe(2);
+      const { result } = await until(
+        () => f.query(runId),
+        ({ result }) => result.status === 'completed',
+      );
+      expect(result).toMatchObject({
+        unresolvedCallIds: [],
+        tools: [{ status: 'settled', attempts: [{ number: 1 }], result: { effect: 'unknown' } }],
+      });
+      expect(f.fixture.requests).toHaveLength(2);
+      const wireInput = f.fixture.requests[1]!.body.input as { type: string; output?: string }[];
+      const output = wireInput.find((item) => item.type === 'function_call_output')?.output;
+      expect(output && JSON.parse(output)).toMatchObject({
+        status: 'error',
+        effect: 'unknown',
+        evidence_ref: expect.stringMatching(/^tool-call:/),
+      });
+      expect((await readFile(ledger, 'utf8')).trim().split('\n')).toHaveLength(1);
+      await f.shutdown();
+    } finally {
+      await f.close();
+    }
+  }, 30000);
+
   it('identifies the unknown call blocking a new turn after cancelling and restarting the Host', async () => {
     const f = await harness(
       (_body, index) => ({
         response: index === 0 ? nativeResponse([callItem('counter', '{"delta":1}')]) : nativeResponse(),
       }),
       { approval: 'allow', holdAfterApply: true },
+      { manualToolReview: true },
     );
     try {
       const {

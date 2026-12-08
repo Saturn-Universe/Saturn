@@ -2449,6 +2449,37 @@ it('shares pending operator requests across timelines and dispatches a response 
   }
 });
 
+it('dispatches reconciliation immediately and explains queued slash commands during a follow', async () => {
+  const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const tui = createOrbitalTui({
+    hints: SLASH_COMMAND_HINTS,
+    initialModel: model({ activeRun: true, reconciliationPending: true }),
+  });
+  const immediate = vi.fn();
+  tui.onImmediateSubmission(immediate);
+  const screen = () => stripAnsi(String(output.mock.calls.at(-1)?.[0]));
+  try {
+    tui.enter();
+    expect(screen()).toContain('/reconcile · 工具操作结果待核对');
+    process.stdin.emit('data', '/reconcile\r');
+    expect(immediate).toHaveBeenCalledExactlyOnceWith('/reconcile');
+    process.stdin.emit('data', '/compact run-1\r');
+    expect(screen()).toContain('命令已加入队列');
+    await expect(tui.waitForSubmission()).resolves.toBe('/compact run-1');
+
+    tui.updateTelemetry({ reconciliationPending: false });
+    tui.renderNow();
+    expect(screen()).not.toContain('/reconcile · 工具操作结果待核对');
+  } finally {
+    tui.leave();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
 it('displays boardUrl in the sidebar at wide width and in dock status at narrow width', () => {
   const wideFrame = renderOrbitalFrame(
     model({

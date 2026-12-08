@@ -11,6 +11,7 @@ export const modeRetrySchema = z
   .strictObject({
     model_max_attempts_per_call: positive.optional(),
     tool_max_attempts_per_call: positive.optional(),
+    tool_outcome_policy: z.enum(['agent_first', 'manual_review']).optional(),
     base_delay_ms: positive.optional(),
     max_delay_ms: positive.optional(),
     transport_base_delay_ms: positive.optional(),
@@ -38,6 +39,7 @@ export function readModeRetry(raw: z.output<typeof modeRetrySchema>): Partial<Re
   const {
     model_max_attempts_per_call,
     tool_max_attempts_per_call,
+    tool_outcome_policy,
     base_delay_ms,
     max_delay_ms,
     transport_base_delay_ms,
@@ -50,6 +52,7 @@ export function readModeRetry(raw: z.output<typeof modeRetrySchema>): Partial<Re
     ...(tool_max_attempts_per_call !== undefined
       ? { toolMaxAttemptsPerCall: tool_max_attempts_per_call }
       : {}),
+    ...(tool_outcome_policy === undefined ? {} : { toolOutcomePolicy: tool_outcome_policy }),
     ...(base_delay_ms !== undefined ? { baseDelayMs: base_delay_ms } : {}),
     ...(max_delay_ms !== undefined ? { maxDelayMs: max_delay_ms } : {}),
     ...(transport_base_delay_ms !== undefined ? { transportBaseDelayMs: transport_base_delay_ms } : {}),
@@ -61,15 +64,18 @@ export function resolveRetryPolicy(
   mode?: Partial<RetryPolicy>,
   explicit?: Partial<RetryPolicy>,
 ): RetryPolicy {
-  const policy: RetryPolicy = {
-    modelMaxAttemptsPerCall: 3,
-    toolMaxAttemptsPerCall: 1,
+  const retry: RetryPolicy = {
+    modelMaxAttemptsPerCall: 7,
+    toolMaxAttemptsPerCall: 3,
+    toolOutcomePolicy: 'agent_first',
     baseDelayMs: 2000,
     maxDelayMs: 5000,
     ...mode,
     ...explicit,
   };
+  const { toolOutcomePolicy: outcomePolicy, ...policy } = retry;
   if (
+    (outcomePolicy !== 'agent_first' && outcomePolicy !== 'manual_review') ||
     Object.values(policy).some((value) => !Number.isSafeInteger(value) || value < 1) ||
     policy.baseDelayMs > policy.maxDelayMs ||
     (policy.transportBaseDelayMs ?? 2_000) > (policy.transportMaxDelayMs ?? 30_000)
@@ -79,7 +85,7 @@ export function resolveRetryPolicy(
       'Retry values must be positive integers and base delay must not exceed max delay',
     );
   }
-  return policy;
+  return retry;
 }
 
 export function readModeCompaction(raw: z.output<typeof modeCompactionSchema>): AutoCompactionOptions {
