@@ -78,12 +78,47 @@ async function writeWindowsClipboard(text: string): Promise<boolean> {
   });
 }
 
+async function writeCommandClipboard(
+  executable: string,
+  args: readonly string[],
+  text: string,
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    const child = spawn(executable, [...args], {
+      stdio: ['pipe', 'ignore', 'ignore'],
+      windowsHide: true,
+      timeout: 3000,
+    });
+    child.once('error', () => resolve(false));
+    child.once('close', (code) => resolve(code === 0));
+    child.stdin.on('error', () => resolve(false));
+    child.stdin.end(text, 'utf8');
+  });
+}
+
+async function writePosixClipboard(text: string): Promise<boolean> {
+  if (process.platform === 'darwin') {
+    return writeCommandClipboard('pbcopy', [], text);
+  }
+  if (process.platform === 'linux') {
+    if (process.env.WAYLAND_DISPLAY && (await writeCommandClipboard('wl-copy', [], text))) {
+      return true;
+    }
+    if (process.env.DISPLAY) {
+      if (await writeCommandClipboard('xclip', ['-selection', 'clipboard'], text)) return true;
+      if (await writeCommandClipboard('xsel', ['--clipboard', '--input'], text)) return true;
+    }
+  }
+  return false;
+}
+
 export async function copySelection(text: string, send: (sequence: string) => void) {
   if (
     (process.platform === 'win32' || process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP) &&
     (await writeWindowsClipboard(text))
   )
     return 'copied';
+  if (await writePosixClipboard(text)) return 'copied';
   if (process.env.TERM === 'dumb' || Buffer.byteLength(text) > 64 * 1024) return 'unavailable';
   const payload = Buffer.from(text, 'utf8').toString('base64');
   const sequence = '\x1b]52;c;' + payload + '\x07';

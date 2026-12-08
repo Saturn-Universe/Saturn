@@ -1,6 +1,7 @@
 import { PassThrough } from 'node:stream';
 import { expect, it, vi } from 'vitest';
 import { chooseFromPages, chooseManyFromPages, chooseInTerminal } from './choice-menu.js';
+import { askChoice } from './menu.js';
 
 const items = Array.from({ length: 20 }, (_, index) => ({
   label: `model-${index + 1}`,
@@ -67,4 +68,21 @@ it('confirms only checked rows across pages and search, with space toggling the 
 it('accepts specific model numbers in the numbered fallback', async () => {
   const question = vi.fn().mockResolvedValueOnce('n').mockResolvedValueOnce('19, 2, 19');
   await expect(chooseManyFromPages({ question }, () => {}, 'Model', items)).resolves.toEqual([18, 1]);
+});
+
+it('uses interactive arrow-key choose() in askChoice when supported by the prompt', async () => {
+  const choose = vi.fn(async () => 1);
+  const question = vi.fn();
+  const printed: string[] = [];
+  const selected = await askChoice(
+    { question, choose, close() {} },
+    (line) => printed.push(line),
+    '选择操作',
+    ['第一项', '第二项'],
+    0,
+  );
+  expect(selected).toBe(1);
+  expect(choose).toHaveBeenCalledWith('选择操作', [{ label: '第一项', detail: '默认' }, { label: '第二项' }]);
+  expect(question).not.toHaveBeenCalled();
+  expect(printed).toEqual([]);
 });

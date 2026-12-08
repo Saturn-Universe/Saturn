@@ -601,6 +601,29 @@ function renderDockStatus(model: OrbitalViewModel, cols: number, p: Painter, hid
   if (model.boardUrl && !hideBoard) {
     lines.push(fitCell(p.cyan(`Board: ${terminalText(model.boardUrl)}`), cols));
   }
+  if (!hideBoard) {
+    const narrowParts: string[] = [];
+    if (model.todos.length > 0) {
+      const done = model.todos.filter((item) => item.status === 'completed').length;
+      narrowParts.push(`TODO ${done}/${model.todos.length}`);
+    }
+    const activeWorkers = model.satellites.filter(
+      (sat) => sat.role === 'worker' && !isTerminalSatelliteStatus(sat.status),
+    ).length;
+    if (activeWorkers > 0) {
+      narrowParts.push(`卫星 ${activeWorkers} 活跃`);
+    }
+    if (model.collaboration) {
+      narrowParts.push(
+        model.collaboration.kind === 'remote'
+          ? `远程 ${terminalText(model.collaboration.member)} (${model.collaboration.role})`
+          : `协作在线 ${model.collaboration.members.length} 人`,
+      );
+    }
+    if (narrowParts.length > 0) {
+      lines.push(fitCell(p.dim(narrowParts.join(' · ')), cols));
+    }
+  }
   if (model.pauseReason && !model.activeRun && !model.approvalPrompt) {
     const { label, action } = pausePrompt(model.pauseReason);
     lines.push(fitCell(p.yellow(`已暂停 · ${label}`), cols));
@@ -947,7 +970,7 @@ function renderPaletteOverlay(
     const rows: string[] = [topBorder];
     const options = palette.options.slice(start, start + visibleCount);
     if (!options.length) {
-      const emptyMsg = palette.partial ? `No matching args (${palette.partial})` : 'Type argument value...';
+      const emptyMsg = palette.partial ? `无匹配参数 (${palette.partial})` : '输入参数值...';
       rows.push(`${p.cyan('│')} ${fitCell(p.dim(emptyMsg), innerWidth)} ${p.cyan('│')}`);
     } else {
       const valColWidth = Math.min(20, Math.max(10, ...options.map((opt) => stringDisplayWidth(opt.value))));
@@ -982,7 +1005,7 @@ function renderPaletteOverlay(
 
   const rows: string[] = [topBorder];
   if (!items.length) {
-    rows.push(`${p.cyan('│')} ${fitCell(p.dim('No matching commands'), innerWidth)} ${p.cyan('│')}`);
+    rows.push(`${p.cyan('│')} ${fitCell(p.dim('无匹配命令'), innerWidth)} ${p.cyan('│')}`);
   } else {
     for (let i = 0; i < items.length; i++) {
       const item = items[i]!;
@@ -1834,13 +1857,8 @@ function renderInputDock(
         ? `⚠ sandbox:${model.sandbox.backend}→host`
         : `sandbox:${model.sandbox.backend}${model.sandbox.activeContainers > 0 ? `(${model.sandbox.activeContainers})` : ''}`
       : undefined;
-  const titleText = truncateDisplay(
-    `─ Saturn${modeBadge ? ` · ${modeBadge}` : ''}${sandboxBadge ? ` · ${sandboxBadge}` : ''}${model.permissionMode ? ` · ${model.permissionMode}` : ''} `,
-    cols - 2,
-  );
+  const suffixBadges = [sandboxBadge, model.permissionMode].filter(Boolean).join(' · ');
   const borderColor = model.activeRun ? p.cyan : p.gold;
-  const topFill = Math.max(0, cols - 2 - stringDisplayWidth(titleText));
-  const topBorder = borderColor(`╭${titleText}${'─'.repeat(topFill)}╮`);
   const botBorder = borderColor(`╰${'─'.repeat(Math.max(0, cols - 2))}╯`);
 
   const innerWidth = Math.max(4, cols - 8);
@@ -1873,9 +1891,12 @@ function renderInputDock(
   );
   const maxInputLines = Math.max(
     1,
-    Math.min(4, maxDockLines - 2 - headerLines.length - metadata.length - status.length),
+    Math.min(
+      maxDockLines >= 14 ? 6 : 4,
+      maxDockLines - 2 - headerLines.length - metadata.length - status.length,
+    ),
   );
-  const lines: string[] = [...headerLines, topBorder];
+  const inputLines: string[] = [];
 
   let cursorInputRowOffset = topBorderIndex + 1;
   let cursorCol = Math.min(cols - 1, 6);
@@ -1888,7 +1909,9 @@ function renderInputDock(
   if (!model.buffer.length) {
     const placeholder = truncateDisplay('输入任务或 / 命令...', innerWidth);
     const pad = ' '.repeat(Math.max(0, innerWidth - stringDisplayWidth(placeholder)));
-    lines.push(`${borderColor('│')} ${p.brightCyan('◎ >')} ${p.dim(placeholder)}${pad} ${borderColor('│')}`);
+    inputLines.push(
+      `${borderColor('│')} ${p.brightCyan('◎ >')} ${p.dim(placeholder)}${pad} ${borderColor('│')}`,
+    );
   } else {
     const visualLines = wrapBuffer(model.buffer, innerWidth);
     const active = locateCursor(visualLines, model.cursor);
@@ -1904,7 +1927,7 @@ function renderInputDock(
       const vline = visualLines[i]!;
       const lead = i === 0 ? p.brightCyan('◎ >') : '   ';
       const content = padEndDisplay(truncateDisplay(vline.text, innerWidth), innerWidth);
-      lines.push(`${borderColor('│')} ${lead} ${content} ${borderColor('│')}`);
+      inputLines.push(`${borderColor('│')} ${lead} ${content} ${borderColor('│')}`);
     }
     composerRows = visualLines.map((vline, i) => ({
       text: vline.text,
@@ -1917,6 +1940,24 @@ function renderInputDock(
       topBorderIndex + 1 + Math.max(0, Math.min(visibleInputCount - 1, active.row - composerScrollOffset));
     cursorCol = Math.min(cols - 2, 6 + active.col);
   }
+
+  const scrollTag =
+    composerMaxScroll > 0
+      ? ` ${composerScrollOffset > 0 ? '▲' : ''}${composerScrollOffset < composerMaxScroll ? '▼' : ''} `
+      : '';
+  const titleBudget = Math.max(0, cols - 2 - stringDisplayWidth(scrollTag));
+  let rawTitle = `─ Saturn${modeBadge ? ` · ${modeBadge}` : ''}${suffixBadges ? ` · ${suffixBadges}` : ''} `;
+  if (modeBadge && suffixBadges && stringDisplayWidth(rawTitle) > titleBudget) {
+    const fixedWidth = stringDisplayWidth(`─ Saturn ·  · ${suffixBadges} `);
+    const modeBudget = titleBudget - fixedWidth;
+    if (modeBudget >= 6) {
+      rawTitle = `─ Saturn · ${truncateDisplay(modeBadge, modeBudget)} · ${suffixBadges} `;
+    }
+  }
+  const titleText = truncateDisplay(rawTitle, titleBudget);
+  const topFill = Math.max(0, cols - 2 - stringDisplayWidth(titleText) - stringDisplayWidth(scrollTag));
+  const topBorder = borderColor(`╭${titleText}${'─'.repeat(topFill)}${scrollTag}╮`);
+  const lines: string[] = [...headerLines, topBorder, ...inputLines];
 
   lines.push(botBorder);
 
@@ -2467,7 +2508,29 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       else keyboardInput.write(text);
     },
     ({ x, y, direction }) => {
-      if (sideQuestion || choicePicker || secretPrompt || providerWizard) return;
+      if (sideQuestion) {
+        const scroll = Math.max(
+          0,
+          Math.min(lastFrame?.sideQuestionMaxScroll ?? 0, sideQuestion.scroll + direction * 3),
+        );
+        if (scroll !== sideQuestion.scroll) {
+          sideQuestion = { ...sideQuestion, scroll };
+          renderNow();
+        }
+        return;
+      }
+      if (choicePicker) {
+        const next = Math.max(
+          0,
+          Math.min(choicePicker.options.length - 1, choicePicker.selectedIndex + direction),
+        );
+        if (next !== choicePicker.selectedIndex) {
+          choicePicker = { ...choicePicker, selectedIndex: next };
+          renderNow();
+        }
+        return;
+      }
+      if (secretPrompt || providerWizard) return;
       if (viewport && x >= 1 && x <= viewport.columns && y >= 1 && y <= viewport.rows) {
         scrollBy(-direction * 3);
         if (selection?.target === 'feed' && selection.dragging && lastFrame) {
@@ -2933,8 +2996,22 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     }
 
     if (sideQuestion) {
-      if (['escape', 'return', 'enter', 'space'].includes(key.name ?? '')) {
+      if (key.name === 'escape' || key.name === 'return' || key.name === 'enter' || str === 'q') {
         closeSideQuestion();
+        return;
+      }
+      if (key.name === 'space') {
+        const maxScroll = lastFrame?.sideQuestionMaxScroll ?? 0;
+        if (sideQuestion.scroll < maxScroll) {
+          sideQuestion = { ...sideQuestion, scroll: Math.min(maxScroll, sideQuestion.scroll + 6) };
+          renderNow();
+        } else {
+          closeSideQuestion();
+        }
+        return;
+      }
+      if (str === 'c' || (key.ctrl && key.name === 'y')) {
+        if (sideQuestion.result) triggerCopySelection(sideQuestion.result);
         return;
       }
       if (key.name === 'up' || key.name === 'down' || key.name === 'pageup' || key.name === 'pagedown') {
@@ -2979,6 +3056,12 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     }
 
     if (key.ctrl && key.name === 'b') {
+      const cols = Math.max(20, stdout.columns ?? 100);
+      if (cols < 100) {
+        statusHint = `当前终端宽度 ${cols} 列，需至少 100 列才可显示侧栏`;
+        renderNow();
+        return;
+      }
       const nextShow = !telemetry.showSidebar;
       telemetry = { ...telemetry, showSidebar: nextShow };
       if (!nextShow) focusArea = 'composer';
@@ -3103,6 +3186,10 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     }
 
     const enter = key.name === 'return' || key.name === 'enter';
+    if (enter && key.shift) {
+      insertText('\n');
+      return;
+    }
     if (enter && key.meta) return;
     if (enter && key.ctrl && (telemetry.activeRun || telemetry.thinking)) {
       steerSubmission();

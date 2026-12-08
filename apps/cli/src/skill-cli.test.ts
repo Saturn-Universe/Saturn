@@ -180,4 +180,78 @@ describe('saturn skill CLI', () => {
     expect(parsed.ok).toBe(true);
     expect(parsed.skills.map((s) => s.name)).toContain('demo');
   });
+
+  it('supports skill show, skill check, atomic --force overwrite, git arg hardening, and unknown command hints', async () => {
+    const root = await makeTempDir('saturn-skill-ergonomics-');
+    const workdir = path.join(root, 'workspace');
+    const saturnHome = path.join(root, 'home', '.saturn');
+    const srcV1 = path.join(root, 'src-v1');
+    const srcV2 = path.join(root, 'src-v2');
+    const brokenSkill = path.join(root, 'broken');
+    const env = { ...process.env, SATURN_HOME: saturnHome };
+
+    await mkdir(workdir, { recursive: true });
+    await mkdir(srcV1, { recursive: true });
+    await mkdir(srcV2, { recursive: true });
+    await mkdir(brokenSkill, { recursive: true });
+    await writeFile(path.join(srcV1, 'SKILL.md'), '---\nname: checker\ndescription: Version 1\n---\n# V1\n');
+    await writeFile(path.join(srcV2, 'SKILL.md'), '---\nname: checker\ndescription: Version 2\n---\n# V2\n');
+    await writeFile(path.join(brokenSkill, 'README.md'), 'missing SKILL.md');
+
+    await addSkillCli(workdir, srcV1, { scope: 'user', env });
+    await addSkillCli(workdir, srcV2, { scope: 'user', force: true, env });
+
+    let out = '';
+    vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string) => {
+      out += String(chunk);
+      return true;
+    }) as typeof process.stdout.write);
+
+    await runSkillCommand(['show', 'checker', '--json'], workdir, env);
+    const shown = JSON.parse(out) as { ok: boolean; skill: { name: string; content: string } };
+    expect(shown.ok).toBe(true);
+    expect(shown.skill.name).toBe('checker');
+    expect(shown.skill.content).toContain('# V2');
+
+    out = '';
+    await runSkillCommand(['check', srcV2, '--json'], workdir, env);
+    const checked = JSON.parse(out) as { ok: boolean; skills: { ok: boolean; name: string }[] };
+    expect(checked.ok).toBe(true);
+    expect(checked.skills[0]).toMatchObject({ ok: true, name: 'checker' });
+
+    await expect(runSkillCommand(['check', brokenSkill], workdir, env)).rejects.toMatchObject({
+      code: 'SKILL_INVALID',
+    });
+
+    // Reject leading '-' git argument injection
+    await expect(addSkillCli(workdir, 'github:-evil/repo', { env })).rejects.toMatchObject({ code: 'USAGE' });
+    await expect(
+      addSkillCli(workdir, 'https://example.com/repo.git#--upload-pack=evil', { env }),
+    ).rejects.toMatchObject({ code: 'USAGE' });
+
+    // Unknown subcommand produces helpful suggestion
+    await expect(runSkillCommand(['shwo'], workdir, env)).rejects.toThrow(/saturn skill show/);
+  });
+
+  it('falls through to user config [skills] when workspace config.toml has no [skills] section', async () => {
+    const root = await makeTempDir('saturn-skill-legacy-');
+    const workdir = path.join(root, 'workspace');
+    const saturnHome = path.join(root, 'home', '.saturn');
+    const extraSkillDir = path.join(workdir, 'custom-skill');
+    await mkdir(path.join(workdir, '.saturn'), { recursive: true });
+    await mkdir(saturnHome, { recursive: true });
+    await mkdir(extraSkillDir, { recursive: true });
+    await writeFile(
+      path.join(extraSkillDir, 'SKILL.md'),
+      '---\nname: legacy-user-skill\ndescription: From user config\n---\nBody\n',
+    );
+    await writeFile(path.join(workdir, '.saturn', 'config.toml'), 'version = 1\n');
+    await writeFile(
+      path.join(saturnHome, 'config.toml'),
+      'version = 1\n[skills.legacy-user-skill]\npath = "custom-skill/SKILL.md"\n',
+    );
+
+    const listed = await listDiscoveredSkillsCli(workdir, { ...process.env, SATURN_HOME: saturnHome });
+    expect(listed.some((s) => s.name === 'legacy-user-skill')).toBe(true);
+  });
 });

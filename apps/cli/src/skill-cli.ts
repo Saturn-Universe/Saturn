@@ -6,6 +6,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rename,
@@ -32,7 +33,7 @@ import {
 } from '@saturn-universe/protocol';
 import type { DiscoveredSkill, ExplicitSkillEntry } from '@saturn-universe/protocol';
 import { CliError, CommandError, UsageError } from './cli-diagnostics.js';
-import { topicHelp } from './cli-help.js';
+import { topicHelp, unknownCommand } from './cli-help.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -42,6 +43,12 @@ interface ParsedGitRef {
   readonly repoUrl: string;
   readonly subpath?: string;
   readonly ref?: string;
+}
+
+function assertSafeGitArg(value: string, label: string): void {
+  if (value.startsWith('-') || /[\x00-\x1f\x7f]/.test(value)) {
+    throw new UsageError(`Invalid ${label}.`);
+  }
 }
 
 function parseRemoteSkillSource(source: string): ParsedGitRef | undefined {
@@ -55,6 +62,9 @@ function parseRemoteSkillSource(source: string): ParsedGitRef | undefined {
       throw new UsageError('Invalid github: skill reference. Expected github:owner/repo[/subpath].');
     }
     const [owner, repo, ...subParts] = parts;
+    assertSafeGitArg(owner!, 'GitHub owner');
+    assertSafeGitArg(repo!, 'GitHub repository');
+    if (ref) assertSafeGitArg(ref, 'Git branch or tag');
     const repoName = repo!.endsWith('.git') ? repo! : `${repo!}.git`;
     const subpath = subParts.length ? subParts.join('/') : undefined;
     return {
@@ -67,6 +77,8 @@ function parseRemoteSkillSource(source: string): ParsedGitRef | undefined {
     const hashIdx = source.indexOf('#');
     const repoUrl = hashIdx >= 0 ? source.slice(0, hashIdx) : source;
     const ref = hashIdx >= 0 ? source.slice(hashIdx + 1).trim() || undefined : undefined;
+    assertSafeGitArg(repoUrl, 'Git repository URL');
+    if (ref) assertSafeGitArg(ref, 'Git branch or tag');
     return {
       repoUrl,
       ...(ref ? { ref } : {}),
@@ -80,13 +92,18 @@ async function runGit(args: readonly string[], cwd?: string): Promise<void> {
     await execFileAsync('git', [...args], {
       ...(cwd ? { cwd } : {}),
       windowsHide: true,
+      timeout: 60_000,
       maxBuffer: 4 * 1024 * 1024,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
     });
   } catch (error) {
+    const err = error as NodeJS.ErrnoException & { killed?: boolean; signal?: string };
     const detail =
-      (error as NodeJS.ErrnoException).code === 'ENOENT'
+      err.code === 'ENOENT'
         ? '`git` executable is required to install remote skills.'
-        : 'Could not clone the Skill. Check the Git URL, access, and branch or tag.';
+        : err.killed || err.signal === 'SIGTERM'
+          ? 'Git clone timed out after 60s. Check network connectivity and repository credentials.'
+          : 'Could not clone the Skill. Check the Git URL, access, and branch or tag.';
     throw new CommandError('SKILL_INSTALL_FAILED', detail);
   }
 }
@@ -102,13 +119,14 @@ async function cloneSkillSource(remote: ParsedGitRef, cloneDir: string): Promise
         '--filter=blob:none',
         '--sparse',
         ...branchArgs,
+        '--',
         remote.repoUrl,
         cloneDir,
       ]);
-      await runGit(['-C', cloneDir, 'sparse-checkout', 'set', '--no-cone', remote.subpath]);
+      await runGit(['-C', cloneDir, 'sparse-checkout', 'set', '--no-cone', '--', remote.subpath]);
     } catch {
       await rm(cloneDir, { recursive: true, force: true });
-      await runGit(['clone', '--depth', '1', ...branchArgs, remote.repoUrl, cloneDir]);
+      await runGit(['clone', '--depth', '1', ...branchArgs, '--', remote.repoUrl, cloneDir]);
     }
     const candidate = path.resolve(cloneDir, remote.subpath);
     if (!isInsideSkillDir(cloneDir, candidate)) {
@@ -116,7 +134,7 @@ async function cloneSkillSource(remote: ParsedGitRef, cloneDir: string): Promise
     }
     return candidate;
   }
-  await runGit(['clone', '--depth', '1', ...branchArgs, remote.repoUrl, cloneDir]);
+  await runGit(['clone', '--depth', '1', ...branchArgs, '--', remote.repoUrl, cloneDir]);
   return cloneDir;
 }
 
@@ -131,7 +149,6 @@ async function readLegacyExplicitSkills(
       if (parsed.skills && typeof parsed.skills === 'object' && !Array.isArray(parsed.skills)) {
         return parsed.skills as unknown as Readonly<Record<string, ExplicitSkillEntry>>;
       }
-      return undefined;
     } catch {
       // Try next config candidate.
     }
@@ -253,6 +270,8 @@ export async function addSkillCli(
 
     await mkdir(targetRoot, { recursive: true });
     const stagingDir = path.join(targetRoot, `.staging-${finalName}-${randomUUID()}`);
+    const backupDir = path.join(targetRoot, `.backup-${finalName}-${randomUUID()}`);
+    let movedToBackup = false;
     try {
       await copySkillTreeSafely(inspected.rootDir, stagingDir);
       if (options.name?.trim()) {
@@ -261,11 +280,20 @@ export async function addSkillCli(
         await writeFile(stagedMd, rewriteSkillFrontmatterName(originalMd, finalName), 'utf8');
       }
       if (options.force && (await pathExists(targetDir))) {
-        await rm(targetDir, { recursive: true, force: true });
+        await rename(targetDir, backupDir);
+        movedToBackup = true;
       }
       await rename(stagingDir, targetDir);
+      if (movedToBackup) {
+        await rm(backupDir, { recursive: true, force: true }).catch(() => {});
+      }
+    } catch (error) {
+      if (movedToBackup && !(await pathExists(targetDir))) {
+        await rename(backupDir, targetDir).catch(() => {});
+      }
+      throw error;
     } finally {
-      await rm(stagingDir, { recursive: true, force: true });
+      await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
     }
 
     return {
@@ -312,7 +340,81 @@ export async function removeSkillCli(
 function parseScopeFlag(raw: string | undefined): 'user' | 'project' | undefined {
   if (raw === undefined) return undefined;
   if (raw === 'user' || raw === 'project') return raw;
-  throw new CliError('USAGE');
+  throw new UsageError('--scope 仅支持 user 或 project。');
+}
+
+export interface SkillCheckEntry {
+  readonly path: string;
+  readonly scope?: 'user' | 'project';
+  readonly ok: boolean;
+  readonly name?: string;
+  readonly description?: string;
+  readonly resources?: readonly string[];
+  readonly error?: string;
+}
+
+export async function checkSkillsCli(
+  workdir: string,
+  targetPath?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<readonly SkillCheckEntry[]> {
+  if (targetPath) {
+    const resolved = path.resolve(workdir, targetPath);
+    const info = await stat(resolved).catch(() => undefined);
+    if (!info) {
+      return [{ path: resolved, ok: false, error: `路径不存在: ${targetPath}` }];
+    }
+    const dir = info.isFile() && path.basename(resolved) === 'SKILL.md' ? path.dirname(resolved) : resolved;
+    try {
+      const inspected = await inspectSkillDirectory(dir);
+      return [
+        {
+          path: inspected.rootDir,
+          ok: true,
+          name: inspected.name,
+          description: inspected.description,
+          resources: inspected.resources,
+        },
+      ];
+    } catch (error) {
+      return [
+        {
+          path: dir,
+          ok: false,
+          error: error instanceof Error ? error.message : '无效的 SKILL.md',
+        },
+      ];
+    }
+  }
+
+  const results: SkillCheckEntry[] = [];
+  for (const { dir, scope } of localSkillSearchDirectories(workdir, env)) {
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      const skillDir = path.join(dir, entry.name);
+      try {
+        const inspected = await inspectSkillDirectory(skillDir);
+        results.push({
+          path: inspected.rootDir,
+          scope,
+          ok: true,
+          name: inspected.name,
+          description: inspected.description,
+          resources: inspected.resources,
+        });
+      } catch (error) {
+        results.push({
+          path: skillDir,
+          scope,
+          ok: false,
+          error: error instanceof Error ? error.message : '无效的 SKILL.md',
+        });
+      }
+    }
+  }
+  return results;
 }
 
 export async function runSkillCommand(
@@ -363,7 +465,110 @@ export async function runSkillCommand(
     }
     for (const skill of skills) {
       const extra = skill.resources.length ? ` (${skill.resources.length} resources)` : '';
-      process.stdout.write(`[${skill.scope}] ${skill.name} — ${skill.description}${extra}\n`);
+      process.stdout.write(
+        `[${skill.scope}] ${skill.name} — ${skill.description}${extra} (${skill.rootDir})\n`,
+      );
+    }
+    return;
+  }
+
+  if (sub === 'show' || sub === 'info') {
+    let parsed;
+    try {
+      parsed = parseArgs({
+        args: args.slice(1),
+        allowPositionals: true,
+        strict: true,
+        options: {
+          json: { type: 'boolean' },
+        },
+      });
+    } catch {
+      throw new UsageError('用法：saturn skill show <name> [--json]');
+    }
+    const name = parsed.positionals[0];
+    if (!name || parsed.positionals.length > 1) {
+      throw new UsageError('用法：saturn skill show <name> [--json]');
+    }
+    const skills = await listDiscoveredSkillsCli(workdir, env);
+    const found = skills.find((item) => item.name === name);
+    if (!found) {
+      throw new CommandError('NOT_FOUND', `Skill "${name}" not found.`);
+    }
+    const content = await readFile(path.join(found.rootDir, 'SKILL.md'), 'utf8').catch(() => '');
+    if (parsed.values.json) {
+      process.stdout.write(
+        JSON.stringify({
+          ok: true,
+          skill: {
+            name: found.name,
+            description: found.description,
+            scope: found.scope,
+            source: found.source,
+            path: found.rootDir,
+            ...(found.license ? { license: found.license } : {}),
+            ...(found.compatibility ? { compatibility: found.compatibility } : {}),
+            resources: found.resources,
+            content,
+          },
+        }) + '\n',
+      );
+      return;
+    }
+    const lines = [
+      `Skill: ${found.name} [${found.scope}]`,
+      `  source:      ${found.source}`,
+      `  path:        ${found.rootDir}`,
+      `  description: ${found.description}`,
+      ...(found.license ? [`  license:     ${found.license}`] : []),
+      ...(found.compatibility ? [`  compat:      ${found.compatibility}`] : []),
+      `  resources:   ${found.resources.length ? found.resources.join(', ') : '(none)'}`,
+      ...(content ? ['', content.trimEnd()] : []),
+    ];
+    process.stdout.write(lines.join('\n') + '\n');
+    return;
+  }
+
+  if (sub === 'check') {
+    let parsed;
+    try {
+      parsed = parseArgs({
+        args: args.slice(1),
+        allowPositionals: true,
+        strict: true,
+        options: {
+          json: { type: 'boolean' },
+        },
+      });
+    } catch {
+      throw new UsageError('用法：saturn skill check [path] [--json]');
+    }
+    if (parsed.positionals.length > 1) {
+      throw new UsageError('用法：saturn skill check [path] [--json]');
+    }
+    const entries = await checkSkillsCli(workdir, parsed.positionals[0], env);
+    const failed = entries.filter((entry) => !entry.ok);
+    if (parsed.values.json) {
+      process.stdout.write(JSON.stringify({ ok: failed.length === 0, skills: entries }) + '\n');
+      if (failed.length > 0) {
+        throw new CommandError('SKILL_INVALID', `${failed.length} 个 Skill 检查未通过。`);
+      }
+      return;
+    }
+    if (!entries.length) {
+      process.stdout.write('未发现可检查的本地技能目录。\n');
+      return;
+    }
+    for (const entry of entries) {
+      const scopeTag = entry.scope ? `[${entry.scope}] ` : '';
+      if (entry.ok) {
+        process.stdout.write(`✓ ${scopeTag}${entry.name} (${entry.path})\n`);
+      } else {
+        process.stdout.write(`✗ ${scopeTag}${entry.path} — ${entry.error}\n`);
+      }
+    }
+    if (failed.length > 0) {
+      throw new CommandError('SKILL_INVALID', `${failed.length} 个 Skill 检查未通过。`);
     }
     return;
   }
@@ -436,5 +641,5 @@ export async function runSkillCommand(
     return;
   }
 
-  throw new CliError('USAGE');
+  throw unknownCommand(sub, ['list', 'show', 'check', 'add', 'remove'], 'saturn skill');
 }

@@ -66,7 +66,6 @@ import { formatTokenCompact } from './usage.js';
 import { operatorCommand } from './operator-command.js';
 
 export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesArgs?: boolean })[] = [
-  { command: '/respond', summary: '回应或取消当前运行的人工请求', takesArgs: true },
   {
     command: '/provider',
     summary: '添加或更新 AI Provider',
@@ -126,7 +125,7 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
   },
   {
     command: '/mode',
-    summary: '切换 Host Mode（重启 Host）',
+    summary: '切换当前会话或 Host Mode',
     takesArgs: true,
     currentValue: (ctx) =>
       ctx.activeMode
@@ -162,6 +161,7 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
       },
     ],
   },
+  { command: '/sandbox', summary: '查看当前沙箱与容器状态', takesArgs: false },
   { command: '/new', summary: '新建并切换到新会话', takesArgs: true },
   {
     command: '/resume',
@@ -169,7 +169,11 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
     takesArgs: true,
     submitWithoutArgs: true,
   },
+  { command: '/attach', summary: '重新附着到运行中的任务', takesArgs: true, submitWithoutArgs: true },
   { command: '/reconcile', summary: '核对结果未确认的工具操作', takesArgs: true, submitWithoutArgs: true },
+  { command: '/respond', summary: '回应或取消当前运行的人工请求', takesArgs: true },
+  { command: '/approve', summary: '批准待审批的工具调用', takesArgs: true },
+  { command: '/deny', summary: '拒绝待审批的工具调用', takesArgs: true },
   { command: '/compact', summary: '压缩上下文', takesArgs: true },
   { command: '/usage', summary: '查看上下文占用、Token、速率与花费', takesArgs: false },
   {
@@ -520,6 +524,30 @@ function looksLikeRunId(value: string, lastRunId?: string): boolean {
   );
 }
 
+function looksLikeTeamRunId(value: string, lastRunId?: string): boolean {
+  if (lastRunId && value === lastRunId) return true;
+  return (
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) || /^run[-_]\d/i.test(value)
+  );
+}
+
+function looksLikeTurnId(value: string): boolean {
+  return (
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) ||
+    /^(?:turn[-_]|t[-_]\d)/i.test(value)
+  );
+}
+
+function extractSaveFlag(args: readonly string[]): { readonly args: string[]; readonly save: boolean } {
+  let save = false;
+  const rest: string[] = [];
+  for (const arg of args) {
+    if (arg === '--save' || arg === '--global') save = true;
+    else rest.push(arg);
+  }
+  return { args: rest, save };
+}
+
 function resolveActiveProfileStatus(state: ReplState, status?: HostStatusSnapshot) {
   const profiles = status?.profiles ?? [];
   const activeName =
@@ -563,6 +591,16 @@ function markUserMutated(
 ): void {
   state.userMutatedDefaults ??= new Set();
   state.userMutatedDefaults.add(field);
+}
+
+async function maybePersistDefaults(
+  state: ReplState,
+  hooks: ReplHooks,
+  patch: UserConfigDefaultsPatch,
+  save: boolean,
+): Promise<string> {
+  if (!save) return '仅当前会话生效（加 --save 可同步至全局默认配置）';
+  return persistGlobalDefaults(state, hooks, patch);
 }
 
 async function persistGlobalDefaults(
@@ -628,11 +666,16 @@ export function isReconciliationCommand(line: string): boolean {
   return /^\/reconcile(?:\s|$)/i.test(line.trim());
 }
 
+export function isCancelCommand(line: string): boolean {
+  return /^\/cancel(?:\s|$)/i.test(line.trim());
+}
+
 export function isImmediateSlashCommand(line: string, followingRun = false): boolean {
   const trimmed = line.trim();
   return (
     immediateSlash.test(trimmed) ||
-    (followingRun && (isOperatorResponseCommand(trimmed) || isReconciliationCommand(trimmed))) ||
+    (followingRun &&
+      (isOperatorResponseCommand(trimmed) || isReconciliationCommand(trimmed) || isCancelCommand(trimmed))) ||
     /^\/update(?:\s|$)/i.test(trimmed) ||
     isReadOnlyImmediateSlash(trimmed)
   );
@@ -779,13 +822,14 @@ export async function handleSlashCommand(
     }
 
     case '/permission': {
-      const mode = args[0]?.toLowerCase();
-      if (!args.length) {
+      const { args: cleanArgs, save } = extractSaveFlag(args);
+      const mode = cleanArgs[0]?.toLowerCase();
+      if (!cleanArgs.length) {
         hooks.writeLine(`Permission mode: ${state.permissionMode}`);
-      } else if (args.length === 1 && (mode === 'strict' || mode === 'default' || mode === 'full')) {
+      } else if (cleanArgs.length === 1 && (mode === 'strict' || mode === 'default' || mode === 'full')) {
         state.permissionMode = mode;
         markUserMutated(state, 'permission');
-        const syncNotice = await persistGlobalDefaults(state, hooks, { permissionMode: mode });
+        const syncNotice = await maybePersistDefaults(state, hooks, { permissionMode: mode }, save);
         hooks.writeLine(`Permission mode: ${mode} (new runs) · ${syncNotice}`);
       } else {
         hooks.writeLine('Usage: /permission [strict|default|full]');
@@ -827,7 +871,7 @@ export async function handleSlashCommand(
       }
       if (
         args.length === 0 ||
-        (args.length === 1 && !args[0]!.startsWith('-') && looksLikeRunId(args[0]!, state.lastRunId))
+        (args.length === 1 && !args[0]!.startsWith('-') && looksLikeTeamRunId(args[0]!, state.lastRunId))
       ) {
         const runId = requireRunId(args[0], state);
         await hooks.ensureConnected();
@@ -877,12 +921,27 @@ export async function handleSlashCommand(
       }
 
       if (file) {
+        const resolved = path.resolve(state.workdir, file);
+        let rawContent: string;
+        try {
+          rawContent = await readFile(resolved, 'utf8');
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          throw new CommandError('INVALID_TEAM_CONFIG', `无法读取团队配置文件 "${file}": ${detail}`);
+        }
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(rawContent);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          throw new CommandError('INVALID_TEAM_CONFIG', `团队配置文件 "${file}" 不是合法 JSON: ${detail}`);
+        }
         let team: ReturnType<typeof parseTeamConfig>;
         try {
-          const resolved = path.resolve(state.workdir, file);
-          team = parseTeamConfig(JSON.parse(await readFile(resolved, 'utf8')));
-        } catch {
-          throw new CliError('INVALID_TEAM_CONFIG');
+          team = parseTeamConfig(parsedJson);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          throw new CommandError('INVALID_TEAM_CONFIG', `团队配置文件 "${file}" 格式校验失败: ${detail}`);
         }
         await hooks.submitAndFollow({ text: prompt, team });
         return 'continue';
@@ -916,7 +975,8 @@ export async function handleSlashCommand(
           ? (activeProfile?.reasoningEffort ?? status?.reasoningEffort ?? 'default')
           : (state.profileDefaultReasoningEffort ?? 'default'));
 
-      if (!args.length) {
+      const { args: cleanArgs, save } = extractSaveFlag(args);
+      if (!cleanArgs.length) {
         const lines = [
           `当前思考强度: ${currentMain}${state.workerReasoningEffort ? ` · 子代理: ${state.workerReasoningEffort}` : ''}`,
           supportedEfforts.length
@@ -929,27 +989,27 @@ export async function handleSlashCommand(
         return 'continue';
       }
 
-      const isWorker = args[0]?.toLowerCase() === 'worker';
+      const isWorker = cleanArgs[0]?.toLowerCase() === 'worker';
       if (isWorker) {
-        const level = args[1]?.toLowerCase();
+        const level = cleanArgs[1]?.toLowerCase();
         if (!level) {
           hooks.writeLine(`当前子代理思考强度: ${state.workerReasoningEffort ?? '(follow default)'}`);
           return 'continue';
         }
-        if (args.length > 2) {
-          throw new Error('Usage: /effort worker <level|off|default>');
+        if (cleanArgs.length > 2) {
+          throw new Error('Usage: /effort worker <level|off|default> [--save]');
         }
         if (level === 'default' || level === 'clear') {
           state.workerReasoningEffort = undefined;
           markUserMutated(state, 'workerEffort');
-          const syncNotice = await persistGlobalDefaults(state, hooks, { workerReasoningEffort: null });
+          const syncNotice = await maybePersistDefaults(state, hooks, { workerReasoningEffort: null }, save);
           hooks.writeLine(`已恢复子代理默认思考强度 · ${syncNotice}`);
           return 'continue';
         }
         if (level === 'off' || level === 'none') {
           state.workerReasoningEffort = 'off';
           markUserMutated(state, 'workerEffort');
-          const syncNotice = await persistGlobalDefaults(state, hooks, { workerReasoningEffort: 'off' });
+          const syncNotice = await maybePersistDefaults(state, hooks, { workerReasoningEffort: 'off' }, save);
           hooks.writeLine(`已切换子代理思考强度为 off · ${syncNotice}`);
           return 'continue';
         }
@@ -961,28 +1021,30 @@ export async function handleSlashCommand(
         }
         state.workerReasoningEffort = level;
         markUserMutated(state, 'workerEffort');
-        const syncNotice = await persistGlobalDefaults(state, hooks, { workerReasoningEffort: level });
+        const syncNotice = await maybePersistDefaults(state, hooks, { workerReasoningEffort: level }, save);
         hooks.writeLine(`已切换子代理思考强度为 ${level} · ${syncNotice}`);
         return 'continue';
       }
 
-      if (args.length > 1) {
-        throw new Error('Usage: /effort [level|off|default] | /effort worker <level|off|default>');
+      if (cleanArgs.length > 1) {
+        throw new Error(
+          'Usage: /effort [level|off|default] [--save] | /effort worker <level|off|default> [--save]',
+        );
       }
-      const level = args[0]!.toLowerCase();
+      const level = cleanArgs[0]!.toLowerCase();
       const hasHistory = Boolean(state.lastRunId || state.hasRunHistory);
       const cacheHint = hasHistory ? '（提示：中途更改思考强度可能使下一次请求的提示词缓存失效）' : '';
       if (level === 'default' || level === 'clear') {
         state.reasoningEffort = undefined;
         markUserMutated(state, 'effort');
-        const syncNotice = await persistGlobalDefaults(state, hooks, { reasoningEffort: null });
+        const syncNotice = await maybePersistDefaults(state, hooks, { reasoningEffort: null }, save);
         hooks.writeLine(`已恢复思考强度为默认${cacheHint} · ${syncNotice}`);
         return 'continue';
       }
       if (level === 'off' || level === 'none') {
         state.reasoningEffort = 'off';
         markUserMutated(state, 'effort');
-        const syncNotice = await persistGlobalDefaults(state, hooks, { reasoningEffort: 'off' });
+        const syncNotice = await maybePersistDefaults(state, hooks, { reasoningEffort: 'off' }, save);
         hooks.writeLine(`已切换思考强度为 off${cacheHint} · ${syncNotice}`);
         return 'continue';
       }
@@ -994,7 +1056,7 @@ export async function handleSlashCommand(
       }
       state.reasoningEffort = level;
       markUserMutated(state, 'effort');
-      const syncNotice = await persistGlobalDefaults(state, hooks, { reasoningEffort: level });
+      const syncNotice = await maybePersistDefaults(state, hooks, { reasoningEffort: level }, save);
       hooks.writeLine(`已切换思考强度为 ${level}${cacheHint} · ${syncNotice}`);
       return 'continue';
     }
@@ -1217,7 +1279,7 @@ export async function handleSlashCommand(
         runId = first;
         reason = args.slice(1).join(' ').trim() || 'Cancelled from CLI';
       } else {
-        runId = requireRunId(undefined, state);
+        runId = requireRunId(hooks.getFollowedRunId?.(), state);
         reason = args.join(' ').trim() || 'Cancelled from CLI';
       }
       await hooks.ensureConnected();
@@ -1359,9 +1421,11 @@ export async function handleSlashCommand(
         ({ 'through-turn': throughTurnId, summary } = values);
       } else if (args.length === 1 && looksLikeRunId(args[0]!, state.lastRunId)) {
         [runId] = args;
-      } else {
+      } else if (args.length > 0 && looksLikeTurnId(args[0]!)) {
         [throughTurnId] = args;
         summary = args.length > 1 ? args.slice(1).join(' ').trim() : undefined;
+      } else if (args.length > 0) {
+        summary = args.join(' ').trim();
       }
       const parameters = compactionArguments({ 'through-turn': throughTurnId, summary });
       const target = requireRunId(runId, state);
@@ -1387,8 +1451,9 @@ export async function handleSlashCommand(
     }
 
     case '/model': {
-      if (args.length > 1) throw new UsageError(`Usage: ${cmd} [profile]`);
-      let target = args[0];
+      const { args: cleanArgs, save } = extractSaveFlag(args);
+      if (cleanArgs.length > 1) throw new UsageError(`Usage: ${cmd} [profile] [--save]`);
+      let target = cleanArgs[0];
       let effort: string | null | undefined;
       let profileDefault: string | null | undefined;
       if (!target) {
@@ -1448,28 +1513,52 @@ export async function handleSlashCommand(
             (profile.name === active?.name
               ? (state.reasoningEffort ?? state.profileDefaultReasoningEffort ?? profile.reasoningEffort)
               : profileDefault) ?? undefined;
-          effort = await hooks.promptChoice({
+          const chosenEffort = await hooks.promptChoice({
             title: '选择思考强度',
             subtitle: profile.name,
-            options: [...levels, 'off'].map((level) => ({
-              id: level,
-              label: level,
-              ...(level === 'off' ? { meta: '关闭思考' } : {}),
-              current: (current === 'none' ? 'off' : current) === level,
-            })),
+            options: [
+              ...levels.map((level) => ({
+                id: level,
+                label: level,
+                current: (current === 'none' ? 'off' : current) === level,
+              })),
+              {
+                id: 'off',
+                label: 'off',
+                meta: '关闭思考',
+                current: current === 'none' || current === 'off',
+              },
+              {
+                id: 'default',
+                label: 'default',
+                meta: '使用模型默认思考强度',
+                current: !current,
+              },
+            ],
           });
+          if (chosenEffort === null) {
+            hooks.writeLine('已取消模型切换。');
+            return 'continue';
+          }
+          effort = chosenEffort === 'default' ? null : chosenEffort;
         }
       }
       if (effort === undefined && (target === 'clear' || target === 'default')) {
         state.profile = undefined;
         state.profileDefaultReasoningEffort = undefined;
         markUserMutated(state, 'profile');
-        const syncNotice = await persistGlobalDefaults(state, hooks, { defaultProfile: null });
+        const syncNotice = await maybePersistDefaults(state, hooks, { defaultProfile: null }, save);
         hooks.writeLine(`Profile reset to host default. · ${syncNotice}`);
         return 'continue';
       }
       if (effort === undefined) {
-        const profile = state.host?.status.profiles?.find((item) => item.name === target);
+        const profiles = state.host?.status.profiles;
+        const profile = profiles?.find((item) => item.name === target);
+        if (profiles?.length && !profile) {
+          throw new UsageError(
+            `未知模型配置 "${target}"，可选：${profiles.map((item) => item.name).join(', ')}`,
+          );
+        }
         if (profile) {
           const current = state.reasoningEffort;
           if (
@@ -1490,10 +1579,15 @@ export async function handleSlashCommand(
         state.reasoningEffort = effort ?? undefined;
         markUserMutated(state, 'effort');
       }
-      const syncNotice = await persistGlobalDefaults(state, hooks, {
-        defaultProfile: target,
-        ...(effort === undefined ? {} : { reasoningEffort: effort }),
-      });
+      const syncNotice = await maybePersistDefaults(
+        state,
+        hooks,
+        {
+          defaultProfile: target,
+          ...(effort === undefined ? {} : { reasoningEffort: effort }),
+        },
+        save,
+      );
       hooks.writeLine(
         `Profile set to ${target}.${effort !== undefined ? ` · 思考强度 ${effort ?? '默认'}` : ''} · ${syncNotice}`,
       );
@@ -1501,7 +1595,8 @@ export async function handleSlashCommand(
     }
 
     case '/mode': {
-      const target = args[0];
+      const { args: cleanArgs, save } = extractSaveFlag(args);
+      const target = cleanArgs[0];
       if (!target) {
         const host = await Promise.resolve(hooks.ensureConnected()).catch(() => state.host);
         const status = host?.status ?? state.host?.status;
@@ -1521,8 +1616,8 @@ export async function handleSlashCommand(
         }
         return 'continue';
       }
-      if (args.length > 1) {
-        throw new Error('Usage: /mode [name|name@version]');
+      if (cleanArgs.length > 1) {
+        throw new Error('Usage: /mode [name|name@version] [--save]');
       }
       const normalizedInput = target === 'clear' || target === 'none' ? DEFAULT_MODE_REF : target;
       if (!modeSelectorPattern.test(normalizedInput)) {
@@ -1576,7 +1671,7 @@ export async function handleSlashCommand(
         const currentSummary = state.activeMode ?? host?.status?.activeMode;
         const label = currentSummary ? `${currentSummary.displayName} (${currentSummary.ref})` : currentRef;
         markUserMutated(state, 'mode');
-        const syncNotice = await persistGlobalDefaults(state, hooks, { modeRef: persistedModeRef });
+        const syncNotice = await maybePersistDefaults(state, hooks, { modeRef: persistedModeRef }, save);
         hooks.writeLine(`当前已处于模式: ${label} · ${syncNotice}`);
         return 'continue';
       }
@@ -1584,9 +1679,14 @@ export async function handleSlashCommand(
       const nextStatus = hooks.switchMode ? await hooks.switchMode(resolvedRef) : undefined;
       applyReplMode(state, nextStatus?.activeMode ?? matched, resolvedRef);
       markUserMutated(state, 'mode');
-      const syncNotice = await persistGlobalDefaults(state, hooks, {
-        modeRef: target === 'clear' || target === 'none' ? null : (state.activeMode?.ref ?? resolvedRef),
-      });
+      const syncNotice = await maybePersistDefaults(
+        state,
+        hooks,
+        {
+          modeRef: target === 'clear' || target === 'none' ? null : (state.activeMode?.ref ?? resolvedRef),
+        },
+        save,
+      );
       const label = state.activeMode
         ? `${state.activeMode.displayName} (${state.activeMode.ref})`
         : state.modeRef;
@@ -1788,6 +1888,9 @@ export async function handleSlashCommand(
         }
         if (info.mcpJsonError) {
           lines.push(`  - [project] .mcp.json · error: ${info.mcpJsonError}`);
+        }
+        for (const warning of info.warnings ?? []) {
+          lines.push(`  ! 警告：${warning}`);
         }
         if (hasPendingTrust) {
           lines.push('提示: 检测到未信任工作区的 .mcp.json 服务，输入 `/mcp trust` 可信任并启用它们。');

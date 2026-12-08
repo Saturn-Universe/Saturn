@@ -207,7 +207,7 @@ setTimeout(() => clearInterval(waiting), 3000).unref();`,
     request.mockImplementation(async (_root, command) => {
       if ((command as { type: string }).type === 'host.shutdown')
         return { requestId: 'response', ok: true, result: { stopping: true } };
-      elapsed = 15_000;
+      elapsed = 24_000;
       return { requestId: 'response', ok: true, result: hostStatusFixture({}) };
     });
     try {

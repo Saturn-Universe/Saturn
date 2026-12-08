@@ -55,13 +55,14 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 async function readOptionalTomlMcp(filePath: string): Promise<{
   readonly servers: Record<string, NormalizedMcpServerConfig>;
   readonly trustedWorkspaces: readonly string[];
+  readonly invalidEntries: readonly string[];
 }> {
   let text: string;
   try {
     text = await readFile(filePath, 'utf8');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return { servers: {}, trustedWorkspaces: [] };
+      return { servers: {}, trustedWorkspaces: [], invalidEntries: [] };
     }
     throw error;
   }
@@ -72,20 +73,25 @@ async function readOptionalTomlMcp(filePath: string): Promise<{
     throw new UsageError('无法读取 MCP 配置，请检查 config.toml 格式。');
   }
   const servers: Record<string, NormalizedMcpServerConfig> = {};
+  const invalidEntries: string[] = [];
   if (isPlainObject(parsed.mcp_servers)) {
     for (const [id, entry] of Object.entries(parsed.mcp_servers)) {
-      if (!mcpServerNamePattern.test(id)) continue;
+      if (!mcpServerNamePattern.test(id)) {
+        invalidEntries.push(`${filePath}: 无效的 MCP 服务名 "${id}"`);
+        continue;
+      }
       try {
         servers[id] = normalizeMcpServerEntry(entry);
-      } catch {
-        // Ignore invalid entries during inspection.
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : '配置无效';
+        invalidEntries.push(`${filePath}: MCP 服务 "${id}" 配置无效（${reason}）`);
       }
     }
   }
   const trustedWorkspaces = Array.isArray(parsed.trusted_mcp_workspaces)
     ? parsed.trusted_mcp_workspaces.filter((item): item is string => typeof item === 'string')
     : [];
-  return { servers, trustedWorkspaces };
+  return { servers, trustedWorkspaces, invalidEntries };
 }
 
 function serializeMcpEntry(entry: NormalizedMcpServerConfig): Record<string, unknown> {
@@ -206,6 +212,7 @@ export async function listMcpServersInfo(
   readonly servers: readonly ConfiguredMcpServerRecord[];
   readonly workspaceTrusted: boolean;
   readonly mcpJsonError?: string;
+  readonly warnings?: readonly string[];
 }> {
   const userPath = userConfigPath(env);
   const workspacePath = workspaceConfigPath(workdir);
@@ -221,7 +228,8 @@ export async function listMcpServersInfo(
   );
 
   const records: ConfiguredMcpServerRecord[] = [];
-  const seen = new Set<string>();
+  const seenScope = new Map<string, McpScope | 'workspace'>();
+  const warnings: string[] = [...workspaceToml.invalidEntries, ...userToml.invalidEntries];
 
   const pushRecord = (
     id: string,
@@ -231,8 +239,12 @@ export async function listMcpServersInfo(
     trusted: boolean,
     fallbackStatus: string,
   ) => {
-    if (seen.has(id)) return;
-    seen.add(id);
+    const existingScope = seenScope.get(id);
+    if (existingScope) {
+      warnings.push(`MCP 服务 "${id}" 在 [${scope}] 中的配置已被更高优先级的 [${existingScope}] 覆盖。`);
+      return;
+    }
+    seenScope.set(id, scope);
     const live = liveById.get(id);
     records.push({
       id,
@@ -264,7 +276,7 @@ export async function listMcpServersInfo(
   }
 
   for (const live of liveById.values()) {
-    if (live.id === PROJECT_MCP_CONFIG_FILENAME || seen.has(live.id)) continue;
+    if (live.id === PROJECT_MCP_CONFIG_FILENAME || seenScope.has(live.id)) continue;
     records.push({
       id: live.id,
       scope: live.scope === 'project' ? 'project' : live.scope === 'workspace' ? 'workspace' : 'user',
@@ -287,7 +299,58 @@ export async function listMcpServersInfo(
     servers: records,
     workspaceTrusted,
     ...(mcpJsonError ? { mcpJsonError } : {}),
+    ...(warnings.length ? { warnings } : {}),
   };
+}
+
+async function resolveRawMcpServer(
+  workdir: string,
+  name: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{
+  readonly id: string;
+  readonly scope: McpScope | 'workspace';
+  readonly source: string;
+  readonly config: NormalizedMcpServerConfig;
+  readonly trusted: boolean;
+}> {
+  const userPath = userConfigPath(env);
+  const workspacePath = workspaceConfigPath(workdir);
+  const [userToml, workspaceToml, projectMcp] = await Promise.all([
+    readOptionalTomlMcp(userPath),
+    readOptionalTomlMcp(workspacePath),
+    inspectProjectMcpConfig(workdir),
+  ]);
+  const trustedSet = new Set(userToml.trustedWorkspaces.map((item) => normalizeWorkspaceTrustPath(item)));
+  const workspaceTrusted = trustedSet.has(normalizeWorkspaceTrustPath(workdir));
+  if (Object.hasOwn(workspaceToml.servers, name)) {
+    return {
+      id: name,
+      scope: 'workspace',
+      source: workspacePath,
+      config: workspaceToml.servers[name]!,
+      trusted: workspaceTrusted,
+    };
+  }
+  if (Object.hasOwn(userToml.servers, name)) {
+    return {
+      id: name,
+      scope: 'user',
+      source: userPath,
+      config: userToml.servers[name]!,
+      trusted: true,
+    };
+  }
+  if (Object.hasOwn(projectMcp.servers, name)) {
+    return {
+      id: name,
+      scope: 'project',
+      source: projectMcp.path,
+      config: projectMcp.servers[name]!,
+      trusted: workspaceTrusted,
+    };
+  }
+  throw new CommandError('NOT_FOUND', `MCP server "${name}" not found.`);
 }
 
 export function formatMcpServerStatus(srv: ConfiguredMcpServerRecord): string {
@@ -306,31 +369,61 @@ export async function promptMcpSecret(label: string): Promise<string> {
   }
 }
 
+async function readTokenFromStdin(): Promise<string> {
+  if (process.stdin.isTTY) throw new UsageError('--token-stdin 需要管道输入。');
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Buffer));
+  }
+  return Buffer.concat(chunks)
+    .toString('utf8')
+    .replace(/\r?\n$/, '')
+    .trim();
+}
+
 export async function authenticateMcpServer(
   workdir: string,
   args: readonly string[],
   options: {
     readonly prompt: (label: string) => Promise<string | null>;
+    readonly readStdinToken?: () => Promise<string>;
     readonly before?: HostStatusSnapshot;
     readonly restart: () => Promise<HostStatusSnapshot>;
     readonly env?: NodeJS.ProcessEnv;
   },
-): Promise<{ readonly server: ConfiguredMcpServerRecord; readonly json: boolean } | null> {
+): Promise<{
+  readonly server: ConfiguredMcpServerRecord;
+  readonly json: boolean;
+  readonly warning?: string;
+} | null> {
   let parsed;
   try {
     parsed = parseArgs({
       args: [...args],
       allowPositionals: true,
       strict: true,
-      options: { header: { type: 'string' }, json: { type: 'boolean' } },
+      options: {
+        header: { type: 'string' },
+        'env-ref': { type: 'string' },
+        'token-stdin': { type: 'boolean' },
+        json: { type: 'boolean' },
+      },
     });
   } catch {
-    throw new UsageError('用法：mcp auth <name> [--header NAME]');
+    throw new UsageError('用法：mcp auth <name> [--header NAME] [--env-ref VAR | --token-stdin]');
   }
   const [name] = parsed.positionals;
   const header = parsed.values.header ?? 'Authorization';
+  const envRef = parsed.values['env-ref']?.trim();
+  const tokenStdin = parsed.values['token-stdin'] === true;
   if (!name || !mcpServerNamePattern.test(name) || parsed.positionals.length !== 1)
-    throw new UsageError('用法：mcp auth <name> [--header NAME]');
+    throw new UsageError('用法：mcp auth <name> [--header NAME] [--env-ref VAR | --token-stdin]');
+  if (envRef && tokenStdin) {
+    throw new UsageError('--env-ref 和 --token-stdin 不能同时使用。');
+  }
+  if (envRef !== undefined && !mcpEnvVarNamePattern.test(envRef)) {
+    throw new UsageError('--env-ref 需要合法的环境变量名（如 MCP_API_TOKEN）。');
+  }
   if (
     header.length > 128 ||
     !mcpHeaderNamePattern.test(header) ||
@@ -359,14 +452,21 @@ export async function authenticateMcpServer(
     throw new UsageError('请指定已在用户 config.toml 或项目 .mcp.json 中配置的 HTTP MCP 服务。');
 
   const bearer = parsed.values.header === undefined;
-  const label = bearer ? 'Bearer Token' : header;
-  const input = await options.prompt(`${name} [${fromUser ? 'user' : 'project'}] ${label}: `);
-  if (input === null) return null;
-  const valid = bearer
-    ? /^[A-Za-z0-9._~+/-]+=*$/.test(input)
-    : /^[!-~](?:[ -~]*[!-~])?$/.test(input) && !input.includes('${');
-  if (!valid || input.length > 4096) throw new UsageError('请输入有效的单行 MCP 凭据。');
-  const value = bearer ? `Bearer ${input}` : input;
+  let value: string;
+  if (envRef) {
+    value = bearer ? `Bearer \${${envRef}}` : `\${${envRef}}`;
+  } else {
+    const label = bearer ? 'Bearer Token' : header;
+    const input = tokenStdin
+      ? await (options.readStdinToken ?? readTokenFromStdin)()
+      : await options.prompt(`${name} [${fromUser ? 'user' : 'project'}] ${label}: `);
+    if (input === null) return null;
+    const valid = bearer
+      ? /^[A-Za-z0-9._~+/-]+=*$/.test(input)
+      : /^[!-~](?:[ -~]*[!-~])?$/.test(input) && !input.includes('${');
+    if (!valid || input.length > 4096) throw new UsageError('请输入有效的单行 MCP 凭据。');
+    value = bearer ? `Bearer ${input}` : input;
+  }
   const update = (raw: unknown): Record<string, unknown> => {
     if (!isPlainObject(raw)) throw new UsageError('MCP 配置在录入期间已变更，请重新执行授权。');
     const latest = mcpEntry(raw);
@@ -394,15 +494,35 @@ export async function authenticateMcpServer(
   const info = await listMcpServersInfo(workdir, await options.restart(), env);
   const server = info.servers.find((srv) => srv.id === name);
   if (!server) throw new Error('已保存凭据，刷新后未找到对应的 MCP 服务。');
-  return { server, json: parsed.values.json === true };
+  const warning =
+    !fromUser && !envRef
+      ? '注意：凭据已明文写入项目级 .mcp.json，避免提交到代码仓库；建议使用 --env-ref <ENV_VAR> 引用环境变量。'
+      : undefined;
+  return { server, json: parsed.values.json === true, ...(warning ? { warning } : {}) };
 }
 
-async function queryRunningHostStatus(workdir: string): Promise<HostStatusSnapshot | undefined> {
-  return sendHostCommand(
-    workdir,
-    { type: 'host.status' },
-    { commandId: 'cli-mcp-status', timeoutMs: 1200 },
-  ).catch(() => undefined);
+async function queryRunningHostStatus(
+  workdir: string,
+  timeoutMs = 1200,
+): Promise<HostStatusSnapshot | undefined> {
+  return sendHostCommand(workdir, { type: 'host.status' }, { commandId: 'cli-mcp-status', timeoutMs }).catch(
+    () => undefined,
+  );
+}
+
+async function noteHostReloadIfRunning(workdir: string): Promise<void> {
+  const live = await queryRunningHostStatus(workdir, 300);
+  if (live) {
+    process.stdout.write('提示：检测到运行中的 Host，重启 Host 或重开工作台后生效。\n');
+  }
+}
+
+function parseTimeoutFlag(raw: string | undefined): number {
+  const num = Number(raw);
+  if (!Number.isSafeInteger(num) || num < 1 || num > 600_000) {
+    throw new UsageError('--timeout-ms 须为 1–600000 之间的整数毫秒。');
+  }
+  return num;
 }
 
 function parseAddArgs(args: readonly string[]): {
@@ -411,6 +531,8 @@ function parseAddArgs(args: readonly string[]): {
   readonly transport?: 'stdio' | 'http';
   readonly envMap: Record<string, string>;
   readonly headerMap: Record<string, string>;
+  readonly timeoutMs?: number;
+  readonly readOnlyTools: string[];
   readonly target: string;
   readonly targetArgs: string[];
   readonly json: boolean;
@@ -419,6 +541,8 @@ function parseAddArgs(args: readonly string[]): {
   let transport: 'stdio' | 'http' | undefined;
   const envMap: Record<string, string> = {};
   const headerMap: Record<string, string> = {};
+  let timeoutMs: number | undefined;
+  const readOnlyTools: string[] = [];
   let json = false;
   let name: string | undefined;
   let target: string | undefined;
@@ -433,10 +557,12 @@ function parseAddArgs(args: readonly string[]): {
         name = rest[0];
         target = rest[1];
         targetArgs.push(...rest.slice(2));
-      } else {
+      } else if (!target) {
         if (!rest.length) throw new CliError('USAGE');
         target = rest[0];
         targetArgs.push(...rest.slice(1));
+      } else {
+        targetArgs.push(...rest);
       }
       break;
     }
@@ -456,6 +582,22 @@ function parseAddArgs(args: readonly string[]): {
       if (norm === 'stdio') transport = 'stdio';
       else if (norm === 'http' || norm === 'streamable-http') transport = 'http';
       else throw new CliError('USAGE');
+      continue;
+    }
+    if (arg === '--timeout-ms' || arg.startsWith('--timeout-ms=')) {
+      const val = arg === '--timeout-ms' ? args[++i] : arg.slice('--timeout-ms='.length);
+      timeoutMs = parseTimeoutFlag(val);
+      continue;
+    }
+    if (arg === '--read-only-tools' || arg.startsWith('--read-only-tools=')) {
+      const raw = arg === '--read-only-tools' ? args[++i] : arg.slice('--read-only-tools='.length);
+      if (!raw) throw new UsageError('--read-only-tools 需要逗号分隔的工具名列表。');
+      for (const item of raw
+        .split(',')
+        .map((part) => part.trim())
+        .filter(Boolean)) {
+        if (!readOnlyTools.includes(item)) readOnlyTools.push(item);
+      }
       continue;
     }
     if (arg === '--env' || arg === '-e' || arg.startsWith('--env=')) {
@@ -488,9 +630,16 @@ function parseAddArgs(args: readonly string[]): {
       name = arg;
       continue;
     }
-    target = arg;
-    targetArgs.push(...args.slice(i + 1));
-    break;
+    if (!target) {
+      target = arg;
+      if (transport === 'http' || (!transport && /^https?:\/\//i.test(target))) {
+        // Allow trailing CLI flags after HTTP URLs (e.g. `saturn mcp add api https://... --scope project`).
+        continue;
+      }
+      targetArgs.push(...args.slice(i + 1));
+      break;
+    }
+    targetArgs.push(arg);
   }
 
   if (!name || !target) throw new CliError('USAGE');
@@ -500,6 +649,8 @@ function parseAddArgs(args: readonly string[]): {
     ...(transport ? { transport } : {}),
     envMap,
     headerMap,
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    readOnlyTools,
     target,
     targetArgs,
     json,
@@ -568,10 +719,104 @@ export async function runMcpCommand(
         ).status,
     });
     if (!result) return;
-    const { server, json } = result;
+    const { server, json, warning } = result;
     process.stdout.write(
-      (json ? JSON.stringify({ ok: true, server }) : formatMcpServerStatus(server)) + '\n',
+      (json
+        ? JSON.stringify({ ok: true, server, ...(warning ? { warning } : {}) })
+        : formatMcpServerStatus(server)) + '\n',
     );
+    if (!json && warning) {
+      process.stderr.write(`${warning}\n`);
+    }
+    return;
+  }
+
+  if (sub === 'test' || sub === 'tools') {
+    let parsed;
+    try {
+      parsed = parseArgs({
+        args: args.slice(1),
+        allowPositionals: true,
+        strict: true,
+        options: {
+          'timeout-ms': { type: 'string' },
+          json: { type: 'boolean' },
+        },
+      });
+    } catch {
+      throw new UsageError(`用法：saturn mcp ${sub} <name> [--timeout-ms MS] [--json]`);
+    }
+    const name = parsed.positionals[0];
+    if (!name || !mcpServerNamePattern.test(name) || parsed.positionals.length > 1) {
+      throw new UsageError(`用法：saturn mcp ${sub} <name> [--timeout-ms MS] [--json]`);
+    }
+    const timeoutMs =
+      parsed.values['timeout-ms'] !== undefined ? parseTimeoutFlag(parsed.values['timeout-ms']) : undefined;
+    const raw = await resolveRawMcpServer(workdir, name, env);
+    if (!raw.trusted) {
+      throw new CommandError(
+        'MCP_UNTRUSTED',
+        `工作区项目级 MCP 服务 "${name}" 尚未信任，请先运行 saturn mcp trust 后再连接。`,
+      );
+    }
+    const { probeMcpServer } = await import('@saturn-universe/runtime-host');
+    const result = await probeMcpServer(raw.id, raw.config, workdir, {
+      env,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    });
+    if (sub === 'test') {
+      if (parsed.values.json) {
+        process.stdout.write(
+          JSON.stringify({
+            ok: result.ok,
+            server: raw.id,
+            scope: raw.scope,
+            transport: raw.config.transport,
+            latencyMs: result.latencyMs,
+            toolCount: result.tools.length,
+            ...(result.error ? { error: result.error } : {}),
+          }) + '\n',
+        );
+        if (!result.ok) throw new CommandError('MCP_TEST_FAILED', result.error ?? 'MCP 连接测试失败。');
+        return;
+      }
+      if (!result.ok) {
+        throw new CommandError(
+          'MCP_TEST_FAILED',
+          `[${raw.scope}] ${raw.id} (${raw.config.transport}) 连接失败 (${result.latencyMs}ms): ${result.error ?? 'unknown error'}`,
+        );
+      }
+      process.stdout.write(
+        `[${raw.scope}] ${raw.id} (${raw.config.transport}) · ready · ${result.tools.length} tools · ${result.latencyMs}ms\n`,
+      );
+      return;
+    }
+    if (!result.ok) {
+      throw new CommandError('MCP_TEST_FAILED', result.error ?? `无法获取 MCP 服务 "${raw.id}" 的工具列表。`);
+    }
+    if (parsed.values.json) {
+      process.stdout.write(
+        JSON.stringify({
+          ok: true,
+          server: raw.id,
+          scope: raw.scope,
+          latencyMs: result.latencyMs,
+          tools: result.tools,
+        }) + '\n',
+      );
+      return;
+    }
+    if (!result.tools.length) {
+      process.stdout.write(`[${raw.scope}] ${raw.id} 未暴露任何工具 (${result.latencyMs}ms)。\n`);
+      return;
+    }
+    process.stdout.write(
+      `[${raw.scope}] ${raw.id} 工具列表 (${result.tools.length} · ${result.latencyMs}ms):\n`,
+    );
+    for (const tool of result.tools) {
+      const desc = tool.description ? ` — ${tool.description}` : '';
+      process.stdout.write(`  - ${tool.name} [${tool.effects}]${desc}\n`);
+    }
     return;
   }
 
@@ -593,12 +838,16 @@ export async function runMcpCommand(
             transport: 'http',
             url: parsed.target,
             ...(Object.keys(parsed.headerMap).length ? { headers: parsed.headerMap } : {}),
+            ...(parsed.readOnlyTools.length ? { read_only_tools: parsed.readOnlyTools } : {}),
+            ...(parsed.timeoutMs !== undefined ? { timeout_ms: parsed.timeoutMs } : {}),
           }
         : {
             transport: 'stdio',
             command: parsed.target,
             ...(parsed.targetArgs.length ? { args: parsed.targetArgs } : {}),
             ...(Object.keys(parsed.envMap).length ? { env: parsed.envMap } : {}),
+            ...(parsed.readOnlyTools.length ? { read_only_tools: parsed.readOnlyTools } : {}),
+            ...(parsed.timeoutMs !== undefined ? { timeout_ms: parsed.timeoutMs } : {}),
           },
     );
     const saved = await addMcpServerConfig(workdir, parsed.name, entry, parsed.scope, env);
@@ -606,6 +855,7 @@ export async function runMcpCommand(
       process.stdout.write(JSON.stringify({ ok: true, server: saved }) + '\n');
     } else {
       process.stdout.write(`Added MCP server "${saved.name}" (${saved.scope}) to ${saved.path}\n`);
+      await noteHostReloadIfRunning(workdir);
     }
     return;
   }
@@ -635,6 +885,7 @@ export async function runMcpCommand(
       process.stdout.write(JSON.stringify({ ok: true, server: saved }) + '\n');
     } else {
       process.stdout.write(`Added MCP server "${saved.name}" (${saved.scope}) to ${saved.path}\n`);
+      await noteHostReloadIfRunning(workdir);
     }
     return;
   }
@@ -676,6 +927,9 @@ export async function runMcpCommand(
     }
     if (info.mcpJsonError) {
       process.stdout.write(`[project] .mcp.json · error: ${info.mcpJsonError}\n`);
+    }
+    for (const warning of info.warnings ?? []) {
+      process.stdout.write(`警告：${warning}\n`);
     }
     return;
   }
@@ -743,6 +997,7 @@ export async function runMcpCommand(
       process.stdout.write(JSON.stringify({ ok: true, removed }) + '\n');
     } else {
       process.stdout.write(`Removed MCP server "${removed.name}" (${removed.scope}) from ${removed.path}\n`);
+      await noteHostReloadIfRunning(workdir);
     }
     return;
   }
@@ -768,13 +1023,14 @@ export async function runMcpCommand(
       process.stdout.write(
         `${updated.trusted ? 'Trusted' : 'Untrusted'} workspace ${updated.workspace} in ${updated.configPath}\n`,
       );
+      await noteHostReloadIfRunning(workdir);
     }
     return;
   }
 
   throw unknownCommand(
     sub,
-    ['list', 'add', 'add-json', 'get', 'remove', 'trust', 'untrust', 'auth'],
+    ['list', 'add', 'add-json', 'get', 'test', 'tools', 'remove', 'trust', 'untrust', 'auth'],
     'saturn mcp',
   );
 }

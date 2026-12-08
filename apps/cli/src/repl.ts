@@ -55,6 +55,7 @@ import {
   ensureSessionId,
   ensureWorkspaceId,
   handleSlashCommand,
+  isCancelCommand,
   isOperatorResponseCommand,
   isReconciliationCommand,
   MORE_RESUME_SESSIONS,
@@ -115,10 +116,20 @@ function createReplSubmissions(state: ReplState) {
 
 const unconfirmedSubmissionMessage = '连接中断，暂未收到提交回执。输入「继续」或 /resume 找回刚才的任务。';
 
-function asksToContinue(text: string): boolean {
-  return /^(?:请?继续(?:上次的?任务|当前任务|执行)?|接着做|(?:恢复|重开|重新打开)(?:(?:上次|最近)的?)?会话|(?:resume|continue)(?: (?:the |this )?(?:task|run|session))?)[。！.!]?$/iu.test(
+function asksToReopenSession(text: string): boolean {
+  return /^(?:(?:恢复|重开|重新打开)(?:(?:上次|最近)的?)?会话|(?:resume|continue) (?:the |this )?session)[。！.!]?$/iu.test(
     text,
   );
+}
+
+function asksToContinue(text: string): boolean {
+  return /^(?:请?继续(?:上次的?任务|当前任务|执行)?|接着做|(?:resume|continue)(?: (?:the |this )?(?:task|run))?)[。！.!]?$/iu.test(
+    text,
+  );
+}
+
+function shouldRouteNaturalContinueToResume(text: string, hasResumableWork: boolean): boolean {
+  return asksToReopenSession(text) || (hasResumableWork && asksToContinue(text));
 }
 
 function replSubmission(
@@ -816,7 +827,9 @@ async function runPipedRepl(options: ReplOptions, hostOptions: HostLaunchOptions
       if (!trimmed) continue;
 
       try {
-        if (trimmed.startsWith('/') || asksToContinue(trimmed)) {
+        const hasResumableWork =
+          Boolean(submissions.unconfirmed) || Boolean(hooks.isPausedOrCheckpointedRun?.());
+        if (trimmed.startsWith('/') || shouldRouteNaturalContinueToResume(trimmed, hasResumableWork)) {
           const action = await handleSlashCommand(
             trimmed.startsWith('/') ? trimmed : '/resume',
             state,
@@ -2576,7 +2589,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   tui.onImmediateSubmission((value) => {
     const runId = followingRun;
     const respond = isOperatorResponseCommand(value);
-    if (!runId && (respond || isReconciliationCommand(value))) return false;
+    if (!runId && (respond || isReconciliationCommand(value) || isCancelCommand(value))) return false;
     const submitted = handleSlashCommand(value, state, hooks).catch((error) => {
       if (!exiting) tui.appendEntry('error', formatCliError(error));
     });
@@ -2603,7 +2616,13 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       if (rawLine === null || readyUpdate) break;
       const trimmed = rawLine.trim();
       if (!trimmed) continue;
-      const command = trimmed.startsWith('/') ? trimmed : asksToContinue(trimmed) ? '/resume' : undefined;
+      const hasResumableWork =
+        Boolean(submissions.unconfirmed) || Boolean(hooks.isPausedOrCheckpointedRun?.());
+      const command = trimmed.startsWith('/')
+        ? trimmed
+        : shouldRouteNaturalContinueToResume(trimmed, hasResumableWork)
+          ? '/resume'
+          : undefined;
 
       try {
         if (command) {

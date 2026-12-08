@@ -11,6 +11,8 @@ import {
 
 interface Node {
   type: string;
+  depth?: number | undefined;
+  url?: string | null | undefined;
   value?: string;
   alt?: string | null | undefined;
   lang?: string | null | undefined;
@@ -25,6 +27,11 @@ type Line = Span[];
 const syntax = { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] };
 const clean = (text: string) => stripAnsi(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
 
+function plainText(node: Node): string {
+  if (node.value) return node.value;
+  return (node.children ?? []).map(plainText).join('');
+}
+
 function inline(node: Node, style = ''): Line {
   switch (node.type) {
     case 'strong':
@@ -35,7 +42,16 @@ function inline(node: Node, style = ''): Line {
       const code = { strong: '1', emphasis: '3', delete: '9', link: '4;36', linkReference: '4;36' }[
         node.type
       ];
-      return node.children?.flatMap((child) => inline(child, style ? style + ';' + code : code)) ?? [];
+      const children =
+        node.children?.flatMap((child) => inline(child, style ? style + ';' + code : code)) ?? [];
+      if (node.type === 'link' && node.url) {
+        const url = clean(node.url).trim();
+        const label = clean(plainText(node)).trim();
+        if (url && url !== label) {
+          return [...children, { text: ` (${url})`, style: '2' }];
+        }
+      }
+      return children;
     }
     case 'inlineCode':
       return [{ text: node.value ?? '', style: '33' }];
@@ -51,17 +67,33 @@ function inline(node: Node, style = ''): Line {
 
 const span = (text: string, style = ''): Span => ({ text, style });
 
+function headingStyle(depth: number | undefined): string {
+  if (depth === 1) return '1;36';
+  if (depth === 2) return '1;33';
+  return '1';
+}
+
+function codeFenceLine(width: number, lang?: string | null): Line {
+  const safeWidth = Math.max(4, Math.min(width, 48));
+  const label = lang ? clean(lang).trim() : '';
+  if (!label) return [span('─'.repeat(safeWidth), '2')];
+  const header = ` ${label} `;
+  const headerWidth = stringDisplayWidth(header);
+  if (headerWidth + 4 > safeWidth) return [span(label, '2;36')];
+  const rightFill = Math.max(2, safeWidth - 2 - headerWidth);
+  return [span('──', '2'), span(header, '2;36'), span('─'.repeat(rightFill), '2')];
+}
+
 function blocks(node: Node, width: number): Line[] {
   switch (node.type) {
     case 'heading':
-      return [inline(node, '1;36')];
+      return [inline(node, headingStyle(node.depth))];
     case 'paragraph':
       return [inline(node)];
-    case 'code':
-      return [
-        ...(node.lang ? [[span(node.lang, '2;33')]] : []),
-        ...(node.value ?? '').split('\n').map((line) => [span(line, '33')]),
-      ];
+    case 'code': {
+      const contentLines = (node.value ?? '').split('\n').map((line) => [span(line, '36')]);
+      return [codeFenceLine(width, node.lang), ...contentLines, codeFenceLine(width)];
+    }
     case 'blockquote':
       return (node.children ?? []).flatMap((child) =>
         blocks(child, width).map((line) => [span('│ ', '36'), ...line]),
@@ -95,9 +127,10 @@ function blocks(node: Node, width: number): Line[] {
       const widths = Array.from({ length: count }, (_, col) =>
         Math.min(available, Math.max(2, ...rows.map((row) => stringDisplayWidth(row[col] ?? '')))),
       );
+      const separator: Line = [span(widths.map((w) => '─'.repeat(w)).join('─┼─'), '2')];
       return rows.flatMap((row, i) => {
         const cells = widths.map((cellWidth, col) => wrapTextByWidth(row[col] ?? '', cellWidth));
-        return Array.from({ length: Math.max(...cells.map((cell) => cell.length)) }, (_, y) => [
+        const rendered = Array.from({ length: Math.max(...cells.map((cell) => cell.length)) }, (_, y) => [
           span(
             cells
               .map((cell, col) => {
@@ -108,12 +141,13 @@ function blocks(node: Node, width: number): Line[] {
             i === 0 ? '1;36' : '',
           ),
         ]);
+        return i === 0 && rows.length > 1 ? [...rendered, separator] : rendered;
       });
     }
     case 'definition':
       return [];
     case 'thematicBreak':
-      return [[span('─'.repeat(Math.min(12, width)), '2')]];
+      return [[span('─'.repeat(Math.min(Math.max(12, Math.floor(width * 0.6)), width)), '2')]];
     default:
       return [inline(node)];
   }

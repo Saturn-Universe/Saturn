@@ -364,7 +364,9 @@ export function renderUserTurn(text: string): string {
   const lines = text.split('\n');
   if (terminalColorEnabled()) {
     return lines
-      .map((line, index) => paintSgr('48;5;235;97', `${index === 0 ? ' › ' : '   '}${line}\x1b[K`, true))
+      .map(
+        (line, index) => `${paintSgr('1;33', index === 0 ? ' › ' : '   ', true)}${paintSgr('1', line, true)}`,
+      )
       .join('\n');
   }
   return lines.map((line, index) => `${index === 0 ? '› ' : '  '}${line}`).join('\n');
@@ -1446,22 +1448,28 @@ export function renderReplHelp(): string {
   return [
     bold('常用命令'),
     '  /provider                              添加或更新 AI Provider',
-    '  /model [profile]                       选择模型和思考强度',
-    '  /effort [level] | /effort worker <lv>  切换当前模型 / 子代理思考强度',
-    '  /mode [name|ref]                       切换 Host Mode（重启 Host）',
-    '  /permission [strict|default|full]      审批模式：strict / default / full',
+    '  /model [profile] [--save]              选择模型和思考强度（默认当前会话生效）',
+    '  /effort [level] [--save] | worker <lv> 切换当前模型 / 子代理思考强度',
+    '  /mode [name|ref] [--save]              切换当前会话或 Host Mode',
+    '  /permission [strict|default|full] [--save]  审批模式：strict / default / full',
+    '  /sandbox                               查看当前沙箱与容器状态',
     '  /new [title]                           新建并切换到新会话',
-    '  /resume [sessionId|runId]              恢复会话或继续暂停的任务，也可输入「继续」',
+    '  /resume [sessionId|runId]              恢复会话或继续暂停的任务',
+    '  /attach [runId]                        重新附着到运行中的任务',
     '  /reconcile                             核对结果未确认的工具操作',
+    '  /respond <requestId> ...               回应运行中的交互提问',
+    '  /approve <approvalId> | /deny <id>     批准或拒绝待审批的工具调用',
+    '  /steer <instruction>                   向运行中的任务发送转向指令',
     `  /compact [RUN] ${compactionOptionUsage}  压缩上下文`,
     '  /usage                                 查看上下文占用、Token、速率与花费（运行中可用）',
     '  /team [--concurrency N] [--preset NAME] <prompt>  启动 Agent Team 或查看看板',
+    '  /board                                 查看团队协作看板与任务状态',
     '  /skill [list|show|toggle|clear] [name] 管理 Skills',
     '  /mcp [list|trust|untrust|show|auth]    管理 MCP 服务与凭据',
     '  /btw <question>                        即时旁白问答（不写入历史）',
     '  /config [show|check|init] [--force]    查看或初始化 ~/.saturn/ 配置',
     '  /export [path]                         导出完整会话为 JSONL',
-    '  /cancel [runId] [reason]               取消当前 Run',
+    '  /cancel [runId] [reason]               取消当前 Run（运行中可立即执行）',
     '  /clear                                 清屏',
     '  /update                                检查并安装 Saturn 更新',
     '  /help                                  命令与快捷键速查',
@@ -1476,7 +1484,7 @@ export function renderShortcutHelp(): string {
     bold('全屏终端快捷键：'),
     '  Enter                    提交输入或确认选择，运行中空输入时插队发送队首消息',
     '  Ctrl+Enter               运行中转向，优先使用草稿，其次使用队首消息',
-    '  Ctrl+J                   在光标处插入换行',
+    '  Shift+Enter / Ctrl+J     在光标处插入换行',
     '  行末 \\ + Enter            插入换行',
     '  ↑ / ↓                    选择命令/参数/侧边栏代理；多行输入内移动光标，首行/末行或空输入时浏览历史',
     '  Tab                      补全命令或参数',
@@ -1487,10 +1495,10 @@ export function renderShortcutHelp(): string {
     '  Backspace / Delete       删除光标前/后的字符',
     '  Ctrl+U                   删除光标之前的输入',
     '  Ctrl+W                   删除光标前一个词',
-    '  Ctrl+Y                   复制当前输入框全部内容',
-    '  滚轮 / PgUp / PgDn       滚动对话历史或输入框；拖选期间支持边缘自动滚屏与滚轮延伸选区；右键复制选区',
+    '  Ctrl+Y                   复制当前输入框全部内容（/btw 浮层中按 c 或 Ctrl+Y 复制回答）',
+    '  滚轮 / PgUp / PgDn       滚动对话历史、输入框或浮层；拖选期间支持边缘自动滚屏与滚轮延伸选区；右键复制选区',
     '  Ctrl+O / Ctrl+T          切换摘要/详情',
-    '  Ctrl+B                   开关侧栏（宽屏显示）',
+    '  Ctrl+B                   开关侧栏（需终端宽度 ≥ 100 列）',
     '  Ctrl+C                   运行时分离；空闲时清空输入；空输入时连按两次退出',
     '  y / n / d                审批时批准 / 拒绝 / 暂缓',
     '  Ctrl+C                   审批时暂缓并关闭审批框',
