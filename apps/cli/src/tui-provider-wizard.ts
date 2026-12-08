@@ -142,6 +142,12 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function deletePrevWord(text: string): string {
+  const withoutTrailing = text.replace(/[\s/._-]+$/u, '');
+  if (!withoutTrailing) return '';
+  return withoutTrailing.replace(/[^\s/._-]+$/u, '');
+}
+
 function sanitizeLine(text: string): string {
   return stripAnsi(text).replace(/[\x00-\x1f\x7f-\x9f]/g, '');
 }
@@ -294,7 +300,8 @@ export function renderProviderWizardOverlay(
       body.push(queryText);
       if (view.error) body.push(p.red(`✕ ${truncateDisplay(view.error, Math.max(4, innerWidth - 2))}`));
 
-      const listBudget = Math.max(1, Math.min(9, maxRows - 4 - body.length));
+      const dividerReserve = !view.providerQuery && items.some((item) => item.preset.id === 'custom') ? 1 : 0;
+      const listBudget = Math.max(1, Math.min(9, maxRows - 4 - body.length - dividerReserve));
       if (!items.length) {
         body.push(p.dim('没有匹配的 Provider'));
       } else {
@@ -446,7 +453,8 @@ export function renderProviderWizardOverlay(
         if (cost && maxRows >= 8) body.push(p.dim(truncateDisplay(`${cost}（USD/1M）`, innerWidth)));
       }
 
-      const listBudget = Math.max(1, Math.min(10, maxRows - 3 - body.length));
+      const errorReserve = view.error ? 1 : 0;
+      const listBudget = Math.max(1, Math.min(10, maxRows - 3 - body.length - errorReserve));
       if (!items.length) {
         body.push(p.dim('没有匹配的模型'));
       } else {
@@ -532,7 +540,11 @@ export function renderProviderWizardOverlay(
             ? `${p.brightCyan('▸')} ${p.whiteBold('[ 重新加载 ]')}`
             : `  ${p.dim('[ 重新加载 ]')}`
           : undefined;
-      body.push(`  ${[testBtn, reloadBtn, finishBtn].filter(Boolean).join('    ')}`);
+      const buttons = [testBtn, reloadBtn, finishBtn].filter(Boolean);
+      body.push(`  ${buttons.join('    ')}`);
+      if (buttons.length > 1) {
+        body.push(`  ${p.dim(truncateDisplay('←/→ 或 Tab 切换按钮 · Enter 确认', innerWidth))}`);
+      }
       break;
     }
   }
@@ -910,6 +922,20 @@ export function createProviderWizardSession(
           notify();
           return;
         }
+        if (key.ctrl && key.name === 'u') {
+          if (!providerQuery) return;
+          providerQuery = '';
+          selectedIndex = 0;
+          notify();
+          return;
+        }
+        if (key.ctrl && key.name === 'w') {
+          if (!providerQuery) return;
+          providerQuery = deletePrevWord(providerQuery);
+          selectedIndex = 0;
+          notify();
+          return;
+        }
         if (key.name === 'backspace') {
           if (!providerQuery) return;
           providerQuery = providerQuery.slice(0, prevCharOffset(providerQuery, providerQuery.length));
@@ -976,6 +1002,20 @@ export function createProviderWizardSession(
           notify();
           return;
         }
+        if (key.ctrl && key.name === 'u') {
+          if (!baseUrl) return;
+          baseUrl = '';
+          error = undefined;
+          notify();
+          return;
+        }
+        if (key.ctrl && key.name === 'w') {
+          if (!baseUrl) return;
+          baseUrl = deletePrevWord(baseUrl);
+          error = undefined;
+          notify();
+          return;
+        }
         if (key.name === 'backspace') {
           if (!baseUrl) return;
           baseUrl = baseUrl.slice(0, prevCharOffset(baseUrl, baseUrl.length));
@@ -1019,6 +1059,20 @@ export function createProviderWizardSession(
       case 'custom-name': {
         if (isEsc) {
           step = 'custom-endpoint';
+          error = undefined;
+          notify();
+          return;
+        }
+        if (key.ctrl && key.name === 'u') {
+          if (!providerName) return;
+          providerName = '';
+          error = undefined;
+          notify();
+          return;
+        }
+        if (key.ctrl && key.name === 'w') {
+          if (!providerName) return;
+          providerName = deletePrevWord(providerName);
           error = undefined;
           notify();
           return;
@@ -1124,6 +1178,21 @@ export function createProviderWizardSession(
           notify();
           return;
         }
+        if (key.ctrl && key.name === 'u') {
+          if (!apiKey) return;
+          clearSecret();
+          error = undefined;
+          notify();
+          return;
+        }
+        if (key.ctrl && key.name === 'w') {
+          if (!apiKey) return;
+          apiKey = deletePrevWord(apiKey);
+          pastedTrimmed = false;
+          error = undefined;
+          notify();
+          return;
+        }
         if (key.name === 'backspace') {
           if (!apiKey) return;
           apiKey = apiKey.slice(0, prevCharOffset(apiKey, apiKey.length));
@@ -1219,6 +1288,22 @@ export function createProviderWizardSession(
           notify();
           return;
         }
+        if (key.ctrl && key.name === 'u') {
+          if (!modelQuery) return;
+          modelQuery = '';
+          selectedIndex = 0;
+          error = undefined;
+          notify();
+          return;
+        }
+        if (key.ctrl && key.name === 'w') {
+          if (!modelQuery) return;
+          modelQuery = deletePrevWord(modelQuery);
+          selectedIndex = 0;
+          error = undefined;
+          notify();
+          return;
+        }
         if (key.name === 'backspace') {
           if (!modelQuery) return;
           modelQuery = modelQuery.slice(0, prevCharOffset(modelQuery, modelQuery.length));
@@ -1259,6 +1344,20 @@ export function createProviderWizardSession(
         if (isEsc) {
           step = 'probe-fallback';
           selectedIndex = 0;
+          error = undefined;
+          notify();
+          return;
+        }
+        if (key.ctrl && key.name === 'u') {
+          if (!manualModel) return;
+          manualModel = '';
+          error = undefined;
+          notify();
+          return;
+        }
+        if (key.ctrl && key.name === 'w') {
+          if (!manualModel) return;
+          manualModel = deletePrevWord(manualModel);
           error = undefined;
           notify();
           return;

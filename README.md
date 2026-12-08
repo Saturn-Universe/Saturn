@@ -52,7 +52,7 @@ saturn
 <details>
 <summary>其他安装方式（含沙箱镜像一键脚本 / 源码构建）</summary>
 
-**一键安装 CLI 与容器镜像**（需先启动 Docker）：
+**一键安装 CLI 与容器镜像**（宿主机直跑无需 Docker；未启动 Docker 时会自动跳过镜像拉取，也可传入 `--no-docker` / `-NoDocker` 跳过，或 `--registry` / `-Registry` 指定 npm 镜像源）：
 
 ```bash
 # macOS / Linux
@@ -91,6 +91,7 @@ pnpm install --frozen-lockfile && pnpm build && pnpm link:cli
 | **[Knowledge Wiki](https://github.com/Saturn-Universe/knowledge-wiki)** | 从原始资料构建可审核、可溯源的本地知识库 | 宿主机 / 可选沙箱 |
 
 ```bash
+saturn mode create my-mode
 saturn mode install https://github.com/Saturn-Universe/knowledge-wiki
 saturn --mode wiki-build@1
 ```

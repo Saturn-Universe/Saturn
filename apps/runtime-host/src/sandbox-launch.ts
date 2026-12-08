@@ -21,11 +21,18 @@ const contribution = z.strictObject({
 type LaunchInput = { readonly runId: RunId; readonly sessionId?: SessionId; readonly signal: AbortSignal };
 type ResolveConfig = (input: LaunchInput) => Promise<SandboxLaunchConfig | undefined>;
 
-function checked(value: unknown): SandboxLaunchConfig | undefined {
+function checked(value: unknown, contextLabel?: string): SandboxLaunchConfig | undefined {
   if (value === undefined) return undefined;
   const parsed = contribution.safeParse(value);
-  if (!parsed.success)
-    throw new RuntimeError('SANDBOX_CONFIG_INVALID', 'Invalid plugin sandbox configuration');
+  if (!parsed.success) {
+    const details = parsed.error.issues
+      .map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`)
+      .join('; ');
+    throw new RuntimeError(
+      'SANDBOX_CONFIG_INVALID',
+      `Invalid plugin sandbox configuration${contextLabel ? ` (${contextLabel})` : ''}: ${details}`,
+    );
+  }
   const { proxyUrl, env, readonlyMounts, extraHosts } = parsed.data;
   return {
     ...(proxyUrl !== undefined ? { proxyUrl } : {}),
@@ -35,29 +42,39 @@ function checked(value: unknown): SandboxLaunchConfig | undefined {
   };
 }
 
-export function createSandboxLaunchConfig(base: SandboxLaunchConfig) {
-  const active = { session: new Set<ResolveConfig>(), run: new Set<ResolveConfig>() };
+export function createSandboxLaunchConfig(base: SandboxLaunchConfig, timeoutMs = 10_000) {
+  type RegisteredResolver = { readonly label: string; readonly resolve: ResolveConfig };
+  const active = { session: new Set<RegisteredResolver>(), run: new Set<RegisteredResolver>() };
   return {
     register(pluginId: string, version: string, provider: SandboxConfigProvider) {
       const { scope, id } = provider;
+      const label = `${pluginId}:${String(id)}`;
       if (
         !/^[A-Za-z0-9_-]{1,64}$/.test(id) ||
         (scope !== 'run' && scope !== 'session') ||
         typeof provider.resolve !== 'function'
-      )
-        throw new RuntimeError('SANDBOX_CONFIG_INVALID', 'Invalid sandbox configuration provider');
+      ) {
+        const reasons: string[] = [];
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) reasons.push('id must match /^[A-Za-z0-9_-]{1,64}$/');
+        if (scope !== 'run' && scope !== 'session') reasons.push('scope must be "run" or "session"');
+        if (typeof provider.resolve !== 'function') reasons.push('resolve must be a function');
+        throw new RuntimeError(
+          'SANDBOX_CONFIG_INVALID',
+          `Invalid sandbox configuration provider (${label}): ${reasons.join('; ')}`,
+        );
+      }
 
       const sessions = new Map<SessionId, ReturnType<ResolveConfig>>();
       let resolve: ResolveConfig;
       if (provider.scope === 'run') {
         const run = provider.resolve.bind(provider);
         resolve = trackPluginWork(async (input: LaunchInput) =>
-          checked(await waitForOperation(input.signal, () => run(input))),
+          checked(await waitForOperation(input.signal, () => run(input)), label),
         );
       } else {
         const session = provider.resolve.bind(provider);
         const load = trackPluginWork(async (input: { sessionId: SessionId; signal: AbortSignal }) =>
-          checked(await waitForOperation(input.signal, () => session(input))),
+          checked(await waitForOperation(input.signal, () => session(input)), label),
         );
         resolve = async ({ sessionId, signal }) => {
           if (!sessionId) return;
@@ -71,14 +88,15 @@ export function createSandboxLaunchConfig(base: SandboxLaunchConfig) {
           return value;
         };
       }
+      const entry: RegisteredResolver = { label, resolve };
       return registerPluginContribution(
         { kind: 'sandbox', id: `plugin:${encodeURIComponent(pluginId)}:${id}`, version },
         (managed) => {
           const stop = () => {
-            active[scope].delete(resolve);
+            active[scope].delete(entry);
           };
           const start = () => {
-            active[scope].add(resolve);
+            active[scope].add(entry);
           };
           if (!managed) start();
           return { deactivate: stop, activate: start, release: () => sessions.clear() };
@@ -86,7 +104,8 @@ export function createSandboxLaunchConfig(base: SandboxLaunchConfig) {
       );
     },
     async resolve(input: LaunchInput): Promise<SandboxLaunchConfig> {
-      const signal = AbortSignal.any([input.signal, AbortSignal.timeout(10_000)]);
+      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      const signal = AbortSignal.any([input.signal, timeoutSignal]);
       let proxyUrl = base.proxyUrl;
       const env = { ...base.env };
       const extraHosts = { ...base.extraHosts };
@@ -96,8 +115,19 @@ export function createSandboxLaunchConfig(base: SandboxLaunchConfig) {
           mount,
         ]),
       );
-      for (const resolve of [...active.session, ...active.run]) {
-        const config = await resolve({ ...input, signal });
+      for (const entry of [...active.session, ...active.run]) {
+        let config: SandboxLaunchConfig | undefined;
+        try {
+          config = await entry.resolve({ ...input, signal });
+        } catch (error) {
+          if (timeoutSignal.aborted && !input.signal.aborted) {
+            throw new RuntimeError(
+              'SANDBOX_CONFIG_TIMEOUT',
+              `Sandbox configuration provider ${entry.label} timed out after ${timeoutMs}ms`,
+            );
+          }
+          throw error;
+        }
         if (!config) continue;
         proxyUrl = config.proxyUrl ?? proxyUrl;
         Object.assign(env, config.env);
@@ -105,6 +135,12 @@ export function createSandboxLaunchConfig(base: SandboxLaunchConfig) {
         for (const mount of config.readonlyMounts ?? []) {
           mounts.set(normalizeReadonlyContainerPath(mount.containerPath), mount);
         }
+      }
+      if (timeoutSignal.aborted && !input.signal.aborted) {
+        throw new RuntimeError(
+          'SANDBOX_CONFIG_TIMEOUT',
+          `Sandbox configuration resolution timed out after ${timeoutMs}ms`,
+        );
       }
       signal.throwIfAborted();
       return {

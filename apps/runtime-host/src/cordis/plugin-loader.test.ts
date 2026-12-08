@@ -542,3 +542,69 @@ it.each(['throw', 'stall', 'stall effect', 'stall class', 'missing injection'] a
     expect(events).toEqual(['storage']);
   },
 );
+
+it('auto-fills omitted tool metadata in registerTool while rejecting mismatched explicit source', async () => {
+  await writeFile(
+    path.join(home, 'auto.mjs'),
+    registrar(
+      'auto',
+      `api.registerTool(
+        {
+          name: 'auto_tool',
+          description: 'Auto metadata tool',
+          inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+          effects: 'read',
+          concurrency: 'parallel',
+          timeoutMs: 1000,
+        },
+        { async invoke() { return { effect: 'none', outcome: { status: 'success', content: [] } }; } },
+      );`,
+    ),
+  );
+  await writeFile(
+    path.join(home, 'bad-source.mjs'),
+    registrar(
+      'bad-source',
+      `api.registerTool(
+        {
+          name: 'bad_tool',
+          description: 'Wrong source',
+          source: { kind: 'plugin', sourceId: 'other' },
+          inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+          effects: 'read',
+          concurrency: 'parallel',
+          timeoutMs: 1000,
+        },
+        { async invoke() { return { effect: 'none', outcome: { status: 'success', content: [] } }; } },
+      );`,
+    ),
+  );
+
+  await configure({
+    auto: { enabled: true, entry: './auto.mjs', allowed_tools: ['auto_tool'] },
+  });
+  let registry!: Context['saturnTools']['registry'];
+  const runtime = await composeRuntime(store, root, {
+    hostPlugins: [
+      {
+        name: 'capture-auto-registry',
+        inject: ['saturnTools'],
+        apply(ctx) {
+          registry = ctx.saturnTools.registry;
+        },
+      },
+    ],
+  });
+  const resolved = await registry.resolve('auto_tool', '1.0.0');
+  expect(resolved.definition.source).toEqual({ kind: 'plugin', sourceId: 'auto' });
+  expect(resolved.definition.supportsIdempotencyKey).toBe(false);
+  expect(resolved.definition.supportsReconcile).toBe(false);
+  await runtime.close();
+
+  await configure({
+    'bad-source': { enabled: true, entry: './bad-source.mjs', allowed_tools: ['bad_tool'] },
+  });
+  await expect(composeRuntime(store, root, {})).rejects.toMatchObject({
+    code: 'INVALID_PLUGIN_TOOL_SOURCE',
+  });
+});

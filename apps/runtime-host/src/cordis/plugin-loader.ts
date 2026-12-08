@@ -311,7 +311,7 @@ async function verifyCordisInstance(id: string, filename: string) {
   throw cordisInstanceMismatch(id);
 }
 
-async function verifyPackageDependencies(id: string, filename: string, directoryManifest?: string) {
+export async function verifyPackageDependencies(id: string, filename: string, directoryManifest?: string) {
   let manifests: (Record<string, unknown> | undefined)[];
   try {
     const scopeManifest = findPackageJSON(pathToFileURL(filename));
