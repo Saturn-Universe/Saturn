@@ -14,7 +14,7 @@ import { resolveActiveMode } from '../modes.js';
 import { formatProviderCatalog, parseProviderCatalog } from '../provider-catalog.js';
 import type { RawModeDefinition } from '../context-extensions.js';
 import { startHostContext } from './host-context.js';
-import { loadModePlugins } from './plugin-loader.js';
+import { loadModePlugins, verifyPackageDependencies } from './plugin-loader.js';
 
 const logger = { info: vi.fn(), error: vi.fn() };
 const profile = {
@@ -346,6 +346,34 @@ it('accepts a compatible SDK prerelease and ignores development-only package ran
   await writeFile(path.join(home, 'example.mjs'), registrar('example'));
   await configure({ example: { enabled: true, entry: './example.mjs' } });
   expect(await loadConfiguredModePlugins(await loadHostConfiguration(root))).toHaveLength(1);
+});
+
+it('limits package metadata lookup to rootDirectory and checks explicit directoryManifest', async () => {
+  const bundleRoot = path.join(home, 'bundle');
+  const pluginEntry = path.join(bundleRoot, 'plugin', 'index.mjs');
+  const pkgPluginDir = path.join(bundleRoot, 'pkg-plugin');
+  await mkdir(path.dirname(pluginEntry), { recursive: true });
+  await mkdir(pkgPluginDir, { recursive: true });
+  await writeFile(pluginEntry, registrar('local'));
+  await writeFile(path.join(home, 'package.json'), '{broken');
+
+  await expect(
+    verifyPackageDependencies('local', pluginEntry, undefined, bundleRoot),
+  ).resolves.toBeUndefined();
+
+  await writeFile(path.join(bundleRoot, 'package.json'), '{broken');
+  await expect(verifyPackageDependencies('local', pluginEntry, undefined, bundleRoot)).rejects.toMatchObject({
+    code: 'PLUGIN_PACKAGE_INVALID',
+  });
+
+  const pkgManifest = path.join(pkgPluginDir, 'package.json');
+  await writeFile(
+    pkgManifest,
+    JSON.stringify({ name: 'pkg-plugin', dependencies: { '@saturn-universe/plugin-sdk': '^99.0.0' } }),
+  );
+  await expect(
+    verifyPackageDependencies('pkg', path.join(pkgPluginDir, 'entry.mjs'), pkgManifest, bundleRoot),
+  ).rejects.toMatchObject({ code: 'PLUGIN_SDK_INCOMPATIBLE' });
 });
 
 it.each([

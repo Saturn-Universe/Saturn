@@ -128,7 +128,19 @@ async function checkModeBundle(directory: string, legacy = false) {
           throw new Error(`${ref}.plugins.${id}.entry (${plugin.entry}): ${message(error)}`);
         }
         try {
-          await checkPluginPackageDependencies(id, resolvedEntry.filename);
+          const manifestRoot =
+            path.relative(bundle.directory, resolvedEntry.filename) === '' ||
+            isInsideSkillDir(bundle.directory, resolvedEntry.filename)
+              ? bundle.directory
+              : legacy
+                ? path.dirname(bundle.directory)
+                : undefined;
+          await checkPluginPackageDependencies(
+            id,
+            resolvedEntry.filename,
+            resolvedEntry.directoryManifest,
+            manifestRoot,
+          );
         } catch (error) {
           throw new Error(`${ref}.plugins.${id}: ${message(error)}`);
         }

@@ -424,3 +424,13 @@ it('detects incompatible SDK ranges, strict_proxy+host warnings, and invalid git
 
   await expect(run('install', 'github:-evil/repo')).rejects.toMatchObject({ code: 'USAGE' });
 });
+
+it('ignores broken ancestor package.json outside a Mode bundle without a package manifest', async () => {
+  await bundle('source', manifest.replace('["start_process"]', '["start_process", "run_process"]'));
+  await write('package.json', '{broken');
+  expect(await run('check', 'source')).toMatchObject({
+    code: 0,
+    stdout: expect.stringContaining('OK source'),
+    stderr: '',
+  });
+});

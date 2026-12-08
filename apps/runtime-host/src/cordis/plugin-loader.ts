@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, realpath } from 'node:fs/promises';
-import { createRequire, findPackageJSON, registerHooks } from 'node:module';
+import { createRequire, registerHooks } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Context } from '@deepseek-ai/cordis';
@@ -91,10 +91,23 @@ export async function loadModePlugins(
     if (!entry) {
       throw new RuntimeError('INVALID_CONFIG', `Mode ${activeMode.ref} plugin ${id} is missing an entry`);
     }
+    const source = sources?.get(id);
     const resolved = await resolveBinding(id, entry);
+    const manifestRoot = source?.bundled
+      ? isWithinOrEqual(source.directory, resolved.filename)
+        ? source.directory
+        : path.dirname(source.directory)
+      : undefined;
     const mergedConfig = binding.config ? ({ ...binding.config } as PluginConfig) : undefined;
     loaded.push(
-      await loadPluginFromEntry(id, resolved.filename, resolved.directoryManifest, mergedConfig, reload),
+      await loadPluginFromEntry(
+        id,
+        resolved.filename,
+        resolved.directoryManifest,
+        manifestRoot,
+        mergedConfig,
+        reload,
+      ),
     );
   }
 
@@ -105,6 +118,7 @@ async function loadPluginFromEntry(
   id: string,
   filename: string,
   directoryManifest: string | undefined,
+  rootDirectory: string | undefined,
   config: PluginConfig,
   reload?: {
     readonly active: ReadonlyMap<string, LoadedHostPlugin>;
@@ -114,7 +128,7 @@ async function loadPluginFromEntry(
 ): Promise<LoadedHostPlugin> {
   const entryUrl = pathToFileURL(filename).href;
   await verifyCordisImport(id, entryUrl);
-  await verifyPackageDependencies(id, filename, directoryManifest);
+  await verifyPackageDependencies(id, filename, directoryManifest, rootDirectory);
   const previous = reload?.active.get(id);
   if (
     previous?.entryUrl === entryUrl &&
@@ -311,12 +325,46 @@ async function verifyCordisInstance(id: string, filename: string) {
   throw cordisInstanceMismatch(id);
 }
 
-export async function verifyPackageDependencies(id: string, filename: string, directoryManifest?: string) {
-  let manifests: (Record<string, unknown> | undefined)[];
+function isWithinOrEqual(rootDir: string, targetPath: string): boolean {
+  const rel = path.relative(rootDir, targetPath);
+  if (rel === '') return true;
+  if (path.isAbsolute(rel)) return false;
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !rel.startsWith('../');
+}
+
+async function readNearestPackageManifest(filename: string, rootDirectory?: string) {
+  const boundary = rootDirectory ? path.resolve(rootDirectory) : undefined;
+  let current = path.dirname(path.resolve(filename));
+  while (!boundary || isWithinOrEqual(boundary, current)) {
+    const candidate = path.join(current, 'package.json');
+    const manifest = await readManifest(candidate);
+    if (manifest !== undefined) return { filename: candidate, manifest };
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return undefined;
+}
+
+export async function verifyPackageDependencies(
+  id: string,
+  filename: string,
+  directoryManifest?: string,
+  rootDirectory?: string,
+) {
+  const manifests: Record<string, unknown>[] = [];
   try {
-    const scopeManifest = findPackageJSON(pathToFileURL(filename));
-    const files = new Set([directoryManifest, scopeManifest]);
-    manifests = await Promise.all([...files].filter((file) => file !== undefined).map(readManifest));
+    const seen = new Set<string>();
+    if (directoryManifest !== undefined) {
+      const resolvedDirManifest = path.resolve(directoryManifest);
+      seen.add(resolvedDirManifest);
+      const manifest = await readManifest(resolvedDirManifest);
+      if (manifest !== undefined) manifests.push(manifest);
+    }
+    const nearest = await readNearestPackageManifest(filename, rootDirectory);
+    if (nearest && !seen.has(path.resolve(nearest.filename))) {
+      manifests.push(nearest.manifest);
+    }
   } catch {
     throw new RuntimeError('PLUGIN_PACKAGE_INVALID', `Could not read package metadata for plugin ${id}`);
   }
