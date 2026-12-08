@@ -1,6 +1,6 @@
 {
   "name": "@saturn-universe/plugin-sdk",
-  "version": "0.1.4-dev.2",
+  "version": "0.1.4-dev.3",
   "license": "Apache-2.0",
   "type": "module",
   "files": [
