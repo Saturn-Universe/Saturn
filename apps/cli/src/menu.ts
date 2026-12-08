@@ -75,6 +75,15 @@ export async function askChoice(
   defaultIndex?: number,
 ) {
   if (!labels.length) throw new AuthError('当前没有可选择的项目。');
+  if (prompt.choose) {
+    return prompt.choose(
+      title,
+      labels.map((label, i) => ({
+        label,
+        ...(defaultIndex === i ? { detail: '默认' } : {}),
+      })),
+    );
+  }
   print(title);
   labels.forEach((label, i) => print('  ' + (i + 1) + '. ' + label));
   for (;;) {

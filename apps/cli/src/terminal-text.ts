@@ -24,8 +24,8 @@ export function createTerminalPainter(override?: boolean) {
     bold: (text: string) => paint('1', text),
     dim: (text: string) => paint('2', text),
     dimItalic: (text: string) => paint('2;3', text),
-    thinkingItalic: (text: string) => paint('3;38;2;168;178;195', text),
-    light: (text: string) => paint('38;2;226;232;240', text),
+    thinkingItalic: (text: string) => paint('2;3', text),
+    light: (text: string) => text,
     cyan: (text: string) => paint('36', text),
     brightCyan: (text: string) => paint('96', text),
     green: (text: string) => paint('32', text),
@@ -33,8 +33,8 @@ export function createTerminalPainter(override?: boolean) {
     gold: (text: string) => paint('1;33', text),
     red: (text: string) => paint('31', text),
     magenta: (text: string) => paint('35', text),
-    white: (text: string) => paint('97', text),
-    whiteBold: (text: string) => paint('1;97', text),
+    white: (text: string) => text,
+    whiteBold: (text: string) => paint('1', text),
   };
 }
 

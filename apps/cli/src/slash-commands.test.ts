@@ -1257,12 +1257,12 @@ describe('/mode slash command', () => {
 
 describe('/model', () => {
   it.each([
-    { target: 'reasoning', chosen: 'high', expected: 'high', prompts: 2 },
-    { target: 'reasoning', chosen: null, expected: 'low', prompts: 2 },
-    { target: 'plain', chosen: null, expected: null, prompts: 1 },
+    { target: 'reasoning', chosen: 'high', expected: 'high', savedEffort: 'high', prompts: 2 },
+    { target: 'reasoning', chosen: 'default', expected: 'low', savedEffort: undefined, prompts: 2 },
+    { target: 'plain', chosen: null, expected: null, savedEffort: undefined, prompts: 1 },
   ])(
-    'persists $target after $prompts steps with effort $chosen',
-    async ({ target, chosen, expected, prompts }) => {
+    'applies $target after $prompts steps with effort $chosen (session-local by default, persisted with --save)',
+    async ({ target, chosen, expected, savedEffort, prompts }) => {
       const configPath = path.join(testSaturnHome!, 'config.toml');
       await writeFile(
         configPath,
@@ -1316,18 +1316,57 @@ describe('/model', () => {
       ).toBe(true);
       if (prompts === 2) {
         const options = promptChoice.mock.calls[1]?.[0].options;
-        expect(options?.map(({ id }) => id)).toEqual(['low', 'medium', 'high', 'off']);
+        expect(options?.map(({ id }) => id)).toEqual(['low', 'medium', 'high', 'off', 'default']);
         expect(options?.[0]).toMatchObject({ id: 'low', current: true });
       }
       expect(state.profile).toBe(target);
       expect(state.reasoningEffort ?? state.profileDefaultReasoningEffort).toBe(expected);
+      // Session-local by default: global config remains unchanged
+      expect(parse(await readFile(configPath, 'utf8')).default_profile).toBe('initial');
+
+      // Explicit --save persists to ~/.saturn/config.toml
+      const savePrompt = vi
+        .fn<NonNullable<ReplHooks['promptChoice']>>()
+        .mockResolvedValueOnce(target)
+        .mockResolvedValueOnce(chosen);
+      await handleSlashCommand('/model --save', state, { ...hooks, promptChoice: savePrompt });
       const saved = parse(await readFile(configPath, 'utf8'));
       expect(saved.default_profile).toBe(target);
-      expect((saved.run_defaults as Record<string, unknown> | undefined)?.reasoning_effort).toBe(
-        chosen ?? undefined,
-      );
+      expect((saved.run_defaults as Record<string, unknown> | undefined)?.reasoning_effort).toBe(savedEffort);
     },
   );
+
+  it('cancels the model switch cleanly when Esc is pressed on step 2 and rejects unknown profiles', async () => {
+    const state: ReplState = {
+      ...createState(),
+      host: {
+        owned: true,
+        status: hostStatusFixture({
+          defaultProfile: 'initial',
+          profiles: [
+            { name: 'initial', ready: true },
+            {
+              name: 'reasoning',
+              ready: true,
+              reasoningModel: true,
+              reasoningEfforts: ['low', 'high'],
+            },
+          ],
+        }),
+      },
+    };
+    const { hooks, lines } = createHooks();
+    const promptChoice = vi
+      .fn<NonNullable<ReplHooks['promptChoice']>>()
+      .mockResolvedValueOnce('reasoning')
+      .mockResolvedValueOnce(null);
+    await handleSlashCommand('/model', state, { ...hooks, promptChoice });
+    expect(state.profile).toBeUndefined();
+    expect(lines.at(-1)).toContain('已取消模型切换');
+
+    await expect(handleSlashCommand('/model nonexistent', state, hooks)).rejects.toThrow(/未知模型配置/);
+    expect(state.profile).toBeUndefined();
+  });
 
   it('accepts an explicit profile directly and opens the interactive wizard for /provider', async () => {
     const state = createState();
@@ -1390,11 +1429,21 @@ describe('global config sync, /skill, and /mcp slash commands', () => {
         }),
       );
 
+      // Default changes stay session-local without writing ~/.saturn/config.toml
       await handleSlashCommand('/permission strict', state, hooks);
       await handleSlashCommand('/effort high', state, hooks);
       await handleSlashCommand('/effort worker low', state, hooks);
       await handleSlashCommand('/model p2', state, hooks);
       await handleSlashCommand('/mode security', state, hooks);
+      expect(lines.at(-1)).toContain('仅当前会话生效');
+      await expect(readFile(userCfgPath, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+
+      // Explicit --save atomically syncs to ~/.saturn/config.toml
+      await handleSlashCommand('/permission strict --save', state, hooks);
+      await handleSlashCommand('/effort high --save', state, hooks);
+      await handleSlashCommand('/effort worker low --save', state, hooks);
+      await handleSlashCommand('/model p2 --save', state, hooks);
+      await handleSlashCommand('/mode security --save', state, hooks);
 
       const { parse } = await import('smol-toml');
       const saved = parse(await readFile(userCfgPath, 'utf8')) as {
@@ -1409,10 +1458,10 @@ describe('global config sync, /skill, and /mcp slash commands', () => {
         mode_ref: 'security@1',
       });
 
-      // Resetting with default/clear removes override keys cleanly
-      await handleSlashCommand('/effort default', state, hooks);
-      await handleSlashCommand('/effort worker default', state, hooks);
-      await handleSlashCommand('/model default', state, hooks);
+      // Resetting with default/clear + --save removes override keys cleanly
+      await handleSlashCommand('/effort default --save', state, hooks);
+      await handleSlashCommand('/effort worker default --save', state, hooks);
+      await handleSlashCommand('/model default --save', state, hooks);
       const afterReset = parse(await readFile(userCfgPath, 'utf8')) as {
         default_profile?: string;
         run_defaults?: Record<string, unknown>;
@@ -1424,7 +1473,7 @@ describe('global config sync, /skill, and /mcp slash commands', () => {
       // Workspace .saturn/config.toml triggers concise override notice without mutating workspace file
       const wsTomlPath = path.join(workspaceDir, '.saturn', 'config.toml');
       await writeFile(wsTomlPath, 'version = 1\n', 'utf8');
-      await handleSlashCommand('/permission full', state, hooks);
+      await handleSlashCommand('/permission full --save', state, hooks);
       expect(lines.at(-1)).toContain('当前工作区存在 .saturn/config.toml');
       expect(await readFile(wsTomlPath, 'utf8')).toBe('version = 1\n');
     } finally {
@@ -1797,5 +1846,89 @@ describe('/board slash command', () => {
     expect(overlays[0]?.title).toBe('用量统计');
     expect(overlays[0]?.text).toContain('gpt-5');
     expect(lines).toEqual([]);
+  });
+});
+
+describe('#123 slash command ergonomics', () => {
+  it('marks /cancel as immediate while following a run and targets the followed run', async () => {
+    expect(isImmediateSlashCommand('/cancel', true)).toBe(true);
+    expect(isImmediateSlashCommand('/cancel stop now', true)).toBe(true);
+    expect(isImmediateSlashCommand('/cancel', false)).toBe(false);
+
+    const state = { ...createState(), lastRunId: 'run-old' };
+    const { hooks } = createHooks();
+    hooks.getFollowedRunId = () => 'run-live';
+    const request = vi.mocked(client.request).mockResolvedValueOnce({
+      requestId: 'req-cancel',
+      ok: true,
+      result: { runId: 'run-live', status: 'cancelling' },
+    });
+    expect(await handleSlashCommand('/cancel stop now', state, hooks)).toBe('continue');
+    expect(request).toHaveBeenCalledWith(
+      state.workdir,
+      { type: 'run.cancel', runId: 'run-live', reason: 'stop now' },
+      expect.any(String),
+      undefined,
+      undefined,
+    );
+  });
+
+  it('treats natural-language /compact arguments as summary instead of throughTurnId', async () => {
+    const state = { ...createState(), lastRunId: 'run-recent' };
+    const { hooks } = createHooks();
+    const request = vi.mocked(client.request).mockResolvedValueOnce({
+      requestId: 'req-compact-nl',
+      ok: true,
+      result: { runId: 'run-recent', compactionId: 'c-1', cursor: '5', replacedCount: 3 },
+    });
+    expect(await handleSlashCommand('/compact 保留接口定义与报错堆栈', state, hooks)).toBe('continue');
+    expect(request).toHaveBeenCalledWith(
+      state.workdir,
+      { type: 'surface.compact', runId: 'run-recent', summary: '保留接口定义与报错堆栈' },
+      expect.any(String),
+      undefined,
+      undefined,
+    );
+  });
+
+  it('does not treat /team run-tests as a runId query and surfaces descriptive --file errors', async () => {
+    const state = { ...createState(), lastRunId: 'run-1' };
+    const { hooks } = createHooks();
+    const submitAndFollow = vi.fn(async () => {});
+    await handleSlashCommand('/team run-tests', state, { ...hooks, submitAndFollow });
+    expect(submitAndFollow).toHaveBeenCalledWith({
+      text: 'run-tests',
+      teamHint: { force: true },
+    });
+
+    await expect(
+      handleSlashCommand('/team --file nonexistent-team.json audit', state, { ...hooks, submitAndFollow }),
+    ).rejects.toThrow(/无法读取团队配置文件/);
+
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'saturn-team-file-'));
+    try {
+      const badJson = path.join(tmpDir, 'bad.json');
+      await writeFile(badJson, '{not-json', 'utf8');
+      await expect(
+        handleSlashCommand('/team --file bad.json audit', { ...state, workdir: tmpDir }, hooks),
+      ).rejects.toThrow(/不是合法 JSON/);
+
+      const badSchema = path.join(tmpDir, 'schema.json');
+      await writeFile(badSchema, JSON.stringify({ members: 'invalid' }), 'utf8');
+      await expect(
+        handleSlashCommand('/team --file schema.json audit', { ...state, workdir: tmpDir }, hooks),
+      ).rejects.toThrow(/格式校验失败/);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('provides descriptive usage for malformed /respond and demotes /respond from index 0 in hints', async () => {
+    expect(SLASH_COMMAND_HINTS[0]?.command).not.toBe('/respond');
+    expect(SLASH_COMMAND_HINTS.some((hint) => hint.command === '/sandbox')).toBe(true);
+    expect(SLASH_COMMAND_HINTS.some((hint) => hint.command === '/attach')).toBe(true);
+    const state = { ...createState(), lastRunId: 'run-1' };
+    const { hooks } = createHooks();
+    await expect(handleSlashCommand('/respond', state, hooks)).rejects.toThrow(/\/respond <requestId>/);
   });
 });

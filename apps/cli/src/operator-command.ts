@@ -1,17 +1,19 @@
 import type { HostCommandInput, RunProgressApproval } from '@saturn-universe/protocol';
-import { CliError } from './cli-diagnostics.js';
+import { UsageError } from './cli-diagnostics.js';
 import { stripAnsi } from './terminal-text.js';
+
+const operatorCommandUsage = '用法：/respond <requestId> choice <option> | text <answer> | done | cancel';
 
 type OperatorCommand = Extract<HostCommandInput, { type: 'operator.respond' }>;
 export function operatorCommand(runId: string, args: readonly string[]): OperatorCommand {
   const [requestId, action, ...values] = args;
-  if (!requestId) throw new CliError('USAGE');
+  if (!requestId) throw new UsageError(operatorCommandUsage);
   let response: OperatorCommand['response'];
   if (action === 'text' && values.length) response = { kind: 'text', text: values.join(' ') };
   else if (action === 'choice' && values.length === 1) response = { kind: 'choice', optionId: values[0]! };
   else if (action === 'done' && !values.length) response = { kind: 'external_complete' };
   else if (action === 'cancel' && !values.length) response = { kind: 'cancel' };
-  else throw new CliError('USAGE');
+  else throw new UsageError(operatorCommandUsage);
   return { type: 'operator.respond', runId, requestId, response };
 }
 

@@ -1023,7 +1023,7 @@ it('renders one color-coded orbit-tree row and click target per active satellite
     ...activeWorkers.map((_, index) => `worker${index}`),
   ]);
   const [root, ...children] = frame.sidebarTargets.map(({ row }) => frame.lines[row - 1]!);
-  expect(root).toMatch(/\x1b\[1;33m◎\x1b\[0m \x1b\[97mmain\x1b\[0m +\x1b\[2mactive\x1b\[0m$/);
+  expect(root).toMatch(/\x1b\[1;33m◎\x1b\[0m main +\x1b\[2mactive\x1b\[0m$/);
   for (const [index, [, label, glyph]] of activeWorkers.entries()) {
     const line = children[index]!;
     const branch = index === activeWorkers.length - 1 ? '└─' : '├─';
@@ -1218,7 +1218,7 @@ it('renders team messages with Markdown and folds tools, file edits, failed comm
   expect(expandedPlain).toContain('◎ Team · static → main');
   expect(expandedPlain).toContain('☑ 已确认');
   expect(expandedPlain).not.toContain('## 结论');
-  expect(expandedRaw).toContain('\x1b[1;36m结论\x1b[0m');
+  expect(expandedRaw).toContain('\x1b[1;33m结论\x1b[0m');
   expect(expandedRaw).toContain('\x1b[33mprintf(buf)\x1b[0m');
 });
 
@@ -1825,8 +1825,8 @@ it('styles Thinking and Thinking… blocks with magenta header, dim guide bar, a
   ).lines.join('\n');
   expect(streaming).toContain('\x1b[35m⠸ Thinking…\x1b[0m');
   expect(streaming).toContain('\x1b[2m│ … +2 行\x1b[0m');
-  expect(streaming).toContain('\x1b[2m│ \x1b[0m\x1b[3;38;2;168;178;195mStep 6\x1b[0m');
-  expect(streaming).not.toContain('\x1b[2;3m');
+  expect(streaming).toContain('\x1b[2m│ \x1b[0m\x1b[2;3mStep 6\x1b[0m');
+  expect(streaming).not.toContain('\x1b[3;38;2;168;178;195m');
 
   const finalized = renderOrbitalFrame(
     model({
@@ -1838,9 +1838,9 @@ it('styles Thinking and Thinking… blocks with magenta header, dim guide bar, a
     20,
   ).lines.join('\n');
   expect(finalized).toContain('\x1b[35m✦ Thinking\x1b[0m');
-  expect(finalized).toContain('\x1b[2m│ \x1b[0m\x1b[3;38;2;168;178;195mStep 1\x1b[0m');
+  expect(finalized).toContain('\x1b[2m│ \x1b[0m\x1b[2;3mStep 1\x1b[0m');
   expect(finalized).toContain('\x1b[2m│ … +2 行\x1b[0m');
-  expect(finalized).not.toContain('\x1b[2;3m');
+  expect(finalized).not.toContain('\x1b[3;38;2;168;178;195m');
 });
 
 it('displays workspace folder name and compact parent path in the SESSION sidebar', () => {
@@ -2615,4 +2615,139 @@ it('renders partial live entries using the progress member key and available act
   const tool = activity({ reviewer: { phase: 'tool', currentTool: 'preview' } });
   expect(tool).toContain('reviewer · preview');
   expect(tool).not.toContain('undefined');
+});
+
+it('shows compact TODO/Worker summary on narrow screens and reports width feedback on Ctrl+B', () => {
+  const frame = renderOrbitalFrame(
+    model({
+      showSidebar: true,
+      todos: [
+        { id: 't1', content: '已完成任务', status: 'completed' },
+        { id: 't2', content: '修复 TUI 浅色主题', status: 'in_progress' },
+      ],
+      satellites: [
+        { id: 'main', role: 'main', status: 'running' },
+        { id: 'w1', role: 'worker', status: 'running' },
+      ],
+    }),
+    84,
+    20,
+  );
+  const plain = stripAnsi(frame.lines.join('\n'));
+  expect(plain).toContain('TODO 1/2');
+  expect(plain).toContain('卫星 1 活跃');
+
+  const colsDesc = Object.getOwnPropertyDescriptor(process.stdout, 'columns');
+  const rowsDesc = Object.getOwnPropertyDescriptor(process.stdout, 'rows');
+  const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  Object.defineProperty(process.stdout, 'columns', { configurable: true, value: 84 });
+  Object.defineProperty(process.stdout, 'rows', { configurable: true, value: 24 });
+  const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model({ showSidebar: false }) });
+  try {
+    tui.enter();
+    process.stdin.emit('data', '\x02');
+    const screen = stripAnsi(String(output.mock.calls.at(-1)?.[0]));
+    expect(screen).toContain('84 列');
+    expect(screen).toContain('至少 100 列');
+  } finally {
+    tui.leave();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+    if (colsDesc) Object.defineProperty(process.stdout, 'columns', colsDesc);
+    else Reflect.deleteProperty(process.stdout, 'columns');
+    if (rowsDesc) Object.defineProperty(process.stdout, 'rows', rowsDesc);
+    else Reflect.deleteProperty(process.stdout, 'rows');
+  }
+});
+
+it('inserts a newline on Shift+Enter and displays composer scroll indicators for tall drafts', async () => {
+  const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model() });
+  try {
+    tui.enter();
+    process.stdin.emit('data', 'line1\x1b[13;2uline2\x1b[27;2;13~line3\r');
+    await expect(tui.waitForSubmission()).resolves.toBe('line1\nline2\nline3');
+
+    const tallFrame = renderOrbitalFrame(
+      model({
+        buffer: Array.from({ length: 10 }, (_, idx) => `row-${idx + 1}`).join('\n'),
+        cursor: 0,
+      }),
+      90,
+      20,
+    );
+    const topBorder = tallFrame.lines.find((line) => stripAnsi(line).startsWith('╭─ Saturn')) ?? '';
+    expect(stripAnsi(topBorder)).toContain('▼');
+  } finally {
+    tui.leave();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
+it('supports wheel scrolling, Space pagination, and copying inside /btw and choice picker overlays', async () => {
+  const rowsDesc = Object.getOwnPropertyDescriptor(process.stdout, 'rows');
+  const colsDesc = Object.getOwnPropertyDescriptor(process.stdout, 'columns');
+  const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  Object.defineProperty(process.stdout, 'columns', { configurable: true, value: 90 });
+  Object.defineProperty(process.stdout, 'rows', { configurable: true, value: 22 });
+  const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model() });
+  const screen = () => stripAnsi(String(output.mock.calls.at(-1)?.[0]));
+  try {
+    tui.enter();
+    const longAnswer = Array.from({ length: 30 }, (_, idx) => `btw-line-${idx + 1}`).join('\n');
+    tui.showSideQuestion('Explain', async () => longAnswer);
+    await vi.waitFor(() => expect(screen()).toContain('btw-line-1'));
+    expect(screen()).not.toContain('btw-line-30');
+
+    // Mouse wheel down scrolls /btw content
+    process.stdin.emit('data', '\x1b[<65;20;10M');
+    expect(screen()).toContain('btw-line-5');
+
+    // 'c' copies the answer and shows confirmation
+    process.stdin.emit('data', 'c');
+    await vi.waitFor(() => expect(screen()).toMatch(/已复制|已发送到终端/));
+
+    // Space pages down without closing until reaching the bottom
+    process.stdin.emit('data', ' ');
+    expect(screen()).toContain('BTW · Side Question');
+    for (let i = 0; i < 4 && !screen().includes('btw-line-30'); i++) {
+      process.stdin.emit('data', ' ');
+    }
+    expect(screen()).toContain('btw-line-30');
+
+    // Pressing Space at the bottom closes /btw
+    process.stdin.emit('data', ' ');
+    expect(screen()).not.toContain('BTW · Side Question');
+
+    // Choice picker supports mouse wheel scrolling
+    const choicePromise = tui.promptChoice({
+      title: 'Pick item',
+      options: [
+        { id: 'a', label: 'alpha' },
+        { id: 'b', label: 'beta' },
+        { id: 'c', label: 'gamma' },
+      ],
+    });
+    process.stdin.emit('data', '\x1b[<65;20;10M');
+    process.stdin.emit('data', '\r');
+    await expect(choicePromise).resolves.toBe('b');
+  } finally {
+    tui.leave();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+    if (colsDesc) Object.defineProperty(process.stdout, 'columns', colsDesc);
+    else Reflect.deleteProperty(process.stdout, 'columns');
+    if (rowsDesc) Object.defineProperty(process.stdout, 'rows', rowsDesc);
+    else Reflect.deleteProperty(process.stdout, 'rows');
+  }
 });

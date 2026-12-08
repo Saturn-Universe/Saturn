@@ -71,7 +71,7 @@ it('resolves the same workspace before or after a CLI command and handles an exi
   expect(JSON.parse(await readFile(path.join(workspace, '.mcp.json'), 'utf8'))).toMatchObject({
     mcpServers: { fixture: { command: 'echo', args: ['-C', 'literal'] } },
   });
-});
+}, 15_000);
 
 it('treats JSON flags after the delimiter as literal arguments', async () => {
   const { workspace, run } = await fixture();

@@ -96,3 +96,48 @@ it('follows TTY and NO_COLOR at paint time while respecting a frame override', (
     else Reflect.deleteProperty(process.stdout, 'isTTY');
   }
 });
+
+it('renders Markdown heading levels, code fences, link URLs, table separators, and adaptive rules', () => {
+  const md = [
+    '# 一级标题',
+    '',
+    '## 二级标题',
+    '',
+    '### 三级标题',
+    '',
+    '查看 [Saturn 文档](https://example.com/docs) 与 [https://example.com](https://example.com)',
+    '',
+    '```ts',
+    'const x = 1;',
+    '```',
+    '',
+    '| 列A | 列B |',
+    '| --- | --- |',
+    '| 值1 | 值2 |',
+    '',
+    '---',
+  ].join('\n');
+  const lines = renderMarkdown(md, 60, true);
+  const raw = lines.join('\n');
+  const plain = lines.map(stripAnsi);
+
+  expect(raw).toContain('\x1b[1;36m一级标题\x1b[0m');
+  expect(raw).toContain('\x1b[1;33m二级标题\x1b[0m');
+  expect(raw).toContain('\x1b[1m三级标题\x1b[0m');
+  expect(raw).toContain('\x1b[36mconst x = 1;\x1b[0m');
+  expect(plain).toContain('const x = 1;');
+  expect(plain.some((line) => line.includes('── ts ──'))).toBe(true);
+  expect(plain.some((line) => /^─{48}$/.test(line))).toBe(true);
+  expect(plain.some((line) => line.includes('Saturn 文档 (https://example.com/docs)'))).toBe(true);
+  expect(plain.some((line) => line.includes('https://example.com (https://example.com)'))).toBe(false);
+  expect(plain.some((line) => line.includes('┼'))).toBe(true);
+  expect(plain.some((line) => /^─{36}$/.test(line))).toBe(true);
+});
+
+it('uses terminal-adaptive SGR without dark-only bright-white or light-gray TrueColor codes', () => {
+  const p = createTerminalPainter(true);
+  expect(p.white('hello')).toBe('hello');
+  expect(p.light('hello')).toBe('hello');
+  expect(p.whiteBold('hello')).toBe('\x1b[1mhello\x1b[0m');
+  expect(p.thinkingItalic('hello')).toBe('\x1b[2;3mhello\x1b[0m');
+});

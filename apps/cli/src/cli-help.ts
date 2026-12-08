@@ -82,11 +82,16 @@ const topics: Readonly<Record<string, HelpTopic>> = {
     actions: {
       list: ['[--json]', '查看服务和连接状态。'],
       get: ['<name> [--json]', '查看服务详情。'],
-      auth: ['<name> [--header NAME] [--json]', '通过隐藏输入更新 HTTP MCP 凭据并重新连接。'],
+      test: ['<name> [--timeout-ms MS] [--json]', '测试 MCP 服务连通性并统计发现的工具数。'],
+      tools: ['<name> [--timeout-ms MS] [--json]', '连接 MCP 服务并列出可用工具清单。'],
+      auth: [
+        '<name> [--header NAME] [--env-ref VAR | --token-stdin] [--json]',
+        '更新 HTTP MCP 凭据（支持隐藏输入、环境变量引用或 stdin）并重新连接。',
+      ],
       add: [
-        '[--scope user|project] [--transport stdio|http] [--env KEY=VAL ...] [--header "Key: Value" ...] <name> [--] <url-or-command> [args...]',
+        '[--scope user|project] [--transport stdio|http] [--env KEY=VAL ...] [--header "Key: Value" ...] [--timeout-ms MS] [--read-only-tools a,b] <name> [--] <url-or-command> [args...]',
         '添加 HTTP 服务或本地命令。',
-        'saturn mcp add example https://example.com/mcp',
+        'saturn mcp add example https://example.com/mcp --scope project',
       ],
       'add-json': [
         "<name> '<json>' [--scope user|project] [--json]",
@@ -101,6 +106,8 @@ const topics: Readonly<Record<string, HelpTopic>> = {
     summary: '查看和管理技能',
     actions: {
       list: ['[--json]', '列出已安装的技能。'],
+      show: ['<name> [--json]', '查看指定技能的元信息、资源与 SKILL.md 内容。'],
+      check: ['[path] [--json]', '校验指定技能目录或所有已安装本地技能的 SKILL.md。'],
       add: [
         '<local-path | git-url | github:owner/repo[/subpath]> [--scope user|project] [--name <alias>] [--force] [--json]',
         '从目录或仓库安装技能。',

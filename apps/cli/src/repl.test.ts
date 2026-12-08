@@ -2038,7 +2038,7 @@ it('sends reasoning explicitly selected in the session', async () => {
   }
 });
 
-it('lets the Host resolve reasoning after escaping the model effort picker', async () => {
+it('lets the Host resolve reasoning after choosing default in the model effort picker', async () => {
   const home = await mkdtemp(path.join(os.tmpdir(), 'saturn-repl-model-'));
   vi.stubEnv('SATURN_HOME', home);
   try {
@@ -2062,7 +2062,7 @@ it('lets the Host resolve reasoning after escaping the model effort picker', asy
         ],
       }),
     });
-    promptChoice.mockResolvedValueOnce('p2').mockResolvedValueOnce(null);
+    promptChoice.mockResolvedValueOnce('p2').mockResolvedValueOnce('default');
     mocks.attach.mockResolvedValueOnce({ cursor: '1', status: 'completed' });
     submissions = ['/model', 'use the model default', null];
     await startRepl({ workdir: process.cwd() });
@@ -3447,3 +3447,14 @@ it.skipIf(!process.env.SATURN_NAV_BENCH)(
   },
   30000,
 );
+
+it('submits natural-language "继续" as a normal prompt when no run is paused or unconfirmed', async () => {
+  mocks.attach.mockResolvedValue({ cursor: '1', status: 'completed' });
+  submissions = ['第一步', '继续', null];
+  await startRepl({ workdir: process.cwd() });
+  const submittedTexts = mocks.send.mock.calls
+    .filter(([, command]) => command.type === 'run.submit')
+    .map(([, command]) => (command.type === 'run.submit' ? command.input.content[0]?.text : undefined));
+  expect(submittedTexts).toEqual(['第一步', '继续']);
+  expect(mocks.slash).not.toHaveBeenCalled();
+});
