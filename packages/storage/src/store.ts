@@ -1,5 +1,6 @@
 import { Worker } from 'node:worker_threads';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { RuntimeError, eventPositionCodec } from '@saturn-universe/core';
 import type {
   AdmissionSnapshot,
@@ -134,6 +135,7 @@ export interface SqliteStoreOptions {
   checkpointInterval?: number;
   autoCompact?: boolean;
   stallTimeoutMs?: number;
+  onFailure?: (error: RuntimeError) => void;
 }
 
 export interface SqliteWorkerStore extends SqliteStore {
@@ -145,93 +147,244 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
   const checkpointInterval = options.checkpointInterval ?? 2048;
   if (!Number.isSafeInteger(checkpointInterval) || checkpointInterval < 1)
     throw new RuntimeError('INVALID_CONFIG', 'checkpointInterval must be a positive integer');
-  const worker = new Worker(new URL('./worker.js', import.meta.url), {
-    workerData: {
-      filename: options.filename,
-      instanceId: options.instanceId,
-      artifactRoot,
-      checkpointInterval,
-      autoCompact: options.autoCompact ?? false,
-      explicitCheckpointInterval: options.checkpointInterval !== undefined,
-    } satisfies SqliteWorkerOptions,
-  });
   const artifactStore = new LocalArtifactStore(artifactRoot);
-  const pending = new Map<
-    number,
-    {
-      resolve: (value: unknown) => void;
-      reject: (error: Error) => void;
-    }
-  >();
+  type Pending = {
+    request: SqliteWorkerRequest;
+    resolve: (value: unknown) => void;
+    reject: (error: unknown) => void;
+    replayed?: true;
+  };
+  const pending = new Map<number, Pending>();
   const listeners = new Set<(cursor: EventPosition) => void>();
+  const busyDelays = [25, 50, 100, 200, 400];
+  const stallTimeoutMs = options.stallTimeoutMs;
   let nextId = 0;
+  let epoch: number | undefined;
+  let worker: Worker;
   let closed = false;
   let closing: Promise<void> | undefined;
   let failure: RuntimeError | undefined;
+  let recovering: Promise<void> | undefined;
+  let replacementUnproven = false;
+  let awaitingRecovery = 0;
   let stallTimer: ReturnType<typeof setTimeout> | undefined;
-  const stallTimeoutMs = options.stallTimeoutMs;
+  let probeId: number | undefined;
   function watchProgress() {
     clearInterval(stallTimer);
     stallTimer = undefined;
-    if (stallTimeoutMs === undefined || !pending.size) return;
+    probeId = undefined;
+    if (epoch === undefined || stallTimeoutMs === undefined || !pending.size || recovering) return;
     const interval = Math.max(1, Math.min(1000, Math.ceil(stallTimeoutMs / 2)));
+    const probeGraceMs = Math.min(5000, stallTimeoutMs);
     let lastCheck = Date.now();
     let deadline = lastCheck + stallTimeoutMs;
+    let probing = false;
     stallTimer = setInterval(() => {
       const now = Date.now();
-      // If the Host itself was suspended, give the worker time to deliver queued replies on wake.
-      if (now < lastCheck || now - lastCheck > 2 * interval) deadline = now + stallTimeoutMs;
+      // A suspended Host may wake before its queued worker messages are delivered.
+      if (now < lastCheck || now - lastCheck > 2 * interval)
+        deadline = now + (probing ? probeGraceMs : stallTimeoutMs);
       lastCheck = now;
       if (now < deadline) return;
-      fail('storage worker stopped responding');
-      void worker.terminate().catch(() => undefined);
+      if (!probing) {
+        probing = true;
+        deadline = now + probeGraceMs;
+        try {
+          // Queued behind the admitted work, so a live thread can deliver any missing replies first.
+          probeId = ++nextId;
+          worker.postMessage({ id: probeId, method: 'head', args: [] } satisfies SqliteWorkerRequest);
+        } catch (error) {
+          recover(worker, 'storage worker probe could not be sent', error);
+        }
+        return;
+      }
+      recover(worker, 'storage worker stopped responding');
     }, interval).unref();
   }
-  worker.on('message', ({ id, value, error }: SqliteWorkerReply) => {
-    const request = pending.get(id);
-    if (!request) return;
-    pending.delete(id);
-    watchProgress();
-    if (error) request.reject(new RuntimeError(error.code, error.message));
-    else request.resolve(value);
-  });
-  const fail = (message: string, cause?: Error) => {
-    if (closed || failure) return;
-    const error = new RuntimeError('STORAGE_UNAVAILABLE', message);
-    if (cause) error.cause = cause;
-    failure = error;
-    for (const request of pending.values()) request.reject(error);
+  function fail(message: string, cause?: unknown): RuntimeError {
+    if (!failure) {
+      failure = new RuntimeError('STORAGE_UNAVAILABLE', message);
+      if (cause !== undefined) failure.cause = cause;
+      for (const entry of pending.values()) entry.reject(failure);
+      pending.clear();
+      watchProgress();
+      if (epoch !== undefined && !closing) {
+        try {
+          options.onFailure?.(failure);
+        } catch {
+          // Retain the original storage failure even if the Host's failure observer throws.
+        }
+      }
+    }
+    return failure;
+  }
+  function openThread(resumeEpoch?: number): Worker {
+    const thread = new Worker(new URL('./worker.js', import.meta.url), {
+      workerData: {
+        filename: options.filename,
+        instanceId: options.instanceId,
+        artifactRoot,
+        checkpointInterval,
+        autoCompact: options.autoCompact ?? false,
+        explicitCheckpointInterval: options.checkpointInterval !== undefined,
+        ...(resumeEpoch !== undefined ? { resumeEpoch } : {}),
+      } satisfies SqliteWorkerOptions,
+    });
+    thread.on('message', ({ id, value, error }: SqliteWorkerReply) => {
+      if (thread !== worker) return;
+      if (id === probeId) {
+        // The FIFO probe confirms the worker drained earlier requests. Replay only the missing replies.
+        const interrupted = [...pending.values()].filter(({ request }) => request.id < id);
+        for (const entry of interrupted) pending.delete(entry.request.id);
+        for (const entry of interrupted) {
+          if (!entry.replayed && canReplay(entry.request.method)) send({ ...entry, replayed: true });
+          else entry.reject(new RuntimeError('STORAGE_UNAVAILABLE', 'storage reply was lost'));
+        }
+        watchProgress();
+        if (!error && typeof value === 'string') notifyCursor(value as EventPosition);
+        return;
+      }
+      const entry = pending.get(id);
+      if (!entry) return;
+      pending.delete(id);
+      if (!recovering) replacementUnproven = false;
+      watchProgress();
+      if (error) entry.reject(new RuntimeError(error.code, error.message));
+      else entry.resolve(value);
+    });
+    thread.on('error', (cause) => recover(thread, cause.message, cause));
+    thread.on('exit', (code) => recover(thread, `storage worker exited ${code}`));
+    return thread;
+  }
+
+  function canReplay(method: keyof SqliteWorkerMethods): boolean {
+    // Reads and the original receipt-bearing mutations are safe. Filesystem maintenance must reenter explicitly.
+    return method !== 'open' && method !== 'close' && method !== 'backup' && method !== 'rebuild';
+  }
+
+  function recover(thread: Worker, message: string, cause?: unknown) {
+    if (thread !== worker || closed || failure) return;
+    if (recovering) {
+      // The replacement failed while opening. The original thread's exit belongs to the recovery already in progress.
+      for (const entry of pending.values()) {
+        if (entry.request.method === 'open' || entry.request.method === 'head')
+          entry.reject(new RuntimeError('STORAGE_UNAVAILABLE', message));
+      }
+      return;
+    }
+    if (
+      epoch === undefined ||
+      stallTimeoutMs === undefined ||
+      closing ||
+      replacementUnproven ||
+      [...pending.values()].some((entry) => entry.replayed)
+    ) {
+      fail(message, cause);
+      void thread.terminate().catch(() => undefined);
+      return;
+    }
+    const interrupted = [...pending.values()];
     pending.clear();
-    watchProgress();
-  };
-  worker.on('error', (cause) => fail(cause.message, cause));
-  worker.on('exit', (code) => fail(`storage worker exited ${code}`));
-  function call<Method extends keyof SqliteWorkerMethods>(
+    clearInterval(stallTimer);
+    stallTimer = undefined;
+    probeId = undefined;
+    const resumeEpoch = epoch;
+    const restore = Promise.resolve().then(async () => {
+      try {
+        await within(thread.terminate(), 5000, 'storage worker did not exit');
+        worker = openThread(resumeEpoch);
+        replacementUnproven = true;
+        const replacement = await within(post('open'), 30_000, 'replacement storage worker did not open');
+        if (replacement.epoch !== resumeEpoch)
+          throw new RuntimeError('STALE_HOST', 'replacement storage worker changed the Host lease');
+        const cursor = await within(post('head'), 5000, 'replacement storage worker did not reply');
+        notifyCursor(cursor);
+        for (const entry of interrupted) {
+          if (canReplay(entry.request.method)) send({ ...entry, replayed: true });
+          else entry.reject(new RuntimeError('STORAGE_UNAVAILABLE', message));
+        }
+      } catch (error) {
+        const unavailable = fail(message, error);
+        for (const entry of interrupted) entry.reject(unavailable);
+        void worker.terminate().catch(() => undefined);
+      } finally {
+        recovering = undefined;
+        watchProgress();
+      }
+    });
+    recovering = restore;
+  }
+
+  function send(entry: Pending) {
+    const { id } = entry.request;
+    pending.set(id, entry);
+    if (pending.size === 1) watchProgress();
+    try {
+      worker.postMessage(entry.request);
+    } catch (error) {
+      pending.delete(id);
+      if (!pending.size) watchProgress();
+      entry.reject(error);
+    }
+  }
+
+  function post<Method extends keyof SqliteWorkerMethods>(
     method: Method,
     ...args: Parameters<SqliteWorkerMethods[Method]>
   ): Promise<WorkerResult<Method>> {
-    if (failure) return Promise.reject(failure);
-    if (closed || (closing && method !== 'close'))
-      return Promise.reject(new RuntimeError('STORAGE_UNAVAILABLE', 'store is closed'));
-    // Closing is queued behind admitted work even when the application queue is full.
-    if (method !== 'close' && pending.size >= (options.maxQueue ?? 1024))
-      return Promise.reject(new RuntimeError('STORAGE_BUSY', 'storage queue full'));
     const id = ++nextId;
     return new Promise<WorkerResult<Method>>((resolve, reject) => {
-      pending.set(id, { resolve: (value) => resolve(value as WorkerResult<Method>), reject });
-      if (method !== 'open' && pending.size === 1) watchProgress();
-      try {
-        worker.postMessage({ id, method, args } satisfies SqliteWorkerRequest<Method>);
-      } catch (error) {
-        pending.delete(id);
-        if (!pending.size) watchProgress();
-        reject(error);
-      }
+      send({
+        request: { id, method, args },
+        resolve: (value) => resolve(value as WorkerResult<Method>),
+        reject,
+      });
     });
   }
+
+  async function call<Method extends keyof SqliteWorkerMethods>(
+    method: Method,
+    ...args: Parameters<SqliteWorkerMethods[Method]>
+  ): Promise<WorkerResult<Method>> {
+    const maxQueue = options.maxQueue ?? 1024;
+    for (let attempt = 0; ; attempt++) {
+      if (closed || (closing && method !== 'close'))
+        throw new RuntimeError('STORAGE_UNAVAILABLE', 'store is closed');
+      if (recovering) {
+        if (awaitingRecovery >= maxQueue && method !== 'close')
+          throw new RuntimeError('STORAGE_BUSY', 'storage queue full');
+        awaitingRecovery++;
+        try {
+          await recovering;
+        } finally {
+          awaitingRecovery--;
+        }
+      }
+      if (failure) throw failure;
+      if (closed || (closing && method !== 'close'))
+        throw new RuntimeError('STORAGE_UNAVAILABLE', 'store is closed');
+      if (method !== 'close' && pending.size >= maxQueue)
+        throw new RuntimeError('STORAGE_BUSY', 'storage queue full');
+      try {
+        return await post(method, ...args);
+      } catch (error) {
+        const backoff = busyDelays[attempt];
+        if (
+          backoff === undefined ||
+          !canReplay(method) ||
+          !(error instanceof RuntimeError) ||
+          error.code !== 'STORAGE_BUSY'
+        )
+          throw error;
+        await delay(backoff);
+      }
+    }
+  }
+  worker = openThread();
   let opened: WorkerResult<'open'>;
   try {
-    opened = await call('open');
+    opened = await post('open');
+    epoch = opened.epoch;
   } catch (error) {
     closed = true;
     await worker.terminate();
@@ -260,16 +413,18 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
   };
   const notifyCommit = async (pending: Promise<CommitReceipt>) => {
     const result = await pending;
-    if (!result.deduplicated)
-      for (const listener of listeners) {
-        try {
-          listener(result.lastPosition);
-        } catch {
-          /* Consumers recover from the durable cursor. */
-        }
-      }
+    if (!result.deduplicated) notifyCursor(result.lastPosition);
     return result;
   };
+  function notifyCursor(cursor: EventPosition) {
+    for (const listener of listeners) {
+      try {
+        listener(cursor);
+      } catch {
+        /* Consumers recover from the durable cursor. */
+      }
+    }
+  }
   return {
     epoch: opened.epoch,
     get failure() {
@@ -355,6 +510,21 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
     },
   };
 }
+
+async function within<T>(work: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function validatePage(after: number, limit: number): void {
   if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 10000)
     throw new RuntimeError('INVALID_QUERY', 'invalid query cursor/limit');

@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { runBoundedHostProcess } from './execution-backend.js';
 import { maxProcessOutputBytes, maxProcessOutputSpillBytes, ProcessOutput } from './process-output.js';
 
 const tempDirs: string[] = [];
@@ -33,7 +34,7 @@ describe('ProcessOutput', () => {
     await expect(readFile(capture.spillPath!)).resolves.toEqual(Buffer.concat([prefix, first, second]));
   });
 
-  it('caps spill files and marks output that exceeded the spill limit', async () => {
+  it('keeps the first and last half of an oversized spill in arrival order', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'saturn-process-output-'));
     tempDirs.push(root);
     const output = new ProcessOutput(root, ['spill-limit']);
@@ -41,14 +42,43 @@ describe('ProcessOutput', () => {
     const first = Buffer.alloc(maxProcessOutputBytes + 1, 0x41);
     output.append(first, 0);
     output.append(Buffer.alloc(maxProcessOutputSpillBytes + 1, 0x42), 0);
-    output.append(Buffer.from('discarded'), 1);
+    const last = Buffer.from('last result retained');
+    output.append(last, 1);
     const capture = await output.finish();
 
-    expect(capture.spillLimitExceeded).toBe(true);
+    expect(capture.spillLimitExceeded).toBeUndefined();
+    expect(capture.spillOmittedBytes).toBe(first.length + 1 + last.length);
     expect(capture.spillError).toBeUndefined();
     const bytes = await readFile(capture.spillPath!);
     expect(bytes).toHaveLength(maxProcessOutputSpillBytes);
     expect(bytes.subarray(0, first.length).equals(first)).toBe(true);
-    expect(bytes.subarray(first.length).equals(Buffer.alloc(bytes.length - first.length, 0x42))).toBe(true);
+    expect(
+      bytes
+        .subarray(first.length, -last.length)
+        .equals(Buffer.alloc(bytes.length - first.length - last.length, 0x42)),
+    ).toBe(true);
+    expect(bytes.subarray(-last.length)).toEqual(last);
+  });
+
+  it('lets a command finish and keeps its final output after exceeding the spill budget', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'saturn-process-output-'));
+    tempDirs.push(root);
+    const result = await runBoundedHostProcess(
+      process.execPath,
+      ['-e', 'process.stdout.write(Buffer.alloc(12 * 1024 * 1024, 65)); process.stdout.write("FINISHED");'],
+      root,
+      new AbortController().signal,
+      'none',
+      new ProcessOutput(root, ['large-command']),
+    );
+    expect(result.outcome).toMatchObject({
+      status: 'success',
+      data: { exitCode: 0, spillOmittedBytes: 4 * 1024 * 1024 + 8 },
+    });
+    if (result.outcome.status !== 'success') throw Error('Command did not finish');
+    const { spillPath } = result.outcome.data as { spillPath: string };
+    const bytes = await readFile(spillPath);
+    expect(bytes).toHaveLength(maxProcessOutputSpillBytes);
+    expect(bytes.subarray(-8).toString()).toBe('FINISHED');
   });
 });

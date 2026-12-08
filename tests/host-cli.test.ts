@@ -118,6 +118,120 @@ it('submit rejects human approvals in a strict non-interactive Run without block
   }
 }, 25000);
 
+it('rejects exec without an explicit or configured policy before starting a Host', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/host-headless-policy-'));
+  const fixture = await modelFixture();
+  const env = headlessEnvironment(root, fixture.baseURL);
+  try {
+    const result = await execute(
+      process.execPath,
+      ['apps/cli/dist/index.js', '-C', root, 'exec', '--text', 'Do work', '--json'],
+      { env, windowsHide: true, timeout: 12000 },
+    ).catch((error: { code: number; stdout: string }) => error);
+    expect(result).toHaveProperty('code', 2);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      ok: false,
+      error: { code: 'USAGE', detail: expect.stringContaining('--permission-mode') },
+    });
+    expect(fixture.requests).toHaveLength(0);
+    await expect(ipc(root, { type: 'host.status' })).rejects.toBeDefined();
+  } finally {
+    await fixture.close();
+  }
+}, 20000);
+
+it('exec honors a workspace permission default without a CLI flag', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/host-headless-configured-policy-'));
+  const fixture = await modelFixture();
+  const env = headlessEnvironment(root, fixture.baseURL);
+  try {
+    await mkdir(path.join(root, '.saturn'));
+    await writeFile(
+      path.join(root, '.saturn', 'config.toml'),
+      'version = 1\n[providers]\n[run_defaults]\npermission_mode = "strict"\n',
+    );
+    const reply = await execute(
+      process.execPath,
+      ['apps/cli/dist/index.js', '-C', root, 'exec', '--text', 'Report readiness.', '--json'],
+      { env, windowsHide: true, timeout: 12000 },
+    );
+    expect(JSON.parse(reply.stdout.trim().split('\n').at(-1)!)).toMatchObject({
+      type: 'result',
+      result: { status: 'completed' },
+    });
+    expect(fixture.requests).toHaveLength(1);
+  } finally {
+    await stopHost(root).catch(() => undefined);
+    await fixture.close();
+  }
+}, 25000);
+
+it.each(['workspace', 'environment'])(
+  'exec sends no Authorization for a local keyless provider from %s',
+  async (source) => {
+    const root = await mkdtemp(path.resolve('.tmp/host-local-keyless-provider-'));
+    const fixture = await modelFixture(() => ({
+      response: {
+        id: 'local-keyless-chat',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'Ready.' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 8, completion_tokens: 2, total_tokens: 10 },
+      },
+    }));
+    const env = fixtureProcessEnvironment({ ...process.env, SATURN_HOME: path.join(root, 'user') });
+    env.NO_PROXY = env.no_proxy = '127.0.0.1,localhost';
+    try {
+      if (source === 'workspace') {
+        await mkdir(path.join(root, '.saturn'));
+        await writeFile(
+          path.join(root, '.saturn', 'config.toml'),
+          `
+version = 1
+default_profile = "ollama/fixed"
+
+[providers.ollama]
+protocol = "openai-chat"
+base_url = ${JSON.stringify(fixture.baseURL)}
+credential_ref = "none"
+models = ["fixed"]
+`,
+        );
+      } else {
+        env.SATURN_PROVIDER_BASE_URL = fixture.baseURL;
+        env.SATURN_PROVIDER_PROTOCOL = 'openai-chat';
+        env.SATURN_PROVIDER_MODEL = 'fixed';
+        env.SATURN_PROVIDER_CREDENTIAL_REF = 'none';
+      }
+      const { stdout } = await execute(
+        process.execPath,
+        [
+          'apps/cli/dist/index.js',
+          '-C',
+          root,
+          'exec',
+          '--text',
+          'Are you ready?',
+          '--permission-mode',
+          'strict',
+          '--json',
+        ],
+        { env, windowsHide: true, timeout: 18000 },
+      );
+      expect(JSON.parse(stdout.trim().split('\n').at(-1)!)).toMatchObject({
+        ok: true,
+        type: 'result',
+        result: { status: 'completed' },
+      });
+      expect(
+        fixture.requests.map(({ url, headers }) => ({ url, authorization: headers.authorization })),
+      ).toEqual([{ url: '/custom/v1/chat/completions', authorization: undefined }]);
+    } finally {
+      await stopHost(root).catch(() => undefined);
+      await fixture.close();
+    }
+  },
+  25000,
+);
+
 it('exec times out and cancels its Run while leaving a pre-existing Host online', async () => {
   const root = await mkdtemp(path.resolve('.tmp/host-headless-existing-'));
   const fixture = await modelFixture(() => ({ response: nativeResponse(), delayMs: 3500 }));
@@ -134,6 +248,8 @@ it('exec times out and cancels its Run while leaving a pre-existing Host online'
         'exec',
         '--text',
         'Slow task.',
+        '--permission-mode',
+        'strict',
         '--timeout-ms',
         '1500',
         '--json',

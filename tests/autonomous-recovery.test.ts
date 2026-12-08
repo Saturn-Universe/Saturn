@@ -7,6 +7,50 @@ import { config } from './fixtures/event-fixtures.js';
 import { callItem, nativeResponse, textItem } from './fixtures/responses-fixtures.js';
 import { runtimeHarness } from './fixtures/runtime-fixtures.js';
 
+it('breaks an alternating tool failure loop after asking the model to change approach', async () => {
+  let calls = 0;
+  let receivedCorrection = false;
+  const fixture = await runtimeHarness({
+    model(body) {
+      receivedCorrection ||= JSON.stringify(body.input).includes('Recent tool calls have all failed');
+      calls++;
+      const argumentsJson = calls % 2 ? '{"delta":0}' : '{"delta":"bad"}';
+      return { response: nativeResponse([callItem('counter', argumentsJson, `no-progress-${calls}`)]) };
+    },
+  });
+  try {
+    const { runId } = fixture.task;
+    await fixture.runtime.loop.drive(runId, new AbortController().signal);
+    const events = await fixture.store.readForRuns([runId], []);
+    expect(calls).toBe(10);
+    expect(receivedCorrection).toBe(true);
+    const failure = events.find((event) => event.type === 'run.failed');
+    expect(failure?.payload.error.code).toBe('TOOL_NO_PROGRESS');
+  } finally {
+    await fixture.close();
+  }
+});
+
+it('bounds repeated model replies without a tool call or final answer', async () => {
+  let calls = 0;
+  const fixture = await runtimeHarness({
+    model() {
+      calls++;
+      return { response: nativeResponse([]) };
+    },
+  });
+  try {
+    const { runId } = fixture.task;
+    await fixture.runtime.loop.drive(runId, new AbortController().signal);
+    const events = await fixture.store.readForRuns([runId], []);
+    expect(calls).toBe(4);
+    const failure = events.find((event) => event.type === 'run.failed');
+    expect(failure?.payload.error.code).toBe('MODEL_NO_PROGRESS');
+  } finally {
+    await fixture.close();
+  }
+});
+
 it('finishes a long unattended Team Run across tool errors, filtering, a worker failure and an upstream outage', async () => {
   const root = await mkdtemp(path.resolve('.tmp/autonomous-mcp-'));
   const log = path.join(root, 'requests.log');

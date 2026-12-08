@@ -7,7 +7,22 @@ export const maxProcessOutputBytes = 64 * 1024;
 export const maxProcessOutputSpillBytes = 8 * 1024 * 1024;
 const headBytes = 8 * 1024;
 const tailBytes = maxProcessOutputBytes - headBytes;
+const spillHeadBytes = maxProcessOutputSpillBytes / 2;
+const spillTailBytes = maxProcessOutputSpillBytes - spillHeadBytes;
 const spillDirectory = ['.saturn', 'tmp'] as const;
+
+interface ProcessOutputCapture {
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  totalBytes: number;
+  totalLines: number;
+  spillPath?: string;
+  spillOmittedBytes?: number;
+  /** Older process journals used this flag when output terminated the process. */
+  spillLimitExceeded?: boolean;
+  spillError?: string;
+}
 
 export function isProcessOutputPath(relative: string): boolean {
   const parts = relative.split(path.sep);
@@ -34,7 +49,6 @@ export class ProcessOutput {
   private spillTail = Promise.resolve();
   private spillPath: string | undefined;
   private spillBytes = 0;
-  private spillLimitExceeded = false;
   private spillError?: string;
 
   constructor(root: string, key: readonly string[]) {
@@ -42,15 +56,11 @@ export class ProcessOutput {
     this.key = key;
   }
 
-  get outputLimitExceeded(): boolean {
-    return this.spillLimitExceeded;
-  }
-
   append(chunk: Buffer, stream: 0 | 1): Promise<void> | undefined {
     const before = this.totalBytes;
     const after = before + chunk.length;
     let pending: Promise<void> | undefined;
-    if (after > maxProcessOutputBytes && !this.spillError && !this.spillLimitExceeded) {
+    if (after > maxProcessOutputBytes && !this.spillError) {
       if (before <= maxProcessOutputBytes) {
         const prefix = Buffer.concat([
           this.head.subarray(0, Math.min(before, headBytes)),
@@ -92,7 +102,7 @@ export class ProcessOutput {
   }
 
   private async spill(chunk: Buffer, prefix?: Buffer): Promise<void> {
-    if (this.spillError || this.spillLimitExceeded) return;
+    if (this.spillError) return;
     try {
       if (prefix) {
         let directory = await realpath(this.root);
@@ -106,27 +116,52 @@ export class ProcessOutput {
         }
         const id = createHash('sha256').update(JSON.stringify(this.key)).digest('hex');
         const filename = path.join(directory, 'saturn-output-' + id + '.log');
-        this.file = await open(filename, 'wx', 0o600);
+        this.file = await open(filename, 'wx+', 0o600);
         this.spillPath = filename;
-        await this.file.writeFile(prefix);
-        this.spillBytes += prefix.length;
+        await this.writeSpill(prefix);
       }
-      const remaining = maxProcessOutputSpillBytes - this.spillBytes;
-      if (remaining <= 0) {
-        this.spillLimitExceeded = true;
-        return;
-      }
-      const writable = chunk.subarray(0, Math.min(chunk.length, remaining));
-      await this.file!.writeFile(writable);
-      this.spillBytes += writable.length;
-      if (writable.length < chunk.length) this.spillLimitExceeded = true;
+      await this.writeSpill(chunk);
     } catch (error) {
       this.spillError = error instanceof Error ? error.message : String(error);
     }
   }
 
-  async finish() {
+  private async writeSpill(chunk: Buffer): Promise<void> {
+    const headLength = Math.min(chunk.length, Math.max(0, spillHeadBytes - this.spillBytes));
+    if (headLength) await writeAll(this.file!, chunk.subarray(0, headLength), this.spillBytes);
+    const tailStart = Math.max(headLength, chunk.length - spillTailBytes);
+    if (tailStart < chunk.length) {
+      const cursor = (this.spillBytes + tailStart - spillHeadBytes) % spillTailBytes;
+      const first = Math.min(chunk.length - tailStart, spillTailBytes - cursor);
+      await writeAll(this.file!, chunk.subarray(tailStart, tailStart + first), spillHeadBytes + cursor);
+      if (tailStart + first < chunk.length)
+        await writeAll(this.file!, chunk.subarray(tailStart + first), spillHeadBytes);
+    }
+    this.spillBytes += chunk.length;
+  }
+
+  async finish(): Promise<ProcessOutputCapture> {
     await this.spillTail;
+    try {
+      const cursor = Math.max(0, this.spillBytes - spillHeadBytes) % spillTailBytes;
+      if (!this.spillError && this.file && this.spillBytes > maxProcessOutputSpillBytes && cursor) {
+        const tail = Buffer.allocUnsafe(spillTailBytes);
+        for (let offset = 0; offset < tail.length; ) {
+          const { bytesRead } = await this.file.read(
+            tail,
+            offset,
+            tail.length - offset,
+            spillHeadBytes + offset,
+          );
+          if (!bytesRead) throw new Error('Unexpected end of process output spill');
+          offset += bytesRead;
+        }
+        await writeAll(this.file, tail.subarray(cursor), spillHeadBytes);
+        await writeAll(this.file, tail.subarray(0, cursor), spillHeadBytes + tail.length - cursor);
+      }
+    } catch (error) {
+      this.spillError = error instanceof Error ? error.message : String(error);
+    }
     try {
       await this.file?.close();
     } catch (error) {
@@ -157,9 +192,19 @@ export class ProcessOutput {
       totalBytes: this.totalBytes,
       totalLines: this.newlines + (this.lastByte !== undefined && this.lastByte !== 10 ? 1 : 0),
       ...(this.spillPath ? { spillPath: this.spillPath } : {}),
-      ...(this.spillLimitExceeded ? { spillLimitExceeded: true } : {}),
+      ...(this.spillPath && this.spillBytes > maxProcessOutputSpillBytes
+        ? { spillOmittedBytes: this.spillBytes - maxProcessOutputSpillBytes }
+        : {}),
       ...(this.spillError ? { spillError: this.spillError } : {}),
     };
+  }
+}
+
+async function writeAll(file: FileHandle, bytes: Buffer, position: number) {
+  for (let offset = 0; offset < bytes.length; ) {
+    const { bytesWritten } = await file.write(bytes, offset, bytes.length - offset, position + offset);
+    if (!bytesWritten) throw new Error('Could not write process output spill');
+    offset += bytesWritten;
   }
 }
 

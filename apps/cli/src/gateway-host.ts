@@ -10,13 +10,18 @@ import {
   windowsPowerShell,
 } from '@saturn-universe/protocol';
 import { localHostTransport, type HostTransport } from './client.js';
-import { CliError } from './cli-diagnostics.js';
+import { CliError, CommandError } from './cli-diagnostics.js';
 
-export function gatewayHostTransport(root: string, expectedIdentity?: string): HostTransport {
+export function gatewayHostTransport(
+  root: string,
+  expectedIdentity?: string,
+  onDiagnostic?: (error: CommandError) => void,
+): HostTransport {
   const local = localHostTransport(root, true);
   const { endpoint, key } = resolveHostEndpoint(root, { gateway: true });
   if (!expectedIdentity) return local;
-  if (process.platform === 'win32') return windowsTransport(key, validateWindowsSid(expectedIdentity));
+  if (process.platform === 'win32')
+    return windowsTransport(key, validateWindowsSid(expectedIdentity), onDiagnostic);
   const uid = Number(expectedIdentity);
   if (!/^\d+$/.test(expectedIdentity) || !Number.isSafeInteger(uid) || uid === 0 || uid === process.getuid!())
     throw new CliError('HOST_IDENTITY_REQUIRED');
@@ -46,10 +51,30 @@ export function gatewayHostTransport(root: string, expectedIdentity?: string): H
   };
 }
 
+const maxWindowsStderrBytes = 4096;
+
+export function windowsGatewayDiagnostic(stderr: string, code?: string) {
+  // Match known error families and emit fixed text. PowerShell may print input excerpts or local paths.
+  if (/Separate Host identity required/.test(stderr)) return '网关与 Host 需要使用不同的 Windows 账户。';
+  if (/Unexpected Host identity/.test(stderr)) return '命名管道所有者与 --host-identity 指定的 SID 不一致。';
+  if (/UnauthorizedAccessException|Access is denied|拒绝访问|PermissionDenied|\bEACCES\b/i.test(stderr))
+    return '无法访问 Host 命名管道。请检查两个 Windows 账户及命名管道 ACL。';
+  if (/TimeoutException|timed out|超时/i.test(stderr))
+    return '连接 Host 命名管道超时。请检查 Host 是否正在运行。';
+  if (/Large reply/.test(stderr)) return 'Host 命名管道返回了超出限制的回复。';
+  if (code === 'ENOENT') return '无法启动 Windows PowerShell。请检查系统 PowerShell 安装。';
+  return 'Windows PowerShell 无法访问 Host 命名管道。请检查 Host 是否运行，以及服务账户和 ACL。';
+}
+
 // Open with identification-only impersonation and verify the owner on the *connected* handle.
 // Only framed commands enter the helper. The device credential stays in the gateway process.
-function windowsTransport(key: string, sid: string): HostTransport {
+function windowsTransport(
+  key: string,
+  sid: string,
+  onDiagnostic?: (error: CommandError) => void,
+): HostTransport {
   const script = `
+$ErrorActionPreference='Stop'
 $identity=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 if ($identity -eq '${sid}') {throw 'Separate Host identity required'}
 $p=[IO.Pipes.NamedPipeClientStream]::new('.','saturn-${key}',[IO.Pipes.PipeAccessRights]'ReadData,WriteData,ReadPermissions,Synchronize',[IO.Pipes.PipeOptions]::None,[Security.Principal.TokenImpersonationLevel]::Identification,[IO.HandleInheritability]::None)
@@ -70,6 +95,15 @@ try {
   }
 } finally {$p.Dispose()}`;
   let active = 0;
+  let lastDiagnostic: { text: string; at: number } | undefined;
+  function failure(detail: string) {
+    const error = new CommandError('HOST_UNAVAILABLE', detail);
+    if (lastDiagnostic?.text !== detail || Date.now() - lastDiagnostic.at >= 30000) {
+      lastDiagnostic = { text: detail, at: Date.now() };
+      onDiagnostic?.(error);
+    }
+    return error;
+  }
   return {
     async exchange(request, timeout, signal) {
       if (active >= 8) throw new CliError('HOST_BUSY', undefined, true);
@@ -79,19 +113,32 @@ try {
         return await new Promise<string>((resolve, reject) => {
           const child = spawn(windowsPowerShell(), pipeScriptArgs(script), {
             windowsHide: true,
-            stdio: ['pipe', 'pipe', 'ignore'],
+            stdio: ['pipe', 'pipe', 'pipe'],
             signal,
             timeout: timeout || 30000,
           });
           const chunks: Buffer[] = [];
+          const errorChunks: Buffer[] = [];
+          let errorBytes = 0;
           child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+          child.stderr.on('data', (chunk: Buffer) => {
+            const bytes = Math.min(chunk.length, maxWindowsStderrBytes - errorBytes);
+            if (!bytes) return;
+            errorChunks.push(Buffer.from(chunk.subarray(0, bytes)));
+            errorBytes += bytes;
+          });
           child.stdin.on('error', () => {});
-          child.once('error', () => reject(new CliError('HOST_UNAVAILABLE', undefined, true)));
-          child.once('close', (code) =>
-            code === 0
-              ? resolve(Buffer.concat(chunks).toString('utf8'))
-              : reject(new CliError('HOST_UNAVAILABLE', undefined, true)),
-          );
+          let spawnFailed = false;
+          child.once('error', (error: NodeJS.ErrnoException) => {
+            spawnFailed = true;
+            reject(signal?.aborted ? signal.reason : failure(windowsGatewayDiagnostic('', error.code)));
+          });
+          child.once('close', (code) => {
+            if (spawnFailed) return;
+            if (signal?.aborted) reject(signal.reason);
+            else if (code === 0) resolve(Buffer.concat(chunks).toString('utf8'));
+            else reject(failure(windowsGatewayDiagnostic(Buffer.concat(errorChunks).toString('utf8'))));
+          });
           child.stdin.end(encodeIpcFrame(request), 'utf8');
         });
       } finally {

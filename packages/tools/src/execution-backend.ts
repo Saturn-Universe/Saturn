@@ -23,6 +23,7 @@ export interface ExecCommandInput {
   readonly signal: AbortSignal;
   readonly output: ProcessOutput;
   readonly effect: 'none' | 'applied';
+  onContainer?(containerId: string, confirmTermination?: () => Promise<boolean>): void;
 }
 
 export interface ResolvedExecutionContext {
@@ -64,7 +65,9 @@ export interface ExecutionBackend {
     input: ProcessStartInput,
     target?: ExecutionTarget,
     executionKey?: string,
-  ): ProcessStartInput;
+    signal?: AbortSignal,
+    onContainer?: (containerId: string) => void,
+  ): ProcessStartInput | Promise<ProcessStartInput>;
 }
 
 /**
@@ -230,17 +233,15 @@ export async function runBoundedHostProcess(
     };
     const collect = (stream: 0 | 1) => (chunk: Buffer) => {
       const write = output.append(chunk, stream);
-      if (output.outputLimitExceeded) stop('output_limit');
       if (!write) return;
       child.stdout?.pause();
       child.stderr?.pause();
       spillWrite = write.then(() => {
-        if (output.outputLimitExceeded) stop('output_limit');
         child.stdout?.resume();
         child.stderr?.resume();
       });
     };
-    const stop = (reason: 'timeout' | 'output_limit' = 'timeout') => {
+    const stop = () => {
       if (stopping || settled) return;
       stopping = true;
       void (async () => {
@@ -254,12 +255,11 @@ export async function runBoundedHostProcess(
         child.stderr?.destroy();
         const cancelled =
           signal.aborted && (signal.reason as { name?: string } | undefined)?.name !== 'TimeoutError';
-        const outputLimit = reason === 'output_limit' || output.outputLimitExceeded;
         void finish((capture) => ({
           outcome: {
-            status: outputLimit ? 'error' : cancelled ? 'cancelled' : 'error',
+            status: cancelled ? 'cancelled' : 'error',
             error: {
-              code: outputLimit ? 'PROCESS_OUTPUT_LIMIT_EXCEEDED' : cancelled ? 'CANCELLED' : 'TIMEOUT',
+              code: cancelled ? 'CANCELLED' : 'TIMEOUT',
               message: confirmed
                 ? `Process ${cancelled ? 'cancelled' : 'timed out'} and was terminated`
                 : `Process ${cancelled ? 'cancelled' : 'timed out'}; tree termination could not be confirmed`,
@@ -276,8 +276,8 @@ export async function runBoundedHostProcess(
         }));
       })();
     };
-    const abort = () => stop('timeout');
-    const timer = setTimeout(() => stop('timeout'), timeoutMs);
+    const abort = stop;
+    const timer = setTimeout(stop, timeoutMs);
     signal.addEventListener('abort', abort, { once: true });
     child.stdin?.on('error', () => {
       // Ignore EPIPE when the child exits before consuming all stdin.
@@ -305,19 +305,6 @@ export async function runBoundedHostProcess(
       if (!launched || stopping) return;
       void finish(({ stdout, stderr, ...capture }) => {
         const data = { exitCode: code, signal: exitSignal, ...capture };
-        if (capture.spillLimitExceeded)
-          return {
-            effect,
-            outcome: {
-              status: 'error',
-              error: {
-                code: 'PROCESS_OUTPUT_LIMIT_EXCEEDED',
-                message: 'Process output spill limit exceeded',
-                retryable: false,
-              },
-              data: { ...data, stdout, stderr },
-            },
-          };
         if (capture.spillError)
           return {
             effect,

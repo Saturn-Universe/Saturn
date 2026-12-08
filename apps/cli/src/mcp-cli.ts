@@ -18,8 +18,8 @@ import type {
   HostStatusSnapshot,
   NormalizedMcpServerConfig,
 } from '@saturn-universe/protocol';
-import { CliError, UsageError } from './cli-diagnostics.js';
-import { topicHelp } from './cli-help.js';
+import { CliError, CommandError, UsageError } from './cli-diagnostics.js';
+import { topicHelp, unknownCommand } from './cli-help.js';
 import { sendHostCommand } from './host-command.js';
 import { restartHost } from './host-launcher.js';
 import { terminalPrompt } from './menu.js';
@@ -139,13 +139,16 @@ export async function removeMcpServerConfig(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ readonly name: string; readonly scope: McpScope; readonly path: string }> {
   if (!mcpServerNamePattern.test(name)) {
-    throw new Error(`Invalid MCP server name "${name}".`);
+    throw new UsageError('服务名称须为 1–64 个字母、数字、连字符或下划线。');
   }
   if (scope === 'project' || !scope) {
     const removedPath = await removeProjectMcpServer(workdir, name);
     if (removedPath) return { name, scope: 'project', path: removedPath };
     if (scope === 'project') {
-      throw new Error(`MCP server "${name}" not found in ${projectMcpConfigPath(workdir)}.`);
+      throw new CommandError(
+        'NOT_FOUND',
+        `MCP server "${name}" not found in ${projectMcpConfigPath(workdir)}.`,
+      );
     }
   }
   let removedUser = false;
@@ -164,7 +167,7 @@ export async function removeMcpServerConfig(
     { env, workdir },
   );
   if (!removedUser) {
-    throw new Error(`MCP server "${name}" not found.`);
+    throw new CommandError('NOT_FOUND', `MCP server "${name}" not found.`);
   }
   return { name, scope: 'user', path: result.configPath };
 }
@@ -459,10 +462,11 @@ function parseAddArgs(args: readonly string[]): {
       const raw = arg === '--env' || arg === '-e' ? args[++i] : arg.slice('--env='.length);
       if (!raw) throw new CliError('USAGE');
       const eq = raw.indexOf('=');
-      if (eq <= 0) throw new Error(`Invalid --env "${raw}". Expected KEY=VALUE.`);
+      if (eq <= 0) throw new UsageError('Invalid --env. Expected KEY=VALUE.');
       const key = raw.slice(0, eq).trim();
       const val = raw.slice(eq + 1);
-      if (!mcpEnvVarNamePattern.test(key)) throw new Error(`Invalid environment variable name "${key}".`);
+      if (!mcpEnvVarNamePattern.test(key))
+        throw new UsageError('Invalid environment variable name in --env.');
       envMap[key] = val;
       continue;
     }
@@ -470,10 +474,10 @@ function parseAddArgs(args: readonly string[]): {
       const raw = arg === '--header' || arg === '-H' ? args[++i] : arg.slice('--header='.length);
       if (!raw) throw new CliError('USAGE');
       const colon = raw.indexOf(':');
-      if (colon <= 0) throw new Error(`Invalid --header "${raw}". Expected "Key: Value".`);
+      if (colon <= 0) throw new UsageError('Invalid --header. Expected "Key: Value".');
       const key = raw.slice(0, colon).trim();
       const val = raw.slice(colon + 1).trim();
-      if (!mcpHeaderNamePattern.test(key)) throw new Error(`Invalid HTTP header name "${key}".`);
+      if (!mcpHeaderNamePattern.test(key)) throw new UsageError('Invalid HTTP header name in --header.');
       headerMap[key] = val;
       continue;
     }
@@ -691,12 +695,13 @@ export async function runMcpCommand(
       throw new CliError('USAGE');
     }
     const name = parsed.positionals[0];
-    if (!name || parsed.positionals.length > 1) throw new CliError('USAGE');
+    if (!name || !mcpServerNamePattern.test(name) || parsed.positionals.length > 1)
+      throw new CliError('USAGE');
     const liveStatus = await queryRunningHostStatus(workdir);
     const info = await listMcpServersInfo(workdir, liveStatus, env);
     const found = info.servers.find((item) => item.id === name);
     if (!found) {
-      throw new Error(`MCP server "${name}" not found.`);
+      throw new CommandError('NOT_FOUND', `MCP server "${name}" not found.`);
     }
     if (parsed.values.json) {
       process.stdout.write(JSON.stringify({ ok: true, server: found }) + '\n');
@@ -767,5 +772,9 @@ export async function runMcpCommand(
     return;
   }
 
-  throw new CliError('USAGE');
+  throw unknownCommand(
+    sub,
+    ['list', 'add', 'add-json', 'get', 'remove', 'trust', 'untrust', 'auth'],
+    'saturn mcp',
+  );
 }

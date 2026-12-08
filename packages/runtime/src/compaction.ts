@@ -15,6 +15,7 @@ import {
   RuntimeError,
   selectSafeCompactionPrefix,
   streamForScope,
+  waitForOperation,
 } from '@saturn-universe/core';
 import type {
   AgentExecutionScope,
@@ -30,6 +31,7 @@ import type {
   LoggerPort,
   MessageId,
   ModelGateway,
+  ModelError,
   ModelResponse,
   ModelCapabilities,
   ModelRequest,
@@ -288,6 +290,15 @@ export function preparePreflightSummaryPlan(
   }
 }
 
+const summaryTransportErrors: readonly ModelError['code'][] = [
+  'rate_limit',
+  'provider_internal',
+  'transport',
+  'timeout',
+  'native_capture_incomplete',
+  'MODEL_STREAM_INCOMPLETE',
+];
+
 export async function generateCompactionSummary(
   deps: {
     readonly gateway: ModelGateway;
@@ -327,7 +338,9 @@ export async function generateCompactionSummary(
   const signal = AbortSignal.any([input.signal, timeoutSignal]);
   try {
     signal.throwIfAborted();
-    const { binding, capabilities } = await deps.gateway.describe(input.config.model);
+    const { binding, capabilities } = await waitForOperation(signal, () =>
+      deps.gateway.describe(input.config.model),
+    );
     const { contextWindow, responses: responseCapabilities } = capabilities;
     const { instructionPlacement: placement, reasoningModel, reasoningEfforts } = responseCapabilities;
     const firstOutput = Math.min(
@@ -380,7 +393,9 @@ export async function generateCompactionSummary(
       }),
     );
     let maxOutputTokens = firstOutput;
-    for (const attempt of [1, 2]) {
+    let adapted = false;
+    let transportRetries = 0;
+    for (let attempt = 1; ; attempt++) {
       signal.throwIfAborted();
       const remaining = Math.floor(deadline - performance.now());
       if (remaining < 1) return { ok: false, reason: 'summary_timeout' };
@@ -440,19 +455,32 @@ export async function generateCompactionSummary(
       };
       let response: ModelResponse;
       try {
-        response = await deps.gateway.generate(request, { signal, timeoutMs: remaining });
+        response = await waitForOperation(signal, () =>
+          deps.gateway.generate!(request, { signal, timeoutMs: remaining }),
+        );
       } catch (error) {
         signal.throwIfAborted();
-        if (
-          !(error instanceof Error) ||
-          !('error' in error) ||
-          typeof error.error !== 'object' ||
-          !error.error ||
-          !('code' in error.error) ||
-          error.error.code !== 'context_overflow'
-        )
-          throw error;
-        const smaller = attempt === 1 ? narrow(plan, maxOutputTokens) : undefined;
+        const failure = (error as { error?: ModelError } | null)?.error;
+        if (failure?.retryable && summaryTransportErrors.includes(failure.code) && transportRetries < 2) {
+          const backoff = 500 * 2 ** transportRetries++;
+          const delay = Math.max(backoff, Math.min(30_000, failure.retryAfterMs ?? 0));
+          if (performance.now() + delay >= deadline) return { ok: false, reason: 'summary_timeout' };
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await waitForOperation(
+              signal,
+              () =>
+                new Promise<void>((resolve) => {
+                  timer = setTimeout(resolve, delay);
+                }),
+            );
+          } finally {
+            clearTimeout(timer);
+          }
+          continue;
+        }
+        if (failure?.code !== 'context_overflow') throw error;
+        const smaller = adapted ? undefined : narrow(plan, maxOutputTokens);
         deps.logger?.info(
           {
             runId: input.runId,
@@ -465,6 +493,7 @@ export async function generateCompactionSummary(
           'Provider rejected the compaction summary input window',
         );
         if (!smaller) return { ok: false, reason: 'summary_context_overflow' };
+        adapted = true;
         plan = smaller;
         continue;
       }
@@ -516,12 +545,10 @@ export async function generateCompactionSummary(
           modelRef: `${input.config.model.providerId}/${input.config.model.modelId}`,
         };
       }
-      if (
-        attempt === 2 ||
-        (response.finishReason !== 'length' && (reason !== 'empty_summary' || !reasoningModel))
-      )
+      if (adapted || (response.finishReason !== 'length' && (reason !== 'empty_summary' || !reasoningModel)))
         return { ok: false, reason };
 
+      adapted = true;
       const raised =
         retryOutput > firstOutput ? preflight(plan.units, retryOutput, plan.halvings) : undefined;
       if (raised) {
@@ -533,7 +560,6 @@ export async function generateCompactionSummary(
         plan = narrowed;
       }
     }
-    return { ok: false, reason: 'incomplete_summary' };
   } catch (error) {
     if (input.signal.aborted) return { ok: false, reason: 'summary_cancelled' };
     if (timeoutSignal.aborted || performance.now() >= deadline)
@@ -586,6 +612,11 @@ function prefixIdentity(hash: Hash, surface: SessionSurface, prefix: readonly Su
   return hash({
     items: prefix.map(({ message, sourceEventId }) => ({ message, sourceEventId })),
     prunedToolCallIds: (surface.prunedToolCallIds ?? []).filter((id) => calls.has(id)).sort(),
+    ...(surface.prunedEmergencyToolCallIds?.length
+      ? {
+          prunedEmergencyToolCallIds: surface.prunedEmergencyToolCallIds.filter((id) => calls.has(id)).sort(),
+        }
+      : {}),
     prunedToolImageCallIds: (surface.prunedToolImageCallIds ?? []).filter((id) => calls.has(id)).sort(),
   });
 }
@@ -615,7 +646,7 @@ export async function prepareAutoCompaction(
     turnId: input.turnId,
     config: input.config,
     units: selected.units,
-    prunedToolCallIds: surface.prunedToolCallIds,
+    prunedToolCallIds: [...(surface.prunedToolCallIds ?? []), ...(surface.prunedEmergencyToolCallIds ?? [])],
     signal: input.signal,
     options: opts,
   });
@@ -790,7 +821,10 @@ export async function compactSurface(
             turnId: targetTurnId,
             config,
             units: targetUnits,
-            prunedToolCallIds: surface.prunedToolCallIds,
+            prunedToolCallIds: [
+              ...(surface.prunedToolCallIds ?? []),
+              ...(surface.prunedEmergencyToolCallIds ?? []),
+            ],
             signal: controller.signal,
             ...(config.compaction ? { options: config.compaction } : {}),
           },

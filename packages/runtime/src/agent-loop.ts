@@ -61,6 +61,7 @@ import type {
   BudgetUsage,
   LiveAgentTelemetry,
   Usage,
+  JsonValue,
   HostCommand,
   CommandId,
   RunId,
@@ -74,6 +75,7 @@ import {
 } from './compaction.js';
 import { BackgroundCompaction } from './background-compaction.js';
 import { workerStopReason } from './team-loop.js';
+import { hostSuspension } from './host-suspension.js';
 import { persistToolResultPruning } from './tool-result-pruning.js';
 
 type LiveAgentState = Omit<LiveAgentTelemetry, 'memberId' | 'agentSessionId' | 'reasoningSummary'>;
@@ -115,18 +117,26 @@ export function modelRetryDelayMs(
   random = Math.random,
   transientProviderFailure = false,
 ): number {
+  const responseDelay = retryAfterMs === undefined ? undefined : Math.max(0, Math.min(30_000, retryAfterMs));
   if (retryAfterMs !== undefined && (!transientProviderFailure || retry.toolOutcomePolicy !== 'agent_first'))
-    return retryAfterMs;
+    return responseDelay!;
   const minimum = transientProviderFailure ? (retry.transportBaseDelayMs ?? 2_000) : retry.baseDelayMs;
   const maximum = transientProviderFailure ? (retry.transportMaxDelayMs ?? 30_000) : retry.maxDelayMs;
   const base = Math.min(maximum, minimum * 2 ** (attempt - 1));
   const sample = Math.max(0, Math.min(1, random()));
   const backoffMs = Math.min(maximum, Math.round(base * (0.85 + 0.3 * sample)));
-  return Math.max(backoffMs, retryAfterMs ?? 0);
+  return responseDelay === undefined ? backoffMs : Math.min(30_000, Math.max(backoffMs, responseDelay));
 }
 
 function isTransientProviderFailure(code: ModelError['code']): boolean {
-  return code === 'rate_limit' || code === 'provider_internal' || code === 'transport';
+  return (
+    code === 'rate_limit' ||
+    code === 'provider_internal' ||
+    code === 'transport' ||
+    code === 'timeout' ||
+    code === 'native_capture_incomplete' ||
+    code === 'MODEL_STREAM_INCOMPLETE'
+  );
 }
 
 function completeCallInTruncatedResponse(
@@ -370,7 +380,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           ? config.limits.wallTimeMs
           : undefined;
     let lastWireRequest: ModelRequest | undefined;
-    const turnStartedAtMs = Date.parse(d.clock.now());
+    const turnStartedAtMs = Date.parse(turn.startedAt ?? d.clock.now());
     let softCheckpointCount = 0;
     while (true) {
       const run = await d.state.run(input.runId);
@@ -406,6 +416,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           asyncMemberId,
         );
         if (result) return result;
+        if (last.response.turnDisposition === 'final') steering.accepting = true;
       }
       // Executing a tool batch can take arbitrarily long. Read the queue after it settles.
       const ready = last?.status === 'responded' ? await d.state.run(input.runId) : run;
@@ -428,16 +439,22 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         turn.deadlineAt || env.membership?.role === 'worker' || env.membership?.searchBranchId !== undefined,
       );
       const softCheckpointMs = config.workerSoftCheckpointMs;
+      const oneSoftCheckpoint = config.workerSoftCheckpointOnce === true;
       if (
         state.status === 'running' &&
         turn.status === 'running' &&
         isSubagentTurn &&
-        (config.agentDepth ?? 1) === 1 &&
+        (oneSoftCheckpoint || (config.agentDepth ?? 1) === 1) &&
         softCheckpointMs !== undefined &&
         softCheckpointMs > 0
       ) {
         const elapsedMs = Date.parse(d.clock.now()) - turnStartedAtMs;
-        if (elapsedMs >= softCheckpointMs * (softCheckpointCount + 1)) {
+        const hardLimitMs = deadlineAt ? Date.parse(deadlineAt) - turnStartedAtMs : Infinity;
+        const reminderMs =
+          oneSoftCheckpoint && hardLimitMs <= softCheckpointMs
+            ? Math.max(0, hardLimitMs - Math.min(120_000, hardLimitMs / 2))
+            : softCheckpointMs * (softCheckpointCount + 1);
+        if ((!oneSoftCheckpoint || softCheckpointCount === 0) && elapsedMs >= reminderMs) {
           softCheckpointCount += 1;
           const elapsedMin = Math.max(1, Math.round(elapsedMs / 60_000));
           try {
@@ -453,7 +470,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
                   content: [
                     {
                       type: 'text',
-                      text: `[Soft Checkpoint · ${elapsedMin}m elapsed] Record the results you have verified and any remaining blockers. If progress has stalled, return a concise summary so the coordinator can decide how to proceed.`,
+                      text: `${oneSoftCheckpoint ? '[Soft Checkpoint]' : `[Soft Checkpoint · ${elapsedMin}m elapsed]`} Record the results you have verified and any remaining blockers. If progress has stalled, return a concise summary so the coordinator can decide how to proceed.`,
                     },
                   ],
                 },
@@ -568,12 +585,19 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       last.response.toolCalls.some((call) => !completeCallInTruncatedResponse(last.response, call))
     )
       return outputLimit();
-    const responsesWithReason = attempts.filter(
-      (attempt) => attempt.status === 'responded' && attempt.response.finishReason === reason,
-    ).length;
+    const consecutiveResponses = (matching: (response: ModelResponse) => boolean, limit: number) => {
+      let count = 0;
+      for (let index = attempts.length - 1; index >= 0; index--) {
+        const attempt = attempts[index]!;
+        if (attempt.status !== 'responded') continue;
+        if (!matching(attempt.response)) break;
+        if (++count === limit) break;
+      }
+      return count;
+    };
     if (
       reason === 'content_filter' &&
-      (responsesWithReason > 1 || last.response.continuation.outputItems.length > 0)
+      consecutiveResponses((response) => response.finishReason === 'content_filter', 2) === 2
     )
       return failTurn(input, {
         code: 'CONTENT_FILTER',
@@ -608,6 +632,55 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         return { status: 'paused', turnId: input.turnId, reason: result.reason };
       if (result.status === 'cancelled') return interrupt(input, 'cancelled', undefined, signal);
       if (result.status === 'interrupted') return interrupt(input, result.reason, result.budget);
+      const recentCalls = attempts
+        .flatMap((attempt) => (attempt.status === 'responded' ? attempt.assistant.toolCalls : []))
+        .slice(-10);
+      if (recentCalls.length >= 3) {
+        const recentIds = new Set(recentCalls.map(({ id }) => id));
+        const surface = await d.surface.read(input.agentSessionId);
+        const outcomes = new Map(
+          surface.items.flatMap(({ message }) =>
+            message.role === 'tool' && recentIds.has(message.result.toolCallId)
+              ? [[message.result.toolCallId, message.result.outcome] as const]
+              : [],
+          ),
+        );
+        const failures: string[] = [];
+        for (const call of recentCalls.reverse()) {
+          const outcome = outcomes.get(call.id);
+          if (!outcome) break;
+          const data = outcome.status === 'success' ? outcome.data : undefined;
+          const fields =
+            data && typeof data === 'object' && !Array.isArray(data)
+              ? (data as Readonly<Record<string, JsonValue>>)
+              : undefined;
+          const exitCode = fields?.exitCode ?? fields?.exit_code;
+          const code =
+            outcome.status !== 'success'
+              ? outcome.error.code
+              : typeof exitCode === 'number' && exitCode !== 0
+                ? 'NONZERO_EXIT'
+                : undefined;
+          if (!code) break;
+          failures.push(d.hash([call.toolName, call.arguments, code]));
+        }
+        const repeated = failures.findIndex((key) => key !== failures[0]);
+        const same = repeated === -1 ? failures.length : repeated;
+        if (same >= 5 || failures.length >= 10)
+          return failTurn(input, {
+            code: 'TOOL_NO_PROGRESS',
+            message: 'Repeated tool failures prevented further progress',
+            retryable: false,
+          });
+        const batchSize = last.assistant.toolCalls.length;
+        if ((same >= 3 && same - batchSize < 3) || (failures.length >= 8 && failures.length - batchSize < 8))
+          await promptForProgress(
+            input,
+            route,
+            last.request.id,
+            'Recent tool calls have all failed. Read the error details and try a different approach before repeating a tool call.',
+          );
+      }
       const spawnCallIds = new Set(
         last.assistant.toolCalls.filter((call) => call.toolName === 'spawn_team').map((call) => call.id),
       );
@@ -726,7 +799,11 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       return result;
     }
     if (reason === 'length' || reason === 'content_filter') {
-      if (reason === 'length' && responsesWithReason > 2) return outputLimit();
+      if (
+        reason === 'length' &&
+        consecutiveResponses((response) => response.finishReason === 'length', 3) === 3
+      )
+        return outputLimit();
       await d.journal.append(`request:${last.request.id}:output-recovery`, [
         d.journal.event('message.user.added', route, {
           steering: true,
@@ -748,7 +825,49 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           },
         }),
       ]);
+    } else if (!last.response.toolCalls.length && last.response.turnDisposition === 'continue') {
+      const count = consecutiveResponses(
+        (response) =>
+          !response.toolCalls.length &&
+          response.turnDisposition === 'continue' &&
+          response.finishReason === 'stop',
+        4,
+      );
+      if (count === 4)
+        return failTurn(input, {
+          code: 'MODEL_NO_PROGRESS',
+          message: 'The model repeatedly returned without a tool call or final answer',
+          retryable: false,
+        });
+      if (count === 2)
+        await promptForProgress(
+          input,
+          route,
+          last.request.id,
+          'Provide a final answer if the task is done, or issue the tool call needed for the next concrete step.',
+        );
     }
+  }
+
+  async function promptForProgress(
+    input: AgentInput,
+    route: AgentExecutionScope,
+    requestId: RequestId,
+    text: string,
+  ) {
+    await d.journal.append(`request:${requestId}:progress-recovery`, [
+      d.journal.event('message.user.added', route, {
+        steering: true,
+        message: {
+          id: d.id() as MessageId,
+          agentSessionId: input.agentSessionId,
+          runId: input.runId,
+          turnId: input.turnId,
+          role: 'user',
+          content: [{ type: 'text', text: `[Runtime] ${text}` }],
+        },
+      }),
+    ]);
   }
 
   async function drainChildReports(route: AgentExecutionScope, input: AgentInput, memberId: string) {
@@ -865,7 +984,8 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       });
     }
     if (overflow) background.clear(input.agentSessionId, input.turnId);
-    if (pressure && autoInput) {
+    const prune = async (emergency: boolean) => {
+      if (!pressure || !autoInput) return false;
       modelInfo ??= await d.gateway.describe(config.model).catch(() => undefined);
       const pruned = await persistToolResultPruning(d, {
         route,
@@ -883,16 +1003,27 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           : {}),
         options,
         signal,
+        ...(emergency ? { emergency: true } : {}),
       });
       if (pruned.changed) {
         changedByReduction = true;
         current = await build();
       }
-    }
+      return pruned.changed;
+    };
+    await prune(false);
+    if (!current.assembly) await prune(true);
 
     if (!overflow) {
       if (autoInput && estimatedInput(current.assembly) >= threshold) {
-        const outcome = await background.compact(d, autoInput);
+        let outcome = await background.compact(d, autoInput);
+        if (
+          !outcome.compacted &&
+          (outcome.reason === 'preflight_window_insufficient' || outcome.reason === 'no_safe_prefix') &&
+          (await prune(true)) &&
+          estimatedInput(current.assembly) >= threshold
+        )
+          outcome = await autoCompactSurface(d, autoInput);
         if (outcome.compacted) current = await build();
       }
       if (current.assembly) return current.assembly;
@@ -904,7 +1035,16 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     let changedAssembly = changedByReduction && changed(current) ? current.assembly : undefined;
     if (changedAssembly && estimatedInput(changedAssembly) < threshold) return changedAssembly;
     if (autoInput) {
-      const outcome = await autoCompactSurface(d, autoInput);
+      let outcome = await autoCompactSurface(d, autoInput);
+      if (
+        !outcome.compacted &&
+        (outcome.reason === 'preflight_window_insufficient' || outcome.reason === 'no_safe_prefix') &&
+        (await prune(true))
+      ) {
+        changedAssembly = changed(current) ? current.assembly : undefined;
+        if (changedAssembly && estimatedInput(changedAssembly) < threshold) return changedAssembly;
+        outcome = await autoCompactSurface(d, autoInput);
+      }
       if (outcome.compacted) {
         current = await build();
         changedAssembly = changed(current) ? current.assembly : undefined;
@@ -972,6 +1112,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           mayPauseForTransport &&
           config.retry.toolOutcomePolicy !== 'agent_first' &&
           last.error.code === 'transport' &&
+          last.error.retryAfterMs === undefined &&
           last.error.retryable &&
           last.request.attempt >= config.retry.modelMaxAttemptsPerCall &&
           attempts
@@ -1353,6 +1494,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         response = await d.gateway.execute(request, invocation);
       }
     } catch (error) {
+      if (signal.reason === hostSuspension) throw hostSuspension;
       if (attempt.signal.aborted && !signal.aborted) {
         await settleSteeredAttempt();
         return;
@@ -1397,7 +1539,10 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       lastCachedInputTokens: response.usage.cachedInputTokens ?? 0,
       ...(outputTokensPerSec !== undefined ? { outputTokensPerSec } : {}),
     });
-    if (signal.aborted || (await d.state.run(input.runId)).status === 'cancelling') {
+    if (signal.reason === hostSuspension) throw hostSuspension;
+    const cancelled = signal.aborted || (await d.state.run(input.runId)).status === 'cancelling';
+    if (signal.reason === hostSuspension) throw hostSuspension;
+    if (cancelled || signal.aborted) {
       await failAttempt(
         input,
         { request, stepId, status: 'requested' },
@@ -1429,6 +1574,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     }
     const assistantId = d.id() as MessageId;
     const definitions = (await d.registry.snapshot(config)).definitions;
+    if (signal.reason === hostSuspension) throw hostSuspension;
     if (attempt.signal.aborted && !signal.aborted) {
       await settleSteeredAttempt();
       return;
@@ -1597,7 +1743,13 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           throw Object.assign(new Error(part.error.message), { error: part.error });
       }
     }
-    throw new RuntimeError('MODEL_STREAM_INCOMPLETE', 'Model stream ended without a final response');
+    const error: ModelError = {
+      code: 'MODEL_STREAM_INCOMPLETE',
+      message: 'Model stream ended without a final response',
+      retryable: true,
+      outcomeUnknown: true,
+    };
+    throw Object.assign(new Error(error.message), { error });
   }
 
   async function failAttempt(
@@ -1610,6 +1762,12 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     const { route, config } = await d.environment.load(input.runId, input.agentSessionId);
     const { usage: errorUsage, ...failure } = error;
     const usage = errorUsage ?? observation?.usage;
+    const unknownUsagePolicy =
+      !usage && error.retryable && isTransientProviderFailure(error.code)
+        ? error.code === 'rate_limit' && error.outcomeUnknown === false
+          ? 'none'
+          : 'once_per_group'
+        : undefined;
     let retryAt: string | undefined;
     if (error.retryable && attempt.request.attempt < config.retry.modelMaxAttemptsPerCall) {
       const delay = modelRetryDelayMs(
@@ -1627,6 +1785,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         stepId: attempt.stepId,
         requestId: attempt.request.id,
         error: failure,
+        ...(unknownUsagePolicy ? { unknownUsagePolicy } : {}),
         ...(usage?.accuracy === 'reported' ? { chargedUsage: usage } : {}),
         ...(observation?.reasoningSummary ? { reasoningSummary: observation.reasoningSummary } : {}),
         ...(retryAt ? { retryAt } : {}),
@@ -1679,6 +1838,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     budget?: BudgetUsage,
     signal?: AbortSignal,
   ): Promise<AgentResult> {
+    if (signal?.reason === hostSuspension) throw hostSuspension;
     await cleanup(input, reason);
     const state = await d.state.run(input.runId);
     const { route } = await d.environment.load(input.runId, input.agentSessionId);

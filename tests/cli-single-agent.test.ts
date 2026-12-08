@@ -984,7 +984,7 @@ it('expires approval against the original deadline while the Host is offline', a
     });
     expect((await f.cli(...approval(run.runId, waiting.tools[0]))).frames[0]).toMatchObject({
       ok: false,
-      error: { code: 'APPROVAL_CONFLICT' },
+      error: { code: 'APPROVAL_EXPIRED' },
     });
     await attach(f, run.runId, 'failed', '--after', cursor, '--reconnect');
     expect(await readFile(filename, 'utf8')).toBe('value=wrong');
@@ -1200,19 +1200,6 @@ it('recovers a managed process across Host restart and continues reading and wri
   let processId: string;
   const f = await setup(
     (body, index) => {
-      if (index === 5)
-        return {
-          response: nativeResponse([
-            textItem(
-              JSON.stringify({
-                goalAchieved: true,
-                isGenuineExternalBlocker: false,
-                missingCriteria: [],
-                nextConcreteAction: '',
-              }),
-            ),
-          ]),
-        };
       const input = body.input as { type: string; output?: string }[];
       const output = input.filter((item) => item.type === 'function_call_output').at(-1)?.output;
       if (index === 1) {
@@ -1268,7 +1255,7 @@ it('recovers a managed process across Host restart and continues reading and wri
     ).toMatchObject({ status: 'exited', termination_confirmed: true });
     expect(await readFile(path.join(f.root, 'starts.txt'), 'utf8')).toBe('once\n');
     const requests = f.fixture.requests.map(({ body }) => body);
-    expect(requests).toHaveLength(6);
+    expect(requests).toHaveLength(5);
     const previousCallIds = requests
       .slice(0, 5)
       .map(
@@ -1278,8 +1265,10 @@ it('recovers a managed process across Host restart and continues reading and wri
             .at(-1)?.call_id,
       );
     expect(previousCallIds).toEqual([undefined, 'shell', 'write_process', 'read_process', 'stop_process']);
-    expect(requests[5]?.instructions).toContain('strict completion verifier');
-    expect(requests[5]?.tools ?? []).toEqual([]);
+    expect(f.fixture.completionReviews).toHaveLength(1);
+    const review = f.fixture.completionReviews[0]?.body;
+    expect(review?.instructions).toContain('strict completion verifier');
+    expect(review?.tools ?? []).toEqual([]);
     expect(facts(f.root).some((event: any) => event.event_type === 'tool.call.outcome_unknown')).toBe(false);
   } finally {
     await f.close();

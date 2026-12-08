@@ -207,7 +207,7 @@ it('follows the admitted exec run to completion after repeated progress disconne
   try {
     const result = await invokeCli(
       root,
-      ['exec', '--text', 'task', '--poll-ms', '10'],
+      ['exec', '--text', 'task', '--poll-ms', '10', '--permission-mode', 'strict'],
       fixtureProcessEnvironment(),
     );
     expect(result).toMatchObject({
@@ -371,7 +371,13 @@ it('keeps side questions out of the mutation queue and cancels their work on dis
 }, 30000);
 
 it('denies approval without applying a tool and cancels a paused Run idempotently', async () => {
-  const f = await setup();
+  const f = await setup((body) => ({
+    response: nativeResponse(
+      (body.input as { type: string }[]).some((part) => part.type === 'function_call_output')
+        ? [textItem('I cannot complete the requested increment because approval was denied.')]
+        : [callItem('counter', '{"delta":1}')],
+    ),
+  }));
   try {
     const first = (await f.cli(submittedCommand('counter once'))).frames[0].result;
     await f.cli(['attach', first.runId]);
@@ -389,7 +395,11 @@ it('denies approval without applying a tool and cancels a paused Run idempotentl
     ];
     expect((await f.cli(deny)).exitCode).toBe(0);
     expect((await f.cli(deny)).exitCode).toBe(0);
-    expect((await f.cli(['attach', first.runId])).exitCode).toBe(0);
+    expect((await f.cli(['attach', first.runId])).exitCode).toBe(4);
+    expect((await f.cli(['query', first.runId])).frames[0].result).toMatchObject({
+      status: 'failed',
+      error: { code: 'COMPLETION_BLOCKED' },
+    });
     expect(await effects(f.root)).toHaveLength(0);
     const second = (await f.cli(submittedCommand('counter once'))).frames[0].result;
     await f.cli(['attach', second.runId]);

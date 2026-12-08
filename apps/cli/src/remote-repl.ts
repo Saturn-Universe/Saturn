@@ -1,16 +1,27 @@
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { isTerminalRunStatus } from '@saturn-universe/protocol';
-import type { RunProgressApproval } from '@saturn-universe/protocol';
-import { createSessionHistoryLoader, historyEntryKey } from './session-history.js';
-import { CliError } from './cli-diagnostics.js';
+import type { RunProgressPage, SessionHistoryMessage } from '@saturn-universe/protocol';
+import { createSessionHistoryLoader, historyEntryKey, messageEntryKey } from './session-history.js';
+import { CliError, CommandError, formatCommandDiagnostic, UsageError } from './cli-diagnostics.js';
 import { attach } from './attach.js';
 import { sendHostCommand } from './host-command.js';
 import { operatorCommand, renderOperatorRequest } from './operator-command.js';
 import { connectRemoteHost } from './repl-host.js';
 import type { GatewayInfo, RemoteHostTransport } from './remote-http.js';
-import { renderProgressEvent } from './renderer.js';
+import {
+  renderAssistantText,
+  renderConversationEvent,
+  renderProgressEvent,
+  renderUnifiedToolBlock,
+  renderUsageCard,
+  renderUserText,
+  type PendingApprovalView,
+  type RenderProgressEvent,
+} from './renderer.js';
+import { tokenizeCommandLine } from './slash-commands.js';
 import { createOrbitalTui } from './tui.js';
+import type { OrbitalEntry, OrbitalSatellite } from './tui.js';
 import { stripAnsi } from './terminal-text.js';
 import { watchUpdateNotice } from './update-notifier.js';
 import { installSelfUpdate, prepareSelfUpdate, updateChoice, type SelfUpdatePlan } from './self-update.js';
@@ -27,26 +38,128 @@ export function remoteSteer(
   return sendHostCommand(transport, { type: 'run.steer', runId, content, ...target });
 }
 const deliveryLabels = { accepted: '已接收', delivered: '已送达', undelivered: '未送达' };
-export function formatDelivery(receipt: Awaited<ReturnType<typeof remoteSteer>>) {
+export function formatDelivery(receipt: Awaited<ReturnType<typeof remoteSteer>>, includeIdentifiers = true) {
   return [
     deliveryLabels[receipt.status ?? 'accepted'],
     receipt.memberId,
-    receipt.agentSessionId,
-    receipt.commandId,
+    ...(includeIdentifiers ? [receipt.agentSessionId, receipt.commandId] : []),
   ]
     .filter(Boolean)
     .join(' · ');
 }
+
+export function remoteHistoryEntry(message: SessionHistoryMessage, fullText?: string): OrbitalEntry {
+  const text = clean(fullText ?? message.text);
+  if (message.role === 'user') {
+    const actor = message.actor ? `[${clean(message.actor.name)}] ` : '';
+    return { kind: 'user', text: actor + renderUserText(text, message.steering) };
+  }
+  if (message.role === 'assistant') return { kind: 'assistant', text: renderAssistantText(text) };
+  if (message.role === 'thinking') return { kind: 'thinking', text };
+
+  const detail = clean(
+    [message.toolArguments, message.error?.message, fullText ?? message.toolOutput ?? message.text]
+      .filter(Boolean)
+      .join('\n'),
+  );
+  const unified = renderUnifiedToolBlock({
+    toolName: message.toolName,
+    toolArguments: message.toolArguments,
+    toolData: message.toolData,
+    toolOutput: fullText ?? message.toolOutput,
+    toolStatus: message.toolStatus,
+    error: message.error,
+    detail,
+  });
+  if (unified) return { ...unified, kind: unified.block ?? 'tool', text: clean(unified.text) };
+  return {
+    kind: 'tool',
+    text: clean(message.text || message.toolName || '工具'),
+    detail,
+    activity: 'tool_other',
+  };
+}
+
+export function remoteProgressEntry(
+  event: RenderProgressEvent,
+  focusedAgent: boolean,
+): OrbitalEntry | undefined {
+  if (event.type === 'message.user.added') {
+    if (!event.text) return;
+    const actor = event.actor ? `[${clean(event.actor.name)}] ` : '';
+    return { kind: 'user', text: actor + renderUserText(clean(event.text), event.steering) };
+  }
+  if (event.type === 'message.assistant.added' && focusedAgent && event.text?.trim())
+    return { kind: 'assistant', text: renderAssistantText(clean(event.text)) };
+  if (event.type === 'model.responded' && event.text?.trim())
+    return { kind: 'thinking', text: clean(event.text) };
+  const entry = renderConversationEvent(event);
+  if (!entry) return;
+  const kind =
+    entry.block ??
+    (event.type === 'message.assistant.added'
+      ? event.memberId && event.memberId !== 'main'
+        ? 'team'
+        : 'assistant'
+      : event.type.startsWith('tool.call.')
+        ? event.type === 'tool.call.failed' || event.toolStatus === 'error'
+          ? 'error'
+          : 'tool'
+        : event.type.startsWith('run.team.')
+          ? 'team'
+          : event.type.endsWith('.failed')
+            ? 'error'
+            : 'system');
+  return {
+    ...entry,
+    kind,
+    text: clean(entry.text),
+    ...(entry.header ? { header: clean(entry.header) } : {}),
+    ...(entry.detail ? { detail: clean(entry.detail) } : {}),
+  };
+}
+
+export function remoteApprovalSelection(args: readonly string[], ids: Iterable<string>) {
+  const marker = args.indexOf('--reason');
+  const target = marker < 0 ? args : args.slice(0, marker);
+  const reason =
+    marker < 0
+      ? undefined
+      : args
+          .slice(marker + 1)
+          .join(' ')
+          .trim();
+  if (target.length > 1 || target[0]?.startsWith('--') || (marker >= 0 && !reason))
+    throw new UsageError('用法：/approve|/deny [审批 ID] [--reason "理由"]');
+  const pending = Array.from(ids);
+  const approvalId = target[0] ?? (pending.length === 1 ? pending[0] : undefined);
+  if (!approvalId || !pending.includes(approvalId))
+    throw new UsageError(pending.length > 1 ? '存在多项待审批请求，请指定审批 ID。' : '找不到待处理的审批。');
+  return { approvalId, reason };
+}
+
+function remoteError(error: unknown): string {
+  if (error instanceof CommandError) return error.detail;
+  if (!(error instanceof CliError)) return error instanceof Error ? error.message : '远程请求失败。';
+  const guidance: Record<string, string> = {
+    INVALID_TARGET: '当前会话没有匹配的目标。',
+    MODE_READ_ONLY: '当前 Mode 为远程只读。',
+    REMOTE_FORBIDDEN: '当前身份或授权范围不允许执行此操作。',
+    HOST_UNAVAILABLE: '远程 Host 暂时不可用。',
+  };
+  return [guidance[error.code], formatCommandDiagnostic(error)].filter(Boolean).join('\n');
+}
+
 export async function runRemoteRepl(transport: RemoteHostTransport, initialSession?: string) {
   const { info, status, boardUrl } = await connectRemoteHost(transport);
-  const writable = info.member.role !== 'observer';
-  const can = (type: string) => info.capabilities.includes(type);
-  const guidance = writable ? '远程协作 · 输入 /help 查看可用命令。' : readOnly;
+  let memberInfo = info;
+  const can = (type: string) => memberInfo.capabilities.includes(type);
+  const writable = () => memberInfo.member.role !== 'observer' && can('run.submit');
+  const guidance = () => (writable() ? '远程协作 · 输入 /help 查看可用命令。' : readOnly);
   const profile = status.profiles?.find(
     ({ name }) => name === (status.selectedProfile ?? status.defaultProfile),
   );
   const modelId = profile?.modelId ?? status.modelId;
-  let memberInfo = info;
   const collaboration = (info: GatewayInfo, pendingApprovals = 0) => ({
     kind: 'remote' as const,
     member: info.member.name,
@@ -58,22 +171,18 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
     ...(info.member.role === 'lead' ? { pendingApprovals } : {}),
   });
   const hints = [
-    ...(writable && info.capabilities.includes('run.steer')
+    ...(can('run.steer')
       ? [
           { command: '/steer', takesArgs: true, summary: '向当前代理发送纠偏' },
           { command: '/followup', takesArgs: true, summary: '基于当前子线程另建后续任务' },
         ]
       : []),
-    ...(writable && info.capabilities.includes('session.create')
-      ? [{ command: '/new', takesArgs: true, summary: '创建并打开会话' }]
-      : []),
-    ...(writable && info.capabilities.includes('session.btw')
-      ? [{ command: '/btw', takesArgs: true, summary: '私下询问当前代理' }]
-      : []),
+    ...(can('session.create') ? [{ command: '/new', takesArgs: true, summary: '创建并打开会话' }] : []),
+    ...(can('session.btw') ? [{ command: '/btw', takesArgs: true, summary: '私下询问当前代理' }] : []),
     ...(can('tool.approval.resolve')
       ? [
-          { command: '/approve', takesArgs: true, summary: '批准指定审批 ID' },
-          { command: '/deny', takesArgs: true, summary: '拒绝指定审批 ID' },
+          { command: '/approve', takesArgs: true, summary: '批准待处理的审批，可附 --reason' },
+          { command: '/deny', takesArgs: true, summary: '拒绝待处理的审批，可附 --reason' },
         ]
       : []),
     ...(can('operator.respond')
@@ -86,6 +195,8 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
     { command: '/agents', summary: '列出会话中的代理' },
     { command: '/agent', takesArgs: true, summary: '切换到指定代理或 main' },
     { command: '/follow', takesArgs: true, summary: '从上次游标继续观察运行' },
+    { command: '/usage', summary: '查看当前会话的用量' },
+    { command: '/clear', summary: '清除终端中已显示的会话内容' },
     ...(boardUrl ? [{ command: '/board', summary: '显示远程看板地址' }] : []),
     { command: '/exit', summary: '断开连接' },
     { command: '/update', summary: '检查并安装本机 Saturn 更新' },
@@ -95,7 +206,7 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
       ? createOrbitalTui({
           hints,
           initialModel: {
-            workdir: info.workspace.name + (writable ? ' · 远程协作' : ' · 远程只读'),
+            workdir: info.workspace.name + (writable() ? ' · 远程协作' : ' · 远程只读'),
             hostPhase: 'attached',
             profileLabel: modelId ?? profile?.name ?? '—',
             modelId,
@@ -113,16 +224,17 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
             showSidebar: true,
             activeMode: status.activeMode,
             boardUrl,
-            statusHint: guidance,
+            statusHint: guidance(),
           },
         })
       : undefined;
   const lines = tui ? undefined : createInterface({ input: process.stdin, crlfDelay: Infinity });
   const input = lines?.[Symbol.asyncIterator]();
-  function print(value: string) {
-    if (tui) tui.appendEntry('system', clean(value));
+  function print(value: string, kind: OrbitalEntry['kind'] = 'system') {
+    if (tui) tui.appendEntry(kind, clean(value));
     else process.stdout.write(clean(value) + '\n');
   }
+  const report = (error: unknown) => print(remoteError(error), 'error');
   let observer: AbortController | undefined;
   let observing: Promise<void> | undefined;
   const cursors = new Map<string, string>();
@@ -131,11 +243,20 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
   let runId: string | undefined;
   let history: ReturnType<typeof createSessionHistoryLoader> | undefined;
   let view = 0;
+  let openRequest = 0;
   let selection: Promise<void> | undefined;
   let targetReady = true;
   const agents = new Map<string, string>();
-  const approvalCalls = new Map<string, string>();
+  const approvalCalls = new Map<string, PendingApprovalView>();
   const reportedApprovals = new Set<string>();
+  const promptedApprovals = new Set<string>();
+  const submittingApprovals = new Set<string>();
+  const warnedRuns = new Set<string>();
+  const toolEntries = new Map<string, OrbitalEntry>();
+  let approvalPrompt: { id: string; controller: AbortController } | undefined;
+  let satellites: OrbitalSatellite[] = [];
+  let activeDraft: { runId: string; requestId: string; revision: number } | undefined;
+  let activeThinking: { requestId: string; text: string } | undefined;
   function syncCollaboration() {
     tui?.updateTelemetry({ collaboration: collaboration(memberInfo, approvalCalls.size) });
   }
@@ -148,31 +269,37 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
     observedRunId = id;
     observedStatus = status;
     print('运行状态 · ' + status);
-    tui?.updateTelemetry({ statusHint: '运行状态 · ' + status });
+    tui?.updateTelemetry({
+      statusHint: '运行状态 · ' + status,
+      activeRun: ['created', 'running', 'cancelling'].includes(status),
+    });
     if (scheduledUpdate?.runId === id && isTerminalRunStatus(status)) {
       readyUpdate = scheduledUpdate.plan;
       tui?.leave();
     }
   }
-  function pending(
-    approvalId: string,
-    toolCallId: string,
-    toolName: string,
-    operator?: RunProgressApproval['operator'],
-    memberId?: string,
-  ) {
-    if (!operator) approvalCalls.set(approvalId, toolCallId);
-    syncCollaboration();
+  function pending(approval: PendingApprovalView) {
+    const { approvalId, toolName, operator, memberId, reason, resources } = approval;
+    if (!operator) approvalCalls.set(approvalId, approval);
     if (reportedApprovals.has(approvalId)) return;
     reportedApprovals.add(approvalId);
-    print(
-      operator
-        ? renderOperatorRequest(approvalId, operator, memberId, can('operator.respond'))
-        : '待审批 · ' + toolName + ' · ' + approvalId,
-    );
+    if (operator) {
+      print(renderOperatorRequest(approvalId, operator, memberId, can('operator.respond')), 'approval');
+      return;
+    }
+    const title = `待审批 · ${memberId ?? 'main'} · ${toolName} · ${approvalId}`;
+    const detail = [reason && `理由 ${reason}`, ...resources.map((resource) => `资源 ${resource}`)]
+      .filter(Boolean)
+      .join('\n');
+    const summary = [title, detail].filter(Boolean).join('\n');
+    if (tui) {
+      const text = clean(summary);
+      tui.setEntry({ kind: 'approval', text, ...(detail ? { detail: text } : {}) }, `approval:${approvalId}`);
+    } else print(summary);
   }
   function decided(approvalId: string, approved: boolean, decidedBy: string, operator = false) {
     approvalCalls.delete(approvalId);
+    if (approvalPrompt?.id === approvalId) approvalPrompt.controller.abort();
     syncCollaboration();
     const key = 'resolved:' + approvalId;
     if (reportedApprovals.has(key)) return;
@@ -184,16 +311,208 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
       : approved
         ? '已批准'
         : '已拒绝';
-    print(status + ' · ' + decidedBy + ' · ' + approvalId);
+    print(status + ' · ' + decidedBy + ' · ' + approvalId, 'approval');
   }
+
+  async function resolveApproval(approvalId: string, approved: boolean, reason?: string) {
+    const approval = approvalCalls.get(approvalId);
+    if (!approval || submittingApprovals.has(approvalId)) return;
+    if (!can('tool.approval.resolve')) throw new CliError('REMOTE_FORBIDDEN');
+    submittingApprovals.add(approvalId);
+    try {
+      const result = await sendHostCommand(transport, {
+        type: 'tool.approval.resolve',
+        decision: {
+          approvalId,
+          toolCallId: approval.toolCallId,
+          approved,
+          reason: reason ?? (approved ? 'Approved from remote TUI' : 'Denied from remote TUI'),
+        },
+      });
+      if (approvalCalls.get(approvalId) === undefined || result.approved === undefined || !result.decidedBy)
+        return;
+      decided(approvalId, result.approved, result.decidedBy);
+    } finally {
+      submittingApprovals.delete(approvalId);
+    }
+  }
+
+  function promptNextApproval(signal: AbortSignal) {
+    if (!tui || signal.aborted || approvalPrompt || !can('tool.approval.resolve')) return;
+    const approval = Array.from(approvalCalls.values()).find(
+      ({ approvalId }) => !promptedApprovals.has(approvalId),
+    );
+    if (!approval) return;
+    const { approvalId } = approval;
+    const controller = new AbortController();
+    const prompt = { id: approvalId, controller };
+    approvalPrompt = prompt;
+    promptedApprovals.add(approvalId);
+    const pendingSignal = AbortSignal.any([signal, controller.signal]);
+    void tui
+      .promptApproval(
+        {
+          ...approval,
+          toolName: clean(approval.toolName),
+          reason: clean(approval.reason),
+          resources: approval.resources.map(clean),
+        },
+        pendingSignal,
+      )
+      .then(async (decision) => {
+        if (!pendingSignal.aborted && (decision === 'y' || decision === 'n'))
+          await resolveApproval(approvalId, decision === 'y');
+      })
+      .catch(report)
+      .finally(() => {
+        if (approvalPrompt === prompt) approvalPrompt = undefined;
+        if (!signal.aborted) promptNextApproval(signal);
+      });
+  }
+
+  function resetApprovals() {
+    approvalPrompt?.controller.abort();
+    approvalPrompt = undefined;
+    approvalCalls.clear();
+    reportedApprovals.clear();
+    promptedApprovals.clear();
+    syncCollaboration();
+  }
+
+  function clearDraft() {
+    if (activeDraft) tui?.removeEntry(`draft:${activeDraft.runId}:${activeDraft.requestId}`);
+    activeDraft = undefined;
+  }
+
+  function finalizeThinking() {
+    if (!activeThinking) return;
+    const { requestId, text } = activeThinking;
+    activeThinking = undefined;
+    tui?.setEntry({ kind: 'thinking', text }, `thinking:${requestId}`);
+  }
+
+  function showProgress(id: string, event: RenderProgressEvent) {
+    for (const item of event.undelivered ?? []) {
+      if (!agentId || agentId === item.agentSessionId) print(`未送达 · ${item.memberId}`);
+    }
+    if (agentId && event.agentSessionId !== agentId) return;
+    if (!tui) {
+      const entry = remoteProgressEntry(event, Boolean(agentId));
+      const rendered = entry?.text || renderProgressEvent(event);
+      if (rendered) print(rendered);
+      return;
+    }
+    if (activeDraft?.runId === id && activeDraft.requestId === event.requestId) {
+      if (event.type === 'message.assistant.added' || event.type === 'model.failed') clearDraft();
+    }
+    if (
+      activeThinking?.requestId === event.requestId &&
+      (event.type === 'model.responded' ||
+        event.type === 'model.failed' ||
+        event.type === 'message.assistant.added')
+    )
+      finalizeThinking();
+    const entry = remoteProgressEntry(event, Boolean(agentId));
+    if (!entry) return;
+    if (event.toolCallId && event.type.startsWith('tool.call.')) {
+      const key = `tool:${id}:${event.toolCallId}`;
+      const previous = toolEntries.get(key);
+      const detail = Array.from(new Set([previous?.detail, entry.detail].filter(Boolean))).join('\n');
+      const grouped = { ...entry, text: entry.text || previous?.text || '', detail };
+      toolEntries.set(key, grouped);
+      tui.setEntry(grouped, key);
+      if (event.type === 'tool.call.settled') toolEntries.delete(key);
+      return;
+    }
+    const key = event.messageId
+      ? messageEntryKey(event.messageId)
+      : entry.kind === 'thinking' && event.requestId
+        ? `thinking:${event.requestId}`
+        : `event:${id}:${event.position}`;
+    tui.setEntry(entry, key);
+  }
+
+  function showCompletionWarning(id: string, message: string) {
+    if (warnedRuns.has(id)) return;
+    warnedRuns.add(id);
+    if (tui) tui.setEntry({ kind: 'system', text: clean(message), tone: 'warn' }, `warning:${id}`);
+    else print(message);
+  }
+
+  async function lookupTeam(id: string, signal?: AbortSignal) {
+    return sendHostCommand(transport, { type: 'team.query', runId: id }, { signal }).catch(
+      (error: unknown) => {
+        if (error instanceof CliError && error.code === 'TEAM_NOT_FOUND') return { members: [] };
+        throw error;
+      },
+    );
+  }
+
+  function setTeam(members: Awaited<ReturnType<typeof lookupTeam>>['members']) {
+    agents.clear();
+    satellites = members.map((m) => {
+      agents.set(m.id, m.agentSessionId);
+      return { id: m.id, role: m.id === 'main' ? 'main' : 'worker', status: m.status };
+    });
+    tui?.updateTelemetry({ satellites });
+  }
+
+  function liveProgress(id: string, page: Pick<RunProgressPage, 'draft' | 'liveAgents'>) {
+    const liveAgents = page.liveAgents;
+    if (tui && liveAgents) {
+      const visible = satellites.slice();
+      for (const [member, agent] of Object.entries(liveAgents)) {
+        if (agent.agentSessionId) agents.set(member, agent.agentSessionId);
+        if (!visible.some(({ id }) => id === member))
+          visible.push({ id: member, role: member === 'main' ? 'main' : 'worker', status: 'running' });
+      }
+      tui.updateTelemetry({ satellites: visible, liveAgents });
+      const focused = agentId
+        ? Object.values(liveAgents).find((agent) => agent.agentSessionId === agentId)
+        : liveAgents.main;
+      if (
+        focused?.requestId &&
+        focused.reasoningSummary?.trim() &&
+        (focused.phase === 'thinking' || focused.phase === 'streaming')
+      ) {
+        const text = clean(focused.reasoningSummary);
+        if (activeThinking?.requestId !== focused.requestId) finalizeThinking();
+        activeThinking = { requestId: focused.requestId, text };
+        tui.setEntry(
+          { kind: 'thinking', text, streaming: focused.phase === 'thinking' },
+          `thinking:${focused.requestId}`,
+        );
+      } else finalizeThinking();
+    }
+    if (!tui) return;
+    const draft = agentId ? undefined : page.draft;
+    if (!draft) {
+      clearDraft();
+      return;
+    }
+    if (activeDraft?.requestId !== draft.requestId || activeDraft.runId !== id) clearDraft();
+    if (activeDraft?.revision === draft.revision) return;
+    activeDraft = { runId: id, requestId: draft.requestId, revision: draft.revision };
+    tui.setEntry(
+      { kind: 'assistant', text: renderAssistantText(clean(draft.text)), streaming: true },
+      `draft:${id}:${draft.requestId}`,
+    );
+  }
+
   async function stop() {
     observer?.abort();
     await observing;
   }
   async function follow(id: string, after: string) {
+    const generation = view;
     await stop();
+    if (generation !== view) return;
     const controller = new AbortController();
     observer = controller;
+    let renderedThrough = BigInt(after);
+    let reconnecting = false;
+    let teamChanged = false;
+    let refreshingTeam = false;
     observing = attach(
       transport,
       {
@@ -206,25 +525,23 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
       (frame) => {
         if (controller.signal.aborted) return;
         if (!frame.ok) {
-          print('正在重连 · 游标 ' + frame.cursor);
+          reconnecting = true;
+          tui?.updateTelemetry({ statusHint: '正在重新连接远程 Host…' });
+          if (!tui) print('正在重新连接远程 Host…');
           return;
         }
-        if (frame.result.cursor) cursors.set(id, frame.result.cursor);
-        if (frame.result.status) showStatus(id, frame.result.status);
-        if (frame.result.pendingApprovals !== undefined) {
-          const active = new Set(frame.result.pendingApprovals.map(({ approvalId }) => approvalId));
-          for (const id of approvalCalls.keys()) if (!active.has(id)) approvalCalls.delete(id);
-          for (const approval of frame.result.pendingApprovals)
-            pending(
-              approval.approvalId,
-              approval.toolCallId,
-              approval.toolName,
-              approval.operator,
-              approval.memberId,
-            );
-          syncCollaboration();
+        const page = frame.result;
+        if (page.cursor) cursors.set(id, page.cursor);
+        if (reconnecting) {
+          reconnecting = false;
+          tui?.updateTelemetry({ statusHint: page.status ? '运行状态 · ' + page.status : guidance() });
         }
-        for (const event of frame.result.events ?? []) {
+        if (page.status) showStatus(id, page.status);
+        if (page.completionWarning) showCompletionWarning(id, page.completionWarning.message);
+        for (const event of page.events ?? []) {
+          const position = BigInt(event.position);
+          if (position <= renderedThrough) continue;
+          renderedThrough = position;
           if (
             (event.type === 'tool.approval.resolved' || event.type === 'operator.resolved') &&
             typeof event.approvalId === 'string' &&
@@ -234,45 +551,52 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
             decided(event.approvalId, event.approved, event.decidedBy, event.type === 'operator.resolved');
             continue;
           }
-          if (event.type === 'operator.requested') continue;
-          for (const item of event.undelivered ?? []) {
-            if (!agentId || agentId === item.agentSessionId)
-              print(['未送达', item.memberId, item.agentSessionId, item.commandId].join(' · '));
-          }
-          if (agentId && event.agentSessionId !== agentId) continue;
-          if (event.deliveryStatus && event.deliveryStatus in deliveryLabels)
-            print(
-              deliveryLabels[event.deliveryStatus as keyof typeof deliveryLabels] +
-                ' · ' +
-                (event.memberId ?? 'main') +
-                ' · ' +
-                (event.agentSessionId ?? ''),
-            );
-          const actor = event.actor;
-          if (
-            event.type === 'message.user.added' &&
-            actor &&
-            typeof actor === 'object' &&
-            'name' in actor &&
-            typeof actor.name === 'string'
-          ) {
-            print('[' + actor.name + '] → ' + (event.memberId ?? 'main') + ' · ' + event.text);
+          if (event.type === 'operator.requested' || event.type === 'tool.approval.requested') continue;
+          if (event.type === 'run.completed' && event.completionWarning) {
+            showCompletionWarning(id, event.completionWarning.message);
             continue;
           }
-          const rendered = renderProgressEvent(event);
-          if (rendered) print(rendered);
+          if (event.type === 'run.team.planned' || event.type.startsWith('turn.')) teamChanged = true;
+          showProgress(id, event);
         }
+        if (teamChanged && tui && page.hasMore !== true && !refreshingTeam) {
+          teamChanged = false;
+          refreshingTeam = true;
+          void lookupTeam(id, controller.signal)
+            .then(({ members }) => {
+              if (!controller.signal.aborted && view === generation && observedRunId === id) setTeam(members);
+            })
+            .catch((error: unknown) => {
+              if (!controller.signal.aborted) report(error);
+            })
+            .finally(() => {
+              refreshingTeam = false;
+            });
+        }
+        if (page.pendingApprovals !== undefined) {
+          const active = new Set(page.pendingApprovals.map(({ approvalId }) => approvalId));
+          for (const id of approvalCalls.keys()) if (!active.has(id)) approvalCalls.delete(id);
+          if (approvalPrompt && !active.has(approvalPrompt.id)) approvalPrompt.controller.abort();
+          for (const approval of page.pendingApprovals) pending(approval);
+          syncCollaboration();
+          promptNextApproval(controller.signal);
+        }
+        if (page.hasMore !== true) liveProgress(id, page);
       },
       controller.signal,
     )
       .then((result) => {
         if (!controller.signal.aborted && isTerminalRunStatus(result.status)) showStatus(id, result.status);
       })
-      .catch((error: Error) => {
-        if (!controller.signal.aborted) print(error.message);
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) report(error);
       })
       .finally(() => {
-        if (observer === controller) observer = undefined;
+        if (observer === controller) {
+          observer = undefined;
+          clearDraft();
+          finalizeThinking();
+        }
         if (scheduledUpdate?.runId === id && !readyUpdate) {
           scheduledUpdate = undefined;
           print('Run 尚未结束。任务完成后可重新运行 /update。');
@@ -280,118 +604,97 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
       });
   }
   async function open(id: string, member?: string) {
+    const request = ++openRequest;
+    const session = await sendHostCommand(transport, { type: 'session.query', sessionId: id });
+    if (request !== openRequest) return;
+    const nextRun = session.latestRun?.id;
+    const team = nextRun ? await lookupTeam(nextRun) : { members: [] };
+    if (request !== openRequest) return;
+    const worker = member && member !== 'main' ? team.members.find((m) => m.id === member) : undefined;
+    if (member && member !== 'main' && !worker) throw new CliError('INVALID_TARGET');
+    const nextAgent = member ? worker?.agentSessionId : session.member?.agentSessionId;
+    const changed = session.id !== sessionId || nextAgent !== agentId;
     const generation = ++view;
     targetReady = false;
-    history?.close();
     await stop();
-    const session = await sendHostCommand(transport, { type: 'session.query', sessionId: id });
     if (generation !== view) return;
-    const nextRun = session.latestRun?.id;
-    const nextAgents = new Map<string, string>();
-    if (nextRun) {
-      const team = await sendHostCommand(transport, { type: 'team.query', runId: nextRun }).catch(
-        (error: unknown) => {
-          if (error instanceof CliError && error.code === 'TEAM_NOT_FOUND') return { members: [] };
-          throw error;
-        },
-      );
-      if (generation !== view) return;
-      for (const item of team.members) nextAgents.set(item.id, item.agentSessionId);
-      tui?.updateTelemetry({
-        satellites: team.members.map((m) => ({
-          id: m.id,
-          role: m.id === 'main' ? 'main' : 'worker',
-          status: m.status,
-        })),
-      });
+    if (changed || nextRun !== runId) {
+      resetApprovals();
+      clearDraft();
+      toolEntries.clear();
+      observedRunId = undefined;
     }
-    if (member && member !== 'main' && !nextAgents.has(member)) throw new CliError('INVALID_TARGET');
     sessionId = session.id;
     runId = nextRun;
-    agentId = member
-      ? member === 'main'
-        ? undefined
-        : nextAgents.get(member)
-      : session.member?.agentSessionId;
-    targetReady = true;
-    agents.clear();
-    approvalCalls.clear();
-    syncCollaboration();
-    reportedApprovals.clear();
-    observedRunId = undefined;
-    for (const [key, value] of nextAgents) agents.set(key, value);
-    tui?.clearEntries();
-    tui?.updateTelemetry({
-      sessionId,
-      teamMember: member ?? session.member?.id ?? 'main',
-      statusHint: guidance,
-    });
-    history = createSessionHistoryLoader(
-      transport,
-      { sessionId, ...(agentId ? { agentSessionId: agentId } : {}) },
-      {
-        onPage(messages) {
-          const entries = messages.map((m) => ({
-            kind: 'system' as const,
-            text: clean('[' + (m.actor?.name ?? m.role) + '] ' + m.text),
-            key: historyEntryKey(m),
-          }));
-          if (tui) tui.prependHistory(entries);
-          else for (const entry of entries) print(entry.text);
-        },
-        onMessage(message, text) {
-          if (tui)
-            tui.setEntry(
-              { kind: 'system', text: clean('[' + (message.actor?.name ?? message.role) + '] ' + text) },
-              historyEntryKey(message),
-            );
-          else print(text.slice(message.text.length));
-        },
-        onError(error) {
-          print(error instanceof Error ? error.message : '历史加载失败');
-        },
-      },
-    );
-    await history.load();
-    if (generation !== view) return;
-    if (runId) {
-      const run = await sendHostCommand(transport, { type: 'run.query', runId });
-      if (generation !== view) return;
-      showStatus(runId, run.status);
-      for (const { call, approval, memberId } of run.tools ?? []) {
-        if (approval?.status === 'pending')
-          pending(approval.request.approvalId, call.id, call.toolName, approval.request.operator, memberId);
-        else if (approval?.decision?.approved !== undefined && approval.decision.decidedBy)
-          decided(
-            approval.request.approvalId,
-            approval.decision.approved,
-            approval.decision.decidedBy,
-            Boolean(approval.request.operator),
-          );
+    agentId = nextAgent;
+    setTeam(team.members);
+    tui?.updateTelemetry({ sessionId, teamMember: member ?? session.member?.id ?? 'main' });
+    if (changed || !history) {
+      history?.close();
+      warnedRuns.clear();
+      tui?.clearEntries();
+      const pendingHistory: { message: SessionHistoryMessage; resolved?: string }[] = [];
+      function flushHistory(incomplete = false) {
+        while (pendingHistory.length) {
+          const first = pendingHistory[0]!;
+          if (!incomplete && first.message.nextOffset !== undefined && first.resolved === undefined) return;
+          const entry = remoteHistoryEntry(first.message, first.resolved);
+          print(`[${first.message.role}] ${entry.text}`);
+          pendingHistory.shift();
+        }
       }
-      for (const receipt of (run.deliveries ?? [])
-        .filter((d) => !agentId || d.agentSessionId === agentId)
-        .slice(-20)) {
-        const name = 'name' in receipt.actor ? receipt.actor.name : receipt.actor.id;
-        print(
-          '[' +
-            name +
-            '] ' +
-            [
-              deliveryLabels[receipt.status],
-              receipt.memberId,
-              receipt.agentSessionId,
-              receipt.commandId,
-            ].join(' · '),
-        );
-      }
+      history = createSessionHistoryLoader(
+        transport,
+        { sessionId, ...(agentId ? { agentSessionId: agentId } : {}) },
+        {
+          onPage(messages) {
+            if (tui)
+              tui.prependHistory(
+                messages.map((m) => ({ ...remoteHistoryEntry(m), key: historyEntryKey(m) })),
+              );
+            else {
+              for (const message of messages) pendingHistory.push({ message });
+              flushHistory();
+            }
+          },
+          onMessage(message, text) {
+            if (tui) tui.setEntry(remoteHistoryEntry(message, text), historyEntryKey(message));
+            else {
+              const first = pendingHistory.find((entry) => entry.message.position === message.position);
+              if (first) first.resolved = text;
+              flushHistory();
+            }
+          },
+          onError(error) {
+            flushHistory(true);
+            report(error);
+          },
+        },
+      );
+      await history.load();
     }
-    if (
-      generation === view &&
-      runId &&
-      ['running', 'created', 'paused', 'cancelling'].includes(session.latestRun!.status)
-    )
-      await follow(runId, history.through ?? '0');
+    if (generation !== view) return;
+    targetReady = true;
+    if (runId && session.latestRun) {
+      showStatus(runId, session.latestRun.status);
+      if (!isTerminalRunStatus(session.latestRun.status)) {
+        const after = changed ? history.through : (cursors.get(runId) ?? history.through);
+        await follow(runId, after ?? '0');
+      } else tui?.updateTelemetry({ liveAgents: undefined });
+    } else tui?.updateTelemetry({ activeRun: false, statusHint: guidance(), liveAgents: undefined });
+  }
+
+  async function beginRun(id: string) {
+    const generation = view;
+    await stop();
+    if (generation !== view) return;
+    runId = id;
+    resetApprovals();
+    clearDraft();
+    toolEntries.clear();
+    setTeam([]);
+    showStatus(id, 'created');
+    await follow(id, '0');
   }
   async function sessions() {
     const items = await sendHostCommand(transport, {
@@ -402,7 +705,6 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
     if (!items.length) print('工作区还没有会话。');
     for (const item of items) print(item.id + ' · ' + item.title);
   }
-  const report = (e: Error) => print(e.message);
   tui?.enter();
   const stopUpdateNotice = tui
     ? watchUpdateNotice((updateNotice) => tui.updateTelemetry({ updateNotice }))
@@ -433,17 +735,46 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
   tui?.onSelectSatellite?.((member) => {
     if (sessionId) selection = open(sessionId, member).catch(report);
   });
-  tui?.onDetach(() => observer?.abort());
-  tui?.onInterrupt?.(() => observer?.abort());
+  tui?.onDetach(() => {
+    observer?.abort();
+    tui.updateTelemetry({ activeRun: false, statusHint: '已停止观察。输入 /follow 继续。' });
+  });
+  let interrupting: string | undefined;
+  tui?.onInterrupt?.(() => {
+    const current = observedRunId;
+    if (!observer || !current || interrupting === current || !can('run.cancel')) return;
+    interrupting = current;
+    void sendHostCommand(transport, {
+      type: 'run.cancel',
+      runId: current,
+      reason: 'Interrupted from remote TUI (Esc)',
+    })
+      .catch(report)
+      .finally(() => {
+        if (interrupting === current) interrupting = undefined;
+      });
+  });
   try {
-    print(guidance + ' ' + info.member.name + ' · ' + info.workspace.name);
+    print(guidance() + ' ' + info.member.name + ' · ' + info.workspace.name);
     if (initialSession) await open(initialSession);
     else await sessions();
     while (!readyUpdate) {
       const line = tui ? await tui.waitForSubmission() : ((await input!.next()).value as string | undefined);
       if (line === null || line === undefined) break;
-      const [cmd, arg, ...extra] = line.trim().split(/\s+/);
+      const trimmed = line.trim();
+      if (!trimmed) continue;
       try {
+        const word = trimmed.split(/\s+/, 1)[0]!;
+        const command = word.startsWith('/') ? word.toLowerCase() : '';
+        const payload = command ? trimmed.slice(word.length).trimStart() : line;
+        const aliases: Record<string, string> = {
+          '/session': payload ? '/open' : '/sessions',
+          '/team': '/agents',
+          '/attach': '/follow',
+        };
+        const cmd = aliases[command] ?? command;
+        const freeText = ['/steer', '/followup', '/new', '/btw'].includes(cmd);
+        const [arg, ...extra] = !command ? [] : freeText ? [payload] : tokenizeCommandLine(payload);
         if (cmd === '/exit' || cmd === '/quit') break;
         if (cmd === '/update') {
           if (arg || extra.length) throw new Error('用法：/update');
@@ -494,21 +825,11 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
         }
         if (cmd === '/approve' || cmd === '/deny') {
           if (!can('tool.approval.resolve')) throw new CliError('REMOTE_FORBIDDEN');
-          const toolCallId = arg && approvalCalls.get(arg);
-          if (!toolCallId || extra.length) throw new CliError('INVALID_TARGET');
-          const approved = cmd === '/approve';
-          const result = await sendHostCommand(transport, {
-            type: 'tool.approval.resolve',
-            decision: {
-              approvalId: arg,
-              toolCallId,
-              approved,
-              reason: approved ? 'Approved from remote TUI' : 'Denied from remote TUI',
-            },
-          });
-          if (result.outcome === 'already_processed')
-            print('审批已处理 · ' + result.decidedBy + ' · ' + (result.approved ? '已批准' : '已拒绝'));
-          else decided(arg, result.approved!, result.decidedBy!);
+          const { approvalId, reason } = remoteApprovalSelection(
+            arg === undefined ? [] : [arg, ...extra],
+            approvalCalls.keys(),
+          );
+          await resolveApproval(approvalId, cmd === '/approve', reason);
           continue;
         }
         if (cmd === '/cancel' || cmd === '/resume') {
@@ -518,40 +839,58 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
           if (!id || extra.length) throw new CliError('INVALID_TARGET');
           if (type === 'run.cancel') {
             await sendHostCommand(transport, { type, runId: id, reason: 'Cancelled from remote TUI' });
-            print('已请求取消 · ' + id);
+            print('已请求取消');
           } else {
             const result = await sendHostCommand(transport, { type, runId: id });
-            print('已请求恢复 · ' + result.runId);
+            print('已请求恢复');
             await follow(result.runId, cursors.get(result.runId) ?? '0');
           }
           continue;
         }
-        if (
-          !targetReady &&
-          (cmd === '/steer' || cmd === '/btw' || cmd === '/followup' || !cmd?.startsWith('/'))
-        )
+        if (!targetReady && (cmd === '/steer' || cmd === '/btw' || cmd === '/followup' || !cmd))
           throw new CliError('INVALID_TARGET');
-        if (writable && cmd === '/new' && arg && info.capabilities.includes('session.create')) {
+        if (cmd === '/new' && arg && can('session.create')) {
           const { sessionId: created } = await sendHostCommand(transport, {
             type: 'session.create',
             workspaceId: info.workspace.workspaceId,
-            title: line.trim().slice(5),
+            title: payload,
           });
           await open(created);
           continue;
         }
-        if (writable && cmd === '/btw' && arg && sessionId && info.capabilities.includes('session.btw')) {
-          const { answer } = await sendHostCommand(transport, {
-            type: 'session.btw',
-            sessionId,
-            ...(agentId ? { agentSessionId: agentId } : {}),
-            question: line.trim().slice(5),
-          });
-          print('私下回答 · ' + (agentId ?? 'main') + '\n' + answer);
+        if (cmd === '/btw' && arg && sessionId && can('session.btw')) {
+          const ask = async (signal?: AbortSignal) =>
+            (
+              await sendHostCommand(
+                transport,
+                {
+                  type: 'session.btw',
+                  sessionId: sessionId!,
+                  ...(agentId ? { agentSessionId: agentId } : {}),
+                  question: payload,
+                },
+                { signal },
+              )
+            ).answer;
+          if (tui) tui.showSideQuestion(payload, ask);
+          else print('私下回答\n' + (await ask()));
           continue;
         }
-        if (writable && cmd && (cmd === '/steer' || cmd === '/followup' || !cmd.startsWith('/'))) {
-          if (!sessionId && !cmd.startsWith('/')) {
+        if (!command || cmd === '/steer' || cmd === '/followup') {
+          const capability =
+            cmd === '/steer'
+              ? 'run.steer'
+              : cmd === '/followup'
+                ? 'agent.followup'
+                : agentId
+                  ? 'agent.message'
+                  : 'run.submit';
+          if (!can(capability)) {
+            print(readOnly);
+            continue;
+          }
+          if (!sessionId && !command) {
+            if (!can('session.create')) throw new CliError('REMOTE_FORBIDDEN');
             const created = await sendHostCommand(transport, {
               type: 'session.create',
               workspaceId: info.workspace.workspaceId,
@@ -559,24 +898,26 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
             });
             await open(created.sessionId);
           }
-          const content = cmd.startsWith('/') ? line.trimStart().slice(cmd.length + 1) : line;
+          const content = payload;
           if (!content.trim() || !sessionId) throw new CliError('INVALID_COMMAND');
           if (cmd === '/steer' && runId)
             print(
               formatDelivery(
                 await remoteSteer(transport, runId, content, agentId ? { agentSessionId: agentId } : {}),
+                false,
               ),
             );
           else if (cmd === '/followup' && agentId && runId) {
-            const result = await sendHostCommand(transport, {
+            const current = sessionId;
+            await sendHostCommand(transport, {
               type: 'agent.followup',
               runId,
               agentSessionId: agentId,
               content,
             });
-            print('后续任务 · ' + result.runId);
-            await open(sessionId);
-          } else if (!cmd.startsWith('/') && agentId && runId)
+            print('已提交后续任务');
+            if (current === sessionId) await open(current, 'main');
+          } else if (!command && agentId && runId)
             print(
               formatDelivery(
                 await sendHostCommand(transport, {
@@ -585,9 +926,11 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
                   agentSessionId: agentId,
                   content,
                 }),
+                false,
               ),
             );
-          else if (!cmd.startsWith('/') && !agentId) {
+          else if (!command && !agentId) {
+            const generation = view;
             const result = await sendHostCommand(transport, {
               type: 'run.submit',
               input: {
@@ -596,30 +939,37 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
                 content: [{ type: 'text', text: content }],
               },
             });
-            print('已提交 · main · ' + result.runId);
-            await open(sessionId);
+            if (generation === view) await beginRun(result.runId);
           } else throw new CliError('INVALID_TARGET');
           continue;
         }
-        if (extra.length) {
-          print(readOnly);
-          continue;
-        }
-        if (cmd === '/sessions') await sessions();
+        if (extra.length) throw new UsageError('命令参数过多。输入 /help 查看用法。');
+        if (cmd === '/sessions' && !arg) await sessions();
         else if (cmd === '/open' && arg) await open(arg);
-        else if (cmd === '/agents') {
-          if (runId) {
-            const team = await sendHostCommand(transport, { type: 'team.query', runId });
-            for (const m of team.members) agents.set(m.id, m.agentSessionId);
-          }
+        else if (cmd === '/agents' && !arg) {
+          if (runId) setTeam((await lookupTeam(runId)).members);
           print(['main', ...Array.from(agents.keys()).filter((id) => id !== 'main')].join('\n'));
         } else if (cmd === '/agent' && arg && sessionId) await open(sessionId, arg);
         else if (cmd === '/follow' && (arg ?? runId)) {
           const id = (arg ?? runId)!;
           await follow(id, cursors.get(id) ?? '0');
         } else if (cmd === '/board' && boardUrl) print(boardUrl);
-        else if (cmd === '/help') print(hints.map((h) => h.command + '  ' + h.summary).join('\n'));
-        else print(writable ? '命令或目标无效。输入 /help 查看可用命令。' : readOnly);
+        else if (cmd === '/usage' && !arg && sessionId) {
+          const current = sessionId;
+          const load = async (signal?: AbortSignal) =>
+            renderUsageCard(
+              await sendHostCommand(transport, { type: 'session.usage', sessionId: current }, { signal }),
+            );
+          if (tui) tui.showInfoOverlay('会话用量', load);
+          else print(await load());
+        } else if (cmd === '/clear' && !arg) {
+          if (tui) {
+            tui.clearEntries();
+            toolEntries.clear();
+            clearDraft();
+          }
+        } else if (cmd === '/help') print(hints.map((h) => h.command + '  ' + h.summary).join('\n'));
+        else print('命令或目标无效。输入 /help 查看可用命令。');
       } catch (error) {
         if (error instanceof CliError && error.code === 'TARGET_ENDED')
           print('目标已结束。可用 /followup 基于此线程创建后续任务。');
@@ -631,6 +981,7 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
     presenceStop.abort();
     stopUpdateNotice?.();
     view++;
+    openRequest++;
     history?.close();
     await stop();
     lines?.close();

@@ -1,6 +1,8 @@
 import { PassThrough } from 'node:stream';
 import { EventEmitter } from 'node:events';
+import { spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type {
@@ -14,17 +16,19 @@ import type {
   TurnId,
   WorkspaceId,
 } from '@saturn-universe/core';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   assertSandboxPathContained,
   buildDockerRunArgs,
   buildTargetDockerRunArgs,
   CONTAINER_PROCESS_LAUNCH_SCRIPT,
   CONTAINER_PROCESS_STOP_SCRIPT,
+  confirmWorkspaceContainerStopped,
   createContainerSandboxBackend,
   createDockerContainerRunner,
   createHostExecutionBackend,
   createWorkspaceTools,
+  isWorkspaceContainerWriteQuarantined,
   validateTargetCapabilities,
   validateTargetName,
   validateTargetSeedFilePath,
@@ -33,6 +37,24 @@ import type { ContainerRunner, ContainerSandboxSession } from './index.js';
 import { globWorkspace } from './workspace-discovery.js';
 
 const tempDirs: string[] = [];
+
+function findPosixShell() {
+  if (process.platform !== 'win32') return '/bin/sh';
+  const git = spawnSync('git', ['--exec-path'], { encoding: 'utf8', windowsHide: true });
+  if (git.status !== 0) return;
+  const shell = path.resolve(git.stdout.trim(), '../../../usr/bin/sh.exe');
+  return existsSync(shell) ? shell : undefined;
+}
+
+const posixShell = findPosixShell();
+
+function runStopScript(cwd: string, setup: string, token: string, mode: 'sync' | 'probe') {
+  const script = CONTAINER_PROCESS_STOP_SCRIPT.replaceAll('/proc', 'fake-proc');
+  return spawnSync(posixShell!, ['-c', `${setup}\n${script}`, '--', 'pidfile', token, mode], {
+    cwd,
+    env: { ...process.env, PATH: [path.dirname(posixShell!), process.env.PATH].join(path.delimiter) },
+  });
+}
 
 afterEach(async () => {
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
@@ -67,6 +89,46 @@ function makeContext(
 }
 
 describe('ContainerSandboxBackend & security guards', () => {
+  it.skipIf(!posixShell)('counts a process group containing only zombies as stopped', async () => {
+    const root = await makeTempDir('docker-zombie-group-');
+    await mkdir(path.join(root, 'fake-proc', 'self'), { recursive: true });
+    await mkdir(path.join(root, 'fake-proc', '101'));
+    await writeFile(path.join(root, 'fake-proc', 'self', 'stat'), 'self\n');
+    await writeFile(path.join(root, 'fake-proc', '101', 'stat'), '101 (zombie) Z 1 909 909\n');
+    await writeFile(path.join(root, 'pidfile'), '909\n');
+    const result = runStopScript(root, 'kill() { return 0; }', '', 'probe');
+    expect(result.status).toBe(0);
+  });
+
+  it.skipIf(!posixShell)(
+    'tries token recovery for a truncated pidfile and does not wait ten seconds for KILL',
+    async () => {
+      const root = await makeTempDir('docker-token-group-');
+      await mkdir(path.join(root, 'fake-proc', 'self'), { recursive: true });
+      await mkdir(path.join(root, 'fake-proc', '101'));
+      await writeFile(path.join(root, 'fake-proc', 'self', 'stat'), 'self\n');
+      await writeFile(path.join(root, 'fake-proc', '101', 'stat'), '101 (worker) S 1 909 909\n');
+      await writeFile(path.join(root, 'fake-proc', '101', 'environ'), 'SATURN_PROCESS_TOKEN=fixture\0');
+      await writeFile(path.join(root, 'pidfile'), '909');
+      const fixtures = `
+kill() {
+  case "$1" in
+    -TERM) printf 'TERM\\n' >> signals ;;
+    -KILL) printf 'KILL\\n' >> signals; rm -f fake-proc/101/environ ;;
+  esac
+  return 0
+}
+sleep() {
+  [ "$1" = 1 ] || return 1
+  printf 'sleep\\n' >> signals
+}
+`;
+      const result = runStopScript(root, fixtures, 'fixture', 'sync');
+      expect(result.status).toBe(0);
+      expect(await readFile(path.join(root, 'signals'), 'utf8')).toBe('TERM\nsleep\nKILL\nsleep\n');
+    },
+  );
+
   it('builds hardened docker args for docker, gvisor, and sysbox and forbids docker.sock mounts', () => {
     const dockerArgs = buildDockerRunArgs({
       backend: 'docker',
@@ -801,6 +863,147 @@ describe('ContainerSandboxBackend & security guards', () => {
     ).toThrow(/isolated internal network/);
   });
 
+  it('keeps writes fenced when a replacement container cannot confirm shell termination', async () => {
+    const root = await makeTempDir('sandbox-recovery-fence-');
+    const context = makeContext(root);
+    let containerId = 'fence-test-stopped';
+    const replacedId = 'fence-test-replacement';
+    const currentSession = (): ContainerSandboxSession => ({
+      runId: context.runId,
+      agentSessionId: context.agentSessionId,
+      memberId: 'main',
+      containerId,
+      backend: 'docker',
+      image: 'saturn-sandbox:latest',
+      hostWorkDir: root,
+      containerWorkDir: '/workspace',
+      readonly: false,
+      readonlyMounts: [],
+      network: 'none',
+    });
+    const backend = createContainerSandboxBackend({
+      runner: {
+        ...createDockerContainerRunner(),
+        async execInContainer(input) {
+          expect(input.containerId).toBe(replacedId);
+          return {
+            launched: true,
+            exitCode: null,
+            signal: null,
+            timedOut: true,
+            terminationConfirmed: false,
+          };
+        },
+      },
+      hostFallback: createHostExecutionBackend(() => root),
+      resolveSession: currentSession,
+      async recoverSession() {
+        confirmWorkspaceContainerStopped(containerId);
+        containerId = replacedId;
+        return currentSession();
+      },
+    });
+    const tools = createWorkspaceTools(root, false, { executionBackend: backend });
+    const invoke = async (name: string, input: Record<string, JsonValue>) => {
+      const tool = tools.find(({ definition }) => definition.name === name)!;
+      const resources = await tool.handler.resolveResources!(input, context.workingDirectory, context);
+      return tool.handler.invoke(input, { ...context, resources });
+    };
+
+    try {
+      await expect(invoke('shell', { command: 'echo hello' })).resolves.toMatchObject({
+        effect: 'unknown',
+        outcome: { error: { code: 'TIMEOUT' } },
+      });
+      expect(isWorkspaceContainerWriteQuarantined(replacedId)).toBe(true);
+      const write = { path: 'example.txt', content: 'clean' };
+      await expect(invoke('write_file', write)).resolves.toMatchObject({
+        outcome: { status: 'error', error: { code: 'WORKSPACE_WRITE_BUSY' } },
+      });
+      confirmWorkspaceContainerStopped(replacedId);
+      await expect(invoke('write_file', write)).resolves.toMatchObject({ outcome: { status: 'success' } });
+    } finally {
+      confirmWorkspaceContainerStopped(replacedId);
+    }
+  });
+
+  it.each([
+    { reason: { disconnected: true }, code: 'SANDBOX_DISCONNECTED' },
+    { reason: { timedOut: true }, code: 'TIMEOUT' },
+  ])('unfences $code once the same container confirms process exit', async ({ reason, code }) => {
+    const root = await makeTempDir('sandbox-disconnected-fence-');
+    const context = makeContext(root);
+    const session: ContainerSandboxSession = {
+      runId: context.runId,
+      agentSessionId: context.agentSessionId,
+      memberId: 'main',
+      containerId: 'fence-test-live',
+      backend: 'docker',
+      image: 'saturn-sandbox:latest',
+      hostWorkDir: root,
+      containerWorkDir: '/workspace',
+      readonly: false,
+      readonlyMounts: [],
+      network: 'none',
+    };
+    let daemonReachable = false;
+    let groupRunning = true;
+    const reachableProbes = vi.fn();
+    const confirmTermination = vi.fn(async () => {
+      if (!daemonReachable) throw new Error('Docker connection lost');
+      reachableProbes();
+      return !groupRunning;
+    });
+    const backend = createContainerSandboxBackend({
+      runner: {
+        ...createDockerContainerRunner(),
+        async execInContainer(input) {
+          expect(input.containerId).toBe(session.containerId);
+          return {
+            launched: true,
+            exitCode: null,
+            signal: null,
+            ...reason,
+            terminationConfirmed: false,
+            confirmTermination,
+          };
+        },
+      },
+      hostFallback: createHostExecutionBackend(() => root),
+      resolveSession: () => session,
+    });
+    const tools = createWorkspaceTools(root, false, { executionBackend: backend });
+    const invoke = async (name: string, input: Record<string, JsonValue>) => {
+      const tool = tools.find(({ definition }) => definition.name === name)!;
+      const resources = await tool.handler.resolveResources!(input, context.workingDirectory, context);
+      return tool.handler.invoke(input, { ...context, resources });
+    };
+    const write = { path: 'confirmation.txt', content: 'proof received' };
+    try {
+      await expect(invoke('shell', { command: 'echo hello' })).resolves.toMatchObject({
+        effect: 'unknown',
+        outcome: { error: { code }, data: { terminationConfirmed: false } },
+      });
+      await vi.waitFor(() => expect(confirmTermination).toHaveBeenCalled(), { timeout: 1800 });
+      expect(reachableProbes).not.toHaveBeenCalled();
+      expect(isWorkspaceContainerWriteQuarantined(session.containerId)).toBe(true);
+
+      daemonReachable = true;
+      await vi.waitFor(() => expect(reachableProbes).toHaveBeenCalled(), { timeout: 1800 });
+      await expect(invoke('write_file', write)).resolves.toMatchObject({
+        outcome: { error: { code: 'WORKSPACE_WRITE_BUSY' } },
+      });
+
+      groupRunning = false;
+      await vi.waitFor(() => expect(isWorkspaceContainerWriteQuarantined(session.containerId)).toBe(false), {
+        timeout: 1800,
+      });
+      await expect(invoke('write_file', write)).resolves.toMatchObject({ outcome: { status: 'success' } });
+    } finally {
+      confirmWorkspaceContainerStopped(session.containerId);
+    }
+  });
+
   it('throws SANDBOX_UNAVAILABLE instead of falling back to host when failClosed is enabled', async () => {
     const base = await makeTempDir('sandbox-fail-closed-');
     const backend = createContainerSandboxBackend({
@@ -834,8 +1037,8 @@ describe('ContainerSandboxBackend & security guards', () => {
     expect(() => backend.shellInvocation('id', target)).toThrow(
       /SANDBOX_UNAVAILABLE|refusing unsafe host fallback/i,
     );
-    expect(() => backend.wrapStartProcess!({ program: 'sh', args: ['-c', 'id'], cwd: base }, target)).toThrow(
-      /SANDBOX_UNAVAILABLE|refusing unsafe host fallback/i,
-    );
+    await expect(
+      backend.wrapStartProcess!({ program: 'sh', args: ['-c', 'id'], cwd: base }, target),
+    ).rejects.toThrow(/SANDBOX_UNAVAILABLE|refusing unsafe host fallback/i);
   });
 });

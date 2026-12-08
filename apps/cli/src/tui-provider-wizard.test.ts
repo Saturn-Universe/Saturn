@@ -35,6 +35,78 @@ function typeText(controller: ReturnType<typeof createProviderWizardSession>, te
 }
 
 describe('TUI provider wizard', () => {
+  it('offers an explicit blank-key skip for a custom loopback endpoint', async () => {
+    const model = { id: 'llama3' };
+    const discoverModels = vi
+      .fn()
+      .mockResolvedValue({ protocol: 'openai-chat', discovered: [model], candidates: [model] });
+    const saveLogin = vi.fn().mockResolvedValue(undefined);
+    const controller = createProviderWizardSession(
+      {
+        workdir: process.cwd(),
+        inspectPresets: async () => makePresetStatuses(),
+        suggestName: async () => ({ suggestion: 'ollama', used: new Set() }),
+        discoverModels,
+        saveLogin,
+      },
+      () => {},
+      () => {},
+    );
+    await flush();
+    typeText(controller, 'custom');
+    controller.handleKey('\r', key('return'));
+    controller.handleKey('\r', key('return'));
+    controller.handlePaste('http://127.0.0.1:11434/v1');
+    controller.handleKey('\r', key('return'));
+    await flush();
+    controller.handleKey('\r', key('return'));
+    expect(controller.view()).toMatchObject({ step: 'api-key', apiKeyLength: 0 });
+    expect(
+      renderProviderWizardOverlay(controller.view(), 80, 20, 0, createTerminalPainter(false)).join('\n'),
+    ).toContain('按 Enter 跳过');
+    controller.handleKey('\r', key('return'));
+    await flush();
+    expect(discoverModels).toHaveBeenCalledWith(
+      expect.objectContaining({ apiKey: '', baseUrl: 'http://127.0.0.1:11434/v1' }),
+    );
+    controller.handleKey('\r', key('return'));
+    await flush();
+    expect(saveLogin).toHaveBeenCalledWith(
+      expect.objectContaining({ providerId: 'ollama', apiKey: '', credentialRef: 'none' }),
+      expect.any(Object),
+    );
+  });
+
+  it('drops a borrowed credential when returning from model discovery to manual input', async () => {
+    const model = { id: 'demo' };
+    const discoverModels = vi
+      .fn()
+      .mockResolvedValue({ protocol: 'openai-chat', discovered: [model], candidates: [model] });
+    const saveLogin = vi.fn();
+    const controller = createProviderWizardSession(
+      {
+        workdir: process.cwd(),
+        inspectPresets: async () => makePresetStatuses(),
+        discoverModels,
+        saveLogin,
+      },
+      () => {},
+      () => {},
+    );
+    await flush();
+    typeText(controller, 'deepseek');
+    controller.handleKey('\r', key('return'));
+    controller.handleKey('\r', key('return'));
+    await flush();
+    expect(controller.view()).toMatchObject({ step: 'model-select', credentialRef: 'env:DEEPSEEK_API_KEY' });
+    controller.handleKey(undefined, key('escape'));
+    expect(controller.view()).toMatchObject({ step: 'api-key', apiKeyLength: 0 });
+    expect(controller.view().credentialRef).toBeUndefined();
+    controller.handleKey('\r', key('return'));
+    expect(controller.view().error).toContain('有效的 API Key');
+    expect(discoverModels).toHaveBeenCalledOnce();
+    expect(saveLogin).not.toHaveBeenCalled();
+  });
   it('includes Anthropic and Gemini and completes preset multi-select and a connection test', async () => {
     const presetIds = addPresets.map((p) => p.id);
     expect(presetIds).toContain('anthropic');

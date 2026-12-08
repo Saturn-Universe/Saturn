@@ -92,7 +92,6 @@ it.each([
   ['business error', 'MCP_TOOL_ERROR', 'quota reached', { limit: 'fixture' }],
   ['JSON-RPC error', 'MCP_CALL_UNCONFIRMED', 'JSON-RPC -32603', { action: 'inspect' }],
   ['503', 'MCP_CALL_UNCONFIRMED', 'HTTP 503', undefined],
-  ['read-only 503', 'MCP_CALL_UNCONFIRMED', 'HTTP 503', undefined],
   ['timeout', 'MCP_CALL_UNCONFIRMED', 'unconfirmed', undefined],
   ['disconnect', 'MCP_CALL_UNCONFIRMED', 'unconfirmed', undefined],
 ] as const)(
@@ -130,7 +129,7 @@ it.each([
         });
       else if (kind === 'JSON-RPC error')
         respond({ error: { code: -32603, message: 'Internal error', data } });
-      else if (kind === '503' || kind === 'read-only 503') res.writeHead(503).end();
+      else if (kind === '503') res.writeHead(503).end();
       else if (kind === 'disconnect') res.destroy();
     });
     const { port } = await listenLoopbackFixture(server);
@@ -141,7 +140,6 @@ it.each([
           transport: 'http',
           url: `http://127.0.0.1:${port}/mcp`,
           timeoutMs: 500,
-          ...(kind === 'read-only 503' ? { readOnlyTools: ['write'] } : {}),
         },
         process.cwd(),
       );
@@ -159,7 +157,7 @@ it.each([
           const settled = await f.store.toolReader.read(callId);
           expect(settled).toMatchObject({
             status: 'settled',
-            definition: { effects: kind === 'read-only 503' ? 'read' : 'non_idempotent_write' },
+            definition: { effects: 'non_idempotent_write' },
             attempts: [{ number: 1 }],
             unknownEvidence: { observation: { effect: 'unknown' } },
             result: {
@@ -477,6 +475,68 @@ it('automatically reconciles a live read unknown and retries with the same execu
   }
 });
 
+it.each([429, 503, 'disconnect'] as const)(
+  'retries readOnlyHint MCP calls after %s with no unknown side effect',
+  async (failure) => {
+    let requests = 0;
+    const server = createServer(async (req, res) => {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      const { id, method } = JSON.parse(body);
+      const respond = (result: object) =>
+        res
+          .writeHead(200, { 'content-type': 'application/json' })
+          .end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+      if (method === 'server/discover') {
+        respond({ supportedVersions: ['2026-07-28'], capabilities: { tools: {} } });
+      } else if (method === 'tools/list') {
+        respond({
+          tools: [{ name: 'inspect', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } }],
+        });
+      } else if (++requests === 1) {
+        if (failure === 'disconnect') res.destroy();
+        else res.writeHead(failure).end();
+      } else {
+        respond({ content: [{ type: 'text', text: 'full read result' }] });
+      }
+    });
+    const { port } = await listenLoopbackFixture(server);
+    try {
+      const mcp = await openMcpServer(
+        'probe',
+        { transport: 'http', url: `http://127.0.0.1:${port}` },
+        process.cwd(),
+      );
+      try {
+        const f = await toolHarness({
+          bindings: mcp.bindings,
+          calls: [{ name: 'mcp_probe_inspect', args: '{}' }],
+          config: { ...config, retry: resolveRetryPolicy() },
+          logger: quiet,
+        });
+        try {
+          expect(await f.executor.executeBatch(f.input)).toMatchObject({ status: 'settled' });
+          expect(requests).toBe(2);
+          expect(await f.store.toolReader.read(f.toolCalls[0]!.id)).toMatchObject({
+            definition: { effects: 'read' },
+            attempts: [{ number: 1 }, { number: 2 }],
+            result: { effect: 'none', outcome: { status: 'success' } },
+          });
+          const events = await f.store.readForRuns([f.task.runId], []);
+          expect(events.some(({ type }) => type === 'tool.call.outcome_unknown')).toBe(false);
+        } finally {
+          await f.close();
+        }
+      } finally {
+        await mcp.close();
+      }
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  },
+);
+
 it.each([1, 3])('settles repeated unknown reads with the frozen tool attempt limit %s', async (limit) => {
   let invocations = 0;
   const f = await toolHarness({
@@ -540,46 +600,92 @@ it('settles a cancelled read without leaving an unknown outcome blocker', async 
   }
 });
 
-it('uses an adapter to reconcile a live unknown without repeating its applied effect', async () => {
-  let effects = 0,
-    reconciliations = 0;
+it.each(['manual_review', 'agent_first'] as const)(
+  'uses an adapter under %s to reconcile a live unknown without repeating its applied effect',
+  async (toolOutcomePolicy) => {
+    let effects = 0,
+      reconciliations = 0;
+    const f = await toolHarness({
+      config: { ...config, retry: { ...config.retry, toolOutcomePolicy } },
+      bindings: [
+        {
+          definition: { ...definition, supportsReconcile: true },
+          handler: {
+            async invoke() {
+              effects++;
+              throw new Error('response lost after write');
+            },
+            async reconcile(key) {
+              reconciliations++;
+              return {
+                kind: 'completed',
+                evidenceRef: 'audit-ledger',
+                result: {
+                  toolCallId: key.split(':').at(-1)! as ToolResult['toolCallId'],
+                  effect: 'applied',
+                  outcome: success,
+                },
+              };
+            },
+          },
+        },
+      ],
+      calls: [{ name: 'audit', args: '{}' }],
+      logger: quiet,
+    });
+    try {
+      expect(await f.executor.executeBatch(f.input)).toMatchObject({ status: 'settled' });
+      expect(effects).toBe(1);
+      expect(reconciliations).toBe(1);
+      expect((await f.store.toolReader.read(f.toolCalls[0]!.id)).attempts).toHaveLength(1);
+      await f.reopen();
+      await f.executor.recover(f.input);
+      expect(effects).toBe(1);
+      expect(reconciliations).toBe(1);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it('keeps a serial tool lock after timeout until the original write actually exits', async () => {
+  let releaseOriginal!: () => void;
+  const original = new Promise<void>((resolve) => {
+    releaseOriginal = resolve;
+  });
+  const invoked: string[] = [];
   const f = await toolHarness({
+    config: { ...config, retry: resolveRetryPolicy() },
     bindings: [
       {
-        definition: { ...definition, supportsReconcile: true },
+        definition: { ...definition, concurrency: 'serial_per_run', timeoutMs: 30 },
         handler: {
-          async invoke() {
-            effects++;
-            throw new Error('response lost after write');
-          },
-          async reconcile(key) {
-            reconciliations++;
-            return {
-              kind: 'completed',
-              evidenceRef: 'audit-ledger',
-              result: {
-                toolCallId: key.split(':').at(-1)! as ToolResult['toolCallId'],
-                effect: 'applied',
-                outcome: success,
-              },
-            };
+          async invoke(args) {
+            const { label } = args as { label: string };
+            invoked.push(label);
+            if (label === 'first') await original;
+            return { effect: 'applied', outcome: success };
           },
         },
       },
     ],
-    calls: [{ name: 'audit', args: '{}' }],
+    calls: [
+      { name: 'audit', args: '{"label":"first"}' },
+      { name: 'audit', args: '{"label":"second"}' },
+    ],
     logger: quiet,
   });
+  const batch = f.executor.executeBatch(f.input);
   try {
-    expect(await f.executor.executeBatch(f.input)).toMatchObject({ status: 'settled' });
-    expect(effects).toBe(1);
-    expect(reconciliations).toBe(1);
-    expect((await f.store.toolReader.read(f.toolCalls[0]!.id)).attempts).toHaveLength(1);
-    await f.reopen();
-    await f.executor.recover(f.input);
-    expect(effects).toBe(1);
-    expect(reconciliations).toBe(1);
+    await expect.poll(async () => (await f.store.toolReader.read(f.toolCalls[0]!.id)).status).toBe('settled');
+    expect(invoked).toEqual(['first']);
+    expect((await f.store.toolReader.read(f.toolCalls[1]!.id)).attempts).toHaveLength(0);
+    releaseOriginal();
+    expect(await batch).toMatchObject({ status: 'settled' });
+    expect(invoked).toEqual(['first', 'second']);
   } finally {
+    releaseOriginal();
+    await batch.catch(() => {});
     await f.close();
   }
 });
@@ -779,7 +885,7 @@ for (const cancelled of [false, true])
         approval: { status: 'denied' },
         result: {
           effect: 'none',
-          outcome: { status: 'denied', error: { code: 'APPROVAL_EXPIRED' } },
+          outcome: { status: 'error', error: { code: 'APPROVAL_EXPIRED' } },
         },
       });
       const events = await f.store.readForRuns([f.task.runId], []);
@@ -796,6 +902,53 @@ for (const cancelled of [false, true])
       await f.close();
     }
   });
+
+it('expires an ordinary approval once after restart and rejects late approval', async () => {
+  const f = await toolHarness({
+    config: { ...config, limits: { ...config.limits, wallTimeMs: 0 } },
+    policy: {
+      async evaluate() {
+        return { decision: 'ask', reason: 'approve' };
+      },
+    },
+  });
+  try {
+    expect(await f.executor.executeBatch(f.input)).toMatchObject({ status: 'paused', reason: 'approval' });
+    const callId = f.toolCalls[0]!.id;
+    const request = (await f.store.toolReader.read(callId)).approval!.request;
+    await f.reopen();
+    expect(await f.executor.expireOperatorRequest(request.approvalId)).toBe(false);
+    f.advance(Date.parse(request.expiresAt) - Date.parse(f.clock.now()));
+    const outcomes = await Promise.all([
+      f.executor.expireOperatorRequest(request.approvalId),
+      f.executor.expireOperatorRequest(request.approvalId),
+    ]);
+    expect(outcomes.sort()).toEqual([false, true]);
+    await expect(
+      f.executor.resolveApproval(
+        {
+          approvalId: request.approvalId,
+          toolCallId: callId,
+          approved: true,
+          decidedAt: f.clock.now(),
+          decidedBy: 'late responder',
+          reason: 'continue',
+        },
+        randomUUID() as CommandId,
+      ),
+    ).rejects.toMatchObject({ code: 'APPROVAL_EXPIRED' });
+    expect(await f.store.toolReader.read(callId)).toMatchObject({
+      status: 'settled',
+      attempts: [],
+      result: { effect: 'none', outcome: { status: 'error', error: { code: 'APPROVAL_EXPIRED' } } },
+    });
+    await f.resume();
+    expect(await f.executor.executeBatch(f.input)).toMatchObject({ status: 'settled' });
+    expect((await f.store.stateReader.turn(f.task.turnId)).status).toBe('running');
+  } finally {
+    await f.close();
+  }
+});
 
 it('interrupts instead of requesting a new approval when Run limits or deadline are already exhausted', async () => {
   const f = await toolHarness({
@@ -952,7 +1105,7 @@ describe('Tool execution and approvals', () => {
       }
     });
 
-  it('expires a durable approval as a denied result and refuses late approval', async () => {
+  it('expires a durable approval as a tool error and refuses late approval', async () => {
     const f = await toolHarness({
       policy: {
         async evaluate() {
@@ -978,7 +1131,10 @@ describe('Tool execution and approvals', () => {
         ),
       ).rejects.toMatchObject({ code: 'APPROVAL_EXPIRED' });
       await f.executor.recover(f.input);
-      expect((await f.store.toolReader.read(call.call.id)).result?.outcome.status).toBe('denied');
+      expect((await f.store.toolReader.read(call.call.id)).result?.outcome).toMatchObject({
+        status: 'error',
+        error: { code: 'APPROVAL_EXPIRED' },
+      });
     } finally {
       await f.close();
     }

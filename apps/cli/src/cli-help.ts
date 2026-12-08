@@ -1,4 +1,4 @@
-import { CliError } from './cli-diagnostics.js';
+import { CliError, UsageError } from './cli-diagnostics.js';
 import { compactionOptionUsage } from './compaction-command.js';
 import { reconciliationUsage } from './reconcile-command.js';
 
@@ -55,8 +55,8 @@ const topics: Readonly<Record<string, HelpTopic>> = {
     summary: '配置 AI 服务和默认模型',
     actions: {
       add: [
-        '[<provider>] [--name NAME] [--base-url URL] [--protocol openai-responses|openai-chat|anthropic|gemini] [--models ID[,ID...]] [--default ID | --model ID] [--api-key-stdin | --credential-ref env:NAME] [--no-probe] [--json]',
-        '连接服务商并选择默认模型。交互模式下可直接运行。',
+        '[<provider>] [--name NAME] [--base-url URL] [--protocol openai-responses|openai-chat|anthropic|gemini] [--models ID[,ID...]] [--default ID | --model ID] [--api-key-stdin | --credential-ref env:NAME | --no-auth] [--no-probe] [--json]',
+        '连接服务商并选择默认模型。交互模式下可直接运行。--no-auth 适用于本机回环端点。',
         'saturn provider add',
       ],
       list: ['[--json]', '列出已配置的服务和模型。'],
@@ -124,7 +124,10 @@ const topics: Readonly<Record<string, HelpTopic>> = {
     summary: '查看和清理隔离环境',
     actions: {
       list: ['[--session <id>] [--json]', '查看隔离环境与磁盘占用。'],
-      clean: ['[--all | --older-than <hours>] [--session <id>] [--json]', '清理隔离环境。'],
+      clean: [
+        '[--all | --older-than <hours>] [--dry-run] [--yes] [--session <id>] [--json]',
+        '清理隔离环境。用 --dry-run 预览；非交互强制清理运行中的容器需 --yes。',
+      ],
     },
   },
   doctor: { summary: '检查运行环境、用户配置和已安装的 Mode 包', options: '[--json]' },
@@ -156,6 +159,13 @@ export const help = [
   '  saturn --remote ALIAS   按成员角色打开远程工作台',
   '  saturn --version, -v   显示版本',
   '',
+  '  -C, --workspace DIR    指定工作区',
+  '  --mode MODE            选择工作台模式',
+  '  --profile PROFILE      选择主模型配置',
+  '  --task-profile NAME    选择任务配置',
+  '  --skill SKILL           启用 Skill，可重复传入',
+  '  --config FILE           使用指定的 TOML 配置',
+  '',
   ...Object.entries(topics).map(([name, { summary }]) => '  saturn ' + name.padEnd(16) + summary),
   '',
   '运行 saturn help mcp 或 saturn mcp --help 查看命令用法。',
@@ -164,6 +174,37 @@ export const help = [
 
 export function hasHelpTopic(topic: string | undefined): topic is string {
   return topic !== undefined && Object.hasOwn(topics, topic);
+}
+
+export function closestCommand(input: string, choices: readonly string[]): string | undefined {
+  if (input.length === 0 || input.length > 64 || !/^[a-z_-]+$/i.test(input)) return undefined;
+  const source = input.toLowerCase();
+  let best: string | undefined;
+  let distance = 3;
+  for (const choice of choices) {
+    let row = Array.from({ length: choice.length + 1 }, (_, index) => index);
+    for (let i = 1; i <= source.length; i++) {
+      const next = [i];
+      for (let j = 1; j <= choice.length; j++) {
+        next.push(
+          Math.min(row[j]! + 1, next[j - 1]! + 1, row[j - 1]! + Number(source[i - 1] !== choice[j - 1])),
+        );
+      }
+      row = next;
+    }
+    if (row[choice.length]! < distance) {
+      distance = row[choice.length]!;
+      best = choice;
+    }
+  }
+  return best;
+}
+
+export function unknownCommand(input: string, choices: readonly string[], prefix = 'saturn'): UsageError {
+  const suggestion = closestCommand(input, choices);
+  return new UsageError(
+    `未知命令。${suggestion ? `你是想运行 ${prefix} ${suggestion} 吗？` : ''}运行 ${prefix} --help 查看用法。`,
+  );
 }
 
 export function helpTarget(args: readonly string[]): string[] {
@@ -175,7 +216,7 @@ export function helpTarget(args: readonly string[]): string[] {
 
 export function topicHelp(topic?: string, action?: string): string {
   if (topic === undefined) return help;
-  if (!hasHelpTopic(topic)) throw new CliError('USAGE');
+  if (!hasHelpTopic(topic)) throw unknownCommand(topic, Object.keys(topics));
   const entry = topics[topic]!;
   const { summary } = entry;
   const command = `saturn ${topic}`;
@@ -185,7 +226,7 @@ export function topicHelp(topic?: string, action?: string): string {
   }
   const { actions } = entry;
   if (action !== undefined) {
-    if (!Object.hasOwn(actions, action)) throw new CliError('USAGE');
+    if (!Object.hasOwn(actions, action)) throw unknownCommand(action, Object.keys(actions), command);
     const [options, description, example] = actions[action]!;
     return [
       description,
@@ -210,9 +251,8 @@ export const advancedHelp = [
   '添加服务：saturn provider add 服务名 --base-url URL --models 模型 --api-key-stdin',
   '也可用 --credential-ref env:变量名 引用已有密钥。--no-probe 跳过模型列表读取。',
   '工作区选项：-C 目录。查询结果可使用 --json。',
-  '归档发行包：saturn backup --help / saturn restore --help。',
   '运行观察：progress、attach、wait。单次命令可指定 --start-host。',
-  '无人值守：saturn exec --text "任务"。默认不限观察时间。工作区空闲后可用 saturn shutdown 关闭 Host。',
+  '无人值守：saturn exec --text "任务" --permission-mode strict。默认不限观察时间。工作区空闲后可用 saturn shutdown 关闭 Host。',
   '幂等重试：--command-id ID。进度分页：--after CURSOR。',
   '退出码：0 成功，1 请求被拒绝，2 参数错误，3 连接失败，4 任务失败，5 已取消，6 已暂停（exec），124 超时（exec），130 已中断，143 已终止（exec）。',
   reconciliationUsage('reconcile RUN'),

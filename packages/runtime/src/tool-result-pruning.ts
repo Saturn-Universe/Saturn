@@ -1,4 +1,9 @@
-import { pruneToolOutcome, RuntimeError, selectPrunableToolCallIds } from '@saturn-universe/core';
+import {
+  pruneEmergencyToolOutcome,
+  pruneToolOutcome,
+  RuntimeError,
+  selectPrunableToolCallIds,
+} from '@saturn-universe/core';
 import type {
   AgentExecutionScope,
   AutoCompactionOptions,
@@ -15,6 +20,7 @@ export async function persistToolResultPruning(
     route: AgentExecutionScope;
     contextWindow: number;
     images?: boolean;
+    emergency?: boolean;
     options?: Pick<AutoCompactionOptions, 'minRecentSteps' | 'tailWindowRatio'>;
     presentToolResult?: (result: ToolResult) => ToolOutcome | Promise<ToolOutcome>;
     signal: AbortSignal;
@@ -25,16 +31,17 @@ export async function persistToolResultPruning(
   const surface = await reader.read(input.route.agentSessionId);
   if (surface.pendingRequestIds.length || surface.groups.some(({ complete }) => !complete)) return unchanged;
   const active = surface.items.filter(({ active }) => active);
-  const textCandidates = selectPrunableToolCallIds(active, {
-    contextWindow: input.contextWindow,
-    ...input.options,
-  });
+  const textCandidates = input.emergency
+    ? new Set(surface.groups.flatMap(({ settledCallIds }) => settledCallIds))
+    : selectPrunableToolCallIds(active, { contextWindow: input.contextWindow, ...input.options });
   const imageCandidates = input.images
     ? selectPrunableToolCallIds(active, { ...input.options, tailWindowRatio: 0 })
     : new Set<ToolCallId>();
   const priorText = new Set(surface.prunedToolCallIds);
+  const priorEmergency = new Set(surface.prunedEmergencyToolCallIds);
   const priorImages = new Set(surface.prunedToolImageCallIds);
   const toolCallIds: ToolCallId[] = [];
+  const emergencyToolCallIds: ToolCallId[] = [];
   const imageCallIds: ToolCallId[] = [];
   for (const { message } of active) {
     if (input.signal.aborted) return unchanged;
@@ -48,16 +55,24 @@ export async function persistToolResultPruning(
       outcome.content.some((part) => part.type === 'image' && part.artifact.byteLength > 0)
     )
       imageCallIds.push(toolCallId);
-    if (
-      !textCandidates.has(toolCallId) ||
-      priorText.has(toolCallId) ||
-      !pruneToolOutcome(outcome).prunedChars
-    )
+    if (!textCandidates.has(toolCallId) || priorEmergency.has(toolCallId)) continue;
+    if (input.emergency) {
+      const replacingOrdinaryPrune = priorText.has(toolCallId);
+      if (!pruneEmergencyToolOutcome(outcome, toolCallId, replacingOrdinaryPrune).omittedBytes) continue;
+      const presented = input.presentToolResult ? await input.presentToolResult(result) : outcome;
+      if (
+        presented === outcome ||
+        pruneEmergencyToolOutcome(presented, toolCallId, replacingOrdinaryPrune).omittedBytes
+      )
+        emergencyToolCallIds.push(toolCallId);
       continue;
+    }
+    if (priorText.has(toolCallId) || !pruneToolOutcome(outcome).prunedChars) continue;
     const presented = input.presentToolResult ? await input.presentToolResult(result) : outcome;
     if (presented === outcome || pruneToolOutcome(presented).prunedChars) toolCallIds.push(toolCallId);
   }
-  if (input.signal.aborted || (!toolCallIds.length && !imageCallIds.length)) return unchanged;
+  if (input.signal.aborted || (!toolCallIds.length && !imageCallIds.length && !emergencyToolCallIds.length))
+    return unchanged;
   const expectedSurfaceSeq = surface.lastStreamSeq;
   try {
     await journal.append(`tool-prune:${input.route.agentSessionId}:${expectedSurfaceSeq}`, [
@@ -65,6 +80,7 @@ export async function persistToolResultPruning(
         expectedSurfaceSeq,
         toolCallIds,
         imageCallIds,
+        ...(emergencyToolCallIds.length ? { emergencyToolCallIds } : {}),
       }),
     ]);
   } catch (error) {
@@ -75,5 +91,8 @@ export async function persistToolResultPruning(
       return unchanged;
     throw error;
   }
-  return { changed: true, prunedCalls: new Set([...toolCallIds, ...imageCallIds]).size };
+  return {
+    changed: true,
+    prunedCalls: new Set([...toolCallIds, ...emergencyToolCallIds, ...imageCallIds]).size,
+  };
 }

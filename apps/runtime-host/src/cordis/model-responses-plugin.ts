@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { canonicalJson, RuntimeError } from '@saturn-universe/core';
+import { canonicalJson, NO_PROVIDER_CREDENTIAL, RuntimeError } from '@saturn-universe/core';
 import type { Hash, HostCommand, ModelRef, ProviderProfile, RunConfig } from '@saturn-universe/core';
 import { createModelGateway, GatewayError, ProviderRegistry } from '@saturn-universe/model';
 import type { CredentialVault } from '@saturn-universe/model';
@@ -61,6 +61,7 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
       : undefined;
 
   function requireCredential(ref: string): string {
+    if (ref === NO_PROVIDER_CREDENTIAL) return '';
     const value = credential(ref);
     if (!value?.trim()) throw new RuntimeError('CREDENTIAL_UNAVAILABLE', 'Credential reference unavailable');
     return value;
@@ -275,7 +276,9 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
                   ...defaultModelDisplay(model, p.defaultReasoningEffort),
                   capabilityDigest: binding.capabilityDigest,
                   ...profilePricing(p),
-                  ready: Boolean(credential(p.credentialRef)?.trim()),
+                  ready:
+                    p.credentialRef === NO_PROVIDER_CREDENTIAL ||
+                    Boolean(credential(p.credentialRef)?.trim()),
                 };
               }),
             }

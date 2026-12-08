@@ -207,6 +207,7 @@ export interface SandboxConfig extends SandboxLaunchConfig {
   readonly tmpfsSizeMb?: number;
   readonly resources?: SandboxResourceLimits;
   readonly retention?: SandboxRetentionPolicy;
+  readonly snapshotExclude?: readonly string[];
   readonly fallbackPolicy?: SandboxFallbackPolicy;
   readonly allowTargetServices?: boolean;
   readonly workerAllowTargetServices?: boolean;
@@ -286,6 +287,7 @@ export interface RunConfig {
   readonly teamAsyncWorkers?: boolean;
   readonly coordinatorPollIntervalMs?: number;
   readonly workerSoftCheckpointMs?: number;
+  readonly workerSoftCheckpointOnce?: true;
   readonly teamMaxActiveDepth1?: number;
   readonly teamDefaultConcurrency?: number;
   readonly teamMaxConcurrency?: number;
@@ -586,12 +588,14 @@ export type RuntimeTimingLimits = Pick<
 export const turnStatuses = ['queued', 'running', 'paused', 'completed', 'failed', 'interrupted'] as const;
 export type TurnStatus = (typeof turnStatuses)[number];
 export interface Turn {
+  readonly completionContinuation?: true;
   readonly id: TurnId;
   readonly runId: RunId;
   readonly agentSessionId: AgentSessionId;
   readonly inputMessageId: MessageId;
   readonly ordinal: number;
   readonly status: TurnStatus;
+  readonly startedAt?: ISODateTime;
   readonly deadlineAt?: ISODateTime;
   readonly pausedAt?: ISODateTime;
   readonly transportResumeRequestId?: RequestId;
@@ -920,10 +924,19 @@ export interface EventDataMap {
   'run.plugin.availability': { readonly block: PluginVersionBlock | null };
   'run.completion_guard': { readonly reason: string | null };
   'run.cancel_requested': { readonly reason: string };
-  'run.completed': { readonly resultMessageId: MessageId; readonly usage: Usage };
+  'run.completed': {
+    readonly resultMessageId: MessageId;
+    readonly usage: Usage;
+    readonly completionWarning?: CompletionWarning;
+  };
   'run.failed': { readonly error: RuntimeFailure; readonly usage: Usage };
   'run.cancelled': { readonly reason: string; readonly unresolvedCallIds: readonly ToolCallId[] };
-  'turn.queued': { readonly turnId: TurnId; readonly ordinal: number; readonly inputMessageId: MessageId };
+  'turn.queued': {
+    readonly turnId: TurnId;
+    readonly ordinal: number;
+    readonly inputMessageId: MessageId;
+    readonly completionContinuation?: true;
+  };
   'turn.started': { readonly turnId: TurnId; readonly startedAt: ISODateTime };
   'turn.paused': {
     readonly turnId: TurnId;
@@ -968,6 +981,7 @@ export interface EventDataMap {
     readonly stepId: StepId;
     readonly requestId: RequestId;
     readonly error: ModelError;
+    readonly unknownUsagePolicy?: 'none' | 'once_per_group';
     readonly chargedUsage?: Usage;
     readonly reasoningSummary?: string;
     readonly retryAt?: ISODateTime;
@@ -1131,6 +1145,7 @@ export interface SessionSurface {
   readonly continuations: readonly ResponsesContinuationBlock[];
   readonly pendingRequestIds: readonly RequestId[];
   readonly prunedToolCallIds?: readonly ToolCallId[];
+  readonly prunedEmergencyToolCallIds?: readonly ToolCallId[];
   readonly prunedToolImageCallIds?: readonly ToolCallId[];
 }
 export type SurfaceQuerySnapshot = Pick<
@@ -1163,6 +1178,7 @@ export interface SurfaceCompaction {
   readonly boundary?: 'turn' | 'step_prefix';
 }
 export interface SurfaceToolResultPruning {
+  readonly emergencyToolCallIds?: readonly ToolCallId[];
   readonly expectedSurfaceSeq: number;
   readonly toolCallIds: readonly ToolCallId[];
   readonly imageCallIds: readonly ToolCallId[];
@@ -1262,6 +1278,7 @@ export interface PersistedResponsesHistoryPlan {
   readonly appendedBackground?: readonly BackgroundHistoryMessage[];
   readonly prunedToolResults?: boolean;
   readonly prunedToolCallIds?: readonly ToolCallId[];
+  readonly prunedEmergencyToolCallIds?: readonly ToolCallId[];
   readonly prunedToolImageCallIds?: readonly ToolCallId[];
   readonly projectedToolHistory?: true;
   readonly toolImageOutputs?: true;
@@ -1558,6 +1575,8 @@ export type ModelErrorCode =
   | 'continuation_mismatch'
   | 'unsupported_item'
   | 'native_capture_incomplete'
+  | 'native_capture_limit'
+  | 'MODEL_STREAM_INCOMPLETE'
   | 'profile_mismatch';
 export interface ModelError {
   readonly code: ModelErrorCode;
@@ -2152,6 +2171,8 @@ export interface RunState extends ModelTokenUsage {
   readonly pauseReason?: PauseReason;
   readonly pluginBlock?: PluginVersionBlock;
   readonly completionGuardReason?: string;
+  readonly completionWarning?: CompletionWarning;
+  readonly continuationTurnsUsed?: number;
   readonly lastRunSeq: number;
   readonly throughPosition: EventPosition;
   readonly activeTurnIds: readonly TurnId[];
@@ -2210,8 +2231,19 @@ export type RunCompletionGuardDecision =
   | { readonly kind: 'allow' }
   | { readonly kind: 'wait'; readonly reason: string }
   | { readonly kind: 'continue'; readonly reason: string; readonly input: string };
+export interface CompletionWarning {
+  readonly code: 'judge_unavailable' | 'judge_incomplete';
+  readonly message: string;
+}
+
 export type RunCompletionDecision =
-  | { readonly kind: 'complete' | 'pause' | 'fail' | 'cancel'; readonly reason?: string }
+  | { readonly kind: 'complete'; readonly reason?: string; readonly warning?: CompletionWarning }
+  | {
+      readonly kind: 'fail';
+      readonly reason?: string;
+      readonly code?: 'COMPLETION_UNVERIFIED' | 'COMPLETION_BLOCKED';
+    }
+  | { readonly kind: 'pause' | 'cancel'; readonly reason?: string }
   | { readonly kind: 'continue'; readonly reason: string; readonly input: string }
   | {
       readonly kind: 'branch';
@@ -2226,11 +2258,13 @@ export interface RunCompletionContext {
   readonly agentSessionId: AgentSessionId;
   readonly turnId: TurnId;
   readonly continuationTurnsUsed: number;
+  readonly completionContinuation?: boolean;
   readonly maxContinuationTurns: number;
   readonly searchesUsed?: number;
   readonly config: RunConfig;
   readonly surface?: SessionSurface;
   readonly plan?: TeamPlanState;
+  readonly teamReport?: string;
 }
 export interface RunCompletionPolicy {
   decide(
@@ -2507,6 +2541,7 @@ type RunEventPage = Pick<RunStopDetails, 'pluginBlock'> & {
   readonly runId: string;
   readonly status: string;
   readonly completionGuardReason?: string | undefined;
+  readonly completionWarning?: CompletionWarning | undefined;
   readonly events: readonly { readonly type: string; readonly position: EventPosition }[];
 };
 

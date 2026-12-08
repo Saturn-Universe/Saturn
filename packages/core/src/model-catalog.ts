@@ -160,12 +160,22 @@ export function providerCredentialKey(id: string): string {
   return `SATURN_PROVIDER_${id.toUpperCase().replaceAll('-', '_')}_API_KEY`;
 }
 
+export const NO_PROVIDER_CREDENTIAL = 'none';
+
+export function isLoopbackProviderEndpoint(baseURL: string): boolean {
+  const normalized = normalizeProviderBaseUrl(baseURL);
+  if (!normalized) return false;
+  const { hostname } = new URL(normalized);
+  return hostname === 'localhost' || hostname === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(hostname);
+}
+
 export interface ProviderPreset {
   readonly id: string;
   readonly label: string;
   readonly defaultBaseUrl?: string;
   readonly defaultProtocol: ProviderProtocol;
   readonly defaultEnvKey: string;
+  readonly standardEnvKey?: string;
   readonly openCodeModelsUrl?: string;
 }
 
@@ -182,30 +192,35 @@ export const providerPresets: readonly ProviderPreset[] = (
       label: 'OpenAI',
       defaultBaseUrl: 'https://api.openai.com/v1',
       defaultProtocol: 'openai-responses',
+      standardEnvKey: 'OPENAI_API_KEY',
     },
     {
       id: 'anthropic',
       label: 'Anthropic',
       defaultBaseUrl: 'https://api.anthropic.com/v1',
       defaultProtocol: 'anthropic',
+      standardEnvKey: 'ANTHROPIC_API_KEY',
     },
     {
       id: 'google',
       label: 'Google Gemini',
       defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
       defaultProtocol: 'gemini',
+      standardEnvKey: 'GEMINI_API_KEY',
     },
     {
       id: 'deepseek',
       label: 'DeepSeek',
       defaultBaseUrl: 'https://api.deepseek.com/v1',
       defaultProtocol: 'openai-chat',
+      standardEnvKey: 'DEEPSEEK_API_KEY',
     },
     {
       id: 'openrouter',
       label: 'OpenRouter',
       defaultBaseUrl: 'https://openrouter.ai/api/v1',
       defaultProtocol: 'openai-responses',
+      standardEnvKey: 'OPENROUTER_API_KEY',
     },
     {
       id: 'opencode-go',
@@ -229,6 +244,16 @@ export const providerPresets: readonly ProviderPreset[] = (
   ...preset,
   defaultEnvKey: 'defaultEnvKey' in preset ? preset.defaultEnvKey : providerCredentialKey(preset.id),
 }));
+
+export function providerPresetCredentialKeys(preset: ProviderPreset): readonly string[] {
+  return [
+    ...new Set([
+      providerCredentialKey(preset.id),
+      preset.defaultEnvKey,
+      ...(preset.standardEnvKey ? [preset.standardEnvKey] : []),
+    ]),
+  ];
+}
 
 export function normalizeProviderBaseUrl(value: string): string | undefined {
   try {

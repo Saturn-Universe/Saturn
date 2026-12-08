@@ -204,8 +204,8 @@ it('delivers in commit order across devices and a Host crash, with exact targets
     tui.stderr.on('data', (part) => (transcript += part));
     tui.stdin.end('/agent editor\nVerify capitalization\n/exit\n');
     expect((await once(tui, 'close'))[0], transcript).toBe(0);
-    expect(transcript).toContain(agentSessionId);
-    expect(transcript).toMatch(/已接收|已送达/);
+    expect(transcript).not.toContain(agentSessionId);
+    expect(transcript).toMatch(/(?:已接收|已送达) · editor/);
     block = false;
     release();
     await expect

@@ -60,7 +60,7 @@ export function isWorkerLocalFailure(
       !runDeadlineAt ||
       (workerDeadlineAt !== undefined && Date.parse(workerDeadlineAt) < Date.parse(runDeadlineAt))
     );
-  return result.reason === 'limit' && (!result.budget || isLocalBudget(result.budget));
+  return result.reason === 'limit' && result.budget !== undefined && isLocalBudget(result.budget);
 }
 
 export function teamReportContext(reports: readonly TeamInboxMessage[]): string {

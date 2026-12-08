@@ -7,6 +7,7 @@ import { parse } from 'smol-toml';
 import { saturnHomeDir, userConfigPath } from '@saturn-universe/protocol';
 import { atomicWriteText } from './config-file.js';
 import { withUserConfigLock } from './config-lock.js';
+import { buildHostSpawnEnv } from './host-launcher.js';
 import { SATURN_CLI_VERSION } from './version.js';
 
 const intervalMs = 86_400_000;
@@ -150,7 +151,7 @@ export function scheduleUpdateCheck(env: NodeJS.ProcessEnv = process.env): void 
       'import(process.argv[1]).then((m) => m.refreshUpdateCache()).catch(() => {})',
       import.meta.url,
     ],
-    { detached: true, windowsHide: true, stdio: 'ignore', env },
+    { detached: true, windowsHide: true, stdio: 'ignore', env: buildHostSpawnEnv(env) },
   );
   child.on('error', () => {
     /* Background checks never affect the CLI. */

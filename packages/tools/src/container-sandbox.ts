@@ -75,7 +75,9 @@ export interface ContainerExecStreamResult {
   readonly signal: string | null;
   readonly timedOut?: boolean;
   readonly cancelled?: boolean;
+  readonly disconnected?: boolean;
   readonly terminationConfirmed?: boolean;
+  confirmTermination?(): Promise<boolean>;
   readonly startError?: string;
 }
 
@@ -209,7 +211,10 @@ export interface ContainerSandboxBackendOptions {
   ) =>
     | Pick<ContainerSandboxSession, 'hostWorkDir' | 'containerWorkDir' | 'readonly' | 'readonlyMounts'>
     | undefined;
-  readonly recoverSession?: (target?: ExecutionTarget) => Promise<ContainerSandboxSession | undefined>;
+  readonly recoverSession?: (
+    target?: ExecutionTarget,
+    signal?: AbortSignal,
+  ) => Promise<ContainerSandboxSession | undefined>;
   readonly onAfterCommand?: (session: ContainerSandboxSession) => Promise<string | void>;
 }
 
@@ -263,12 +268,53 @@ export const CONTAINER_PROCESS_LAUNCH_SCRIPT = [
   'exec "$@"',
 ].join('\n');
 
+const containerGroupAlive = [
+  'pgrp_alive() {',
+  '  [ -n "$pgid" ] && [ "$pgid" -gt 1 ] 2>/dev/null || return 1',
+  '  if [ -r /proc/self/stat ]; then',
+  '    for stat in /proc/[0-9]*/stat; do',
+  '      [ "$stat" != "/proc/$$/stat" ] && [ -r "$stat" ] || continue',
+  '      IFS= read -r line 2>/dev/null < "$stat" || continue',
+  '      fields=${line##*) }',
+  '      set -- $fields',
+  '      [ "$1" != Z ] && [ "$1" != X ] && [ "$3" = "$pgid" ] && return 0',
+  '    done',
+  '    return 1',
+  '  fi',
+  '  if [ "$pgid" != "$$" ] && kill -0 "-$pgid" 2>/dev/null; then return 0; fi',
+  '  return 1',
+  '}',
+].join('\n');
+
+const synchronousContainerCommand = [
+  containerGroupAlive,
+  'pidfile="$1"',
+  'shift',
+  'pgid="$$"',
+  'if [ -e "$pidfile.stop" ]; then exit 125; fi',
+  // Publish the PGID before the second stop check, so the stop marker also fences a late exec.
+  'printf \'%s\\n\' "$pgid" > "$pidfile.tmp" && mv -f "$pidfile.tmp" "$pidfile" || exit 125',
+  // A descendant may outlive the wrapper, so keep its PGID available for recovery.
+  'trap \'if ! pgrp_alive; then rm -f "$pidfile"; fi\' EXIT',
+  'if [ -e "$pidfile.stop" ]; then exit 125; fi',
+  '"$@"',
+].join('\n');
+
+const synchronousContainerLaunch = [
+  // Docker may already have given its command a separate process group.
+  'if kill -0 "-$$" 2>/dev/null; then exec "$@"; fi',
+  'exec setsid "$@"',
+].join('\n');
+
 export const CONTAINER_PROCESS_STOP_SCRIPT = [
+  containerGroupAlive,
   'pidfile="$1"',
   'token="$2"',
+  'mode="${3:-}"',
+  'case "$mode" in sync|probe) : > "$pidfile.stop" || exit 1 ;; esac',
   'pgid=""',
-  'if [ -r "$pidfile" ]; then',
-  '  IFS= read -r pgid < "$pidfile" || true',
+  'if [ -e "$pidfile" ]; then',
+  '  IFS= read -r pgid 2>/dev/null < "$pidfile" || pgid=""',
   'fi',
   'case "$pgid" in',
   '  \'\'|*[!0-9]*) pgid="" ;;',
@@ -298,32 +344,6 @@ export const CONTAINER_PROCESS_STOP_SCRIPT = [
   '    fi',
   '  done',
   '}',
-  'pgrp_alive() {',
-  '  [ -n "$pgid" ] && [ "$pgid" -gt 1 ] 2>/dev/null || return 1',
-  '  if kill -0 "-$pgid" 2>/dev/null; then',
-  '    if [ -r "/proc/$pgid/stat" ]; then',
-  '      st=$(cat "/proc/$pgid/stat" 2>/dev/null || true)',
-  '      case "$st" in',
-  "        *') Z '*|*') X '*)",
-  '          for sf in /proc/[0-9]*/stat; do',
-  '            [ -r "$sf" ] || continue',
-  '            p=${sf#/proc/}',
-  '            p=${p%/stat}',
-  '            [ "$p" = "$$" ] || [ "$p" = "$pgid" ] && continue',
-  '            s=$(cat "$sf" 2>/dev/null || true)',
-  '            rest=${s#*) }',
-  '            set -- $rest 2>/dev/null || continue',
-  '            [ "$1" = "Z" ] || [ "$1" = "X" ] && continue',
-  '            [ "$3" = "$pgid" ] && return 0',
-  '          done',
-  '          return 1',
-  '          ;;',
-  '      esac',
-  '    fi',
-  '    return 0',
-  '  fi',
-  '  is_pid_alive "$pgid"',
-  '}',
   'alive() {',
   '  if pgrp_alive; then',
   '    return 0',
@@ -340,26 +360,29 @@ export const CONTAINER_PROCESS_STOP_SCRIPT = [
   '    kill "-$sig" "$p" 2>/dev/null || true',
   '  done',
   '}',
-  'if alive; then',
-  '  signal_all TERM',
+  'wait_for_exit() {',
+  '  if ! sleep 0.05 2>/dev/null; then',
+  '    sleep 1',
+  '    return',
+  '  fi',
   '  i=0',
-  '  while [ "$i" -lt 10 ] && alive; do',
-  '    sleep 0.05 2>/dev/null || sleep 1',
+  '  while [ "$i" -lt "$1" ] && alive; do',
+  '    sleep 0.05',
   '    i=$((i + 1))',
   '  done',
+  '}',
+  'if [ "$mode" != probe ] && alive; then',
+  '  signal_all TERM',
+  '  wait_for_exit 9',
   '  if alive; then',
   '    signal_all KILL',
-  '    i=0',
-  '    while [ "$i" -lt 20 ] && alive; do',
-  '      sleep 0.05 2>/dev/null || sleep 1',
-  '      i=$((i + 1))',
-  '    done',
+  '    wait_for_exit 19',
   '  fi',
   'fi',
-  'rm -f "$pidfile" 2>/dev/null || true',
   'if alive; then',
   '  exit 1',
   'fi',
+  'rm -f "$pidfile" 2>/dev/null || true',
   'exit 0',
 ].join('\n');
 
@@ -920,6 +943,48 @@ async function captureCombinedCli(
   });
 }
 
+const dockerConnectionError =
+  /cannot connect to the docker daemon|error during connect|unexpected eof|connection reset|broken pipe|connection refused/i;
+
+async function inspectDockerContainer(
+  dockerBinary: string,
+  containerId: string,
+  timeoutMs: number,
+): Promise<ContainerInspectState> {
+  const res = await runSimpleCli(
+    dockerBinary,
+    ['inspect', '--format', '{{json .State}}', containerId],
+    timeoutMs,
+  );
+  if (res.error || res.exitCode !== 0) {
+    return {
+      exists: false,
+      running: false,
+      ...(!/no such (container|object)/i.test(res.stderr)
+        ? { error: res.stderr.trim() || res.error?.message || `docker inspect exited ${res.exitCode}` }
+        : {}),
+    };
+  }
+  try {
+    const parsed = JSON.parse(res.stdout.trim()) as {
+      Running?: boolean;
+      Status?: string;
+      ExitCode?: number;
+      Error?: string;
+    };
+    if (typeof parsed.Running !== 'boolean') throw new Error('Missing running state');
+    return {
+      exists: true,
+      running: parsed.Running,
+      ...(parsed.Status !== undefined ? { status: parsed.Status } : {}),
+      ...(parsed.ExitCode !== undefined ? { exitCode: parsed.ExitCode } : {}),
+      ...(parsed.Error ? { error: parsed.Error } : {}),
+    };
+  } catch {
+    return { exists: false, running: false, error: 'Malformed docker inspect output' };
+  }
+}
+
 export function createDockerContainerRunner(dockerBinary = 'docker'): ContainerRunner {
   return {
     async checkRuntime(backend) {
@@ -1044,14 +1109,37 @@ export function createDockerContainerRunner(dockerBinary = 'docker'): ContainerR
 
     async execInContainer(options) {
       options.signal.throwIfAborted();
+      const token = randomUUID().replace(/-/g, '');
+      const containerId = options.containerId;
+      const pidFile = `/tmp/.saturn-proc-${token}.pid`;
       const execArgs = [
         'exec',
         ...(options.stdin !== undefined ? ['-i'] : []),
         '-w',
         options.workdir,
-        options.containerId,
+        '-e',
+        `SATURN_PROCESS_TOKEN=${token}`,
+        containerId,
+        '/bin/sh',
+        '-c',
+        synchronousContainerLaunch,
+        '--',
+        '/bin/sh',
+        '-c',
+        synchronousContainerCommand,
+        '--',
+        pidFile,
         ...options.command,
       ];
+      const checkExit = async (mode: 'sync' | 'probe') => {
+        const result = await runSimpleCli(
+          dockerBinary,
+          ['exec', containerId, '/bin/sh', '-c', CONTAINER_PROCESS_STOP_SCRIPT, '--', pidFile, token, mode],
+          5000,
+        );
+        return !result.error && result.exitCode === 0;
+      };
+      const confirmTermination = () => checkExit('probe');
       let child: ChildProcess;
       try {
         child = spawn(dockerBinary, execArgs, {
@@ -1074,6 +1162,7 @@ export function createDockerContainerRunner(dockerBinary = 'docker'): ContainerR
         let settled = false;
         let stopping = false;
         let closed = false;
+        let stderrTail = '';
         let pendingWrite: Promise<void> = Promise.resolve();
         const finish = async (result: ContainerExecStreamResult) => {
           if (settled) return;
@@ -1084,19 +1173,29 @@ export function createDockerContainerRunner(dockerBinary = 'docker'): ContainerR
           resolve(result);
         };
         const collect = (fn: (chunk: Buffer) => Promise<void> | void) => (chunk: Buffer) => {
-          pendingWrite = pendingWrite.then(async () => {
+          child.stdout?.pause();
+          child.stderr?.pause();
+          const write = pendingWrite.then(async () => {
             await fn(chunk);
             if (options.shouldStop?.()) stop();
+            if (pendingWrite === write) {
+              child.stdout?.resume();
+              child.stderr?.resume();
+            }
           });
+          pendingWrite = write;
         };
         const stop = () => {
           if (stopping || settled) return;
           stopping = true;
           void (async () => {
-            const confirmed = await terminateProcessTree(child.pid, dockerBinary);
-            if (!confirmed && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+            // Signal the actual process group inside the container, even if the original Docker
+            // client has already disconnected. A stopped client is not evidence of remote exit.
+            const confirmed = await checkExit('sync');
+            if (child.exitCode === null && child.signalCode === null)
+              await terminateProcessTree(child.pid, dockerBinary);
+            if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
             for (let i = 0; i < 30 && !closed; i++) await new Promise<void>((done) => setTimeout(done, 10));
-            const treeConfirmed = confirmed && (child.exitCode !== null || child.signalCode !== null);
             child.stdin?.destroy();
             child.stdout?.destroy();
             child.stderr?.destroy();
@@ -1109,7 +1208,8 @@ export function createDockerContainerRunner(dockerBinary = 'docker'): ContainerR
               signal: child.signalCode,
               timedOut: !cancelled,
               cancelled,
-              terminationConfirmed: treeConfirmed,
+              terminationConfirmed: confirmed,
+              ...(!confirmed && launched ? { confirmTermination } : {}),
             });
           })();
         };
@@ -1117,7 +1217,13 @@ export function createDockerContainerRunner(dockerBinary = 'docker'): ContainerR
         options.signal.addEventListener('abort', stop, { once: true });
         child.stdin?.on('error', () => {});
         child.stdout?.on('data', collect(options.onStdout));
-        child.stderr?.on('data', collect(options.onStderr));
+        child.stderr?.on(
+          'data',
+          collect((chunk) => {
+            stderrTail = (stderrTail + chunk.toString('utf8')).slice(-2048);
+            return options.onStderr(chunk);
+          }),
+        );
         child.once('spawn', () => {
           launched = true;
           if (options.stdin !== undefined && child.stdin && !child.stdin.destroyed) {
@@ -1137,10 +1243,35 @@ export function createDockerContainerRunner(dockerBinary = 'docker'): ContainerR
         child.once('close', (code, exitSignal) => {
           closed = true;
           if (!launched || stopping) return;
-          void finish({
-            launched: true,
-            exitCode: code,
-            signal: exitSignal,
+          clearTimeout(timer);
+          void pendingWrite.then(async () => {
+            if (stopping) return;
+            // Exec mixes Docker diagnostics with command stderr. Inspect through a separate client
+            // before treating an ordinary command failure as a transport failure.
+            const inspect =
+              exitSignal !== null ||
+              (code !== 0 &&
+                (dockerConnectionError.test(stderrTail) ||
+                  /container .* is not running|no such container/i.test(stderrTail)))
+                ? await inspectDockerContainer(dockerBinary, containerId, 3_000)
+                : undefined;
+            const stopped = inspect !== undefined && !inspect.running && (inspect.exists || !inspect.error);
+            const daemonUnavailable = !inspect?.exists && dockerConnectionError.test(inspect?.error ?? '');
+            const disconnected = exitSignal !== null || stopped || daemonUnavailable;
+            const terminationConfirmed = disconnected && (stopped || (await confirmTermination()));
+            if (stopping) return;
+            void finish({
+              launched: true,
+              exitCode: code,
+              signal: exitSignal,
+              ...(disconnected
+                ? {
+                    disconnected,
+                    terminationConfirmed,
+                    ...(!terminationConfirmed ? { confirmTermination } : {}),
+                  }
+                : {}),
+            });
           });
         });
       });
@@ -1231,7 +1362,9 @@ export function createDockerContainerRunner(dockerBinary = 'docker'): ContainerR
     },
 
     async removeContainer(containerId) {
-      await runSimpleCli(dockerBinary, ['rm', '-f', containerId], 15_000);
+      const result = await runSimpleCli(dockerBinary, ['rm', '-f', containerId], 15_000);
+      if ((result.error || result.exitCode !== 0) && !/no such (container|object)/i.test(result.stderr))
+        throw new RuntimeError('SANDBOX_UNAVAILABLE', 'Could not confirm that a sandbox container stopped');
     },
 
     async createInternalNetwork(name, labels, options) {
@@ -1427,39 +1560,7 @@ export function createDockerContainerRunner(dockerBinary = 'docker'): ContainerR
     },
 
     async inspectContainerState(containerId) {
-      const res = await runSimpleCli(
-        dockerBinary,
-        ['inspect', '--format', '{{json .State}}', containerId],
-        10_000,
-      );
-      if (res.error || res.exitCode !== 0) {
-        return {
-          exists: false,
-          running: false,
-          error: res.stderr.trim() || res.error?.message || `docker inspect exited ${res.exitCode}`,
-        };
-      }
-      try {
-        const parsed = JSON.parse(res.stdout.trim()) as {
-          Running?: boolean;
-          Status?: string;
-          ExitCode?: number;
-          Error?: string;
-        };
-        return {
-          exists: true,
-          running: Boolean(parsed.Running),
-          ...(parsed.Status !== undefined ? { status: parsed.Status } : {}),
-          ...(parsed.ExitCode !== undefined ? { exitCode: parsed.ExitCode } : {}),
-          ...(parsed.Error ? { error: parsed.Error } : {}),
-        };
-      } catch {
-        return {
-          exists: false,
-          running: false,
-          error: 'Malformed docker inspect output',
-        };
-      }
+      return inspectDockerContainer(dockerBinary, containerId, 10_000);
     },
 
     async getContainerLogs(containerId, options = {}) {
@@ -1575,6 +1676,8 @@ export function createContainerSandboxBackend({
         : 'Sandbox container unavailable; refusing unsafe host fallback under fail_closed policy.',
     );
   };
+  const readySession = (target?: ExecutionTarget, signal?: AbortSignal) =>
+    recoverSession && target?.agentSessionId ? recoverSession(target, signal) : resolveSession(target);
   const backend: ExecutionBackend = {
     kind: 'container',
     resolveContext(workingDirectory, target) {
@@ -1614,16 +1717,14 @@ export function createContainerSandboxBackend({
       return hostFallback.shellInvocation(command, target);
     },
     async runCommand(input: ExecCommandInput, target): Promise<ToolObservation> {
-      let session = resolveSession(target);
-      if (!session && recoverSession && target?.agentSessionId) {
-        session = await recoverSession(target);
-      }
+      const session = await readySession(target, input.signal);
       if (!session) {
         if (isFailClosed(target) && target?.agentSessionId) denyHostFallback(target);
         return hostFallback.runCommand(input, target);
       }
       const containerCwd = hostPathToContainerPath(session, input.cwd);
       let spillWrite: Promise<void> | undefined;
+      input.onContainer?.(session.containerId);
       const result = await runner.execInContainer({
         containerId: session.containerId,
         command: [input.program, ...input.args],
@@ -1645,7 +1746,6 @@ export function createContainerSandboxBackend({
             await write;
           }
         },
-        shouldStop: () => input.output.outputLimitExceeded,
       });
       await spillWrite;
       const capture = await input.output.finish();
@@ -1658,39 +1758,22 @@ export function createContainerSandboxBackend({
           },
         };
       }
-      if (capture.spillLimitExceeded) {
+      if (result.timedOut || result.cancelled || result.disconnected) {
         const confirmed = Boolean(result.terminationConfirmed);
-        return {
-          effect: !result.launched ? 'none' : confirmed ? input.effect : 'unknown',
-          outcome: {
-            status: 'error',
-            error: {
-              code: 'PROCESS_OUTPUT_LIMIT_EXCEEDED',
-              message: confirmed
-                ? 'Process output spill limit exceeded and the process was terminated'
-                : 'Process output spill limit exceeded; process termination could not be confirmed',
-              retryable: false,
-            },
-            data: {
-              ...capture,
-              exitCode: result.exitCode,
-              signal: result.signal,
-              terminationConfirmed: confirmed,
-            },
-          },
-        };
-      }
-      if (result.timedOut || result.cancelled) {
-        const confirmed = Boolean(result.terminationConfirmed);
+        if (!confirmed && result.confirmTermination)
+          input.onContainer?.(session.containerId, result.confirmTermination);
+        const interrupted = result.disconnected
+          ? 'Docker exec disconnected'
+          : 'Process ' + (result.cancelled ? 'cancelled' : 'timed out');
         return {
           effect: !result.launched ? 'none' : confirmed ? input.effect : 'unknown',
           outcome: {
             status: result.cancelled ? 'cancelled' : 'error',
             error: {
-              code: result.cancelled ? 'CANCELLED' : 'TIMEOUT',
-              message: confirmed
-                ? `Process ${result.cancelled ? 'cancelled' : 'timed out'} and was terminated`
-                : `Process ${result.cancelled ? 'cancelled' : 'timed out'}; tree termination could not be confirmed`,
+              code: result.disconnected ? 'SANDBOX_DISCONNECTED' : result.cancelled ? 'CANCELLED' : 'TIMEOUT',
+              message:
+                interrupted +
+                (confirmed ? '; process group has exited' : '; tree termination could not be confirmed'),
               retryable: false,
             },
             data: {
@@ -1734,7 +1817,7 @@ export function createContainerSandboxBackend({
       };
     },
     async readContainerFile(containerPath, offset, limit, signal, target) {
-      const session = resolveSession(target);
+      const session = await readySession(target, signal);
       if (!session) {
         throw new RuntimeError('SANDBOX_UNAVAILABLE', 'No active sandbox session for container read');
       }
@@ -1773,14 +1856,15 @@ export function createContainerSandboxBackend({
       const containerCwd = hostPathToContainerPath(session, cwd);
       return runner.spawnExec(session.containerId, ['rg', ...args], containerCwd, signal);
     },
-    wrapStartProcess(input, target, executionKey) {
-      const session = resolveSession(target);
+    async wrapStartProcess(input, target, executionKey, signal, onContainer) {
+      const session = await readySession(target, signal);
       if (!session) {
         if (resolveRecoveryContext?.(target)) denyHostFallback(target);
         if (isFailClosed(target) && target?.agentSessionId) denyHostFallback(target);
         return input;
       }
       const containerCwd = hostPathToContainerPath(session, input.cwd);
+      onContainer?.(session.containerId);
       return runner.buildExecProcessInput(session.containerId, containerCwd, input, executionKey);
     },
   };

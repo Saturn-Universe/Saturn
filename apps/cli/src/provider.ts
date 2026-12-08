@@ -9,13 +9,17 @@ import { isIP } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import {
   geminiModelPath,
+  isLoopbackProviderEndpoint,
   isOpenCodeGoEndpoint,
+  lookupModelMetadata,
+  NO_PROVIDER_CREDENTIAL,
   normalizeProviderBaseUrl,
   normalizeProviderProtocol,
   openCodeClientHeaders,
   providerIdSchema,
   credentialRefSchema,
   resolveCredentialMap,
+  providerPresetCredentialKeys,
   providerPresets,
   userConfigPath,
   type ProviderPreset,
@@ -28,6 +32,7 @@ import {
   listProviderLogins,
   removeProviderLogin,
   renameProviderLogin,
+  reusableProviderCredentialRefs,
   saveProviderLogin,
 } from './auth-config.js';
 import { AuthError } from './cli-diagnostics.js';
@@ -56,7 +61,7 @@ export async function inspectProviderPresets(
 ): Promise<readonly ProviderPresetStatus[]> {
   const [used, credentials] = await Promise.all([layeredProviderNames(env), resolveCredentialMap(root, env)]);
   return addPresets.map((preset) => {
-    const envKey = preset.defaultEnvKey;
+    const envKey = providerPresetCredentialKeys(preset).find((key) => credentials.values.get(key)?.trim());
     const envValue = envKey ? credentials.values.get(envKey) : undefined;
     return {
       preset,
@@ -89,7 +94,10 @@ export function validateProviderApiKey(
 ): string | undefined {
   if (!apiKey?.trim() || apiKey !== apiKey.trim() || /[\u0000-\u001f\u007f]/.test(apiKey))
     return '请输入一行有效的 API Key。';
-  if (providerId.includes(apiKey) || baseUrl.includes(apiKey) || decodeURI(baseUrl).includes(apiKey))
+  if (
+    !isLoopbackProviderEndpoint(baseUrl) &&
+    (providerId.includes(apiKey) || baseUrl.includes(apiKey) || decodeURI(baseUrl).includes(apiKey))
+  )
     return '请只在密钥输入框中填写 API Key。';
   return undefined;
 }
@@ -150,7 +158,7 @@ export async function discoverProviderModels(options: {
   const filtered = result.models.filter((model) => (id + '/' + model.id).length <= 200);
   const protocol = explicitProtocol ?? result.protocol;
   const discovered =
-    openCodeModelsUrl && !needsAnthropicCacheLookup(filtered, protocol)
+    result.authFailed || (openCodeModelsUrl && !needsAnthropicCacheLookup(filtered, protocol))
       ? filtered
       : await prices(baseUrl, filtered, undefined, signal, protocol);
   const candidates = discovered.filter(supportsTextModel);
@@ -249,6 +257,7 @@ function parseProviderArgs(args: string[]) {
           models: { type: 'string' },
           default: { type: 'string' },
           'no-probe': { type: 'boolean' },
+          'no-auth': { type: 'boolean' },
         },
       });
       if (
@@ -291,17 +300,23 @@ export async function runProviderCommand(args: string[], options: ProviderOption
     if (!args.length && prompt) {
       const items = await profiles();
       print(items.map(describe).join('\n') || '还没有 AI 服务。');
-      const actions = ['add', 'test', 'use', 'edit', 'remove', 'back'];
+      const actions = items.length ? ['add', 'test', 'use', 'edit', 'remove', 'back'] : ['add', 'back'];
+      const actionLabels: Record<string, string> = {
+        add: '添加服务',
+        test: '测试模型',
+        use: '更换默认模型',
+        edit: '修改服务',
+        remove: '删除服务',
+        back: '返回',
+      };
       const action =
         actions[
-          await askChoice(prompt, print, '管理 AI 服务', [
-            '添加服务',
-            '测试模型',
-            '更换默认模型',
-            '修改服务',
-            '删除服务',
-            '返回',
-          ])
+          await askChoice(
+            prompt,
+            print,
+            '管理 AI 服务',
+            actions.map((action) => actionLabels[action]!),
+          )
         ]!;
       if (action === 'back') return;
       args = [action === 'edit' ? 'add' : action];
@@ -396,7 +411,16 @@ export async function runProviderCommand(args: string[], options: ProviderOption
         return result({ old, provider }, `已将服务 ${old} 重命名为 ${provider}。`);
       }
       case 'add': {
-        const wizard = tty && !options.prompt && Object.keys(command.values).every((key) => key === 'name');
+        const flags = command.values;
+        const named = flags.name || (command.id && command.id !== 'custom');
+        const endpoint = flags['base-url'] || addPresets.find(({ id }) => id === command.id)?.defaultBaseUrl;
+        const explicitAuth =
+          flags['no-auth'] ||
+          flags['credential-ref'] ||
+          flags['api-key'] !== undefined ||
+          flags['api-key-stdin'];
+        const model = flags.model || flags.models || flags.default;
+        const wizard = tty && !options.prompt && !(named && endpoint && explicitAuth && model);
         if (wizard) {
           prompt?.close();
           providerWizard.start();
@@ -437,8 +461,8 @@ function modelTestRequest(
   const prompt = vision?.prompt ?? 'Reply OK.';
   const picture = vision ? `data:image/png;base64,${vision.image}` : undefined;
   const text = { type: 'text', text: prompt };
-  const maxTokens = vision ? 768 : 32;
-  const bearer = { Authorization: 'Bearer ' + key };
+  const maxTokens = lookupModelMetadata(model)?.reasoningModel ? 4096 : vision ? 768 : 128;
+  const bearer: Record<string, string> = key ? { Authorization: 'Bearer ' + key } : {};
   switch (protocol) {
     case 'openai-responses':
       return {
@@ -479,7 +503,7 @@ function modelTestRequest(
     case 'anthropic':
       return {
         path: '/messages',
-        headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+        headers: { ...(key ? { 'x-api-key': key } : {}), 'anthropic-version': '2023-06-01' },
         body: {
           model,
           messages: [
@@ -504,7 +528,7 @@ function modelTestRequest(
       if (!path) throw new AuthError('请提供有效的 Gemini 模型名称。', 'USAGE');
       return {
         path: '/' + path + ':generateContent',
-        headers: { 'x-goog-api-key': key },
+        headers: key ? { 'x-goog-api-key': key } : {},
         body: {
           contents: [
             {
@@ -514,7 +538,7 @@ function modelTestRequest(
                 : [{ text: prompt }],
             },
           ],
-          generationConfig: { maxOutputTokens: vision ? maxTokens : 64 },
+          generationConfig: { maxOutputTokens: maxTokens },
         },
       };
     }
@@ -577,6 +601,7 @@ async function requestModelTest(
 ) {
   const endpoint = normalizeProviderBaseUrl(baseUrl);
   if (!endpoint) throw new AuthError('EndPoint 需要完整的 HTTP 或 HTTPS URL。', 'USAGE');
+  if (!key && !isLoopbackProviderEndpoint(endpoint)) throw new AuthError('远程服务需要 API Key。', 'USAGE');
   const url = new URL(endpoint);
   const { path, headers, body } = modelTestRequest(protocol, key, model, vision);
   try {
@@ -609,7 +634,7 @@ export async function testModel(
     await response.body?.cancel();
     if ([401, 403].includes(response.status)) throw new AuthError('密钥无效或没有使用此模型的权限。');
     if (response.status === 429) throw new AuthError('服务限流或额度不足，请稍后重试。');
-    throw new AuthError('模型测试失败，请检查所选模型与服务地址。');
+    throw new AuthError(`模型测试失败（HTTP ${response.status}），请检查所选模型与服务地址。`);
   }
   if (!modelReply(protocol, await response.json().catch(() => null)))
     throw new AuthError('模型没有返回有效的对话响应，请更换模型或检查服务地址。');
@@ -686,7 +711,7 @@ async function login(
   prices: typeof enrichPrices,
 ) {
   const flags = command.values;
-  let requestedId = command.id;
+  let requestedId = command.id ?? (flags['base-url'] ? flags.name : undefined);
   if (requestedId === undefined && wizard) {
     requestedId = await providerWizard.selectProvider(addPresets);
   } else if (requestedId === undefined && prompt) {
@@ -703,6 +728,19 @@ async function login(
   const custom = requestedId === 'custom';
   const preset = providerPresets.find((item) => item.id === requestedId);
   const defaultUrl = preset?.defaultBaseUrl;
+  if (!wizard && !prompt) {
+    const missing = [
+      ...(!flags.name && (!requestedId || custom) ? ['--name'] : []),
+      ...(!flags['base-url'] && !defaultUrl ? ['--base-url'] : []),
+      ...(flags['no-probe'] &&
+      flags.models === undefined &&
+      flags.model === undefined &&
+      flags.default === undefined
+        ? ['--model 或 --models']
+        : []),
+    ];
+    if (missing.length) throw new AuthError(`缺少参数 ${missing.join('、')}。`, 'USAGE');
+  }
   const explicitProtocol =
     flags.protocol !== undefined
       ? parseProtocol(flags.protocol)
@@ -757,37 +795,73 @@ async function login(
   if (flags['api-key-stdin'] && (flags['api-key'] !== undefined || process.stdin.isTTY))
     throw new AuthError('请通过管道提供密钥。', 'USAGE');
   const openCodeModelsUrl = baseUrl === defaultUrl ? preset?.openCodeModelsUrl : undefined;
-  const defaultReference =
-    openCodeModelsUrl &&
-    preset &&
-    flags.name === undefined &&
-    !flags['api-key-stdin'] &&
-    flags['api-key'] === undefined
-      ? preset.defaultEnvKey
-      : undefined;
-  const presetKey =
-    !flags['credential-ref'] && defaultReference
-      ? (await resolveCredentialMap(root, env)).values.get(defaultReference)
-      : undefined;
-  const reference = flags['credential-ref'] ?? (presetKey ? 'env:' + defaultReference : undefined);
+  const directKey = flags['api-key-stdin'] || flags['api-key'] !== undefined;
   if (
-    reference &&
-    (!credentialRefSchema.safeParse(reference).success ||
-      flags['api-key-stdin'] ||
-      flags['api-key'] !== undefined)
+    (flags['no-auth'] && flags['credential-ref'] !== undefined) ||
+    ((flags['no-auth'] || flags['credential-ref'] !== undefined) && directKey)
   )
-    throw new AuthError('请使用一个 env:变量名 引用密钥。', 'USAGE');
+    throw new AuthError('请选择一种凭据方式：--credential-ref、--api-key-stdin 或 --no-auth。', 'USAGE');
+  let reference = flags['no-auth'] ? NO_PROVIDER_CREDENTIAL : flags['credential-ref'];
+  if (reference !== undefined && !credentialRefSchema.safeParse(reference).success)
+    throw new AuthError('请使用 env:变量名 引用密钥。', 'USAGE');
+  const local = isLoopbackProviderEndpoint(baseUrl);
+  if (!reference && !directKey && local && wizard && (await providerWizard.useLocalWithoutKey()))
+    reference = NO_PROVIDER_CREDENTIAL;
+  if (reference === NO_PROVIDER_CREDENTIAL && !local)
+    throw new AuthError('--no-auth 仅支持 localhost 或 loopback IP 地址。', 'USAGE');
+  const presetOrigin = defaultUrl && new URL(defaultUrl).origin;
+  const offeredRefs =
+    !directKey && !reference
+      ? await reusableProviderCredentialRefs(
+          id,
+          baseUrl,
+          preset && presetOrigin === new URL(baseUrl).origin ? providerPresetCredentialKeys(preset) : [],
+          env,
+        )
+      : [];
+  const credentials =
+    offeredRefs.length || (reference && reference !== NO_PROVIDER_CREDENTIAL)
+      ? (await resolveCredentialMap(root, env)).values
+      : undefined;
+  const offeredRef = offeredRefs.find((ref) => credentials?.get(ref.slice(4))?.trim());
+  if (offeredRef) {
+    const key = offeredRef.slice(4);
+    const reuse = wizard
+      ? await providerWizard.reuseCredential(key)
+      : prompt
+        ? (await askChoice(prompt, line, '选择凭据方式', [`使用现有凭据 $${key}`, '手动输入 API Key'], 1)) ===
+          0
+        : true;
+    if (reuse) reference = offeredRef;
+  }
   const configuredKey =
-    presetKey ??
-    (reference ? (await resolveCredentialMap(root, env)).values.get(reference.slice(4)) : undefined);
-  if (reference && !configuredKey) throw new AuthError('指定的环境变量没有密钥。');
-  const rawApiKey =
-    configuredKey ??
-    (flags['api-key-stdin'] ? (await readText(process.stdin)).trimEnd() : flags['api-key']) ??
-    (wizard ? await providerWizard.apiKey() : await prompt?.question('API Key: ', true));
-  const apiKeyError = validateProviderApiKey(rawApiKey ?? '', id, baseUrl);
-  if (apiKeyError || !rawApiKey) throw new AuthError(apiKeyError ?? '请输入一行有效的 API Key。', 'USAGE');
-  const apiKey = rawApiKey;
+    reference && reference !== NO_PROVIDER_CREDENTIAL ? credentials?.get(reference.slice(4)) : undefined;
+  if (reference && reference !== NO_PROVIDER_CREDENTIAL && !configuredKey?.trim())
+    throw new AuthError('指定的环境变量没有密钥。');
+  const promptForKey = (retry = false) =>
+    wizard
+      ? providerWizard.apiKey(retry)
+      : prompt?.question(
+          retry ? '鉴权失败，请重新输入 API Key：' : local ? 'API Key（按 Enter 跳过）：' : 'API Key: ',
+          true,
+        );
+  let apiKey =
+    reference === NO_PROVIDER_CREDENTIAL
+      ? ''
+      : (configuredKey ??
+        (flags['api-key-stdin'] ? (await readText(process.stdin)).trimEnd() : flags['api-key']) ??
+        (await promptForKey()));
+  if (apiKey === undefined)
+    throw new AuthError(
+      `缺少凭据，请使用 --credential-ref 或 --api-key-stdin${local ? '，本机端点可用 --no-auth' : ''}。`,
+      'USAGE',
+    );
+  if (!reference && !directKey && local && prompt && apiKey === '') reference = NO_PROVIDER_CREDENTIAL;
+  const validateKey = (key: string) => {
+    const error = validateProviderApiKey(key, id, baseUrl);
+    if (error) throw new AuthError(error, 'USAGE');
+  };
+  if (reference !== NO_PROVIDER_CREDENTIAL) validateKey(apiKey);
 
   const preferredProtocol =
     explicitProtocol ??
@@ -800,9 +874,10 @@ async function login(
     !flags['no-probe'] &&
     (openCodeModelsUrl || (flags.models === undefined && defaultFlag === undefined))
   ) {
-    const discover = async (signal?: AbortSignal) => {
-      const result = await probe(baseUrl, apiKey, { preferredProtocol, ...(signal ? { signal } : {}) });
+    const discover = async (key: string, signal?: AbortSignal) => {
+      const result = await probe(baseUrl, key, { preferredProtocol, ...(signal ? { signal } : {}) });
       signal?.throwIfAborted();
+      if (result.authFailed) return result;
       const candidates = result.models.filter((model) => (id + '/' + model.id).length <= 200);
       const detectedProtocol = explicitProtocol ?? result.protocol;
       const models =
@@ -811,12 +886,24 @@ async function login(
           : await prices(baseUrl, candidates, undefined, signal, detectedProtocol);
       return { ...result, models };
     };
-    if (!wizard) line('读取模型…');
-    const result = wizard ? await providerWizard.fetchModels(discover) : await discover();
-    if (result) {
-      discovered = result.models;
-      protocol = explicitProtocol ?? result.protocol;
-      if (!wizard && result.warning) line('无法完全确认服务能力，请确认服务地址和模型权限。');
+    for (;;) {
+      if (!wizard) line('读取模型…');
+      const key = apiKey;
+      const result = wizard
+        ? await providerWizard.fetchModels((signal) => discover(key, signal))
+        : await discover(key);
+      if (!result) break;
+      if (!result.authFailed) {
+        discovered = result.models;
+        protocol = explicitProtocol ?? result.protocol;
+        if (!wizard && result.warning) line('无法完全确认服务能力，请确认服务地址和模型权限。');
+        break;
+      }
+      const replacement = await promptForKey(true);
+      if (replacement === undefined) throw new AuthError('模型列表返回鉴权失败，请检查密钥及访问权限。');
+      validateKey(replacement);
+      apiKey = replacement;
+      reference = undefined;
     }
   }
 
@@ -843,18 +930,10 @@ async function login(
     line(discovered.length ? '模型列表中没有可选的对话模型。' : '未能获取模型列表。');
     models = selection(await prompt.question('Model ID: '));
   } else models = candidates.length === 1 ? [candidates[0]!.id] : [];
-  if (
-    !models.length ||
-    models.some(
-      (model) =>
-        !model ||
-        `${id}/${model}`.length > 200 ||
-        ((knownModel.get(model)?.protocol ?? protocol) === 'gemini' && !geminiModelPath(model)) ||
-        /[\u0000-\u001f\u007f-\u009f]/.test(model) ||
-        model.includes(apiKey),
-    )
-  )
-    throw new AuthError('请指定有效的模型名称。', 'USAGE');
+  if (!models.length && !prompt && !wizard)
+    throw new AuthError('请用 --model 或 --models 指定模型。', 'USAGE');
+  const modelError = validateProviderModels(id, models, protocol, discovered, apiKey);
+  if (modelError) throw new AuthError(modelError, 'USAGE');
 
   const selectable = models.filter((model) => supportsTextModel(knownModel.get(model) ?? { id: model }));
   const choicesFor = (items: readonly string[]) =>
@@ -864,7 +943,7 @@ async function login(
     chosen ??
     (prompt && selectable.length > 1
       ? selectable[await chooseFromPages(prompt, line, modelPickerTitle, choicesFor(selectable))]
-      : prompt
+      : prompt || wizard
         ? selectable[0]
         : undefined);
   const defaultModel =
@@ -895,6 +974,7 @@ async function login(
       ...(defaultModel === undefined ? {} : { defaultModel }),
     },
     env,
+    root,
   );
   return { provider: id, models, tested: false, defaultModel };
 }

@@ -5,6 +5,7 @@ import {
   projectMcpConfigPath,
 } from '@saturn-universe/protocol';
 import type { NormalizedMcpServerConfig } from '@saturn-universe/protocol';
+import { CommandError } from './cli-diagnostics.js';
 import { atomicWriteText } from './config-file.js';
 import { withProjectMcpConfigLock } from './config-lock.js';
 
@@ -50,7 +51,13 @@ async function editProjectMcpDocument(
 ): Promise<boolean> {
   return withProjectMcpConfigLock(workdir, async () => {
     const text = await readOptionalText(filename);
-    const next = update(text === undefined ? undefined : JSON.parse(text));
+    let parsed: unknown;
+    try {
+      parsed = text === undefined ? undefined : JSON.parse(text);
+    } catch {
+      throw new CommandError('INVALID_CONFIG', 'Invalid .mcp.json: malformed JSON.');
+    }
+    const next = update(parsed);
     if (next === undefined) return false;
     await atomicWriteText(filename, JSON.stringify(next, null, 2) + '\n', 0o600);
     return true;
@@ -63,19 +70,18 @@ export async function writeProjectMcpServer(
   entry: Record<string, unknown>,
 ): Promise<string> {
   const filename = projectMcpConfigPath(workdir);
-  try {
-    await editProjectMcpDocument(workdir, filename, (current) => {
-      const root = current === undefined ? {} : jsonObject(current);
-      if (!root) throw new Error('Invalid .mcp.json: expected a JSON object.');
-      const mcpServers = { ...jsonObject(root.mcpServers), [name]: entry };
-      if (Object.keys(mcpServers).length > MAX_PROJECT_MCP_SERVERS) {
-        throw new Error(`Project .mcp.json supports at most ${MAX_PROJECT_MCP_SERVERS} MCP servers.`);
-      }
-      return { ...root, mcpServers };
-    });
-  } catch (error) {
-    throw error instanceof SyntaxError ? new Error('Invalid .mcp.json: malformed JSON.') : error;
-  }
+  await editProjectMcpDocument(workdir, filename, (current) => {
+    const root = current === undefined ? {} : jsonObject(current);
+    if (!root) throw new CommandError('INVALID_CONFIG', 'Invalid .mcp.json: expected a JSON object.');
+    const mcpServers = { ...jsonObject(root.mcpServers), [name]: entry };
+    if (Object.keys(mcpServers).length > MAX_PROJECT_MCP_SERVERS) {
+      throw new CommandError(
+        'INVALID_CONFIG',
+        `Project .mcp.json supports at most ${MAX_PROJECT_MCP_SERVERS} MCP servers.`,
+      );
+    }
+    return { ...root, mcpServers };
+  });
   return filename;
 }
 
@@ -84,16 +90,12 @@ export async function updateProjectMcpServer(
   name: string,
   update: (current: unknown) => Record<string, unknown>,
 ): Promise<void> {
-  try {
-    await editProjectMcpDocument(workdir, projectMcpConfigPath(workdir), (current) => {
-      const root = jsonObject(current);
-      const servers = jsonObject(root?.mcpServers);
-      const entry = update(servers && Object.hasOwn(servers, name) ? servers[name] : undefined);
-      return { ...root, mcpServers: { ...servers, [name]: entry } };
-    });
-  } catch (error) {
-    throw error instanceof SyntaxError ? new Error('Invalid .mcp.json: malformed JSON.') : error;
-  }
+  await editProjectMcpDocument(workdir, projectMcpConfigPath(workdir), (current) => {
+    const root = jsonObject(current);
+    const servers = jsonObject(root?.mcpServers);
+    const entry = update(servers && Object.hasOwn(servers, name) ? servers[name] : undefined);
+    return { ...root, mcpServers: { ...servers, [name]: entry } };
+  });
 }
 
 export async function removeProjectMcpServer(workdir: string, name: string): Promise<string | undefined> {

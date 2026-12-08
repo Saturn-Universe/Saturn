@@ -13,6 +13,9 @@ import type {
 } from '@saturn-universe/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHostExecutionBackend, createWorkspaceTools } from './index.js';
+import { createProcessManager } from './process-manager.js';
+import type { ProcessManager, ProcessSnapshot } from './process-manager.js';
+import { ToolLocks } from './workspace.js';
 
 const tempDirs: string[] = [];
 const fileLink = vi.hoisted(() => ({
@@ -34,6 +37,136 @@ afterEach(async () => {
   fileLink.beforeLink = undefined;
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
+
+it('removes cancelled multi-path waiters without releasing a quarantined holder', async () => {
+  const writes = new ToolLocks();
+  const lifetime = new AbortController();
+  const first = await writes.acquire(['a'], lifetime.signal);
+  const combined = new AbortController();
+  const queued = writes.acquire(['a', 'b'], combined.signal);
+  const next = writes.acquire(['a'], lifetime.signal);
+  combined.abort();
+  await expect(queued).rejects.toMatchObject({ name: 'AbortError' });
+  const independent = await writes.acquire(['b'], lifetime.signal);
+  independent.release();
+  first.quarantine();
+  await expect(next).rejects.toMatchObject({ code: 'WORKSPACE_WRITE_BUSY' });
+  await expect(writes.acquire(['a'], lifetime.signal)).rejects.toMatchObject({
+    code: 'WORKSPACE_WRITE_BUSY',
+  });
+  first.release();
+  const resumed = await writes.acquire(['a'], lifetime.signal);
+  resumed.release();
+});
+
+it('releases the workspace after an untracked synchronous Host shell times out', async () => {
+  const root = await makeTempDir('untracked-host-shell-');
+  const backend = createHostExecutionBackend(() => root);
+  backend.runCommand = async () => ({
+    effect: 'unknown',
+    outcome: {
+      status: 'error',
+      error: { code: 'TIMEOUT', message: 'Could not confirm Host process termination', retryable: false },
+      data: { terminationConfirmed: false },
+    },
+  });
+  const tools = createWorkspaceTools(root, false, { executionBackend: backend });
+  const context = workerContext(root, 'worker');
+  const invoke = async (name: string, input: JsonValue) => {
+    const tool = tools.find(({ definition }) => definition.name === name)!;
+    const resources = await tool.handler.resolveResources!(input, root, context);
+    return tool.handler.invoke(input, { ...context, resources });
+  };
+  await expect(invoke('shell', { command: 'echo fixture' })).resolves.toMatchObject({
+    effect: 'unknown',
+    outcome: { error: { code: 'TIMEOUT' } },
+  });
+  await expect(invoke('write_file', { path: 'released.txt', content: 'released' })).resolves.toMatchObject({
+    outcome: { status: 'success' },
+  });
+});
+
+it.each(['background probe', 'explicit stop'] as const)(
+  'unblocks the workspace after %s confirms a cancelled shell has stopped',
+  async (confirmation) => {
+    const root = await makeTempDir('cancelled-shell-lock-');
+    const base = createProcessManager({ directory: path.join(root, '.test-processes') });
+    let markReadStarted!: () => void;
+    const readStarted = new Promise<void>((resolve) => {
+      markReadStarted = resolve;
+    });
+    const processId = 'f'.repeat(64);
+    let confirmed = false;
+    const snapshot = (
+      scope: ProcessSnapshot['scope'],
+      status: ProcessSnapshot['status'],
+    ): ProcessSnapshot => ({
+      processId,
+      scope,
+      status,
+      exitCode: null,
+      signal: null,
+      terminationConfirmed: confirmed,
+      stdout: '',
+      stderr: '',
+      stdoutOffset: 0,
+      stderrOffset: 0,
+      nextStdoutOffset: 0,
+      nextStderrOffset: 0,
+      truncated: false,
+      deadlineAt: null,
+    });
+    let stops = 0;
+    const processManager: ProcessManager = {
+      ...base,
+      async start(_input, scope) {
+        return snapshot(scope, 'running');
+      },
+      async read(_id, scope, options, signal) {
+        if (options?.waitForExit) {
+          markReadStarted();
+          return new Promise((_, reject) => {
+            if (signal?.aborted) reject(signal.reason);
+            else signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        }
+        return snapshot(scope, confirmed ? 'exited' : 'unknown');
+      },
+      async stop(_id, scope) {
+        if (++stops === 2) confirmed = true;
+        return snapshot(scope, confirmed ? 'exited' : 'unknown');
+      },
+    };
+    const tools = createWorkspaceTools(root, false, { streamlined: true, processManager });
+    const context = workerContext(root, 'same-worker');
+    const invoke = async (name: string, input: JsonValue, signal = context.signal) => {
+      const tool = tools.find(({ definition }) => definition.name === name)!;
+      const resources = await tool.handler.resolveResources!(input, root, context);
+      return tool.handler.invoke(input, { ...context, resources, signal });
+    };
+    const controller = new AbortController();
+    const shell = invoke('shell', { command: 'echo fixture' }, controller.signal);
+    try {
+      await readStarted;
+      controller.abort();
+      expect(await shell).toMatchObject({ effect: 'unknown', outcome: { status: 'cancelled' } });
+      const write = () => invoke('write_file', { path: 'released.txt', content: 'released' });
+      expect(await write()).toMatchObject({ outcome: { error: { code: 'WORKSPACE_WRITE_BUSY' } } });
+      if (confirmation === 'explicit stop') {
+        expect(await invoke('stop_process', { process_id: processId })).toMatchObject({
+          outcome: { status: 'success' },
+        });
+      } else {
+        confirmed = true;
+      }
+      await expect.poll(async () => (await write()).outcome.status, { timeout: 3000 }).toBe('success');
+    } finally {
+      confirmed = true;
+      controller.abort();
+      await shell.catch(() => {});
+    }
+  },
+);
 
 it('holds every patch target during I/O and lets unrelated files be written', async () => {
   const root = await makeTempDir('patch-lock-');

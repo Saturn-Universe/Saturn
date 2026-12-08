@@ -67,9 +67,13 @@ it('reports five healthy checks and resolves an environment credential without p
   );
   expect(stdout).toContain('1 installed, 1 healthy, 0 with warnings, 0 invalid.');
   expect(stdout).not.toContain(secret);
-  const options = expect.objectContaining({ timeout: 2_000 });
-  expect(exec).toHaveBeenNthCalledWith(1, 'docker', ['--version'], options);
-  expect(exec).toHaveBeenNthCalledWith(2, 'docker', ['info'], options);
+  expect(exec).toHaveBeenNthCalledWith(
+    1,
+    'docker',
+    ['--version'],
+    expect.objectContaining({ timeout: 2_000 }),
+  );
+  expect(exec).toHaveBeenNthCalledWith(2, 'docker', ['info'], expect.objectContaining({ timeout: 5_000 }));
   expect(await readdir(workdir)).toEqual(['home']);
 });
 
@@ -79,7 +83,7 @@ it('warns about missing configuration and Docker without creating state', async 
   expect(code).toBe(0);
   expect(stdout).toContain('[WARNING] Docker');
   expect(stdout).toContain(
-    '[WARNING] User config and default Provider · $SATURN_HOME/config.toml is missing.',
+    `[WARNING] User config and default Provider · ${path.join(home, 'config.toml')} is missing.`,
   );
   expect(exec).toHaveBeenCalledTimes(1);
   expect(await readdir(workdir)).toEqual([]);
@@ -110,6 +114,7 @@ it('uses the credential store and redacts matching profile and model text', asyn
         status: 'ok',
         details: {
           config: 'parsed',
+          path: path.join(home, 'config.toml'),
           profile: '[redacted]',
           model: '[redacted]',
           credentialConfigured: true,
@@ -150,4 +155,23 @@ it('returns exit 1 and machine-readable results through the built CLI when check
     details: { total: 1, healthy: 0, warnings: 0, errors: 1 },
   });
   expect(await readdir(workdir)).toEqual(['home']);
+});
+
+it('checks the workspace Provider and identifies its missing credential by variable name', async () => {
+  const folder = path.join(workdir, '.saturn');
+  await mkdir(folder);
+  await writeFile(path.join(folder, 'config.toml'), config);
+  const { code, stdout } = await run(['--json']);
+  expect(code).toBe(0);
+  expect(JSON.parse(stdout).checks).toContainEqual(
+    expect.objectContaining({
+      id: 'config',
+      status: 'warning',
+      message: expect.stringContaining('EXAMPLE_API_KEY'),
+      details: expect.objectContaining({
+        path: path.join(folder, 'config.toml'),
+        credentialConfigured: false,
+      }),
+    }),
+  );
 });

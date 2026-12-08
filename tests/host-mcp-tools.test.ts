@@ -112,6 +112,8 @@ it('keeps MCP authorization independent of an allowed local counter', async () =
       },
       root,
       expect.any(AbortSignal),
+      undefined,
+      expect.any(Function),
     );
     for (const [def, decision] of [
       [(await host.registry.resolve('counter', '1')).definition, 'allow'],

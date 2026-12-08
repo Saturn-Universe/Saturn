@@ -31,7 +31,7 @@ import {
   workspaceConfigPath,
 } from '@saturn-universe/protocol';
 import type { DiscoveredSkill, ExplicitSkillEntry } from '@saturn-universe/protocol';
-import { CliError } from './cli-diagnostics.js';
+import { CliError, CommandError, UsageError } from './cli-diagnostics.js';
 import { topicHelp } from './cli-help.js';
 
 const execFileAsync = promisify(execFile);
@@ -52,7 +52,7 @@ function parseRemoteSkillSource(source: string): ParsedGitRef | undefined {
     const ref = hashIdx >= 0 ? raw.slice(hashIdx + 1).trim() || undefined : undefined;
     const parts = withoutRef.split('/').filter(Boolean);
     if (parts.length < 2) {
-      throw new Error('Invalid github: skill reference. Expected github:owner/repo[/subpath].');
+      throw new UsageError('Invalid github: skill reference. Expected github:owner/repo[/subpath].');
     }
     const [owner, repo, ...subParts] = parts;
     const repoName = repo!.endsWith('.git') ? repo! : `${repo!}.git`;
@@ -83,12 +83,11 @@ async function runGit(args: readonly string[], cwd?: string): Promise<void> {
       maxBuffer: 4 * 1024 * 1024,
     });
   } catch (error) {
-    const err = error as NodeJS.ErrnoException & { stderr?: string };
-    if (err.code === 'ENOENT') {
-      throw new Error('`git` executable is required to install remote skills.');
-    }
-    const detail = err.stderr?.trim() || err.message || 'git command failed';
-    throw new Error(`git failed: ${detail}`);
+    const detail =
+      (error as NodeJS.ErrnoException).code === 'ENOENT'
+        ? '`git` executable is required to install remote skills.'
+        : 'Could not clone the Skill. Check the Git URL, access, and branch or tag.';
+    throw new CommandError('SKILL_INSTALL_FAILED', detail);
   }
 }
 
@@ -113,7 +112,7 @@ async function cloneSkillSource(remote: ParsedGitRef, cloneDir: string): Promise
     }
     const candidate = path.resolve(cloneDir, remote.subpath);
     if (!isInsideSkillDir(cloneDir, candidate)) {
-      throw new Error(`Invalid skill subpath: ${remote.subpath}`);
+      throw new UsageError('Invalid Skill subpath. Use a path inside the repository.');
     }
     return candidate;
   }
@@ -226,7 +225,7 @@ export async function addSkillCli(
       const resolvedLocal = path.resolve(workdir, source);
       const localStat = await stat(resolvedLocal).catch(() => undefined);
       if (!localStat) {
-        throw new Error(`Skill source not found: ${source}`);
+        throw new CommandError('NOT_FOUND', `Skill source not found: ${source}`);
       }
       sourceDir =
         localStat.isFile() && path.basename(resolvedLocal) === 'SKILL.md'
@@ -234,16 +233,21 @@ export async function addSkillCli(
           : resolvedLocal;
     }
 
-    const inspected = await inspectSkillDirectory(sourceDir);
+    const inspected = await inspectSkillDirectory(sourceDir).catch(() => {
+      throw new CommandError('SKILL_INVALID', 'Could not read a valid SKILL.md at the selected source.');
+    });
     const finalName = options.name?.trim() || inspected.name;
     if (!skillNamePattern.test(finalName)) {
-      throw new Error(`Invalid skill name "${finalName}". Use 1-64 characters matching [a-zA-Z0-9._-].`);
+      throw new UsageError('Invalid Skill name. Use 1–64 letters, digits, dots, underscores or hyphens.');
     }
 
     const targetDir = path.join(targetRoot, finalName);
     if (await pathExists(targetDir)) {
       if (!options.force) {
-        throw new Error(`Skill "${finalName}" already exists at ${targetDir} (pass --force to overwrite).`);
+        throw new CommandError(
+          'ALREADY_EXISTS',
+          `Skill "${finalName}" already exists at ${targetDir} (pass --force to overwrite).`,
+        );
       }
     }
 
@@ -288,7 +292,7 @@ export async function removeSkillCli(
 ): Promise<SkillRemoveResult> {
   const trimmed = name.trim();
   if (!skillNamePattern.test(trimmed)) {
-    throw new Error(`Invalid skill name "${name}".`);
+    throw new UsageError('Invalid Skill name. Use 1–64 letters, digits, dots, underscores or hyphens.');
   }
   const env = options.env ?? process.env;
   for (const { dir, scope } of localSkillSearchDirectories(workdir, env)) {
@@ -299,7 +303,8 @@ export async function removeSkillCli(
       return { name: trimmed, scope, path: candidate };
     }
   }
-  throw new Error(
+  throw new CommandError(
+    'NOT_FOUND',
     `Skill "${trimmed}" not found${options.scope ? ` in ${options.scope} scope` : ' in project or user skill directories'}.`,
   );
 }

@@ -4,8 +4,10 @@ import { createOpenAI } from '@ai-sdk/openai';
 import { generateText, streamText, jsonSchema, stepCountIs, Output } from 'ai';
 import { Agent, EnvHttpProxyAgent } from 'undici';
 import {
+  NO_PROVIDER_CREDENTIAL,
   canonicalJson,
   defaultModelTotalTimeoutMs,
+  isLoopbackProviderEndpoint,
   isOpenCodeGoEndpoint,
   modelConfiguration,
   providerProtocols,
@@ -42,11 +44,13 @@ function validProviderRoute({
   baseURL,
   protocol,
   connectTimeoutMs,
-}: Pick<ProviderProfile, 'baseURL' | 'protocol' | 'connectTimeoutMs'>): boolean {
+  apiKeyRef,
+}: Pick<ProviderProfile, 'baseURL' | 'protocol' | 'connectTimeoutMs' | 'apiKeyRef'>): boolean {
   try {
     const endpoint = new URL(baseURL);
     return (
       providerProtocols.includes(protocol) &&
+      (apiKeyRef !== NO_PROVIDER_CREDENTIAL || isLoopbackProviderEndpoint(baseURL)) &&
       ['https:', 'http:'].includes(endpoint.protocol) &&
       !endpoint.username &&
       !endpoint.password &&
@@ -73,6 +77,7 @@ export class ProviderRegistry {
         ([model, route]) =>
           !Object.hasOwn(profile.models, model) ||
           !validProviderRoute({
+            apiKeyRef: profile.apiKeyRef,
             protocol: route.protocol ?? profile.protocol,
             baseURL: route.baseURL ?? profile.baseURL,
             ...(route.connectTimeoutMs !== undefined ? { connectTimeoutMs: route.connectTimeoutMs } : {}),
@@ -202,6 +207,11 @@ export function createModelGateway(
     const openCodeGo = isOpenCodeGoEndpoint(new URL(profile.baseURL));
     const transport: typeof fetch = (input, init) => {
       const headers = new Headers(init?.headers);
+      if (profile.apiKeyRef === NO_PROVIDER_CREDENTIAL) {
+        headers.delete('authorization');
+        headers.delete('x-api-key');
+        headers.delete('x-goog-api-key');
+      }
       const userAgent = headers.get('user-agent');
       headers.set('user-agent', userAgent ? `${saturnUserAgent} ${userAgent}` : saturnUserAgent);
       if (openCodeGo) headers.set('x-opencode-session', request.agentSessionId);
@@ -493,8 +503,9 @@ async function resolveAuthentication(profile: ProviderProfile, credentials: Cred
       headers[key] = resolved;
       if (value.kind === 'secret_ref') secrets.push(resolved);
     }
-    const apiKey = await credentials.resolve(profile.apiKeyRef);
-    secrets.push(apiKey);
+    const apiKey =
+      profile.apiKeyRef === NO_PROVIDER_CREDENTIAL ? '' : await credentials.resolve(profile.apiKeyRef);
+    if (profile.apiKeyRef !== NO_PROVIDER_CREDENTIAL) secrets.push(apiKey);
     if (secrets.some((secret) => !secret.trim())) throw new GatewayError('auth');
     return { apiKey, headers, secrets };
   } catch {
@@ -740,6 +751,7 @@ function validateSdkResponse(
 ): void {
   const outputItems = raw.outputItems;
   const sdkCalls = new Map(sdk.toolCalls.map((call) => [call.toolCallId, call]));
+  const nativeCallIds = new Set(toolCalls.map((call) => call.providerCallId));
   const texts = sdk.content?.filter((part) => part.type === 'text') ?? [];
   const textById = new Map<string, string>();
   for (const part of texts) {
@@ -766,12 +778,14 @@ function validateSdkResponse(
   if (
     sdk.response.id !== raw.id ||
     !textMatches ||
-    sdk.toolCalls.length !== toolCalls.length ||
-    sdkCalls.size !== toolCalls.length ||
+    sdkCalls.size !== sdk.toolCalls.length ||
+    sdk.toolCalls.some((call) => !nativeCallIds.has(call.toolCallId)) ||
     toolCalls.some((call) => {
       const normalized = sdkCalls.get(call.providerCallId);
+      // The SDK may omit a malformed call. Keep its native identity and invalid arguments
+      // so the executor can answer that exact call with INVALID_ARGUMENTS.
+      if (!normalized) return call.arguments.kind !== 'invalid';
       return (
-        !normalized ||
         normalized.toolName !== outputItems[call.outputIndex]!.value.name ||
         (call.arguments.kind === 'json' &&
           canonicalJson(normalized.input) !== canonicalJson(call.arguments.value))

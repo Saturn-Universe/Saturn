@@ -18,6 +18,32 @@ import {
 import { runtimeHarness } from './fixtures/runtime-fixtures.js';
 import { config } from './fixtures/event-fixtures.js';
 
+it('charges unknown transient usage once for a retried model call group', async () => {
+  const f = await runtimeHarness({
+    config,
+    model(_body, index) {
+      return index < 2
+        ? { status: 503, response: { error: { code: 'server_error' } }, headers: { 'retry-after': '0' } }
+        : { response: nativeResponse() };
+    },
+  });
+  try {
+    await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+    const attempts = await f.store.stateReader.modelAttempts(f.task.turnId);
+    expect(attempts.map(({ status }) => status)).toEqual(['failed', 'failed', 'responded']);
+    const state = await f.store.stateReader.run(f.task.runId);
+    expect(state).toMatchObject({
+      status: 'completed',
+      unknownUsageRequests: 2,
+      unknownUsageTokens: attempts[0]!.request.budget.reservedTotalTokens,
+    });
+    await f.store.rebuild();
+    expect(await f.store.stateReader.run(f.task.runId)).toEqual(state);
+  } finally {
+    await f.close();
+  }
+});
+
 it('records each bounded retry before POST, freezes the request, and never commits partial failures', async () => {
   let pending: () => Promise<boolean> = async () => false;
   const observed: boolean[] = [];

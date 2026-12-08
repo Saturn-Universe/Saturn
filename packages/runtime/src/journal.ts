@@ -1,3 +1,4 @@
+import { RuntimeError } from '@saturn-universe/core';
 import type { RuntimeJournal, EventIntent, EventId, CommandId, JournalWriter } from '@saturn-universe/core';
 import type { CommandDependencies } from './command-dependencies.js';
 
@@ -19,15 +20,23 @@ export function createRuntimeJournal(d: JournalDependencies): RuntimeJournal {
     receipt(key, command) {
       return d.receipt(key, d.hash(command));
     },
-    append(key, events, turnId, command, actor = { kind: 'runtime', id: 'saturn' }) {
-      return d.reader.appendJournal({
-        commandId: key as CommandId,
-        commandHash: d.hash(command ?? defaultCommand(events)),
-        actor,
-        hostEpoch: d.epoch,
-        events,
-        ...(turnId === undefined ? {} : { turnId }),
-      });
+    async append(key, events, turnId, command, actor = { kind: 'runtime', id: 'saturn' }) {
+      const commandHash = d.hash(command ?? defaultCommand(events));
+      try {
+        return await d.reader.appendJournal({
+          commandId: key as CommandId,
+          commandHash,
+          actor,
+          hostEpoch: d.epoch,
+          events,
+          ...(turnId === undefined ? {} : { turnId }),
+        });
+      } catch (error) {
+        if (!(error instanceof RuntimeError) || error.code !== 'VERSION_CONFLICT') throw error;
+        const committed = await d.receipt(key, commandHash);
+        if (committed) return committed;
+        throw error;
+      }
     },
   };
 }

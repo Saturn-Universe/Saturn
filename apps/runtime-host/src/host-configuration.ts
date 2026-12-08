@@ -116,6 +116,7 @@ export async function loadProviderConfiguration(
     const defaultProfile =
       workspace.defaultProfile ??
       (userDefault && userProfileNames.has(userDefault) ? userDefault : undefined);
+    const snapshotExclude = workspace.sandboxSnapshotExclude ?? userCatalog.sandboxSnapshotExclude;
     catalog = {
       ...workspace,
       profiles: [...workspace.profiles, ...userProfiles],
@@ -126,6 +127,7 @@ export async function loadProviderConfiguration(
         ...workspace.providers,
       },
       ...(defaultProfile ? { defaultProfile } : {}),
+      ...(snapshotExclude !== undefined ? { sandboxSnapshotExclude: snapshotExclude } : {}),
     };
   }
 

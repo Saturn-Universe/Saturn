@@ -129,6 +129,8 @@ it('rolls back v2 identity with events, heads, checkpoint and receipt and preser
     const {
       runtimeOverrides: _overrides,
       teamMaxConcurrency: _teamCap,
+      workerSoftCheckpointMs: _workerSoftCheckpoint,
+      workerSoftCheckpointOnce: _workerSoftCheckpointOnce,
       ...legacyPreparedConfig
     } = preparedConfig;
     const legacyCommand = {

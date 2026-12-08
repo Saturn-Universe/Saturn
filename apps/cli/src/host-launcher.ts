@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { matchesModeSelector, parseHostStatusResult } from '@saturn-universe/protocol';
-import type { HostStatusSnapshot, ModeSummary } from '@saturn-universe/protocol';
+import type { HostStatusSnapshot, ModeSummary, PermissionMode } from '@saturn-universe/protocol';
 import { request } from './client.js';
 import { CliError, isHostConnectionError, safeCode } from './cli-diagnostics.js';
 import { sendHostCommand } from './host-command.js';
@@ -28,7 +28,7 @@ export interface ManagedHost {
 }
 
 export const DEFAULT_HOST_READY_TIMEOUT_MS = 60_000;
-const HOST_SHUTDOWN_TIMEOUT_MS = 14_000;
+const HOST_SHUTDOWN_TIMEOUT_MS = 24_000;
 const HOST_SHUTDOWN_REQUEST_TIMEOUT_MS = 2000;
 
 export function resolveHostReadyTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
@@ -88,15 +88,54 @@ function parseHostStartupError(stderrText: string): CliError | undefined {
   return undefined;
 }
 
-export async function inspectHostModes(root: string): Promise<readonly ModeSummary[]> {
+export async function inspectHostModes(root: string, signal?: AbortSignal): Promise<readonly ModeSummary[]> {
   const hostEntry = await resolveHostEntry();
   try {
     const { stdout } = await promisify(execFile)(process.execPath, [hostEntry, root, '--inspect-modes'], {
       timeout: resolveHostReadyTimeoutMs(),
       windowsHide: true,
+      signal,
     });
     return JSON.parse(stdout) as ModeSummary[];
   } catch (error) {
+    signal?.throwIfAborted();
+    const { stderr } = error as { stderr?: string };
+    throw (stderr && parseHostStartupError(stderr)) || new CliError('HOST_UNAVAILABLE');
+  }
+}
+
+export async function inspectHostPermission(
+  root: string,
+  mode: string | undefined,
+  signal: AbortSignal,
+): Promise<PermissionMode | undefined> {
+  const currentMode =
+    mode ??
+    (
+      await sendHostCommand(
+        root,
+        { type: 'host.status' },
+        {
+          timeoutMs: 1_000,
+          signal,
+        },
+      ).catch(() => undefined)
+    )?.activeMode.ref;
+  signal.throwIfAborted();
+  const entry = await resolveHostEntry();
+  try {
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      [entry, root, '--inspect-permission', ...(currentMode ? ['--mode', currentMode] : [])],
+      { timeout: resolveHostReadyTimeoutMs(), windowsHide: true, signal },
+    );
+    const { permissionMode } = JSON.parse(stdout) as { permissionMode?: unknown };
+    if (permissionMode === 'default' || permissionMode === 'strict' || permissionMode === 'full')
+      return permissionMode;
+    if (permissionMode !== undefined) throw new CliError('INVALID_REPLY');
+  } catch (error) {
+    if (error instanceof CliError) throw error;
+    signal.throwIfAborted();
     const { stderr } = error as { stderr?: string };
     throw (stderr && parseHostStartupError(stderr)) || new CliError('HOST_UNAVAILABLE');
   }

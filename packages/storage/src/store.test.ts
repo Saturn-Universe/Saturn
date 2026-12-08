@@ -148,25 +148,217 @@ describe('real worker SQLite commits', () => {
     }
   });
 
-  it('marks storage unavailable when the worker stops replying to an admitted request', async () => {
-    const root = await mkdtemp(path.resolve('.tmp/storage-worker-stall-'));
+  it.each([false, true])(
+    'probes and replaces an unresponsive worker under the original Host lease (packed=%s)',
+    async (packed) => {
+      const root = await mkdtemp(path.resolve('.tmp/storage-worker-stall-'));
+      const filename = path.join(root, 'runtime.sqlite');
+      if (packed) {
+        const seed = await openSqliteStore({ filename, instanceId: 'seed' });
+        await seed.close();
+        await compactSqliteHistory(filename);
+      }
+      const store = await openSqliteStore({
+        filename,
+        instanceId: 'owner',
+        stallTimeoutMs: 100,
+      });
+      const post = vi
+        .spyOn(Worker.prototype, 'postMessage')
+        .mockImplementationOnce(() => {})
+        .mockImplementationOnce(() => {});
+      try {
+        const epoch = store.epoch;
+        await expect(store.head()).resolves.toBe('0');
+        const methods = post.mock.calls.map(([message]) => message.method);
+        expect(methods).toEqual(['head', 'head', 'open', 'head', 'head']);
+        expect(post.mock.contexts[1]).not.toBe(post.mock.contexts[2]);
+        expect(store.failure).toBeUndefined();
+        expect(store.epoch).toBe(epoch);
+        await expect(store.commit(request(epoch, [workspace(root)]))).resolves.toMatchObject({
+          lastPosition: '1',
+        });
+      } finally {
+        post.mockRestore();
+        await store.close().catch(() => undefined);
+      }
+    },
+  );
+
+  it('recovers a lost commit reply without appending the same events twice', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/storage-worker-lost-commit-'));
     const store = await openSqliteStore({
       filename: path.join(root, 'runtime.sqlite'),
       instanceId: 'owner',
       stallTimeoutMs: 100,
     });
-    const post = vi.spyOn(Worker.prototype, 'postMessage').mockImplementationOnce(() => {});
+    const intent = request(store.epoch, [workspace(root)]);
+    const notifications: EventPosition[] = [];
+    const unsubscribe = store.subscribe((cursor) => notifications.push(cursor));
+    const post = vi.spyOn(Worker.prototype, 'postMessage');
+    const originalEmit = Worker.prototype.emit;
+    let dropped = false;
+    const emit = vi.spyOn(Worker.prototype, 'emit').mockImplementation(function (
+      this: Worker,
+      event,
+      ...args: unknown[]
+    ) {
+      const reply = args[0] as { value?: { commandId?: string; deduplicated?: boolean } } | undefined;
+      if (
+        event === 'message' &&
+        reply?.value?.commandId === intent.commandId &&
+        !reply.value.deduplicated &&
+        !dropped
+      ) {
+        dropped = true;
+        return true;
+      }
+      return originalEmit.call(this, event, ...args);
+    });
     try {
-      const failure = await store.head().catch((error: unknown) => error);
-      expect(failure).toMatchObject({
-        code: 'STORAGE_UNAVAILABLE',
-        message: 'storage worker stopped responding',
+      await expect(store.commit(intent)).resolves.toMatchObject({
+        commandId: intent.commandId,
+        deduplicated: true,
+        events: [{ id: intent.events[0]!.id }],
+        lastPosition: '1',
       });
-      expect(store.failure).toBe(failure);
-      await expect(store.head()).rejects.toBe(failure);
+      expect(dropped).toBe(true);
+      expect(post.mock.calls.map(([message]) => message.method)).toEqual(['commit', 'head', 'commit']);
+      expect(notifications).toEqual(['1']);
+      expect(await store.head()).toBe('1');
+      expect(await store.readGlobal('0' as EventPosition, '1' as EventPosition, 10)).toHaveLength(1);
     } finally {
       post.mockRestore();
-      await store.close().catch(() => undefined);
+      emit.mockRestore();
+      unsubscribe();
+      await store.close();
+    }
+  });
+
+  it('refuses to reopen a failed worker after another Host has acquired the database lease', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/storage-worker-expired-lease-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const onFailure = vi.fn();
+    const first = await openSqliteStore({ filename, instanceId: 'old', stallTimeoutMs: 100, onFailure });
+    const second = await openSqliteStore({ filename, instanceId: 'new' });
+    const post = vi
+      .spyOn(Worker.prototype, 'postMessage')
+      .mockImplementationOnce(() => {})
+      .mockImplementationOnce(() => {});
+    try {
+      await expect(first.head()).rejects.toMatchObject({
+        code: 'STORAGE_UNAVAILABLE',
+        cause: { code: 'STALE_HOST' },
+      });
+      expect(onFailure).toHaveBeenCalledExactlyOnceWith(first.failure);
+      await expect(second.commit(request(second.epoch, [workspace(root)]))).resolves.toMatchObject({
+        lastPosition: '1',
+      });
+    } finally {
+      post.mockRestore();
+      await first.close().catch(() => undefined);
+      await second.close();
+    }
+  });
+
+  it.each([
+    { lostReplay: false, probeFailed: false },
+    { lostReplay: true, probeFailed: false },
+    { lostReplay: true, probeFailed: true },
+  ])(
+    'leaves requests after a FIFO probe alone (earlier replay lost=$lostReplay, probe failed=$probeFailed)',
+    async ({ lostReplay, probeFailed }) => {
+      const root = await mkdtemp(path.resolve('.tmp/storage-probe-fifo-'));
+      const store = await openSqliteStore({
+        filename: path.join(root, 'runtime.sqlite'),
+        instanceId: 'owner',
+        stallTimeoutMs: 100,
+      });
+      const originalPost = Worker.prototype.postMessage;
+      const originalEmit = Worker.prototype.emit;
+      let missingId: number | undefined;
+      let failingProbeId: number | undefined;
+      let probes = 0;
+      let newer: Promise<PromiseSettledResult<unknown>[]> | undefined;
+      const post = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
+        this: Worker,
+        message,
+      ) {
+        if (missingId === undefined) {
+          missingId = message.id;
+          return;
+        }
+        if (lostReplay && message.id === missingId) return;
+        originalPost.call(this, message);
+        if (
+          !newer &&
+          message.method === 'head' &&
+          message.id !== missingId &&
+          ++probes === (lostReplay ? 2 : 1)
+        ) {
+          if (probeFailed) failingProbeId = message.id;
+          newer = Promise.allSettled([store.backup(path.join(root, 'backup.sqlite')), store.head()]);
+        }
+      });
+      const emit = vi.spyOn(Worker.prototype, 'emit').mockImplementation(function (
+        this: Worker,
+        event,
+        ...args: unknown[]
+      ) {
+        if (
+          event === 'message' &&
+          failingProbeId !== undefined &&
+          (args[0] as { id: number }).id === failingProbeId
+        )
+          return originalEmit.call(this, event, {
+            id: failingProbeId,
+            error: { code: 'STORAGE_BUSY', message: 'Injected probe read failure' },
+          });
+        return originalEmit.call(this, event, ...args);
+      });
+      try {
+        const earlier = store.head();
+        if (lostReplay) await expect(earlier).rejects.toMatchObject({ code: 'STORAGE_UNAVAILABLE' });
+        else await expect(earlier).resolves.toBe('0');
+        expect(await newer).toEqual([
+          { status: 'fulfilled', value: expect.objectContaining({ through: '0' }) },
+          { status: 'fulfilled', value: '0' },
+        ]);
+        const requests = post.mock.calls.map(([message]) => message);
+        expect(requests.map(({ method }) => method)).toEqual(
+          lostReplay
+            ? ['head', 'head', 'head', 'head', 'backup', 'head']
+            : ['head', 'head', 'backup', 'head', 'head'],
+        );
+        expect(requests.filter(({ id }) => id === missingId)).toHaveLength(2);
+        expect(store.failure).toBeUndefined();
+      } finally {
+        post.mockRestore();
+        emit.mockRestore();
+        await store.close();
+      }
+    },
+  );
+
+  it('retries a rolled-back SQLite busy write and continues queued reads', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/storage-sqlite-busy-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const store = await openSqliteStore({ filename, instanceId: 'owner' });
+    const lock = new Sqlite(filename);
+    lock.exec('BEGIN IMMEDIATE');
+    const post = vi.spyOn(Worker.prototype, 'postMessage');
+    const unlock = setTimeout(() => lock.exec('ROLLBACK'), 300);
+    try {
+      const committed = store.commit(request(store.epoch, [workspace(root)]));
+      await expect(store.head()).resolves.toBe('0');
+      await expect(committed).resolves.toMatchObject({ lastPosition: '1' });
+      expect(post.mock.calls.filter(([message]) => message.method === 'commit').length).toBeGreaterThan(1);
+      expect(store.failure).toBeUndefined();
+    } finally {
+      clearTimeout(unlock);
+      post.mockRestore();
+      lock.close();
+      await store.close();
     }
   });
 

@@ -222,6 +222,7 @@ function mergeSandbox(
         }
       : undefined;
   const fallbackPolicy = raw?.fallback_policy ?? base?.fallbackPolicy;
+  const snapshotExclude = raw?.snapshot_exclude ?? base?.snapshotExclude;
   const allowTargetServices = raw?.allow_target_services ?? base?.allowTargetServices;
   const workerAllowTargetServices = raw?.worker_allow_target_services ?? base?.workerAllowTargetServices;
   const maxTargetsPerRun = raw?.max_targets_per_run ?? base?.maxTargetsPerRun;
@@ -243,6 +244,7 @@ function mergeSandbox(
     ...(tmpfsSizeMb !== undefined ? { tmpfsSizeMb } : {}),
     ...(resources !== undefined && Object.keys(resources).length ? { resources } : {}),
     ...(retention !== undefined ? { retention } : {}),
+    ...(snapshotExclude !== undefined ? { snapshotExclude: [...snapshotExclude] } : {}),
     ...(fallbackPolicy !== undefined ? { fallbackPolicy } : {}),
     ...(allowTargetServices !== undefined ? { allowTargetServices } : {}),
     ...(workerAllowTargetServices !== undefined ? { workerAllowTargetServices } : {}),
@@ -374,7 +376,12 @@ export function resolveActiveMode(catalog: ProviderCatalog | undefined, requeste
   for (const [ref, raw] of Object.entries(catalog?.modes ?? {})) {
     registry.set(ref, configureMode(ref, raw, registry.get(ref)));
   }
-  const availableModes = Array.from(registry.values(), ({ definition }) => definition);
+  const availableModes = Array.from(registry.values(), ({ definition }) => {
+    const sandbox = definition.sandbox;
+    if (!sandbox || sandbox.snapshotExclude !== undefined || catalog?.sandboxSnapshotExclude === undefined)
+      return definition;
+    return { ...definition, sandbox: { ...sandbox, snapshotExclude: [...catalog.sandboxSnapshotExclude] } };
+  });
   const raw = requested ?? catalog?.runDefaults?.mode_ref ?? DEFAULT_MODE_REF;
   const activeMode = resolveModeSelector(raw, availableModes);
   if (!activeMode) throw new RuntimeError('INVALID_CONFIG', `Unknown mode: ${raw}`);

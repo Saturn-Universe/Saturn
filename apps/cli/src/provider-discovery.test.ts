@@ -6,6 +6,20 @@ const key = 'fixture-key';
 const json = (data: unknown) => Response.json(data);
 
 describe('provider endpoint discovery', () => {
+  it('discovers local models without sending an authorization header', async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockImplementation(async () => json({ data: [{ id: 'llama3' }] }));
+    await expect(
+      probeProviderEndpoint('http://localhost:11434/v1', '', { fetch, preferredProtocol: 'openai-chat' }),
+    ).resolves.toMatchObject({ models: [{ id: 'llama3' }], protocol: 'openai-chat' });
+    expect(fetch).toHaveBeenCalled();
+    for (const [, request] of fetch.mock.calls)
+      expect(new Headers(request?.headers).has('authorization')).toBe(false);
+    fetch.mockClear();
+    await probeProviderEndpoint('http://localhost.example:11434/v1', '', { fetch });
+    expect(fetch).not.toHaveBeenCalled();
+  });
   it.each(['go', 'zen'] as const)('reads the OpenCode %s catalog and maps model routes', async (catalog) => {
     const suffix = catalog === 'go' ? '/go' : '';
     const baseUrl = 'https://opencode.ai/inference' + suffix;

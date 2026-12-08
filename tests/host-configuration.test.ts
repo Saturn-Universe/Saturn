@@ -69,7 +69,7 @@ it('loads an explicit non-loopback model gateway from the environment without a 
   ).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
 });
 
-it('overlays the selected route while retaining the configured profiles for frozen Runs', async () => {
+it('overlays a different origin without carrying over credentials and retains frozen profiles', async () => {
   const root = await mkdtemp(path.resolve('.tmp/provider-env-overlay-'));
   const home = path.join(root, 'home');
   await mkdir(path.join(root, '.saturn'));
@@ -84,7 +84,7 @@ it('overlays the selected route while retaining the configured profiles for froz
     baseURL: 'http://new-gateway.internal/v1',
     modelId: 'fixture',
     protocol: 'openai-responses',
-    credentialRef: 'env:AUDIT_HOST_SYNTHETIC_KEY',
+    credentialRef: 'env:SATURN_PROVIDER_API_KEY',
   });
   expect(selectProfile(configured.catalog!, { profile: 'host' })).toEqual(
     selectProfile(catalog, { profile: 'host' }),

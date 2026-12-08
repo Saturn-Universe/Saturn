@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { isTerminalRunStatus } from '@saturn-universe/protocol';
-import type { TerminalRunStatus } from '@saturn-universe/protocol';
+import type { RunProgressPage, TerminalRunStatus } from '@saturn-universe/protocol';
 import { MAX_HOST_REQUEST_TIMEOUT_MS, type HostTarget } from './client.js';
 import { CliError, isHostConnectionError } from './cli-diagnostics.js';
 import { integer, runProgressCommand } from './commands.js';
@@ -21,6 +21,7 @@ export async function attach(
   cursor: string;
   status?: TerminalRunStatus | 'paused';
   pauseReason?: string;
+  completionWarning?: RunProgressPage['completionWarning'];
   detached?: boolean;
 }> {
   const pollMs = integer(args.values['poll-ms'], 250, 60000);
@@ -58,6 +59,7 @@ export async function attach(
         page.status,
         page.pauseReason,
         page.completionGuardReason,
+        page.completionWarning,
         page.pluginBlock?.code,
         page.pluginBlock?.message,
         page.draft?.requestId,
@@ -77,6 +79,7 @@ export async function attach(
           cursor,
           status: page.status,
           ...(page.pauseReason ? { pauseReason: page.pauseReason } : {}),
+          ...(page.completionWarning ? { completionWarning: page.completionWarning } : {}),
         };
       if (page.hasMore) continue;
     } catch (error) {

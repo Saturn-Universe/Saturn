@@ -151,8 +151,141 @@ export interface WorkspaceToolsOptions {
   readonly legacyShell?: boolean;
 }
 
-// Approved processes and file changes share a queue for overlapping paths.
-const workspaceWriters = new Map<string, Map<string, Promise<void>>>();
+export interface ToolLock {
+  release(): void;
+  quarantine(): void;
+}
+
+type LockHolder = { readonly keys: readonly string[]; quarantined: boolean };
+type LockWaiter = {
+  readonly keys: readonly string[];
+  grant(lock: ToolLock): void;
+  reject(error: unknown): void;
+};
+
+export class ToolLocks {
+  private readonly holders = new Set<LockHolder>();
+  private readonly queue: LockWaiter[] = [];
+
+  constructor(private readonly overlaps = (first: string, second: string) => first === second) {}
+
+  async acquire(keys: readonly string[], signal: AbortSignal, onWaiting?: () => void): Promise<ToolLock> {
+    signal.throwIfAborted();
+    if (this.conflicts(keys, this.holders) || this.conflicts(keys, this.queue)) onWaiting?.();
+    return new Promise((resolve, reject) => {
+      const removeListener = () => signal.removeEventListener('abort', abort);
+      const waiter: LockWaiter = {
+        keys,
+        grant: (lock) => {
+          removeListener();
+          resolve(lock);
+        },
+        reject: (error) => {
+          removeListener();
+          reject(error);
+        },
+      };
+      const abort = () => {
+        const index = this.queue.indexOf(waiter);
+        if (index < 0) return;
+        this.queue.splice(index, 1);
+        waiter.reject(signal.reason);
+        this.drain();
+      };
+      this.queue.push(waiter);
+      signal.addEventListener('abort', abort, { once: true });
+      if (signal.aborted) abort();
+      else this.drain();
+    });
+  }
+
+  private conflicts(keys: readonly string[], entries: Iterable<{ readonly keys: readonly string[] }>) {
+    for (const entry of entries)
+      if (entry.keys.some((other) => keys.some((key) => this.overlaps(key, other)))) return true;
+    return false;
+  }
+
+  private drain() {
+    const quarantined = [...this.holders].filter((holder) => holder.quarantined);
+    const waiting: LockWaiter[] = [];
+    for (const waiter of this.queue.splice(0)) {
+      if (this.conflicts(waiter.keys, quarantined)) {
+        waiter.reject(new RuntimeError('WORKSPACE_WRITE_BUSY', 'A previous tool may still be writing'));
+        continue;
+      }
+      // Reserve multi-path writes in one step. Later overlapping callers cannot jump the queue.
+      if (this.conflicts(waiter.keys, this.holders) || this.conflicts(waiter.keys, waiting)) {
+        waiting.push(waiter);
+        continue;
+      }
+      const holder = { keys: waiter.keys, quarantined: false };
+      this.holders.add(holder);
+      waiter.grant({
+        release: () => {
+          if (this.holders.delete(holder)) this.drain();
+        },
+        quarantine: () => {
+          if (!this.holders.has(holder) || holder.quarantined) return;
+          holder.quarantined = true;
+          this.drain();
+        },
+      });
+    }
+    this.queue.push(...waiting);
+  }
+}
+
+// Commands and file changes use the same path-based lock, including across Runs.
+const workspaceWriters = new ToolLocks((a, b) => isContainedPath(a, b) || isContainedPath(b, a));
+
+type WorkspaceWriteOptions = {
+  readonly files?: boolean;
+  readonly containerId?: string;
+  confirmProcessExit?(processId: string): Promise<boolean>;
+};
+
+type WorkspaceProcessFence = {
+  containerId?: string;
+  processId?: string;
+  confirmTermination?: () => Promise<boolean>;
+  confirmed: boolean;
+  release?: () => void;
+};
+
+const workspaceProcessFences = new Set<WorkspaceProcessFence>();
+
+function confirmWorkspaceProcessStopped(processId: string): void {
+  for (const fence of workspaceProcessFences) {
+    if (fence.processId !== processId) continue;
+    fence.confirmed = true;
+    fence.release?.();
+  }
+}
+
+export function confirmWorkspaceContainerStopped(containerId: string): void {
+  for (const fence of workspaceProcessFences) {
+    if (fence.containerId !== containerId) continue;
+    fence.confirmed = true;
+    fence.release?.();
+  }
+}
+
+export function isWorkspaceContainerWriteQuarantined(containerId: string): boolean {
+  for (const fence of workspaceProcessFences) {
+    if (fence.containerId === containerId && fence.release) return true;
+  }
+  return false;
+}
+
+function unconfirmedTermination(result: unknown): { readonly processId?: string } | undefined {
+  const observation = result as ToolObservation | undefined;
+  if (observation?.effect !== 'unknown') return;
+  const payload = observation.outcome?.data;
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+  const data = payload as Readonly<Record<string, JsonValue>>;
+  if (data.termination_confirmed !== false && data.terminationConfirmed !== false) return;
+  return typeof data.process_id === 'string' ? { processId: data.process_id } : {};
+}
 
 export function normalizedWritePath(resource: string): string {
   const absolute = path.resolve(resolvedWorkspacePath(resource));
@@ -163,34 +296,87 @@ async function withWorkspaceWrite<T>(
   root: string,
   context: ToolContext,
   targets: readonly string[],
-  run: () => Promise<T>,
-  files = false,
+  run: (
+    trackProcess: (processId: string) => void,
+    trackContainer: (containerId: string, confirmTermination?: () => Promise<boolean>) => void,
+  ) => Promise<T>,
+  options: WorkspaceWriteOptions = {},
 ): Promise<T> {
   const assigned = context.workspaceWriteDirectory;
   const insideAssignment =
     assigned &&
     isContainedPath(root, assigned) &&
     targets.every((target) => isContainedPath(assigned, target));
-  const keys = (files && !assigned ? targets : [insideAssignment ? assigned : root]).map(normalizedWritePath);
-  const rootKey = normalizedWritePath(root);
-  let writers = workspaceWriters.get(rootKey);
-  if (!writers) workspaceWriters.set(rootKey, (writers = new Map()));
-  const previous = [...writers].flatMap(([other, pending]) =>
-    keys.some((key) => isContainedPath(other, key) || isContainedPath(key, other)) ? [pending] : [],
+  const keys = (options.files && !assigned ? targets : [insideAssignment ? assigned : root]).map(
+    normalizedWritePath,
   );
-  let release!: () => void;
-  const next = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  for (const key of keys) writers.set(key, next);
-  await Promise.all(previous);
+  const lock = await workspaceWriters.acquire(keys, context.signal);
+  let quarantineTimer: ReturnType<typeof setTimeout> | undefined;
+  const fence: WorkspaceProcessFence | undefined =
+    options.containerId || options.confirmProcessExit
+      ? { ...(options.containerId ? { containerId: options.containerId } : {}), confirmed: false }
+      : undefined;
+  if (fence) workspaceProcessFences.add(fence);
+  const quarantine = () => {
+    quarantineTimer = setTimeout(() => lock.quarantine(), 5000);
+    quarantineTimer.unref();
+  };
   try {
     context.signal.throwIfAborted();
-    return await run();
+    context.signal.addEventListener('abort', quarantine, { once: true });
+    const result = await run(
+      (processId) => {
+        if (fence) fence.processId = processId;
+      },
+      (containerId, confirmTermination) => {
+        if (!fence) return;
+        if (fence.containerId !== containerId) {
+          fence.containerId = containerId;
+          fence.confirmed = false;
+        }
+        if (confirmTermination) fence.confirmTermination = confirmTermination;
+      },
+    );
+    const pending = fence && !fence.confirmed && unconfirmedTermination(result);
+    const processId = pending ? (pending.processId ?? fence.processId) : undefined;
+    if (pending && (processId || fence.containerId || fence.confirmTermination)) {
+      if (processId) fence.processId = processId;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      fence.release = () => {
+        clearTimeout(timer);
+        workspaceProcessFences.delete(fence);
+        lock.release();
+      };
+      lock.quarantine();
+      const confirmProcessExit = options.confirmProcessExit;
+      const confirmExit =
+        fence.confirmTermination ??
+        (processId && confirmProcessExit ? () => confirmProcessExit(processId) : undefined);
+      if (confirmExit) {
+        const probe = () => {
+          timer = setTimeout(() => {
+            void confirmExit()
+              .catch(() => false)
+              .then((confirmed) => {
+                if (!workspaceProcessFences.has(fence)) return;
+                if (!confirmed) probe();
+                else if (processId) confirmWorkspaceProcessStopped(processId);
+                else fence.release?.();
+              });
+          }, 1000);
+          timer.unref();
+        };
+        probe();
+      }
+    }
+    return result;
   } finally {
-    release();
-    for (const key of keys) if (writers.get(key) === next) writers.delete(key);
-    if (writers.size === 0) workspaceWriters.delete(rootKey);
+    context.signal.removeEventListener('abort', quarantine);
+    clearTimeout(quarantineTimer);
+    if (!fence?.release) {
+      if (fence) workspaceProcessFences.delete(fence);
+      lock.release();
+    }
   }
 }
 
@@ -200,7 +386,7 @@ function withFileWrite<T>(
   targets: readonly string[],
   run: () => Promise<T>,
 ): Promise<T> {
-  return withWorkspaceWrite(root, context, targets, run, true);
+  return withWorkspaceWrite(root, context, targets, run, { files: true });
 }
 
 export function createWorkspaceTools(
@@ -226,6 +412,16 @@ export function createWorkspaceTools(
     context.kind === 'container' || context.hostWorkspaceRoot !== undefined;
   const workspaceWriteRoot = (context: ResolvedExecutionContext): string =>
     context.hostWorkspaceRoot ?? context.effectiveRoot;
+  const processFenceOptions = (
+    context: ToolContext,
+    target: ResolvedExecutionContext,
+  ): WorkspaceWriteOptions => ({
+    ...(target.kind === 'container' && target.containerId ? { containerId: target.containerId } : {}),
+    async confirmProcessExit(processId) {
+      const result = await processes().read(processId, processScope(context), { waitMs: 0 });
+      return result.terminationConfirmed;
+    },
+  });
   const processOutputTarget = (context: ToolContext) => ({
     root: sandboxRoot(context.workingDirectory, targetFor(context)),
     key: [context.executionKey, context.attemptId],
@@ -666,21 +862,26 @@ export function createWorkspaceTools(
     input: ProcessInput,
     context: ToolContext,
     resources: readonly string[],
-    run: () => Promise<ToolObservation>,
-  ) =>
-    withWorkspaceWrite(
-      workspaceWriteRoot(executionContext(context.workingDirectory, targetFor(context))),
+    run: (
+      trackContainer: (containerId: string, confirmTermination?: () => Promise<boolean>) => void,
+    ) => Promise<ToolObservation>,
+  ) => {
+    const target = executionContext(context.workingDirectory, targetFor(context));
+    return withWorkspaceWrite(
+      workspaceWriteRoot(target),
       context,
       [resources[1]!],
-      async () => {
+      async (_trackProcess, trackContainer) => {
         if (
           JSON.stringify(await processResources(input, context.workingDirectory, targetFor(context))) !==
           JSON.stringify(resources)
         )
           throw new RuntimeError('APPROVAL_SCOPE_CHANGED', 'Resolved process resources have changed');
-        return run();
+        return run(trackContainer);
       },
+      processFenceOptions(context, target),
     );
+  };
 
   const shellResources = async (
     { command, cwd = '.', timeout_ms, yield_ms }: ShellInput,
@@ -973,7 +1174,7 @@ export function createWorkspaceTools(
       'non_idempotent_write',
       processResources,
       async (input, context, resources) =>
-        withProcessWrite(input, context, resources, () => {
+        withProcessWrite(input, context, resources, (onContainer) => {
           const target = targetFor(context);
           return executionContext(context.workingDirectory, target).backend.runCommand(
             {
@@ -985,6 +1186,7 @@ export function createWorkspaceTools(
               signal: context.signal,
               output: captureProcessOutput(context),
               effect: 'applied',
+              onContainer,
             },
             target,
           );
@@ -1089,7 +1291,7 @@ export function createWorkspaceTools(
         if (streamlined && yieldMs !== undefined) {
           const scope = processScope(context);
           const waitStartedAt = Date.now();
-          const start = async () => {
+          const start = async (onContainer: (containerId: string) => void) => {
             if ((await shellResources(input, context.workingDirectory, target))[0] !== cwd)
               throw new RuntimeError('APPROVAL_SCOPE_CHANGED', 'Resolved shell cwd has changed');
             const command = {
@@ -1100,7 +1302,13 @@ export function createWorkspaceTools(
                 : {}),
             };
             const startInput = ctx.backend.wrapStartProcess
-              ? ctx.backend.wrapStartProcess(command, target, context.executionKey)
+              ? await ctx.backend.wrapStartProcess(
+                  command,
+                  target,
+                  context.executionKey,
+                  context.signal,
+                  onContainer,
+                )
               : command;
             return processes().start(
               managedShell
@@ -1139,46 +1347,67 @@ export function createWorkspaceTools(
               : processObservation(value, processStartEffect(value), true);
           };
           if (input.yield_ms !== undefined)
-            return wait(await withWorkspaceWrite(workspaceWriteRoot(ctx), context, lockTargets, start));
+            return wait(
+              await withWorkspaceWrite(
+                workspaceWriteRoot(ctx),
+                context,
+                lockTargets,
+                (_trackProcess, trackContainer) => start(trackContainer),
+              ),
+            );
           // Implicit foreground waits retain the workspace write permit until exit or handoff.
-          return withWorkspaceWrite(workspaceWriteRoot(ctx), context, lockTargets, async () => {
-            const started = await start();
-            try {
-              return await wait(started);
-            } catch (error) {
-              if (!context.signal.aborted) throw error;
-              const stopped = await processes().stop(started.processId, scope);
-              return {
-                effect: stopped.terminationConfirmed ? 'applied' : 'unknown',
-                outcome: {
-                  status: 'cancelled',
-                  error: { code: 'CANCELLED', message: 'Shell command cancelled', retryable: false },
-                  data: {
-                    ...processData(stopped),
-                    terminationConfirmed: stopped.terminationConfirmed,
+          return withWorkspaceWrite(
+            workspaceWriteRoot(ctx),
+            context,
+            lockTargets,
+            async (trackProcess, trackContainer) => {
+              const started = await start(trackContainer);
+              trackProcess(started.processId);
+              try {
+                return await wait(started);
+              } catch (error) {
+                if (!context.signal.aborted) throw error;
+                const stopped = await processes().stop(started.processId, scope);
+                return {
+                  effect: stopped.terminationConfirmed ? 'applied' : 'unknown',
+                  outcome: {
+                    status: 'cancelled',
+                    error: { code: 'CANCELLED', message: 'Shell command cancelled', retryable: false },
+                    data: {
+                      ...processData(stopped),
+                      terminationConfirmed: stopped.terminationConfirmed,
+                    },
                   },
-                },
-              };
-            }
-          });
-        }
-        return withWorkspaceWrite(workspaceWriteRoot(ctx), context, lockTargets, async () => {
-          if ((await shellResources(input, context.workingDirectory, target))[0] !== cwd)
-            return failure('APPROVAL_SCOPE_CHANGED', 'Resolved shell cwd has changed');
-          const invocation = ctx.backend.shellInvocation(input.command, target);
-          return ctx.backend.runCommand(
-            {
-              program: invocation.program,
-              args: invocation.args,
-              cwd: cwd!,
-              timeoutMs: Math.min(input.timeout_ms ?? processTimeoutMs, maxShellTimeoutMs),
-              signal: context.signal,
-              output: captureProcessOutput(context),
-              effect: 'applied',
+                };
+              }
             },
-            target,
+            processFenceOptions(context, ctx),
           );
-        });
+        }
+        return withWorkspaceWrite(
+          workspaceWriteRoot(ctx),
+          context,
+          lockTargets,
+          async (_trackProcess, onContainer) => {
+            if ((await shellResources(input, context.workingDirectory, target))[0] !== cwd)
+              return failure('APPROVAL_SCOPE_CHANGED', 'Resolved shell cwd has changed');
+            const invocation = ctx.backend.shellInvocation(input.command, target);
+            return ctx.backend.runCommand(
+              {
+                program: invocation.program,
+                args: invocation.args,
+                cwd: cwd!,
+                timeoutMs: Math.min(input.timeout_ms ?? processTimeoutMs, maxShellTimeoutMs),
+                signal: context.signal,
+                output: captureProcessOutput(context),
+                effect: 'applied',
+                onContainer,
+              },
+              target,
+            );
+          },
+          processFenceOptions(context, ctx),
+        );
       },
       maxShellTimeoutMs,
     );
@@ -1331,7 +1560,7 @@ export function createWorkspaceTools(
       'non_idempotent_write',
       processResources,
       async (input, context, resources) =>
-        withProcessWrite(input, context, resources, async () => {
+        withProcessWrite(input, context, resources, async (onContainer) => {
           const target = targetFor(context);
           const ctx = executionContext(context.workingDirectory, target);
           const rawStart = {
@@ -1341,7 +1570,13 @@ export function createWorkspaceTools(
             ...(input.timeout_ms === undefined ? {} : { timeoutMs: input.timeout_ms }),
           };
           const startInput = ctx.backend.wrapStartProcess
-            ? ctx.backend.wrapStartProcess(rawStart, target, context.executionKey)
+            ? await ctx.backend.wrapStartProcess(
+                rawStart,
+                target,
+                context.executionKey,
+                context.signal,
+                onContainer,
+              )
             : rawStart;
           const value = await processes().start(
             startInput,
@@ -1462,6 +1697,7 @@ export function createWorkspaceTools(
         handleResources,
         async (input, context) => {
           const value = await processes().stop(input.process_id, processScope(context));
+          if (value.terminationConfirmed) confirmWorkspaceProcessStopped(input.process_id);
           return value.terminationConfirmed || value.status === 'exited'
             ? processObservation(value, value.terminationConfirmed ? 'applied' : 'none')
             : {

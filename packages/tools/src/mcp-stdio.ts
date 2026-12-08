@@ -13,12 +13,15 @@ import {
 } from './mcp-wire.js';
 import type { McpTransport, RpcMessage } from './mcp-wire.js';
 
+const stderrLimit = 4 * 1024;
+
 export function stdioTransport(
   command: string,
   args: readonly string[],
   cwd: string,
   customEnv?: Readonly<Record<string, string>>,
   imageResults = false,
+  onFailureStderr?: (tail: string) => void,
 ): McpTransport {
   const env: NodeJS.ProcessEnv = {};
   for (const key of ['PATH', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR', 'LANG'])
@@ -35,7 +38,7 @@ export function stdioTransport(
     env,
     shell: false,
     windowsHide: true,
-    stdio: ['pipe', 'pipe', 'ignore'],
+    stdio: ['pipe', 'pipe', 'pipe'],
   });
   const pending = new Map<
     number,
@@ -43,22 +46,43 @@ export function stdioTransport(
   >();
   let nextId = 0;
   let failed = false;
+  let unexpectedFailure = false;
+  let stderr = Buffer.alloc(0);
   let closePromise: Promise<void> | undefined;
-  const exited = new Promise<void>((resolve) => child.once('close', () => resolve()));
-  function fail() {
+  if (onFailureStderr) {
+    child.stderr.on('data', (chunk: Buffer) => {
+      const tail = chunk.subarray(-stderrLimit);
+      stderr = Buffer.concat([stderr.subarray(Math.max(0, stderr.length + tail.length - stderrLimit)), tail]);
+    });
+  } else {
+    child.stderr.resume();
+  }
+  child.stderr.on('error', () => {});
+  const exited = new Promise<void>((resolve) =>
+    child.once('close', () => {
+      if (!closePromise || unexpectedFailure) {
+        const tail = stderr.toString('utf8');
+        if (tail) onFailureStderr?.(tail);
+      }
+      resolve();
+    }),
+  );
+  function fail(error = new McpError('MCP server disconnected')) {
     if (failed) return;
     failed = true;
+    unexpectedFailure = !closePromise;
     transport.changed = true;
-    for (const waiter of pending.values()) waiter.reject(new McpError('MCP server disconnected'));
+    for (const waiter of pending.values()) waiter.reject(error);
     pending.clear();
     child.stdin.destroy();
     child.stdout.destroy();
+    child.stderr?.destroy();
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
   }
-  child.on('error', fail);
-  child.stdin.on('error', fail);
-  child.stdout.on('error', fail);
-  child.once('close', fail);
+  child.on('error', () => fail());
+  child.stdin.on('error', () => fail());
+  child.stdout.on('error', () => fail());
+  child.once('close', () => fail());
   function write(message: RpcMessage) {
     if (failed || closePromise || !child.stdin.writable) throw new McpError('MCP server unavailable');
     const line = encode(message) + '\n';
@@ -104,8 +128,8 @@ export function stdioTransport(
           throw new McpError('Invalid MCP response id');
         }
       }
-    } catch {
-      fail();
+    } catch (error) {
+      fail(error instanceof McpError ? error : new McpError('Invalid MCP UTF-8 response'));
     }
   });
 

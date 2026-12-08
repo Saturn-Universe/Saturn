@@ -29,18 +29,25 @@ export class SubmissionReceiptError extends CliError {
   }
 }
 
-export class UsageError extends CliError {
-  constructor(readonly detail: string) {
-    super('USAGE');
+export class CommandError extends CliError {
+  constructor(code: string, detail: string, diagnosticId?: string) {
+    super(code, diagnosticId);
+    this.detail = detail.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, ' ');
+    this.message = this.detail;
+  }
+
+  readonly detail: string;
+}
+
+export class UsageError extends CommandError {
+  constructor(detail: string) {
+    super('USAGE', detail);
   }
 }
 
-export class AuthError extends CliError {
-  constructor(
-    readonly detail: string,
-    code = 'INVALID_CONFIG',
-  ) {
-    super(code);
+export class AuthError extends CommandError {
+  constructor(detail: string, code = 'INVALID_CONFIG') {
+    super(code, detail);
   }
 }
 
@@ -58,6 +65,7 @@ export function formatCommandDiagnostic(
   compact = 'saturn compact RUN_ID',
 ): string {
   const reference = formatDiagnosticReference(error);
+  if (error instanceof CommandError) return reference + '\n' + error.detail;
   if (error.submissionId)
     return `${reference}\nThe submission receipt could not be confirmed. Repeat the same command with --command-id ${JSON.stringify(error.submissionId)} to recover the original submission.`;
   const detail = error.commandDetail;

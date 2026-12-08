@@ -68,6 +68,23 @@ function createHooks() {
   return { hooks, lines };
 }
 
+it('validates configuration with the Host stopped and reports typos', async () => {
+  const { hooks, lines } = createHooks();
+  const state = { ...createState(), workdir: testSaturnHome! };
+  vi.mocked(client.request).mockRejectedValue(new CliError('HOST_UNAVAILABLE'));
+  await writeFile(path.join(testSaturnHome!, 'config.toml'), 'version = 1\n[providers\nfixture-secret');
+
+  await expect(handleSlashCommand('/config check', state, hooks)).resolves.toBe('continue');
+  expect(lines.join('\n')).toContain('配置检查失败');
+  expect(lines.join('\n')).toContain('config.toml');
+  expect(lines.join('\n')).not.toContain('fixture-secret');
+  expect(hooks.ensureConnected).not.toHaveBeenCalled();
+  await expect(handleSlashCommand('/config chcek', state, hooks)).rejects.toMatchObject({
+    code: 'USAGE',
+    detail: expect.stringContaining('/config check'),
+  });
+});
+
 it.each([undefined, 'run-reconcile'])(
   'follows a reconciled Run once when the current follower is %s',
   async (following) => {

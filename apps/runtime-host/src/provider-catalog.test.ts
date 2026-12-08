@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ModelCapabilities } from '@saturn-universe/core';
 import {
   catalogRegistrations,
+  environmentProvider,
   formatProviderCatalog,
   hardLimits,
   parseProviderCatalog,
@@ -12,6 +13,103 @@ import {
 } from './provider-catalog.js';
 import { ProviderRegistry } from '@saturn-universe/model';
 import { defaultCapabilities } from './configuration.js';
+
+it('supports credential-free loopback routes and validates model endpoint overrides', () => {
+  const local = {
+    base_url: 'http://127.0.0.1:11434/v1',
+    protocol: 'openai-chat',
+    models: ['demo'],
+    credential_ref: 'none',
+  };
+  const config = { version: 1, default_profile: 'local/demo', providers: { local } };
+  const catalog = parseProviderCatalog(config);
+  expect(parseProviderToml(formatProviderCatalog(catalog))).toEqual(catalog);
+  expect(catalogRegistrations(catalog)[0]?.apiKeyRef).toBe('none');
+  expect(() =>
+    parseProviderCatalog({
+      ...config,
+      providers: {
+        local: { ...local, models: { demo: { base_url: 'http://127.0.0.1.example/v1' } } },
+      },
+    }),
+  ).toThrow(/loopback/);
+});
+
+it('selects explicit, Saturn, and native credentials for environment routes in order', () => {
+  const env = {
+    SATURN_PROVIDER_BASE_URL: 'https://api.openai.com/v1',
+    SATURN_PROVIDER_PROTOCOL: 'openai-chat',
+    SATURN_PROVIDER_MODEL: 'demo',
+    OPENAI_API_KEY: 'fixture',
+    SATURN_PROVIDER_OPENAI_API_KEY: 'saturn-fixture',
+  };
+  expect(environmentProvider(undefined, env)?.credentialRef).toBe('env:SATURN_PROVIDER_OPENAI_API_KEY');
+  expect(environmentProvider(undefined, { ...env, SATURN_PROVIDER_OPENAI_API_KEY: '' })?.credentialRef).toBe(
+    'env:OPENAI_API_KEY',
+  );
+  expect(
+    environmentProvider(undefined, { ...env, SATURN_PROVIDER_CREDENTIAL_REF: 'env:EXPLICIT' })?.credentialRef,
+  ).toBe('env:EXPLICIT');
+  expect(
+    environmentProvider(undefined, {
+      ...env,
+      SATURN_PROVIDER_BASE_URL: 'http://[::1]:11434/v1',
+      SATURN_PROVIDER_CREDENTIAL_REF: 'none',
+    })?.credentialRef,
+  ).toBe('none');
+});
+
+it('inherits a configured credential only on the configured origin', () => {
+  const catalog = parseProviderCatalog({
+    version: 1,
+    default_profile: 'relay/demo',
+    providers: {
+      relay: {
+        base_url: 'https://relay.example/v1',
+        protocol: 'openai-chat',
+        credential_ref: 'env:RELAY_KEY',
+        models: ['demo'],
+      },
+    },
+  });
+  expect(
+    environmentProvider(catalog, { SATURN_PROVIDER_BASE_URL: 'https://relay.example/v2' })?.credentialRef,
+  ).toBe('env:RELAY_KEY');
+  for (const endpoint of [
+    'https://relay.example:8000/v1',
+    'http://relay.example/v1',
+    'https://other.example/v1',
+  ]) {
+    expect(environmentProvider(catalog, { SATURN_PROVIDER_BASE_URL: endpoint })?.credentialRef).toBe(
+      'env:SATURN_PROVIDER_API_KEY',
+    );
+  }
+  expect(
+    environmentProvider(catalog, {
+      SATURN_PROVIDER_BASE_URL: 'https://api.anthropic.com/v1',
+      SATURN_PROVIDER_PROTOCOL: 'anthropic',
+      ANTHROPIC_API_KEY: 'anthropic-fixture',
+    })?.credentialRef,
+  ).toBe('env:ANTHROPIC_API_KEY');
+});
+
+it('replaces the loopback no-auth default when an environment route moves to a remote origin', () => {
+  const catalog = parseProviderCatalog({
+    version: 1,
+    default_profile: 'ollama/demo',
+    providers: {
+      ollama: {
+        base_url: 'http://127.0.0.1:11434/v1',
+        protocol: 'openai-chat',
+        credential_ref: 'none',
+        models: ['demo'],
+      },
+    },
+  });
+  expect(
+    environmentProvider(catalog, { SATURN_PROVIDER_BASE_URL: 'https://relay.example/v1' })?.credentialRef,
+  ).toBe('env:SATURN_PROVIDER_API_KEY');
+});
 
 it('round trips provider and per-model connection timeouts into the model registry', () => {
   const parsed = parseProviderToml(`version = 1
@@ -617,9 +715,9 @@ default_reasoning_effort = "medium"
     expect(defaults.limits.maxToolCalls).toBe(0);
     expect(defaults.limits.maxSteps).toBe(0);
     expect(defaults.limits.maxTotalTokens).toBe(0);
-    expect(defaults.limits.subagentMaxModelAttempts).toBe(25);
+    expect(defaults.limits.subagentMaxModelAttempts).toBe(100);
     expect(defaults.limits.wallTimeMs).toBeUndefined();
-    expect(defaults.limits.subagentWallTimeMs).toBe(900000);
+    expect(defaults.limits.subagentWallTimeMs).toBe(17 * 60_000);
     expect(defaults.limits).toMatchObject({ toolTimeoutMs: 30_000, shellTimeoutMs: 300_000 });
     const toolLimits = resolveRunDefaults(model, { tool_timeout_ms: 15_000 }).limits;
     expect(toolLimits.toolTimeoutMs).toBe(15_000);

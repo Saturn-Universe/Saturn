@@ -18,6 +18,7 @@ import {
   normalizeFileUriForPlatform,
   reportDiagnostic,
   defaultTeamConcurrency,
+  NO_PROVIDER_CREDENTIAL,
   validateTeamConfig,
   validateTeamHintConfig,
   validateWorkSubpath,
@@ -244,7 +245,11 @@ async function assembleRuntime(
   const environmentProvider = catalog?.profiles.find(
     ({ name }) => name === hostConfiguration.environmentProfile,
   );
-  if (environmentProvider && !credential(environmentProvider.credentialRef)?.trim())
+  if (
+    environmentProvider &&
+    environmentProvider.credentialRef !== NO_PROVIDER_CREDENTIAL &&
+    !credential(environmentProvider.credentialRef)?.trim()
+  )
     throw new RuntimeError('CREDENTIAL_UNAVAILABLE', 'Environment Provider credential reference unavailable');
   const webSearch = hostConfiguration.webSearch;
   const webSearchKey = resolveWebSearchKey(webSearch, credentialMap.values);
@@ -806,6 +811,7 @@ async function assembleRuntime(
           pluginBindings,
           toolSnapshot: _snapshot,
           workerSoftCheckpointMs: _checkpoint,
+          workerSoftCheckpointOnce: _checkpointOnce,
           compaction: _compaction,
           ...base
         } = parentConfig;
@@ -840,8 +846,11 @@ async function assembleRuntime(
         const modeEffort = activeMode.reasoning?.workerEffort;
         const { reasoning: _reasoning, parallelToolCalls, metadata, ...responses } = parent.responses;
         const workerSoftCheckpointMs = modeChanged
-          ? activeMode.team?.workerSoftCheckpointMs
+          ? (activeMode.team?.workerSoftCheckpointMs ?? parent.workerSoftCheckpointMs)
           : parent.workerSoftCheckpointMs;
+        const workerSoftCheckpointOnce =
+          (!modeChanged || activeMode.team?.workerSoftCheckpointMs === undefined) &&
+          parent.workerSoftCheckpointOnce;
         const compaction = modeChanged ? defaults.compaction : parent.compaction;
         config = {
           ...base,
@@ -883,6 +892,7 @@ async function assembleRuntime(
               }
             : {}),
           ...(workerSoftCheckpointMs !== undefined ? { workerSoftCheckpointMs } : {}),
+          ...(workerSoftCheckpointOnce ? { workerSoftCheckpointOnce } : {}),
           ...(modeChanged && toolLayers.permissionMode
             ? { policyVersion: interactiveToolPolicies[toolLayers.permissionMode] }
             : {}),
@@ -1111,6 +1121,9 @@ async function assembleRuntime(
       } finally {
         await workers.release(input.runId, input.agentSessionId);
       }
+    },
+    onWorkerCleanupError(runId, memberId, error) {
+      reportDiagnostic(logger, error, randomUUID(), 'WORKER_CLEANUP_FAILED', { runId, memberId });
     },
   });
   steerMemberImpl = loop.steerMember;
@@ -1570,7 +1583,7 @@ async function assembleRuntime(
       const { status } = await store.stateReader.run(runId);
       if (isTerminalRunStatus(status) || status === 'cancelling') return;
       if (await executor.expireOperatorRequest(requestId))
-        await maybeResume(runId, `operator:${requestId}:expired:resume`);
+        await maybeResume(runId, `approval:${requestId}:expired:resume`);
     },
     worker,
     activePlugins: () => lifecycle.activePlugins(),
@@ -1847,7 +1860,9 @@ async function assembleRuntime(
               : {}),
             ...(activeMode.team?.workerSoftCheckpointMs !== undefined
               ? { workerSoftCheckpointMs: activeMode.team.workerSoftCheckpointMs }
-              : {}),
+              : !previous
+                ? { workerSoftCheckpointMs: 15 * 60_000, workerSoftCheckpointOnce: true }
+                : {}),
             ...(activeMode.team?.maxActiveDepth1 !== undefined
               ? { teamMaxActiveDepth1: activeMode.team.maxActiveDepth1 }
               : {}),
@@ -2254,6 +2269,7 @@ async function assembleRuntime(
               false,
               actor,
             );
+            workers.unwatchOperatorRequest(command.decision.approvalId);
             if (outcome === 'resolved' && command.resume !== false)
               await maybeResume(call.runId, `approval:${command.decision.approvalId}:resume`);
             const event = await store.approvalResolution(call.runId, command.decision.approvalId);
@@ -2278,6 +2294,7 @@ async function assembleRuntime(
             commandId,
             command.resume,
           );
+          workers.unwatchOperatorRequest(command.decision.approvalId);
           if (command.resume !== false)
             await maybeResume(call.runId, `approval:${command.decision.approvalId}:resume`);
           return {

@@ -3,7 +3,9 @@ import { parse, stringify, type TomlTable } from 'smol-toml';
 import { loadProviderConfiguration, parseProviderToml } from '@saturn-universe/runtime-host';
 import {
   credentialRefSchema,
+  isLoopbackProviderEndpoint,
   lookupModelMetadata,
+  NO_PROVIDER_CREDENTIAL,
   normalizeProviderBaseUrl,
   normalizeProviderProtocol,
   parseDotenvText,
@@ -13,6 +15,7 @@ import {
   resolveCredentialMap,
   userAuthCredentialsPath,
   userConfigPath,
+  workspaceEnvPath,
   type ProviderProtocol,
 } from '@saturn-universe/protocol';
 import { AuthError } from './cli-diagnostics.js';
@@ -73,6 +76,7 @@ function configuredProfiles(config: TomlTable): ConfiguredProfile[] {
       typeof modelId !== 'string' ||
       !baseUrl ||
       !credential.success ||
+      (credential.data === NO_PROVIDER_CREDENTIAL && !isLoopbackProviderEndpoint(baseUrl)) ||
       typeof revision !== 'string' ||
       (codecVersion !== 1 && codecVersion !== 2) ||
       !normalizedProtocol
@@ -116,6 +120,44 @@ function configuredProfiles(config: TomlTable): ConfiguredProfile[] {
     }
   }
   return profiles;
+}
+
+function credentialInUse(profiles: readonly ConfiguredProfile[], providerId: string, ref: string) {
+  const sharesOpenCodeKey = (id: string) =>
+    providerPresets.some(
+      (preset) => preset.id === id && preset.openCodeModelsUrl && ref === `env:${preset.defaultEnvKey}`,
+    );
+  return (
+    ref !== NO_PROVIDER_CREDENTIAL &&
+    profiles.some(
+      (profile) =>
+        profile.providerId !== providerId &&
+        profile.credentialRef === ref &&
+        !(sharesOpenCodeKey(providerId) && sharesOpenCodeKey(profile.providerId)),
+    )
+  );
+}
+
+export async function reusableProviderCredentialRefs(
+  providerId: string,
+  baseUrl: string,
+  presetKeys: readonly string[],
+  env: NodeJS.ProcessEnv,
+) {
+  const profiles = configuredProfiles(await readConfig(env));
+  const origin = new URL(baseUrl).origin;
+  const previous = profiles.find(
+    (profile) =>
+      profile.layered &&
+      profile.providerId === providerId &&
+      profile.credentialRef.startsWith('env:') &&
+      new URL(profile.baseUrl).origin === origin,
+  );
+  const refs = new Set([
+    ...(previous ? [previous.credentialRef] : []),
+    ...presetKeys.map((key) => `env:${key}`),
+  ]);
+  return [...refs].filter((ref) => !credentialInUse(profiles, providerId, ref));
 }
 
 function validateProfileBindings(config: TomlTable, profiles: readonly ConfiguredProfile[]) {
@@ -203,7 +245,11 @@ async function commitAuthUpdate(
   }
 }
 
-export async function saveProviderLogin(input: LoginConfig, env: NodeJS.ProcessEnv): Promise<void> {
+export async function saveProviderLogin(
+  input: LoginConfig,
+  env: NodeJS.ProcessEnv,
+  root?: string,
+): Promise<void> {
   await withUserConfigLock({ env, timeoutError: authConfigBusy }, async () => {
     const config = await readConfig(env);
     const providers = table(config.providers);
@@ -216,22 +262,32 @@ export async function saveProviderLogin(input: LoginConfig, env: NodeJS.ProcessE
     const priorOverrides = table(previous.model_overrides);
     const priorModels =
       previous.models !== undefined && !Array.isArray(previous.models) ? table(previous.models) : undefined;
-    const credentialKey = providerCredentialKey(input.providerId);
+    const currentProfiles = configuredProfiles(config);
+    let credentialKey = providerCredentialKey(input.providerId);
+    if (input.credentialRef === undefined) {
+      const workspace = root
+        ? parseDotenvText((await readOptional(workspaceEnvPath(root))) ?? '')
+        : undefined;
+      const shadowed = (key: string) => env[key] !== undefined || workspace?.has(key);
+      if (shadowed(credentialKey)) {
+        // The process and workspace layers override credentials.env even after an explicit rotation.
+        const { values } = await resolveCredentialMap(root ?? process.cwd(), env);
+        for (let suffix = 1; ; suffix++) {
+          const candidate = providerCredentialKey(`${input.providerId}-local-${suffix}`);
+          const ref = `env:${candidate}`;
+          if (
+            !shadowed(candidate) &&
+            !credentialInUse(currentProfiles, input.providerId, ref) &&
+            (previous.credential_ref === ref || !values.has(candidate))
+          ) {
+            credentialKey = candidate;
+            break;
+          }
+        }
+      }
+    }
     const credentialRef = input.credentialRef ?? `env:${credentialKey}`;
-    const sharesOpenCodeKey = (id: string) =>
-      providerPresets.some(
-        (preset) =>
-          preset.id === id && preset.openCodeModelsUrl && credentialRef === 'env:' + preset.defaultEnvKey,
-      );
-    if (
-      configuredProfiles(config).some(
-        (p) =>
-          p.providerId !== input.providerId &&
-          ((p.credentialRef === credentialRef &&
-            !(sharesOpenCodeKey(input.providerId) && sharesOpenCodeKey(p.providerId))) ||
-            (p.layered && providerCredentialKey(p.providerId) === credentialKey)),
-      )
-    )
+    if (credentialInUse(currentProfiles, input.providerId, credentialRef))
       throw new AuthError('The credential name is already used by another provider.');
 
     const discovered = new Map(input.discovered.map((model) => [model.id, model]));
@@ -370,19 +426,22 @@ export async function removeProviderLogin(
     const config = await readConfig(env);
     const providers = table(config.providers);
     const exists = Object.hasOwn(providers, providerId);
-    const key = providerCredentialKey(providerId);
+    const ref = table(own(providers, providerId)).credential_ref;
+    const key =
+      typeof ref === 'string' && /^env:SATURN_PROVIDER_[A-Z0-9_]+_API_KEY$/.test(ref)
+        ? ref.slice(4)
+        : exists
+          ? undefined
+          : providerCredentialKey(providerId);
     const profiles = configuredProfiles(config);
     if (
-      profiles.some(
-        (p) =>
-          p.providerId !== providerId &&
-          (p.credentialRef === `env:${key}` || (p.layered && providerCredentialKey(p.providerId) === key)),
-      )
+      key &&
+      profiles.some((p) => !(p.layered && p.providerId === providerId) && p.credentialRef === `env:${key}`)
     )
       throw new AuthError('The credential name is used by another provider.');
 
     if (keepConfig || !exists) {
-      await commitAuthUpdate(env, key, undefined);
+      if (key) await commitAuthUpdate(env, key, undefined);
       return;
     }
     const removed = new Set(
@@ -400,8 +459,13 @@ export async function removeProviderLogin(
     for (const [name, profile] of Object.entries(tasks)) {
       if (typeof profile === 'string' && removed.has(profile.trim())) delete tasks[name];
     }
-    await commitAuthUpdate(env, key, undefined, config);
+    if (key) await commitAuthUpdate(env, key, undefined, config);
+    else await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
   });
+}
+
+function hasCredential(ref: string, values: ReadonlyMap<string, string>) {
+  return ref === NO_PROVIDER_CREDENTIAL || Boolean(values.get(ref.slice(4))?.trim());
 }
 
 export async function listProviderLogins(env: NodeJS.ProcessEnv, root: string, configFile?: string) {
@@ -414,6 +478,7 @@ export async function listProviderLogins(env: NodeJS.ProcessEnv, root: string, c
   if (!profiles.length) return [];
   const { values } = await resolveCredentialMap(root, env);
   const secrets = profiles
+    .filter(({ credentialRef }) => credentialRef !== NO_PROVIDER_CREDENTIAL)
     .map((p) => values.get(p.credentialRef.slice(4)))
     .filter((key): key is string => !!key);
   const clean = (value: string) => {
@@ -424,7 +489,7 @@ export async function listProviderLogins(env: NodeJS.ProcessEnv, root: string, c
     id: clean(p.providerId),
     profile: clean(p.name),
     model: clean(p.modelId),
-    configured: Boolean(values.get(p.credentialRef.slice(4))?.trim()),
+    configured: hasCredential(p.credentialRef, values),
     supported: true,
     selected: p.name === (environmentProfile ?? env.SATURN_PROVIDER_PROFILE ?? catalog?.defaultProfile),
     removable: userProfileNames.has(p.name) && p.protocol !== undefined,
@@ -435,8 +500,8 @@ export async function chooseDefault(profile: string, root: string, env: NodeJS.P
   await withUserConfigLock({ env, timeoutError: authConfigBusy }, async () => {
     const config = await readConfig(env);
     const item = configuredProfiles(config).find((p) => p.name === profile);
-    if (!item || !(await resolveCredentialMap(root, env)).values.get(item.credentialRef.slice(4))?.trim())
-      throw new AuthError('请从用户配置中选择已配置密钥的模型。');
+    if (!item || !hasCredential(item.credentialRef, (await resolveCredentialMap(root, env)).values))
+      throw new AuthError('请从用户配置中选择可用的模型。');
     config.default_profile = profile;
     await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
   });
@@ -460,12 +525,16 @@ export async function configuredEndpoint(
   const { catalog } = await loadProviderConfiguration(root, configFile, env);
   const item = catalog?.profiles.find((p) => p.name === profile);
   if (!item) throw new AuthError('请选择支持对话的模型。');
-  const key = (await resolveCredentialMap(root, env)).values.get(item.credentialRef.slice(4));
-  if (!key?.trim()) throw new AuthError('尚未填写这个服务的密钥。');
+  const key =
+    item.credentialRef === NO_PROVIDER_CREDENTIAL
+      ? ''
+      : (await resolveCredentialMap(root, env)).values.get(item.credentialRef.slice(4));
+  if (item.credentialRef !== NO_PROVIDER_CREDENTIAL && !key?.trim())
+    throw new AuthError('尚未填写这个服务的密钥。');
   return {
     baseUrl: item.baseURL,
     model: item.modelId,
-    key,
+    key: key ?? '',
     protocol: item.protocol ?? 'openai-responses',
   };
 }

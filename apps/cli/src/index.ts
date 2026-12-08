@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
+import { stat } from 'node:fs/promises';
 import http from 'node:http';
+import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { contextExtensionRefPattern, modeSelectorPattern } from '@saturn-universe/protocol';
 import { workspaceRoot } from './client.js';
 import {
   AuthError,
   CliError,
+  CommandError,
   SubmissionReceiptError,
   UsageError,
   exitCode,
@@ -14,12 +17,13 @@ import {
   formatDiagnosticReference,
 } from './cli-diagnostics.js';
 import { argumentsFor, execute, integer, knownSubcommands, settingsSubcommands } from './commands.js';
-import { helpTarget, requestedHelp } from './cli-help.js';
+import { helpTarget, requestedHelp, unknownCommand } from './cli-help.js';
 import { attach } from './attach.js';
 import { sendHostCommand } from './host-command.js';
 import {
   buildHostSpawnEnv,
   ensureHost,
+  inspectHostPermission,
   recoverHost,
   resolveHostEntry,
   shouldEnableEnvProxy,
@@ -32,8 +36,8 @@ import { SATURN_CLI_VERSION } from './version.js';
 import { printUpdateNotice, scheduleUpdateCheck } from './update-notifier.js';
 
 const argv = process.argv.slice(2);
-if (argv[0] === '--json' && argv.length > 1) argv.push(argv.shift()!);
-const json = argv.includes('--json');
+const positionalSeparator = argv.indexOf('--');
+const json = (positionalSeparator < 0 ? argv : argv.slice(0, positionalSeparator)).includes('--json');
 let showUpdate =
   !json &&
   !process.env.CI &&
@@ -47,14 +51,25 @@ async function executeProvider(args: string[], root?: string): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const head = argv[0];
-  const remoteArgs = stripWorkspaceFlag(argv);
-  const [command, action] = remoteArgs.rest;
+  const { workspace, rest: args } = stripWorkspaceFlag(argv);
+  if (args[0] === '--json' && args.length > 1) {
+    const flag = args.shift()!;
+    const separator = args.indexOf('--');
+    args.splice(separator < 0 ? args.length : separator, 0, flag);
+  }
+  const [head, action] = args;
   const headless =
-    command === 'exec' ||
-    (action === 'exec' && command !== undefined && !knownSubcommands.has(command)) ||
-    remoteArgs.rest.includes('--non-interactive');
+    head === 'exec' ||
+    (action === 'exec' && head !== undefined && !knownSubcommands.has(head)) ||
+    args.includes('--non-interactive');
   if (headless) showUpdate = false;
+  if (
+    shouldEnableEnvProxy(process.env) &&
+    'setGlobalProxyFromEnv' in http &&
+    typeof http.setGlobalProxyFromEnv === 'function'
+  ) {
+    http.setGlobalProxyFromEnv();
+  }
   if (
     !headless &&
     !json &&
@@ -63,33 +78,22 @@ async function main(): Promise<void> {
     (showUpdate || (process.stdin.isTTY && process.stdout.isTTY && head !== 'host'))
   )
     scheduleUpdateCheck();
-  if (argv.length === 1 && (head === '--version' || head === '-v')) {
+  if (args.length === 1 && (head === '--version' || head === '-v')) {
     process.stdout.write(SATURN_CLI_VERSION + '\n');
     return;
   }
-  if (
-    shouldEnableEnvProxy(process.env) &&
-    'setGlobalProxyFromEnv' in http &&
-    typeof http.setGlobalProxyFromEnv === 'function'
-  ) {
-    http.setGlobalProxyFromEnv();
-  }
-  const help = requestedHelp(remoteArgs.rest);
+  const help = requestedHelp(args);
   if (help !== undefined) {
     output({ ok: true, result: { help } });
     return;
   }
-  const group = remoteArgs.rest[0];
-  if (group === 'serve' || group === 'access') {
+  if (head === 'serve' || head === 'access') {
     const { serveCli, accessCli } = await import('./access-cli.js');
-    return (group === 'serve' ? serveCli : accessCli)(
-      remoteArgs.rest.slice(1),
-      remoteArgs.workspace ?? process.cwd(),
-    );
+    return (head === 'serve' ? serveCli : accessCli)(args.slice(1), workspace ?? process.cwd());
   }
   if (head === 'auth') throw new AuthError('设置 AI 服务请运行 saturn provider add。', 'USAGE');
   if (head === 'update') {
-    if (argv.length !== 1) throw new UsageError('用法：saturn update');
+    if (args.length !== 1) throw new UsageError('用法：saturn update');
     const { prepareSelfUpdate, installSelfUpdate } = await import('./self-update.js');
     try {
       const plan = await prepareSelfUpdate();
@@ -101,34 +105,37 @@ async function main(): Promise<void> {
     }
     return;
   }
-  if (head === 'run' || head === 'session') return runFlagFirst(argv);
-  if (argv[0] === 'host') {
-    await runHostProcess(argv.slice(1));
+  if (head === 'host') {
+    if (workspace && hasPositionalHostRoot(args.slice(1)))
+      throw new UsageError('请使用 -C 指定 Host 工作区，或传入一个位置参数目录。');
+    await runHostProcess(args.slice(1), workspace);
     return;
   }
+  if (
+    !head ||
+    head.startsWith('-') ||
+    head === 'run' ||
+    head === 'provider' ||
+    settingsSubcommands.has(head) ||
+    knownSubcommands.has(head)
+  )
+    return runFlagFirst(args, workspace);
 
-  if (argv[0] === 'provider') {
-    await executeProvider(argv.slice(1));
-    return;
-  }
-
-  if (head && settingsSubcommands.has(head)) {
-    await runFlagFirst(argv);
-    return;
-  }
-
-  if (argv.length === 0 || argv[0]!.startsWith('-')) {
-    await runFlagFirst(argv);
-    return;
-  }
-
-  if (knownSubcommands.has(argv[0]!)) {
-    const root = await workspaceRoot(process.cwd());
-    await runSubcommand(root, argv);
-    return;
-  }
-
-  await runSubcommand(await workspaceRoot(argv[0]!), argv.slice(1));
+  if (!workspace && (path.isAbsolute(head) || /[\\/]/.test(head) || head === '.' || head === '..'))
+    return runFlagFirst(args.slice(1), await workspaceRoot(head));
+  if (!workspace && (await stat(head).catch(() => undefined))?.isDirectory())
+    return runFlagFirst(args.slice(1), await workspaceRoot(head));
+  const recognized = [
+    ...knownSubcommands,
+    ...settingsSubcommands,
+    'access',
+    'host',
+    'provider',
+    'run',
+    'serve',
+    'update',
+  ];
+  throw unknownCommand(head, recognized);
 }
 
 function hasPositionalHostRoot(args: readonly string[]): boolean {
@@ -141,11 +148,11 @@ function hasPositionalHostRoot(args: readonly string[]): boolean {
   return false;
 }
 
-async function runHostProcess(hostArgs: string[]): Promise<void> {
+async function runHostProcess(hostArgs: string[], workspace?: string): Promise<void> {
   const hostEntry = await resolveHostEntry();
   const resolvedArgs = hasPositionalHostRoot(hostArgs)
     ? hostArgs
-    : [await workspaceRoot(process.cwd()), ...hostArgs];
+    : [await workspaceRoot(workspace ?? process.cwd()), ...hostArgs];
   const child = spawn(process.execPath, [hostEntry, ...resolvedArgs], {
     stdio: 'inherit',
     windowsHide: true,
@@ -171,13 +178,13 @@ function stripWorkspaceFlag(args: readonly string[]): { workspace?: string; rest
     }
     if (arg === '--workspace' || arg === '-C') {
       const value = args[++i];
-      if (!value || value.startsWith('-')) throw new CliError('USAGE');
+      if (!value || value.startsWith('-')) throw new UsageError('请在 -C 或 --workspace 后指定目录。');
       workspace = value;
       continue;
     }
     if (arg.startsWith('--workspace=')) {
       workspace = arg.slice('--workspace='.length);
-      if (!workspace) throw new CliError('USAGE');
+      if (!workspace) throw new UsageError('请为 --workspace 指定目录。');
       continue;
     }
     rest.push(arg);
@@ -185,10 +192,9 @@ function stripWorkspaceFlag(args: readonly string[]): { workspace?: string; rest
   return { ...(workspace !== undefined ? { workspace } : {}), rest };
 }
 
-async function runFlagFirst(args: string[]): Promise<void> {
-  const stripped = stripWorkspaceFlag(args);
-  const [group, action, ...tail] = stripped.rest;
-  const rootForGroup = () => workspaceRoot(stripped.workspace ?? process.cwd());
+async function runFlagFirst(args: string[], workspace?: string): Promise<void> {
+  const [group, action, ...tail] = args;
+  const rootForGroup = () => workspaceRoot(workspace ?? process.cwd());
   const tty = process.stdin.isTTY && process.stdout.isTTY && !json;
   if ((group === 'run' || group === 'session') && (!action || action === 'list' || action === '--json')) {
     if (tail.some((arg) => arg !== '--json')) throw new CliError('USAGE');
@@ -230,52 +236,42 @@ async function runFlagFirst(args: string[]): Promise<void> {
     await manageSettings(group, await rootForGroup());
     return;
   }
-  if (stripped.rest.length > 0 && knownSubcommands.has(stripped.rest[0]!)) {
-    const root = await workspaceRoot(stripped.workspace ?? process.cwd());
-    await runSubcommand(root, stripped.rest);
+  if (group && knownSubcommands.has(group)) {
+    await runSubcommand(await rootForGroup(), args);
     return;
   }
-  if (stripped.rest[0] === 'provider') {
-    await executeProvider(stripped.rest.slice(1), stripped.workspace);
+  if (group === 'provider') {
+    await executeProvider(args.slice(1), workspace === undefined ? undefined : await rootForGroup());
     return;
   }
-  if (stripped.rest.length > 0 && stripped.rest[0] === 'config') {
-    await runConfigCommand([
-      ...stripped.rest.slice(1),
-      ...(stripped.workspace ? ['--workspace', stripped.workspace] : []),
-    ]);
+  if (group === 'config') {
+    await runConfigCommand([...(workspace ? ['--workspace', workspace] : []), ...args.slice(1)]);
     return;
   }
   if (group === 'mode') {
     const { runModeCommand } = await import('./mode-cli.js');
     process.exitCode = await runModeCommand(
-      action === '--json' ? ['list', ...stripped.rest.slice(1)] : stripped.rest.slice(1),
+      action === '--json' ? ['list', ...args.slice(1)] : args.slice(1),
       await rootForGroup(),
     );
     return;
   }
-  if (stripped.rest[0] === 'skill') {
-    const root = await workspaceRoot(stripped.workspace ?? process.cwd());
+  if (group === 'skill') {
+    const root = await rootForGroup();
     const { runSkillCommand } = await import('./skill-cli.js');
-    await runSkillCommand(
-      action === '--json' ? ['list', ...stripped.rest.slice(1)] : stripped.rest.slice(1),
-      root,
-    );
+    await runSkillCommand(action === '--json' ? ['list', ...args.slice(1)] : args.slice(1), root);
     return;
   }
-  if (stripped.rest[0] === 'mcp') {
-    const root = await workspaceRoot(stripped.workspace ?? process.cwd());
+  if (group === 'mcp') {
+    const root = await rootForGroup();
     const { runMcpCommand } = await import('./mcp-cli.js');
-    await runMcpCommand(
-      action === '--json' ? ['list', ...stripped.rest.slice(1)] : stripped.rest.slice(1),
-      root,
-    );
+    await runMcpCommand(action === '--json' ? ['list', ...args.slice(1)] : args.slice(1), root);
     return;
   }
-  if (stripped.rest[0] === 'sandbox') {
-    const root = await workspaceRoot(stripped.workspace ?? process.cwd());
+  if (group === 'sandbox') {
+    const root = await rootForGroup();
     const { runSandboxCommand } = await import('./sandbox-cli.js');
-    await runSandboxCommand(stripped.rest.slice(1), root);
+    await runSandboxCommand(args.slice(1), root);
     return;
   }
 
@@ -290,7 +286,6 @@ async function runFlagFirst(args: string[]): Promise<void> {
         member: { type: 'string' },
         remote: { type: 'string' },
         'token-stdin': { type: 'boolean' },
-        workspace: { type: 'string', short: 'C' },
         profile: { type: 'string' },
         'task-profile': { type: 'string' },
         mode: { type: 'string' },
@@ -350,10 +345,8 @@ async function runFlagFirst(args: string[]): Promise<void> {
   )
     throw new CliError('USAGE');
 
-  const workdir = await workspaceRoot(
-    typeof values.workspace === 'string' ? values.workspace : process.cwd(),
-  );
-  if (tty && stripped.rest.length === 0) {
+  const workdir = await rootForGroup();
+  if (tty && args.length === 0) {
     const inspection = await inspectUserConfig(workdir);
     if (!inspection.files.workspaceConfig.exists) {
       const { listProviderLogins } = await import('./auth-config.js');
@@ -452,10 +445,16 @@ async function runManagedExec(root: string, args: ReturnType<typeof argumentsFor
       ...(args.values.mode ? { mode: args.values.mode } : {}),
       ...(args.values['allow-unsafe-sandbox-fallback'] ? { allowUnsafeSandboxFallback: true } : {}),
     };
+    const permissionMode =
+      args.permissionMode ?? (await inspectHostPermission(root, launchOptions.mode, signal));
+    if (!permissionMode)
+      throw new UsageError(
+        'saturn exec 需要明确的权限策略。请传 --permission-mode strict|default|full，或在配置中设置 run_defaults.permission_mode。',
+      );
     let host = await ensureHost(root, launchOptions, signal);
     signal.throwIfAborted();
     // Once submission starts, wait for its receipt so an interrupt can cancel the admitted Run.
-    const submitted = await execute(root, args);
+    const submitted = await execute(root, { ...args, permissionMode });
     runId = submitted.runId;
     if (!runId) throw new CliError('INVALID_REPLY');
     progress({ ok: true, type: 'submitted', commandId: args.commandId, result: submitted });
@@ -525,6 +524,8 @@ function output(value: CliOutput, destination: NodeJS.WritableStream = process.s
   if (result.compactionId)
     destination.write('Compaction ' + result.compactionId + ' replaced=' + result.replacedCount + '\n');
   if (result.pauseReason) destination.write('Paused: ' + result.pauseReason + '\n');
+  if (result.completionWarning)
+    destination.write('Completion warning: ' + result.completionWarning.message + '\n');
   if (result.error) process.stderr.write(formatDiagnosticReference(result.error) + '\n');
   for (const turn of result.turns ?? []) destination.write('Turn ' + turn.id + ' ' + turn.status + '\n');
   for (const step of result.steps ?? [])
@@ -582,6 +583,7 @@ function errorValue(error: CliError) {
     code,
     diagnosticId,
     retryable,
+    ...(error instanceof CommandError ? { detail: error.detail } : {}),
     ...(commandDetail ? { commandDetail } : {}),
     ...(error instanceof SubmissionReceiptError ? { submissionId: error.submissionId } : {}),
   };
@@ -595,10 +597,9 @@ main()
       });
   })
   .catch((error) => {
-    const safe = error instanceof CliError ? error : new CliError('INVALID_COMMAND');
+    const safe = error instanceof CliError ? error : new CliError('COMMAND_FAILED');
     if (json) output({ ok: false, error: errorValue(safe) });
-    else if (error instanceof AuthError || error instanceof UsageError)
-      process.stderr.write(error.detail + '\n');
+    else if (safe instanceof CommandError) process.stderr.write(safe.detail + '\n');
     else if (safe.code === 'USAGE') {
       let target: string[] = [];
       try {

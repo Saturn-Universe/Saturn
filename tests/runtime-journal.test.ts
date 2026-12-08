@@ -2,7 +2,7 @@ import { expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { eventPositionCodec, transitionRun } from '@saturn-universe/core';
+import { eventPositionCodec, RuntimeError, transitionRun } from '@saturn-universe/core';
 import type { CommandId, StepId, MessageId, RunId, EventIntent, SessionId } from '@saturn-universe/core';
 import { toolHarness } from './fixtures/tool-fixtures.js';
 import { runtimeHarness } from './fixtures/runtime-fixtures.js';
@@ -70,6 +70,32 @@ it('submits overlapping appends in one request each and allocates same-Turn ordi
     expect(second.events).toMatchObject([{ payload: { step: { ordinal: 2 } } }]);
     expect(duplicate).toEqual({ ...first, deduplicated: true });
     expect(await f.store.nextStepOrdinal(f.task.turnId)).toBe(3);
+  } finally {
+    await f.close();
+  }
+});
+
+it('resolves a journal version conflict with the matching committed receipt only', async () => {
+  const f = await runtimeHarness();
+  try {
+    const { scope } = await startRun(f);
+    const conflict = new RuntimeError('VERSION_CONFLICT', 'stream version changed');
+    const journal = createRuntimeJournal({
+      ...f.runtime.deps,
+      reader: {
+        snapshot: () => f.store.snapshot(),
+        async appendJournal(request) {
+          if (request.commandId === 'committed-before-conflict') await f.store.appendJournal(request);
+          throw conflict;
+        },
+      },
+    });
+    const intent = journal.event('run.cancel_requested', scope, { reason: 'verify receipt' });
+    await expect(journal.append('committed-before-conflict', [intent])).resolves.toMatchObject({
+      deduplicated: true,
+      events: [{ id: intent.id }],
+    });
+    await expect(journal.append('uncommitted-conflict', [intent])).rejects.toBe(conflict);
   } finally {
     await f.close();
   }

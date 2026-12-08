@@ -84,6 +84,22 @@ it.each([
   },
 );
 
+it.each([408, 499])('treats HTTP %i as a retryable upstream timeout', async (status) => {
+  const f = await modelFixture(() => ({
+    status,
+    text: 'Upstream timed out',
+    headers: { 'retry-after': '0.5' },
+  }));
+  try {
+    const error = { code: 'timeout', retryable: true, outcomeUnknown: true, retryAfterMs: 500 };
+    await expect(f.gateway.execute(f.request, invocation())).rejects.toMatchObject({ error });
+    expect((await stream(f)).at(-1)).toMatchObject({ type: 'failed', error });
+    expect(f.requests).toHaveLength(2);
+  } finally {
+    await f.close();
+  }
+});
+
 it.each([
   [
     JSON.stringify({ error: { param: 'tools', code: 'unsupported_parameter', message: 'Invalid tools' } }),
@@ -207,10 +223,77 @@ it.each(['terminal', 'item_done'] as const)(
       const events = await stream(f);
       expect(events.at(-1)).toMatchObject({
         type: 'failed',
-        error: { code: 'native_capture_incomplete', retryable: false },
+        error: {
+          code: 'native_capture_incomplete',
+          retryable: missing === 'terminal',
+          outcomeUnknown: missing === 'terminal',
+        },
       });
       expect(events.some((event) => event.type === 'finished')).toBe(false);
       expect(f.requests).toHaveLength(1);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it.each([false, true])('retains malformed Responses calls for tool validation (SSE: %s)', async (sse) => {
+  const output = [callItem('lookup', '{bad', 'bad-call'), callItem('lookup', '{"q":"ok"}', 'good-call')];
+  const response = nativeResponse(output);
+  const f = await modelFixture(() => (sse ? { sse: true, text: sseResponse(response) } : { response }));
+  try {
+    const request = sealRequest({
+      ...f.request,
+      tools: [
+        {
+          canonicalName: 'search',
+          wireName: 'lookup',
+          version: '1',
+          description: 'search',
+          inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+        },
+      ],
+    });
+    const last = sse ? (await stream({ ...f, request })).at(-1) : undefined;
+    if (sse) expect(last).toMatchObject({ type: 'finished' });
+    const accepted =
+      last?.type === 'finished' ? last.response : await f.gateway.execute(request, invocation());
+    expect(accepted.toolCalls).toEqual([
+      {
+        outputIndex: 0,
+        providerCallId: 'bad-call',
+        toolName: 'search',
+        arguments: { kind: 'invalid', raw: '{bad', reason: 'Invalid JSON arguments' },
+      },
+      {
+        outputIndex: 1,
+        providerCallId: 'good-call',
+        toolName: 'search',
+        arguments: { kind: 'json', value: { q: 'ok' } },
+      },
+    ]);
+    expect(accepted.continuation.outputItems.map((item) => item.value)).toEqual(output);
+    expect(f.requests).toHaveLength(1);
+  } finally {
+    await f.close();
+  }
+});
+
+it.each(['call_id', 'name'] as const)(
+  'rejects a streamed malformed call if its %s changes',
+  async (field) => {
+    const response = nativeResponse([callItem('lookup', '{bad', 'bad-call')]);
+    const text = sseResponse(response).replace(/data: (\{[^\n]+\})/g, (line, json: string) => {
+      const event = JSON.parse(json);
+      if (event.type !== 'response.output_item.added') return line;
+      return frame({ ...event, item: { ...event.item, [field]: 'mismatched' } }).trimEnd();
+    });
+    const f = await modelFixture(() => ({ sse: true, text }));
+    try {
+      expect((await stream(f)).at(-1)).toMatchObject({
+        type: 'failed',
+        error: { code: 'continuation_mismatch', retryable: false },
+      });
     } finally {
       await f.close();
     }
@@ -1977,7 +2060,7 @@ it.each(['application/json', 'text/event-stream'])(
     }));
     try {
       const options = { ...invocation(), timeoutMs: 10000 };
-      const error = { code: 'native_capture_incomplete' };
+      const error = { code: 'native_capture_limit', retryable: false };
       if (contentType === 'text/event-stream') {
         const events = await stream(f, options);
         expect(events.at(-1)).toMatchObject({ type: 'failed', error });

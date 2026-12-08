@@ -1,5 +1,11 @@
 import type readline from 'node:readline';
-import { normalizeProviderBaseUrl, providerIdSchema, type ProviderProtocol } from '@saturn-universe/protocol';
+import {
+  isLoopbackProviderEndpoint,
+  NO_PROVIDER_CREDENTIAL,
+  normalizeProviderBaseUrl,
+  providerIdSchema,
+  type ProviderProtocol,
+} from '@saturn-universe/protocol';
 import { configuredEndpoint, saveProviderLogin } from './auth-config.js';
 import { prevCharOffset } from './composer.js';
 import type { DiscoveredModel } from './provider-discovery.js';
@@ -286,6 +292,7 @@ export function renderProviderWizardOverlay(
         ? `${p.cyan('›')} ${truncateDisplay(view.providerQuery, innerWidth - 2)}`
         : `${p.dim('› 搜索...')}`;
       body.push(queryText);
+      if (view.error) body.push(p.red(`✕ ${truncateDisplay(view.error, Math.max(4, innerWidth - 2))}`));
 
       const listBudget = Math.max(1, Math.min(9, maxRows - 4 - body.length));
       if (!items.length) {
@@ -389,8 +396,11 @@ export function renderProviderWizardOverlay(
       const countW = stringDisplayWidth(countText);
       const maxMask = Math.max(4, innerWidth - 3 - (countW ? countW + 2 : 0));
       const mask = '•'.repeat(Math.min(view.apiKeyLength, maxMask));
+      const endpoint = view.custom ? view.baseUrl : view.selectedPreset?.preset.defaultBaseUrl;
+      const emptyHint =
+        endpoint && isLoopbackProviderEndpoint(endpoint) ? '输入密钥，或按 Enter 跳过' : '粘贴或输入密钥...';
       const inputLeft =
-        view.apiKeyLength > 0 ? `${p.cyan('›')} ${mask}` : `${p.cyan('›')} ${p.dim('粘贴或输入密钥...')}`;
+        view.apiKeyLength > 0 ? `${p.cyan('›')} ${mask}` : `${p.cyan('›')} ${p.dim(emptyHint)}`;
       body.push(countText ? fitCell(inputLeft, innerWidth - countW) + countText : inputLeft);
       if (view.error) {
         body.push(p.red(`✕ ${truncateDisplay(view.error, Math.max(4, innerWidth - 2))}`));
@@ -626,6 +636,15 @@ export function createProviderWizardSession(
 
   const resolvedProviderId = () => (custom ? providerName : (selectedPreset?.preset.id ?? ''));
   const resolvedBaseUrl = () => (custom ? baseUrl : (selectedPreset?.preset.defaultBaseUrl ?? ''));
+  const currentProbeKey = () =>
+    credentialRef?.startsWith('env:') ? (selectedPreset?.envValue ?? '') : apiKey;
+  const returnToApiKey = (message?: string, previous: 'api-key' | 'custom-endpoint' = 'api-key') => {
+    if (credentialRef) clearSecret();
+    credentialRef = undefined;
+    step = previous;
+    error = message;
+    notify();
+  };
 
   const goToCredential = () => {
     error = undefined;
@@ -669,10 +688,7 @@ export function createProviderWizardSession(
         candidates = result.candidates;
         protocol = explicitProtocol ?? result.protocol;
         if (result.authFailed) {
-          credentialRef = undefined;
-          step = 'api-key';
-          error = '密钥无效或没有访问权限，请检查后重试。';
-          notify();
+          returnToApiKey('密钥无效或没有访问权限，请检查后重试。');
           return;
         }
         if (candidates.length > 0) {
@@ -718,7 +734,7 @@ export function createProviderWizardSession(
 
   const commitModels = (models: readonly string[], defaultModel: string) => {
     const id = resolvedProviderId();
-    const validationError = validateProviderModels(id, models, protocol, discovered, apiKey);
+    const validationError = validateProviderModels(id, models, protocol, discovered, currentProbeKey());
     if (validationError) {
       error = validationError;
       notify();
@@ -728,7 +744,7 @@ export function createProviderWizardSession(
     error = undefined;
     notify();
 
-    const keyToSave = apiKey;
+    const keyToSave = credentialRef ? '' : apiKey;
     const refToSave = credentialRef;
     void (async () => {
       const manual = models.filter((id) => !discovered.some((model) => model.id === id));
@@ -1080,8 +1096,7 @@ export function createProviderWizardSession(
         }
         if (isEnter) {
           if (selectedIndex === 0 && selectedPreset?.envKey && selectedPreset.envValue) {
-            apiKey = selectedPreset.envValue;
-            startProbing(apiKey, `env:${selectedPreset.envKey}`);
+            startProbing(selectedPreset.envValue, `env:${selectedPreset.envKey}`);
           } else {
             clearSecret();
             credentialRef = undefined;
@@ -1119,6 +1134,10 @@ export function createProviderWizardSession(
         }
         if (isEnter) {
           const trimmed = apiKey.trim();
+          if (!trimmed && isLoopbackProviderEndpoint(resolvedBaseUrl())) {
+            startProbing('', NO_PROVIDER_CREDENTIAL);
+            return;
+          }
           const keyError = validateProviderApiKey(trimmed, resolvedProviderId(), resolvedBaseUrl());
           if (keyError) {
             error = keyError;
@@ -1141,18 +1160,14 @@ export function createProviderWizardSession(
       case 'probing': {
         if (isEsc) {
           abortInFlight();
-          step = 'api-key';
-          error = undefined;
-          notify();
+          returnToApiKey();
         }
         return;
       }
 
       case 'probe-fallback': {
         if (isEsc) {
-          step = 'api-key';
-          error = undefined;
-          notify();
+          returnToApiKey();
           return;
         }
         if (key.name === 'up' || key.name === 'down') {
@@ -1165,16 +1180,14 @@ export function createProviderWizardSession(
         if (isEnter) {
           const option = PROBE_FALLBACK_OPTIONS[selectedIndex]?.id;
           if (option === 'retry') {
-            startProbing(apiKey, credentialRef);
+            startProbing(currentProbeKey(), credentialRef);
           } else if (option === 'manual') {
             manualModel = '';
             error = undefined;
             step = 'model-manual';
             notify();
           } else {
-            step = custom ? 'custom-endpoint' : 'api-key';
-            error = undefined;
-            notify();
+            returnToApiKey(undefined, custom ? 'custom-endpoint' : 'api-key');
           }
         }
         return;
@@ -1188,9 +1201,7 @@ export function createProviderWizardSession(
             selectedIndex = 0;
             notify();
           } else {
-            step = 'api-key';
-            error = undefined;
-            notify();
+            returnToApiKey();
           }
           return;
         }

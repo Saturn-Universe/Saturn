@@ -88,7 +88,7 @@ export function exposeTools(
   const calls = new Map<string, string>();
   const selected = new Set<string>();
   let hasProcess = false;
-  let hasRetainedResult = false;
+  let hasRetainedResult = Boolean(state.surface.prunedEmergencyToolCallIds?.length);
   for (const { message } of state.surface.items) {
     if (!stable && message.runId !== runId) continue;
     if (message.role === 'assistant') {

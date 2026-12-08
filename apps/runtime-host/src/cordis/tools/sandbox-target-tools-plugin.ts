@@ -122,6 +122,7 @@ export function createSandboxTargetToolBindings(sandbox: SandboxManager): readon
           const result = await sandbox.startTarget({
             runId: ctx.runId,
             agentSessionId: ctx.agentSessionId,
+            signal: ctx.signal,
             ...(parsed.name !== undefined ? { name: parsed.name } : {}),
             command: parsed.command,
             port: parsed.port,

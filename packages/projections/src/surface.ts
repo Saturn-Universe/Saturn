@@ -11,7 +11,12 @@ import type {
   ModelResponse,
   Hash,
 } from '@saturn-universe/core';
-import { COMPACTION_SUMMARY_MARKER, pruneToolOutcome, RuntimeError } from '@saturn-universe/core';
+import {
+  COMPACTION_SUMMARY_MARKER,
+  pruneEmergencyToolOutcome,
+  pruneToolOutcome,
+  RuntimeError,
+} from '@saturn-universe/core';
 
 export interface SurfaceState extends SessionSurface {
   readonly requestedCallIds: readonly ToolCallId[];
@@ -62,6 +67,7 @@ export function reduceSurface(state: SurfaceState, event: SurfaceEvent, hash?: H
   let lastCompactionSeq = state.lastCompactionSeq;
   let lastToolResultPruningSeq = state.lastToolResultPruningSeq;
   let prunedToolCallIds = state.prunedToolCallIds;
+  let prunedEmergencyToolCallIds = state.prunedEmergencyToolCallIds;
   let prunedToolImageCallIds = state.prunedToolImageCallIds;
   switch (event.type) {
     case 'agent_session.created':
@@ -246,12 +252,12 @@ export function reduceSurface(state: SurfaceState, event: SurfaceEvent, hash?: H
       break;
     }
     case 'surface.tool_results_pruned': {
-      const { expectedSurfaceSeq, toolCallIds, imageCallIds } = event.payload;
+      const { expectedSurfaceSeq, toolCallIds, emergencyToolCallIds = [], imageCallIds } = event.payload;
       if (expectedSurfaceSeq !== state.lastStreamSeq)
         throw new RuntimeError('VERSION_CONFLICT', 'Tool pruning surface changed');
       if (pendingRequestIds.length || groups.some(({ complete }) => !complete))
         throw new RuntimeError('RUN_BLOCKED', 'Tool pruning requires a settled surface');
-      if (!toolCallIds.length && !imageCallIds.length)
+      if (!toolCallIds.length && !emergencyToolCallIds.length && !imageCallIds.length)
         throw new RuntimeError('INVALID_TRANSITION', 'Tool pruning must reduce history');
       const outcomes = new Map(
         items.flatMap(({ active, message }) =>
@@ -261,12 +267,23 @@ export function reduceSurface(state: SurfaceState, event: SurfaceEvent, hash?: H
         ),
       );
       const text = new Set(prunedToolCallIds);
+      const emergency = new Set(prunedEmergencyToolCallIds);
       const images = new Set(prunedToolImageCallIds);
       for (const id of toolCallIds) {
         const outcome = outcomes.get(id);
-        if (!outcome || text.has(id) || !pruneToolOutcome(outcome).prunedChars)
+        if (!outcome || text.has(id) || emergency.has(id) || !pruneToolOutcome(outcome).prunedChars)
           throw new RuntimeError('INVALID_TRANSITION', 'Tool pruning must reduce active text output');
         text.add(id);
+      }
+      for (const id of emergencyToolCallIds) {
+        const outcome = outcomes.get(id);
+        if (
+          !outcome ||
+          emergency.has(id) ||
+          !pruneEmergencyToolOutcome(outcome, id, text.has(id)).omittedBytes
+        )
+          throw new RuntimeError('INVALID_TRANSITION', 'Emergency tool pruning must reduce active output');
+        emergency.add(id);
       }
       for (const id of imageCallIds) {
         const outcome = outcomes.get(id);
@@ -279,6 +296,7 @@ export function reduceSurface(state: SurfaceState, event: SurfaceEvent, hash?: H
         images.add(id);
       }
       if (text.size) prunedToolCallIds = [...text];
+      if (emergency.size) prunedEmergencyToolCallIds = [...emergency];
       if (images.size) prunedToolImageCallIds = [...images];
       lastToolResultPruningSeq = event.streamSeq;
       break;
@@ -339,6 +357,7 @@ export function reduceSurface(state: SurfaceState, event: SurfaceEvent, hash?: H
         pruneContinuationBlock(block, { active: false, stripReasoningCiphertext: true }),
       );
       prunedToolCallIds = prunedToolCallIds?.filter((id) => !settledInPrefix.has(id));
+      prunedEmergencyToolCallIds = prunedEmergencyToolCallIds?.filter((id) => !settledInPrefix.has(id));
       prunedToolImageCallIds = prunedToolImageCallIds?.filter((id) => !settledInPrefix.has(id));
       lastCompactionSeq = event.streamSeq;
       break;
@@ -359,6 +378,7 @@ export function reduceSurface(state: SurfaceState, event: SurfaceEvent, hash?: H
     continuations,
     pendingRequestIds,
     ...(prunedToolCallIds === undefined ? {} : { prunedToolCallIds }),
+    ...(prunedEmergencyToolCallIds === undefined ? {} : { prunedEmergencyToolCallIds }),
     ...(prunedToolImageCallIds === undefined ? {} : { prunedToolImageCallIds }),
   };
 }

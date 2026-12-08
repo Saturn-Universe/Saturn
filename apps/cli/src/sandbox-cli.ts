@@ -1,26 +1,37 @@
 import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, opendir, readdir, readFile, rm } from 'node:fs/promises';
+import { lstat, opendir, readdir, readFile, rm, rmdir } from 'node:fs/promises';
 import path from 'node:path';
+import { createInterface } from 'node:readline/promises';
 import { parseArgs, promisify } from 'node:util';
-import { CliError } from './cli-diagnostics.js';
+import { CliError, UsageError } from './cli-diagnostics.js';
 import { topicHelp } from './cli-help.js';
+import { sendHostCommand } from './host-command.js';
 
 const execFileAsync = promisify(execFile);
 
 const sandboxHelp = topicHelp('sandbox');
+type ContainerState = 'running' | 'stopped' | 'pending' | 'missing' | 'unknown' | 'none';
+type DockerStatus = 'available' | 'unavailable';
+type DockerContainer = { readonly id: string; readonly state: ContainerState };
+type DiskSandbox = SandboxListEntry & {
+  readonly memberDir: string;
+  readonly runDir: string;
+  readonly live?: DockerContainer;
+};
 
 export interface SandboxListEntry {
   readonly sessionId?: string;
   readonly runId: string;
-  readonly role: 'main' | 'worker';
+  readonly role: 'main' | 'worker' | 'target';
   readonly memberId: string;
   readonly sandboxProfile: string;
   readonly backend: string;
   readonly image: string;
   readonly containerId: string;
-  readonly containerRunning: boolean;
+  readonly containerRunning: boolean | null;
+  readonly containerState: ContainerState;
   readonly workDir: string;
   readonly sizeBytes: number;
   readonly status: string;
@@ -34,14 +45,23 @@ export interface SandboxListResult {
   readonly workspaceHash: string;
   readonly sandboxes: readonly SandboxListEntry[];
   readonly totalSizeBytes: number;
-  readonly activeContainers: number;
+  readonly activeContainers: number | null;
+  readonly dockerStatus: DockerStatus;
 }
 
 export interface SandboxCleanResult {
   readonly workspaceRoot: string;
   readonly removedSandboxes: number;
   readonly removedContainers: number;
+  readonly removedNetworks: number;
   readonly freedBytes: number;
+  readonly dockerStatus: DockerStatus;
+  readonly planned?: {
+    readonly sandboxes: number;
+    readonly containers: number;
+    readonly networks: number;
+    readonly bytes: number;
+  };
 }
 
 function workspaceHashFor(root: string): string {
@@ -71,57 +91,56 @@ async function computeDirBytes(directory: string): Promise<number> {
   return total;
 }
 
-async function listLiveContainers(
-  workspaceHash: string,
-): Promise<Map<string, { id: string; state: string }>> {
-  const map = new Map<string, { id: string; state: string }>();
-  try {
-    const { stdout } = await execFileAsync(
-      'docker',
-      [
-        'ps',
-        '-a',
-        '--filter',
-        'label=saturn.managed=true',
-        '--filter',
-        `label=saturn.workspace=${workspaceHash}`,
-        '--format',
-        '{{json .}}',
-      ],
-      { timeout: 8000, windowsHide: true },
-    );
-    for (const line of stdout.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const parsed = JSON.parse(trimmed) as { ID?: string; State?: string };
-        if (parsed.ID) {
-          map.set(parsed.ID, { id: parsed.ID, state: parsed.State ?? 'unknown' });
-        }
-      } catch {
-        // Ignore malformed docker line
-      }
-    }
-  } catch {
-    // Docker unavailable; report disk metadata only.
-  }
-  return map;
+async function docker(...args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync('docker', args, { timeout: 8000, windowsHide: true });
+  return stdout;
 }
 
-async function removeDockerContainer(containerId: string): Promise<boolean> {
-  if (!containerId) return false;
+function containerState(value: string): ContainerState {
+  if (['running', 'restarting', 'paused'].includes(value)) return 'running';
+  if (['dead', 'exited'].includes(value)) return 'stopped';
+  if (['created', 'removing'].includes(value)) return 'pending';
+  return 'unknown';
+}
+
+function isDockerId(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-fA-F0-9]{12,64}$/.test(value);
+}
+
+async function listLiveContainers(workspaceHash: string): Promise<readonly DockerContainer[] | undefined> {
   try {
-    await execFileAsync('docker', ['rm', '-f', containerId], { timeout: 10000, windowsHide: true });
-    return true;
+    const output = await docker(
+      'ps',
+      '-a',
+      '--no-trunc',
+      '--filter',
+      'label=saturn.managed=true',
+      '--filter',
+      `label=saturn.workspace=${workspaceHash}`,
+      '--format',
+      '{{json .}}',
+    );
+    return output
+      .split(/\r?\n/)
+      .filter((line) => line.trim())
+      .map((line) => {
+        const parsed = JSON.parse(line) as { ID?: string; State?: string };
+        if (!isDockerId(parsed.ID) || !parsed.State) throw new Error('Invalid Docker container state');
+        return { id: parsed.ID, state: containerState(parsed.State) };
+      });
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+function active(container: DockerContainer): boolean {
+  return container.state === 'running' || container.state === 'pending';
 }
 
 interface RawMeta {
   readonly sessionId?: string;
   readonly runId?: string;
-  readonly role?: 'main' | 'worker';
+  readonly role?: 'main' | 'worker' | 'target';
   readonly memberId?: string;
   readonly sandboxProfile?: string;
   readonly backend?: string;
@@ -134,23 +153,105 @@ interface RawMeta {
   readonly expiresAt?: string;
 }
 
+async function inspectNetwork(id: string, workspaceHash: string) {
+  try {
+    const [network] = JSON.parse(await docker('network', 'inspect', id)) as {
+      Id: string;
+      Name: string;
+      Labels: Record<string, string> | null;
+      Containers: Record<string, unknown> | null;
+    }[];
+    if (
+      network?.Id === id &&
+      /^saturn-(?:net|egress)-/.test(network.Name) &&
+      network.Labels?.['saturn.managed'] === 'true' &&
+      network.Labels['saturn.workspace'] === workspaceHash
+    ) {
+      return { id, runId: network.Labels['saturn.run'], containers: Object.keys(network.Containers ?? {}) };
+    }
+  } catch {
+    // A network that cannot be attributed and inspected is ineligible for cleanup.
+  }
+}
+
+async function listRemovableNetworks(
+  workspaceHash: string,
+  containerIds: ReadonlySet<string>,
+  mayOwnRun?: (runId: string) => Promise<boolean>,
+) {
+  try {
+    const ids = await docker(
+      'network',
+      'ls',
+      '--no-trunc',
+      '--filter',
+      'label=saturn.managed=true',
+      '--filter',
+      `label=saturn.workspace=${workspaceHash}`,
+      '--format',
+      '{{.ID}}',
+    );
+    const removable: string[] = [];
+    for (const id of ids.split(/\s+/).filter(isDockerId)) {
+      const network = await inspectNetwork(id, workspaceHash);
+      if (!network?.containers.every((container) => containerIds.has(container))) continue;
+      if (network.runId && (await mayOwnRun?.(network.runId))) continue;
+      removable.push(network.id);
+    }
+    return removable;
+  } catch {
+    return [];
+  }
+}
+
+function activeRunCheck(root: string) {
+  const checks = new Map<string, Promise<boolean>>();
+  return (runId: string) => {
+    const check =
+      checks.get(runId) ??
+      sendHostCommand(root, { type: 'run.query', runId }, { timeoutMs: 1000 }).then(
+        (run) => !['completed', 'failed', 'cancelled'].includes(run.status),
+        (error: unknown) =>
+          !(error instanceof CliError && ['NOT_FOUND', 'HOST_UNAVAILABLE'].includes(error.code)),
+      );
+    checks.set(runId, check);
+    return check;
+  };
+}
+
+async function listDirectories(dir: string): Promise<string[]> {
+  if (!(await lstat(dir).catch(() => undefined))?.isDirectory()) return [];
+  return (await readdir(dir, { withFileTypes: true }).catch(() => []))
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+}
+
+async function listRunMembers(runDir: string): Promise<string[]> {
+  const members: string[] = [];
+  for (const name of await listDirectories(runDir)) {
+    const dir = path.join(runDir, name);
+    if (name === 'main') members.push(dir);
+    else if (name === 'workers')
+      for (const worker of await listDirectories(dir)) members.push(path.join(dir, worker));
+    else if (name === 'targets') {
+      for (const ownerOrTarget of await listDirectories(dir)) {
+        const owner = path.join(dir, ownerOrTarget);
+        if ((await lstat(path.join(owner, 'meta.json')).catch(() => undefined))?.isFile())
+          members.push(owner);
+        else for (const target of await listDirectories(owner)) members.push(path.join(owner, target));
+      }
+    }
+  }
+  return members;
+}
+
 async function listSandboxesRoots(root: string): Promise<{ sessionId?: string; dir: string }[]> {
   const dataDir = workspaceDataDir(root);
   const roots: { sessionId?: string; dir: string }[] = [{ dir: path.join(dataDir, 'sandboxes') }];
   const sessionsDir = path.join(dataDir, 'sessions');
-  try {
-    for (const entry of (await readdir(sessionsDir, { withFileTypes: true })).sort((a, b) =>
-      a.name.localeCompare(b.name),
-    )) {
-      if (entry.isDirectory()) {
-        roots.push({
-          sessionId: entry.name,
-          dir: path.join(sessionsDir, entry.name, 'sandboxes'),
-        });
-      }
-    }
-  } catch {
-    // No session sandbox directories
+  for (const sessionId of await listDirectories(sessionsDir)) {
+    roots.push({ sessionId, dir: path.join(sessionsDir, sessionId, 'sandboxes') });
   }
   return roots;
 }
@@ -160,51 +261,39 @@ async function collectSandboxes(
   sessionIdFilter?: string,
 ): Promise<{
   workspaceHash: string;
-  entries: Array<SandboxListEntry & { readonly memberDir: string; readonly runDir: string }>;
+  liveContainers: readonly DockerContainer[] | undefined;
+  entries: DiskSandbox[];
 }> {
   const workspaceHash = workspaceHashFor(root);
   const candidateRoots = await listSandboxesRoots(root);
   const liveContainers = await listLiveContainers(workspaceHash);
-  const results: Array<SandboxListEntry & { readonly memberDir: string; readonly runDir: string }> = [];
+  const results: DiskSandbox[] = [];
 
   for (const { sessionId: dirSessionId, dir: sandboxesRoot } of candidateRoots) {
-    let runDirs: string[];
-    try {
-      runDirs = await readdir(sandboxesRoot);
-    } catch {
-      continue;
-    }
-
-    for (const runEntry of runDirs.sort()) {
+    for (const runEntry of await listDirectories(sandboxesRoot)) {
       const runDir = path.join(sandboxesRoot, runEntry);
-      const memberDirs: string[] = [path.join(runDir, 'main')];
-      try {
-        const workersDir = path.join(runDir, 'workers');
-        for (const worker of (await readdir(workersDir)).sort()) {
-          memberDirs.push(path.join(workersDir, worker));
-        }
-      } catch {
-        // No workers directory
-      }
-
-      for (const memberDir of memberDirs) {
+      for (const memberDir of await listRunMembers(runDir)) {
         const metaPath = path.join(memberDir, 'meta.json');
         let raw: RawMeta;
         try {
+          if (!(await lstat(metaPath)).isFile()) continue;
           raw = JSON.parse(await readFile(metaPath, 'utf8')) as RawMeta;
         } catch {
           continue;
         }
+        if (!raw || typeof raw !== 'object') continue;
         const effectiveSessionId = raw.sessionId ?? dirSessionId;
         if (sessionIdFilter && effectiveSessionId !== sessionIdFilter) continue;
         const workDir = raw.workDir ?? path.join(memberDir, 'work');
         const sizeBytes = await computeDirBytes(memberDir);
         const containerId = raw.containerId ?? '';
-        const live = containerId
-          ? [...liveContainers.values()].find(
-              (c) => containerId.startsWith(c.id) || c.id.startsWith(containerId),
-            )
+        const matches = isDockerId(containerId)
+          ? liveContainers?.filter(({ id }) => id.startsWith(containerId))
           : undefined;
+        const live = matches?.length === 1 ? matches[0] : undefined;
+        const state = !containerId
+          ? 'none'
+          : (live?.state ?? (matches?.length === 0 ? 'missing' : 'unknown'));
         results.push({
           ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
           runId: raw.runId ?? runEntry,
@@ -214,7 +303,8 @@ async function collectSandboxes(
           backend: raw.backend ?? 'unknown',
           image: raw.image ?? '',
           containerId,
-          containerRunning: live?.state === 'running',
+          containerRunning: state === 'unknown' ? null : state === 'running',
+          containerState: state,
           workDir,
           sizeBytes,
           status: raw.status ?? 'unknown',
@@ -223,102 +313,174 @@ async function collectSandboxes(
           ...(raw.expiresAt ? { expiresAt: raw.expiresAt } : {}),
           memberDir,
           runDir,
+          ...(live ? { live } : {}),
         });
       }
     }
   }
 
-  return { workspaceHash, entries: results };
+  return { workspaceHash, liveContainers, entries: results };
 }
 
 export async function listSandboxes(
   root: string,
   options: { readonly sessionId?: string } = {},
 ): Promise<SandboxListResult> {
-  const { workspaceHash, entries } = await collectSandboxes(root, options.sessionId);
-  const sandboxes: SandboxListEntry[] = entries.map(({ memberDir: _m, runDir: _r, ...rest }) => rest);
+  const { workspaceHash, liveContainers, entries } = await collectSandboxes(root, options.sessionId);
+  const sandboxes: SandboxListEntry[] = entries.map(
+    ({ memberDir: _m, runDir: _r, live: _live, ...rest }) => rest,
+  );
   return {
     workspaceRoot: root,
     workspaceHash,
     sandboxes,
     totalSizeBytes: sandboxes.reduce((sum, item) => sum + item.sizeBytes, 0),
-    activeContainers: sandboxes.filter((item) => item.containerRunning).length,
+    activeContainers:
+      liveContainers === undefined ? null : sandboxes.filter((item) => item.containerRunning).length,
+    dockerStatus: liveContainers === undefined ? 'unavailable' : 'available',
   };
 }
 
 export async function cleanSandboxes(
   root: string,
-  options: { readonly all?: boolean; readonly olderThanHours?: number; readonly sessionId?: string } = {},
+  options: {
+    readonly all?: boolean;
+    readonly olderThanHours?: number;
+    readonly sessionId?: string;
+    readonly dryRun?: boolean;
+    readonly yes?: boolean;
+    readonly confirmActive?: (count: number) => Promise<boolean>;
+  } = {},
 ): Promise<SandboxCleanResult> {
-  const { workspaceHash, entries } = await collectSandboxes(root, options.sessionId);
+  const { workspaceHash, liveContainers, entries } = await collectSandboxes(root, options.sessionId);
   const now = Date.now();
   const cutoffMs =
     options.olderThanHours !== undefined ? now - options.olderThanHours * 3600 * 1000 : undefined;
-
-  let removedSandboxes = 0;
-  let removedContainers = 0;
-  let freedBytes = 0;
-  const touchedRunDirs = new Set<string>();
-  const removedIds = new Set<string>();
-
+  const mayOwnRun = activeRunCheck(root);
+  const selected: DiskSandbox[] = [];
   for (const entry of entries) {
-    const ts = Date.parse(entry.updatedAt || entry.createdAt);
-    const expired = entry.expiresAt !== undefined && Date.parse(entry.expiresAt) <= now;
+    const { containerState: state, live } = entry;
+    if (state === 'unknown' || (live && active(live) && !options.all)) continue;
+    const orphan = entry.status === 'running' && (state === 'stopped' || state === 'missing');
+    if (orphan && !options.all && (await mayOwnRun(entry.runId))) continue;
     const matches = options.all
       ? true
       : cutoffMs !== undefined
-        ? Number.isFinite(ts) && ts <= cutoffMs
-        : entry.status !== 'running' || expired;
-    if (!matches) continue;
-
-    if (entry.containerId) {
-      removedIds.add(entry.containerId);
-      if (await removeDockerContainer(entry.containerId)) {
-        removedContainers++;
-      }
-    }
-    await rm(entry.memberDir, { recursive: true, force: true });
-    removedSandboxes++;
-    freedBytes += entry.sizeBytes;
-    touchedRunDirs.add(entry.runDir);
+        ? Date.parse(entry.updatedAt || entry.createdAt) <= cutoffMs
+        : orphan ||
+          (entry.status !== 'running' &&
+            (entry.expiresAt === undefined || Date.parse(entry.expiresAt) <= now));
+    if (matches && (options.all || entry.status !== 'running' || orphan)) selected.push(entry);
   }
-
-  if (options.all && !options.sessionId) {
-    const live = await listLiveContainers(workspaceHash);
-    for (const container of live.values()) {
-      const alreadyRemoved = [...removedIds].some(
-        (id) => id.startsWith(container.id) || container.id.startsWith(id),
-      );
-      if (!alreadyRemoved && (await removeDockerContainer(container.id))) {
-        removedContainers++;
-      }
+  const containers = new Map<string, DockerContainer>();
+  for (const entry of selected) if (entry.live) containers.set(entry.live.id, entry.live);
+  if (options.all && !options.sessionId && liveContainers) {
+    for (const container of liveContainers) {
+      if (container.state !== 'unknown') containers.set(container.id, container);
     }
   }
-
-  for (const runDir of touchedRunDirs) {
-    try {
-      const workersDir = path.join(runDir, 'workers');
-      const workers = await readdir(workersDir).catch(() => []);
-      if (workers.length === 0) await rm(workersDir, { recursive: true, force: true }).catch(() => {});
-      const remaining = await readdir(runDir).catch(() => []);
-      if (remaining.length === 0) await rm(runDir, { recursive: true, force: true }).catch(() => {});
-    } catch {
-      // Ignore cleanup errors
-    }
-  }
-
-  return {
+  const networks =
+    liveContainers && !options.sessionId
+      ? await listRemovableNetworks(
+          workspaceHash,
+          new Set(containers.keys()),
+          options.all ? undefined : mayOwnRun,
+        )
+      : [];
+  const base = {
     workspaceRoot: root,
-    removedSandboxes,
-    removedContainers,
-    freedBytes,
+    dockerStatus: liveContainers === undefined ? ('unavailable' as const) : ('available' as const),
+    removedSandboxes: 0,
+    removedContainers: 0,
+    removedNetworks: 0,
+    freedBytes: 0,
   };
+  if (options.dryRun) {
+    return {
+      ...base,
+      planned: {
+        sandboxes: selected.length,
+        containers: containers.size,
+        networks: networks.length,
+        bytes: selected.reduce((sum, entry) => sum + entry.sizeBytes, 0),
+      },
+    };
+  }
+  const activeCount = [...containers.values()].filter(active).length;
+  if (activeCount && !options.yes && !(await options.confirmActive?.(activeCount))) {
+    throw new UsageError('清理仍在运行的容器需要确认。先使用 --dry-run 查看范围，也可明确传入 --all --yes。');
+  }
+
+  const removedIds = new Set<string>();
+  for (const container of containers.values()) {
+    try {
+      await docker('rm', ...(active(container) ? ['-f'] : []), container.id);
+      removedIds.add(container.id);
+    } catch {
+      // Keep the workspace if Docker could not confirm removal.
+    }
+  }
+  for (const entry of selected) {
+    if (entry.live && !removedIds.has(entry.live.id)) continue;
+    const current = await readFile(path.join(entry.memberDir, 'meta.json'), 'utf8')
+      .then(
+        (value) => JSON.parse(value) as RawMeta,
+        () => undefined,
+      )
+      .catch(() => undefined);
+    if (
+      !current ||
+      (current.containerId ?? '') !== entry.containerId ||
+      (current.updatedAt ?? '') !== entry.updatedAt ||
+      (current.status ?? 'unknown') !== entry.status
+    )
+      continue;
+    await rm(entry.memberDir, { recursive: true, force: true });
+    base.removedSandboxes++;
+    base.freedBytes += entry.sizeBytes;
+    let parent = path.dirname(entry.memberDir);
+    for (;;) {
+      if (
+        !(await rmdir(parent).then(
+          () => true,
+          () => false,
+        )) ||
+        parent === entry.runDir
+      )
+        break;
+      parent = path.dirname(parent);
+    }
+  }
+  for (const networkId of networks) {
+    const network = await inspectNetwork(networkId, workspaceHash);
+    if (
+      network?.containers.length === 0 &&
+      (await docker('network', 'rm', networkId).then(
+        () => true,
+        () => false,
+      ))
+    ) {
+      base.removedNetworks++;
+    }
+  }
+  return { ...base, removedContainers: removedIds.size };
 }
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+async function confirmActiveContainers(count: number): Promise<boolean> {
+  const terminal = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    return /^(?:y|yes)$/i.test(
+      (await terminal.question(`确认停止并删除 ${count} 个仍活动的容器？[y/N] `)).trim(),
+    );
+  } finally {
+    terminal.close();
+  }
 }
 
 export async function runSandboxCommand(args: string[], root: string): Promise<void> {
@@ -332,12 +494,14 @@ export async function runSandboxCommand(args: string[], root: string): Promise<v
         json: { type: 'boolean' },
         all: { type: 'boolean' },
         'older-than': { type: 'string' },
+        'dry-run': { type: 'boolean' },
+        yes: { type: 'boolean' },
         session: { type: 'string' },
         help: { type: 'boolean', short: 'h' },
       },
     });
   } catch {
-    throw new CliError('USAGE');
+    throw new UsageError('用法：saturn sandbox list | clean，运行 saturn sandbox --help 查看参数。');
   }
 
   const [sub = 'list', ...extra] = parsed.positionals;
@@ -350,28 +514,34 @@ export async function runSandboxCommand(args: string[], root: string): Promise<v
     return;
   }
   if (extra.length || !['list', 'clean'].includes(sub)) {
-    throw new CliError('USAGE');
+    throw new UsageError('用法：saturn sandbox list | clean。');
   }
 
   if (sub === 'list') {
-    if (parsed.values.all || parsed.values['older-than'] !== undefined) {
-      throw new CliError('USAGE');
+    if (
+      parsed.values.all ||
+      parsed.values['older-than'] !== undefined ||
+      parsed.values['dry-run'] ||
+      parsed.values.yes
+    ) {
+      throw new UsageError('清理参数仅用于 saturn sandbox clean。');
     }
     const result = await listSandboxes(root, sessionId ? { sessionId } : {});
     if (json) {
       process.stdout.write(JSON.stringify({ ok: true, result }) + '\n');
       return;
     }
+    if (result.dockerStatus === 'unavailable') process.stderr.write('Docker 无法访问，容器状态未知。\n');
     if (!result.sandboxes.length) {
       process.stdout.write(`No sandboxes found for ${result.workspaceRoot}.\n`);
       return;
     }
     process.stdout.write(
-      `Sandboxes for ${result.workspaceRoot} (active=${result.activeContainers}, total=${formatBytes(result.totalSizeBytes)}):\n`,
+      `Sandboxes for ${result.workspaceRoot} (active=${result.activeContainers ?? 'unknown'}, total=${formatBytes(result.totalSizeBytes)}):\n`,
     );
     for (const item of result.sandboxes) {
       const containerTag = item.containerId
-        ? `${item.containerId.slice(0, 12)}(${item.containerRunning ? 'up' : 'gone'})`
+        ? `${item.containerId.slice(0, 12)}(${item.containerState})`
         : 'none';
       const sessionTag = item.sessionId ? `${item.sessionId.slice(0, 8)}/` : '';
       process.stdout.write(
@@ -384,17 +554,25 @@ export async function runSandboxCommand(args: string[], root: string): Promise<v
   const all = Boolean(parsed.values.all);
   const olderThanRaw = parsed.values['older-than'];
   if (all && olderThanRaw !== undefined) {
-    throw new CliError('USAGE');
+    throw new UsageError('--all 和 --older-than 只能使用一个。');
+  }
+  if (parsed.values.yes && !all) {
+    throw new UsageError('--yes 仅用于确认 --all。');
   }
   let olderThanHours: number | undefined;
   if (olderThanRaw !== undefined) {
     olderThanHours = Number(olderThanRaw);
     if (!Number.isFinite(olderThanHours) || olderThanHours <= 0) {
-      throw new CliError('USAGE');
+      throw new UsageError('--older-than 需要一个大于 0 的小时数。');
     }
   }
   const result = await cleanSandboxes(root, {
     all,
+    dryRun: Boolean(parsed.values['dry-run']),
+    yes: Boolean(parsed.values.yes),
+    ...(process.stdin.isTTY && process.stderr.isTTY && !json
+      ? { confirmActive: confirmActiveContainers }
+      : {}),
     ...(olderThanHours !== undefined ? { olderThanHours } : {}),
     ...(sessionId !== undefined ? { sessionId } : {}),
   });
@@ -402,7 +580,16 @@ export async function runSandboxCommand(args: string[], root: string): Promise<v
     process.stdout.write(JSON.stringify({ ok: true, result }) + '\n');
     return;
   }
+  if (result.dockerStatus === 'unavailable')
+    process.stderr.write('Docker 无法访问，已保留状态未知的容器和工作目录。\n');
+  if (result.planned) {
+    const { sandboxes, containers, networks, bytes } = result.planned;
+    process.stdout.write(
+      `Planned cleanup of ${sandboxes} sandbox(es), ${containers} container(s), ${networks} network(s), and ${formatBytes(bytes)}.\n`,
+    );
+    return;
+  }
   process.stdout.write(
-    `Cleaned ${result.removedSandboxes} sandbox(es), removed ${result.removedContainers} container(s), freed ${formatBytes(result.freedBytes)}.\n`,
+    `Cleaned ${result.removedSandboxes} sandbox(es), removed ${result.removedContainers} container(s) and ${result.removedNetworks} network(s), freed ${formatBytes(result.freedBytes)}.\n`,
   );
 }
