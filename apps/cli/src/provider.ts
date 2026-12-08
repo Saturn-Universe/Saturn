@@ -32,6 +32,7 @@ import {
   listProviderLogins,
   removeProviderLogin,
   renameProviderLogin,
+  reusableProviderCredentialRefs,
   saveProviderLogin,
 } from './auth-config.js';
 import { AuthError } from './cli-diagnostics.js';
@@ -809,38 +810,58 @@ async function login(
   if (reference === NO_PROVIDER_CREDENTIAL && !local)
     throw new AuthError('--no-auth 仅支持 localhost 或 loopback IP 地址。', 'USAGE');
   const presetOrigin = defaultUrl && new URL(defaultUrl).origin;
-  const presetKeys =
-    !directKey && !reference && preset && presetOrigin === new URL(baseUrl).origin
-      ? providerPresetCredentialKeys(preset)
+  const offeredRefs =
+    !directKey && !reference
+      ? await reusableProviderCredentialRefs(
+          id,
+          baseUrl,
+          preset && presetOrigin === new URL(baseUrl).origin ? providerPresetCredentialKeys(preset) : [],
+          env,
+        )
       : [];
   const credentials =
-    presetKeys.length || (reference && reference !== NO_PROVIDER_CREDENTIAL)
+    offeredRefs.length || (reference && reference !== NO_PROVIDER_CREDENTIAL)
       ? (await resolveCredentialMap(root, env)).values
       : undefined;
-  const presetKey = presetKeys.find((key) => credentials?.get(key)?.trim());
-  if (presetKey) reference = `env:${presetKey}`;
+  const offeredRef = offeredRefs.find((ref) => credentials?.get(ref.slice(4))?.trim());
+  if (offeredRef) {
+    const key = offeredRef.slice(4);
+    const reuse = wizard
+      ? await providerWizard.reuseCredential(key)
+      : prompt
+        ? (await askChoice(prompt, line, '选择凭据方式', [`使用现有凭据 $${key}`, '手动输入 API Key'], 1)) ===
+          0
+        : true;
+    if (reuse) reference = offeredRef;
+  }
   const configuredKey =
     reference && reference !== NO_PROVIDER_CREDENTIAL ? credentials?.get(reference.slice(4)) : undefined;
   if (reference && reference !== NO_PROVIDER_CREDENTIAL && !configuredKey?.trim())
     throw new AuthError('指定的环境变量没有密钥。');
-  const apiKey =
+  const promptForKey = (retry = false) =>
+    wizard
+      ? providerWizard.apiKey(retry)
+      : prompt?.question(
+          retry ? '鉴权失败，请重新输入 API Key：' : local ? 'API Key（按 Enter 跳过）：' : 'API Key: ',
+          true,
+        );
+  let apiKey =
     reference === NO_PROVIDER_CREDENTIAL
       ? ''
       : (configuredKey ??
         (flags['api-key-stdin'] ? (await readText(process.stdin)).trimEnd() : flags['api-key']) ??
-        (wizard
-          ? await providerWizard.apiKey()
-          : await prompt?.question(local ? 'API Key（按 Enter 跳过）：' : 'API Key: ', true)));
+        (await promptForKey()));
   if (apiKey === undefined)
     throw new AuthError(
       `缺少凭据，请使用 --credential-ref 或 --api-key-stdin${local ? '，本机端点可用 --no-auth' : ''}。`,
       'USAGE',
     );
   if (!reference && !directKey && local && prompt && apiKey === '') reference = NO_PROVIDER_CREDENTIAL;
-  if (reference !== NO_PROVIDER_CREDENTIAL) {
-    const apiKeyError = validateProviderApiKey(apiKey, id, baseUrl);
-    if (apiKeyError) throw new AuthError(apiKeyError, 'USAGE');
-  }
+  const validateKey = (key: string) => {
+    const error = validateProviderApiKey(key, id, baseUrl);
+    if (error) throw new AuthError(error, 'USAGE');
+  };
+  if (reference !== NO_PROVIDER_CREDENTIAL) validateKey(apiKey);
 
   const preferredProtocol =
     explicitProtocol ??
@@ -853,8 +874,8 @@ async function login(
     !flags['no-probe'] &&
     (openCodeModelsUrl || (flags.models === undefined && defaultFlag === undefined))
   ) {
-    const discover = async (signal?: AbortSignal) => {
-      const result = await probe(baseUrl, apiKey, { preferredProtocol, ...(signal ? { signal } : {}) });
+    const discover = async (key: string, signal?: AbortSignal) => {
+      const result = await probe(baseUrl, key, { preferredProtocol, ...(signal ? { signal } : {}) });
       signal?.throwIfAborted();
       if (result.authFailed) return result;
       const candidates = result.models.filter((model) => (id + '/' + model.id).length <= 200);
@@ -865,13 +886,24 @@ async function login(
           : await prices(baseUrl, candidates, undefined, signal, detectedProtocol);
       return { ...result, models };
     };
-    if (!wizard) line('读取模型…');
-    const result = wizard ? await providerWizard.fetchModels(discover) : await discover();
-    if (result) {
-      if (result.authFailed) throw new AuthError('模型列表返回鉴权失败，请检查密钥及访问权限。');
-      discovered = result.models;
-      protocol = explicitProtocol ?? result.protocol;
-      if (!wizard && result.warning) line('无法完全确认服务能力，请确认服务地址和模型权限。');
+    for (;;) {
+      if (!wizard) line('读取模型…');
+      const key = apiKey;
+      const result = wizard
+        ? await providerWizard.fetchModels((signal) => discover(key, signal))
+        : await discover(key);
+      if (!result) break;
+      if (!result.authFailed) {
+        discovered = result.models;
+        protocol = explicitProtocol ?? result.protocol;
+        if (!wizard && result.warning) line('无法完全确认服务能力，请确认服务地址和模型权限。');
+        break;
+      }
+      const replacement = await promptForKey(true);
+      if (replacement === undefined) throw new AuthError('模型列表返回鉴权失败，请检查密钥及访问权限。');
+      validateKey(replacement);
+      apiKey = replacement;
+      reference = undefined;
     }
   }
 
@@ -942,6 +974,7 @@ async function login(
       ...(defaultModel === undefined ? {} : { defaultModel }),
     },
     env,
+    root,
   );
   return { provider: id, models, tested: false, defaultModel };
 }

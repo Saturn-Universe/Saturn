@@ -193,10 +193,10 @@ export function createContinuationCompletionPolicy(
           call.verification !== undefined &&
           (lastWriteIndex >= 0 || isVerificationAttempt(call, initialUserGoal)),
       );
-      const latestCheck = latestCheckIndex > lastWriteIndex ? runCalls[latestCheckIndex] : undefined;
+      const latestCheck = runCalls[latestCheckIndex];
       if (
-        (lastWriteIndex >= 0 && latestCheck?.verification !== 'passed') ||
-        (lastWriteIndex === -1 && latestCheck?.verification === 'failed')
+        latestCheck?.verification === 'failed' ||
+        (lastWriteIndex >= 0 && latestCheckIndex <= lastWriteIndex && hasVerificationToolsAvailable(context))
       ) {
         const editedPaths = collectTargets(runCalls.slice(0, lastWriteIndex + 1));
         const reason = lastWriteIndex >= 0 ? 'unverified_edits' : 'verification_failed';
@@ -305,6 +305,16 @@ export function createContinuationCompletionPolicy(
       return 'complete';
     },
   };
+}
+
+function hasVerificationToolsAvailable(context: RunCompletionContext): boolean {
+  const mode = context.config.contextExtensions?.mode;
+  const snapshot = context.config.toolSnapshot?.definitions;
+  const available = (name: string) =>
+    verificationToolNames.has(name) &&
+    (!mode?.allowedTools || mode.allowedTools.includes(name)) &&
+    !mode?.deniedTools?.includes(name);
+  return snapshot ? snapshot.some(({ name }) => available(name)) : [...verificationToolNames].some(available);
 }
 
 function hasSufficientBudget(

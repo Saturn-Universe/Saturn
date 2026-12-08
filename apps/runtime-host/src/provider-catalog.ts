@@ -228,6 +228,10 @@ export function environmentProvider(
   const selection = profileName ?? catalog?.defaultProfile;
   const base = catalog?.profiles.find(({ name }) => name === selection);
   const endpoint = providerBaseUrlSchema.safeParse(baseURL ?? base?.baseURL);
+  const inheritedCredential =
+    endpoint.success && base && new URL(endpoint.data).origin === new URL(base.baseURL).origin
+      ? base.credentialRef
+      : undefined;
   const preset = endpoint.success
     ? (providerPresets.find(({ defaultBaseUrl }) => defaultBaseUrl === endpoint.data) ??
       providerPresets.find(
@@ -246,7 +250,7 @@ export function environmentProvider(
     credential_ref:
       credentialRef ??
       (env.SATURN_PROVIDER_API_KEY?.trim() ? 'env:SATURN_PROVIDER_API_KEY' : undefined) ??
-      base?.credentialRef ??
+      inheritedCredential ??
       (presetKey ? `env:${presetKey}` : undefined) ??
       'env:SATURN_PROVIDER_API_KEY',
   });

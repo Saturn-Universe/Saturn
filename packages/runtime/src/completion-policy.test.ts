@@ -715,6 +715,50 @@ describe('createContinuationCompletionPolicy', () => {
     ).resolves.toMatchObject({ kind: 'fail', code: 'COMPLETION_UNVERIFIED', reason: 'unverified_edits' });
   });
 
+  it('allows file-only Mode changes and still blocks an observed failed verification', async () => {
+    const wikiConfig = makeConfig({
+      continuation: { enabled: false },
+      contextExtensions: {
+        mode: { ref: 'knowledge-wiki@1', instructions: '', allowedTools: ['write_file', 'read_file'] },
+        skills: [],
+      },
+      toolSnapshot: {
+        version: '4',
+        definitions: [
+          { name: 'write_file', version: '1' },
+          { name: 'read_file', version: '1' },
+          { name: 'shell', version: '1' },
+        ] as never,
+      },
+    });
+    const write = toolExchange(turn1, 3, 'write_file', { path: 'wiki.md' });
+    const failure = (seq: number) =>
+      toolExchange(turn1, seq, 'shell', { command: 'npm test' }, 'success', '', { exitCode: 1 });
+    const verdict = (items: SessionSurface['items']) =>
+      policy.decide(
+        makeState(),
+        makeResult(turn1),
+        baseContext(
+          turn1,
+          makeSurface([
+            userItem(turn1, 1, 'Update the wiki'),
+            ...items,
+            finalTextItem(turn1, 5, 'Updated the wiki.'),
+          ]),
+          { config: wikiConfig },
+        ),
+      );
+    await expect(verdict(write)).resolves.toBe('complete');
+    await expect(verdict([...write, ...failure(4)])).resolves.toMatchObject({
+      kind: 'fail',
+      code: 'COMPLETION_UNVERIFIED',
+    });
+    await expect(verdict([...failure(2), ...write])).resolves.toMatchObject({
+      kind: 'fail',
+      code: 'COMPLETION_UNVERIFIED',
+    });
+  });
+
   it('requires evidence after a quiet continuation and fails on a second quiet continuation', async () => {
     const noToolContSurface = makeSurface([
       userItem(turn1, 1, 'Fix src/a.ts'),

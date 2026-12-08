@@ -1,5 +1,6 @@
 import { Readable } from 'node:stream';
 import { afterEach, expect, it, vi } from 'vitest';
+import { CliError } from './cli-diagnostics.js';
 import type { RemoteHostTransport } from './remote-http.js';
 import { formatDelivery, remoteApprovalSelection, runRemoteRepl } from './remote-repl.js';
 
@@ -51,7 +52,8 @@ it('appends a submitted Run to the open timeline and renders typed entries and a
   const page = {
     status: 'running',
     cursor: '8',
-    pendingApprovals: [approval],
+    liveAgents: { main: { phase: 'idle' } },
+    pendingApprovals: [approval, { ...approval, approvalId: 'minimal-approval', reason: '', resources: [] }],
     events: [
       { type: 'message.user.added', position: '5', text: 'New input', messageId: 'input' },
       { type: 'model.responded', position: '6', text: 'Reasoning', requestId: 'request' },
@@ -73,8 +75,14 @@ it('appends a submitted Run to the open timeline and renders typed entries and a
     onDetach: vi.fn(),
     waitForSubmission: vi
       .fn()
+      .mockResolvedValueOnce('/open missing')
       .mockResolvedValueOnce('New input')
-      .mockResolvedValueOnce('/approve --reason "reviewed the exact path"')
+      .mockResolvedValueOnce('/approve approval-id --reason "reviewed the exact path"')
+      .mockImplementationOnce(async () => {
+        expect(tui.clearEntries).toHaveBeenCalledTimes(1);
+        tui.updateTelemetry.mockClear();
+        return '/open finished';
+      })
       .mockResolvedValueOnce('/exit'),
     appendEntry: vi.fn(),
     updateTelemetry: vi.fn(),
@@ -93,10 +101,12 @@ it('appends a submitted Run to the open timeline and renders typed entries and a
   send.mockImplementation(async (_transport, command) => {
     switch (command.type) {
       case 'session.query':
-        return { id: 'session', latestRun: { id: 'old-run', status: 'completed' } };
+        if (command.sessionId === 'missing') throw new CliError('INVALID_TARGET');
+        return { id: command.sessionId, latestRun: { id: 'old-run', status: 'completed' } };
       case 'team.query':
         return { members: [] };
       case 'session.history':
+        if (command.sessionId === 'finished') return { through: '9', messages: [] };
         return {
           through: '4',
           messages: [
@@ -119,8 +129,9 @@ it('appends a submitted Run to the open timeline and renders typed entries and a
     else Reflect.deleteProperty(process.stdout, 'isTTY');
   }
 
-  expect(tui.clearEntries).toHaveBeenCalledTimes(1);
-  expect(tui.prependHistory).toHaveBeenCalledExactlyOnceWith([
+  expect(tui.clearEntries).toHaveBeenCalledTimes(2);
+  expect(tui.updateTelemetry).toHaveBeenCalledWith({ liveAgents: undefined });
+  expect(tui.prependHistory).toHaveBeenNthCalledWith(1, [
     { kind: 'assistant', text: '**Old reply**', key: 'message:past' },
   ]);
   expect(tui.setEntry.mock.calls.map(([entry]) => entry.kind)).toEqual([
@@ -129,12 +140,22 @@ it('appends a submitted Run to the open timeline and renders typed entries and a
     'assistant',
     'tool',
     'approval',
+    'approval',
   ]);
   expect(tui.setEntry).toHaveBeenCalledWith(
     expect.objectContaining({ detail: expect.stringContaining('tool details') }),
     'tool:internal-run-id:tool',
   );
-  expect(tui.promptApproval).toHaveBeenCalledExactlyOnceWith(approval, expect.any(AbortSignal));
+  const approvalText = '待审批 · reviewer · shell · approval-id\n理由 write the report\n资源 docs/report.md';
+  expect(tui.setEntry).toHaveBeenCalledWith(
+    { kind: 'approval', text: approvalText, detail: approvalText },
+    'approval:approval-id',
+  );
+  expect(tui.setEntry).toHaveBeenCalledWith(
+    { kind: 'approval', text: '待审批 · reviewer · shell · minimal-approval' },
+    'approval:minimal-approval',
+  );
+  expect(tui.promptApproval).toHaveBeenCalledWith(approval, expect.any(AbortSignal));
   expect(send).toHaveBeenCalledWith(transport, {
     type: 'tool.approval.resolve',
     decision: {

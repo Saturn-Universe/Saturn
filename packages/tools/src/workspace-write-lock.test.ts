@@ -59,6 +59,33 @@ it('removes cancelled multi-path waiters without releasing a quarantined holder'
   resumed.release();
 });
 
+it('releases the workspace after an untracked synchronous Host shell times out', async () => {
+  const root = await makeTempDir('untracked-host-shell-');
+  const backend = createHostExecutionBackend(() => root);
+  backend.runCommand = async () => ({
+    effect: 'unknown',
+    outcome: {
+      status: 'error',
+      error: { code: 'TIMEOUT', message: 'Could not confirm Host process termination', retryable: false },
+      data: { terminationConfirmed: false },
+    },
+  });
+  const tools = createWorkspaceTools(root, false, { executionBackend: backend });
+  const context = workerContext(root, 'worker');
+  const invoke = async (name: string, input: JsonValue) => {
+    const tool = tools.find(({ definition }) => definition.name === name)!;
+    const resources = await tool.handler.resolveResources!(input, root, context);
+    return tool.handler.invoke(input, { ...context, resources });
+  };
+  await expect(invoke('shell', { command: 'echo fixture' })).resolves.toMatchObject({
+    effect: 'unknown',
+    outcome: { error: { code: 'TIMEOUT' } },
+  });
+  await expect(invoke('write_file', { path: 'released.txt', content: 'released' })).resolves.toMatchObject({
+    outcome: { status: 'success' },
+  });
+});
+
 it.each(['background probe', 'explicit stop'] as const)(
   'unblocks the workspace after %s confirms a cancelled shell has stopped',
   async (confirmation) => {

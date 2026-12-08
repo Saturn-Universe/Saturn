@@ -243,11 +243,14 @@ async function withModeWrite<T>(
       if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw busy();
       throw error;
     }
-    await mkdir(path.join(transaction, modeTargetMarker + name));
+    let marked = false;
     try {
+      await mkdir(path.join(transaction, modeTargetMarker + name));
+      marked = true;
       return await action(path.join(root, name), transaction);
     } finally {
-      await recoverModeWrite(root, name, transaction, busy);
+      if (marked) await recoverModeWrite(root, name, transaction, busy);
+      else await rmdir(transaction).catch(() => undefined);
     }
   });
 }

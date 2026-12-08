@@ -243,6 +243,7 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
   let runId: string | undefined;
   let history: ReturnType<typeof createSessionHistoryLoader> | undefined;
   let view = 0;
+  let openRequest = 0;
   let selection: Promise<void> | undefined;
   let targetReady = true;
   const agents = new Map<string, string>();
@@ -290,9 +291,11 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
     const detail = [reason && `理由 ${reason}`, ...resources.map((resource) => `资源 ${resource}`)]
       .filter(Boolean)
       .join('\n');
-    if (tui)
-      tui.setEntry({ kind: 'approval', text: clean(title), detail: clean(detail) }, `approval:${approvalId}`);
-    else print([title, detail].filter(Boolean).join('\n'));
+    const summary = [title, detail].filter(Boolean).join('\n');
+    if (tui) {
+      const text = clean(summary);
+      tui.setEntry({ kind: 'approval', text, ...(detail ? { detail: text } : {}) }, `approval:${approvalId}`);
+    } else print(summary);
   }
   function decided(approvalId: string, approved: boolean, decidedBy: string, operator = false) {
     approvalCalls.delete(approvalId);
@@ -601,17 +604,18 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
       });
   }
   async function open(id: string, member?: string) {
-    const generation = ++view;
-    targetReady = false;
+    const request = ++openRequest;
     const session = await sendHostCommand(transport, { type: 'session.query', sessionId: id });
-    if (generation !== view) return;
+    if (request !== openRequest) return;
     const nextRun = session.latestRun?.id;
     const team = nextRun ? await lookupTeam(nextRun) : { members: [] };
-    if (generation !== view) return;
+    if (request !== openRequest) return;
     const worker = member && member !== 'main' ? team.members.find((m) => m.id === member) : undefined;
     if (member && member !== 'main' && !worker) throw new CliError('INVALID_TARGET');
     const nextAgent = member ? worker?.agentSessionId : session.member?.agentSessionId;
     const changed = session.id !== sessionId || nextAgent !== agentId;
+    const generation = ++view;
+    targetReady = false;
     await stop();
     if (generation !== view) return;
     if (changed || nextRun !== runId) {
@@ -676,7 +680,7 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
       if (!isTerminalRunStatus(session.latestRun.status)) {
         const after = changed ? history.through : (cursors.get(runId) ?? history.through);
         await follow(runId, after ?? '0');
-      }
+      } else tui?.updateTelemetry({ liveAgents: undefined });
     } else tui?.updateTelemetry({ activeRun: false, statusHint: guidance(), liveAgents: undefined });
   }
 
@@ -977,6 +981,7 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
     presenceStop.abort();
     stopUpdateNotice?.();
     view++;
+    openRequest++;
     history?.close();
     await stop();
     lines?.close();

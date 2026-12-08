@@ -467,8 +467,11 @@ export function createRunLoop(
     const existing = active.get(runId);
     if (existing)
       return existing.work.then(async () => {
-        const current = await d.state.run(runId);
-        if (current.status === 'running' && !current.pluginBlock && !stopping && !active.has(runId))
+        if (stopping || signal.reason === hostSuspension) return;
+        const current = await d.state.run(runId).catch((error: unknown) => {
+          if (!stopping && signal.reason !== hostSuspension) throw error;
+        });
+        if (current?.status === 'running' && !current.pluginBlock && !stopping && !active.has(runId))
           await drive(runId, new AbortController().signal);
       });
     if (stopping) return;
@@ -482,8 +485,11 @@ export function createRunLoop(
       })
       .finally(async () => {
         active.delete(runId);
-        const state = await d.state.run(runId);
-        if (isTerminalRunStatus(state.status)) d.agent.clearSteering?.(runId);
+        if (stopping || runSignal.reason === hostSuspension) return;
+        const state = await d.state.run(runId).catch((error: unknown) => {
+          if (!stopping && runSignal.reason !== hostSuspension) throw error;
+        });
+        if (state && isTerminalRunStatus(state.status)) d.agent.clearSteering?.(runId);
       });
     active.set(runId, { work, controller });
     return work;

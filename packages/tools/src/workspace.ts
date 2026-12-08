@@ -338,8 +338,8 @@ async function withWorkspaceWrite<T>(
       },
     );
     const pending = fence && !fence.confirmed && unconfirmedTermination(result);
-    if (pending) {
-      const processId = pending.processId;
+    const processId = pending ? (pending.processId ?? fence.processId) : undefined;
+    if (pending && (processId || fence.containerId || fence.confirmTermination)) {
       if (processId) fence.processId = processId;
       let timer: ReturnType<typeof setTimeout> | undefined;
       fence.release = () => {

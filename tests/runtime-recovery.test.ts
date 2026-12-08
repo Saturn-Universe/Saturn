@@ -61,6 +61,155 @@ function gate() {
   return { promise, release };
 }
 
+it('keeps the rest of a team running if a stopped Worker is still starting', async () => {
+  const starting = gate();
+  const f = await runtimeHarness({
+    config: {
+      ...config,
+      teamAsyncCoordinator: true,
+      teamAsyncWorkers: true,
+      team: {
+        concurrency: 2,
+        members: [
+          { id: 'alpha', parent: 'main', task: 'Start slowly.' },
+          { id: 'beta', parent: 'main', task: 'Finish the remaining work.' },
+        ],
+      },
+    },
+  });
+  const loop = createRunLoop({
+    ...f.runtime.deps,
+    journal: f.runtime.journal,
+    state: f.store.stateReader,
+    environment: f.environment,
+    agent: f.runtime.agent,
+    tools: f.store.toolReader,
+    async onWorkerStart({ memberId, signal }) {
+      if (memberId !== 'alpha') return;
+      starting.release();
+      signal!.throwIfAborted();
+      await new Promise<never>((_, reject) => {
+        signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
+      });
+    },
+  });
+  const { runId } = f.task;
+  const { route } = await f.environment.load(runId);
+  const drive = loop.drive(runId, new AbortController().signal);
+  try {
+    await Promise.race([
+      starting.promise,
+      drive.then(() => {
+        throw new Error('Run ended before the worker started');
+      }),
+    ]);
+    await expect(
+      loop.stopMember(
+        { runId, agentSessionId: route.agentSessionId, executionKey: 'stop-alpha' },
+        'alpha',
+        'Skip alpha',
+      ),
+    ).resolves.toMatchObject({ status: 'accepted' });
+    await drive;
+    expect((await f.store.stateReader.team!(runId))?.members).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: 'alpha', status: 'stopped' }),
+        expect.objectContaining({ id: 'beta', status: 'completed' }),
+      ]),
+    );
+    expect((await f.store.stateReader.run(runId)).status).toBe('completed');
+  } finally {
+    await loop.stop().catch(() => {});
+    await f.close();
+  }
+});
+
+it('preserves an in-flight model attempt when the Host suspends after the model response arrives', async () => {
+  let suspend: () => void = () => {};
+  const f = await runtimeHarness({
+    gateway: (gateway) => ({
+      ...gateway,
+      async execute(request, options) {
+        const response = await gateway.execute(request, options);
+        suspend();
+        return response;
+      },
+    }),
+  });
+  const { runId, turnId } = f.task;
+  const { loop } = f.runtime;
+  let stop: Promise<void> | undefined;
+  suspend = () => {
+    stop = loop.stop();
+  };
+  try {
+    await loop.drive(runId, new AbortController().signal);
+    expect(stop).toBeDefined();
+    await stop;
+    expect((await f.store.stateReader.run(runId)).status).toBe('running');
+    expect((await f.store.stateReader.turn(turnId)).status).toBe('running');
+    expect((await f.store.stateReader.modelAttempts(turnId)).map(({ status }) => status)).toEqual([
+      'requested',
+    ]);
+    suspend = () => {};
+    await f.reopen();
+    await f.runtime.loop.drive(runId, new AbortController().signal);
+    expect((await f.store.stateReader.run(runId)).status).toBe('completed');
+    expect(await f.store.stateReader.modelAttempts(turnId)).toMatchObject([
+      { status: 'failed', error: { code: 'response_not_committed', retryable: true } },
+      { status: 'responded' },
+    ]);
+  } finally {
+    await f.close();
+  }
+});
+
+it.each([
+  { batches: [4], same: true, prompts: 1, failed: false },
+  { batches: [9], same: false, prompts: 1, failed: false },
+  { batches: [3, 1], same: true, prompts: 1, failed: false },
+  { batches: [8, 1], same: false, prompts: 1, failed: false },
+  { batches: [3, 2], same: true, prompts: 1, failed: true },
+  { batches: [10], same: false, prompts: 0, failed: true },
+])(
+  'handles consecutive tool failures across batches $batches',
+  async ({ batches, same, prompts, failed }) => {
+    const f = await runtimeHarness({
+      model: (_body, index) => ({
+        response: nativeResponse(
+          index < batches.length
+            ? Array.from({ length: batches[index]! }, (_, i) => {
+                const callId = `failed-${index}-${i}`;
+                return callItem('counter', JSON.stringify({ delta: same ? 'invalid' : callId }), callId);
+              })
+            : [textItem('Recovered')],
+        ),
+      }),
+    });
+    try {
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      const turn = await f.store.stateReader.turnResult(f.task.turnId);
+      expect(turn).toMatchObject(
+        failed ? { status: 'failed', error: { code: 'TOOL_NO_PROGRESS' } } : { status: 'completed' },
+      );
+      if (prompts)
+        expect(JSON.stringify(f.fixture.requests[1]?.body.input)).toContain(
+          'Recent tool calls have all failed',
+        );
+      const surface = await f.store.surfaceReader.read((await f.input()).agentSessionId);
+      expect(
+        surface.items.filter(
+          ({ message }) =>
+            message.role === 'user' &&
+            JSON.stringify(message.content).includes('Recent tool calls have all failed'),
+        ),
+      ).toHaveLength(prompts);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
 it.each([
   { coordinator: 'sync', approval: false },
   { coordinator: 'async', approval: false },

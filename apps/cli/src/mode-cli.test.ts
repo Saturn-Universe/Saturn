@@ -8,6 +8,11 @@ import { promisify } from 'node:util';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { runModeCommand } from './mode-cli.js';
 
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, mkdir: vi.fn(actual.mkdir) };
+});
+
 const execFileAsync = promisify(execFile);
 const cli = new URL('../dist/index.js', import.meta.url);
 const manifest = `
@@ -203,6 +208,25 @@ it('preserves a recent legacy writer and recovers an expired empty lock', async 
   await utimes(lock, old, old);
   expect(await run('install', 'source')).toMatchObject({ code: 0 });
   await expect(readdir(lock)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('releases a Mode transaction when marker creation fails', async () => {
+  await bundle('source');
+  const { mkdir: mkdirActual } = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+  const transaction = path.join(home, 'modes', '.mode-write-review-bundle');
+  const failMarker = (directory: Parameters<typeof mkdir>[0], options?: Parameters<typeof mkdir>[1]) => {
+    if (typeof directory === 'string' && path.basename(directory) === '.saturn-mode-target-review-bundle')
+      return Promise.reject(Object.assign(new Error('Cannot create marker'), { code: 'EACCES' }));
+    return mkdirActual(directory, options);
+  };
+  vi.mocked(mkdir).mockImplementation(failMarker);
+  try {
+    expect(await run('install', 'source')).toMatchObject({ code: 1 });
+    await expect(readdir(transaction)).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally {
+    vi.mocked(mkdir).mockImplementation(mkdirActual);
+  }
+  expect(await run('install', 'source')).toMatchObject({ code: 0 });
 });
 
 it('keeps a live transaction fenced and restores the old bundle after the writer dies mid-replacement', async () => {

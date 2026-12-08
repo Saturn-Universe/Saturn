@@ -59,6 +59,58 @@ it('selects explicit, Saturn, and native credentials for environment routes in o
   ).toBe('none');
 });
 
+it('inherits a configured credential only on the configured origin', () => {
+  const catalog = parseProviderCatalog({
+    version: 1,
+    default_profile: 'relay/demo',
+    providers: {
+      relay: {
+        base_url: 'https://relay.example/v1',
+        protocol: 'openai-chat',
+        credential_ref: 'env:RELAY_KEY',
+        models: ['demo'],
+      },
+    },
+  });
+  expect(
+    environmentProvider(catalog, { SATURN_PROVIDER_BASE_URL: 'https://relay.example/v2' })?.credentialRef,
+  ).toBe('env:RELAY_KEY');
+  for (const endpoint of [
+    'https://relay.example:8000/v1',
+    'http://relay.example/v1',
+    'https://other.example/v1',
+  ]) {
+    expect(environmentProvider(catalog, { SATURN_PROVIDER_BASE_URL: endpoint })?.credentialRef).toBe(
+      'env:SATURN_PROVIDER_API_KEY',
+    );
+  }
+  expect(
+    environmentProvider(catalog, {
+      SATURN_PROVIDER_BASE_URL: 'https://api.anthropic.com/v1',
+      SATURN_PROVIDER_PROTOCOL: 'anthropic',
+      ANTHROPIC_API_KEY: 'anthropic-fixture',
+    })?.credentialRef,
+  ).toBe('env:ANTHROPIC_API_KEY');
+});
+
+it('replaces the loopback no-auth default when an environment route moves to a remote origin', () => {
+  const catalog = parseProviderCatalog({
+    version: 1,
+    default_profile: 'ollama/demo',
+    providers: {
+      ollama: {
+        base_url: 'http://127.0.0.1:11434/v1',
+        protocol: 'openai-chat',
+        credential_ref: 'none',
+        models: ['demo'],
+      },
+    },
+  });
+  expect(
+    environmentProvider(catalog, { SATURN_PROVIDER_BASE_URL: 'https://relay.example/v1' })?.credentialRef,
+  ).toBe('env:SATURN_PROVIDER_API_KEY');
+});
+
 it('round trips provider and per-model connection timeouts into the model registry', () => {
   const parsed = parseProviderToml(`version = 1
 default_profile = "relay/default"

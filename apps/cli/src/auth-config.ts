@@ -15,6 +15,7 @@ import {
   resolveCredentialMap,
   userAuthCredentialsPath,
   userConfigPath,
+  workspaceEnvPath,
   type ProviderProtocol,
 } from '@saturn-universe/protocol';
 import { AuthError } from './cli-diagnostics.js';
@@ -121,6 +122,44 @@ function configuredProfiles(config: TomlTable): ConfiguredProfile[] {
   return profiles;
 }
 
+function credentialInUse(profiles: readonly ConfiguredProfile[], providerId: string, ref: string) {
+  const sharesOpenCodeKey = (id: string) =>
+    providerPresets.some(
+      (preset) => preset.id === id && preset.openCodeModelsUrl && ref === `env:${preset.defaultEnvKey}`,
+    );
+  return (
+    ref !== NO_PROVIDER_CREDENTIAL &&
+    profiles.some(
+      (profile) =>
+        profile.providerId !== providerId &&
+        profile.credentialRef === ref &&
+        !(sharesOpenCodeKey(providerId) && sharesOpenCodeKey(profile.providerId)),
+    )
+  );
+}
+
+export async function reusableProviderCredentialRefs(
+  providerId: string,
+  baseUrl: string,
+  presetKeys: readonly string[],
+  env: NodeJS.ProcessEnv,
+) {
+  const profiles = configuredProfiles(await readConfig(env));
+  const origin = new URL(baseUrl).origin;
+  const previous = profiles.find(
+    (profile) =>
+      profile.layered &&
+      profile.providerId === providerId &&
+      profile.credentialRef.startsWith('env:') &&
+      new URL(profile.baseUrl).origin === origin,
+  );
+  const refs = new Set([
+    ...(previous ? [previous.credentialRef] : []),
+    ...presetKeys.map((key) => `env:${key}`),
+  ]);
+  return [...refs].filter((ref) => !credentialInUse(profiles, providerId, ref));
+}
+
 function validateProfileBindings(config: TomlTable, profiles: readonly ConfiguredProfile[]) {
   const names = new Set<string>();
   const identities = new Set<string>();
@@ -206,7 +245,11 @@ async function commitAuthUpdate(
   }
 }
 
-export async function saveProviderLogin(input: LoginConfig, env: NodeJS.ProcessEnv): Promise<void> {
+export async function saveProviderLogin(
+  input: LoginConfig,
+  env: NodeJS.ProcessEnv,
+  root?: string,
+): Promise<void> {
   await withUserConfigLock({ env, timeoutError: authConfigBusy }, async () => {
     const config = await readConfig(env);
     const providers = table(config.providers);
@@ -219,23 +262,32 @@ export async function saveProviderLogin(input: LoginConfig, env: NodeJS.ProcessE
     const priorOverrides = table(previous.model_overrides);
     const priorModels =
       previous.models !== undefined && !Array.isArray(previous.models) ? table(previous.models) : undefined;
-    const credentialKey = providerCredentialKey(input.providerId);
+    const currentProfiles = configuredProfiles(config);
+    let credentialKey = providerCredentialKey(input.providerId);
+    if (input.credentialRef === undefined) {
+      const workspace = root
+        ? parseDotenvText((await readOptional(workspaceEnvPath(root))) ?? '')
+        : undefined;
+      const shadowed = (key: string) => env[key] !== undefined || workspace?.has(key);
+      if (shadowed(credentialKey)) {
+        // The process and workspace layers override credentials.env even after an explicit rotation.
+        const { values } = await resolveCredentialMap(root ?? process.cwd(), env);
+        for (let suffix = 1; ; suffix++) {
+          const candidate = providerCredentialKey(`${input.providerId}-local-${suffix}`);
+          const ref = `env:${candidate}`;
+          if (
+            !shadowed(candidate) &&
+            !credentialInUse(currentProfiles, input.providerId, ref) &&
+            (previous.credential_ref === ref || !values.has(candidate))
+          ) {
+            credentialKey = candidate;
+            break;
+          }
+        }
+      }
+    }
     const credentialRef = input.credentialRef ?? `env:${credentialKey}`;
-    const sharesOpenCodeKey = (id: string) =>
-      providerPresets.some(
-        (preset) =>
-          preset.id === id && preset.openCodeModelsUrl && credentialRef === 'env:' + preset.defaultEnvKey,
-      );
-    if (
-      configuredProfiles(config).some(
-        (p) =>
-          p.providerId !== input.providerId &&
-          ((credentialRef !== NO_PROVIDER_CREDENTIAL &&
-            p.credentialRef === credentialRef &&
-            !(sharesOpenCodeKey(input.providerId) && sharesOpenCodeKey(p.providerId))) ||
-            (p.layered && providerCredentialKey(p.providerId) === credentialKey)),
-      )
-    )
+    if (credentialInUse(currentProfiles, input.providerId, credentialRef))
       throw new AuthError('The credential name is already used by another provider.');
 
     const discovered = new Map(input.discovered.map((model) => [model.id, model]));
@@ -384,11 +436,7 @@ export async function removeProviderLogin(
     const profiles = configuredProfiles(config);
     if (
       key &&
-      profiles.some(
-        (p) =>
-          !(p.layered && p.providerId === providerId) &&
-          (p.credentialRef === `env:${key}` || (p.layered && providerCredentialKey(p.providerId) === key)),
-      )
+      profiles.some((p) => !(p.layered && p.providerId === providerId) && p.credentialRef === `env:${key}`)
     )
       throw new AuthError('The credential name is used by another provider.');
 

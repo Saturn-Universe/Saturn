@@ -20,7 +20,7 @@ export type McpServerConfig = (
 const legacyVersions = ['2025-11-25', '2025-06-18', '2025-03-26'];
 const maxTools = 256;
 const maxErrorMessageLength = 1000;
-const explicitHttpRejections = new Set([400, 401, 403, 404, 409, 422, 429]);
+const explicitHttpRejections = new Set([400, 401, 403, 404, 409, 410, 422, 429]);
 const transientHttpStatuses = new Set([408, 429, 499, 500, 502, 503, 504]);
 const digest = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex');
 

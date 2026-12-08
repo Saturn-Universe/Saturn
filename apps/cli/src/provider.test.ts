@@ -914,12 +914,72 @@ output_per_million = 1.25
     await expect(stat(configPath)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  it('lets the edit menu replace a stored preset key with a manually entered key', async () => {
+    await run('add', 'openai', '--model', 'demo', '--no-probe', '--api-key', 'stale-fixture');
+    const probe = vi.fn<typeof probeProviderEndpoint>().mockResolvedValue({
+      protocol: 'openai-responses',
+      confidence: 'detected',
+      models: [{ id: 'demo' }],
+    });
+    const question = vi
+      .fn()
+      .mockResolvedValueOnce('4')
+      .mockResolvedValueOnce('1')
+      .mockResolvedValueOnce('2')
+      .mockResolvedValueOnce(secret);
+    await runProviderCommand([], {
+      env,
+      root,
+      probe,
+      prices: async (_, models) => models,
+      prompt: { question, chooseMany: async () => [0], close() {} },
+      writeLine() {},
+    });
+    expect(probe).toHaveBeenCalledExactlyOnceWith('https://api.openai.com/v1', secret, expect.anything());
+    expect(question).toHaveBeenLastCalledWith('API Key: ', true);
+    expect((await resolveCredentialMap(root, env)).values.get('SATURN_PROVIDER_OPENAI_API_KEY')).toBe(secret);
+  });
+
   it('removes the credential named by a renamed provider and frees the old name', async () => {
     await run(...loginArgs('old'));
     await run('rename', 'old', 'renamed');
     await run('remove', 'renamed');
     expect(await readFile(credentialPath, 'utf8')).toBe('');
     await expect(run(...loginArgs('old'))).resolves.toContain('已保存');
+  });
+
+  it('uses actual references when saving and removing credential-free providers on renamed IDs', async () => {
+    await run(...loginArgs('source-id'));
+    await run('rename', 'source-id', 'destination-id');
+    for (const id of ['source-id', 'destination_id']) {
+      await run(
+        'add',
+        '--name',
+        id,
+        '--base-url',
+        'http://127.0.0.1:11434/v1',
+        '--no-auth',
+        '--model',
+        'demo',
+        '--no-probe',
+      );
+    }
+    await expect(
+      run(
+        'add',
+        'openai',
+        '--credential-ref',
+        'env:SATURN_PROVIDER_SOURCE_ID_API_KEY',
+        '--model',
+        'demo',
+        '--no-probe',
+      ),
+    ).rejects.toMatchObject({ detail: expect.stringContaining('another provider') });
+    await run('remove', 'destination-id');
+    expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
+      providers: { 'source-id': { credential_ref: 'none' }, destination_id: { credential_ref: 'none' } },
+    });
+    expect(await readFile(credentialPath, 'utf8')).toBe('');
   });
 
   it.each([
@@ -1203,7 +1263,7 @@ describe('provider add TTY wizard', () => {
   ] as const)(
     'selects a model from the %s catalog using its native route',
     async (id, catalog, endpoint, protocol) => {
-      vi.mocked(clack.select).mockResolvedValueOnce(id);
+      vi.mocked(clack.select).mockResolvedValueOnce(id).mockResolvedValueOnce(true);
       vi.mocked(clack.autocomplete).mockResolvedValueOnce('fixture-model');
       const anthropic = protocol === 'anthropic';
       const api = anthropic ? 'messages' : 'generate-content';
@@ -1253,6 +1313,67 @@ describe('provider add TTY wizard', () => {
       });
     },
   );
+
+  it.each(['process', 'workspace'] as const)(
+    'uses a replacement after the explicitly reused %s key returns an auth failure',
+    async (source) => {
+      const oldKey = 'expired-fixture';
+      const variable = 'SATURN_PROVIDER_OPENAI_API_KEY';
+      if (source === 'process') env[variable] = oldKey;
+      else await writeFile(path.join(root, '.env'), `${variable}=${oldKey}\n`);
+      await run('add', 'openai', '--credential-ref', `env:${variable}`, '--model', 'demo', '--no-probe');
+      const select = vi.mocked(clack.select).mockResolvedValueOnce(true);
+      vi.mocked(clack.autocomplete).mockResolvedValueOnce('demo');
+      const probe = vi
+        .fn<typeof probeProviderEndpoint>()
+        .mockResolvedValueOnce({
+          protocol: 'openai-responses',
+          confidence: 'unknown',
+          models: [],
+          authFailed: true,
+        })
+        .mockResolvedValueOnce({
+          protocol: 'openai-responses',
+          confidence: 'detected',
+          models: [{ id: 'demo' }],
+        });
+
+      await runProviderCommand(['add', 'openai'], { env, root, probe, prices: async (_, models) => models });
+
+      expect(select).toHaveBeenCalledWith(
+        expect.objectContaining({
+          options: expect.arrayContaining([expect.objectContaining({ label: `使用现有凭据 $${variable}` })]),
+        }),
+      );
+      expect(clack.password).toHaveBeenCalledWith(
+        expect.objectContaining({ message: expect.stringContaining('鉴权失败') }),
+      );
+      expect(probe.mock.calls.map(([, key]) => key)).toEqual([oldKey, secret]);
+      const ref = 'SATURN_PROVIDER_OPENAI_LOCAL_1_API_KEY';
+      expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
+        providers: { openai: { credential_ref: `env:${ref}` } },
+      });
+      const credentials = (await resolveCredentialMap(root, env)).values;
+      expect(credentials.get(ref)).toBe(secret);
+      expect(credentials.get(variable)).toBe(oldKey);
+    },
+  );
+
+  it('skips a preset key already referenced by the original provider when saving a named alias', async () => {
+    env.OPENAI_API_KEY = 'original-fixture';
+    await run('add', 'openai', '--credential-ref', 'env:OPENAI_API_KEY', '--model', 'demo', '--no-probe');
+    await run('add', 'openai', '--name', 'second', '--model', 'demo', '--no-probe');
+
+    expect(clack.select).not.toHaveBeenCalled();
+    expect(clack.password).toHaveBeenCalledOnce();
+    expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
+      providers: {
+        openai: { credential_ref: 'env:OPENAI_API_KEY' },
+        second: { credential_ref: 'env:SATURN_PROVIDER_SECOND_API_KEY' },
+      },
+    });
+    expect((await resolveCredentialMap(root, env)).values.get('SATURN_PROVIDER_SECOND_API_KEY')).toBe(secret);
+  });
 
   it('keeps flag-based commands non-interactive on a TTY', async () => {
     await run('add', '--provider=openai', '--api-key=' + secret, '--model=demo');

@@ -261,6 +261,85 @@ describe('real worker SQLite commits', () => {
     }
   });
 
+  it.each([
+    { lostReplay: false, probeFailed: false },
+    { lostReplay: true, probeFailed: false },
+    { lostReplay: true, probeFailed: true },
+  ])(
+    'leaves requests after a FIFO probe alone (earlier replay lost=$lostReplay, probe failed=$probeFailed)',
+    async ({ lostReplay, probeFailed }) => {
+      const root = await mkdtemp(path.resolve('.tmp/storage-probe-fifo-'));
+      const store = await openSqliteStore({
+        filename: path.join(root, 'runtime.sqlite'),
+        instanceId: 'owner',
+        stallTimeoutMs: 100,
+      });
+      const originalPost = Worker.prototype.postMessage;
+      const originalEmit = Worker.prototype.emit;
+      let missingId: number | undefined;
+      let failingProbeId: number | undefined;
+      let probes = 0;
+      let newer: Promise<PromiseSettledResult<unknown>[]> | undefined;
+      const post = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
+        this: Worker,
+        message,
+      ) {
+        if (missingId === undefined) {
+          missingId = message.id;
+          return;
+        }
+        if (lostReplay && message.id === missingId) return;
+        originalPost.call(this, message);
+        if (
+          !newer &&
+          message.method === 'head' &&
+          message.id !== missingId &&
+          ++probes === (lostReplay ? 2 : 1)
+        ) {
+          if (probeFailed) failingProbeId = message.id;
+          newer = Promise.allSettled([store.backup(path.join(root, 'backup.sqlite')), store.head()]);
+        }
+      });
+      const emit = vi.spyOn(Worker.prototype, 'emit').mockImplementation(function (
+        this: Worker,
+        event,
+        ...args: unknown[]
+      ) {
+        if (
+          event === 'message' &&
+          failingProbeId !== undefined &&
+          (args[0] as { id: number }).id === failingProbeId
+        )
+          return originalEmit.call(this, event, {
+            id: failingProbeId,
+            error: { code: 'STORAGE_BUSY', message: 'Injected probe read failure' },
+          });
+        return originalEmit.call(this, event, ...args);
+      });
+      try {
+        const earlier = store.head();
+        if (lostReplay) await expect(earlier).rejects.toMatchObject({ code: 'STORAGE_UNAVAILABLE' });
+        else await expect(earlier).resolves.toBe('0');
+        expect(await newer).toEqual([
+          { status: 'fulfilled', value: expect.objectContaining({ through: '0' }) },
+          { status: 'fulfilled', value: '0' },
+        ]);
+        const requests = post.mock.calls.map(([message]) => message);
+        expect(requests.map(({ method }) => method)).toEqual(
+          lostReplay
+            ? ['head', 'head', 'head', 'head', 'backup', 'head']
+            : ['head', 'head', 'backup', 'head', 'head'],
+        );
+        expect(requests.filter(({ id }) => id === missingId)).toHaveLength(2);
+        expect(store.failure).toBeUndefined();
+      } finally {
+        post.mockRestore();
+        emit.mockRestore();
+        await store.close();
+      }
+    },
+  );
+
   it('retries a rolled-back SQLite busy write and continues queued reads', async () => {
     const root = await mkdtemp(path.resolve('.tmp/storage-sqlite-busy-'));
     const filename = path.join(root, 'runtime.sqlite');

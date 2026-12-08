@@ -2144,6 +2144,18 @@ fallback_policy = "fail_closed"
         }
       }
       await expect(access(path.join(targetDir, 'node_modules'))).rejects.toThrow();
+      await writeFile(path.join(project, 'source.txt'), 'updated after initial snapshot');
+      await expect(
+        manager.syncMainWorkspaceSubpaths(runId, ['project', 'project/nested/target']),
+      ).resolves.toEqual({
+        synced: ['project'],
+        skipped: ['project/nested/target'],
+        partial: false,
+      });
+      await expect(readFile(path.join(mainDir, 'source.txt'), 'utf8')).resolves.toBe(
+        'updated after initial snapshot',
+      );
+      await expect(access(path.join(mainDir, 'nested', 'node_modules'))).rejects.toThrow();
     } finally {
       await manager.dispose();
       await rm(root, { recursive: true, force: true });
@@ -2316,6 +2328,98 @@ fallback_policy = "fail_closed"
       expect(mock.started[1]?.spec.workDirHost).toBe(work);
       await expect(readFile(path.join(work, 'generated.txt'), 'utf8')).resolves.toBe('kept after OOM');
       await expect(readFile(path.join(work, 'source.txt'), 'utf8')).resolves.toBe('original snapshot');
+    } finally {
+      await manager.dispose();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('cancels only the queued Worker being torn down before a container slot becomes available', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/sandbox-worker-queued-stop-'));
+    const mock = createMockRunner();
+    const manager = createSandboxManager({
+      root,
+      mode: { ...containerMode, sandbox: { ...containerMode.sandbox, maxConcurrentContainers: 1 } },
+      logger: { info: () => {}, error: () => {} },
+      runner: mock.runner,
+    });
+    const runId = 'queued' as RunId;
+    const main = 'slot-main' as AgentSessionId;
+    const stopped = 'slot-stopped' as AgentSessionId;
+    try {
+      await mkdir(path.join(root, 'project'));
+      await manager.activate();
+      await manager.ensureMainSandbox(runId, main);
+      const waiting = manager.ensureWorkerSandbox({
+        runId,
+        memberId: 'stopped',
+        agentSessionId: stopped,
+        workSubpath: 'project',
+      });
+      const rejected = expect(waiting).rejects.toMatchObject({ code: 'SANDBOX_UNAVAILABLE' });
+      const sibling = manager.ensureWorkerSandbox({
+        runId,
+        memberId: 'sibling',
+        agentSessionId: 'slot-sibling' as AgentSessionId,
+        workSubpath: 'project',
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await manager.teardownWorker(runId, stopped, 'interrupted');
+      await rejected;
+      expect(mock.started.map(({ spec }) => spec.memberId)).toEqual(['main']);
+      await manager.teardownWorker(runId, main, 'completed');
+      await sibling;
+      expect(mock.started.map(({ spec }) => spec.memberId)).toEqual(['main', 'sibling']);
+    } finally {
+      await manager.dispose();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('cleans sibling containers and networks even when one target removal fails', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/sandbox-removal-isolation-'));
+    const mock = createMockRunner();
+    let failedId: string | undefined;
+    const manager = createSandboxManager({
+      root,
+      mode: { ...containerMode, sandbox: { ...containerMode.sandbox, allowTargetServices: true } },
+      logger: { info: () => {}, error: () => {} },
+      runner: {
+        ...mock.runner,
+        async removeContainer(id) {
+          if (id === failedId) throw new Error('injected remove failure');
+          return mock.runner.removeContainer(id);
+        },
+      },
+    });
+    try {
+      await manager.activate();
+      const runId = 'clean-partial' as RunId;
+      const agentSessionId = 'cleanup-main' as AgentSessionId;
+      await manager.ensureMainSandbox(runId, agentSessionId);
+      const first = await manager.startTarget({
+        runId,
+        agentSessionId,
+        name: 'first',
+        command: 'serve',
+        port: 8080,
+      });
+      const second = await manager.startTarget({
+        runId,
+        agentSessionId,
+        name: 'second',
+        command: 'serve',
+        port: 8081,
+      });
+      failedId = first.targetId;
+      await expect(manager.teardownRun(runId, 'completed')).resolves.toBeUndefined();
+      expect(mock.removed).toEqual(expect.arrayContaining([second.targetId, mock.started[0]!.containerId]));
+      expect(mock.removed).not.toContain(first.targetId);
+      expect(mock.removedNetworks).toContain(mock.createdNetworks[0]!.name);
+      expect(manager.status().activeContainers).toBe(1);
+      failedId = undefined;
+      await manager.dispose();
+      expect(mock.removed).toContain(first.targetId);
     } finally {
       await manager.dispose();
       await rm(root, { recursive: true, force: true });

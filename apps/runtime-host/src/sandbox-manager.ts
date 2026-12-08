@@ -626,11 +626,16 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
   const memberTargets = new Map<AgentSessionId, Map<string, ActiveTargetEntry>>();
   const pendingTargets = new Map<AgentSessionId, Set<string>>();
   const pendingNetworkCreations = new Map<AgentSessionId, Promise<MemberNetworkState>>();
-  const tornDownSessions = new Set<AgentSessionId>();
+  const tornDownSessions = new Map<AgentSessionId, RunId>();
   let activeCleanup: Promise<void> | undefined;
   let cleanupRequested = false;
   let reservedContainers = 0;
-  const slotWaiters: { runId: RunId; grant(): void; cancel(error: unknown): void }[] = [];
+  const slotWaiters: {
+    runId: RunId;
+    agentSessionId: AgentSessionId;
+    grant(): void;
+    cancel(error: unknown): void;
+  }[] = [];
 
   function countActiveTargets(): number {
     let count = 0;
@@ -647,8 +652,14 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       slotWaiters.shift()!.grant();
   }
 
-  function reserveContainer(runId: RunId, signal: AbortSignal): Promise<() => void> {
+  function reserveContainer(
+    runId: RunId,
+    agentSessionId: AgentSessionId,
+    signal: AbortSignal,
+  ): Promise<() => void> {
     signal.throwIfAborted();
+    if (tornDownSessions.get(agentSessionId) === runId)
+      throw new RuntimeError('SANDBOX_UNAVAILABLE', 'The team member is closing');
     return new Promise((resolve, reject) => {
       const cancel = (error: unknown) => {
         const index = slotWaiters.indexOf(waiter);
@@ -670,6 +681,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       };
       const waiter = {
         runId,
+        agentSessionId,
         cancel,
         grant() {
           clean();
@@ -868,7 +880,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       fallbackActive ||
       !containerBackend ||
       !resolvedImage ||
-      tornDownSessions.has(agentSessionId)
+      tornDownSessions.get(agentSessionId) === entry.session.runId
     ) {
       return undefined;
     }
@@ -900,10 +912,12 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       }
       // A dead container already owns a slot. Its replacement mounts the same persistent
       // work directory and trades the old slot for the new one without another snapshot.
-      const release = liveEntry ? undefined : await reserveContainer(entry.session.runId, lifetime.signal);
+      const release = liveEntry
+        ? undefined
+        : await reserveContainer(entry.session.runId, entry.session.agentSessionId, lifetime.signal);
       let startedContainerId: string | undefined;
       try {
-        if (tornDownSessions.has(agentSessionId)) return undefined;
+        if (tornDownSessions.get(agentSessionId) === entry.session.runId) return undefined;
         const prevSession = entry.session;
         const { containerId, containerName } = await startMemberContainer({
           runId: prevSession.runId,
@@ -921,7 +935,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         });
         startedContainerId = containerId;
         lifetime.signal.throwIfAborted();
-        if (tornDownSessions.has(agentSessionId))
+        if (tornDownSessions.get(agentSessionId) === prevSession.runId)
           throw new RuntimeError('SANDBOX_UNAVAILABLE', 'The sandbox session is being closed');
         const nowIso = new Date().toISOString();
         const recoveredSession: ContainerSandboxSession = {
@@ -1249,7 +1263,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     const work = (async () => {
       if (sessionsByAgentSession.has(params.agentSessionId)) return;
       const signal = params.signal ? AbortSignal.any([params.signal, lifetime.signal]) : lifetime.signal;
-      const release = await reserveContainer(params.runId, signal);
+      const release = await reserveContainer(params.runId, params.agentSessionId, signal);
       let startedContainerId: string | undefined;
       try {
         signal.throwIfAborted();
@@ -1662,9 +1676,8 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     const targetsMap = memberTargets.get(agentSessionId);
     if (targetsMap && targetsMap.size > 0) {
       const entries = [...targetsMap.values()];
-      await Promise.all(entries.map((entry) => finalizeTargetEntry(entry)));
+      await Promise.allSettled(entries.map((entry) => finalizeTargetEntry(entry)));
     }
-    memberTargets.delete(agentSessionId);
 
     const networkState = memberNetworks.get(agentSessionId);
     if (networkState) {
@@ -1691,7 +1704,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         }
       }
     }
-    await Promise.all([...ownerIds].map((ownerId) => teardownMemberTargetsAndNetwork(ownerId)));
+    await Promise.allSettled([...ownerIds].map((ownerId) => teardownMemberTargetsAndNetwork(ownerId)));
   }
 
   function finalizeEntry(agentSessionId: AgentSessionId, terminalStatus: SandboxMetaRecord['status']) {
@@ -1712,7 +1725,8 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     quotaExceededSessions.delete(agentSessionId);
     sandboxRequiredSessions.delete(agentSessionId);
     const entry = sessionsByAgentSession.get(agentSessionId);
-    tornDownSessions.add(agentSessionId);
+    const entryRunId = (entry ?? quotaEntry)?.session.runId;
+    if (entryRunId) tornDownSessions.set(agentSessionId, entryRunId);
     if (!entry) {
       await removeStrictEgress(agentSessionId);
       if (quotaEntry && sandboxConfig.retention?.mode === 'on_success' && terminalStatus === 'completed') {
@@ -1752,14 +1766,18 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
   ): Promise<void> {
     if (visited.has(agentSessionId)) return;
     visited.add(agentSessionId);
-    tornDownSessions.add(agentSessionId);
+    tornDownSessions.set(agentSessionId, runId);
+    for (const waiter of [...slotWaiters]) {
+      if (waiter.runId === runId && waiter.agentSessionId === agentSessionId)
+        waiter.cancel(new RuntimeError('SANDBOX_UNAVAILABLE', 'The team member is closing'));
+    }
     await pendingAllocations.get(agentSessionId)?.work.catch(() => {});
     await pendingRecoveries.get(agentSessionId)?.catch(() => {});
 
     const children = [...(childSessionsByParent.get(agentSessionId) ?? [])];
-    for (const childId of children) {
-      await teardownWorkerInternal(runId, childId, status, visited);
-    }
+    await Promise.allSettled(
+      children.map((childId) => teardownWorkerInternal(runId, childId, status, visited)),
+    );
     childSessionsByParent.delete(agentSessionId);
     const parentId = parentBySession.get(agentSessionId);
     if (parentId) {
@@ -1909,8 +1927,13 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       }
       const effectiveSessionId = mainEntry.meta.sessionId ?? sessionId;
       const resolvedTargets: { subpath: string; sourceDir: string; destDir: string }[] = [];
+      const skipped: string[] = [];
       for (const rawSubpath of unique) {
         const { subpath, sourceDir } = await resolveWorkSubpathSource(root, rawSubpath, effectiveSessionId);
+        if (subpath.split('/').some((segment) => snapshotExclusions.has(snapshotDirectoryName(segment)))) {
+          skipped.push(subpath);
+          continue;
+        }
         const destDir = path.resolve(mainEntry.session.hostWorkDir, ...subpath.split('/'));
         if (!isContainedPath(mainEntry.session.hostWorkDir, destDir)) {
           throw new RuntimeError(
@@ -1925,7 +1948,6 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       let usedBytes =
         budgetBytes !== undefined ? await computeDirectoryBytes(mainEntry.session.hostWorkDir) : 0;
       const synced: string[] = [];
-      const skipped: string[] = [];
       let partial = false;
 
       for (const { subpath, sourceDir, destDir } of resolvedTargets) {
@@ -1951,6 +1973,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
             }
             if (info.isSymbolicLink()) continue;
             if (info.isDirectory()) {
+              if (snapshotExclusions.has(snapshotDirectoryName(entry.name))) continue;
               await mkdir(destPath, { recursive: true });
               await walkSync(srcPath, destPath);
             } else if (info.isFile()) {
@@ -2020,7 +2043,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         fallbackActive ||
         backend === 'host' ||
         scope === 'none' ||
-        tornDownSessions.has(agentSessionId)
+        tornDownSessions.get(agentSessionId) === runId
       ) {
         return false;
       }
@@ -2053,7 +2076,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         for (const [id, { entry }] of quotaExceededSessions) {
           if (entry.session.runId === runId) sessionIds.add(id);
         }
-        for (const id of sessionIds) tornDownSessions.add(id);
+        for (const id of sessionIds) tornDownSessions.set(id, runId);
         await Promise.allSettled([...sessionIds].map((id) => pendingRecoveries.get(id)));
         await teardownRunTargetsAndNetwork(runId);
         const runSessionId = [...sessionIds]
@@ -2061,7 +2084,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           .find((id) => typeof id === 'string' && id.length > 0);
         const mappedStatus: SandboxMetaRecord['status'] =
           status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'cancelled';
-        await Promise.all([...sessionIds].map((id) => finalizeEntry(id, mappedStatus)));
+        await Promise.allSettled([...sessionIds].map((id) => finalizeEntry(id, mappedStatus)));
         for (const id of sessionIds) {
           childSessionsByParent.delete(id);
           const parentId = parentBySession.get(id);
@@ -2180,7 +2203,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       let release: (() => void) | undefined;
       let startedContainerId: string | undefined;
       try {
-        release = await reserveContainer(input.runId, signal);
+        release = await reserveContainer(input.runId, ownerSessionId, signal);
         signal.throwIfAborted();
         if (sessionsByAgentSession.get(ownerSessionId) !== ownerEntry || pendingRunTeardowns.has(input.runId))
           throw new RuntimeError('SANDBOX_UNAVAILABLE', 'The target owner sandbox is being closed');
@@ -2432,13 +2455,13 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         ...memberNetworks.keys(),
         ...sessionsByAgentSession.keys(),
       ]);
-      await Promise.all([...ownerIds].map((ownerId) => teardownMemberTargetsAndNetwork(ownerId)));
+      await Promise.allSettled([...ownerIds].map((ownerId) => teardownMemberTargetsAndNetwork(ownerId)));
       const activeIds = new Set<AgentSessionId>([
         ...sessionsByAgentSession.keys(),
         ...quotaExceededSessions.keys(),
         ...strictEgress.keys(),
       ]);
-      await Promise.all([...activeIds].map((id) => finalizeEntry(id, 'cancelled')));
+      await Promise.allSettled([...activeIds].map((id) => finalizeEntry(id, 'cancelled')));
       quotaExceededSessions.clear();
       hostWorkerWorkspaces.clear();
       sandboxRequiredSessions.clear();

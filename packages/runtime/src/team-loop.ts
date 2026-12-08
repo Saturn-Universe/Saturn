@@ -950,6 +950,7 @@ export async function driveTeam(
               () => {},
               async (cause: unknown) => {
                 if (signal.reason === hostSuspension) return;
+                if (!signal.aborted && memberSignal.reason === workerStopReason) return;
                 if (
                   !signal.aborted &&
                   member.parent !== null &&

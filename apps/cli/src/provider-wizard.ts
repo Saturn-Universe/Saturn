@@ -106,10 +106,22 @@ export const providerWizard = {
       }),
     );
   },
-  apiKey() {
+  reuseCredential(key: string) {
+    return answer(
+      select({
+        message: '选择凭据方式',
+        options: [
+          { value: true, label: `使用现有凭据 $${key}` },
+          { value: false, label: '手动输入 API Key' },
+        ],
+        initialValue: false,
+      }),
+    );
+  },
+  apiKey(retry = false) {
     return answer(
       password({
-        message: 'Enter API key',
+        message: retry ? '鉴权失败，请重新输入 API Key' : 'Enter API key',
         validate: (value) => (value?.trim() ? undefined : 'Enter an API key.'),
       }),
     );

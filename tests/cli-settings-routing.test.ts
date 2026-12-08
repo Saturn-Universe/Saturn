@@ -73,6 +73,33 @@ it('resolves the same workspace before or after a CLI command and handles an exi
   });
 });
 
+it('treats JSON flags after the delimiter as literal arguments', async () => {
+  const { workspace, run } = await fixture();
+  const checked = await run('-C', workspace, '--json', 'config', 'check');
+  expect(checked.code, checked.stdout + checked.stderr).toBe(0);
+  expect(JSON.parse(checked.stdout)).toMatchObject({ ok: true, result: { workdir: workspace } });
+  const typo = await run('-C', workspace, 'provder', '--', '--json');
+  expect(typo).toMatchObject({ code: 2, stdout: '', stderr: expect.stringContaining('provider') });
+
+  const added = await run(
+    '-C',
+    workspace,
+    '--json',
+    'mcp',
+    'add',
+    '--scope=project',
+    'fixture',
+    '--',
+    'echo',
+    '--json',
+  );
+  expect(added.code, added.stdout + added.stderr).toBe(0);
+  expect(JSON.parse(added.stdout)).toMatchObject({ ok: true });
+  expect(JSON.parse(await readFile(path.join(workspace, '.mcp.json'), 'utf8'))).toMatchObject({
+    mcpServers: { fixture: { command: 'echo', args: ['--json'] } },
+  });
+});
+
 it('suggests commands and exposes actionable local errors without echoing argument values', async () => {
   const { workspace, config, run } = await fixture();
   const typo = await run('provder', '--json');

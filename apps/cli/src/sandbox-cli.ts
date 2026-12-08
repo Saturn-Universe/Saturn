@@ -177,7 +177,7 @@ async function inspectNetwork(id: string, workspaceHash: string) {
 async function listRemovableNetworks(
   workspaceHash: string,
   containerIds: ReadonlySet<string>,
-  mayOwnRun: (runId: string) => Promise<boolean>,
+  mayOwnRun?: (runId: string) => Promise<boolean>,
 ) {
   try {
     const ids = await docker(
@@ -195,7 +195,7 @@ async function listRemovableNetworks(
     for (const id of ids.split(/\s+/).filter(isDockerId)) {
       const network = await inspectNetwork(id, workspaceHash);
       if (!network?.containers.every((container) => containerIds.has(container))) continue;
-      if (network.runId && (await mayOwnRun(network.runId))) continue;
+      if (network.runId && (await mayOwnRun?.(network.runId))) continue;
       removable.push(network.id);
     }
     return removable;
@@ -381,7 +381,11 @@ export async function cleanSandboxes(
   }
   const networks =
     liveContainers && !options.sessionId
-      ? await listRemovableNetworks(workspaceHash, new Set(containers.keys()), mayOwnRun)
+      ? await listRemovableNetworks(
+          workspaceHash,
+          new Set(containers.keys()),
+          options.all ? undefined : mayOwnRun,
+        )
       : [];
   const base = {
     workspaceRoot: root,

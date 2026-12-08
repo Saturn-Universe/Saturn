@@ -672,7 +672,8 @@ export function createAgentLoop(d: AgentLoopDependencies) {
             message: 'Repeated tool failures prevented further progress',
             retryable: false,
           });
-        if (same === 3 || failures.length === 8)
+        const batchSize = last.assistant.toolCalls.length;
+        if ((same >= 3 && same - batchSize < 3) || (failures.length >= 8 && failures.length - batchSize < 8))
           await promptForProgress(
             input,
             route,
@@ -1020,7 +1021,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           !outcome.compacted &&
           (outcome.reason === 'preflight_window_insufficient' || outcome.reason === 'no_safe_prefix') &&
           (await prune(true)) &&
-          !current.assembly
+          estimatedInput(current.assembly) >= threshold
         )
           outcome = await autoCompactSurface(d, autoInput);
         if (outcome.compacted) current = await build();
@@ -1538,7 +1539,10 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       lastCachedInputTokens: response.usage.cachedInputTokens ?? 0,
       ...(outputTokensPerSec !== undefined ? { outputTokensPerSec } : {}),
     });
-    if (signal.aborted || (await d.state.run(input.runId)).status === 'cancelling') {
+    if (signal.reason === hostSuspension) throw hostSuspension;
+    const cancelled = signal.aborted || (await d.state.run(input.runId)).status === 'cancelling';
+    if (signal.reason === hostSuspension) throw hostSuspension;
+    if (cancelled || signal.aborted) {
       await failAttempt(
         input,
         { request, stepId, status: 'requested' },
@@ -1570,6 +1574,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     }
     const assistantId = d.id() as MessageId;
     const definitions = (await d.registry.snapshot(config)).definitions;
+    if (signal.reason === hostSuspension) throw hostSuspension;
     if (attempt.signal.aborted && !signal.aborted) {
       await settleSteeredAttempt();
       return;

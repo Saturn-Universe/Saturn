@@ -234,18 +234,14 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
       if (thread !== worker) return;
       if (id === probeId) {
         // The FIFO probe confirms the worker drained earlier requests. Replay only the missing replies.
-        if (error || typeof value !== 'string' || [...pending.values()].some((entry) => entry.replayed)) {
-          recover(thread, 'storage worker could not recover a missing reply');
-        } else {
-          const interrupted = [...pending.values()];
-          pending.clear();
-          for (const entry of interrupted) {
-            if (canReplay(entry.request.method)) send({ ...entry, replayed: true });
-            else entry.reject(new RuntimeError('STORAGE_UNAVAILABLE', 'storage reply was lost'));
-          }
-          watchProgress();
-          notifyCursor(value as EventPosition);
+        const interrupted = [...pending.values()].filter(({ request }) => request.id < id);
+        for (const entry of interrupted) pending.delete(entry.request.id);
+        for (const entry of interrupted) {
+          if (!entry.replayed && canReplay(entry.request.method)) send({ ...entry, replayed: true });
+          else entry.reject(new RuntimeError('STORAGE_UNAVAILABLE', 'storage reply was lost'));
         }
+        watchProgress();
+        if (!error && typeof value === 'string') notifyCursor(value as EventPosition);
         return;
       }
       const entry = pending.get(id);

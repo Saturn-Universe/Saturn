@@ -36,8 +36,8 @@ import { SATURN_CLI_VERSION } from './version.js';
 import { printUpdateNotice, scheduleUpdateCheck } from './update-notifier.js';
 
 const argv = process.argv.slice(2);
-if (argv[0] === '--json' && argv.length > 1) argv.push(argv.shift()!);
-const json = argv.includes('--json');
+const positionalSeparator = argv.indexOf('--');
+const json = (positionalSeparator < 0 ? argv : argv.slice(0, positionalSeparator)).includes('--json');
 let showUpdate =
   !json &&
   !process.env.CI &&
@@ -52,6 +52,11 @@ async function executeProvider(args: string[], root?: string): Promise<void> {
 
 async function main(): Promise<void> {
   const { workspace, rest: args } = stripWorkspaceFlag(argv);
+  if (args[0] === '--json' && args.length > 1) {
+    const flag = args.shift()!;
+    const separator = args.indexOf('--');
+    args.splice(separator < 0 ? args.length : separator, 0, flag);
+  }
   const [head, action] = args;
   const headless =
     head === 'exec' ||

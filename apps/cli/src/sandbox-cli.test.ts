@@ -3,6 +3,8 @@ import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { hostStatusFixture } from '../test-fixtures/host-status.js';
+import { CliError } from './cli-diagnostics.js';
+import * as hostCommands from './host-command.js';
 import { cleanSandboxes, listSandboxes } from './sandbox-cli.js';
 import { renderBanner } from './renderer.js';
 import { renderOrbitalFrame, type OrbitalViewModel } from './tui.js';
@@ -342,6 +344,45 @@ describe('saturn sandbox CLI & TUI status display', () => {
     await expect(cleanSandboxes(root)).resolves.toMatchObject({ removedNetworks: 1 });
     expect(execDocker.mock.calls.filter(([args]) => args[1] === 'rm')).toEqual([
       [['network', 'rm', available]],
+    ]);
+  });
+
+  it('removes the owned network after force-removing its active container', async () => {
+    const root = await makeTempWorkspace();
+    const { workspaceHash } = await listSandboxes(root);
+    const container = 'a'.repeat(64);
+    const network = 'b'.repeat(64);
+    const query = vi.spyOn(hostCommands, 'sendHostCommand').mockRejectedValue(new CliError('HOST_TIMEOUT'));
+    let removed = false;
+    execDocker.mockImplementation(async ([command, action]) => {
+      if (command === 'ps') return { stdout: JSON.stringify({ ID: container, State: 'running' }) };
+      if (command === 'rm') removed = true;
+      if (command === 'network' && action === 'ls') return { stdout: network };
+      if (command === 'network' && action === 'inspect')
+        return {
+          stdout: JSON.stringify([
+            {
+              Id: network,
+              Name: 'saturn-net-active',
+              Labels: {
+                'saturn.managed': 'true',
+                'saturn.workspace': workspaceHash,
+                'saturn.run': 'run-active',
+              },
+              Containers: removed ? {} : { [container]: {} },
+            },
+          ]),
+        };
+      return { stdout: '' };
+    });
+    await expect(cleanSandboxes(root, { all: true, yes: true })).resolves.toMatchObject({
+      removedContainers: 1,
+      removedNetworks: 1,
+    });
+    expect(query).not.toHaveBeenCalled();
+    expect(execDocker.mock.calls.filter(([args]) => args.includes('rm'))).toEqual([
+      [['rm', '-f', container]],
+      [['network', 'rm', network]],
     ]);
   });
 });

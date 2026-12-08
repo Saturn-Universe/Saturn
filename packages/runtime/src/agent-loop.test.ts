@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type {
   AgentId,
   AgentSessionId,
@@ -27,6 +27,8 @@ import type {
   WorkspaceId,
 } from '@saturn-universe/core';
 import { createAgentLoop, modelRetryDelayMs } from './agent-loop.js';
+import * as compaction from './compaction.js';
+import * as toolResultPruning from './tool-result-pruning.js';
 
 const retry = { modelMaxAttemptsPerCall: 3, toolMaxAttemptsPerCall: 1, baseDelayMs: 2000, maxDelayMs: 5000 };
 
@@ -56,7 +58,13 @@ describe('workerSoftCheckpointMs reminder', () => {
   async function runWithClock(
     agentDepth: number,
     stepClockMs: readonly number[],
-    options?: { failSoftCheckpoint?: boolean; steerAt?: 'model' | 'tool'; oneSoftCheckpoint?: true },
+    options?: {
+      failSoftCheckpoint?: boolean;
+      steerAt?: 'model' | 'tool';
+      oneSoftCheckpoint?: true;
+      inputTokens?: () => number;
+      beforeModel?: () => void;
+    },
   ) {
     let seq = 0;
     let clockIdx = 0;
@@ -145,7 +153,7 @@ describe('workerSoftCheckpointMs reminder', () => {
           selectedMessageIds: [],
           omittedMessageIds: [],
           providerVersions: {},
-          estimate: { inputTokens: 100, accuracy: 'conservative_estimate' },
+          estimate: { inputTokens: options?.inputTokens?.() ?? 100, accuracy: 'conservative_estimate' },
           outputReserve: 1024,
           assemblyHash: 'ah',
           warnings: [],
@@ -174,6 +182,7 @@ describe('workerSoftCheckpointMs reminder', () => {
         };
       },
       async execute(request, invocation): Promise<ModelResponse> {
+        options?.beforeModel?.();
         invokeCount += 1;
         if (invokeCount === 1) {
           if (options?.steerAt === 'model') {
@@ -465,5 +474,33 @@ describe('workerSoftCheckpointMs reminder', () => {
     expect(run.result.status).toBe('completed');
     expect(run.softCheckpoints).toHaveLength(1);
     expect(run.softCheckpoints[0]!.payload.steering).toBe(true);
+  });
+
+  it('retries compaction before the next request when emergency pruning leaves context above the threshold', async () => {
+    let inputTokens = 124_000;
+    const prune = vi
+      .spyOn(toolResultPruning, 'persistToolResultPruning')
+      .mockImplementation(async (_, input) => {
+        if (!input.emergency) return { changed: false, prunedCalls: 0 };
+        inputTokens = 110_000;
+        return { changed: true, prunedCalls: 1 };
+      });
+    const summarize = vi
+      .spyOn(compaction, 'autoCompactSurface')
+      .mockResolvedValueOnce({ compacted: false, reason: 'preflight_window_insufficient' })
+      .mockImplementation(async () => {
+        inputTokens = 100;
+        return { compacted: true, compactionId: 'summary', replacedCount: 2, halvings: 0, boundary: 'turn' };
+      });
+    try {
+      const run = await runWithClock(1, [0, 0], {
+        inputTokens: () => inputTokens,
+        beforeModel: () => expect(summarize).toHaveBeenCalledTimes(2),
+      });
+      expect(run.result.status).toBe('completed');
+    } finally {
+      prune.mockRestore();
+      summarize.mockRestore();
+    }
   });
 });

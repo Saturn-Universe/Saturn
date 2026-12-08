@@ -271,13 +271,16 @@ export const CONTAINER_PROCESS_LAUNCH_SCRIPT = [
 const containerGroupAlive = [
   'pgrp_alive() {',
   '  [ -n "$pgid" ] && [ "$pgid" -gt 1 ] 2>/dev/null || return 1',
-  '  for stat in /proc/[0-9]*/stat; do',
-  '    [ "$stat" != "/proc/$$/stat" ] || continue',
-  '    IFS= read -r line < "$stat" 2>/dev/null || continue',
-  '    fields=${line##*) }',
-  '    set -- $fields',
-  '    [ "$1" != Z ] && [ "$1" != X ] && [ "$3" = "$pgid" ] && return 0',
-  '  done',
+  '  if [ -r /proc/self/stat ]; then',
+  '    for stat in /proc/[0-9]*/stat; do',
+  '      [ "$stat" != "/proc/$$/stat" ] && [ -r "$stat" ] || continue',
+  '      IFS= read -r line 2>/dev/null < "$stat" || continue',
+  '      fields=${line##*) }',
+  '      set -- $fields',
+  '      [ "$1" != Z ] && [ "$1" != X ] && [ "$3" = "$pgid" ] && return 0',
+  '    done',
+  '    return 1',
+  '  fi',
   '  if [ "$pgid" != "$$" ] && kill -0 "-$pgid" 2>/dev/null; then return 0; fi',
   '  return 1',
   '}',
@@ -311,7 +314,7 @@ export const CONTAINER_PROCESS_STOP_SCRIPT = [
   'case "$mode" in sync|probe) : > "$pidfile.stop" || exit 1 ;; esac',
   'pgid=""',
   'if [ -e "$pidfile" ]; then',
-  '  IFS= read -r pgid < "$pidfile" || exit 1',
+  '  IFS= read -r pgid 2>/dev/null < "$pidfile" || pgid=""',
   'fi',
   'case "$pgid" in',
   '  \'\'|*[!0-9]*) pgid="" ;;',
@@ -357,20 +360,23 @@ export const CONTAINER_PROCESS_STOP_SCRIPT = [
   '    kill "-$sig" "$p" 2>/dev/null || true',
   '  done',
   '}',
-  'if [ "$mode" != probe ] && alive; then',
-  '  signal_all TERM',
+  'wait_for_exit() {',
+  '  if ! sleep 0.05 2>/dev/null; then',
+  '    sleep 1',
+  '    return',
+  '  fi',
   '  i=0',
-  '  while [ "$i" -lt 10 ] && alive; do',
-  '    sleep 0.05 2>/dev/null || sleep 1',
+  '  while [ "$i" -lt "$1" ] && alive; do',
+  '    sleep 0.05',
   '    i=$((i + 1))',
   '  done',
+  '}',
+  'if [ "$mode" != probe ] && alive; then',
+  '  signal_all TERM',
+  '  wait_for_exit 9',
   '  if alive; then',
   '    signal_all KILL',
-  '    i=0',
-  '    while [ "$i" -lt 20 ] && alive; do',
-  '      sleep 0.05 2>/dev/null || sleep 1',
-  '      i=$((i + 1))',
-  '    done',
+  '    wait_for_exit 19',
   '  fi',
   'fi',
   'if alive; then',
@@ -937,6 +943,48 @@ async function captureCombinedCli(
   });
 }
 
+const dockerConnectionError =
+  /cannot connect to the docker daemon|error during connect|unexpected eof|connection reset|broken pipe|connection refused/i;
+
+async function inspectDockerContainer(
+  dockerBinary: string,
+  containerId: string,
+  timeoutMs: number,
+): Promise<ContainerInspectState> {
+  const res = await runSimpleCli(
+    dockerBinary,
+    ['inspect', '--format', '{{json .State}}', containerId],
+    timeoutMs,
+  );
+  if (res.error || res.exitCode !== 0) {
+    return {
+      exists: false,
+      running: false,
+      ...(!/no such (container|object)/i.test(res.stderr)
+        ? { error: res.stderr.trim() || res.error?.message || `docker inspect exited ${res.exitCode}` }
+        : {}),
+    };
+  }
+  try {
+    const parsed = JSON.parse(res.stdout.trim()) as {
+      Running?: boolean;
+      Status?: string;
+      ExitCode?: number;
+      Error?: string;
+    };
+    if (typeof parsed.Running !== 'boolean') throw new Error('Missing running state');
+    return {
+      exists: true,
+      running: parsed.Running,
+      ...(parsed.Status !== undefined ? { status: parsed.Status } : {}),
+      ...(parsed.ExitCode !== undefined ? { exitCode: parsed.ExitCode } : {}),
+      ...(parsed.Error ? { error: parsed.Error } : {}),
+    };
+  } catch {
+    return { exists: false, running: false, error: 'Malformed docker inspect output' };
+  }
+}
+
 export function createDockerContainerRunner(dockerBinary = 'docker'): ContainerRunner {
   return {
     async checkRuntime(backend) {
@@ -1198,13 +1246,19 @@ export function createDockerContainerRunner(dockerBinary = 'docker'): ContainerR
           clearTimeout(timer);
           void pendingWrite.then(async () => {
             if (stopping) return;
-            const disconnected =
+            // Exec mixes Docker diagnostics with command stderr. Inspect through a separate client
+            // before treating an ordinary command failure as a transport failure.
+            const inspect =
               exitSignal !== null ||
               (code !== 0 &&
-                /cannot connect to the docker daemon|error during connect|unexpected eof|connection reset|broken pipe|connection refused/i.test(
-                  stderrTail,
-                ));
-            const terminationConfirmed = disconnected && (await confirmTermination());
+                (dockerConnectionError.test(stderrTail) ||
+                  /container .* is not running|no such container/i.test(stderrTail)))
+                ? await inspectDockerContainer(dockerBinary, containerId, 3_000)
+                : undefined;
+            const stopped = inspect !== undefined && !inspect.running && (inspect.exists || !inspect.error);
+            const daemonUnavailable = !inspect?.exists && dockerConnectionError.test(inspect?.error ?? '');
+            const disconnected = exitSignal !== null || stopped || daemonUnavailable;
+            const terminationConfirmed = disconnected && (stopped || (await confirmTermination()));
             if (stopping) return;
             void finish({
               launched: true,
@@ -1506,41 +1560,7 @@ export function createDockerContainerRunner(dockerBinary = 'docker'): ContainerR
     },
 
     async inspectContainerState(containerId) {
-      const res = await runSimpleCli(
-        dockerBinary,
-        ['inspect', '--format', '{{json .State}}', containerId],
-        10_000,
-      );
-      if (res.error || res.exitCode !== 0) {
-        return {
-          exists: false,
-          running: false,
-          ...(!/no such (container|object)/i.test(res.stderr)
-            ? { error: res.stderr.trim() || res.error?.message || `docker inspect exited ${res.exitCode}` }
-            : {}),
-        };
-      }
-      try {
-        const parsed = JSON.parse(res.stdout.trim()) as {
-          Running?: boolean;
-          Status?: string;
-          ExitCode?: number;
-          Error?: string;
-        };
-        return {
-          exists: true,
-          running: Boolean(parsed.Running),
-          ...(parsed.Status !== undefined ? { status: parsed.Status } : {}),
-          ...(parsed.ExitCode !== undefined ? { exitCode: parsed.ExitCode } : {}),
-          ...(parsed.Error ? { error: parsed.Error } : {}),
-        };
-      } catch {
-        return {
-          exists: false,
-          running: false,
-          error: 'Malformed docker inspect output',
-        };
-      }
+      return inspectDockerContainer(dockerBinary, containerId, 10_000);
     },
 
     async getContainerLogs(containerId, options = {}) {

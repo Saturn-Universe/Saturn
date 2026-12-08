@@ -75,6 +75,7 @@ function createRunLoopHarness(options: {
   completionGuard?: Parameters<typeof createRunLoop>[0]['completionGuard'];
   createCheckpoint?: Parameters<typeof createRunLoop>[0]['createCheckpoint'];
   toolTimeoutMs?: number;
+  onRunRead?: () => void;
   onResumeTurn: (
     turn: Turn,
     index: number,
@@ -196,6 +197,7 @@ function createRunLoopHarness(options: {
           : null;
       },
       async run() {
+        options.onRunRead?.();
         return runState;
       },
       async turn(id: TurnId) {
@@ -366,6 +368,32 @@ it('suspends an active Run for Host shutdown without requesting cancellation', a
   expect(h.committed.flatMap(({ events }) => events.map(({ type }) => type))).not.toContain(
     'run.cancel_requested',
   );
+});
+
+it('lets all attached drivers settle after Host suspension closes storage', async () => {
+  let waiting = false;
+  let closed = false;
+  const h = createRunLoopHarness({
+    completionGuard:
+      () =>
+      ({ signal }) => {
+        waiting = true;
+        return new Promise<never>((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      },
+    onRunRead: () => {
+      if (closed) throw new RuntimeError('STORAGE_UNAVAILABLE', 'Storage is closed');
+    },
+    onResumeTurn: (turn) => ({ items: [], finalMessageId: turn.id as string as MessageId }),
+  });
+  const drive = h.loop.drive(runId, new AbortController().signal);
+  await expect.poll(() => waiting).toBe(true);
+  const attached = h.loop.drive(runId, new AbortController().signal);
+  const stop = h.loop.stop();
+  closed = true;
+  await Promise.all([drive, attached, stop]);
+  expect(h.getRunState().status).toBe('running');
 });
 
 it('reports a guard timeout and retries after the prior invocation exits', async () => {

@@ -76,6 +76,7 @@ export function stdioTransport(
     pending.clear();
     child.stdin.destroy();
     child.stdout.destroy();
+    child.stderr?.destroy();
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
   }
   child.on('error', () => fail());

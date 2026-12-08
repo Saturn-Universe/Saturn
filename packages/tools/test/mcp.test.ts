@@ -1,4 +1,5 @@
-import { createServer } from 'node:http';
+import { randomInt } from 'node:crypto';
+import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -8,6 +9,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { ToolContext } from '@saturn-universe/core';
 import { openMcpServer } from '../src/mcp.js';
 import { parameterHeaders } from '../src/mcp-headers.js';
+import { stdioTransport } from '../src/mcp-stdio.js';
 
 const program = fileURLToPath(new URL('./mcp-fixture.mjs', import.meta.url));
 const context = (signal = new AbortController().signal) => ({ signal }) as ToolContext;
@@ -16,6 +18,20 @@ afterEach(async () => {
   for (const close of cleanups.splice(0).reverse()) await close();
   vi.unstubAllEnvs();
 });
+
+async function listenLoopback(server: Server) {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    // Windows can allocate an ephemeral port that fetch blocks. Pick from the high range there.
+    server.listen(process.platform === 'win32' ? randomInt(49152, 65536) : 0, '127.0.0.1');
+    try {
+      await once(server, 'listening');
+      return;
+    } catch (error) {
+      if (!['EADDRINUSE', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+    }
+  }
+  throw new Error('No loopback port available for MCP fixture');
+}
 
 it.each(['legacy', 'modern'])(
   'discovers paginated %s stdio tools and preserves trusted permissions and process isolation',
@@ -102,6 +118,44 @@ it('reports only the bounded stderr tail when a stdio server exits during discov
   expect(tail).not.toContain('discard-me');
 });
 
+it('closes failed stdio transport even when a descendant still holds stderr open', async () => {
+  const cwd = await mkdtemp(path.resolve('.tmp/mcp-inherited-stderr-'));
+  const pidFile = path.join(cwd, 'pid');
+  const script = `
+    const child = require('node:child_process').spawn(process.execPath,
+      ['-e', 'setTimeout(() => {}, 5000)'], { stdio: ['ignore', 'ignore', 'inherit'] });
+    child.once('spawn', () => {
+      require('node:fs').writeFileSync(process.argv[1], String(child.pid));
+      process.stdout.write('{malformed\\n');
+    });
+  `;
+  const transport = stdioTransport(process.execPath, ['-e', script, pidFile], cwd);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await expect(transport.request('ping', {}, AbortSignal.timeout(2_000))).rejects.toThrow();
+    await expect(
+      Promise.race([
+        transport.close(),
+        new Promise((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error('MCP transport is still waiting for inherited stderr')),
+            1_500,
+          );
+        }),
+      ]),
+    ).resolves.toBeUndefined();
+  } finally {
+    clearTimeout(timer);
+    const pid = Number(await readFile(pidFile, 'utf8'));
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+    }
+    await transport.close();
+  }
+});
+
 it('preserves MCP write error messages while leaving the effect unknown', async () => {
   const cwd = await mkdtemp(path.resolve('.tmp/mcp-tool-error-'));
   const mcp = await openMcpServer(
@@ -181,8 +235,7 @@ it.each(['stdio', 'http'] as const)(
           res.writeHead(200, { 'content-type': 'text/event-stream' }).end(`data: ${payload}\n\n`);
         else res.writeHead(200, { 'content-type': 'application/json' }).end(payload);
       });
-      server.listen(0, '127.0.0.1');
-      await once(server, 'listening');
+      await listenLoopback(server);
       cleanups.push(async () => {
         server.closeAllConnections();
         await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -242,6 +295,7 @@ it('cancels pending stdio requests and records uncertain writes without sending 
 it.each([
   { label: 'HTTP 400', status: 400, applied: false },
   { label: 'HTTP 409', status: 409, applied: false },
+  { label: 'HTTP 410', status: 410, applied: false },
   { label: 'JSON-RPC -32602', rpcCode: -32602, applied: false },
   { label: 'JSON-RPC -32603 after a write', rpcCode: -32603, applied: true },
   { label: 'JSON-RPC -32001 after a write', rpcCode: -32001, applied: true },
@@ -296,8 +350,7 @@ it.each([
         });
     }
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+  await listenLoopback(server);
   cleanups.push(async () => {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -348,8 +401,7 @@ it.each([
         code ? JSON.stringify({ error: code, description: 'private-body-value' }) : '<private-body-value>',
       );
     });
-    server.listen(0, '127.0.0.1');
-    await once(server, 'listening');
+    await listenLoopback(server);
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('No fixture address');
     await expect(
@@ -448,8 +500,7 @@ it.each(['modern', 'legacy'])('uses JSON and fragmented HTTP SSE in %s mode', as
     setTimeout(() => res.write(event.subarray(cut)), 10);
     // The client must consume the final event without waiting for EOF.
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+  await listenLoopback(server);
   cleanups.push(async () => {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -545,8 +596,7 @@ it('reinitializes an expired HTTP session, checks frozen definitions and never r
         break;
     }
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+  await listenLoopback(server);
   cleanups.push(async () => {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));

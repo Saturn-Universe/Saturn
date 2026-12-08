@@ -1,6 +1,8 @@
 import { PassThrough } from 'node:stream';
 import { EventEmitter } from 'node:events';
+import { spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type {
@@ -36,6 +38,24 @@ import { globWorkspace } from './workspace-discovery.js';
 
 const tempDirs: string[] = [];
 
+function findPosixShell() {
+  if (process.platform !== 'win32') return '/bin/sh';
+  const git = spawnSync('git', ['--exec-path'], { encoding: 'utf8', windowsHide: true });
+  if (git.status !== 0) return;
+  const shell = path.resolve(git.stdout.trim(), '../../../usr/bin/sh.exe');
+  return existsSync(shell) ? shell : undefined;
+}
+
+const posixShell = findPosixShell();
+
+function runStopScript(cwd: string, setup: string, token: string, mode: 'sync' | 'probe') {
+  const script = CONTAINER_PROCESS_STOP_SCRIPT.replaceAll('/proc', 'fake-proc');
+  return spawnSync(posixShell!, ['-c', `${setup}\n${script}`, '--', 'pidfile', token, mode], {
+    cwd,
+    env: { ...process.env, PATH: [path.dirname(posixShell!), process.env.PATH].join(path.delimiter) },
+  });
+}
+
 afterEach(async () => {
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
@@ -69,6 +89,46 @@ function makeContext(
 }
 
 describe('ContainerSandboxBackend & security guards', () => {
+  it.skipIf(!posixShell)('counts a process group containing only zombies as stopped', async () => {
+    const root = await makeTempDir('docker-zombie-group-');
+    await mkdir(path.join(root, 'fake-proc', 'self'), { recursive: true });
+    await mkdir(path.join(root, 'fake-proc', '101'));
+    await writeFile(path.join(root, 'fake-proc', 'self', 'stat'), 'self\n');
+    await writeFile(path.join(root, 'fake-proc', '101', 'stat'), '101 (zombie) Z 1 909 909\n');
+    await writeFile(path.join(root, 'pidfile'), '909\n');
+    const result = runStopScript(root, 'kill() { return 0; }', '', 'probe');
+    expect(result.status).toBe(0);
+  });
+
+  it.skipIf(!posixShell)(
+    'tries token recovery for a truncated pidfile and does not wait ten seconds for KILL',
+    async () => {
+      const root = await makeTempDir('docker-token-group-');
+      await mkdir(path.join(root, 'fake-proc', 'self'), { recursive: true });
+      await mkdir(path.join(root, 'fake-proc', '101'));
+      await writeFile(path.join(root, 'fake-proc', 'self', 'stat'), 'self\n');
+      await writeFile(path.join(root, 'fake-proc', '101', 'stat'), '101 (worker) S 1 909 909\n');
+      await writeFile(path.join(root, 'fake-proc', '101', 'environ'), 'SATURN_PROCESS_TOKEN=fixture\0');
+      await writeFile(path.join(root, 'pidfile'), '909');
+      const fixtures = `
+kill() {
+  case "$1" in
+    -TERM) printf 'TERM\\n' >> signals ;;
+    -KILL) printf 'KILL\\n' >> signals; rm -f fake-proc/101/environ ;;
+  esac
+  return 0
+}
+sleep() {
+  [ "$1" = 1 ] || return 1
+  printf 'sleep\\n' >> signals
+}
+`;
+      const result = runStopScript(root, fixtures, 'fixture', 'sync');
+      expect(result.status).toBe(0);
+      expect(await readFile(path.join(root, 'signals'), 'utf8')).toBe('TERM\nsleep\nKILL\nsleep\n');
+    },
+  );
+
   it('builds hardened docker args for docker, gvisor, and sysbox and forbids docker.sock mounts', () => {
     const dockerArgs = buildDockerRunArgs({
       backend: 'docker',
