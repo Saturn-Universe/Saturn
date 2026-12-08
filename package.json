@@ -1,6 +1,6 @@
 {
   "name": "@saturn-universe/core-runtime",
-  "version": "0.1.4-dev.2",
+  "version": "0.1.4-dev.3",
   "private": true,
   "license": "AGPL-3.0-only",
   "type": "module",
