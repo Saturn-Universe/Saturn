@@ -914,7 +914,7 @@ describe('Host restart and recovery', () => {
 });
 
 it.each(['exit', 'stall'] as const)(
-  'reports storage worker %s and bounds Host shutdown',
+  'handles storage worker %s and bounds Host shutdown',
   async (fault) => {
     const root = await mkdtemp(path.resolve('.tmp/host-storage-fault-'));
     const preload = path.join(root, 'worker-fault.cjs');
@@ -923,9 +923,16 @@ it.each(['exit', 'stall'] as const)(
       `
     const { Worker } = require('node:worker_threads');
     const post = Worker.prototype.postMessage;
+    let faultInjected = false;
     Worker.prototype.postMessage = function (message, ...args) {
       if (message?.method === ${JSON.stringify(fault === 'exit' ? 'sessionList' : 'commit')}) {
-        if (${fault === 'exit'}) return void this.terminate();
+        if (${fault === 'exit'}) {
+          if (!faultInjected) {
+            faultInjected = true;
+            return void this.terminate();
+          }
+          return post.call(this, message, ...args);
+        }
         process.stderr.write('injected storage stall\\n');
         return;
       }
@@ -942,12 +949,10 @@ it.each(['exit', 'stall'] as const)(
     try {
       await host.ready;
       if (fault === 'exit') {
-        const query = await request(root, { type: 'session.list' }, randomUUID(), 3000);
-        expect(query).toMatchObject({ ok: false, error: { code: 'STORAGE_UNAVAILABLE' } });
+        const query = await request(root, { type: 'session.list' }, randomUUID(), 6000);
+        expect(query).toMatchObject({ ok: true });
         const status = await request(root, { type: 'host.status' }, randomUUID(), 3000);
-        expect(status).toMatchObject({ ok: false, error: { code: 'STORAGE_UNAVAILABLE' } });
-        const log = await readFile(path.join(workspaceDataDir(root), 'host-diagnostics.jsonl'), 'utf8');
-        if (!status.ok) expect(log).toContain(status.error.diagnosticId);
+        expect(status).toMatchObject({ ok: true });
       } else {
         await expect(
           request(root, { type: 'workspace.create', rootUri: pathToFileURL(root).href }, randomUUID(), 500),
@@ -961,22 +966,22 @@ it.each(['exit', 'stall'] as const)(
           Promise.race([
             host.exited,
             new Promise((resolve) => {
-              watchdog = setTimeout(() => resolve('still running'), 13_000);
+              watchdog = setTimeout(() => resolve('still running'), 22_000);
             }),
           ]),
-        ).resolves.toBe(1);
+        ).resolves.toBe(fault === 'exit' ? 0 : 1);
       } finally {
         clearTimeout(watchdog);
       }
       const log = await readFile(path.join(workspaceDataDir(root), 'host-diagnostics.jsonl'), 'utf8');
-      expect(log).toContain('Host shutdown stage failed');
+      if (fault === 'stall') expect(log).toContain('Host shutdown stage failed');
       expect(log).not.toContain('Unhandled Host rejection');
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill();
       await host.exited;
     }
   },
-  20000,
+  30000,
 );
 
 describe('Frozen Provider profiles across restart', () => {

@@ -42,7 +42,7 @@ import type {
   WorkerSandboxProfile,
 } from '@saturn-universe/core';
 
-import { spawnRejectionInput, type AdmitTeam } from './team-admission.js';
+import { resumeTeamAdmission, spawnRejectionInput, type AdmitTeam } from './team-admission.js';
 
 interface Dependencies {
   admitTeam: AdmitTeam;
@@ -68,6 +68,7 @@ interface Dependencies {
     readonly parentAgentSessionId?: AgentSessionId;
     readonly sandboxProfile?: WorkerSandboxProfile;
     readonly workSubpath?: string;
+    readonly signal?: AbortSignal;
   }) => Promise<void>;
   onWorkerComplete?: (input: {
     readonly runId: RunId;
@@ -77,6 +78,7 @@ interface Dependencies {
     readonly workSubpath?: string;
     readonly status: 'completed' | 'failed' | 'interrupted';
   }) => Promise<void>;
+  onWorkerCleanupError?: (runId: RunId, memberId: string, error: unknown) => void;
   now(): string;
   id(): string;
 }
@@ -115,14 +117,18 @@ export async function driveTeam(
       const env = await d.environment.load(runId, member.agentSessionId).catch(() => undefined);
       workSubpath = env?.config.team?.members.find((m) => m.id === member.id)?.workSubpath;
     }
-    await d.onWorkerComplete?.({
-      runId,
-      memberId: member.id,
-      agentSessionId: member.agentSessionId,
-      parentMemberId: member.parent,
-      ...(workSubpath !== undefined ? { workSubpath } : {}),
-      status,
-    });
+    try {
+      await d.onWorkerComplete?.({
+        runId,
+        memberId: member.id,
+        agentSessionId: member.agentSessionId,
+        parentMemberId: member.parent,
+        ...(workSubpath !== undefined ? { workSubpath } : {}),
+        status,
+      });
+    } catch (error) {
+      d.onWorkerCleanupError?.(runId, member.id, error);
+    }
   };
   let notifyCompletion = () => {};
   let notifyWake = () => {};
@@ -166,6 +172,7 @@ export async function driveTeam(
       const parentMember = teamMembers?.find((m) => m.id === member.parent);
       try {
         await d.onWorkerStart?.({
+          signal: activeSignal,
           runId,
           memberId: member.id,
           agentSessionId: member.agentSessionId,
@@ -241,7 +248,7 @@ export async function driveTeam(
     wake.waiters.clear();
     stop.abort();
     await Promise.all(inFlight.values());
-    if (driverError) {
+    if (driverError && signal.reason !== hostSuspension) {
       const latest = await readTeam().catch(() => undefined);
       if (latest) {
         for (const member of latest.members) {
@@ -270,6 +277,7 @@ export async function driveTeam(
       });
       const run = await d.state.run(runId);
       if (isTerminalRunStatus(run.status)) return;
+      if (signal.reason === hostSuspension && run.status !== 'cancelling') throw hostSuspension;
       if (run.status === 'cancelling' || signal.aborted) {
         const [interruption] = await cleanup(AbortSignal.abort());
         return (
@@ -302,7 +310,15 @@ export async function driveTeam(
         );
       }
 
-      const team = await readTeam();
+      let team = await readTeam();
+      if (team.pendingAdmission) {
+        try {
+          await resumeTeamAdmission(d, scope, team);
+        } catch (error) {
+          if (!(error instanceof RuntimeError) || error.code !== 'VERSION_CONFLICT') throw error;
+        }
+        team = await readTeam();
+      }
       const asyncCoordinator = isAsyncCoordinatorConfig(mainEnv.config);
       const isolateWorkerFailures = mainEnv.config.retry.toolOutcomePolicy !== undefined;
       const main = team.members.find((member) => member.id === teamRootId)!;
@@ -932,7 +948,8 @@ export async function driveTeam(
           const work = runMember(member, route, turn, memberSignal, latestTeam.members)
             .then(
               () => {},
-              (cause: unknown) => {
+              async (cause: unknown) => {
+                if (signal.reason === hostSuspension) return;
                 if (
                   !signal.aborted &&
                   member.parent !== null &&
@@ -940,6 +957,42 @@ export async function driveTeam(
                   (cause.code === 'VERSION_CONFLICT' || cause.message.includes('team concurrency exceeded'))
                 ) {
                   return;
+                }
+                if (
+                  isolateWorkerFailures &&
+                  member.parent !== null &&
+                  !memberSignal.aborted &&
+                  !(
+                    cause instanceof RuntimeError &&
+                    ['STORAGE_UNAVAILABLE', 'STORAGE_BUSY', 'STALE_HOST'].includes(cause.code)
+                  )
+                ) {
+                  try {
+                    const current = await d.state.turn(turn.id);
+                    if (!['queued', 'running', 'paused'].includes(current.status)) return;
+                    const attempts = await d.state.modelAttempts(turn.id);
+                    const pending = await d.state.pendingTools(turn.id);
+                    if (
+                      !attempts.some(({ status }) => status === 'requested') &&
+                      !pending.some(({ status }) => status !== 'settled')
+                    ) {
+                      await d.journal.append(`turn:${turn.id}:worker-driver-failed`, [
+                        d.journal.event('turn.failed', route, {
+                          turnId: turn.id,
+                          error: {
+                            code: 'WORKER_DRIVER_FAILED',
+                            message: 'Worker driver stopped unexpectedly',
+                            retryable: false,
+                          },
+                          usage: (await d.state.run(runId)).chargedUsage,
+                        }),
+                      ]);
+                      return;
+                    }
+                  } catch (recoveryError) {
+                    driverError ??= { cause: recoveryError };
+                    return;
+                  }
                 }
                 driverError ??= { cause };
               },
@@ -1197,3 +1250,4 @@ function reportText(value: string): string {
   if (text.length <= 4_000) return text;
   return `${text.slice(0, 4_000).replace(/[\uD800-\uDBFF]$/u, '')}\n[Report excerpt]`;
 }
+import { hostSuspension } from './host-suspension.js';

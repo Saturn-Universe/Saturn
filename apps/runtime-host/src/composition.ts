@@ -806,6 +806,7 @@ async function assembleRuntime(
           pluginBindings,
           toolSnapshot: _snapshot,
           workerSoftCheckpointMs: _checkpoint,
+          workerSoftCheckpointOnce: _checkpointOnce,
           compaction: _compaction,
           ...base
         } = parentConfig;
@@ -840,8 +841,11 @@ async function assembleRuntime(
         const modeEffort = activeMode.reasoning?.workerEffort;
         const { reasoning: _reasoning, parallelToolCalls, metadata, ...responses } = parent.responses;
         const workerSoftCheckpointMs = modeChanged
-          ? activeMode.team?.workerSoftCheckpointMs
+          ? (activeMode.team?.workerSoftCheckpointMs ?? parent.workerSoftCheckpointMs)
           : parent.workerSoftCheckpointMs;
+        const workerSoftCheckpointOnce =
+          (!modeChanged || activeMode.team?.workerSoftCheckpointMs === undefined) &&
+          parent.workerSoftCheckpointOnce;
         const compaction = modeChanged ? defaults.compaction : parent.compaction;
         config = {
           ...base,
@@ -883,6 +887,7 @@ async function assembleRuntime(
               }
             : {}),
           ...(workerSoftCheckpointMs !== undefined ? { workerSoftCheckpointMs } : {}),
+          ...(workerSoftCheckpointOnce ? { workerSoftCheckpointOnce } : {}),
           ...(modeChanged && toolLayers.permissionMode
             ? { policyVersion: interactiveToolPolicies[toolLayers.permissionMode] }
             : {}),
@@ -1111,6 +1116,9 @@ async function assembleRuntime(
       } finally {
         await workers.release(input.runId, input.agentSessionId);
       }
+    },
+    onWorkerCleanupError(runId, memberId, error) {
+      reportDiagnostic(logger, error, randomUUID(), 'WORKER_CLEANUP_FAILED', { runId, memberId });
     },
   });
   steerMemberImpl = loop.steerMember;
@@ -1847,7 +1855,9 @@ async function assembleRuntime(
               : {}),
             ...(activeMode.team?.workerSoftCheckpointMs !== undefined
               ? { workerSoftCheckpointMs: activeMode.team.workerSoftCheckpointMs }
-              : {}),
+              : !previous
+                ? { workerSoftCheckpointMs: 15 * 60_000, workerSoftCheckpointOnce: true }
+                : {}),
             ...(activeMode.team?.maxActiveDepth1 !== undefined
               ? { teamMaxActiveDepth1: activeMode.team.maxActiveDepth1 }
               : {}),

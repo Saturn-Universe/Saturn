@@ -64,6 +64,7 @@ function createMockRunner(
     orphans?: ManagedContainerInfo[];
     orphanNetworks?: ManagedNetworkInfo[];
     probeJson?: string;
+    stoppedMembers?: ReadonlySet<string>;
     targetInspectState?: ContainerInspectState;
     targetLogs?: string;
     onExec?: (spec: { containerId: string; command: readonly string[]; hostWorkDir?: string }) => Promise<{
@@ -130,8 +131,16 @@ function createMockRunner(
       operations.push(`target.start:${containerId}`);
       return { containerId };
     },
-    async inspectContainerState() {
-      return options.targetInspectState ?? { exists: true, running: true, status: 'running' };
+    async inspectContainerState(containerId) {
+      if (options.stoppedMembers?.has(containerId))
+        return { exists: !removed.includes(containerId), running: false, status: 'exited', exitCode: 137 };
+      return (
+        (containerId.startsWith('mock-target-') ? options.targetInspectState : undefined) ?? {
+          exists: true,
+          running: true,
+          status: 'running',
+        }
+      );
     },
     async getContainerLogs(_containerId, logOpts) {
       const text = options.targetLogs ?? 'listening on 0.0.0.0:9999\n';
@@ -2085,14 +2094,55 @@ fallback_policy = "fail_closed"
     }
   });
 
-  it('enforces maxConcurrentContainers cap and cascades cleanup in teardownWorker', async () => {
+  it('replaces an OOM container once and mounts the original workspace', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/sandbox-oom-recovery-'));
+    const stoppedMembers = new Set<string>();
+    const mock = createMockRunner({ stoppedMembers });
+    const manager = createSandboxManager({
+      root,
+      mode: containerMode,
+      logger: { info: () => {}, error: () => {} },
+      runner: mock.runner,
+    });
+    const runId = 'oom-run' as RunId;
+    const agentSessionId = 'oom-main' as AgentSessionId;
+    try {
+      await writeFile(path.join(root, 'source.txt'), 'original snapshot');
+      await manager.activate();
+      await manager.ensureMainSandbox(runId, agentSessionId);
+      const original = mock.started[0]!;
+      const work = original.spec.workDirHost;
+      await writeFile(path.join(work, 'generated.txt'), 'kept after OOM');
+      await writeFile(path.join(root, 'source.txt'), 'host changed');
+      stoppedMembers.add(original.containerId);
+      const outcomes = await Promise.all(
+        ['one', 'two'].map((key) =>
+          manager.executionBackend.wrapStartProcess!(
+            { program: 'echo', args: [key], cwd: work },
+            { runId, agentSessionId },
+          ),
+        ),
+      );
+      expect(mock.started).toHaveLength(2);
+      for (const result of outcomes) {
+        expect(result.args).toContain(mock.started[1]?.containerId);
+      }
+      expect(mock.started[1]?.spec.workDirHost).toBe(work);
+      await expect(readFile(path.join(work, 'generated.txt'), 'utf8')).resolves.toBe('kept after OOM');
+      await expect(readFile(path.join(work, 'source.txt'), 'utf8')).resolves.toBe('original snapshot');
+    } finally {
+      await manager.dispose();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('queues target and worker slots in order and cascades cleanup in teardownWorker', async () => {
     const dir = await mkdtemp(path.resolve('.tmp/sandbox-pool-cascade-'));
     try {
       const workspaceDir = path.join(dir, 'workspace');
       await mkdir(path.join(workspaceDir, 'chal-1'), { recursive: true });
       await writeFile(path.join(workspaceDir, 'chal-1', 'app.txt'), 'ok\n', 'utf8');
 
-      // 1. maxConcurrentContainers = 3 blocks the 4th container
       const mockCap = createMockRunner();
       const mgrCap = createSandboxManager({
         root: workspaceDir,
@@ -2125,16 +2175,28 @@ fallback_policy = "fail_closed"
         parentAgentSessionId: capW1,
       });
       expect(mgrCap.status().activeContainers).toBe(3);
-      await expect(
-        mgrCap.startTarget({
-          runId: capRun,
-          agentSessionId: capW1,
-          name: 'target',
-          command: 'python3 -m http.server 8080',
-          port: 8080,
-          readyTimeoutMs: 2000,
-        }),
-      ).rejects.toMatchObject({ code: 'SANDBOX_CONTAINER_LIMIT_EXCEEDED' });
+      const waitingTarget = mgrCap.startTarget({
+        runId: capRun,
+        agentSessionId: capW1,
+        name: 'target',
+        command: 'python3 -m http.server 8080',
+        port: 8080,
+        readyTimeoutMs: 2000,
+      });
+      const waitingWorker = mgrCap.ensureWorkerSandbox({
+        runId: capRun,
+        memberId: 'w2',
+        agentSessionId: 'as_cap_w2' as AgentSessionId,
+        workSubpath: 'chal-1',
+      });
+      await mgrCap.teardownWorker(capRun, 'as_cap_leaf' as AgentSessionId, 'completed');
+      await expect(waitingTarget).resolves.toMatchObject({ status: 'running' });
+      expect(mockCap.started).toHaveLength(3);
+      expect(mgrCap.status().activeContainers).toBe(3);
+      await mgrCap.stopTarget(capRun, 'target', capW1);
+      await waitingWorker;
+      expect(mockCap.started.at(-1)?.spec.memberId).toBe('w2');
+      expect(mgrCap.status().activeContainers).toBe(3);
       await mgrCap.dispose();
 
       // 2. teardownWorker cascades cleanup across depth-2 children, member targets, and internal networks
@@ -2394,7 +2456,7 @@ fallback_policy = "fail_closed"
     }
   });
 
-  it('keeps quota-exceeded sessions fail-closed even when unsafe startup fallback is enabled', async () => {
+  it('keeps quota-exceeded sessions fail-closed until host cleanup permits remounting', async () => {
     const dir = await mkdtemp(path.resolve('.tmp/sandbox-quota-fallback-'));
     const base = containerMode;
     const mode = {
@@ -2427,28 +2489,37 @@ fallback_policy = "fail_closed"
       await manager.ensureMainSandbox(runId, agentSessionId);
       const backend = manager.executionBackend;
       const context = backend.resolveContext(dir, target);
-      const output = new ProcessOutput(context.effectiveRoot, ['quota-fallback']);
-      const command = {
-        program: 'overflow',
-        args: [],
-        cwd: context.effectiveRoot,
-        timeoutMs: 1000,
-        signal: new AbortController().signal,
-        output,
-        effect: 'applied' as const,
-      } as unknown as Parameters<typeof backend.runCommand>[0];
-
-      await expect(backend.runCommand(command, target)).rejects.toMatchObject({
-        code: 'SANDBOX_DISK_LIMIT_EXCEEDED',
-      });
-
-      expect(() =>
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const command = {
+          program: 'overflow',
+          args: [],
+          cwd: context.effectiveRoot,
+          timeoutMs: 1000,
+          signal: new AbortController().signal,
+          output: new ProcessOutput(context.effectiveRoot, ['quota-fallback', String(attempt)]),
+          effect: 'applied' as const,
+        } as unknown as Parameters<typeof backend.runCommand>[0];
+        await expect(backend.runCommand(command, target)).rejects.toMatchObject({
+          code: 'SANDBOX_DISK_LIMIT_EXCEEDED',
+        });
+      }
+      const wrapProcess = () =>
         backend.wrapStartProcess!(
           { program: 'node', args: ['--version'], cwd: context.effectiveRoot },
           target,
-        ),
-      ).toThrow(/SANDBOX_UNAVAILABLE|refusing unsafe host fallback/i);
-      expect(mock.started).toHaveLength(1);
+        );
+      await expect(wrapProcess()).rejects.toMatchObject({
+        code: 'SANDBOX_DISK_LIMIT_EXCEEDED',
+        message: expect.stringContaining(JSON.stringify(context.effectiveRoot)),
+      });
+      expect(mock.started).toHaveLength(3);
+
+      await rm(path.join(context.effectiveRoot, 'overflow.bin'));
+      await expect(wrapProcess()).resolves.toMatchObject({
+        program: 'docker',
+        args: expect.arrayContaining(['mock-cid-4-main']),
+      });
+      expect(mock.started[3]?.spec.workDirHost).toBe(context.effectiveRoot);
     } finally {
       await manager.dispose();
       await rm(dir, { recursive: true, force: true });

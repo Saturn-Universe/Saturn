@@ -1302,14 +1302,14 @@ describe('Durable model and tool execution', () => {
     }
   });
 
-  it('graceful stop records cancellation before aborting an active model driver', async () => {
+  it('graceful stop preserves an active model turn for recovery', async () => {
     const f = await runtimeHarness({ model: () => ({ response: nativeResponse(), delayMs: 100 }) });
     try {
       const drive = f.runtime.loop.drive(f.task.runId, new AbortController().signal);
       while (!f.fixture.requests.length) await new Promise((resolve) => setTimeout(resolve, 1));
       await f.runtime.loop.stop();
       await drive;
-      expect((await f.store.stateReader.run(f.task.runId)).status).toBe('cancelled');
+      expect((await f.store.stateReader.run(f.task.runId)).status).toBe('running');
       expect((await f.store.surfaceReader.read((await f.input()).agentSessionId)).items).toHaveLength(1);
     } finally {
       await f.close();

@@ -353,6 +353,21 @@ it('cancels a guarded Run even if its guard throws', async () => {
   expect(h.loop.wakeCoordinator(runId)).toBe(false);
 });
 
+it('suspends an active Run for Host shutdown without requesting cancellation', async () => {
+  const h = createRunLoopHarness({
+    completionGuard: () => () => ({ kind: 'wait', reason: 'Waiting for evidence' }),
+    onResumeTurn: (turn) => ({ items: [], finalMessageId: turn.id as string as MessageId }),
+  });
+  const work = h.loop.drive(runId, new AbortController().signal);
+  await expect.poll(() => h.getRunState().completionGuardReason).toBe('Waiting for evidence');
+  await h.loop.stop();
+  await work;
+  expect(h.getRunState().status).toBe('running');
+  expect(h.committed.flatMap(({ events }) => events.map(({ type }) => type))).not.toContain(
+    'run.cancel_requested',
+  );
+});
+
 it('reports a guard timeout and retries after the prior invocation exits', async () => {
   let blocked: AbortSignal | undefined;
   const h = createRunLoopHarness({

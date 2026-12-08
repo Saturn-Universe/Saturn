@@ -75,6 +75,7 @@ import {
 } from './compaction.js';
 import { BackgroundCompaction } from './background-compaction.js';
 import { workerStopReason } from './team-loop.js';
+import { hostSuspension } from './host-suspension.js';
 import { persistToolResultPruning } from './tool-result-pruning.js';
 
 type LiveAgentState = Omit<LiveAgentTelemetry, 'memberId' | 'agentSessionId' | 'reasoningSummary'>;
@@ -116,18 +117,26 @@ export function modelRetryDelayMs(
   random = Math.random,
   transientProviderFailure = false,
 ): number {
+  const responseDelay = retryAfterMs === undefined ? undefined : Math.max(0, Math.min(30_000, retryAfterMs));
   if (retryAfterMs !== undefined && (!transientProviderFailure || retry.toolOutcomePolicy !== 'agent_first'))
-    return retryAfterMs;
+    return responseDelay!;
   const minimum = transientProviderFailure ? (retry.transportBaseDelayMs ?? 2_000) : retry.baseDelayMs;
   const maximum = transientProviderFailure ? (retry.transportMaxDelayMs ?? 30_000) : retry.maxDelayMs;
   const base = Math.min(maximum, minimum * 2 ** (attempt - 1));
   const sample = Math.max(0, Math.min(1, random()));
   const backoffMs = Math.min(maximum, Math.round(base * (0.85 + 0.3 * sample)));
-  return Math.max(backoffMs, retryAfterMs ?? 0);
+  return responseDelay === undefined ? backoffMs : Math.min(30_000, Math.max(backoffMs, responseDelay));
 }
 
 function isTransientProviderFailure(code: ModelError['code']): boolean {
-  return code === 'rate_limit' || code === 'provider_internal' || code === 'transport';
+  return (
+    code === 'rate_limit' ||
+    code === 'provider_internal' ||
+    code === 'transport' ||
+    code === 'timeout' ||
+    code === 'native_capture_incomplete' ||
+    code === 'MODEL_STREAM_INCOMPLETE'
+  );
 }
 
 function completeCallInTruncatedResponse(
@@ -371,7 +380,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           ? config.limits.wallTimeMs
           : undefined;
     let lastWireRequest: ModelRequest | undefined;
-    const turnStartedAtMs = Date.parse(d.clock.now());
+    const turnStartedAtMs = Date.parse(turn.startedAt ?? d.clock.now());
     let softCheckpointCount = 0;
     while (true) {
       const run = await d.state.run(input.runId);
@@ -407,6 +416,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           asyncMemberId,
         );
         if (result) return result;
+        if (last.response.turnDisposition === 'final') steering.accepting = true;
       }
       // Executing a tool batch can take arbitrarily long. Read the queue after it settles.
       const ready = last?.status === 'responded' ? await d.state.run(input.runId) : run;
@@ -429,16 +439,22 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         turn.deadlineAt || env.membership?.role === 'worker' || env.membership?.searchBranchId !== undefined,
       );
       const softCheckpointMs = config.workerSoftCheckpointMs;
+      const oneSoftCheckpoint = config.workerSoftCheckpointOnce === true;
       if (
         state.status === 'running' &&
         turn.status === 'running' &&
         isSubagentTurn &&
-        (config.agentDepth ?? 1) === 1 &&
+        (oneSoftCheckpoint || (config.agentDepth ?? 1) === 1) &&
         softCheckpointMs !== undefined &&
         softCheckpointMs > 0
       ) {
         const elapsedMs = Date.parse(d.clock.now()) - turnStartedAtMs;
-        if (elapsedMs >= softCheckpointMs * (softCheckpointCount + 1)) {
+        const hardLimitMs = deadlineAt ? Date.parse(deadlineAt) - turnStartedAtMs : Infinity;
+        const reminderMs =
+          oneSoftCheckpoint && hardLimitMs <= softCheckpointMs
+            ? Math.max(0, hardLimitMs - Math.min(120_000, hardLimitMs / 2))
+            : softCheckpointMs * (softCheckpointCount + 1);
+        if ((!oneSoftCheckpoint || softCheckpointCount === 0) && elapsedMs >= reminderMs) {
           softCheckpointCount += 1;
           const elapsedMin = Math.max(1, Math.round(elapsedMs / 60_000));
           try {
@@ -454,7 +470,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
                   content: [
                     {
                       type: 'text',
-                      text: `[Soft Checkpoint · ${elapsedMin}m elapsed] Record the results you have verified and any remaining blockers. If progress has stalled, return a concise summary so the coordinator can decide how to proceed.`,
+                      text: `${oneSoftCheckpoint ? '[Soft Checkpoint]' : `[Soft Checkpoint · ${elapsedMin}m elapsed]`} Record the results you have verified and any remaining blockers. If progress has stalled, return a concise summary so the coordinator can decide how to proceed.`,
                     },
                   ],
                 },
@@ -967,7 +983,8 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       });
     }
     if (overflow) background.clear(input.agentSessionId, input.turnId);
-    if (pressure && autoInput) {
+    const prune = async (emergency: boolean) => {
+      if (!pressure || !autoInput) return false;
       modelInfo ??= await d.gateway.describe(config.model).catch(() => undefined);
       const pruned = await persistToolResultPruning(d, {
         route,
@@ -985,16 +1002,27 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           : {}),
         options,
         signal,
+        ...(emergency ? { emergency: true } : {}),
       });
       if (pruned.changed) {
         changedByReduction = true;
         current = await build();
       }
-    }
+      return pruned.changed;
+    };
+    await prune(false);
+    if (!current.assembly) await prune(true);
 
     if (!overflow) {
       if (autoInput && estimatedInput(current.assembly) >= threshold) {
-        const outcome = await background.compact(d, autoInput);
+        let outcome = await background.compact(d, autoInput);
+        if (
+          !outcome.compacted &&
+          (outcome.reason === 'preflight_window_insufficient' || outcome.reason === 'no_safe_prefix') &&
+          (await prune(true)) &&
+          !current.assembly
+        )
+          outcome = await autoCompactSurface(d, autoInput);
         if (outcome.compacted) current = await build();
       }
       if (current.assembly) return current.assembly;
@@ -1006,7 +1034,16 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     let changedAssembly = changedByReduction && changed(current) ? current.assembly : undefined;
     if (changedAssembly && estimatedInput(changedAssembly) < threshold) return changedAssembly;
     if (autoInput) {
-      const outcome = await autoCompactSurface(d, autoInput);
+      let outcome = await autoCompactSurface(d, autoInput);
+      if (
+        !outcome.compacted &&
+        (outcome.reason === 'preflight_window_insufficient' || outcome.reason === 'no_safe_prefix') &&
+        (await prune(true))
+      ) {
+        changedAssembly = changed(current) ? current.assembly : undefined;
+        if (changedAssembly && estimatedInput(changedAssembly) < threshold) return changedAssembly;
+        outcome = await autoCompactSurface(d, autoInput);
+      }
       if (outcome.compacted) {
         current = await build();
         changedAssembly = changed(current) ? current.assembly : undefined;
@@ -1074,6 +1111,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           mayPauseForTransport &&
           config.retry.toolOutcomePolicy !== 'agent_first' &&
           last.error.code === 'transport' &&
+          last.error.retryAfterMs === undefined &&
           last.error.retryable &&
           last.request.attempt >= config.retry.modelMaxAttemptsPerCall &&
           attempts
@@ -1455,6 +1493,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         response = await d.gateway.execute(request, invocation);
       }
     } catch (error) {
+      if (signal.reason === hostSuspension) throw hostSuspension;
       if (attempt.signal.aborted && !signal.aborted) {
         await settleSteeredAttempt();
         return;
@@ -1699,7 +1738,13 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           throw Object.assign(new Error(part.error.message), { error: part.error });
       }
     }
-    throw new RuntimeError('MODEL_STREAM_INCOMPLETE', 'Model stream ended without a final response');
+    const error: ModelError = {
+      code: 'MODEL_STREAM_INCOMPLETE',
+      message: 'Model stream ended without a final response',
+      retryable: true,
+      outcomeUnknown: true,
+    };
+    throw Object.assign(new Error(error.message), { error });
   }
 
   async function failAttempt(
@@ -1712,6 +1757,12 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     const { route, config } = await d.environment.load(input.runId, input.agentSessionId);
     const { usage: errorUsage, ...failure } = error;
     const usage = errorUsage ?? observation?.usage;
+    const unknownUsagePolicy =
+      !usage && error.retryable && isTransientProviderFailure(error.code)
+        ? error.code === 'rate_limit' && error.outcomeUnknown === false
+          ? 'none'
+          : 'once_per_group'
+        : undefined;
     let retryAt: string | undefined;
     if (error.retryable && attempt.request.attempt < config.retry.modelMaxAttemptsPerCall) {
       const delay = modelRetryDelayMs(
@@ -1729,6 +1780,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         stepId: attempt.stepId,
         requestId: attempt.request.id,
         error: failure,
+        ...(unknownUsagePolicy ? { unknownUsagePolicy } : {}),
         ...(usage?.accuracy === 'reported' ? { chargedUsage: usage } : {}),
         ...(observation?.reasoningSummary ? { reasoningSummary: observation.reasoningSummary } : {}),
         ...(retryAt ? { retryAt } : {}),
@@ -1781,6 +1833,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     budget?: BudgetUsage,
     signal?: AbortSignal,
   ): Promise<AgentResult> {
+    if (signal?.reason === hostSuspension) throw hostSuspension;
     await cleanup(input, reason);
     const state = await d.state.run(input.runId);
     const { route } = await d.environment.load(input.runId, input.agentSessionId);

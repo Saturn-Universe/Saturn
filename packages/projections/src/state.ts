@@ -36,6 +36,7 @@ export interface ModelFact {
   failure?: ModelError;
   chargedUsage?: Usage;
   legacyEstimatedUsage?: Usage;
+  unknownUsagePolicy?: 'none' | 'once_per_group';
   retryAt?: string;
 }
 export const coreProjectionName = 'core';

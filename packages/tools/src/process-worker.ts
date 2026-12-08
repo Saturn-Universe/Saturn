@@ -105,8 +105,7 @@ function collect(stream, chunk) {
   if (write) {
     child.stdout.pause(); child.stderr.pause();
     void write.then(() => {
-      if (capture.outputLimitExceeded) void stop('output_limit');
-      else { child.stdout.resume(); child.stderr.resume(); }
+      child.stdout.resume(); child.stderr.resume();
     });
   }
   void persist();

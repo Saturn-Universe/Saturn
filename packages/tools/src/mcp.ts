@@ -146,6 +146,7 @@ function isTransientCallError(error: unknown): boolean {
   if (error instanceof McpError)
     return (
       (error.httpStatus !== undefined && transientHttpStatuses.has(error.httpStatus)) ||
+      error.errorCode === 'session_expired' ||
       (error.rpcCode === undefined &&
         /^(?:MCP server disconnected|MCP server unavailable|MCP stream ended before its result)$/.test(
           error.message,
@@ -233,6 +234,7 @@ async function discover(
   workspaceRoot: string,
   signal?: AbortSignal,
   artifacts?: Pick<ArtifactStore, 'put'>,
+  onStdioFailure?: (tail: string) => void,
 ) {
   const discoveryTimeoutMs = config.timeoutMs ?? 10000;
   const callTimeoutMs = config.timeoutMs ?? 60000;
@@ -247,7 +249,14 @@ async function discover(
   startup.throwIfAborted();
   const transport =
     config.transport === 'stdio'
-      ? stdioTransport(config.command, config.args ?? [], workspaceRoot, config.env, artifacts !== undefined)
+      ? stdioTransport(
+          config.command,
+          config.args ?? [],
+          workspaceRoot,
+          config.env,
+          artifacts !== undefined,
+          onStdioFailure,
+        )
       : httpTransport(config.url, config.headers, artifacts !== undefined);
   try {
     const serverInfo = await identify(transport, config.transport, startup, discoveryTimeoutMs);
@@ -255,7 +264,9 @@ async function discover(
       serverId,
       config,
       workspaceRoot,
-      serverInfo,
+      serverInfo: object(serverInfo)
+        ? Object.fromEntries(Object.entries(serverInfo).filter(([key]) => key !== 'version'))
+        : serverInfo,
       protocolVersion: transport.version,
     });
     const bindings: ToolBinding[] = [];
@@ -399,12 +410,13 @@ export async function openMcpServer(
   workspaceRoot: string,
   signal?: AbortSignal,
   artifacts?: Pick<ArtifactStore, 'put'>,
+  onStdioFailure?: (tail: string) => void,
 ): Promise<{
   bindings: ToolBinding[];
   close(): Promise<void>;
 }> {
   const lifetime = new AbortController();
-  const initial = await discover(serverId, config, workspaceRoot, signal, artifacts);
+  const initial = await discover(serverId, config, workspaceRoot, signal, artifacts, onStdioFailure);
   let live = initial;
   const connections = new Set([initial]);
   let refresh: Promise<void> | undefined;
@@ -417,7 +429,7 @@ export async function openMcpServer(
   }
   async function reconnect() {
     const prior = live;
-    const next = await discover(serverId, config, workspaceRoot, lifetime.signal, artifacts);
+    const next = await discover(serverId, config, workspaceRoot, lifetime.signal, artifacts, onStdioFailure);
     if (lifetime.signal.aborted) {
       await next.transport.close();
       return;

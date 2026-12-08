@@ -96,6 +96,7 @@ const port = parentPort!;
 export interface SqliteWorkerOptions {
   filename: string;
   instanceId: string;
+  resumeEpoch?: number;
   artifactRoot: string;
   checkpointInterval: number;
   explicitCheckpointInterval: boolean;
@@ -105,6 +106,7 @@ const options = workerData as SqliteWorkerOptions;
 const LARGE_CHECKPOINT_BYTES = 4_000_000;
 const LARGE_CHECKPOINT_COOLDOWN_MS = 180_000;
 const DATABASE_BUSY_TIMEOUT_MS = 5000;
+const REQUEST_BUSY_TIMEOUT_MS = 100;
 const WAL_CHECKPOINT_BYTES = 2 * 1024 * 1024;
 mkdirSync(path.dirname(options.filename), { recursive: true });
 let db = connectHistory(options.filename);
@@ -220,6 +222,7 @@ async function publishArchive(image: PreparedArchive) {
     if (!isArchiveConnection(db)) {
       if (!queryImage) throw new Error('Missing warm query image');
       db = new Sqlite(Buffer.from(queryImage.buffer, queryImage.byteOffset, queryImage.byteLength));
+      db.pragma(`busy_timeout=${REQUEST_BUSY_TIMEOUT_MS}`);
       resetReaders();
     }
     // Reads continue against the complete in-memory image while the publisher
@@ -274,6 +277,7 @@ async function publishArchive(image: PreparedArchive) {
       // before servicing another request if the warm handoff failed.
       db.close();
       db = connectHistory(options.filename);
+      db.pragma(`busy_timeout=${REQUEST_BUSY_TIMEOUT_MS}`);
       db.pragma('foreign_keys=OFF');
       db.transaction(() => {
         hydrateArchive(db);
@@ -405,9 +409,15 @@ function isWrite(request: SqliteWorkerRequest): request is WriteRequest {
 }
 
 function failure(error: unknown): Extract<WorkerResult, { error: unknown }> {
+  const sqliteCode = (error as NodeJS.ErrnoException | null | undefined)?.code;
   return {
     error: {
-      code: error instanceof RuntimeError ? error.code : 'STORAGE_UNAVAILABLE',
+      code:
+        error instanceof RuntimeError
+          ? error.code
+          : /^SQLITE_BUSY(?:_|$)/.test(sqliteCode ?? '')
+            ? 'STORAGE_BUSY'
+            : 'STORAGE_UNAVAILABLE',
       message: error instanceof Error ? error.message : 'storage failed',
     },
   };
@@ -739,10 +749,18 @@ async function openDatabase() {
       }
       const verified = verify(db);
 
-      epoch = persistedLeaseEpoch() + 1;
-      db.prepare(
-        'INSERT INTO host_leases VALUES(1,?,?,?) ON CONFLICT(singleton) DO UPDATE SET epoch=excluded.epoch,owner_instance_id=excluded.owner_instance_id,acquired_at=excluded.acquired_at',
-      ).run(epoch, options.instanceId, new Date().toISOString());
+      const currentEpoch = persistedLeaseEpoch();
+      if (options.resumeEpoch !== undefined) {
+        const owner = db.prepare('SELECT owner_instance_id FROM host_leases WHERE singleton=1').get();
+        if (currentEpoch !== options.resumeEpoch || owner?.owner_instance_id !== options.instanceId)
+          throw new RuntimeError('STALE_HOST', 'storage worker could not resume the Host lease');
+        epoch = currentEpoch;
+      } else {
+        epoch = currentEpoch + 1;
+        db.prepare(
+          'INSERT INTO host_leases VALUES(1,?,?,?) ON CONFLICT(singleton) DO UPDATE SET epoch=excluded.epoch,owner_instance_id=excluded.owner_instance_id,acquired_at=excluded.acquired_at',
+        ).run(epoch, options.instanceId, new Date().toISOString());
+      }
       const meta = db.prepare('SELECT active_generation FROM projection_meta WHERE singleton=1').get();
       generation = Number(meta?.active_generation ?? 0);
       try {
@@ -776,6 +794,7 @@ async function openDatabase() {
   }
   if (rebuiltOnOpen) scheduleCheckpoint(true);
   scheduleArchive();
+  db.pragma(`busy_timeout=${REQUEST_BUSY_TIMEOUT_MS}`);
   return { epoch, generation, startupTimings, ...integrity };
 }
 

@@ -184,6 +184,43 @@ it('retries a Provider input-window rejection with a smaller complete prefix and
   expect(second!.budget.estimatedInputTokens).toBeLessThan(first!.budget.estimatedInputTokens);
 });
 
+it('retries two transient provider errors without resetting the summary deadline or plan', async () => {
+  const d = generator([
+    { finishReason: 'stop', text: 'Unused' },
+    { finishReason: 'stop', text: 'Unused' },
+    { finishReason: 'stop', text: 'Verified findings remain.' },
+  ]);
+  for (const code of ['rate_limit', 'provider_internal']) {
+    d.generate.mockRejectedValueOnce(Object.assign(new Error(code), { error: { code, retryable: true } }));
+  }
+  await expect(generateCompactionSummary(d, summaryInput(longPrefix))).resolves.toMatchObject({
+    ok: true,
+    summary: 'Verified findings remain.',
+  });
+  const calls = d.generate.mock.calls;
+  expect(calls.map(([request]) => request.attempt)).toEqual([1, 2, 3]);
+  expect(new Set(calls.map(([request]) => request.callGroupId)).size).toBe(1);
+  expect(new Set(calls.map(([request]) => request.responses.fullInputDigest)).size).toBe(1);
+  expect(calls[0]![1].timeoutMs).toBeGreaterThan(calls[1]![1].timeoutMs!);
+  expect(calls[1]![1].timeoutMs).toBeGreaterThan(calls[2]![1].timeoutMs!);
+});
+
+it('stops instead of sleeping beyond the remaining summary budget', async () => {
+  const d = generator([{ finishReason: 'stop', text: 'Unused' }]);
+  d.generate.mockRejectedValueOnce(
+    Object.assign(new Error('Provider request throttled'), {
+      error: { code: 'rate_limit', retryable: true, retryAfterMs: 86_400_000 },
+    }),
+  );
+  await expect(
+    generateCompactionSummary(d, {
+      ...summaryInput(longPrefix),
+      options: { summaryTimeoutMs: 250 },
+    }),
+  ).resolves.toEqual({ ok: false, reason: 'summary_timeout' });
+  expect(d.generate).toHaveBeenCalledTimes(1);
+});
+
 it('requires a net estimated token saving even when the candidate has fewer characters', async () => {
   const d = generator([{ finishReason: 'stop', text: '字'.repeat(1200) }]);
   const items = [item(1, 'a'.repeat(2200)), item(2, 'b'.repeat(2200), 'assistant')];

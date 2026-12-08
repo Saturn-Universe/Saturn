@@ -1,8 +1,4 @@
-import {
-  DEFAULT_SUBAGENT_MAX_MODEL_ATTEMPTS,
-  DEFAULT_SUBAGENT_WALL_TIME_MS,
-  isLimited,
-} from '@saturn-universe/core';
+import { isLimited } from '@saturn-universe/core';
 import type {
   ModeLimitsConfig,
   RuntimeLimits,
@@ -150,9 +146,9 @@ export function resolveRunBudget(
     maxSteps: budget.maxSteps ?? 0,
     maxTotalTokens: budget.maxTotalTokens ?? 0,
     ...(budget.maxTurns !== undefined ? { maxTurns: budget.maxTurns } : {}),
-    subagentMaxModelAttempts: budget.subagentMaxModelAttempts ?? DEFAULT_SUBAGENT_MAX_MODEL_ATTEMPTS,
+    subagentMaxModelAttempts: budget.subagentMaxModelAttempts ?? 100,
     ...(isLimited(wallTimeMs) ? { wallTimeMs } : {}),
-    subagentWallTimeMs: budget.subagentWallTimeMs ?? DEFAULT_SUBAGENT_WALL_TIME_MS,
+    subagentWallTimeMs: budget.subagentWallTimeMs ?? 17 * 60_000,
     modelTimeoutMs: budget.modelTimeoutMs ?? 300000,
     ...(streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs } : {}),
     ...(requestTotalTimeoutMs !== undefined ? { requestTotalTimeoutMs } : {}),

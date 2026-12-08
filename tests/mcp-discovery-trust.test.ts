@@ -221,6 +221,7 @@ describe('project .mcp.json discovery, env expansion, and workspace trust gating
           root,
           expect.any(AbortSignal),
           expect.objectContaining({ put: expect.any(Function) }),
+          expect.any(Function),
         );
         expect(host2.status.mcpServers).toEqual([
           expect.objectContaining({

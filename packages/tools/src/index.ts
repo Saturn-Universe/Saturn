@@ -35,6 +35,7 @@ export {
   confirmWorkspaceContainerStopped,
   createWorkspaceTools,
   containerReadonlyPrefix,
+  isWorkspaceContainerWriteQuarantined,
   maxShellTimeoutMs,
   outsideWorkspacePrefix,
   readonlyCommandAllowlist,

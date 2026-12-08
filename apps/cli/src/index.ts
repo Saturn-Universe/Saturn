@@ -20,6 +20,7 @@ import { sendHostCommand } from './host-command.js';
 import {
   buildHostSpawnEnv,
   ensureHost,
+  inspectHostPermission,
   recoverHost,
   resolveHostEntry,
   shouldEnableEnvProxy,
@@ -452,10 +453,16 @@ async function runManagedExec(root: string, args: ReturnType<typeof argumentsFor
       ...(args.values.mode ? { mode: args.values.mode } : {}),
       ...(args.values['allow-unsafe-sandbox-fallback'] ? { allowUnsafeSandboxFallback: true } : {}),
     };
+    const permissionMode =
+      args.permissionMode ?? (await inspectHostPermission(root, launchOptions.mode, signal));
+    if (!permissionMode)
+      throw new UsageError(
+        'saturn exec 需要明确的权限策略。请传 --permission-mode strict|default|full，或在配置中设置 run_defaults.permission_mode。',
+      );
     let host = await ensureHost(root, launchOptions, signal);
     signal.throwIfAborted();
     // Once submission starts, wait for its receipt so an interrupt can cancel the admitted Run.
-    const submitted = await execute(root, args);
+    const submitted = await execute(root, { ...args, permissionMode });
     runId = submitted.runId;
     if (!runId) throw new CliError('INVALID_REPLY');
     progress({ ok: true, type: 'submitted', commandId: args.commandId, result: submitted });
@@ -584,6 +591,7 @@ function errorValue(error: CliError) {
     code,
     diagnosticId,
     retryable,
+    ...(error instanceof UsageError || error instanceof AuthError ? { detail: error.detail } : {}),
     ...(commandDetail ? { commandDetail } : {}),
     ...(error instanceof SubmissionReceiptError ? { submissionId: error.submissionId } : {}),
   };

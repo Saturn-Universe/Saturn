@@ -78,6 +78,30 @@ it('does not trust a destructive readOnlyHint annotation', async () => {
   });
 });
 
+it('reports only the bounded stderr tail when a stdio server exits during discovery', async () => {
+  const cwd = await mkdtemp(path.resolve('.tmp/mcp-stderr-'));
+  const diagnostic = vi.fn<(tail: string) => void>();
+  await expect(
+    openMcpServer(
+      'demo',
+      {
+        transport: 'stdio',
+        command: process.execPath,
+        args: ['-e', "process.stderr.write('discard-me' + 'x'.repeat(8000) + 'last line')"],
+      },
+      cwd,
+      undefined,
+      undefined,
+      diagnostic,
+    ),
+  ).rejects.toThrow('MCP server disconnected');
+  expect(diagnostic).toHaveBeenCalledTimes(1);
+  const [tail] = diagnostic.mock.calls[0]!;
+  expect(Buffer.byteLength(tail)).toBe(4096);
+  expect(tail.endsWith('last line')).toBe(true);
+  expect(tail).not.toContain('discard-me');
+});
+
 it('preserves MCP write error messages while leaving the effect unknown', async () => {
   const cwd = await mkdtemp(path.resolve('.tmp/mcp-tool-error-'));
   const mcp = await openMcpServer(
@@ -476,7 +500,9 @@ it('reinitializes an expired HTTP session, checks frozen definitions and never r
   let sessions = 0;
   let calls = 0;
   let dropSession = true;
+  let dropStream = false;
   let revision = 'v1';
+  let serverVersion = '1';
   const server = createServer(async (req, res) => {
     if (req.method === 'DELETE') {
       res.writeHead(204).end();
@@ -497,7 +523,7 @@ it('reinitializes an expired HTTP session, checks frozen definitions and never r
         res.setHeader('mcp-session-id', 'session-' + ++sessions);
         respond({
           protocolVersion: '2025-11-25',
-          serverInfo: { name: 'changes', version: '1' },
+          serverInfo: { name: 'changes', version: serverVersion },
           capabilities: { tools: {} },
         });
         break;
@@ -512,6 +538,9 @@ it('reinitializes an expired HTTP session, checks frozen definitions and never r
         if (dropSession) {
           dropSession = false;
           res.writeHead(404).end();
+        } else if (dropStream) {
+          dropStream = false;
+          res.writeHead(200, { 'content-type': 'text/event-stream' }).end(': connection closed\\n\\n');
         } else respond({ content: [{ type: 'text', text: 'ok' }] });
         break;
     }
@@ -536,8 +565,18 @@ it('reinitializes an expired HTTP session, checks frozen definitions and never r
     outcome: { error: { code: 'MCP_REQUEST_REJECTED' } },
   });
   expect(calls).toBe(1);
+  serverVersion = '2';
   expect(await write.invoke({}, context())).toMatchObject({ effect: 'applied' });
   expect(sessions).toBe(2);
+  dropStream = true;
+  expect(await write.invoke({}, context())).toMatchObject({
+    effect: 'unknown',
+    outcome: { error: { code: 'MCP_CALL_UNCONFIRMED', retryable: false } },
+  });
+  expect(calls).toBe(3);
+  expect(sessions).toBe(2);
+  expect(await write.invoke({}, context())).toMatchObject({ effect: 'applied' });
+  expect(sessions).toBe(3);
   dropSession = true;
   expect(await write.invoke({}, context())).toMatchObject({
     effect: 'none',
@@ -548,6 +587,6 @@ it('reinitializes an expired HTTP session, checks frozen definitions and never r
     effect: 'none',
     outcome: { error: { code: 'MCP_TOOL_UNAVAILABLE' } },
   });
-  expect(sessions).toBe(3);
-  expect(calls).toBe(3);
+  expect(sessions).toBe(4);
+  expect(calls).toBe(5);
 });

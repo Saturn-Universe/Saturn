@@ -193,7 +193,7 @@ export function createWireBridge(
       throw capture.error;
     }
     if (response.headers.get('content-type')?.includes('text/event-stream')) {
-      if (!bodyStream) throw new GatewayError('native_capture_incomplete');
+      if (!bodyStream) throw new GatewayError('native_capture_incomplete', true, true);
       capture.source = 'wire_sse';
       return new Response(
         bodyStream.pipeThrough(captureSse(capture, request, capabilities, secrets, lifecycle, onProgress)),
@@ -304,7 +304,7 @@ export async function readBounded(body: ReadableStream<Uint8Array> | null): Prom
       const { value, done } = await reader.read();
       if (done) break;
       bytes += value.byteLength;
-      if (bytes > maxCaptureBytes) throw new GatewayError('native_capture_incomplete');
+      if (bytes > maxCaptureBytes) throw new GatewayError('native_capture_limit');
       chunks.push(value);
     }
     return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
@@ -453,6 +453,7 @@ function captureSse(
   let receivedFrame = false;
   const done = new Map<number, ProtocolJsonObject>();
   const added = new Map<number, string>();
+  const addedCalls = new Map<number, { name: string; callId: string }>();
   const reasoningIndices = new Set<number>();
   const binding = request.binding;
   const strict = capabilities.responses.encryptedReasoning === 'required';
@@ -549,11 +550,24 @@ function captureSse(
       if (event.type.endsWith('.added')) {
         if (added.has(index)) throw new GatewayError('protocol');
         added.set(index, value.id);
-        if (value.type === 'function_call' && (value.arguments === undefined || value.arguments === null)) {
-          original.item = { ...value, arguments: '' };
+        if (value.type === 'function_call') {
+          if (typeof value.name !== 'string' || typeof value.call_id !== 'string')
+            throw new GatewayError('protocol');
+          addedCalls.set(index, { name: value.name, callId: value.call_id });
+          if (value.arguments === undefined || value.arguments === null)
+            original.item = { ...value, arguments: '' };
         }
       } else {
         if (done.has(index) || added.get(index) !== value.id) throw new GatewayError('protocol');
+        const call = addedCalls.get(index);
+        if (
+          (value.type === 'function_call' || call) &&
+          (value.type !== 'function_call' ||
+            !call ||
+            call.name !== value.name ||
+            call.callId !== value.call_id)
+        )
+          throw new GatewayError('continuation_mismatch');
         done.set(index, value);
       }
     }
@@ -601,7 +615,7 @@ function captureSse(
     transform(chunk, controller) {
       try {
         bytes += chunk.byteLength;
-        if (bytes > maxCaptureBytes) throw new GatewayError('native_capture_incomplete');
+        if (bytes > maxCaptureBytes) throw new GatewayError('native_capture_limit');
         buffer += decoder.decode(chunk, { stream: true });
         buffer = buffer.replace(/\r\n/g, '\n');
         let end: number;
@@ -620,7 +634,7 @@ function captureSse(
         buffer += decoder.decode();
         const output = buffer.trim() && frame(buffer);
         if (output) controller.enqueue(new TextEncoder().encode(output));
-        if (!terminal) throw new GatewayError('native_capture_incomplete');
+        if (!terminal) throw new GatewayError('native_capture_incomplete', true, true);
       } catch (error) {
         capture.error = error instanceof GatewayError ? error : new GatewayError('protocol');
         controller.error(capture.error);

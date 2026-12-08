@@ -41,12 +41,14 @@ it('uses 2s and 4s retry backoff with bounded injectable jitter', () => {
 
 it('uses Retry-After directly, including zero and a delay above the backoff cap', () => {
   for (const delay of [0, 1000, 15000]) expect(modelRetryDelayMs(retry, 2, delay, () => 1)).toBe(delay);
+  expect(modelRetryDelayMs(retry, 2, 86_400_000, () => 1)).toBe(30_000);
 });
 
 it('treats Retry-After as a lower bound for transient provider retries in agent-first runs', () => {
   const autonomousRetry = { ...retry, toolOutcomePolicy: 'agent_first' as const };
   expect(modelRetryDelayMs(autonomousRetry, 2, 0, () => 0.5, true)).toBe(4000);
   expect(modelRetryDelayMs(autonomousRetry, 2, 15000, () => 0.5, true)).toBe(15000);
+  expect(modelRetryDelayMs(autonomousRetry, 2, 86_400_000, () => 0.5, true)).toBe(30_000);
   expect(modelRetryDelayMs(retry, 2, 0, () => 0.5, true)).toBe(0);
 });
 
@@ -54,7 +56,7 @@ describe('workerSoftCheckpointMs reminder', () => {
   async function runWithClock(
     agentDepth: number,
     stepClockMs: readonly number[],
-    options?: { failSoftCheckpoint?: boolean; steerAt?: 'model' | 'tool' },
+    options?: { failSoftCheckpoint?: boolean; steerAt?: 'model' | 'tool'; oneSoftCheckpoint?: true },
   ) {
     let seq = 0;
     let clockIdx = 0;
@@ -71,6 +73,7 @@ describe('workerSoftCheckpointMs reminder', () => {
       model: { providerId: 'fixture', modelId: 'fixed', profileRef: 'prof' },
       agentDepth,
       workerSoftCheckpointMs: 900_000,
+      ...(options?.oneSoftCheckpoint ? { workerSoftCheckpointOnce: true } : {}),
       policyVersion: 'default-v1' as RunConfig['policyVersion'],
       toolSetVersion: '1',
       limits: {
@@ -455,5 +458,12 @@ describe('workerSoftCheckpointMs reminder', () => {
     const res = await runWithClock(1, [0, 960_000], { failSoftCheckpoint: true });
     expect(res.result.status).toBe('completed');
     expect(res.softCheckpoints).toHaveLength(0);
+  });
+
+  it('gives new nested Workers the default soft checkpoint after 15 minutes', async () => {
+    const run = await runWithClock(2, [0, 900_000], { oneSoftCheckpoint: true });
+    expect(run.result.status).toBe('completed');
+    expect(run.softCheckpoints).toHaveLength(1);
+    expect(run.softCheckpoints[0]!.payload.steering).toBe(true);
   });
 });

@@ -94,6 +94,7 @@ const overflowMessages = [
 ];
 
 function errorCode(diagnostic: ReturnType<typeof readDiagnostic>, status?: number): ModelErrorCode {
+  if (status === 408 || status === 499) return 'timeout';
   const codes = [diagnostic.code, diagnostic.type, diagnostic.status].map(
     (code) => code?.toLowerCase() ?? '',
   );
@@ -162,7 +163,13 @@ export function providerFailure(
     const fields = [providerCode, parameter && `param=${parameter}`, reason].filter(Boolean);
     if (fields.length) message = `HTTP ${status} · ${fields.join(' · ')}`.slice(0, 400);
   }
-  if (hasTools && (status === undefined || is4xx) && code !== 'context_overflow' && rejectsTools(diagnostic))
+  if (
+    hasTools &&
+    (status === undefined || is4xx) &&
+    code !== 'context_overflow' &&
+    code !== 'timeout' &&
+    rejectsTools(diagnostic)
+  )
     return new GatewayError(
       'unsupported_capability',
       false,
@@ -181,8 +188,11 @@ export function providerFailure(
         : Math.max(0, Date.parse(retry) - Date.now());
   return new GatewayError(
     code,
-    code === 'rate_limit' || code === 'provider_internal' || code === 'context_overflow',
-    false,
+    code === 'rate_limit' ||
+      code === 'provider_internal' ||
+      code === 'context_overflow' ||
+      code === 'timeout',
+    code === 'timeout',
     delay !== undefined && Number.isSafeInteger(Math.ceil(delay)) ? Math.ceil(delay) : undefined,
     message,
   );

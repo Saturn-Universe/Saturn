@@ -29,7 +29,12 @@ const httpErrorCodes = new Set([
   'invalid_grant',
   'server_error',
   'temporarily_unavailable',
+  'invalid_session',
+  'expired_session',
+  'session_expired',
+  'session_not_found',
 ]);
+const sessionErrors = new Set(['invalid_session', 'expired_session', 'session_expired', 'session_not_found']);
 
 async function httpFailure(response: Response, stage: string): Promise<McpError> {
   const status = response.status;
@@ -70,7 +75,8 @@ async function httpFailure(response: Response, stage: string): Promise<McpError>
     }
   }
   const field = object(payload) ? payload.error : undefined;
-  const code = typeof field === 'string' && httpErrorCodes.has(field) ? field : undefined;
+  const name = object(field) ? field.code : field;
+  const code = typeof name === 'string' && httpErrorCodes.has(name) ? name : undefined;
   const rpcCode =
     !auth && object(payload) && payload.jsonrpc === '2.0' && object(field) && Number.isSafeInteger(field.code)
       ? (field.code as number)
@@ -165,9 +171,33 @@ export function httpTransport(
       };
       signal.addEventListener('abort', abort, { once: true });
       try {
-        const response = await post(requestMessage(transport.version, id, method, params), signal, extra);
-        if (response.status === 404 && session) transport.changed = true;
-        if (!response.ok) throw await httpFailure(response, method);
+        let response: Response;
+        try {
+          response = await post(requestMessage(transport.version, id, method, params), signal, extra);
+        } catch (error) {
+          if (error instanceof TypeError && !signal.aborted && !lifetime.signal.aborted)
+            transport.changed = true;
+          throw error;
+        }
+        if (!response.ok) {
+          const failure = await httpFailure(response, method);
+          const expired =
+            session &&
+            (response.status === 404 ||
+              response.status === 410 ||
+              (response.status === 400 && !!failure.errorCode && sessionErrors.has(failure.errorCode)));
+          if (expired || [408, 499, 500, 502, 503, 504].includes(response.status)) transport.changed = true;
+          if (expired)
+            throw new McpError(
+              'MCP session expired',
+              undefined,
+              response.status,
+              method,
+              undefined,
+              'session_expired',
+            );
+          throw failure;
+        }
         const media = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
         if (method === 'initialize') {
           const assigned = response.headers.get('mcp-session-id');
@@ -195,7 +225,11 @@ export function httpTransport(
           imageResults && method === 'tools/call' ? maxImageResultMessageBytes : maxMessageBytes;
         try {
           while (true) {
-            const { done, value } = await reader.read();
+            const { done, value } = await reader.read().catch((error: unknown) => {
+              if (signal.aborted || lifetime.signal.aborted) throw error;
+              transport.changed = true;
+              throw new McpError('MCP server disconnected');
+            });
             size += value?.length ?? 0;
             if (size > receiveLimit) throw new McpError('Oversized MCP response');
             buffer += decoder.decode(value, { stream: !done });
@@ -219,7 +253,10 @@ export function httpTransport(
             }
             if (done) break;
           }
-          if (streamed) throw new McpError('MCP stream ended before its result');
+          if (streamed) {
+            transport.changed = true;
+            throw new McpError('MCP stream ended before its result');
+          }
           return receive(decodeMessage(buffer));
         } catch (error) {
           if (error instanceof McpError)

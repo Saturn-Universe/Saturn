@@ -27,13 +27,20 @@ async function main(): Promise<void> {
   const startup = performance.now();
   const args = parseHostArguments(process.argv.slice(2));
   const root = await realpath(path.resolve(args.root));
-  if (args.inspectModes) {
-    const [{ loadHostConfiguration }, { resolveActiveMode }] = await Promise.all([
+  if (args.inspectModes || args.inspectPermission) {
+    const [{ loadHostConfiguration }, { resolveActiveMode, resolveModeToolLayers }] = await Promise.all([
       import('./host-configuration.js'),
       import('./modes.js'),
     ]);
     const { catalog } = await loadHostConfiguration(root, args.configFile);
-    const { availableModes } = resolveActiveMode(catalog, args.mode);
+    const { activeMode, availableModes } = resolveActiveMode(catalog, args.mode);
+    if (args.inspectPermission) {
+      const permissionMode =
+        resolveModeToolLayers(activeMode, catalog?.workspaceTools).permissionMode ??
+        catalog?.runDefaults?.permission_mode;
+      process.stdout.write(JSON.stringify({ permissionMode }) + '\n');
+      return;
+    }
     process.stdout.write(
       JSON.stringify(
         availableModes.map(({ ref, displayName, description }) => ({ ref, displayName, description })),
@@ -64,6 +71,7 @@ async function main(): Promise<void> {
   const stopCrashDiagnostics = installCrashDiagnostics(startupLogger, cleanupSockets);
   let store: Awaited<ReturnType<typeof openSqliteStore>> | undefined;
   let closeRuntime: (() => Promise<void>) | undefined;
+  let storageFailureShutdown: (() => void) | undefined;
   try {
     const opening = performance.now();
     const storage = openSqliteStore({
@@ -72,6 +80,11 @@ async function main(): Promise<void> {
       instanceId: randomUUID(),
       stallTimeoutMs: 30_000,
       autoCompact: true,
+      onFailure: (error) => {
+        startupLogger.error({ code: error.code, message: error.message }, 'Storage recovery failed');
+        process.exitCode = 1;
+        storageFailureShutdown?.();
+      },
     }).then((store) => ({ store, storageMs: Math.round(performance.now() - opening) }));
     // Both must settle so that a successful store open is always paired with close on failure.
     const [opened, composition] = await Promise.allSettled([storage, import('./composition.js')]);
@@ -247,6 +260,8 @@ async function main(): Promise<void> {
         process.exit(1);
       });
     }
+    storageFailureShutdown = requestShutdown;
+    if (store.failure) requestShutdown();
     void ownership.lost.then(requestShutdown);
     async function shutdown() {
       if (closing) return;
@@ -260,8 +275,9 @@ async function main(): Promise<void> {
           timedOut ||= deadline.aborted;
           process.exitCode = 1;
           startupLogger.error(errorFields(error, { stage: name }), 'Host shutdown stage failed');
+          return false;
         }
-        return !deadline.aborted;
+        return true;
       }
       unsubscribeCursor();
       stopListening();
@@ -273,12 +289,12 @@ async function main(): Promise<void> {
         if (repliesDrained) socket.destroySoon();
         else socket.destroy();
       }
-      await stage('runtime', 3000, () => runtime.close());
+      await stage('runtime', 12_000, () => runtime.close());
       const storageClosed = await stage('storage', 1500, () => store!.close());
       cleanupSockets();
       // Keep the lease until process exit when a still-running worker could hold a transaction.
       if (storageClosed) await stage('ownership', 5000, () => ownership.release());
-      if (timedOut) process.exit(1);
+      if (timedOut || store!.failure) process.exit(1);
       process.off('SIGINT', requestShutdown);
       process.off('SIGTERM', requestShutdown);
       stopCrashDiagnostics();

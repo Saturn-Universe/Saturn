@@ -207,7 +207,7 @@ it('follows the admitted exec run to completion after repeated progress disconne
   try {
     const result = await invokeCli(
       root,
-      ['exec', '--text', 'task', '--poll-ms', '10'],
+      ['exec', '--text', 'task', '--poll-ms', '10', '--permission-mode', 'strict'],
       fixtureProcessEnvironment(),
     );
     expect(result).toMatchObject({

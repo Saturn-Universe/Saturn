@@ -50,6 +50,7 @@ import type {
 import type { CommandDependencies } from './command-dependencies.js';
 import { resumeTeamAdmission, spawnRejectionInput, spawnTeam, type AdmitTeam } from './team-admission.js';
 import { createCommandHandler } from './command-handler.js';
+import { hostSuspension } from './host-suspension.js';
 import {
   approvalResumeDeadline,
   driveTeam,
@@ -114,6 +115,7 @@ export function createRunLoop(
       readonly parentAgentSessionId?: AgentSessionId;
       readonly sandboxProfile?: WorkerSandboxProfile;
       readonly workSubpath?: string;
+      readonly signal?: AbortSignal;
     }) => Promise<void>;
     onWorkerComplete?: (input: {
       readonly runId: RunId;
@@ -123,6 +125,7 @@ export function createRunLoop(
       readonly workSubpath?: string;
       readonly status: 'completed' | 'failed' | 'interrupted';
     }) => Promise<void>;
+    onWorkerCleanupError?: (runId: RunId, memberId: string, error: unknown) => void;
   },
 ): RunLoop & {
   drive(runId: RunId, signal: AbortSignal, prepare?: PrepareRun): Promise<void>;
@@ -473,6 +476,7 @@ export function createRunLoop(
     const runSignal = AbortSignal.any([signal, controller.signal]);
     const work = run(runId, runSignal, prepare)
       .catch(async (error: unknown) => {
+        if (error === hostSuspension || runSignal.reason === hostSuspension) return;
         if (!(error instanceof RuntimeError) || error.code !== 'PLUGIN_VERSION_UNAVAILABLE') throw error;
         await recordPluginAvailability(runId, error);
       })
@@ -929,9 +933,10 @@ export function createRunLoop(
       continuationTurnsUsed += 1;
     }
 
-    if (decision === 'pause' || !finalResult) return;
+    if (signal.reason === hostSuspension || decision === 'pause' || !finalResult) return;
     if (decision === 'complete' && finalResult.status === 'completed') {
       const error = await d.beforeComplete?.(runId);
+      if (signal.reason === hostSuspension) return;
       if (error) {
         decision = 'fail';
         finalResult = { status: 'failed', turnId: finalResult.turnId, usage: finalResult.usage, error };
@@ -1327,25 +1332,7 @@ export function createRunLoop(
     },
     async stop() {
       stopping = true;
-      for (const [runId, item] of active) {
-        const state = await d.state.run(runId);
-        if (!state.pluginBlock && state.status !== 'cancelling' && !isTerminalRunStatus(state.status)) {
-          const { route } = await d.environment.load(runId);
-          try {
-            await d.journal.append(`shutdown:${runId}:cancel`, [
-              d.journal.event(
-                'run.cancel_requested',
-                { kind: 'run', workspaceId: route.workspaceId, sessionId: route.sessionId, runId },
-                { reason: 'Host shutdown' },
-              ),
-            ]);
-          } catch (error) {
-            const { status } = await d.state.run(runId);
-            if (status !== 'cancelling' && !isTerminalRunStatus(status)) throw error;
-          }
-        }
-        item.controller.abort();
-      }
+      for (const item of active.values()) item.controller.abort(hostSuspension);
       await Promise.all([...cancellations, ...[...active.values()].map((item) => item.work)]);
     },
   };

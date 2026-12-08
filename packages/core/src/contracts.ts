@@ -286,6 +286,7 @@ export interface RunConfig {
   readonly teamAsyncWorkers?: boolean;
   readonly coordinatorPollIntervalMs?: number;
   readonly workerSoftCheckpointMs?: number;
+  readonly workerSoftCheckpointOnce?: true;
   readonly teamMaxActiveDepth1?: number;
   readonly teamDefaultConcurrency?: number;
   readonly teamMaxConcurrency?: number;
@@ -593,6 +594,7 @@ export interface Turn {
   readonly inputMessageId: MessageId;
   readonly ordinal: number;
   readonly status: TurnStatus;
+  readonly startedAt?: ISODateTime;
   readonly deadlineAt?: ISODateTime;
   readonly pausedAt?: ISODateTime;
   readonly transportResumeRequestId?: RequestId;
@@ -978,6 +980,7 @@ export interface EventDataMap {
     readonly stepId: StepId;
     readonly requestId: RequestId;
     readonly error: ModelError;
+    readonly unknownUsagePolicy?: 'none' | 'once_per_group';
     readonly chargedUsage?: Usage;
     readonly reasoningSummary?: string;
     readonly retryAt?: ISODateTime;
@@ -1141,6 +1144,7 @@ export interface SessionSurface {
   readonly continuations: readonly ResponsesContinuationBlock[];
   readonly pendingRequestIds: readonly RequestId[];
   readonly prunedToolCallIds?: readonly ToolCallId[];
+  readonly prunedEmergencyToolCallIds?: readonly ToolCallId[];
   readonly prunedToolImageCallIds?: readonly ToolCallId[];
 }
 export type SurfaceQuerySnapshot = Pick<
@@ -1173,6 +1177,7 @@ export interface SurfaceCompaction {
   readonly boundary?: 'turn' | 'step_prefix';
 }
 export interface SurfaceToolResultPruning {
+  readonly emergencyToolCallIds?: readonly ToolCallId[];
   readonly expectedSurfaceSeq: number;
   readonly toolCallIds: readonly ToolCallId[];
   readonly imageCallIds: readonly ToolCallId[];
@@ -1272,6 +1277,7 @@ export interface PersistedResponsesHistoryPlan {
   readonly appendedBackground?: readonly BackgroundHistoryMessage[];
   readonly prunedToolResults?: boolean;
   readonly prunedToolCallIds?: readonly ToolCallId[];
+  readonly prunedEmergencyToolCallIds?: readonly ToolCallId[];
   readonly prunedToolImageCallIds?: readonly ToolCallId[];
   readonly projectedToolHistory?: true;
   readonly toolImageOutputs?: true;
@@ -1568,6 +1574,8 @@ export type ModelErrorCode =
   | 'continuation_mismatch'
   | 'unsupported_item'
   | 'native_capture_incomplete'
+  | 'native_capture_limit'
+  | 'MODEL_STREAM_INCOMPLETE'
   | 'profile_mismatch';
 export interface ModelError {
   readonly code: ModelErrorCode;

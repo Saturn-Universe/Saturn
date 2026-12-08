@@ -1128,6 +1128,10 @@ function reduceTurnEvent(
       s.turns[t.id] = {
         ...previous,
         status,
+        ...(e.type === 'turn.started' &&
+        s.memberships[`${t.runId}:${t.agentSessionId}`]?.config.workerSoftCheckpointOnce
+          ? { startedAt: e.payload.startedAt }
+          : {}),
         ...(deadlineAt ? { deadlineAt } : {}),
         ...(e.type === 'turn.paused' ? { pausedAt: e.occurredAt } : {}),
         ...(transportResumeRequestId ? { transportResumeRequestId } : {}),
@@ -1310,6 +1314,11 @@ function reduceModelEvent(
               (id) =>
                 surface.prunedToolImageCallIds?.includes(id) &&
                 !previous.request.responses.prunedToolImageCallIds?.includes(id),
+            ) ||
+            request.responses.prunedEmergencyToolCallIds?.some(
+              (id) =>
+                surface.prunedEmergencyToolCallIds?.includes(id) &&
+                !previous.request.responses.prunedEmergencyToolCallIds?.includes(id),
             ));
         if (
           !safeOverflow &&
@@ -1410,6 +1419,7 @@ function reduceModelEvent(
       } else {
         fact.status = 'failed';
         fact.failure = e.payload.error;
+        if (e.payload.unknownUsagePolicy) fact.unknownUsagePolicy = e.payload.unknownUsagePolicy;
         if (e.payload.retryAt) fact.retryAt = e.payload.retryAt;
         if (observed?.accuracy === 'estimated') fact.legacyEstimatedUsage = observed;
       }
@@ -1421,9 +1431,23 @@ function reduceModelEvent(
         chargedUsage: usage ? sumUsage(r!.chargedUsage, usage) : r!.chargedUsage,
       };
       const estimated = fact.legacyEstimatedUsage;
-      const unknownTokens = estimated
-        ? estimated.inputTokens + estimated.outputTokens
-        : fact.request.budget.reservedTotalTokens;
+      const chargedEarlierInGroup =
+        fact.unknownUsagePolicy === 'once_per_group' &&
+        someModels(
+          s,
+          s.indexes.modelRequestIdsByCallGroup[fact.request.callGroupId],
+          (prior) =>
+            prior.request.id !== id &&
+            prior.status === 'failed' &&
+            !prior.chargedUsage &&
+            prior.unknownUsagePolicy !== 'none',
+        );
+      const unknownTokens =
+        fact.unknownUsagePolicy === 'none' || chargedEarlierInGroup
+          ? 0
+          : estimated
+            ? estimated.inputTokens + estimated.outputTokens
+            : fact.request.budget.reservedTotalTokens;
       const member = s.memberships[`${r.runId}:${fact.request.agentSessionId}`];
       if (isLimited(member?.config.workerLimits?.maxTotalTokens))
         r = updateWorkerBudget(r, fact.request.agentSessionId, (budget) => ({
@@ -1431,7 +1455,9 @@ function reduceModelEvent(
           reservedTokens: budget.reservedTokens - fact.request.budget.reservedTotalTokens,
           ...(usage
             ? { chargedUsage: sumUsage(budget.chargedUsage, usage) }
-            : { unknownUsageTokens: (budget.unknownUsageTokens ?? 0) + unknownTokens }),
+            : unknownTokens
+              ? { unknownUsageTokens: (budget.unknownUsageTokens ?? 0) + unknownTokens }
+              : {}),
         }));
       if (!usage) {
         const main = s.indexes.mainMembershipByRun[r.runId];
@@ -1441,7 +1467,7 @@ function reduceModelEvent(
         r = {
           ...r,
           unknownUsageRequests: (r.unknownUsageRequests ?? 0) + 1,
-          ...(strict
+          ...(strict && unknownTokens
             ? {
                 unknownUsageTokens: (r.unknownUsageTokens ?? 0) + unknownTokens,
               }

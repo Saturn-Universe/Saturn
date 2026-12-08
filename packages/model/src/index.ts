@@ -740,6 +740,7 @@ function validateSdkResponse(
 ): void {
   const outputItems = raw.outputItems;
   const sdkCalls = new Map(sdk.toolCalls.map((call) => [call.toolCallId, call]));
+  const nativeCallIds = new Set(toolCalls.map((call) => call.providerCallId));
   const texts = sdk.content?.filter((part) => part.type === 'text') ?? [];
   const textById = new Map<string, string>();
   for (const part of texts) {
@@ -766,12 +767,14 @@ function validateSdkResponse(
   if (
     sdk.response.id !== raw.id ||
     !textMatches ||
-    sdk.toolCalls.length !== toolCalls.length ||
-    sdkCalls.size !== toolCalls.length ||
+    sdkCalls.size !== sdk.toolCalls.length ||
+    sdk.toolCalls.some((call) => !nativeCallIds.has(call.toolCallId)) ||
     toolCalls.some((call) => {
       const normalized = sdkCalls.get(call.providerCallId);
+      // The SDK may omit a malformed call. Keep its native identity and invalid arguments
+      // so the executor can answer that exact call with INVALID_ARGUMENTS.
+      if (!normalized) return call.arguments.kind !== 'invalid';
       return (
-        !normalized ||
         normalized.toolName !== outputItems[call.outputIndex]!.value.name ||
         (call.arguments.kind === 'json' &&
           canonicalJson(normalized.input) !== canonicalJson(call.arguments.value))

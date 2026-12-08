@@ -118,6 +118,54 @@ it('submit rejects human approvals in a strict non-interactive Run without block
   }
 }, 25000);
 
+it('rejects exec without an explicit or configured policy before starting a Host', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/host-headless-policy-'));
+  const fixture = await modelFixture();
+  const env = headlessEnvironment(root, fixture.baseURL);
+  try {
+    const result = await execute(
+      process.execPath,
+      ['apps/cli/dist/index.js', '-C', root, 'exec', '--text', 'Do work', '--json'],
+      { env, windowsHide: true, timeout: 12000 },
+    ).catch((error: { code: number; stdout: string }) => error);
+    expect(result).toHaveProperty('code', 2);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      ok: false,
+      error: { code: 'USAGE', detail: expect.stringContaining('--permission-mode') },
+    });
+    expect(fixture.requests).toHaveLength(0);
+    await expect(ipc(root, { type: 'host.status' })).rejects.toBeDefined();
+  } finally {
+    await fixture.close();
+  }
+}, 20000);
+
+it('exec honors a workspace permission default without a CLI flag', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/host-headless-configured-policy-'));
+  const fixture = await modelFixture();
+  const env = headlessEnvironment(root, fixture.baseURL);
+  try {
+    await mkdir(path.join(root, '.saturn'));
+    await writeFile(
+      path.join(root, '.saturn', 'config.toml'),
+      'version = 1\n[providers]\n[run_defaults]\npermission_mode = "strict"\n',
+    );
+    const reply = await execute(
+      process.execPath,
+      ['apps/cli/dist/index.js', '-C', root, 'exec', '--text', 'Report readiness.', '--json'],
+      { env, windowsHide: true, timeout: 12000 },
+    );
+    expect(JSON.parse(reply.stdout.trim().split('\n').at(-1)!)).toMatchObject({
+      type: 'result',
+      result: { status: 'completed' },
+    });
+    expect(fixture.requests).toHaveLength(1);
+  } finally {
+    await stopHost(root).catch(() => undefined);
+    await fixture.close();
+  }
+}, 25000);
+
 it('exec times out and cancels its Run while leaving a pre-existing Host online', async () => {
   const root = await mkdtemp(path.resolve('.tmp/host-headless-existing-'));
   const fixture = await modelFixture(() => ({ response: nativeResponse(), delayMs: 3500 }));
@@ -134,6 +182,8 @@ it('exec times out and cancels its Run while leaving a pre-existing Host online'
         'exec',
         '--text',
         'Slow task.',
+        '--permission-mode',
+        'strict',
         '--timeout-ms',
         '1500',
         '--json',

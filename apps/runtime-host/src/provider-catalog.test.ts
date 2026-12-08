@@ -617,9 +617,9 @@ default_reasoning_effort = "medium"
     expect(defaults.limits.maxToolCalls).toBe(0);
     expect(defaults.limits.maxSteps).toBe(0);
     expect(defaults.limits.maxTotalTokens).toBe(0);
-    expect(defaults.limits.subagentMaxModelAttempts).toBe(25);
+    expect(defaults.limits.subagentMaxModelAttempts).toBe(100);
     expect(defaults.limits.wallTimeMs).toBeUndefined();
-    expect(defaults.limits.subagentWallTimeMs).toBe(900000);
+    expect(defaults.limits.subagentWallTimeMs).toBe(17 * 60_000);
     expect(defaults.limits).toMatchObject({ toolTimeoutMs: 30_000, shellTimeoutMs: 300_000 });
     const toolLimits = resolveRunDefaults(model, { tool_timeout_ms: 15_000 }).limits;
     expect(toolLimits.toolTimeoutMs).toBe(15_000);

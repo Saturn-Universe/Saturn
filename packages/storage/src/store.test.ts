@@ -148,25 +148,138 @@ describe('real worker SQLite commits', () => {
     }
   });
 
-  it('marks storage unavailable when the worker stops replying to an admitted request', async () => {
-    const root = await mkdtemp(path.resolve('.tmp/storage-worker-stall-'));
+  it.each([false, true])(
+    'probes and replaces an unresponsive worker under the original Host lease (packed=%s)',
+    async (packed) => {
+      const root = await mkdtemp(path.resolve('.tmp/storage-worker-stall-'));
+      const filename = path.join(root, 'runtime.sqlite');
+      if (packed) {
+        const seed = await openSqliteStore({ filename, instanceId: 'seed' });
+        await seed.close();
+        await compactSqliteHistory(filename);
+      }
+      const store = await openSqliteStore({
+        filename,
+        instanceId: 'owner',
+        stallTimeoutMs: 100,
+      });
+      const post = vi
+        .spyOn(Worker.prototype, 'postMessage')
+        .mockImplementationOnce(() => {})
+        .mockImplementationOnce(() => {});
+      try {
+        const epoch = store.epoch;
+        await expect(store.head()).resolves.toBe('0');
+        const methods = post.mock.calls.map(([message]) => message.method);
+        expect(methods).toEqual(['head', 'head', 'open', 'head', 'head']);
+        expect(post.mock.contexts[1]).not.toBe(post.mock.contexts[2]);
+        expect(store.failure).toBeUndefined();
+        expect(store.epoch).toBe(epoch);
+        await expect(store.commit(request(epoch, [workspace(root)]))).resolves.toMatchObject({
+          lastPosition: '1',
+        });
+      } finally {
+        post.mockRestore();
+        await store.close().catch(() => undefined);
+      }
+    },
+  );
+
+  it('recovers a lost commit reply without appending the same events twice', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/storage-worker-lost-commit-'));
     const store = await openSqliteStore({
       filename: path.join(root, 'runtime.sqlite'),
       instanceId: 'owner',
       stallTimeoutMs: 100,
     });
-    const post = vi.spyOn(Worker.prototype, 'postMessage').mockImplementationOnce(() => {});
+    const intent = request(store.epoch, [workspace(root)]);
+    const notifications: EventPosition[] = [];
+    const unsubscribe = store.subscribe((cursor) => notifications.push(cursor));
+    const post = vi.spyOn(Worker.prototype, 'postMessage');
+    const originalEmit = Worker.prototype.emit;
+    let dropped = false;
+    const emit = vi.spyOn(Worker.prototype, 'emit').mockImplementation(function (
+      this: Worker,
+      event,
+      ...args: unknown[]
+    ) {
+      const reply = args[0] as { value?: { commandId?: string; deduplicated?: boolean } } | undefined;
+      if (
+        event === 'message' &&
+        reply?.value?.commandId === intent.commandId &&
+        !reply.value.deduplicated &&
+        !dropped
+      ) {
+        dropped = true;
+        return true;
+      }
+      return originalEmit.call(this, event, ...args);
+    });
     try {
-      const failure = await store.head().catch((error: unknown) => error);
-      expect(failure).toMatchObject({
-        code: 'STORAGE_UNAVAILABLE',
-        message: 'storage worker stopped responding',
+      await expect(store.commit(intent)).resolves.toMatchObject({
+        commandId: intent.commandId,
+        deduplicated: true,
+        events: [{ id: intent.events[0]!.id }],
+        lastPosition: '1',
       });
-      expect(store.failure).toBe(failure);
-      await expect(store.head()).rejects.toBe(failure);
+      expect(dropped).toBe(true);
+      expect(post.mock.calls.map(([message]) => message.method)).toEqual(['commit', 'head', 'commit']);
+      expect(notifications).toEqual(['1']);
+      expect(await store.head()).toBe('1');
+      expect(await store.readGlobal('0' as EventPosition, '1' as EventPosition, 10)).toHaveLength(1);
     } finally {
       post.mockRestore();
-      await store.close().catch(() => undefined);
+      emit.mockRestore();
+      unsubscribe();
+      await store.close();
+    }
+  });
+
+  it('refuses to reopen a failed worker after another Host has acquired the database lease', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/storage-worker-expired-lease-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const onFailure = vi.fn();
+    const first = await openSqliteStore({ filename, instanceId: 'old', stallTimeoutMs: 100, onFailure });
+    const second = await openSqliteStore({ filename, instanceId: 'new' });
+    const post = vi
+      .spyOn(Worker.prototype, 'postMessage')
+      .mockImplementationOnce(() => {})
+      .mockImplementationOnce(() => {});
+    try {
+      await expect(first.head()).rejects.toMatchObject({
+        code: 'STORAGE_UNAVAILABLE',
+        cause: { code: 'STALE_HOST' },
+      });
+      expect(onFailure).toHaveBeenCalledExactlyOnceWith(first.failure);
+      await expect(second.commit(request(second.epoch, [workspace(root)]))).resolves.toMatchObject({
+        lastPosition: '1',
+      });
+    } finally {
+      post.mockRestore();
+      await first.close().catch(() => undefined);
+      await second.close();
+    }
+  });
+
+  it('retries a rolled-back SQLite busy write and continues queued reads', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/storage-sqlite-busy-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const store = await openSqliteStore({ filename, instanceId: 'owner' });
+    const lock = new Sqlite(filename);
+    lock.exec('BEGIN IMMEDIATE');
+    const post = vi.spyOn(Worker.prototype, 'postMessage');
+    const unlock = setTimeout(() => lock.exec('ROLLBACK'), 300);
+    try {
+      const committed = store.commit(request(store.epoch, [workspace(root)]));
+      await expect(store.head()).resolves.toBe('0');
+      await expect(committed).resolves.toMatchObject({ lastPosition: '1' });
+      expect(post.mock.calls.filter(([message]) => message.method === 'commit').length).toBeGreaterThan(1);
+      expect(store.failure).toBeUndefined();
+    } finally {
+      clearTimeout(unlock);
+      post.mockRestore();
+      lock.close();
+      await store.close();
     }
   });
 

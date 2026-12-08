@@ -315,6 +315,94 @@ export function pruneToolOutcome(
   };
 }
 
+const emergencyToolOutputThreshold = 8 * 1024;
+const emergencyToolOutputEdgeBytes = 2 * 1024;
+const emergencyToolResultFields = [
+  'path',
+  'spill_path',
+  'output_path',
+  'artifact',
+  'artifact_ref',
+  'process_id',
+  'status',
+  'exitCode',
+  'exit_code',
+  'termination_confirmed',
+] as const;
+
+function emergencyToolOutputPreview(text: string): { text: string; omittedBytes: number } {
+  if (text.length <= emergencyToolOutputThreshold / 3) return { text, omittedBytes: 0 };
+  const bytes = new TextEncoder().encode(text);
+  if (bytes.length <= emergencyToolOutputThreshold) return { text, omittedBytes: 0 };
+  // Preserve complete UTF-8 characters at both cut points.
+  let head = emergencyToolOutputEdgeBytes;
+  let tail = bytes.length - emergencyToolOutputEdgeBytes;
+  while ((bytes[head]! & 0xc0) === 0x80) head -= 1;
+  while ((bytes[tail]! & 0xc0) === 0x80) tail += 1;
+  const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+  const omittedBytes = tail - head;
+  return {
+    text: `${decoder.decode(bytes.subarray(0, head))}\n… [${omittedBytes} bytes omitted] …\n${decoder.decode(bytes.subarray(tail))}`,
+    omittedBytes,
+  };
+}
+
+/** Only for explicitly recorded emergency pruning. Ordinary history keeps its original encoding. */
+export function pruneEmergencyToolOutcome(
+  outcome: ToolOutcome,
+  toolCallId: ToolCallId,
+  replacingOrdinaryPrune = false,
+): { readonly outcome: ToolOutcome; readonly omittedBytes: number } {
+  const text =
+    outcome.status === 'success'
+      ? outcome.content.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join('\n')
+      : outcome.error.message;
+  const output = emergencyToolOutputPreview(text);
+  const structured =
+    outcome.data === undefined ? undefined : emergencyToolOutputPreview(JSON.stringify(outcome.data));
+  const omittedBytes = output.omittedBytes + (structured?.omittedBytes ?? 0);
+  if (!omittedBytes) return { outcome, omittedBytes: 0 };
+  let data = outcome.data;
+  if (structured?.omittedBytes) {
+    const original =
+      data && typeof data === 'object' && !Array.isArray(data)
+        ? (data as Readonly<Record<string, JsonValue>>)
+        : undefined;
+    data = {
+      ...Object.fromEntries(
+        emergencyToolResultFields.flatMap((key) => {
+          const value = original?.[key];
+          return value !== undefined && JSON.stringify(value).length <= 1024 ? [[key, value]] : [];
+        }),
+      ),
+      preview: structured.text,
+      tool_call_id: toolCallId,
+    };
+  }
+  const note = `Full tool result retained locally. Read with read_tool_result, tool_call_id=${toolCallId}, byte_offset=0.`;
+  const preview: ToolOutcome =
+    outcome.status === 'success'
+      ? {
+          ...outcome,
+          ...(data === undefined ? {} : { data }),
+          content: output.omittedBytes
+            ? [
+                { type: 'text', text: `${output.text}\n${note}` },
+                ...outcome.content.filter((part) => part.type !== 'text'),
+              ]
+            : [...outcome.content, { type: 'text', text: note }],
+        }
+      : {
+          ...outcome,
+          ...(data === undefined ? {} : { data }),
+          error: { ...outcome.error, message: `${output.text}\n${note}` },
+        };
+  const current = replacingOrdinaryPrune ? pruneToolOutcome(outcome).outcome : outcome;
+  return JSON.stringify(preview).length < JSON.stringify(current).length
+    ? { outcome: preview, omittedBytes }
+    : { outcome, omittedBytes: 0 };
+}
+
 export function selectPrunableToolCallIds(
   activeItems: readonly SurfaceItem[],
   options?: ToolResultPrunerOptions,
