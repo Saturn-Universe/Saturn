@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { AddressInfo } from 'node:net';
 import { text } from 'node:stream/consumers';
 import { describe, expect, it } from 'vitest';
-import { modelConfiguration } from '@saturn-universe/core';
+import { BACKGROUND_CONTEXT_PREFIX, modelConfiguration } from '@saturn-universe/core';
 import type {
   ModelRequest,
   ModelStreamEvent,
@@ -643,6 +643,47 @@ it('maps unsupported chat effort and preserves reasoning across successive tool 
       { role: 'assistant', reasoning_content: 'Next thought', tool_calls: [{ id: 'weather-1' }] },
       { role: 'tool', tool_call_id: 'weather-1' },
     ],
+  });
+});
+
+it('preserves the outgoing Chat Completions message prefix when background is appended', async () => {
+  await using server = await mockServer((_request, response) => {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(responses['openai-chat'].text));
+  });
+  const { gateway, makeRequest, options } = await fixture('openai-chat', server.baseURL);
+  const firstUpdate = BACKGROUND_CONTEXT_PREFIX + 'Initial plugin summary';
+  const nextUpdate = BACKGROUND_CONTEXT_PREFIX + 'Updated plugin summary';
+  const firstInput: ResponsesInputItem[] = [
+    user,
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: firstUpdate }] },
+  ];
+  const first = await gateway.generate(makeRequest(firstInput), options);
+  await gateway.generate(
+    makeRequest([
+      ...firstInput,
+      ...first.continuation.outputItems.map(({ value }) => value as ResponsesInputItem),
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'What about tomorrow?' }] },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: nextUpdate }] },
+    ]),
+    options,
+  );
+  const firstMessages = [
+    { role: 'system', content: 'Answer with local weather.' },
+    { role: 'user', content: 'Weather?' },
+    { role: 'user', content: firstUpdate },
+  ];
+  expect(server.requests[0]?.body).toMatchObject({ messages: firstMessages });
+  expect(server.requests[1]).toMatchObject({
+    path: '/v1/chat/completions',
+    body: {
+      messages: [
+        ...firstMessages,
+        { role: 'assistant', content: resultText },
+        { role: 'user', content: 'What about tomorrow?' },
+        { role: 'user', content: nextUpdate },
+      ],
+    },
   });
 });
 

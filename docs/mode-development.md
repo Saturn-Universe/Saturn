@@ -393,6 +393,14 @@ Valid `SaturnPluginScopeV1` shapes:
 
 ---
 
+### Context provider background placement
+
+Import `BackgroundSection` from `@saturn-universe/plugin-sdk` when constructing a provider's `background` sections. Omit `placement` or set it to `'prefix'` for stable reference material that belongs before the conversation. Set `placement: 'suffix'` for small summaries or incremental updates.
+
+With `appendContext` enabled, Saturn adds suffix sections after the current conversation input, including when the prefix is frozen for a continuation. Keep each section ID stable within the Run. Saturn skips delivery when the text matches the last version delivered for that ID in the current history epoch. Previously delivered versions stay in the conversation and are replayed with that history, so prefer small updates over repeated large snapshots.
+
+`appendContext` applies to regular model requests using stable compact tool sets (`11` or `mcp-compact-v2-*`), across model protocols. Other tool sets and side-context requests use the existing prefix and frozen-context behavior.
+
 ### Tool permissions and execution records
 
 `evaluateToolPermission(request, permission)` receives the validated tool `arguments` as a deep-frozen snapshot, along with the Host's `agentSessionId`, team `memberId` when assigned, and `role`. A single Agent has role `main` or `planner` according to its tool set and mode. Return `ask` or `deny` to tighten an existing permission.

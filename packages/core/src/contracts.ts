@@ -2000,6 +2000,7 @@ export interface BackgroundSection {
   readonly priority: number;
   readonly text: string;
   readonly required: boolean;
+  readonly placement?: 'prefix' | 'suffix';
 }
 export interface ContextContribution {
   readonly providerId: string;

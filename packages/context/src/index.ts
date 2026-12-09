@@ -14,6 +14,7 @@ import { extensionProviders } from './extensions.js';
 import { buildCoreSystemPrompt } from './prompts.js';
 import { formatModelToolOutcome, modelToolOutcome, modelToolOutcomeWithEvidence } from './tool-output.js';
 import type {
+  BackgroundSection,
   Hash,
   ContextProvider,
   ContextRequest,
@@ -400,6 +401,8 @@ export function createContextComposer(
       'team-reports',
       'planner-summary',
     ]);
+    const isSuffixSection = ({ id, placement }: BackgroundSection) =>
+      appendContext && (placement === 'suffix' || suffixSections.has(id));
     if (appendContext) {
       const environment = prompt.find(
         ({ id, source, authority }) =>
@@ -447,7 +450,7 @@ export function createContextComposer(
           },
         ];
       }
-      background = appendContext ? background.filter(({ id }) => suffixSections.has(id)) : [];
+      background = background.filter(isSuffixSection);
       providerVersions = { ...frozen.context.providerVersions };
       warnings.push('session: FROZEN_CONTEXT');
     }
@@ -486,7 +489,7 @@ export function createContextComposer(
       const orderedBackground = [...background].sort(
         (a, b) => b.priority - a.priority || a.id.localeCompare(b.id),
       );
-      const suffix = appendContext ? orderedBackground.filter(({ id }) => suffixSections.has(id)) : [];
+      const suffix = orderedBackground.filter(isSuffixSection);
       const result = await d.builder
         .build(
           {
@@ -682,6 +685,12 @@ async function collectContributions(providers: readonly ContextProvider[], input
         value.prompt.some((section) => section.authority === 'core' && p.id !== 'core')
       )
         throw new RuntimeError('PROVIDER_CONFLICT', 'invalid contribution identity/authority');
+      if (
+        value.background.some(
+          ({ placement }) => placement !== undefined && placement !== 'prefix' && placement !== 'suffix',
+        )
+      )
+        throw new RuntimeError('PROVIDER_CONFLICT', 'invalid background section placement');
       contributions.push(value);
       providerVersions[p.id] = p.version;
     } catch (error) {
