@@ -26,11 +26,14 @@ import {
 import type { ChoicePrompt, PaletteState, SlashCommandContext, SlashCommandHint } from './composer.js';
 import {
   createTerminalPainter,
+  linkifyTerminalUrls,
   padEndDisplay,
   segmentGraphemes,
   stringDisplayWidth,
   stripAnsi,
   terminalColorEnabled,
+  terminalHyperlink,
+  terminalHyperlinkTarget,
   truncateDisplay,
   truncateDisplayPath,
   truncateMiddle,
@@ -54,6 +57,7 @@ import { formatDuration, spinnerFrameMs } from './duration.js';
 import { copySelection, selectRows } from './terminal-selection.js';
 import type { SelectionRow } from './terminal-selection.js';
 import { formatTokenCompact } from './usage.js';
+import { openBoardUrl } from './board-url.js';
 import {
   createProviderWizardSession,
   renderProviderWizardOverlay,
@@ -71,12 +75,15 @@ interface SidebarNavigation {
   readonly memberIds: readonly string[];
   readonly selectedIndex: number;
 }
-export interface SidebarTarget {
+interface TargetPosition {
   readonly row: number;
   readonly colStart: number;
   readonly colEnd: number;
-  readonly memberId: string;
 }
+type BoardTarget = TargetPosition & { readonly boardUrl: string; readonly memberId?: never };
+export type SidebarTarget =
+  | (TargetPosition & { readonly memberId: string; readonly boardUrl?: never })
+  | BoardTarget;
 
 export type OrbitalEntryKind =
   | 'user'
@@ -200,9 +207,11 @@ function satelliteTree(satellites: readonly OrbitalSatellite[]) {
 
 export interface OrbitalViewModel extends SlashCommandContext {
   readonly workdir: string;
+  readonly hyperlinks?: boolean | undefined;
   readonly hostPhase: HostPhase;
   readonly hostError?: string | undefined;
   readonly spinnerFrame?: number | undefined;
+  readonly welcomeFrame?: number | undefined;
   readonly profileLabel: string;
   readonly contextWindow?: number | undefined;
   readonly usage?: AgentContextMetrics | undefined;
@@ -359,6 +368,7 @@ export interface OrbitalTui extends OrbitalTimeline {
   selectTimeline(key: string): void;
   timelineFor(key: string): OrbitalTimeline;
   resetTimelines(): void;
+  restartWelcomeAnimation(): void;
   clearEntries(): void;
   showHistoryPreview(entries: readonly OrbitalEntry[]): void;
   prependHistory(entries: readonly (OrbitalEntry & { readonly key: string })[]): void;
@@ -388,10 +398,20 @@ export interface OrbitalTui extends OrbitalTimeline {
 
 const SPINNER_FRAMES = ['◐', '◓', '◑', '◒'] as const;
 const THINKING_SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
+const welcomeFrameMs = 250;
+const welcomeFrameCount = 8;
 
 function fitCell(text: string, width: number): string {
   const used = stringDisplayWidth(text);
   return used <= width ? text + ' '.repeat(width - used) : padEndDisplay(truncateDisplay(text, width), width);
+}
+
+function paintTerminalRow(line: string): string {
+  const content = line.replace(/ +$/, '');
+  if (content.length === line.length) return line;
+  const lastCsi = content.lastIndexOf('\x1b[');
+  // Erase only unstyled padding. Spaces painted under a background or reverse video are significant.
+  return lastCsi < 0 || content.startsWith('\x1b[0m', lastCsi) ? content + '\x1b[K' : line;
 }
 
 function renderDockMetadata(model: OrbitalViewModel, cols: number, p: Painter): string[] {
@@ -589,8 +609,24 @@ function renderActivityLine(model: OrbitalViewModel, cols: number, p: Painter): 
   return fitCell(leftRaw, cols);
 }
 
-function renderDockStatus(model: OrbitalViewModel, cols: number, p: Painter, hideBoard = false): string[] {
+function renderBoardLine(url: string, cols: number, indent: string, hyperlinks: boolean, p: Painter) {
+  const target = hyperlinks ? terminalHyperlinkTarget(url) : undefined;
+  const prefix = indent + 'Board: ';
+  const budget = Math.max(0, cols - prefix.length);
+  let label = terminalText(url).replace(/\s+/g, ' ').trim();
+  if (target && stringDisplayWidth(label) > budget) label = new URL(target).host;
+  const text = p.cyan(prefix + truncateDisplay(label, budget));
+  return {
+    text: target ? terminalHyperlink(text, target, 'board') : text,
+    target,
+    width: stringDisplayWidth(text),
+  };
+}
+
+function renderDockStatus(model: OrbitalViewModel, cols: number, p: Painter, hideBoard = false) {
   const lines: string[] = [];
+  let connectionRow: number | undefined;
+  let board: BoardTarget | undefined;
   if (model.activeRun && model.reconciliationPending)
     lines.push(fitCell(p.yellow('/reconcile · 工具操作结果待核对'), cols));
   if (!model.activeRun && !model.thinking && (model.queuedCount ?? 0) > 0) {
@@ -599,7 +635,9 @@ function renderDockStatus(model: OrbitalViewModel, cols: number, p: Painter, hid
   if (model.teamMember)
     lines.push(fitCell(p.cyan('成员 ' + terminalText(model.teamMember) + ' · Esc 返回 main'), cols));
   if (model.boardUrl && !hideBoard) {
-    lines.push(fitCell(p.cyan(`Board: ${terminalText(model.boardUrl)}`), cols));
+    const { text, target, width } = renderBoardLine(model.boardUrl, cols, '', Boolean(model.hyperlinks), p);
+    if (target) board = { row: lines.length + 1, colStart: 1, colEnd: width, boardUrl: target };
+    lines.push(fitCell(text, cols));
   }
   if (!hideBoard) {
     const narrowParts: string[] = [];
@@ -630,6 +668,7 @@ function renderDockStatus(model: OrbitalViewModel, cols: number, p: Painter, hid
     for (const part of action.split(' · ')) lines.push(fitCell(p.yellow(part), cols));
   }
   if (model.hostPhase === 'connecting') {
+    connectionRow = lines.length;
     const spinner = SPINNER_FRAMES[(model.spinnerFrame ?? 0) % SPINNER_FRAMES.length]!;
     lines.push(fitCell(p.cyan(`${spinner} Linking Orbit`), cols));
   } else if (model.hostPhase === 'error') {
@@ -638,7 +677,7 @@ function renderDockStatus(model: OrbitalViewModel, cols: number, p: Painter, hid
   if (model.statusHint) {
     lines.push(fitCell(p.yellow(terminalText(model.statusHint)), cols));
   }
-  return lines;
+  return { lines, connectionRow, board };
 }
 
 function todoStatusPriority(status: TodoStatus): number {
@@ -756,12 +795,21 @@ function renderSidebarLines(
   height: number,
   p: Painter,
   colStart: number,
-): { readonly lines: string[]; readonly targets: SidebarTarget[]; readonly navigation?: SidebarNavigation } {
+): {
+  readonly lines: string[];
+  readonly targets: SidebarTarget[];
+  readonly navigation?: SidebarNavigation;
+  readonly animated: boolean;
+} {
   const lines: string[] = [];
+  let animated = false;
   const targets: SidebarTarget[] = [];
   const inner = Math.max(8, width - 2);
   const colEnd = colStart + width - 1;
   const viewedMember = model.teamMember ?? 'main';
+  const board = model.boardUrl
+    ? renderBoardLine(model.boardUrl, width, '  ', Boolean(model.hyperlinks), p)
+    : undefined;
 
   lines.push(` ${p.brightCyan('ORBITAL TELEMETRY')}`);
   lines.push(` ${p.dim('─'.repeat(inner))}`);
@@ -787,8 +835,8 @@ function renderSidebarLines(
         : p.red(`${sb.backend} (${sb.state})`);
     lines.push(`  ${p.dim('Sandbox')} ${stateLabel}`);
   }
-  if (model.boardUrl && !model.collaboration) {
-    lines.push(`  ${p.dim('Board:')} ${p.cyan(terminalText(model.boardUrl))}`);
+  if (board && !model.collaboration) {
+    lines.push(board.text);
   }
   if (model.latestRunStatus && !model.activeRun) {
     const labels: Record<string, string> = {
@@ -825,7 +873,7 @@ function renderSidebarLines(
       for (const member of members.slice(0, 3)) rows.push(`  ${terminalText(member.name)} · ${member.role}`);
       if (members.length > 3) rows.push(`  ${p.dim('+' + (members.length - 3) + ' 人')}`);
     }
-    if (model.boardUrl) rows.splice(2, 0, `  ${p.dim('Board:')} ${p.cyan(terminalText(model.boardUrl))}`);
+    if (board) rows.splice(2, 0, board.text);
     lines.push(...rows.slice(0, Math.max(0, height - lines.length - 2)));
     if (lines.length < height - 2) lines.push('');
   }
@@ -880,7 +928,8 @@ function renderSidebarLines(
       const isFocusedItem = sidebarFocused && index === selectedIndex;
       const isActiveView = sat.id === viewedMember;
       const isRoot = sat.role === 'main';
-      const { glyph, label } = states[index]!;
+      const { glyph, label, running } = states[index]!;
+      animated ||= !isRoot && (Boolean(running) || label === 'approval');
       const baseStatus = isRoot
         ? rootStatus
         : truncateDisplay(terminalText(label).replace(/\s+/g, ' '), inner - 8);
@@ -923,6 +972,11 @@ function renderSidebarLines(
     }
   }
 
+  if (board?.target) {
+    const index = lines.indexOf(board.text);
+    if (index >= 0 && index < height)
+      targets.push({ row: index + 1, colStart, colEnd: colStart + board.width - 1, boardUrl: board.target });
+  }
   const out: string[] = [];
   for (let i = 0; i < height; i++) {
     out.push(fitCell(lines[i] ?? '', width));
@@ -930,7 +984,10 @@ function renderSidebarLines(
   return {
     lines: out,
     targets,
-    ...(targets.length ? { navigation: { memberIds: sats.map(({ id }) => id), selectedIndex } } : {}),
+    animated,
+    ...(targets.some((target) => target.memberId !== undefined)
+      ? { navigation: { memberIds: sats.map(({ id }) => id), selectedIndex } }
+      : {}),
   };
 }
 
@@ -1180,8 +1237,25 @@ function renderApprovalOverlay(
 
 const markdownLayouts = new WeakMap<
   OrbitalEntry,
-  { width: number; colored: boolean; lines: string[]; soft: ReadonlySet<number> }
+  {
+    width: number;
+    colored: boolean;
+    namespace?: string | undefined;
+    lines: string[];
+    soft: ReadonlySet<number>;
+  }
 >();
+const entryLinkIds = new WeakMap<OrbitalEntry, string>();
+let nextEntryLinkId = 0;
+
+function entryLinkId(entry: OrbitalEntry): string {
+  let id = entryLinkIds.get(entry);
+  if (id === undefined) {
+    id = `entry-${++nextEntryLinkId}`;
+    entryLinkIds.set(entry, id);
+  }
+  return id;
+}
 
 type ToolSummaryStyle = 'cyan' | 'light' | 'dim';
 
@@ -1323,6 +1397,7 @@ function formatEntryLines(
   soft: Set<number>,
   showDetails = false,
   spinnerFrame = 0,
+  namespace?: string,
 ): string[] {
   if (entry.kind === 'thinking') {
     const layout = thinkingLayout(entry, Math.max(4, leftWidth - 2), showDetails);
@@ -1343,7 +1418,8 @@ function formatEntryLines(
 
   switch (entry.kind) {
     case 'user': {
-      const wrapped = wrapTextByWidth(plain, Math.max(4, leftWidth - 2), soft);
+      const text = namespace ? linkifyTerminalUrls(plain, namespace) : plain;
+      const wrapped = wrapTextByWidth(text, Math.max(4, leftWidth - 2), soft);
       for (const line of wrapped) {
         out.push(`${p.gold('┃ ')}${p.whiteBold(line)}`);
       }
@@ -1351,19 +1427,19 @@ function formatEntryLines(
     }
     case 'assistant': {
       const cached = markdownLayouts.get(entry);
-      if (cached?.width === leftWidth && cached.colored === p.colored) {
+      if (cached?.width === leftWidth && cached.colored === p.colored && cached.namespace === namespace) {
         for (const index of cached.soft) soft.add(index);
         return cached.lines;
       }
       const markdownWraps = new Set<number>();
       const lines = [
         p.green('◎ Saturn'),
-        ...renderMarkdown(plain, Math.max(4, leftWidth - 2), p.colored, markdownWraps).map(
+        ...renderMarkdown(plain, Math.max(4, leftWidth - 2), p.colored, markdownWraps, namespace).map(
           (line) => `  ${line}`,
         ),
       ];
       for (const index of markdownWraps) soft.add(index + 1);
-      markdownLayouts.set(entry, { width: leftWidth, colored: p.colored, lines, soft });
+      markdownLayouts.set(entry, { width: leftWidth, colored: p.colored, namespace, lines, soft });
       return lines;
     }
     case 'planner': {
@@ -1381,7 +1457,7 @@ function formatEntryLines(
     }
     case 'team': {
       const cached = markdownLayouts.get(entry);
-      if (cached?.width === leftWidth && cached.colored === p.colored) {
+      if (cached?.width === leftWidth && cached.colored === p.colored && cached.namespace === namespace) {
         for (const index of cached.soft) soft.add(index);
         return cached.lines;
       }
@@ -1405,13 +1481,13 @@ function formatEntryLines(
       const markdownWraps = new Set<number>();
       const heading = header ? p.cyan(`◎ Team · ${header}`) : p.cyan('◎ Team');
       const renderedBody = body.trim()
-        ? renderMarkdown(body, Math.max(4, leftWidth - 2), p.colored, markdownWraps).map(
+        ? renderMarkdown(body, Math.max(4, leftWidth - 2), p.colored, markdownWraps, namespace).map(
             (line) => `  ${line}`,
           )
         : [];
       const lines = [heading, ...renderedBody];
       for (const index of markdownWraps) soft.add(index + 1);
-      markdownLayouts.set(entry, { width: leftWidth, colored: p.colored, lines, soft });
+      markdownLayouts.set(entry, { width: leftWidth, colored: p.colored, namespace, lines, soft });
       return lines;
     }
     case 'ledger':
@@ -1469,7 +1545,8 @@ function formatEntryLines(
       return out;
     }
     case 'system': {
-      const wrapped = wrapTextByWidth(plain, Math.max(4, leftWidth - 2), soft);
+      const text = namespace ? linkifyTerminalUrls(plain, namespace) : plain;
+      const wrapped = wrapTextByWidth(text, Math.max(4, leftWidth - 2), soft);
       for (const line of wrapped) {
         const tagMatch = line.match(/^(\[[A-Za-z]+\])(.*)$/);
         if (tagMatch) {
@@ -1488,7 +1565,7 @@ function renderLandingPane(model: OrbitalViewModel, leftWidth: number, height: n
   const logo =
     leftWidth < 70
       ? renderCompactSaturnLogo(p.colored)
-      : renderSaturnLogo(model.spinnerFrame ?? 0, p.colored);
+      : renderSaturnLogo(model.welcomeFrame ?? model.spinnerFrame ?? 0, p.colored);
   const logoWidth = Math.max(0, ...logo.map(stringDisplayWidth));
   const logoLeftPad = Math.max(0, Math.floor((leftWidth - Math.min(leftWidth, logoWidth)) / 2));
   const centeredBlock: string[] = logo.map((line) => {
@@ -1526,6 +1603,7 @@ class FeedLayout {
   frame = -1;
   width = 0;
   colored = false;
+  hyperlinks = false;
   details = false;
 
   invalidate(index: number) {
@@ -1543,10 +1621,16 @@ function renderFeedPane(
 ) {
   const feedLines = layout.lines;
   const frame = Math.max(0, Math.floor(model.spinnerFrame ?? 0));
-  if (layout.width !== leftWidth || layout.colored !== p.colored || layout.details !== !!model.showDetails) {
+  if (
+    layout.width !== leftWidth ||
+    layout.colored !== p.colored ||
+    layout.hyperlinks !== Boolean(model.hyperlinks) ||
+    layout.details !== !!model.showDetails
+  ) {
     layout.invalidate(0);
     layout.width = leftWidth;
     layout.colored = p.colored;
+    layout.hyperlinks = Boolean(model.hyperlinks);
     layout.details = !!model.showDetails;
   }
   if (layout.frame !== frame) layout.invalidate(layout.firstAnimated);
@@ -1590,6 +1674,7 @@ function renderFeedPane(
       soft,
       model.showDetails,
       frame,
+      model.hyperlinks ? entryLinkId(entry) : undefined,
     ).entries()) {
       const indent =
         entry.kind === 'user' || (['assistant', 'team', 'thinking'].includes(entry.kind) && line > 0) ? 2 : 0;
@@ -1819,6 +1904,10 @@ function renderFeedPane(
   }
   return {
     lines: out,
+    animated: visible.some(({ entry, line }) => {
+      const item = model.entries[entry];
+      return line === 0 && item?.kind === 'thinking' && item.streaming;
+    }),
     selectionRows: allSelectionRows.slice(startIndex, endIndex),
     allSelectionRows,
     feedStartIndex: startIndex,
@@ -1847,6 +1936,9 @@ function renderInputDock(
   composerScrollOffset: number;
   composerMaxScroll: number;
   composerRows: SelectionRow[];
+  board: BoardTarget | undefined;
+  animatedActivity: boolean;
+  animatedConnection: boolean;
 } {
   const modeBadge = model.activeMode
     ? `${model.activeMode.displayName} (${model.activeMode.ref})`
@@ -1862,10 +1954,9 @@ function renderInputDock(
   const botBorder = borderColor(`╰${'─'.repeat(Math.max(0, cols - 2))}╯`);
 
   const innerWidth = Math.max(4, cols - 8);
-  const headerLines =
-    maxDockLines >= 4 && (model.detaching || ((model.activeRun || model.thinking) && !model.approvalPrompt))
-      ? [renderActivityLine(model, cols, p)]
-      : [];
+  const showActivity =
+    maxDockLines >= 4 && (model.detaching || ((model.activeRun || model.thinking) && !model.approvalPrompt));
+  const headerLines = showActivity ? [renderActivityLine(model, cols, p)] : [];
   if ((model.activeRun || model.thinking) && model.queuedPrompt) {
     const { text, count } = model.queuedPrompt;
     const prefix = `↳ Queued (${count}): "`;
@@ -1885,7 +1976,8 @@ function renderInputDock(
   }
   const topBorderIndex = headerLines.length;
   const metadata = renderDockMetadata(model, cols, p);
-  const status = renderDockStatus(model, cols, p, hideBoard).slice(
+  const dockStatus = renderDockStatus(model, cols, p, hideBoard);
+  const status = dockStatus.lines.slice(
     0,
     Math.max(0, maxDockLines - 3 - headerLines.length - metadata.length),
   );
@@ -1961,6 +2053,10 @@ function renderInputDock(
 
   lines.push(botBorder);
 
+  const board =
+    dockStatus.board && dockStatus.board.row <= status.length
+      ? { ...dockStatus.board, row: lines.length + metadata.length + dockStatus.board.row }
+      : undefined;
   lines.push(...metadata, ...status);
   if (model.updateNotice && lines.length < maxDockLines)
     lines.push(p.dim(fitCell('↑ v' + model.updateNotice + ' · /update', cols)));
@@ -1977,6 +2073,11 @@ function renderInputDock(
     composerScrollOffset,
     composerMaxScroll,
     composerRows,
+    board,
+    animatedActivity: Boolean(
+      showActivity && !model.detaching && !(model.activeRun && model.completionGuardReason),
+    ),
+    animatedConnection: dockStatus.connectionRow !== undefined && dockStatus.connectionRow < status.length,
   };
 }
 
@@ -1989,13 +2090,20 @@ export function renderOrbitalFrame(
   return renderFrame(model, cols, rows, new FeedLayout(), anchor);
 }
 
+interface FrameAnimation {
+  readonly welcome: boolean;
+  readonly connection: boolean;
+  readonly activity: boolean;
+  readonly overlay: boolean;
+}
+
 function renderFrame(
   model: OrbitalViewModel,
   cols: number,
   rows: number,
   feedLayout: FeedLayout,
   anchor?: FeedAnchor,
-): OrbitalFrame {
+): OrbitalFrame & { readonly animation: FrameAnimation } {
   const safeCols = Math.max(20, Math.floor(cols));
   const safeRows = Math.max(10, Math.floor(rows));
   const p = createTerminalPainter(terminalColorEnabled(model.color));
@@ -2061,6 +2169,7 @@ function renderFrame(
     : undefined;
   const rightRows = sidebar?.lines ?? [];
   const sidebarTargets = sidebar?.targets ?? [];
+  if (dock.board) sidebarTargets.push({ ...dock.board, row: bodyHeight + dock.board.row });
   const bodyRows: string[] = [];
   for (let i = 0; i < bodyHeight; i++) {
     const leftCell = leftRows[i]!;
@@ -2078,6 +2187,12 @@ function renderFrame(
 
   return {
     lines: allLines.slice(0, safeRows),
+    animation: {
+      welcome: !feedModel.entries.length && leftWidth >= 70 && baseHeight > 0,
+      connection: dock.animatedConnection,
+      activity: dock.animatedActivity || feed.animated || Boolean(sidebar?.animated),
+      overlay: clippedOverlays.length > 0,
+    },
     cursorRow,
     cursorCol,
     cursorVisible: !modal && !sideQuestion && dock.cursorVisible,
@@ -2118,8 +2233,12 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   const stdin = process.stdin;
   const stdout = process.stdout;
   const hints = options.hints;
+  const reducedMotion = process.env.SATURN_REDUCED_MOTION === '1';
 
-  let telemetry: OrbitalTuiOptions['initialModel'] = { ...options.initialModel };
+  let telemetry: OrbitalTuiOptions['initialModel'] = {
+    ...options.initialModel,
+    hyperlinks: options.initialModel.hyperlinks ?? Boolean(stdout.isTTY && process.env.TERM !== 'dumb'),
+  };
   interface TimelineFeed {
     readonly entries: (OrbitalEntry & { readonly key?: string })[];
     historyPreview: readonly OrbitalEntry[];
@@ -2137,9 +2256,19 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     return timeline;
   }
   let feed = timelineFeed('main');
+  let welcome: { readonly feed: TimelineFeed; readonly startedAt: number } | undefined;
   const feedLayout = new FeedLayout();
   let viewport: OrbitalFrame['viewport'] | undefined;
   let lastFrame: OrbitalFrame | undefined;
+  let painted:
+    | {
+        readonly cols: number;
+        readonly rows: number;
+        readonly lines: readonly string[];
+        readonly highlights: readonly (string | undefined)[];
+        readonly cursor: string;
+      }
+    | undefined;
   type ActiveSelection = {
     target: 'feed' | 'composer';
     start: { x: number; absRow: number };
@@ -2177,13 +2306,17 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
 
   let entered = false;
   let left = false;
+  let terminalRestored = false;
   let wasRaw = false;
   let restoreKeyboard = '';
   const terminalSignals: readonly NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
   let spinTimer: ReturnType<typeof setInterval> | undefined;
+  let frameInterval: number | undefined;
   let ctrlCTimer: ReturnType<typeof setTimeout> | undefined;
   let ctrlCArmed = false;
   let pendingRender: ReturnType<typeof setImmediate> | undefined;
+  let waitingForDrain = false;
+  let renderAfterDrain = false;
   let detachHandler: (() => void) | undefined;
   let interruptHandler: (() => void) | undefined;
   let immediateHandler: ((value: string) => boolean | void) | undefined;
@@ -2213,6 +2346,10 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     return {
       ...telemetry,
       spinnerFrame,
+      welcomeFrame:
+        welcome?.feed === feed
+          ? Math.min(welcomeFrameCount, Math.floor((Date.now() - welcome.startedAt) / welcomeFrameMs))
+          : 0,
       entries: showPreview ? [...feed.historyPreview, ...feed.entries] : feed.entries,
       ...(showPreview && !telemetry.statusHint ? { statusHint: '正在加载最新历史…' } : {}),
       scrollOffset: feed.scrollOffset,
@@ -2245,8 +2382,15 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   };
 
   const renderNow = () => {
-    if (!entered || left) return;
-    syncSpinner();
+    if (!entered || left || terminalRestored) return;
+    if (pendingRender) {
+      clearImmediate(pendingRender);
+      pendingRender = undefined;
+    }
+    if (waitingForDrain) {
+      renderAfterDrain = true;
+      return;
+    }
     const cols = Math.max(20, stdout.columns ?? 100);
     const rows = Math.max(10, stdout.rows ?? 30);
     const frame = renderFrame(
@@ -2256,7 +2400,6 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       feedLayout,
       feed.scrollOffset > 0 ? feed.scrollAnchor : undefined,
     );
-    lastFrame = frame;
     if (focusArea === 'sidebar') {
       const navigation = frame.sidebarNavigation;
       if (navigation) focusedSatelliteId = navigation.memberIds[navigation.selectedIndex];
@@ -2269,8 +2412,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       feed.scrollAnchor = feed.scrollOffset > 0 ? viewport.anchor : undefined;
       if (!feed.scrollOffset) feed.newFeedOutput = false;
     }
-    const body = frame.lines.map((line, i) => `\x1b[${i + 1};1H${line}`).join('');
-    let overlay = '';
+    const highlights: (string | undefined)[] = [];
     if (
       selection &&
       !(selection.start.x === selection.end.x && selection.start.absRow === selection.end.absRow)
@@ -2282,13 +2424,11 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
           { x: selection.start.x, y: Math.max(1, Math.min(selection.start.absRow, maxRow)) },
           { x: selection.end.x, y: Math.max(1, Math.min(selection.end.absRow, maxRow)) },
         );
-        overlay = highlight.parts
-          .map(({ from, to, text }, index) => {
-            const screenIdx = highlight.firstRow + index - frame.feedStartIndex;
-            if (screenIdx < 0 || screenIdx >= frame.viewport.rows || from < 0 || to <= from) return '';
-            return `\x1b[${screenIdx + 1};${from + 1}H\x1b[7m${text}\x1b[0m`;
-          })
-          .join('');
+        highlight.parts.forEach(({ from, to, text }, index) => {
+          const screenIdx = highlight.firstRow + index - frame.feedStartIndex;
+          if (screenIdx < 0 || screenIdx >= frame.viewport.rows || from < 0 || to <= from) return;
+          highlights[screenIdx] = `\x1b[${screenIdx + 1};${from + 1}H\x1b[7m${text}\x1b[0m`;
+        });
       } else if (selection.target === 'composer' && frame.composerRegion.rows.length > 0) {
         const cr = frame.composerRegion;
         const maxRow = cr.rows.length;
@@ -2298,23 +2438,55 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
           { x: selection.end.x, y: Math.max(1, Math.min(selection.end.absRow, maxRow)) },
         );
         const visCount = cr.bottomRow - cr.topRow + 1;
-        overlay = highlight.parts
-          .map(({ from, to, text }, index) => {
-            const relIdx = highlight.firstRow + index - cr.scrollOffset;
-            if (relIdx < 0 || relIdx >= visCount || from < 0 || to <= from) return '';
-            return `\x1b[${cr.topRow + relIdx};${from + 1}H\x1b[7m${text}\x1b[0m`;
-          })
-          .join('');
+        highlight.parts.forEach(({ from, to, text }, index) => {
+          const relIdx = highlight.firstRow + index - cr.scrollOffset;
+          if (relIdx < 0 || relIdx >= visCount || from < 0 || to <= from) return;
+          const row = cr.topRow + relIdx;
+          highlights[row - 1] = `\x1b[${row};${from + 1}H\x1b[7m${text}\x1b[0m`;
+        });
       }
     }
     const showCursorSeq =
       focusArea === 'sidebar' || frame.cursorVisible === false
         ? '\x1b[?25l'
         : `\x1b[${frame.cursorRow + 1};${frame.cursorCol + 1}H\x1b[?25h`;
-    stdout.write(`\x1b[?25l\x1b[?7l${body}${overlay}\x1b[?7h${showCursorSeq}`);
+    syncSpinner(frame.animation);
+    const previous = painted?.cols === cols && painted.rows === rows ? painted : undefined;
+    const body = frame.lines
+      .map((line, index) => {
+        const highlight = highlights[index];
+        // Repaint the base whenever a highlight changes, including when a previously selected row is cleared.
+        if (line === previous?.lines[index] && highlight === previous.highlights[index]) return '';
+        return `\x1b[${index + 1};1H${paintTerminalRow(line)}${highlight ?? ''}`;
+      })
+      .join('');
+    if (body) writeFrameOutput(`\x1b[?25l\x1b[?7l${body}\x1b[?7h${showCursorSeq}`);
+    else if (showCursorSeq !== previous?.cursor) writeFrameOutput(showCursorSeq);
+    painted = { cols, rows, lines: frame.lines, highlights, cursor: showCursorSeq };
+    lastFrame = frame;
   };
 
+  function onOutputDrain() {
+    waitingForDrain = false;
+    if (!renderAfterDrain) return;
+    renderAfterDrain = false;
+    renderNow();
+  }
+
+  function writeFrameOutput(text: string) {
+    if (stdout.write(text) !== false || waitingForDrain) return;
+    waitingForDrain = true;
+    renderAfterDrain ||= spinTimer !== undefined;
+    stopSpinner();
+    stdout.once('drain', onOutputDrain);
+  }
+
   function queueRender() {
+    if (!entered || left || terminalRestored) return;
+    if (waitingForDrain) {
+      renderAfterDrain = true;
+      return;
+    }
     if (pendingRender) return;
     pendingRender = setImmediate(() => {
       pendingRender = undefined;
@@ -2325,12 +2497,15 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   function setEntryIn(timeline: TimelineFeed, entry: OrbitalEntry, key?: string, beforeKey?: string) {
     const text = entry.text.replace(/\n+$/, '');
     if (!text && !entry.detail && !entry.activity) return;
+    if (timeline === welcome?.feed) welcome = undefined;
     const { entries } = timeline;
     const next = { ...entry, text, ...(key ? { key } : {}) };
     const index = key ? entries.findIndex((item) => item.key === key) : -1;
     if (timeline.scrollOffset > 0 && text && text !== entries[index]?.text && !beforeKey)
       timeline.newFeedOutput = true;
     if (index >= 0) {
+      const linkId = entryLinkIds.get(entries[index]!);
+      if (linkId !== undefined) entryLinkIds.set(next, linkId);
       if (timeline === feed) feedLayout.invalidate(timeline.historyPreview.length ? 0 : index);
       entries[index] = next;
     } else {
@@ -2393,7 +2568,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     if (copying || !text.trim()) return;
     copying = true;
     void copySelection(text, (sequence) => {
-      if (!left) stdout.write(sequence);
+      if (!left && !terminalRestored) writeFrameOutput(sequence);
     })
       .then(
         (result) => {
@@ -2583,8 +2758,15 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         );
         if (hit) {
           selection = undefined;
-          focusedSatelliteId = hit.memberId;
-          selectSatelliteHandler?.(hit.memberId);
+          const url = hit.boardUrl;
+          if (url !== undefined) {
+            void openBoardUrl(url).then((opened) => {
+              if (!opened && !left && !terminalRestored) triggerCopySelection(url);
+            });
+          } else {
+            focusedSatelliteId = hit.memberId;
+            selectSatelliteHandler?.(hit.memberId);
+          }
           queueRender();
           return;
         }
@@ -2699,40 +2881,76 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   );
 
   function restoreTerminal() {
-    if (restoreKeyboard) stdout.write(restoreKeyboard);
+    if (terminalRestored) return;
+    terminalRestored = true;
+    stopSpinner();
+    if (pendingRender) {
+      clearImmediate(pendingRender);
+      pendingRender = undefined;
+    }
+    stdout.off('drain', onOutputDrain);
+    waitingForDrain = false;
+    renderAfterDrain = false;
+    const keyboard = restoreKeyboard;
     restoreKeyboard = '';
-    stdout.write('\x1b[?7h\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?25h\x1b[0m\x1b[?1049l');
-    if (stdin.isTTY) stdin.setRawMode(wasRaw);
+    try {
+      if (stdin.isTTY) stdin.setRawMode(wasRaw);
+    } finally {
+      // Control sequences must be submitted in order even when drawing is paused.
+      stdout.write(
+        `${keyboard}\x1b[?7h\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?25h\x1b]8;;\x1b\\\x1b[0m\x1b[?1049l`,
+      );
+    }
   }
 
   function restoreOnSignal(signal: NodeJS.Signals) {
     process.off('exit', restoreTerminal);
-    restoreTerminal();
-    // The one-time listener is gone. Preserve the signal's normal exit status.
-    process.kill(process.pid, signal);
+    try {
+      restoreTerminal();
+    } finally {
+      // The one-time listener is gone. Preserve the signal's normal exit status.
+      process.kill(process.pid, signal);
+    }
   }
 
-  const syncSpinner = () => {
-    const shouldAnimate =
-      entered &&
-      !left &&
-      (feed.entries.length === 0 ||
-        telemetry.hostPhase === 'connecting' ||
-        telemetry.activeRun ||
-        Boolean(telemetry.thinking) ||
-        Boolean(providerWizard?.isAnimating()) ||
-        Boolean(sideQuestion && sideQuestion.result === undefined));
-    if (shouldAnimate && !spinTimer) {
-      spinTimer = setInterval(() => {
-        spinnerFrame = (spinnerFrame + 1) % 1000000;
-        renderNow();
-      }, spinnerFrameMs);
-      spinTimer.unref();
-    } else if (!shouldAnimate && spinTimer) {
-      clearInterval(spinTimer);
-      spinTimer = undefined;
-    }
-  };
+  function stopSpinner() {
+    if (spinTimer) clearInterval(spinTimer);
+    spinTimer = undefined;
+    frameInterval = undefined;
+  }
+
+  function syncSpinner(animation: FrameAnimation) {
+    const welcomeMoving =
+      animation.welcome &&
+      welcome?.feed === feed &&
+      Date.now() < welcome.startedAt + welcomeFrameMs * welcomeFrameCount;
+    const overlayMoving =
+      animation.overlay &&
+      (providerWizard?.isAnimating() || (sideQuestion && sideQuestion.result === undefined));
+    const elapsedTimeVisible =
+      animation.activity &&
+      (telemetry.runStartedAt !== undefined ||
+        telemetry.thinking !== undefined ||
+        Object.values(telemetry.liveAgents ?? {}).some((agent) => agent.requestStartedAt !== undefined));
+    const interval = reducedMotion
+      ? elapsedTimeVisible
+        ? 1_000
+        : undefined
+      : animation.activity || overlayMoving
+        ? spinnerFrameMs
+        : welcomeMoving || animation.connection
+          ? welcomeFrameMs
+          : undefined;
+    if (interval === frameInterval) return;
+    stopSpinner();
+    if (interval === undefined) return;
+    frameInterval = interval;
+    spinTimer = setInterval(() => {
+      if (!reducedMotion) spinnerFrame = (spinnerFrame + 1) % 1000000;
+      renderNow();
+    }, interval);
+    spinTimer.unref();
+  }
 
   const emitSubmission = (value: string | null) => {
     if (feed.scrollOffset > 0 && (isPrompt(value) || /^\s*\/steer(?:\s|$)/i.test(value ?? ''))) {
@@ -2776,7 +2994,6 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     sideRequest?.abort();
     sideRequest = undefined;
     sideQuestion = undefined;
-    syncSpinner();
     renderNow();
   }
 
@@ -2797,7 +3014,6 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       ...(loadingLabel ? { loadingLabel } : {}),
       scroll: 0,
     };
-    syncSpinner();
     renderNow();
     void load(request.signal).then(
       (answer) => finish(answer),
@@ -2806,7 +3022,6 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     function finish(result: string) {
       if (sideRequest !== request || !sideQuestion) return;
       sideQuestion = { ...sideQuestion, result };
-      syncSpinner();
       renderNow();
     }
   }
@@ -2914,6 +3129,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   };
 
   const onResize = () => {
+    painted = undefined;
     clearDragScroll();
     selection = undefined;
     syncComposerScrollToCursor();
@@ -3038,7 +3254,6 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         const resolve = approvalWaiter;
         approvalWaiter = undefined;
         approvalPrompt = undefined;
-        syncSpinner();
         renderNow();
         resolve(null);
         return;
@@ -3048,7 +3263,6 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         const resolve = approvalWaiter;
         approvalWaiter = undefined;
         approvalPrompt = undefined;
-        syncSpinner();
         renderNow();
         resolve(ch);
         return;
@@ -3427,8 +3641,11 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       if (entered && !left) return;
       entered = true;
       left = false;
+      terminalRestored = false;
+      painted = undefined;
+      welcome = reducedMotion ? undefined : { feed, startedAt: Date.now() };
       wasRaw = Boolean(stdin.isRaw);
-      stdout.write('\x1b[?1049h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[?25h');
+      let keyboard = '';
       process.once('exit', restoreTerminal);
       if (stdin.isTTY) {
         stdin.setRawMode(true);
@@ -3437,7 +3654,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
             Boolean(process.env.KITTY_WINDOW_ID) ||
             /kitty|foot|ghostty|wezterm/i.test(`${process.env.TERM ?? ''} ${process.env.TERM_PROGRAM ?? ''}`);
           restoreKeyboard = kitty ? '\x1b[<u' : '\x1b[>4;0m\x1b[>4m';
-          stdout.write(kitty ? '\x1b[>1u' : '\x1b[>4;2m');
+          keyboard = kitty ? '\x1b[>1u' : '\x1b[>4;2m';
         }
         if (process.platform !== 'win32') {
           for (const signal of terminalSignals) {
@@ -3449,7 +3666,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       stdin.on('data', terminalInput.write);
       stdin.resume();
       stdout.on('resize', onResize);
-      syncSpinner();
+      writeFrameOutput(`\x1b[?1049h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[?25h${keyboard}`);
       renderNow();
     },
 
@@ -3459,14 +3676,6 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       closeSideQuestion();
       disarmCtrlC();
       clearDragScroll();
-      if (spinTimer) {
-        clearInterval(spinTimer);
-        spinTimer = undefined;
-      }
-      if (pendingRender) {
-        clearImmediate(pendingRender);
-        pendingRender = undefined;
-      }
       stdin.off('data', terminalInput.write);
       keyboardInput.off('keypress', onKeypress);
       terminalInput.reset();
@@ -3524,6 +3733,10 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       timelines.clear();
       showTimeline(timelineFeed('main'));
     },
+    restartWelcomeAnimation() {
+      welcome = reducedMotion ? undefined : { feed, startedAt: Date.now() };
+      queueRender();
+    },
     showHistoryPreview(preview) {
       feedLayout.invalidate(0);
       feed.historyPreview = preview;
@@ -3569,7 +3782,6 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         if (feed.scrollOffset > 0 && patch.operatorRequests?.length) feed.newFeedOutput = true;
       }
       telemetry = { ...telemetry, ...patch };
-      syncSpinner();
       queueRender();
     },
 
@@ -3596,13 +3808,11 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       clearDragScroll();
       selection = undefined;
       approvalPrompt = pending;
-      syncSpinner();
       renderNow();
       return new Promise<'y' | 'n' | 'd' | null>((resolve) => {
         const abort = () => {
           approvalWaiter = undefined;
           approvalPrompt = undefined;
-          syncSpinner();
           renderNow();
           resolve(null);
         };
@@ -3635,18 +3845,15 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
           deps,
           () => {
             if (providerWizard !== controller) return;
-            syncSpinner();
             queueRender();
           },
           (result) => {
             if (providerWizard === controller) providerWizard = undefined;
-            syncSpinner();
             queueRender();
             resolve(result);
           },
         );
         providerWizard = controller;
-        syncSpinner();
         renderNow();
       });
     },

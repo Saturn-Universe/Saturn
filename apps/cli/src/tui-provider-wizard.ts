@@ -4,9 +4,11 @@ import {
   NO_PROVIDER_CREDENTIAL,
   normalizeProviderBaseUrl,
   providerIdSchema,
+  redactExportValue,
   type ProviderProtocol,
 } from '@saturn-universe/protocol';
 import { configuredEndpoint, saveProviderLogin } from './auth-config.js';
+import { CliError, formatDiagnosticReference } from './cli-diagnostics.js';
 import { prevCharOffset } from './composer.js';
 import type { DiscoveredModel } from './provider-discovery.js';
 import {
@@ -102,6 +104,7 @@ export interface ProviderWizardView {
   readonly checkedModels: ReadonlySet<string>;
   readonly manualModel: string;
   readonly error?: string;
+  readonly reloadError?: string;
   readonly savedSummary?: {
     readonly provider: string;
     readonly defaultModel: string;
@@ -505,12 +508,15 @@ export function renderProviderWizardOverlay(
           saved: '',
           reloading: `${spin} 正在重新加载配置`,
           active: '当前模型已切换',
-          deferred: '任务结束后可重新加载',
+          deferred: 'Host 仍有任务或正在清理',
           shadowed: '当前 Host 配置优先，请检查同名 Provider 或显式配置文件',
           failed: '重新加载失败，可重试',
         }[summary.reloadState];
         const detail = [`已保存 ${summary.modelCount} 个模型`, state].filter(Boolean).join(' · ');
         body.push(`  ${p.dim(truncateDisplay(detail, Math.max(4, innerWidth - 2)))}`);
+      }
+      if (view.reloadError) {
+        body.push(`${p.red('✕')} ${p.red(truncateDisplay(view.reloadError, Math.max(4, innerWidth - 2)))}`);
       }
       if (view.testState.kind === 'testing') {
         body.push(`${p.cyan(spin)} ${p.cyan('正在测试连接...')}`);
@@ -595,6 +601,7 @@ export function createProviderWizardSession(
   let manualModel = '';
   let error: string | undefined;
   let savedSummary: ProviderWizardView['savedSummary'];
+  let reloadError: string | undefined;
   let writing = false;
   let closeWhenSettled = false;
   let doneFocus: DoneButton = 'finish';
@@ -729,18 +736,21 @@ export function createProviderWizardSession(
     if (!savedSummary || !deps.onSavedReload || savedSummary.reloadState === 'reloading') return;
     const { provider, defaultModel, defaultProfile } = savedSummary;
     savedSummary = { ...savedSummary, reloadState: 'reloading' };
+    reloadError = undefined;
     notify();
     let reloadState: ProviderReloadState;
     try {
       const outcome = await deps.onSavedReload({ provider, defaultModel, defaultProfile });
       reloadState = outcome ?? 'active';
-    } catch {
+    } catch (cause) {
       reloadState = 'failed';
+      const message = cause instanceof CliError ? formatDiagnosticReference(cause) : errorMessage(cause);
+      reloadError = sanitizeLine(String(redactExportValue(message.replace(/\s+/g, ' '))));
     }
     if (closed) return;
     savedSummary = { ...savedSummary, reloadState };
     if (closeWhenSettled) return finish();
-    doneFocus = reloadState === 'failed' || reloadState === 'deferred' ? 'reload' : 'finish';
+    doneFocus = reloadState === 'deferred' ? 'reload' : 'finish';
     notify();
   };
 
@@ -788,6 +798,7 @@ export function createProviderWizardSession(
           defaultModel,
         },
         env,
+        deps.workdir,
       );
       clearSecret();
       writing = false;
@@ -1456,6 +1467,7 @@ export function createProviderWizardSession(
       manualModel,
       ...(error ? { error } : {}),
       ...(savedSummary ? { savedSummary } : {}),
+      ...(reloadError ? { reloadError } : {}),
       doneFocus,
       testState,
     }),

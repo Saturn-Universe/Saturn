@@ -1,7 +1,7 @@
 import { isLoopback } from './remote-policy.js';
 import type { HostStatusSnapshot, ModeSummary } from '@saturn-universe/protocol';
 import { sendHostCommand } from './host-command.js';
-import { ensureHost, recoverHost, restartHost } from './host-launcher.js';
+import { ensureHost, recoverHost, restartHost, restartProviderHost } from './host-launcher.js';
 import type { HostLaunchOptions, ManagedHost } from './host-launcher.js';
 
 export interface ReplHostState {
@@ -88,6 +88,18 @@ export function createReplHostConnection(state: ReplHostState, initialOptions: H
       const host = await restartHost(state.workdir, state.host, nextOptions);
       launchOptions = nextOptions;
       return accept(host);
+    },
+    async reloadProvider(profile: string): Promise<ManagedHost> {
+      const { taskProfile: _taskProfile, ...previousOptions } = launchOptions;
+      const nextOptions = { ...previousOptions, profile };
+      latestStatusRequest++;
+      const host = accept(await restartProviderHost(state.workdir, state.host, nextOptions));
+      // The Host was launched with this profile. Its status may name another profile with the same model binding.
+      if (!host.status.profiles?.some((entry) => entry.name === profile && entry.ready === true)) {
+        throw new Error('新模型在当前 Host 中尚未就绪。');
+      }
+      launchOptions = nextOptions;
+      return host;
     },
   };
 }

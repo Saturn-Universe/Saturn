@@ -33,6 +33,7 @@ import { approvalCommand, retryRunSubmission, sendHostCommand } from './host-com
 import { renderOperatorRequest } from './operator-command.js';
 import type { HostLaunchOptions, ManagedHost } from './host-launcher.js';
 import { applyReplSessionMode, createReplHostConnection } from './repl-host.js';
+import { formatBoardUrlForSession } from './board-url.js';
 import { createReplRunObserver } from './repl-run-observer.js';
 import { pausePrompt } from './reconcile-command.js';
 import { readGatewayPresence } from './gateway-presence.js';
@@ -940,35 +941,9 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       discoveredSkills: status?.discoveredSkills,
       mcpServers: status?.mcpServers,
       availableTeamPresets: status?.teamPresets,
-      boardUrl: formatBoardUrlForSession(status?.boardUrl),
+      boardUrl: formatBoardUrlForSession(status?.boardUrl, state.member?.parentSessionId ?? state.sessionId),
       configSource: status?.configSource,
     });
-  };
-
-  function formatBoardUrlForSession(boardUrl?: string): string | undefined {
-    if (!boardUrl) return undefined;
-    if (!state.sessionId) return boardUrl;
-    try {
-      const parsed = new URL(boardUrl);
-      if (!parsed.searchParams.has('session') && !parsed.searchParams.has('sessionId')) {
-        parsed.searchParams.set('session', state.sessionId);
-      }
-      return parsed.toString();
-    } catch {
-      return boardUrl;
-    }
-  }
-
-  let lastAnnouncedBoardUrl: string | undefined;
-  const announceBoardUrl = (boardUrl?: string) => {
-    const sessionBoardUrl = formatBoardUrlForSession(boardUrl);
-    if (!sessionBoardUrl) {
-      lastAnnouncedBoardUrl = undefined;
-      return;
-    }
-    if (sessionBoardUrl === lastAnnouncedBoardUrl) return;
-    lastAnnouncedBoardUrl = sessionBoardUrl;
-    tui.appendEntry('system', `Board: ${sessionBoardUrl}`);
   };
 
   let sessionToken = new AbortController();
@@ -1101,7 +1076,6 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         prevSandbox?.reason !== nextSandbox?.reason;
       const boardUrlChanged = prevBoardUrl !== nextStatus.boardUrl;
       if (sandboxChanged || boardUrlChanged) syncTuiTelemetry();
-      if (boardUrlChanged) announceBoardUrl(nextStatus.boardUrl);
     } catch {
       // A later poll can recover sandbox telemetry after a transient disconnect.
     } finally {
@@ -1347,7 +1321,6 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   function showConnectedHost(host: ManagedHost): ManagedHost {
     lastHostConnectedAt = Date.now();
     syncTuiTelemetry(host.owned ? 'ready' : 'attached');
-    announceBoardUrl(host.status.boardUrl);
     restoreSession();
     return host;
   }
@@ -1395,21 +1368,30 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     if (followingRun) {
       throw new Error(activeRestartMessage(targetMode));
     }
+    return replaceConnection(
+      () => connection.restart(targetMode),
+      targetMode === undefined ? '正在重新加载 Host 与 MCP 配置...' : `正在切换至模式 ${targetMode}...`,
+    );
+  }
+
+  async function replaceConnection(
+    restart: () => Promise<ManagedHost>,
+    statusHint: string,
+    keepLastHost = false,
+  ): Promise<HostStatusSnapshot> {
     if (hostBootPromise) await hostBootPromise;
     tui.updateTelemetry({
       hostPhase: 'connecting',
       hostError: undefined,
-      statusHint:
-        targetMode === undefined ? '正在重新加载 Host 与 MCP 配置...' : `正在切换至模式 ${targetMode}...`,
+      statusHint,
     });
     hostStatusRefreshInFlight = undefined;
     hostStatusRefreshQueued = false;
     try {
-      const nextHost = await connection.restart(targetMode);
+      const nextHost = await restart();
       lastHostConnectedAt = Date.now();
       tui.updateTelemetry({ statusHint: undefined });
       syncTuiTelemetry();
-      announceBoardUrl(nextHost.status.boardUrl);
       return nextHost.status;
     } catch (error) {
       if (error instanceof CliError && error.code === 'HOST_ACTIVE_RUNS') {
@@ -1417,7 +1399,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         syncTuiTelemetry();
         throw error;
       }
-      state.host = undefined;
+      if (!keepLastHost) state.host = undefined;
+      lastHostConnectedAt = 0;
       tui.updateTelemetry({
         hostPhase: 'error',
         statusHint: undefined,
@@ -2357,6 +2340,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     write: (text) => tui.appendEntry('system', text),
     writeLine: (text) => tui.appendEntry('system', text),
     clearScreen: () => tui.clearEntries(),
+    onNewSession: () => tui.restartWelcomeAnimation(),
+    boardInStatus: true,
     requestUpdate,
     submitAndFollow,
     followRun,
@@ -2469,14 +2454,20 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
           const { userProfileNames } = await loadProviderConfiguration(state.workdir, hostOptions.config);
           if (!userProfileNames.has(defaultProfile)) return 'shadowed';
           try {
-            const status = await restartConnection();
-            const profile = status.profiles?.find((entry) => entry.name === defaultProfile);
-            if (!profile || profile.ready === false) throw new Error('新模型在当前 Host 中尚未就绪。');
+            await replaceConnection(
+              () => {
+                if (followingRun) throw new CliError('HOST_ACTIVE_RUNS');
+                return connection.reloadProvider(defaultProfile);
+              },
+              '正在重新加载模型配置...',
+              true,
+            );
           } catch (error) {
             if (error instanceof CliError && error.code === 'HOST_ACTIVE_RUNS') return 'deferred';
             throw error;
           }
           state.profile = defaultProfile;
+          state.taskProfile = undefined;
           state.reasoningEffort = undefined;
           state.profileDefaultReasoningEffort = undefined;
           syncTuiTelemetry();
@@ -2520,7 +2511,6 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       }
       applySummary(info, info.id, true);
       syncTuiTelemetry();
-      announceBoardUrl(state.host?.status.boardUrl);
       restoreSession();
     },
   };

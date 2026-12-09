@@ -9,6 +9,7 @@ import {
   recoverHost,
   resolveHostEntry,
   restartHost,
+  restartProviderHost,
   resolveHostReadyTimeoutMs,
   stopHost,
 } from './host-launcher.js';
@@ -303,6 +304,56 @@ setTimeout(() => clearInterval(waiting), 3000).unref();`,
       expect(request.mock.calls.slice(-2).map(([, command]) => command)).toEqual([
         { type: 'host.shutdown', expectedEpoch: 1, ifIdle: true },
         { type: 'host.status' },
+      ]);
+    } finally {
+      request.mockReset();
+    }
+  });
+
+  it('checks the replacement epoch and never interrupts an active replacement during provider reload', async () => {
+    const request = vi.mocked(client.request);
+    request
+      .mockResolvedValueOnce({
+        requestId: 'stale-shutdown',
+        ok: false,
+        error: new CliError('HOST_EPOCH_MISMATCH'),
+      })
+      .mockResolvedValueOnce({ requestId: 'replacement', ok: true, result: hostStatusFixture({ epoch: 2 }) })
+      .mockResolvedValueOnce({
+        requestId: 'busy-replacement',
+        ok: false,
+        error: new CliError('HOST_ACTIVE_RUNS'),
+      });
+    try {
+      await expect(
+        restartProviderHost(
+          process.cwd(),
+          { owned: false, status: hostStatusFixture({ epoch: 1 }) },
+          { profile: 'openrouter/new-model' },
+        ),
+      ).rejects.toMatchObject({ code: 'HOST_ACTIVE_RUNS' });
+      expect(request.mock.calls.map(([, command]) => command)).toEqual([
+        { type: 'host.shutdown', expectedEpoch: 1, ifIdle: true },
+        { type: 'host.status' },
+        { type: 'host.shutdown', expectedEpoch: 2, ifIdle: true },
+      ]);
+    } finally {
+      request.mockReset();
+    }
+  });
+
+  it('probes for an epoch whenever provider reload has no local Host snapshot', async () => {
+    const request = vi.mocked(client.request);
+    request
+      .mockResolvedValueOnce({ requestId: 'found-host', ok: true, result: hostStatusFixture({ epoch: 7 }) })
+      .mockResolvedValueOnce({ requestId: 'busy-host', ok: false, error: new CliError('HOST_ACTIVE_RUNS') });
+    try {
+      await expect(restartProviderHost(process.cwd(), undefined, {})).rejects.toMatchObject({
+        code: 'HOST_ACTIVE_RUNS',
+      });
+      expect(request.mock.calls.map(([, command]) => command)).toEqual([
+        { type: 'host.status' },
+        { type: 'host.shutdown', expectedEpoch: 7, ifIdle: true },
       ]);
     } finally {
       request.mockReset();

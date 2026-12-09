@@ -25,6 +25,7 @@ const topics: Readonly<Record<string, HelpTopic>> = {
       '--text "内容" [--mode MODE] [--permission-mode strict|default|full] [--non-interactive] [--start-host] [--json]',
   },
   update: { summary: '检查并安装 Saturn 更新', options: '' },
+  shutdown: { summary: '关闭当前工作区 Host', options: '' },
   steer: {
     summary: '远程定向纠偏',
     options: 'saturn --remote ALIAS steer --run RUN_ID [--member MEMBER_ID] [--token-stdin] "内容"',
@@ -263,6 +264,7 @@ export const advancedHelp = [
   '添加服务：saturn provider add 服务名 --base-url URL --models 模型 --api-key-stdin',
   '也可用 --credential-ref env:变量名 引用已有密钥。--no-probe 跳过模型列表读取。',
   '工作区选项：-C 目录。查询结果可使用 --json。',
+  '终端动画：设置 SATURN_REDUCED_MOTION=1 可关闭动画。',
   '运行观察：progress、attach、wait。单次命令可指定 --start-host。',
   '无人值守：saturn exec --text "任务" --permission-mode strict。默认不限观察时间。工作区空闲后可用 saturn shutdown 关闭 Host。',
   '幂等重试：--command-id ID。进度分页：--after CURSOR。',

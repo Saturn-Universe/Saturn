@@ -38,6 +38,7 @@ import {
   toolReconciliationPrompt,
 } from './reconcile-command.js';
 import { applyReplMode, applyReplSessionMode } from './repl-host.js';
+import { formatBoardUrlForSession } from './board-url.js';
 import type { ReplHostState } from './repl-host.js';
 import {
   renderConfigCheck,
@@ -341,6 +342,7 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
   { command: '/clear', summary: '清屏', takesArgs: false },
   { command: '/update', summary: '检查并安装 Saturn 更新', takesArgs: false },
   { command: '/help', summary: '命令与快捷键速查', takesArgs: false },
+  { command: '/shutdown', summary: '关闭当前工作区 Host', takesArgs: false },
   { command: '/exit', summary: '退出 Saturn', takesArgs: false },
 ];
 
@@ -411,11 +413,13 @@ export interface ReplHooks {
   persistDefaults?(patch: UserConfigDefaultsPatch): Promise<SaveUserConfigResult>;
   getLiveMemberSession?(sessionId: string): SessionSummary | undefined;
   onSessionChanged?(info: SessionSummary): void | Promise<void>;
+  onNewSession?(): void;
   onRunCancelRequested?(runId: string): void;
   checkSessionSwitch?(info: SessionSummary): void;
   getNavigationSignal?(): AbortSignal | undefined;
   renderBanner?(): string;
   clearScreen?(): void;
+  boardInStatus?: boolean;
   requestUpdate?(): Promise<void>;
 }
 
@@ -810,8 +814,12 @@ export async function handleSlashCommand(
           // Keep previously known status if host.status refresh fails.
         }
       }
-      if (status?.boardUrl) {
-        hooks.writeLine(`Board: ${status.boardUrl}`);
+      const boardUrl = formatBoardUrlForSession(
+        status?.boardUrl,
+        state.member?.parentSessionId ?? state.sessionId,
+      );
+      if (boardUrl) {
+        hooks.writeLine(`Board: ${boardUrl}`);
         return 'continue';
       }
       const modeRef = status?.activeMode?.ref ?? state.activeMode?.ref ?? state.modeRef;
@@ -1124,7 +1132,8 @@ export async function handleSlashCommand(
         stepCount: 0,
         todos: [],
       });
-      hooks.writeLine(`Session ${created.sessionId}`);
+      if (hooks.onNewSession) hooks.onNewSession();
+      else hooks.writeLine(`Session ${created.sessionId}`);
       return 'continue';
     }
 
@@ -1691,7 +1700,7 @@ export async function handleSlashCommand(
         ? `${state.activeMode.displayName} (${state.activeMode.ref})`
         : state.modeRef;
       hooks.writeLine(`已切换至模式: ${label} · ${syncNotice}`);
-      if (nextStatus?.boardUrl) {
+      if (nextStatus?.boardUrl && !hooks.boardInStatus) {
         hooks.writeLine(`Board: ${nextStatus.boardUrl}`);
       }
       return 'continue';

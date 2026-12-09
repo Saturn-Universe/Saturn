@@ -5,6 +5,69 @@ const printableAscii = /^[\x20-\x7e]*$/;
 // These terminal cells cannot form combining or emoji sequences.
 const simpleCells = /^[\x20-\x7e\u00b7\u2500-\u259f\u4e00-\u9fff]*$/;
 const SGR_RESET = '\x1b[0m';
+const OSC8_PREFIX = '\x1b]8;';
+const OSC8_CLOSE = '\x1b]8;;\x1b\\';
+const OSC8_ESCAPE = /\x1b\]8;[^\x00-\x1f\x7f-\x9f;]*;([^\x00-\x1f\x7f-\x9f]*)(?:\x07|\x1b\\)/g;
+const terminalControls = /[\x00-\x1f\x7f-\x9f]/;
+
+export function terminalHyperlinkTarget(value: string): string | undefined {
+  if (terminalControls.test(value) || !/^https?:\/\/[^/\\]/i.test(value) || value.includes('\\')) {
+    return undefined;
+  }
+  const url = URL.parse(value);
+  return url && (url.protocol === 'http:' || url.protocol === 'https:') ? url.href : undefined;
+}
+
+// The caller cleans the label before styling and linking it.
+export function terminalHyperlink(label: string, value: string, id: string): string {
+  const target = terminalHyperlinkTarget(value);
+  return label && target && /^[a-z0-9._-]+$/i.test(id)
+    ? OSC8_PREFIX + 'id=' + id + ';' + target + '\x1b\\' + label + OSC8_CLOSE
+    : label;
+}
+
+export function linkifyTerminalUrls(text: string, namespace: string): string {
+  return text.replace(/\bhttps?:\/\/[^\s<>"'\x00-\x1f\x7f-\x9f]+/gi, (match: string, offset: number) => {
+    let end = match.length;
+    const closing = { ')': '(', ']': '[', '}': '{' } as const;
+    const unmatched = new Map<string, number>();
+    while (end > 0) {
+      const last = match[end - 1]!;
+      if ('.,;:!?'.includes(last)) {
+        end--;
+        continue;
+      }
+      const opening = closing[last as keyof typeof closing];
+      if (!opening) break;
+      let excess = unmatched.get(last);
+      if (excess === undefined) {
+        excess = 0;
+        for (let i = 0; i < end; i++) {
+          if (match[i] === last) excess++;
+          else if (match[i] === opening) excess--;
+        }
+      }
+      if (excess <= 0) break;
+      unmatched.set(last, excess - 1);
+      end--;
+    }
+    const target = match.slice(0, end);
+    return terminalHyperlink(target, target, namespace + '-' + offset) + match.slice(end);
+  });
+}
+
+function hyperlinkAfter(text: string, active?: string): string | undefined {
+  if (text.includes(OSC8_PREFIX)) {
+    for (const [sequence, target] of text.matchAll(OSC8_ESCAPE)) {
+      active = target ? sequence : undefined;
+    }
+  }
+  return active;
+}
+
+function isSgr(sequence: string): boolean {
+  return sequence.startsWith('\x1b[') && sequence.endsWith('m');
+}
 
 export function terminalColorEnabled(override?: boolean): boolean {
   if (override !== undefined) return override;
@@ -130,20 +193,21 @@ function* displayTokens(text: string) {
   for (const { index, segment, width } of displayGraphemes(visible)) {
     // Standalone controls keep their original position at a wrapping boundary.
     while (escape && escape.index === index + hidden) {
-      yield { end: escape.index + escape[0].length, width: 0, hasAnsi: true };
+      yield { end: escape.index + escape[0].length, width: 0, hasSgr: isSgr(escape[0]) };
       hidden += escape[0].length;
       escape = escapes.next().value;
     }
-    const hiddenBefore = hidden;
+    let hasSgr = false;
     const end = index + segment.length;
     while (escape && escape.index < end + hidden) {
+      hasSgr ||= isSgr(escape[0]);
       hidden += escape[0].length;
       escape = escapes.next().value;
     }
-    yield { end: end + hidden, width, hasAnsi: hidden !== hiddenBefore };
+    yield { end: end + hidden, width, hasSgr };
   }
   while (escape) {
-    yield { end: escape.index + escape[0].length, width: 0, hasAnsi: true };
+    yield { end: escape.index + escape[0].length, width: 0, hasSgr: isSgr(escape[0]) };
     escape = escapes.next().value;
   }
 }
@@ -153,12 +217,15 @@ export function truncateDisplay(text: string, maxWidth: number): string {
   if (printableAscii.test(text)) return text.slice(0, maxWidth);
   let width = 0;
   let end = 0;
-  let hasAnsi = false;
+  let hasSgr = false;
   for (const token of displayTokens(text)) {
-    if (width + token.width > maxWidth) return text.slice(0, end) + (hasAnsi ? SGR_RESET : '');
+    if (width + token.width > maxWidth) {
+      const clipped = text.slice(0, end);
+      return clipped + (hyperlinkAfter(clipped) ? OSC8_CLOSE : '') + (hasSgr ? SGR_RESET : '');
+    }
     end = token.end;
     width += token.width;
-    hasAnsi ||= token.hasAnsi;
+    hasSgr ||= token.hasSgr;
   }
   return text;
 }
@@ -250,9 +317,18 @@ export function* wrapDisplayRanges(text: string, maxWidth: number) {
 export function wrapTextByWidth(text: string, maxWidth: number, softWraps?: Set<number>): string[] {
   const normalized = text.replace(/\r\n?/g, '\n').replace(/\t/g, '  ');
   const out: string[] = [];
+  const hasHyperlinks = normalized.includes(OSC8_PREFIX);
+  let active: string | undefined;
   for (const { start, end, soft } of wrapDisplayRanges(normalized, maxWidth)) {
     if (soft) softWraps?.add(out.length);
-    out.push(normalized.slice(start, end));
+    const row = normalized.slice(start, end);
+    if (hasHyperlinks && row) {
+      const prefix = active ?? '';
+      active = hyperlinkAfter(row, active);
+      out.push(prefix + row + (active ? OSC8_CLOSE : ''));
+    } else {
+      out.push(row);
+    }
   }
   return out;
 }
