@@ -6,15 +6,126 @@ import type {
   EventDataMap,
   EventType,
   MessageId,
+  RequestId,
   RunConfig,
   RunId,
   RuntimeEvent,
   SessionId,
+  StepId,
   TurnId,
   WorkspaceId,
 } from '@saturn-universe/core';
 import { coreProjectionVersion, initialProjection, projectBatch, projectBatchWithChanges } from './index.js';
+import type { ProjectionState } from './index.js';
 import { projectTeamTurn } from './team.js';
+
+const TS = '2026-01-01T00:00:00Z';
+
+function makeRunConfig(overrides: Partial<RunConfig> = {}): RunConfig {
+  return {
+    modeRef: 'm1',
+    model: { providerId: 'p', modelId: 'm', profileRef: 'prof' },
+    policyVersion: '1',
+    toolSetVersion: '4',
+    limits: {
+      maxModelAttempts: 10,
+      maxToolCalls: 10,
+      maxSteps: 10,
+      maxTotalTokens: 10000,
+      wallTimeMs: 60000,
+      modelTimeoutMs: 10000,
+      toolTimeoutMs: 10000,
+      maxParallelTools: 2,
+    },
+    retry: { modelMaxAttemptsPerCall: 1, toolMaxAttemptsPerCall: 1, baseDelayMs: 10, maxDelayMs: 10 },
+    responses: { storage: 'local_stateless' },
+    ...overrides,
+  };
+}
+
+const defaultBinding = {
+  profileId: 'p',
+  profileRevision: '1',
+  endpointFingerprint: 'fp',
+  credentialScopeRef: 'cred',
+  modelId: 'm',
+  codecId: 'saturn-responses',
+  codecVersion: 1,
+  compatibilityKey: 'ck',
+  capabilityDigest: 'cd',
+};
+
+function makeModelReq(
+  id: RequestId,
+  runId: RunId,
+  agentSessionId: AgentSessionId,
+  turnId: TurnId,
+  surfaceSeq: number,
+  config: RunConfig,
+) {
+  return {
+    id,
+    callGroupId: `cg-${id}`,
+    attempt: 1,
+    agentSessionId,
+    runId,
+    turnId,
+    model: config.model,
+    binding: defaultBinding,
+    responses: {
+      version: 1 as const,
+      binding: defaultBinding,
+      epochId: 'ep-1',
+      decision: { kind: 'new' as const },
+      fullInputDigest: canonicalJson([]),
+      configurationDigest: 'cfg',
+      replaySources: [],
+      transport: { kind: 'local_replay' as const },
+    },
+    responsesOptions: config.responses,
+    output: { kind: 'text' as const },
+    maxOutputTokens: 100,
+    budget: { estimatedInputTokens: 10, reservedTotalTokens: 110, accuracy: 'tokenizer' as const },
+    context: { surfaceSeq, selectedMessageIds: [], assemblyHash: 'ah', providerVersions: {} },
+  };
+}
+
+function makeModelResp(requestId: RequestId, responseId: string, text: string) {
+  const outputItems = [
+    {
+      kind: 'message' as const,
+      value: {
+        type: 'message' as const,
+        role: 'assistant' as const,
+        id: `item-${responseId}`,
+        content: [{ type: 'output_text', text }],
+      },
+    },
+  ];
+  return {
+    requestId,
+    providerResponseId: responseId,
+    content: [{ type: 'text' as const, text }],
+    toolCalls: [],
+    turnDisposition: 'final' as const,
+    finishReason: 'stop' as const,
+    usage: { inputTokens: 10, outputTokens: 5, accuracy: 'reported' as const },
+    continuation: {
+      version: 1 as const,
+      protocol: 'openai-responses' as const,
+      binding: defaultBinding,
+      epochId: 'ep-1',
+      responseId,
+      sourceRequestId: requestId,
+      requestInputDigest: canonicalJson([]),
+      configurationDigest: 'cfg',
+      outputItems,
+      outputDigest: canonicalJson(outputItems.map((i) => i.value)),
+      providerMetadata: {},
+      capture: { source: 'wire_json' as const, complete: true as const },
+    },
+  };
+}
 
 function fact<T extends EventType>(
   type: T,
@@ -36,8 +147,8 @@ function fact<T extends EventType>(
     stream: options?.stream ?? { kind: 'workspace', id: 'workspace' },
     streamSeq: options?.streamSeq ?? seq,
     position: String(seq),
-    occurredAt: '2026-01-01T00:00:00Z',
-    recordedAt: '2026-01-01T00:00:00Z',
+    occurredAt: TS,
+    recordedAt: TS,
     metadata: {
       actor: { kind: 'runtime', id: 'test' },
       correlationId: 'test',
@@ -50,6 +161,332 @@ function fact<T extends EventType>(
   } as RuntimeEvent<T>;
 }
 
+/**
+ * Stateful sequence-tracking builder for projection scenarios.
+ * Supports `.fork()` so branching assertions share an identical prefix without hand-numbering seqs.
+ */
+class ScenarioBuilder {
+  readonly workspaceId: WorkspaceId;
+  readonly sessionId: SessionId;
+  readonly runId: RunId;
+  readonly config: RunConfig;
+  private seq = 0;
+  private streamSeqs = new Map<string, number>();
+
+  constructor(options: { workspaceId?: WorkspaceId; sessionId: SessionId; runId: RunId; config: RunConfig }) {
+    this.workspaceId = options.workspaceId ?? ('workspace' as WorkspaceId);
+    this.sessionId = options.sessionId;
+    this.runId = options.runId;
+    this.config = options.config;
+  }
+
+  fork(): ScenarioBuilder {
+    const copy = new ScenarioBuilder({
+      workspaceId: this.workspaceId,
+      sessionId: this.sessionId,
+      runId: this.runId,
+      config: this.config,
+    });
+    copy.seq = this.seq;
+    copy.streamSeqs = new Map(this.streamSeqs);
+    return copy;
+  }
+
+  private nextStreamSeq(kind: string, id: string): number {
+    const key = `${kind}:${id}`;
+    const next = (this.streamSeqs.get(key) ?? 0) + 1;
+    this.streamSeqs.set(key, next);
+    return next;
+  }
+
+  emit<T extends EventType>(
+    type: T,
+    payload: EventDataMap[T],
+    scope: RuntimeEvent<T>['scope'],
+    stream: RuntimeEvent<T>['stream'],
+  ): RuntimeEvent<T> {
+    const seq = ++this.seq;
+    const streamSeq = this.nextStreamSeq(stream.kind, stream.id);
+    return fact(type, payload, seq, { scope, stream, streamSeq });
+  }
+
+  wsEvent<T extends EventType>(type: T, payload: EventDataMap[T]): RuntimeEvent<T> {
+    return this.emit(
+      type,
+      payload,
+      { kind: 'workspace', workspaceId: this.workspaceId } as RuntimeEvent<T>['scope'],
+      { kind: 'workspace', id: this.workspaceId },
+    );
+  }
+
+  sessionEvent<T extends EventType>(type: T, payload: EventDataMap[T]): RuntimeEvent<T> {
+    return this.emit(
+      type,
+      payload,
+      {
+        kind: 'session',
+        workspaceId: this.workspaceId,
+        sessionId: this.sessionId,
+      } as RuntimeEvent<T>['scope'],
+      { kind: 'session', id: this.sessionId },
+    );
+  }
+
+  runEvent<T extends EventType>(type: T, payload: EventDataMap[T]): RuntimeEvent<T> {
+    return this.emit(
+      type,
+      payload,
+      {
+        kind: 'run',
+        workspaceId: this.workspaceId,
+        sessionId: this.sessionId,
+        runId: this.runId,
+      } as RuntimeEvent<T>['scope'],
+      { kind: 'run', id: this.runId },
+    );
+  }
+
+  agentEvent<T extends EventType>(
+    agentId: AgentId,
+    agentSessionId: AgentSessionId,
+    type: T,
+    payload: EventDataMap[T],
+    inRun = true,
+  ): RuntimeEvent<T> {
+    const scope = (
+      inRun
+        ? {
+            kind: 'agent_session' as const,
+            workspaceId: this.workspaceId,
+            sessionId: this.sessionId,
+            runId: this.runId,
+            agentId,
+            agentSessionId,
+          }
+        : {
+            kind: 'agent_session' as const,
+            workspaceId: this.workspaceId,
+            sessionId: this.sessionId,
+            agentId,
+            agentSessionId,
+          }
+    ) as RuntimeEvent<T>['scope'];
+    return this.emit(type, payload, scope, { kind: 'agent_session', id: agentSessionId });
+  }
+
+  bootstrapWorkspaceAndSession(
+    mainAgentId: AgentId,
+    mainAgentSessionId: AgentSessionId,
+    title = 'S',
+  ): RuntimeEvent[] {
+    return [
+      this.wsEvent('workspace.created', {
+        workspace: { id: this.workspaceId, rootUri: 'file:///fixture', status: 'open', createdAt: TS },
+      }),
+      this.wsEvent('agent.created', {
+        agent: {
+          id: mainAgentId,
+          workspaceId: this.workspaceId,
+          role: 'main',
+          defaultScope: 'session',
+          modeRef: this.config.modeRef,
+          createdAt: TS,
+        },
+      }),
+      this.sessionEvent('session.created', {
+        session: { id: this.sessionId, workspaceId: this.workspaceId, title, status: 'open', createdAt: TS },
+      }),
+      this.agentEvent(
+        mainAgentId,
+        mainAgentSessionId,
+        'agent_session.created',
+        {
+          agentSession: {
+            id: mainAgentSessionId,
+            workspaceId: this.workspaceId,
+            agentId: mainAgentId,
+            owner: { scope: 'session', sessionId: this.sessionId },
+            status: 'open',
+            createdAt: TS,
+          },
+        },
+        false,
+      ),
+      this.sessionEvent('session.agent.bound', {
+        binding: {
+          sessionId: this.sessionId,
+          agentId: mainAgentId,
+          agentSessionId: mainAgentSessionId,
+          role: 'main',
+        },
+      }),
+    ];
+  }
+
+  createRunAndAttachMain(
+    mainAgentId: AgentId,
+    mainAgentSessionId: AgentSessionId,
+    inputMessageId: MessageId,
+  ): RuntimeEvent[] {
+    return [
+      this.runEvent('run.created', {
+        runId: this.runId,
+        inputMessageId,
+        workingDirectoryUri: 'file:///fixture',
+      }),
+      this.runEvent('run.agent.attached', {
+        membership: {
+          runId: this.runId,
+          agentId: mainAgentId,
+          agentSessionId: mainAgentSessionId,
+          role: 'main',
+          config: this.config,
+        },
+      }),
+    ];
+  }
+
+  attachRunAgent(options: {
+    agentId: AgentId;
+    agentSessionId: AgentSessionId;
+    agentRole: 'main' | 'specialist' | 'worker';
+    membershipRole?: 'worker' | 'main';
+    modeRef?: string;
+    teamMemberId?: string;
+    searchBranchId?: string;
+    branchWorkingDirectoryUri?: string;
+    config?: RunConfig;
+  }): RuntimeEvent[] {
+    return [
+      this.wsEvent('agent.created', {
+        agent: {
+          id: options.agentId,
+          workspaceId: this.workspaceId,
+          role: options.agentRole,
+          defaultScope: 'run',
+          modeRef: options.modeRef ?? this.config.modeRef,
+          createdAt: TS,
+        },
+      }),
+      this.agentEvent(options.agentId, options.agentSessionId, 'agent_session.created', {
+        agentSession: {
+          id: options.agentSessionId,
+          workspaceId: this.workspaceId,
+          agentId: options.agentId,
+          owner: { scope: 'run', sessionId: this.sessionId, runId: this.runId },
+          status: 'open',
+          createdAt: TS,
+        },
+      }),
+      this.runEvent('run.agent.attached', {
+        membership: {
+          runId: this.runId,
+          agentId: options.agentId,
+          agentSessionId: options.agentSessionId,
+          role: options.membershipRole ?? 'worker',
+          ...(options.teamMemberId ? { teamMemberId: options.teamMemberId } : {}),
+          ...(options.searchBranchId ? { searchBranchId: options.searchBranchId } : {}),
+          ...(options.branchWorkingDirectoryUri
+            ? { branchWorkingDirectoryUri: options.branchWorkingDirectoryUri }
+            : {}),
+          config: options.config ?? this.config,
+        },
+      }),
+    ];
+  }
+
+  queueTurn(
+    agentId: AgentId,
+    agentSessionId: AgentSessionId,
+    turnId: TurnId,
+    ordinal: number,
+    messageId: MessageId,
+    text: string,
+    options?: { steering?: true },
+  ): RuntimeEvent[] {
+    return [
+      this.agentEvent(agentId, agentSessionId, 'turn.queued', { turnId, ordinal, inputMessageId: messageId }),
+      this.userMessage(agentId, agentSessionId, turnId, messageId, text, options),
+    ];
+  }
+
+  userMessage(
+    agentId: AgentId,
+    agentSessionId: AgentSessionId,
+    turnId: TurnId,
+    messageId: MessageId,
+    text: string,
+    options?: { steering?: true },
+  ): RuntimeEvent {
+    return this.agentEvent(agentId, agentSessionId, 'message.user.added', {
+      ...(options?.steering !== undefined ? { steering: options.steering } : {}),
+      message: {
+        id: messageId,
+        agentSessionId,
+        runId: this.runId,
+        turnId,
+        role: 'user',
+        content: [{ type: 'text', text }],
+      },
+    });
+  }
+
+  startTurn(agentId: AgentId, agentSessionId: AgentSessionId, turnId: TurnId): RuntimeEvent {
+    return this.agentEvent(agentId, agentSessionId, 'turn.started', { turnId, startedAt: TS });
+  }
+
+  completeModelTurn(options: {
+    agentId: AgentId;
+    agentSessionId: AgentSessionId;
+    turnId: TurnId;
+    stepId: StepId;
+    requestId: RequestId;
+    assistantId: MessageId;
+    responseId: string;
+    text: string;
+    surfaceSeq: number;
+    usage?: { inputTokens: number; outputTokens: number; accuracy: 'reported' };
+  }): RuntimeEvent[] {
+    const { agentId, agentSessionId, turnId, stepId, requestId, assistantId, responseId, text, surfaceSeq } =
+      options;
+    return [
+      this.agentEvent(agentId, agentSessionId, 'step.started', {
+        step: { id: stepId, turnId, ordinal: 1, kind: 'model', status: 'running' },
+      }),
+      this.agentEvent(agentId, agentSessionId, 'model.requested', {
+        stepId,
+        request: makeModelReq(requestId, this.runId, agentSessionId, turnId, surfaceSeq, this.config),
+      }),
+      this.agentEvent(agentId, agentSessionId, 'model.responded', {
+        stepId,
+        response: makeModelResp(requestId, responseId, text),
+      }),
+      this.agentEvent(agentId, agentSessionId, 'message.assistant.added', {
+        requestId,
+        message: {
+          id: assistantId,
+          agentSessionId,
+          runId: this.runId,
+          turnId,
+          role: 'assistant',
+          content: [{ type: 'text', text }],
+          toolCalls: [],
+        },
+      }),
+      this.agentEvent(agentId, agentSessionId, 'step.completed', { stepId }),
+      this.agentEvent(agentId, agentSessionId, 'turn.completed', {
+        turnId,
+        finalMessageId: assistantId,
+        usage: options.usage ?? { inputTokens: 10, outputTokens: 5, accuracy: 'reported' },
+      }),
+    ];
+  }
+}
+
+function apply(state: ProjectionState, events: readonly RuntimeEvent[]): ProjectionState {
+  return projectBatch(state, events, canonicalJson);
+}
+
 it('copies only dictionaries touched by actual events and keeps unchanged index dictionaries shared', () => {
   const initial = initialProjection();
   const created = projectBatchWithChanges(
@@ -59,10 +496,10 @@ it('copies only dictionaries touched by actual events and keeps unchanged index 
         'workspace.created',
         {
           workspace: {
-            id: 'workspace' as import('@saturn-universe/core').WorkspaceId,
+            id: 'workspace' as WorkspaceId,
             rootUri: 'file:///fixture',
             status: 'open',
-            createdAt: '2026-01-01T00:00:00Z',
+            createdAt: TS,
           },
         },
         1,
@@ -88,10 +525,10 @@ it('supports frozen previous maps and never mutates them when a later event fail
     'workspace.created',
     {
       workspace: {
-        id: 'workspace' as import('@saturn-universe/core').WorkspaceId,
+        id: 'workspace' as WorkspaceId,
         rootUri: 'file:///fixture',
         status: 'open',
-        createdAt: '2026-01-01T00:00:00Z',
+        createdAt: TS,
       },
     },
     1,
@@ -104,342 +541,57 @@ it('supports frozen previous maps and never mutates them when a later event fail
 
 it('projects dynamic planner runs for both single and team decisions', () => {
   expect(coreProjectionVersion).toBe(12);
-  const workspaceId = 'workspace' as WorkspaceId;
-  const sessionId = 'session' as SessionId;
   const mainAgentId = 'agent-main' as AgentId;
-  const mainAgentSessionId = 'as-main' as AgentSessionId;
+  const mainAs = 'as-main' as AgentSessionId;
   const plannerAgentId = 'agent-planner' as AgentId;
-  const plannerAgentSessionId = 'as-planner' as AgentSessionId;
+  const plannerAs = 'as-planner' as AgentSessionId;
   const runId = 'run-1' as RunId;
   const mainTurnId = 'turn-main' as TurnId;
-  const mainMessageId = 'msg-main' as MessageId;
+  const mainMsgId = 'msg-main' as MessageId;
   const plannerTurnId = 'turn-planner' as TurnId;
-  const plannerMessageId = 'msg-planner' as MessageId;
+  const plannerMsgId = 'msg-planner' as MessageId;
 
-  const baseConfig: RunConfig = {
-    modeRef: 'm1',
-    planner: { mode: 'auto', maxMembers: 4, concurrency: 2 },
-    model: { providerId: 'p', modelId: 'm', profileRef: 'prof' },
-    policyVersion: '1',
+  const baseConfig = makeRunConfig({
     toolSetVersion: '1',
-    limits: {
-      maxModelAttempts: 10,
-      maxToolCalls: 10,
-      maxSteps: 10,
-      maxTotalTokens: 10000,
-      wallTimeMs: 60000,
-      modelTimeoutMs: 10000,
-      toolTimeoutMs: 10000,
-      maxParallelTools: 2,
-    },
-    retry: { modelMaxAttemptsPerCall: 1, toolMaxAttemptsPerCall: 1, baseDelayMs: 10, maxDelayMs: 10 },
-    responses: { storage: 'local_stateless' },
-  };
-  const runScope = { kind: 'run' as const, workspaceId, sessionId, runId };
-  const mainScope = {
-    kind: 'agent_session' as const,
-    workspaceId,
-    sessionId,
-    agentId: mainAgentId,
-    agentSessionId: mainAgentSessionId,
-  };
-  const mainRunScope = { ...mainScope, runId };
-  const plannerRunScope = {
-    kind: 'agent_session' as const,
-    workspaceId,
-    sessionId,
-    runId,
-    agentId: plannerAgentId,
-    agentSessionId: plannerAgentSessionId,
-  };
+    planner: { mode: 'auto', maxMembers: 4, concurrency: 2 },
+  });
+  const b = new ScenarioBuilder({ sessionId: 'session' as SessionId, runId, config: baseConfig });
 
-  let state = projectBatch(
-    initialProjection(),
-    [
-      fact(
-        'workspace.created',
-        {
-          workspace: {
-            id: workspaceId,
-            rootUri: 'file:///fixture',
-            status: 'open',
-            createdAt: '2026-01-01T00:00:00Z',
-          },
-        },
-        1,
-      ),
-      fact(
-        'agent.created',
-        {
-          agent: {
-            id: mainAgentId,
-            workspaceId,
-            role: 'main',
-            defaultScope: 'session',
-            modeRef: 'm1',
-            createdAt: '2026-01-01T00:00:00Z',
-          },
-        },
-        2,
-        { streamSeq: 2 },
-      ),
-      fact(
-        'session.created',
-        {
-          session: {
-            id: sessionId,
-            workspaceId,
-            title: 'S',
-            status: 'open',
-            createdAt: '2026-01-01T00:00:00Z',
-          },
-        },
-        3,
-        {
-          scope: { kind: 'session', workspaceId, sessionId },
-          stream: { kind: 'session', id: sessionId },
-          streamSeq: 1,
-        },
-      ),
-      fact(
-        'agent_session.created',
-        {
-          agentSession: {
-            id: mainAgentSessionId,
-            workspaceId,
-            agentId: mainAgentId,
-            owner: { scope: 'session', sessionId },
-            status: 'open',
-            createdAt: '2026-01-01T00:00:00Z',
-          },
-        },
-        4,
-        { scope: mainScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 1 },
-      ),
-      fact(
-        'session.agent.bound',
-        {
-          binding: { sessionId, agentId: mainAgentId, agentSessionId: mainAgentSessionId, role: 'main' },
-        },
-        5,
-        {
-          scope: { kind: 'session', workspaceId, sessionId },
-          stream: { kind: 'session', id: sessionId },
-          streamSeq: 2,
-        },
-      ),
-    ],
-    canonicalJson,
-  );
-
-  state = projectBatch(
-    state,
-    [
-      fact(
-        'run.created',
-        { runId, inputMessageId: mainMessageId, workingDirectoryUri: 'file:///fixture' },
-        6,
-        {
-          scope: runScope,
-          stream: { kind: 'run', id: runId },
-          streamSeq: 1,
-        },
-      ),
-      fact(
-        'run.agent.attached',
-        {
-          membership: {
-            runId,
-            agentId: mainAgentId,
-            agentSessionId: mainAgentSessionId,
-            role: 'main',
-            config: baseConfig,
-          },
-        },
-        7,
-        { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 2 },
-      ),
-      fact(
-        'agent.created',
-        {
-          agent: {
-            id: plannerAgentId,
-            workspaceId,
-            role: 'specialist',
-            defaultScope: 'run',
-            modeRef: 'planner@1',
-            createdAt: '2026-01-01T00:00:00Z',
-          },
-        },
-        8,
-        { streamSeq: 3 },
-      ),
-      fact(
-        'agent_session.created',
-        {
-          agentSession: {
-            id: plannerAgentSessionId,
-            workspaceId,
-            agentId: plannerAgentId,
-            owner: { scope: 'run', sessionId, runId },
-            status: 'open',
-            createdAt: '2026-01-01T00:00:00Z',
-          },
-        },
-        9,
-        {
-          scope: plannerRunScope,
-          stream: { kind: 'agent_session', id: plannerAgentSessionId },
-          streamSeq: 1,
-        },
-      ),
-      fact(
-        'run.agent.attached',
-        {
-          membership: {
-            runId,
-            agentId: plannerAgentId,
-            agentSessionId: plannerAgentSessionId,
-            role: 'worker',
-            config: { ...baseConfig, modeRef: 'planner@1' },
-          },
-        },
-        10,
-        { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 3 },
-      ),
-      fact('turn.queued', { turnId: mainTurnId, ordinal: 1, inputMessageId: mainMessageId }, 11, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 2,
-      }),
-      fact(
-        'message.user.added',
-        {
-          message: {
-            id: mainMessageId,
-            agentSessionId: mainAgentSessionId,
-            runId,
-            turnId: mainTurnId,
-            role: 'user',
-            content: [{ type: 'text', text: 'hi' }],
-          },
-        },
-        12,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 3 },
-      ),
-      fact('run.started', { startedAt: '2026-01-01T00:00:01Z' }, 13, {
-        scope: runScope,
-        stream: { kind: 'run', id: runId },
-        streamSeq: 4,
-      }),
-      fact('turn.queued', { turnId: plannerTurnId, ordinal: 1, inputMessageId: plannerMessageId }, 14, {
-        scope: plannerRunScope,
-        stream: { kind: 'agent_session', id: plannerAgentSessionId },
-        streamSeq: 2,
-      }),
-      fact(
-        'message.user.added',
-        {
-          message: {
-            id: plannerMessageId,
-            agentSessionId: plannerAgentSessionId,
-            runId,
-            turnId: plannerTurnId,
-            role: 'user',
-            content: [{ type: 'text', text: 'plan' }],
-          },
-        },
-        15,
-        {
-          scope: plannerRunScope,
-          stream: { kind: 'agent_session', id: plannerAgentSessionId },
-          streamSeq: 3,
-        },
-      ),
-    ],
-    canonicalJson,
-  );
+  let state = apply(initialProjection(), b.bootstrapWorkspaceAndSession(mainAgentId, mainAs, 'S'));
+  state = apply(state, [
+    ...b.createRunAndAttachMain(mainAgentId, mainAs, mainMsgId),
+    ...b.attachRunAgent({
+      agentId: plannerAgentId,
+      agentSessionId: plannerAs,
+      agentRole: 'specialist',
+      modeRef: 'planner@1',
+      config: { ...baseConfig, modeRef: 'planner@1' },
+    }),
+    ...b.queueTurn(mainAgentId, mainAs, mainTurnId, 1, mainMsgId, 'hi'),
+    b.runEvent('run.started', { startedAt: '2026-01-01T00:00:01Z' }),
+    ...b.queueTurn(plannerAgentId, plannerAs, plannerTurnId, 1, plannerMsgId, 'plan'),
+  ]);
 
   // Team decision attaches workers atomically with run.team.planned
   const team = { members: [{ id: 'w1', parent: 'main', task: 'work 1' }], concurrency: 2 };
-  const workerAgentId = 'agent-w1' as AgentId;
-  const workerAgentSessionId = 'as-w1' as AgentSessionId;
   const { planner: _planner, ...restConfig } = baseConfig;
-  const workerConfig = { ...restConfig, team };
-  const withTeam = projectBatch(
-    state,
-    [
-      fact(
-        'run.team.planned',
-        {
-          plannerAgentSessionId,
-          decision: 'team',
-          reason: 'Parallelizable',
-          summary: 'Summary',
-          team,
-        },
-        16,
-        { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 5 },
-      ),
-      fact(
-        'agent.created',
-        {
-          agent: {
-            id: workerAgentId,
-            workspaceId,
-            role: 'worker',
-            defaultScope: 'run',
-            modeRef: 'm1',
-            createdAt: '2026-01-01T00:00:02Z',
-          },
-        },
-        17,
-        { streamSeq: 4 },
-      ),
-      fact(
-        'agent_session.created',
-        {
-          agentSession: {
-            id: workerAgentSessionId,
-            workspaceId,
-            agentId: workerAgentId,
-            owner: { scope: 'run', sessionId, runId },
-            status: 'open',
-            createdAt: '2026-01-01T00:00:02Z',
-          },
-        },
-        18,
-        {
-          scope: {
-            kind: 'agent_session',
-            workspaceId,
-            sessionId,
-            runId,
-            agentId: workerAgentId,
-            agentSessionId: workerAgentSessionId,
-          },
-          stream: { kind: 'agent_session', id: workerAgentSessionId },
-          streamSeq: 1,
-        },
-      ),
-      fact(
-        'run.agent.attached',
-        {
-          membership: {
-            runId,
-            agentId: workerAgentId,
-            agentSessionId: workerAgentSessionId,
-            role: 'worker',
-            teamMemberId: 'w1',
-            config: workerConfig,
-          },
-        },
-        19,
-        { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 6 },
-      ),
-    ],
-    canonicalJson,
-  );
+  const teamBranch = b.fork();
+  const withTeam = apply(state, [
+    teamBranch.runEvent('run.team.planned', {
+      plannerAgentSessionId: plannerAs,
+      decision: 'team',
+      reason: 'Parallelizable',
+      summary: 'Summary',
+      team,
+    }),
+    ...teamBranch.attachRunAgent({
+      agentId: 'agent-w1' as AgentId,
+      agentSessionId: 'as-w1' as AgentSessionId,
+      agentRole: 'worker',
+      teamMemberId: 'w1',
+      config: { ...restConfig, team },
+    }),
+  ]);
   expect(withTeam.teams[runId]?.members).toHaveLength(2);
   expect(withTeam.teams[runId]?.members[0]).toMatchObject({
     id: 'main',
@@ -447,70 +599,44 @@ it('projects dynamic planner runs for both single and team decisions', () => {
     status: 'queued',
   });
   expect(withTeam.teams[runId]?.plan).toMatchObject({
-    plannerAgentSessionId,
+    plannerAgentSessionId: plannerAs,
     decision: 'team',
     reason: 'Parallelizable',
     summary: 'Summary',
   });
 
   // Single decision creates a 1-member team with mainMember preserving mainTurn
-  const withSingle = projectBatch(
-    state,
-    [
-      fact(
-        'run.team.planned',
-        {
-          plannerAgentSessionId,
-          decision: 'single',
-          reason: 'Simple',
-          summary: 'Just do it',
-        },
-        16,
-        { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 5 },
-      ),
-    ],
-    canonicalJson,
-  );
+  const singleBranch = b.fork();
+  const withSingle = apply(state, [
+    singleBranch.runEvent('run.team.planned', {
+      plannerAgentSessionId: plannerAs,
+      decision: 'single',
+      reason: 'Simple',
+      summary: 'Just do it',
+    }),
+  ]);
   expect(withSingle.teams[runId]?.members).toHaveLength(1);
   expect(withSingle.teams[runId]?.tasks).toEqual([]);
   expect(withSingle.teams[runId]?.plan?.summary).toBe('Just do it');
 
   // Main turn can start on single plan without error
-  const afterMainStart = projectBatch(
-    withSingle,
-    [
-      fact('turn.started', { turnId: mainTurnId, startedAt: '2026-01-01T00:00:03Z' }, 17, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 4,
-      }),
-    ],
-    canonicalJson,
-  );
+  const afterMainStart = apply(withSingle, [singleBranch.startTurn(mainAgentId, mainAs, mainTurnId)]);
   expect(afterMainStart.teams[runId]?.members[0]?.status).toBe('running');
 
   // Structured planner fields and fallback flag are projected onto TeamPlanState
-  const withStructuredSingle = projectBatch(
-    state,
-    [
-      fact(
-        'run.team.planned',
-        {
-          plannerAgentSessionId,
-          decision: 'single',
-          reason: 'Researched workspace',
-          summary: 'Fix parser',
-          fallback: false,
-          evidence: ['  packages/core/src/index.ts:10  '],
-          executionSteps: ['Edit index.ts', 'Run vitest'],
-          verificationCriteria: ['vitest passes'],
-        },
-        16,
-        { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 5 },
-      ),
-    ],
-    canonicalJson,
-  );
+  const structuredBranch = b.fork();
+  const withStructuredSingle = apply(state, [
+    structuredBranch.runEvent('run.team.planned', {
+      plannerAgentSessionId: plannerAs,
+      decision: 'single',
+      reason: 'Researched workspace',
+      summary: 'Fix parser',
+      fallback: false,
+      evidence: ['  packages/core/src/index.ts:10  '],
+      executionSteps: ['Edit index.ts', 'Run vitest'],
+      verificationCriteria: ['vitest passes'],
+    }),
+  ]);
   expect(withStructuredSingle.teams[runId]?.plan).toMatchObject({
     decision: 'single',
     fallback: false,
@@ -520,271 +646,60 @@ it('projects dynamic planner runs for both single and team decisions', () => {
   });
 
   // Fallback cannot be set on team decision
+  const invalidFallbackBranch = b.fork();
   expect(() =>
-    projectBatch(
-      state,
-      [
-        fact(
-          'run.team.planned',
-          {
-            plannerAgentSessionId,
-            decision: 'team',
-            reason: 'Invalid fallback',
-            fallback: true,
-            team,
-          },
-          16,
-          { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 5 },
-        ),
-      ],
-      canonicalJson,
-    ),
+    apply(state, [
+      invalidFallbackBranch.runEvent('run.team.planned', {
+        plannerAgentSessionId: plannerAs,
+        decision: 'team',
+        reason: 'Invalid fallback',
+        fallback: true,
+        team,
+      }),
+    ]),
   ).toThrow(/fallback plan must be single/);
 
   // Main turn in single-plan run can complete and then accept a durable continuation turn
-  const requestId = 'req-1' as import('@saturn-universe/core').RequestId;
-  const stepId = 'step-1' as import('@saturn-universe/core').StepId;
-  const assistantId = 'msg-asst-1' as MessageId;
-  const contTurnId = 'turn-main-2' as TurnId;
-  const contMsgId = 'msg-main-2' as MessageId;
-  const contReqId = 'req-2' as import('@saturn-universe/core').RequestId;
-  const contStepId = 'step-2' as import('@saturn-universe/core').StepId;
-  const contAsstId = 'msg-asst-2' as MessageId;
-
-  const modelReq = {
-    id: requestId,
-    callGroupId: 'cg-1',
-    attempt: 1,
-    agentSessionId: mainAgentSessionId,
-    runId,
-    turnId: mainTurnId,
-    model: baseConfig.model,
-    binding: {
-      profileId: 'p',
-      profileRevision: '1',
-      endpointFingerprint: 'fp',
-      credentialScopeRef: 'cred',
-      modelId: 'm',
-      codecId: 'saturn-responses',
-      codecVersion: 1,
-      compatibilityKey: 'ck',
-      capabilityDigest: 'cd',
-    },
-    responses: {
-      version: 1 as const,
-      binding: {
-        profileId: 'p',
-        profileRevision: '1',
-        endpointFingerprint: 'fp',
-        credentialScopeRef: 'cred',
-        modelId: 'm',
-        codecId: 'saturn-responses',
-        codecVersion: 1,
-        compatibilityKey: 'ck',
-        capabilityDigest: 'cd',
-      },
-      epochId: 'ep-1',
-      decision: { kind: 'new' as const },
-      fullInputDigest: canonicalJson([]),
-      configurationDigest: 'cfg',
-      replaySources: [],
-      transport: { kind: 'local_replay' as const },
-    },
-    responsesOptions: baseConfig.responses,
-    output: { kind: 'text' as const },
-    maxOutputTokens: 100,
-    budget: { estimatedInputTokens: 10, reservedTotalTokens: 110, accuracy: 'tokenizer' as const },
-    context: { surfaceSeq: 4, selectedMessageIds: [], assemblyHash: 'ah', providerVersions: {} },
-  };
-  const outputItems = [
-    {
-      kind: 'message' as const,
-      value: {
-        type: 'message' as const,
-        role: 'assistant' as const,
-        id: 'item-1',
-        content: [{ type: 'output_text', text: 'partial' }],
-      },
-    },
-  ];
-  const modelResp = {
-    requestId,
-    providerResponseId: 'resp-1',
-    content: [{ type: 'text' as const, text: 'partial' }],
-    toolCalls: [],
-    turnDisposition: 'final' as const,
-    finishReason: 'stop' as const,
-    usage: { inputTokens: 10, outputTokens: 5, accuracy: 'reported' as const },
-    continuation: {
-      version: 1 as const,
-      protocol: 'openai-responses' as const,
-      binding: modelReq.binding,
-      epochId: 'ep-1',
-      responseId: 'resp-1',
-      sourceRequestId: requestId,
-      requestInputDigest: modelReq.responses.fullInputDigest,
-      configurationDigest: 'cfg',
-      outputItems,
-      outputDigest: canonicalJson(outputItems.map((i) => i.value)),
-      providerMetadata: {},
-      capture: { source: 'wire_json' as const, complete: true as const },
-    },
-  };
-
-  let continued = projectBatch(
+  let continued = apply(
     afterMainStart,
-    [
-      fact(
-        'step.started',
-        { step: { id: stepId, turnId: mainTurnId, ordinal: 1, kind: 'model', status: 'running' } },
-        18,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 5 },
-      ),
-      fact('model.requested', { stepId, request: modelReq }, 19, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 6,
-      }),
-      fact('model.responded', { stepId, response: modelResp }, 20, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 7,
-      }),
-      fact(
-        'message.assistant.added',
-        {
-          requestId,
-          message: {
-            id: assistantId,
-            agentSessionId: mainAgentSessionId,
-            runId,
-            turnId: mainTurnId,
-            role: 'assistant',
-            content: [{ type: 'text', text: 'partial' }],
-            toolCalls: [],
-          },
-        },
-        21,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 8 },
-      ),
-      fact('step.completed', { stepId }, 22, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 9,
-      }),
-      fact(
-        'turn.completed',
-        {
-          turnId: mainTurnId,
-          finalMessageId: assistantId,
-          usage: { inputTokens: 10, outputTokens: 5, accuracy: 'reported' },
-        },
-        23,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 10 },
-      ),
-    ],
-    canonicalJson,
+    singleBranch.completeModelTurn({
+      agentId: mainAgentId,
+      agentSessionId: mainAs,
+      turnId: mainTurnId,
+      stepId: 'step-1' as StepId,
+      requestId: 'req-1' as RequestId,
+      assistantId: 'msg-asst-1' as MessageId,
+      responseId: 'resp-1',
+      text: 'partial',
+      surfaceSeq: 4,
+    }),
   );
   expect(continued.teams[runId]?.members[0]?.status).toBe('completed');
 
-  const contReq = {
-    ...modelReq,
-    id: contReqId,
-    callGroupId: 'cg-2',
-    turnId: contTurnId,
-    context: { ...modelReq.context, surfaceSeq: 13 },
-  };
-  const contResp = {
-    ...modelResp,
-    requestId: contReqId,
-    providerResponseId: 'resp-2',
-    content: [{ type: 'text' as const, text: 'verified' }],
-    continuation: {
-      ...modelResp.continuation,
+  const contTurnId = 'turn-main-2' as TurnId;
+  continued = apply(continued, [
+    ...singleBranch.queueTurn(
+      mainAgentId,
+      mainAs,
+      contTurnId,
+      2,
+      'msg-main-2' as MessageId,
+      'Verify your fix',
+    ),
+    singleBranch.startTurn(mainAgentId, mainAs, contTurnId),
+    ...singleBranch.completeModelTurn({
+      agentId: mainAgentId,
+      agentSessionId: mainAs,
+      turnId: contTurnId,
+      stepId: 'step-2' as StepId,
+      requestId: 'req-2' as RequestId,
+      assistantId: 'msg-asst-2' as MessageId,
       responseId: 'resp-2',
-      sourceRequestId: contReqId,
-    },
-  };
-
-  continued = projectBatch(
-    continued,
-    [
-      fact('turn.queued', { turnId: contTurnId, ordinal: 2, inputMessageId: contMsgId }, 24, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 11,
-      }),
-      fact(
-        'message.user.added',
-        {
-          message: {
-            id: contMsgId,
-            agentSessionId: mainAgentSessionId,
-            runId,
-            turnId: contTurnId,
-            role: 'user',
-            content: [{ type: 'text', text: 'Verify your fix' }],
-          },
-        },
-        25,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 12 },
-      ),
-      fact('turn.started', { turnId: contTurnId, startedAt: '2026-01-01T00:00:04Z' }, 26, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 13,
-      }),
-      fact(
-        'step.started',
-        { step: { id: contStepId, turnId: contTurnId, ordinal: 1, kind: 'model', status: 'running' } },
-        27,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 14 },
-      ),
-      fact('model.requested', { stepId: contStepId, request: contReq }, 28, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 15,
-      }),
-      fact('model.responded', { stepId: contStepId, response: contResp }, 29, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 16,
-      }),
-      fact(
-        'message.assistant.added',
-        {
-          requestId: contReqId,
-          message: {
-            id: contAsstId,
-            agentSessionId: mainAgentSessionId,
-            runId,
-            turnId: contTurnId,
-            role: 'assistant',
-            content: [{ type: 'text', text: 'verified' }],
-            toolCalls: [],
-          },
-        },
-        30,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 17 },
-      ),
-      fact('step.completed', { stepId: contStepId }, 31, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 18,
-      }),
-      fact(
-        'turn.completed',
-        {
-          turnId: contTurnId,
-          finalMessageId: contAsstId,
-          usage: { inputTokens: 20, outputTokens: 10, accuracy: 'reported' },
-        },
-        32,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 19 },
-      ),
-    ],
-    canonicalJson,
-  );
+      text: 'verified',
+      surfaceSeq: 13,
+      usage: { inputTokens: 20, outputTokens: 10, accuracy: 'reported' },
+    }),
+  ]);
   expect(continued.teams[runId]?.members[0]).toMatchObject({
     id: 'main',
     turnId: contTurnId,
@@ -793,303 +708,72 @@ it('projects dynamic planner runs for both single and team decisions', () => {
 });
 
 it('projects run.search.* lifecycle and ignores search branch turns in team projection', () => {
-  const workspaceId = 'workspace' as WorkspaceId;
-  const sessionId = 'session' as SessionId;
   const mainAgentId = 'agent-main' as AgentId;
-  const mainAgentSessionId = 'as-main' as AgentSessionId;
+  const mainAs = 'as-main' as AgentSessionId;
   const branchAgentId = 'agent-b1' as AgentId;
-  const branchAgentSessionId = 'as-b1' as AgentSessionId;
+  const branchAs = 'as-b1' as AgentSessionId;
   const runId = 'run-search' as RunId;
-  const mainTurnId = 'turn-main' as TurnId;
   const mainMsgId = 'msg-main' as MessageId;
-  const branchTurnId = 'turn-b1' as TurnId;
-  const branchMsgId = 'msg-b1' as MessageId;
 
-  const baseConfig: RunConfig = {
-    modeRef: 'm1',
-    search: { mode: 'selective', isolation: 'isolated' },
-    model: { providerId: 'p', modelId: 'm', profileRef: 'prof' },
-    policyVersion: '1',
-    toolSetVersion: '4',
-    limits: {
-      maxModelAttempts: 10,
-      maxToolCalls: 10,
-      maxSteps: 10,
-      maxTotalTokens: 10000,
-      wallTimeMs: 60000,
-      modelTimeoutMs: 10000,
-      toolTimeoutMs: 10000,
-      maxParallelTools: 2,
-    },
-    retry: { modelMaxAttemptsPerCall: 1, toolMaxAttemptsPerCall: 1, baseDelayMs: 10, maxDelayMs: 10 },
-    responses: { storage: 'local_stateless' },
-  };
-  const runScope = { kind: 'run' as const, workspaceId, sessionId, runId };
-  const mainScope = {
-    kind: 'agent_session' as const,
-    workspaceId,
-    sessionId,
-    agentId: mainAgentId,
-    agentSessionId: mainAgentSessionId,
-  };
-  const branchRunScope = {
-    kind: 'agent_session' as const,
-    workspaceId,
-    sessionId,
+  const b = new ScenarioBuilder({
+    sessionId: 'session' as SessionId,
     runId,
-    agentId: branchAgentId,
-    agentSessionId: branchAgentSessionId,
-  };
+    config: makeRunConfig({ search: { mode: 'selective', isolation: 'isolated' } }),
+  });
 
-  const state = projectBatch(
-    initialProjection(),
-    [
-      fact(
-        'workspace.created',
-        {
-          workspace: {
-            id: workspaceId,
-            rootUri: 'file:///fixture',
-            status: 'open',
-            createdAt: '2026-01-01T00:00:00Z',
-          },
-        },
-        1,
-      ),
-      fact(
-        'agent.created',
-        {
-          agent: {
-            id: mainAgentId,
-            workspaceId,
-            role: 'main',
-            defaultScope: 'session',
-            modeRef: 'm1',
-            createdAt: '2026-01-01T00:00:00Z',
-          },
-        },
-        2,
-        { streamSeq: 2 },
-      ),
-      fact(
-        'session.created',
-        {
-          session: {
-            id: sessionId,
-            workspaceId,
-            title: 'Search',
-            status: 'open',
-            createdAt: '2026-01-01T00:00:00Z',
-          },
-        },
-        3,
-        {
-          scope: { kind: 'session', workspaceId, sessionId },
-          stream: { kind: 'session', id: sessionId },
-          streamSeq: 1,
-        },
-      ),
-      fact(
-        'agent_session.created',
-        {
-          agentSession: {
-            id: mainAgentSessionId,
-            workspaceId,
-            agentId: mainAgentId,
-            owner: { scope: 'session', sessionId },
-            status: 'open',
-            createdAt: '2026-01-01T00:00:00Z',
-          },
-        },
-        4,
-        { scope: mainScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 1 },
-      ),
-      fact(
-        'session.agent.bound',
-        { binding: { sessionId, agentId: mainAgentId, agentSessionId: mainAgentSessionId, role: 'main' } },
-        5,
-        {
-          scope: { kind: 'session', workspaceId, sessionId },
-          stream: { kind: 'session', id: sessionId },
-          streamSeq: 2,
-        },
-      ),
-      fact('run.created', { runId, inputMessageId: mainMsgId, workingDirectoryUri: 'file:///fixture' }, 6, {
-        scope: runScope,
-        stream: { kind: 'run', id: runId },
-        streamSeq: 1,
-      }),
-      fact(
-        'run.agent.attached',
-        {
-          membership: {
-            runId,
-            agentId: mainAgentId,
-            agentSessionId: mainAgentSessionId,
-            role: 'main',
-            config: baseConfig,
-          },
-        },
-        7,
-        { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 2 },
-      ),
-      fact('turn.queued', { turnId: mainTurnId, ordinal: 1, inputMessageId: mainMsgId }, 8, {
-        scope: { ...mainScope, runId },
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 2,
-      }),
-      fact(
-        'message.user.added',
-        {
-          message: {
-            id: mainMsgId,
-            agentSessionId: mainAgentSessionId,
-            runId,
-            turnId: mainTurnId,
-            role: 'user',
-            content: [{ type: 'text', text: 'fix bug' }],
-          },
-        },
-        9,
-        {
-          scope: { ...mainScope, runId },
-          stream: { kind: 'agent_session', id: mainAgentSessionId },
-          streamSeq: 3,
-        },
-      ),
-      fact('run.started', { startedAt: '2026-01-01T00:00:01Z' }, 10, {
-        scope: runScope,
-        stream: { kind: 'run', id: runId },
-        streamSeq: 3,
-      }),
-      fact(
-        'run.search.started',
-        {
-          searchId: 'main-b1',
-          trigger: 'consecutive_failures',
-          anchorAgentSessionId: mainAgentSessionId,
-          goal: 'fix bug',
-          isolation: 'isolated',
-          maxRollouts: 4,
-          branchFactor: 2,
-          maxDepth: 2,
-          concurrency: 2,
-        },
-        11,
-        { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 4 },
-      ),
-      fact(
-        'agent.created',
-        {
-          agent: {
-            id: branchAgentId,
-            workspaceId,
-            role: 'specialist',
-            defaultScope: 'run',
-            modeRef: 'm1',
-            createdAt: '2026-01-01T00:00:02Z',
-          },
-        },
-        12,
-        { streamSeq: 3 },
-      ),
-      fact(
-        'agent_session.created',
-        {
-          agentSession: {
-            id: branchAgentSessionId,
-            workspaceId,
-            agentId: branchAgentId,
-            owner: { scope: 'run', sessionId, runId },
-            status: 'open',
-            createdAt: '2026-01-01T00:00:02Z',
-          },
-        },
-        13,
-        { scope: branchRunScope, stream: { kind: 'agent_session', id: branchAgentSessionId }, streamSeq: 1 },
-      ),
-      fact(
-        'run.agent.attached',
-        {
-          membership: {
-            runId,
-            agentId: branchAgentId,
-            agentSessionId: branchAgentSessionId,
-            role: 'worker',
-            searchBranchId: 'b1',
-            branchWorkingDirectoryUri: 'file:///fixture/.saturn/branches/main-b1/b1',
-            config: baseConfig,
-          },
-        },
-        14,
-        { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 5 },
-      ),
-      fact('turn.queued', { turnId: branchTurnId, ordinal: 1, inputMessageId: branchMsgId }, 15, {
-        scope: branchRunScope,
-        stream: { kind: 'agent_session', id: branchAgentSessionId },
-        streamSeq: 2,
-      }),
-      fact(
-        'message.user.added',
-        {
-          message: {
-            id: branchMsgId,
-            agentSessionId: branchAgentSessionId,
-            runId,
-            turnId: branchTurnId,
-            role: 'user',
-            content: [{ type: 'text', text: 'hypothesis 1' }],
-          },
-        },
-        16,
-        { scope: branchRunScope, stream: { kind: 'agent_session', id: branchAgentSessionId }, streamSeq: 3 },
-      ),
-      fact(
-        'run.search.branch.created',
-        {
-          searchId: 'main-b1',
-          branchId: 'b1',
-          parentBranchId: null,
-          depth: 1,
-          mode: 'wider',
-          hypothesis: 'Check parser off-by-one',
-          strategy: 'Inspect parser.ts',
-          agentSessionId: branchAgentSessionId,
-          workspaceKind: 'shallow_copy',
-        },
-        17,
-        { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 6 },
-      ),
-      fact(
-        'run.search.branch.evaluated',
-        {
-          searchId: 'main-b1',
-          branchId: 'b1',
-          hardScore: 1,
-          softScore: 0.9,
-          combinedScore: 0.97,
-          verdict: 'solved',
-          summary: 'Fixed parser and all tests pass',
-        },
-        18,
-        { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 7 },
-      ),
-      fact(
-        'run.search.converged',
-        {
-          searchId: 'main-b1',
-          winnerBranchId: 'b1',
-          outcome: 'solved',
-          winnerSummary: 'Fixed parser and all tests pass',
-          mergedReflections: [],
-          mergedFiles: ['src/parser.ts'],
-        },
-        19,
-        { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 8 },
-      ),
-    ],
-    canonicalJson,
-  );
+  const state = apply(initialProjection(), [
+    ...b.bootstrapWorkspaceAndSession(mainAgentId, mainAs, 'Search'),
+    ...b.createRunAndAttachMain(mainAgentId, mainAs, mainMsgId),
+    ...b.queueTurn(mainAgentId, mainAs, 'turn-main' as TurnId, 1, mainMsgId, 'fix bug'),
+    b.runEvent('run.started', { startedAt: '2026-01-01T00:00:01Z' }),
+    b.runEvent('run.search.started', {
+      searchId: 'main-b1',
+      trigger: 'consecutive_failures',
+      anchorAgentSessionId: mainAs,
+      goal: 'fix bug',
+      isolation: 'isolated',
+      maxRollouts: 4,
+      branchFactor: 2,
+      maxDepth: 2,
+      concurrency: 2,
+    }),
+    ...b.attachRunAgent({
+      agentId: branchAgentId,
+      agentSessionId: branchAs,
+      agentRole: 'specialist',
+      searchBranchId: 'b1',
+      branchWorkingDirectoryUri: 'file:///fixture/.saturn/branches/main-b1/b1',
+    }),
+    ...b.queueTurn(branchAgentId, branchAs, 'turn-b1' as TurnId, 1, 'msg-b1' as MessageId, 'hypothesis 1'),
+    b.runEvent('run.search.branch.created', {
+      searchId: 'main-b1',
+      branchId: 'b1',
+      parentBranchId: null,
+      depth: 1,
+      mode: 'wider',
+      hypothesis: 'Check parser off-by-one',
+      strategy: 'Inspect parser.ts',
+      agentSessionId: branchAs,
+      workspaceKind: 'shallow_copy',
+    }),
+    b.runEvent('run.search.branch.evaluated', {
+      searchId: 'main-b1',
+      branchId: 'b1',
+      hardScore: 1,
+      softScore: 0.9,
+      combinedScore: 0.97,
+      verdict: 'solved',
+      summary: 'Fixed parser and all tests pass',
+    }),
+    b.runEvent('run.search.converged', {
+      searchId: 'main-b1',
+      winnerBranchId: 'b1',
+      outcome: 'solved',
+      winnerSummary: 'Fixed parser and all tests pass',
+      mergedReflections: [],
+      mergedFiles: ['src/parser.ts'],
+    }),
+  ]);
 
   expect(state.searches[runId]).toHaveLength(1);
   expect(state.searches[runId]![0]).toMatchObject({
@@ -1106,570 +790,103 @@ it('projects run.search.* lifecycle and ignores search branch turns in team proj
 });
 
 it('projects dynamic spawn_team from main without attaching the completed trigger turn', () => {
-  const workspaceId = 'workspace' as WorkspaceId;
-  const sessionId = 's-dyn' as SessionId;
   const mainAgentId = 'a-dyn-main' as AgentId;
-  const mainAgentSessionId = 'as-dyn-main' as AgentSessionId;
+  const mainAs = 'as-dyn-main' as AgentSessionId;
   const workerAgentId = 'a-dyn-w1' as AgentId;
-  const workerAgentSessionId = 'as-dyn-w1' as AgentSessionId;
+  const workerAs = 'as-dyn-w1' as AgentSessionId;
   const runId = 'r-dyn' as RunId;
   const turn1Id = 't-dyn-1' as TurnId;
   const msg1Id = 'm-dyn-1' as MessageId;
-  const req1Id = 'req-dyn-1' as import('@saturn-universe/core').RequestId;
-  const step1Id = 'step-dyn-1' as import('@saturn-universe/core').StepId;
-  const asst1Id = 'asst-dyn-1' as MessageId;
   const workerTurnId = 't-dyn-w1' as TurnId;
   const workerMsgId = 'm-dyn-w1' as MessageId;
-  const workerReqId = 'req-dyn-w1' as import('@saturn-universe/core').RequestId;
-  const workerStepId = 'step-dyn-w1' as import('@saturn-universe/core').StepId;
-  const workerAsstId = 'asst-dyn-w1' as MessageId;
   const turn2Id = 't-dyn-2' as TurnId;
   const msg2Id = 'm-dyn-2' as MessageId;
-  const req2Id = 'req-dyn-2' as import('@saturn-universe/core').RequestId;
-  const step2Id = 'step-dyn-2' as import('@saturn-universe/core').StepId;
-  const asst2Id = 'asst-dyn-2' as MessageId;
 
-  const baseConfig: RunConfig = {
-    modeRef: 'm1',
-    model: { providerId: 'p', modelId: 'm', profileRef: 'prof' },
-    policyVersion: '1',
-    toolSetVersion: '4',
-    limits: {
-      maxModelAttempts: 10,
-      maxToolCalls: 10,
-      maxSteps: 10,
-      maxTotalTokens: 10000,
-      wallTimeMs: 60000,
-      modelTimeoutMs: 10000,
-      toolTimeoutMs: 10000,
-      maxParallelTools: 2,
-    },
-    retry: { modelMaxAttemptsPerCall: 1, toolMaxAttemptsPerCall: 1, baseDelayMs: 10, maxDelayMs: 10 },
-    responses: { storage: 'local_stateless' },
-  };
-  const runScope = { kind: 'run' as const, workspaceId, sessionId, runId };
-  const mainSessionScope = {
-    kind: 'agent_session' as const,
-    workspaceId,
-    sessionId,
-    agentId: mainAgentId,
-    agentSessionId: mainAgentSessionId,
-  };
-  const mainRunScope = { ...mainSessionScope, runId };
-  const workerRunScope = {
-    kind: 'agent_session' as const,
-    workspaceId,
-    sessionId,
-    runId,
-    agentId: workerAgentId,
-    agentSessionId: workerAgentSessionId,
-  };
-  const binding = {
-    profileId: 'p',
-    profileRevision: '1',
-    endpointFingerprint: 'fp',
-    credentialScopeRef: 'cred',
-    modelId: 'm',
-    codecId: 'saturn-responses',
-    codecVersion: 1,
-    compatibilityKey: 'ck',
-    capabilityDigest: 'cd',
-  };
-  const makeResp = (
-    requestId: import('@saturn-universe/core').RequestId,
-    responseId: string,
-    text: string,
-  ) => {
-    const outputItems = [
-      {
-        kind: 'message' as const,
-        value: {
-          type: 'message' as const,
-          role: 'assistant' as const,
-          id: `item-${responseId}`,
-          content: [{ type: 'output_text', text }],
-        },
-      },
-    ];
-    return {
-      requestId,
-      providerResponseId: responseId,
-      content: [{ type: 'text' as const, text }],
-      toolCalls: [],
-      turnDisposition: 'final' as const,
-      finishReason: 'stop' as const,
-      usage: { inputTokens: 10, outputTokens: 5, accuracy: 'reported' as const },
-      continuation: {
-        version: 1 as const,
-        protocol: 'openai-responses' as const,
-        binding,
-        epochId: 'ep-1',
-        responseId,
-        sourceRequestId: requestId,
-        requestInputDigest: canonicalJson([]),
-        configurationDigest: 'cfg',
-        outputItems,
-        outputDigest: canonicalJson(outputItems.map((i) => i.value)),
-        providerMetadata: {},
-        capture: { source: 'wire_json' as const, complete: true as const },
-      },
-    };
-  };
-  const makeReq = (
-    id: import('@saturn-universe/core').RequestId,
-    agentSessionId: AgentSessionId,
-    turnId: TurnId,
-    surfaceSeq: number,
-  ) => ({
-    id,
-    callGroupId: `cg-${id}`,
-    attempt: 1,
-    agentSessionId,
-    runId,
-    turnId,
-    model: baseConfig.model,
-    binding,
-    responses: {
-      version: 1 as const,
-      binding,
-      epochId: 'ep-1',
-      decision: { kind: 'new' as const },
-      fullInputDigest: canonicalJson([]),
-      configurationDigest: 'cfg',
-      replaySources: [],
-      transport: { kind: 'local_replay' as const },
-    },
-    responsesOptions: baseConfig.responses,
-    output: { kind: 'text' as const },
-    maxOutputTokens: 100,
-    budget: { estimatedInputTokens: 10, reservedTotalTokens: 110, accuracy: 'tokenizer' as const },
-    context: { surfaceSeq, selectedMessageIds: [], assemblyHash: 'ah', providerVersions: {} },
-  });
-
+  const baseConfig = makeRunConfig();
   const teamConfig = { members: [{ id: 'w1', parent: 'main', task: 'Do W1' }] };
+  const b = new ScenarioBuilder({ sessionId: 's-dyn' as SessionId, runId, config: baseConfig });
 
-  const afterSpawn = projectBatch(
-    initialProjection(),
-    [
-      fact(
-        'workspace.created',
-        {
-          workspace: {
-            id: workspaceId,
-            rootUri: 'file:///fixture',
-            status: 'open',
-            createdAt: '2026-01-01T00:00:00Z',
-          },
-        },
-        1,
-      ),
-      fact(
-        'agent.created',
-        {
-          agent: {
-            id: mainAgentId,
-            workspaceId,
-            role: 'main',
-            defaultScope: 'session',
-            modeRef: 'm1',
-            createdAt: '2026-01-01T00:00:00Z',
-          },
-        },
-        2,
-        { streamSeq: 2 },
-      ),
-      fact(
-        'session.created',
-        {
-          session: {
-            id: sessionId,
-            workspaceId,
-            title: 'Dynamic team',
-            status: 'open',
-            createdAt: '2026-01-01T00:00:00Z',
-          },
-        },
-        3,
-        {
-          scope: { kind: 'session', workspaceId, sessionId },
-          stream: { kind: 'session', id: sessionId },
-          streamSeq: 1,
-        },
-      ),
-      fact(
-        'agent_session.created',
-        {
-          agentSession: {
-            id: mainAgentSessionId,
-            workspaceId,
-            agentId: mainAgentId,
-            owner: { scope: 'session', sessionId },
-            status: 'open',
-            createdAt: '2026-01-01T00:00:00Z',
-          },
-        },
-        4,
-        { scope: mainSessionScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 1 },
-      ),
-      fact(
-        'session.agent.bound',
-        { binding: { sessionId, agentId: mainAgentId, agentSessionId: mainAgentSessionId, role: 'main' } },
-        5,
-        {
-          scope: { kind: 'session', workspaceId, sessionId },
-          stream: { kind: 'session', id: sessionId },
-          streamSeq: 2,
-        },
-      ),
-      fact('run.created', { runId, inputMessageId: msg1Id, workingDirectoryUri: 'file:///fixture' }, 6, {
-        scope: runScope,
-        stream: { kind: 'run', id: runId },
-        streamSeq: 1,
-      }),
-      fact(
-        'run.agent.attached',
-        {
-          membership: {
-            runId,
-            agentId: mainAgentId,
-            agentSessionId: mainAgentSessionId,
-            role: 'main',
-            config: baseConfig,
-          },
-        },
-        7,
-        { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 2 },
-      ),
-      fact('turn.queued', { turnId: turn1Id, ordinal: 1, inputMessageId: msg1Id }, 8, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 2,
-      }),
-      fact(
-        'message.user.added',
-        {
-          message: {
-            id: msg1Id,
-            agentSessionId: mainAgentSessionId,
-            runId,
-            turnId: turn1Id,
-            role: 'user',
-            content: [{ type: 'text', text: 'do work' }],
-          },
-        },
-        9,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 3 },
-      ),
-      fact('run.started', { startedAt: '2026-01-01T00:00:01Z' }, 10, {
-        scope: runScope,
-        stream: { kind: 'run', id: runId },
-        streamSeq: 3,
-      }),
-      fact('turn.started', { turnId: turn1Id, startedAt: '2026-01-01T00:00:01Z' }, 11, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 4,
-      }),
-      fact(
-        'step.started',
-        { step: { id: step1Id, turnId: turn1Id, ordinal: 1, kind: 'model', status: 'running' } },
-        12,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 5 },
-      ),
-      fact(
-        'model.requested',
-        { stepId: step1Id, request: makeReq(req1Id, mainAgentSessionId, turn1Id, 4) },
-        13,
-        {
-          scope: mainRunScope,
-          stream: { kind: 'agent_session', id: mainAgentSessionId },
-          streamSeq: 6,
-        },
-      ),
-      fact('model.responded', { stepId: step1Id, response: makeResp(req1Id, 'r1', 'spawning') }, 14, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 7,
-      }),
-      fact(
-        'message.assistant.added',
-        {
-          requestId: req1Id,
-          message: {
-            id: asst1Id,
-            agentSessionId: mainAgentSessionId,
-            runId,
-            turnId: turn1Id,
-            role: 'assistant',
-            content: [{ type: 'text', text: 'spawning' }],
-            toolCalls: [],
-          },
-        },
-        15,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 8 },
-      ),
-      fact('step.completed', { stepId: step1Id }, 16, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 9,
-      }),
-      fact(
-        'turn.completed',
-        {
-          turnId: turn1Id,
-          finalMessageId: asst1Id,
-          usage: { inputTokens: 10, outputTokens: 5, accuracy: 'reported' },
-        },
-        17,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 10 },
-      ),
-      fact(
-        'run.team.planned',
-        {
-          plannerAgentSessionId: mainAgentSessionId,
-          decision: 'team',
-          reason: 'Dynamic split',
-          team: teamConfig,
-        },
-        18,
-        { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 4 },
-      ),
-      fact(
-        'agent.created',
-        {
-          agent: {
-            id: workerAgentId,
-            workspaceId,
-            role: 'worker',
-            defaultScope: 'run',
-            modeRef: 'm1',
-            createdAt: '2026-01-01T00:00:02Z',
-          },
-        },
-        19,
-        { streamSeq: 3 },
-      ),
-      fact(
-        'agent_session.created',
-        {
-          agentSession: {
-            id: workerAgentSessionId,
-            workspaceId,
-            agentId: workerAgentId,
-            owner: { scope: 'run', sessionId, runId },
-            status: 'open',
-            createdAt: '2026-01-01T00:00:02Z',
-          },
-        },
-        20,
-        { scope: workerRunScope, stream: { kind: 'agent_session', id: workerAgentSessionId }, streamSeq: 1 },
-      ),
-      fact(
-        'run.agent.attached',
-        {
-          membership: {
-            runId,
-            agentId: workerAgentId,
-            agentSessionId: workerAgentSessionId,
-            role: 'worker',
-            teamMemberId: 'w1',
-            config: { ...baseConfig, team: teamConfig },
-          },
-        },
-        21,
-        { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 5 },
-      ),
-    ],
-    canonicalJson,
-  );
+  const afterSpawn = apply(initialProjection(), [
+    ...b.bootstrapWorkspaceAndSession(mainAgentId, mainAs, 'Dynamic team'),
+    ...b.createRunAndAttachMain(mainAgentId, mainAs, msg1Id),
+    ...b.queueTurn(mainAgentId, mainAs, turn1Id, 1, msg1Id, 'do work'),
+    b.runEvent('run.started', { startedAt: '2026-01-01T00:00:01Z' }),
+    b.startTurn(mainAgentId, mainAs, turn1Id),
+    ...b.completeModelTurn({
+      agentId: mainAgentId,
+      agentSessionId: mainAs,
+      turnId: turn1Id,
+      stepId: 'step-dyn-1' as StepId,
+      requestId: 'req-dyn-1' as RequestId,
+      assistantId: 'asst-dyn-1' as MessageId,
+      responseId: 'r1',
+      text: 'spawning',
+      surfaceSeq: 4,
+    }),
+    b.runEvent('run.team.planned', {
+      plannerAgentSessionId: mainAs,
+      decision: 'team',
+      reason: 'Dynamic split',
+      team: teamConfig,
+    }),
+    ...b.attachRunAgent({
+      agentId: workerAgentId,
+      agentSessionId: workerAs,
+      agentRole: 'worker',
+      teamMemberId: 'w1',
+      config: { ...baseConfig, team: teamConfig },
+    }),
+  ]);
 
   expect(afterSpawn.teams[runId]?.members[0]).toEqual({
     id: 'main',
     parent: null,
-    agentSessionId: mainAgentSessionId,
+    agentSessionId: mainAs,
     status: 'waiting',
   });
   expect(afterSpawn.teams[runId]?.members[1]).toEqual({
     id: 'w1',
     parent: 'main',
-    agentSessionId: workerAgentSessionId,
+    agentSessionId: workerAs,
     status: 'waiting',
   });
 
-  const completed = projectBatch(
-    afterSpawn,
-    [
-      fact('turn.queued', { turnId: workerTurnId, ordinal: 1, inputMessageId: workerMsgId }, 22, {
-        scope: workerRunScope,
-        stream: { kind: 'agent_session', id: workerAgentSessionId },
-        streamSeq: 2,
-      }),
-      fact(
-        'message.user.added',
-        {
-          message: {
-            id: workerMsgId,
-            agentSessionId: workerAgentSessionId,
-            runId,
-            turnId: workerTurnId,
-            role: 'user',
-            content: [{ type: 'text', text: 'Do W1' }],
-          },
-        },
-        23,
-        { scope: workerRunScope, stream: { kind: 'agent_session', id: workerAgentSessionId }, streamSeq: 3 },
-      ),
-      fact('turn.started', { turnId: workerTurnId, startedAt: '2026-01-01T00:00:03Z' }, 24, {
-        scope: workerRunScope,
-        stream: { kind: 'agent_session', id: workerAgentSessionId },
-        streamSeq: 4,
-      }),
-      fact(
-        'step.started',
-        { step: { id: workerStepId, turnId: workerTurnId, ordinal: 1, kind: 'model', status: 'running' } },
-        25,
-        { scope: workerRunScope, stream: { kind: 'agent_session', id: workerAgentSessionId }, streamSeq: 5 },
-      ),
-      fact(
-        'model.requested',
-        { stepId: workerStepId, request: makeReq(workerReqId, workerAgentSessionId, workerTurnId, 4) },
-        26,
-        { scope: workerRunScope, stream: { kind: 'agent_session', id: workerAgentSessionId }, streamSeq: 6 },
-      ),
-      fact(
-        'model.responded',
-        { stepId: workerStepId, response: makeResp(workerReqId, 'rw1', 'w1 done') },
-        27,
-        {
-          scope: workerRunScope,
-          stream: { kind: 'agent_session', id: workerAgentSessionId },
-          streamSeq: 7,
-        },
-      ),
-      fact(
-        'message.assistant.added',
-        {
-          requestId: workerReqId,
-          message: {
-            id: workerAsstId,
-            agentSessionId: workerAgentSessionId,
-            runId,
-            turnId: workerTurnId,
-            role: 'assistant',
-            content: [{ type: 'text', text: 'w1 done' }],
-            toolCalls: [],
-          },
-        },
-        28,
-        { scope: workerRunScope, stream: { kind: 'agent_session', id: workerAgentSessionId }, streamSeq: 8 },
-      ),
-      fact('step.completed', { stepId: workerStepId }, 29, {
-        scope: workerRunScope,
-        stream: { kind: 'agent_session', id: workerAgentSessionId },
-        streamSeq: 9,
-      }),
-      fact(
-        'turn.completed',
-        {
-          turnId: workerTurnId,
-          finalMessageId: workerAsstId,
-          usage: { inputTokens: 10, outputTokens: 5, accuracy: 'reported' },
-        },
-        30,
-        { scope: workerRunScope, stream: { kind: 'agent_session', id: workerAgentSessionId }, streamSeq: 10 },
-      ),
-      fact('run.team.message.sent', { messageId: 'tm-1', from: 'w1', to: 'main', text: 'w1 done' }, 31, {
-        scope: runScope,
-        stream: { kind: 'run', id: runId },
-        streamSeq: 6,
-      }),
-      fact('run.team.message.read', { messageId: 'tm-1', memberId: 'main' }, 32, {
-        scope: runScope,
-        stream: { kind: 'run', id: runId },
-        streamSeq: 7,
-      }),
-      fact('turn.queued', { turnId: turn2Id, ordinal: 2, inputMessageId: msg2Id }, 33, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 11,
-      }),
-      fact(
-        'message.user.added',
-        {
-          message: {
-            id: msg2Id,
-            agentSessionId: mainAgentSessionId,
-            runId,
-            turnId: turn2Id,
-            role: 'user',
-            content: [{ type: 'text', text: 'synthesize' }],
-          },
-        },
-        34,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 12 },
-      ),
-      fact('turn.started', { turnId: turn2Id, startedAt: '2026-01-01T00:00:04Z' }, 35, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 13,
-      }),
-      fact(
-        'step.started',
-        { step: { id: step2Id, turnId: turn2Id, ordinal: 1, kind: 'model', status: 'running' } },
-        36,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 14 },
-      ),
-      fact(
-        'model.requested',
-        { stepId: step2Id, request: makeReq(req2Id, mainAgentSessionId, turn2Id, 13) },
-        37,
-        {
-          scope: mainRunScope,
-          stream: { kind: 'agent_session', id: mainAgentSessionId },
-          streamSeq: 15,
-        },
-      ),
-      fact('model.responded', { stepId: step2Id, response: makeResp(req2Id, 'r2', 'final') }, 38, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 16,
-      }),
-      fact(
-        'message.assistant.added',
-        {
-          requestId: req2Id,
-          message: {
-            id: asst2Id,
-            agentSessionId: mainAgentSessionId,
-            runId,
-            turnId: turn2Id,
-            role: 'assistant',
-            content: [{ type: 'text', text: 'final' }],
-            toolCalls: [],
-          },
-        },
-        39,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 17 },
-      ),
-      fact('step.completed', { stepId: step2Id }, 40, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 18,
-      }),
-      fact(
-        'turn.completed',
-        {
-          turnId: turn2Id,
-          finalMessageId: asst2Id,
-          usage: { inputTokens: 10, outputTokens: 5, accuracy: 'reported' },
-        },
-        41,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 19 },
-      ),
-    ],
-    canonicalJson,
-  );
-
+  const completeBranch = b.fork();
+  const completed = apply(afterSpawn, [
+    ...completeBranch.queueTurn(workerAgentId, workerAs, workerTurnId, 1, workerMsgId, 'Do W1'),
+    completeBranch.startTurn(workerAgentId, workerAs, workerTurnId),
+    ...completeBranch.completeModelTurn({
+      agentId: workerAgentId,
+      agentSessionId: workerAs,
+      turnId: workerTurnId,
+      stepId: 'step-dyn-w1' as StepId,
+      requestId: 'req-dyn-w1' as RequestId,
+      assistantId: 'asst-dyn-w1' as MessageId,
+      responseId: 'rw1',
+      text: 'w1 done',
+      surfaceSeq: 4,
+    }),
+    completeBranch.runEvent('run.team.message.sent', {
+      messageId: 'tm-1',
+      from: 'w1',
+      to: 'main',
+      text: 'w1 done',
+    }),
+    completeBranch.runEvent('run.team.message.read', { messageId: 'tm-1', memberId: 'main' }),
+    ...completeBranch.queueTurn(mainAgentId, mainAs, turn2Id, 2, msg2Id, 'synthesize'),
+    completeBranch.startTurn(mainAgentId, mainAs, turn2Id),
+    ...completeBranch.completeModelTurn({
+      agentId: mainAgentId,
+      agentSessionId: mainAs,
+      turnId: turn2Id,
+      stepId: 'step-dyn-2' as StepId,
+      requestId: 'req-dyn-2' as RequestId,
+      assistantId: 'asst-dyn-2' as MessageId,
+      responseId: 'r2',
+      text: 'final',
+      surfaceSeq: 13,
+    }),
+  ]);
   expect(completed.teams[runId]?.members[0]).toMatchObject({
     id: 'main',
     turnId: turn2Id,
@@ -1678,751 +895,161 @@ it('projects dynamic spawn_team from main without attaching the completed trigge
 
   // Projection invariants for soft-checkpoint mid-turn reminders (must set steering: true)
   // and freshly queued coordinator wake turns (must NOT set steering: true).
-  const workerRunning = projectBatch(
-    afterSpawn,
-    [
-      fact('turn.queued', { turnId: workerTurnId, ordinal: 1, inputMessageId: workerMsgId }, 22, {
-        scope: workerRunScope,
-        stream: { kind: 'agent_session', id: workerAgentSessionId },
-        streamSeq: 2,
-      }),
-      fact(
-        'message.user.added',
-        {
-          message: {
-            id: workerMsgId,
-            agentSessionId: workerAgentSessionId,
-            runId,
-            turnId: workerTurnId,
-            role: 'user',
-            content: [{ type: 'text', text: 'Do W1' }],
-          },
-        },
-        23,
-        { scope: workerRunScope, stream: { kind: 'agent_session', id: workerAgentSessionId }, streamSeq: 3 },
-      ),
-      fact('turn.started', { turnId: workerTurnId, startedAt: '2026-01-01T00:00:03Z' }, 24, {
-        scope: workerRunScope,
-        stream: { kind: 'agent_session', id: workerAgentSessionId },
-        streamSeq: 4,
-      }),
-    ],
-    canonicalJson,
-  );
-  expect(() =>
-    projectBatch(
-      workerRunning,
-      [
-        fact(
-          'message.user.added',
-          {
-            message: {
-              id: 'msg-soft-bad' as MessageId,
-              agentSessionId: workerAgentSessionId,
-              runId,
-              turnId: workerTurnId,
-              role: 'user',
-              content: [{ type: 'text', text: '[Soft Checkpoint · 15m elapsed]' }],
-            },
-          },
-          25,
-          {
-            scope: workerRunScope,
-            stream: { kind: 'agent_session', id: workerAgentSessionId },
-            streamSeq: 5,
-          },
-        ),
-      ],
-      canonicalJson,
-    ),
-  ).toThrow('input does not match turn');
-  const withSoftCheckpoint = projectBatch(
-    workerRunning,
-    [
-      fact(
-        'message.user.added',
-        {
-          steering: true,
-          message: {
-            id: 'msg-soft-ok' as MessageId,
-            agentSessionId: workerAgentSessionId,
-            runId,
-            turnId: workerTurnId,
-            role: 'user',
-            content: [{ type: 'text', text: '[Soft Checkpoint · 15m elapsed]' }],
-          },
-        },
-        25,
-        { scope: workerRunScope, stream: { kind: 'agent_session', id: workerAgentSessionId }, streamSeq: 5 },
-      ),
-    ],
-    canonicalJson,
-  );
-  expect(withSoftCheckpoint.surfaces[workerAgentSessionId]?.items.at(-1)?.message.role).toBe('user');
+  const steeringBranch = b.fork();
+  const workerRunning = apply(afterSpawn, [
+    ...steeringBranch.queueTurn(workerAgentId, workerAs, workerTurnId, 1, workerMsgId, 'Do W1'),
+    steeringBranch.startTurn(workerAgentId, workerAs, workerTurnId),
+  ]);
 
   expect(() =>
-    projectBatch(
-      workerRunning,
-      [
-        fact('turn.queued', { turnId: turn2Id, ordinal: 2, inputMessageId: msg2Id }, 25, {
-          scope: mainRunScope,
-          stream: { kind: 'agent_session', id: mainAgentSessionId },
-          streamSeq: 11,
-        }),
-        fact(
-          'message.user.added',
-          {
-            steering: true,
-            message: {
-              id: msg2Id,
-              agentSessionId: mainAgentSessionId,
-              runId,
-              turnId: turn2Id,
-              role: 'user',
-              content: [{ type: 'text', text: '[User Steering Directive]' }],
-            },
-          },
-          26,
-          { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 12 },
+    apply(workerRunning, [
+      steeringBranch
+        .fork()
+        .userMessage(
+          workerAgentId,
+          workerAs,
+          workerTurnId,
+          'msg-soft-bad' as MessageId,
+          '[Soft Checkpoint · 15m elapsed]',
         ),
-      ],
-      canonicalJson,
+    ]),
+  ).toThrow('input does not match turn');
+
+  const withSoftCheckpoint = apply(workerRunning, [
+    steeringBranch
+      .fork()
+      .userMessage(
+        workerAgentId,
+        workerAs,
+        workerTurnId,
+        'msg-soft-ok' as MessageId,
+        '[Soft Checkpoint · 15m elapsed]',
+        { steering: true },
+      ),
+  ]);
+  expect(withSoftCheckpoint.surfaces[workerAs]?.items.at(-1)?.message.role).toBe('user');
+
+  expect(() =>
+    apply(
+      workerRunning,
+      steeringBranch.fork().queueTurn(mainAgentId, mainAs, turn2Id, 2, msg2Id, '[User Steering Directive]', {
+        steering: true,
+      }),
     ),
   ).toThrow('input does not match turn');
-  const wokeMain = projectBatch(
+
+  const wokeMain = apply(
     workerRunning,
-    [
-      fact('turn.queued', { turnId: turn2Id, ordinal: 2, inputMessageId: msg2Id }, 25, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 11,
-      }),
-      fact(
-        'message.user.added',
-        {
-          message: {
-            id: msg2Id,
-            agentSessionId: mainAgentSessionId,
-            runId,
-            turnId: turn2Id,
-            role: 'user',
-            content: [{ type: 'text', text: '[User Steering Directive]' }],
-          },
-        },
-        26,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 12 },
-      ),
-    ],
-    canonicalJson,
+    steeringBranch.fork().queueTurn(mainAgentId, mainAs, turn2Id, 2, msg2Id, '[User Steering Directive]'),
   );
   expect(wokeMain.turns[turn2Id]?.status).toBe('queued');
 });
 
 it('preserves high-water team concurrency in asyncCoordinator incremental backfill waves while rejecting > ceiling', () => {
-  const workspaceId = 'workspace' as WorkspaceId;
-  const sessionId = 'sess-async-conc' as SessionId;
+  const mainAgentId = 'ag-async-main' as AgentId;
+  const mainAs = 'as-async-main' as AgentSessionId;
   const runId = 'run-async-conc' as RunId;
-  const mainAgentId = 'ag-async-main' as import('@saturn-universe/core').AgentId;
-  const mainAgentSessionId = 'as-async-main' as AgentSessionId;
-  const w1AgentId = 'ag-async-w1' as import('@saturn-universe/core').AgentId;
-  const w1SessionId = 'as-async-w1' as AgentSessionId;
-  const w2AgentId = 'ag-async-w2' as import('@saturn-universe/core').AgentId;
-  const w2SessionId = 'as-async-w2' as AgentSessionId;
-  const w3AgentId = 'ag-async-w3' as import('@saturn-universe/core').AgentId;
-  const w3SessionId = 'as-async-w3' as AgentSessionId;
   const turn1Id = 'turn-async-1' as TurnId;
   const turn2Id = 'turn-async-2' as TurnId;
   const msg1Id = 'msg-async-1' as MessageId;
   const msg2Id = 'msg-async-2' as MessageId;
-  const req1Id = 'req-async-1' as import('@saturn-universe/core').RequestId;
-  const req2Id = 'req-async-2' as import('@saturn-universe/core').RequestId;
-  const step1Id = 'step-async-1' as import('@saturn-universe/core').StepId;
-  const step2Id = 'step-async-2' as import('@saturn-universe/core').StepId;
-  const asst1Id = 'asst-async-1' as MessageId;
-  const asst2Id = 'asst-async-2' as MessageId;
 
-  const asyncConfig: RunConfig = {
+  const asyncConfig = makeRunConfig({
     modeRef: 'review@1',
     teamAsyncCoordinator: true,
     teamMaxConcurrency: 5,
-    model: { providerId: 'p', modelId: 'm', profileRef: 'prof' },
-    policyVersion: '1',
-    toolSetVersion: '4',
-    limits: {
-      maxModelAttempts: 10,
-      maxToolCalls: 10,
-      maxSteps: 10,
-      maxTotalTokens: 10000,
-      wallTimeMs: 60000,
-      modelTimeoutMs: 10000,
-      toolTimeoutMs: 10000,
-      maxParallelTools: 2,
-    },
-    retry: { modelMaxAttemptsPerCall: 1, toolMaxAttemptsPerCall: 1, baseDelayMs: 10, maxDelayMs: 10 },
-    responses: { storage: 'local_stateless' },
-  };
-  const runScope = { kind: 'run' as const, workspaceId, sessionId, runId };
-  const mainSessionScope = {
-    kind: 'agent_session' as const,
-    workspaceId,
-    sessionId,
-    agentId: mainAgentId,
-    agentSessionId: mainAgentSessionId,
-  };
-  const mainRunScope = { ...mainSessionScope, runId };
-  const binding = {
-    profileId: 'p',
-    profileRevision: '1',
-    endpointFingerprint: 'fp',
-    credentialScopeRef: 'cred',
-    modelId: 'm',
-    codecId: 'saturn-responses',
-    codecVersion: 1,
-    compatibilityKey: 'ck',
-    capabilityDigest: 'cd',
-  };
-  const makeResp = (
-    requestId: import('@saturn-universe/core').RequestId,
-    responseId: string,
-    text: string,
-  ) => {
-    const outputItems = [
-      {
-        kind: 'message' as const,
-        value: {
-          type: 'message' as const,
-          role: 'assistant' as const,
-          id: `item-${responseId}`,
-          content: [{ type: 'output_text', text }],
-        },
-      },
-    ];
-    return {
-      requestId,
-      providerResponseId: responseId,
-      content: [{ type: 'text' as const, text }],
-      toolCalls: [],
-      turnDisposition: 'final' as const,
-      finishReason: 'stop' as const,
-      usage: { inputTokens: 10, outputTokens: 5, accuracy: 'reported' as const },
-      continuation: {
-        version: 1 as const,
-        protocol: 'openai-responses' as const,
-        binding,
-        epochId: 'ep-1',
-        responseId,
-        sourceRequestId: requestId,
-        requestInputDigest: canonicalJson([]),
-        configurationDigest: 'cfg',
-        outputItems,
-        outputDigest: canonicalJson(outputItems.map((i) => i.value)),
-        providerMetadata: {},
-        capture: { source: 'wire_json' as const, complete: true as const },
-      },
-    };
-  };
-  const makeReq = (id: import('@saturn-universe/core').RequestId, turnId: TurnId, surfaceSeq: number) => ({
-    id,
-    callGroupId: `cg-${id}`,
-    attempt: 1,
-    agentSessionId: mainAgentSessionId,
-    runId,
-    turnId,
-    model: asyncConfig.model,
-    binding,
-    responses: {
-      version: 1 as const,
-      binding,
-      epochId: 'ep-1',
-      decision: { kind: 'new' as const },
-      fullInputDigest: canonicalJson([]),
-      configurationDigest: 'cfg',
-      replaySources: [],
-      transport: { kind: 'local_replay' as const },
-    },
-    responsesOptions: asyncConfig.responses,
-    output: { kind: 'text' as const },
-    maxOutputTokens: 100,
-    budget: { estimatedInputTokens: 10, reservedTotalTokens: 110, accuracy: 'tokenizer' as const },
-    context: { surfaceSeq, selectedMessageIds: [], assemblyHash: 'ah', providerVersions: {} },
   });
+  const b = new ScenarioBuilder({ sessionId: 'sess-async-conc' as SessionId, runId, config: asyncConfig });
 
   const wave1Team = { members: [{ id: 'w1', parent: 'main', task: 'Solve A' }], concurrency: 5 };
   const wave2TeamReported = { members: [{ id: 'w2', parent: 'main', task: 'Solve B' }], concurrency: 2 };
   const wave3TeamTooHigh = { members: [{ id: 'w3', parent: 'main', task: 'Solve C' }], concurrency: 6 };
 
-  const afterWave1 = projectBatch(
-    initialProjection(),
-    [
-      fact(
-        'workspace.created',
-        {
-          workspace: {
-            id: workspaceId,
-            rootUri: 'file:///fixture',
-            status: 'open',
-            createdAt: '2026-01-01T00:00:00Z',
-          },
-        },
-        1,
-      ),
-      fact(
-        'agent.created',
-        {
-          agent: {
-            id: mainAgentId,
-            workspaceId,
-            role: 'main',
-            defaultScope: 'session',
-            modeRef: 'review@1',
-            createdAt: '2026-01-01T00:00:00Z',
-          },
-        },
-        2,
-        { streamSeq: 2 },
-      ),
-      fact(
-        'session.created',
-        {
-          session: {
-            id: sessionId,
-            workspaceId,
-            title: 'Async conc',
-            status: 'open',
-            createdAt: '2026-01-01T00:00:00Z',
-          },
-        },
-        3,
-        {
-          scope: { kind: 'session', workspaceId, sessionId },
-          stream: { kind: 'session', id: sessionId },
-          streamSeq: 1,
-        },
-      ),
-      fact(
-        'agent_session.created',
-        {
-          agentSession: {
-            id: mainAgentSessionId,
-            workspaceId,
-            agentId: mainAgentId,
-            owner: { scope: 'session', sessionId },
-            status: 'open',
-            createdAt: '2026-01-01T00:00:00Z',
-          },
-        },
-        4,
-        { scope: mainSessionScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 1 },
-      ),
-      fact(
-        'session.agent.bound',
-        { binding: { sessionId, agentId: mainAgentId, agentSessionId: mainAgentSessionId, role: 'main' } },
-        5,
-        {
-          scope: { kind: 'session', workspaceId, sessionId },
-          stream: { kind: 'session', id: sessionId },
-          streamSeq: 2,
-        },
-      ),
-      fact('run.created', { runId, inputMessageId: msg1Id, workingDirectoryUri: 'file:///fixture' }, 6, {
-        scope: runScope,
-        stream: { kind: 'run', id: runId },
-        streamSeq: 1,
-      }),
-      fact(
-        'run.agent.attached',
-        {
-          membership: {
-            runId,
-            agentId: mainAgentId,
-            agentSessionId: mainAgentSessionId,
-            role: 'main',
-            config: asyncConfig,
-          },
-        },
-        7,
-        { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 2 },
-      ),
-      fact('turn.queued', { turnId: turn1Id, ordinal: 1, inputMessageId: msg1Id }, 8, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 2,
-      }),
-      fact(
-        'message.user.added',
-        {
-          message: {
-            id: msg1Id,
-            agentSessionId: mainAgentSessionId,
-            runId,
-            turnId: turn1Id,
-            role: 'user',
-            content: [{ type: 'text', text: 'start' }],
-          },
-        },
-        9,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 3 },
-      ),
-      fact('run.started', { startedAt: '2026-01-01T00:00:01Z' }, 10, {
-        scope: runScope,
-        stream: { kind: 'run', id: runId },
-        streamSeq: 3,
-      }),
-      fact('turn.started', { turnId: turn1Id, startedAt: '2026-01-01T00:00:01Z' }, 11, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 4,
-      }),
-      fact(
-        'step.started',
-        { step: { id: step1Id, turnId: turn1Id, ordinal: 1, kind: 'model', status: 'running' } },
-        12,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 5 },
-      ),
-      fact('model.requested', { stepId: step1Id, request: makeReq(req1Id, turn1Id, 4) }, 13, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 6,
-      }),
-      fact('model.responded', { stepId: step1Id, response: makeResp(req1Id, 'r1', 'wave 1') }, 14, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 7,
-      }),
-      fact(
-        'message.assistant.added',
-        {
-          requestId: req1Id,
-          message: {
-            id: asst1Id,
-            agentSessionId: mainAgentSessionId,
-            runId,
-            turnId: turn1Id,
-            role: 'assistant',
-            content: [{ type: 'text', text: 'wave 1' }],
-            toolCalls: [],
-          },
-        },
-        15,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 8 },
-      ),
-      fact('step.completed', { stepId: step1Id }, 16, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 9,
-      }),
-      fact(
-        'turn.completed',
-        {
-          turnId: turn1Id,
-          finalMessageId: asst1Id,
-          usage: { inputTokens: 10, outputTokens: 5, accuracy: 'reported' },
-        },
-        17,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 10 },
-      ),
-      fact(
-        'run.team.planned',
-        {
-          plannerAgentSessionId: mainAgentSessionId,
-          decision: 'team',
-          reason: 'Wave 1',
-          team: wave1Team,
-        },
-        18,
-        { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 4 },
-      ),
-      fact(
-        'agent.created',
-        {
-          agent: {
-            id: w1AgentId,
-            workspaceId,
-            role: 'worker',
-            defaultScope: 'run',
-            modeRef: 'review@1',
-            createdAt: '2026-01-01T00:00:02Z',
-          },
-        },
-        19,
-        { streamSeq: 3 },
-      ),
-      fact(
-        'agent_session.created',
-        {
-          agentSession: {
-            id: w1SessionId,
-            workspaceId,
-            agentId: w1AgentId,
-            owner: { scope: 'run', sessionId, runId },
-            status: 'open',
-            createdAt: '2026-01-01T00:00:02Z',
-          },
-        },
-        20,
-        {
-          scope: {
-            kind: 'agent_session',
-            workspaceId,
-            sessionId,
-            runId,
-            agentId: w1AgentId,
-            agentSessionId: w1SessionId,
-          },
-          stream: { kind: 'agent_session', id: w1SessionId },
-          streamSeq: 1,
-        },
-      ),
-      fact(
-        'run.agent.attached',
-        {
-          membership: {
-            runId,
-            agentId: w1AgentId,
-            agentSessionId: w1SessionId,
-            role: 'worker',
-            teamMemberId: 'w1',
-            config: { ...asyncConfig, team: wave1Team, agentDepth: 1 },
-          },
-        },
-        21,
-        { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 5 },
-      ),
-    ],
-    canonicalJson,
-  );
+  const afterWave1 = apply(initialProjection(), [
+    ...b.bootstrapWorkspaceAndSession(mainAgentId, mainAs, 'Async conc'),
+    ...b.createRunAndAttachMain(mainAgentId, mainAs, msg1Id),
+    ...b.queueTurn(mainAgentId, mainAs, turn1Id, 1, msg1Id, 'start'),
+    b.runEvent('run.started', { startedAt: '2026-01-01T00:00:01Z' }),
+    b.startTurn(mainAgentId, mainAs, turn1Id),
+    ...b.completeModelTurn({
+      agentId: mainAgentId,
+      agentSessionId: mainAs,
+      turnId: turn1Id,
+      stepId: 'step-async-1' as StepId,
+      requestId: 'req-async-1' as RequestId,
+      assistantId: 'asst-async-1' as MessageId,
+      responseId: 'r1',
+      text: 'wave 1',
+      surfaceSeq: 4,
+    }),
+    b.runEvent('run.team.planned', {
+      plannerAgentSessionId: mainAs,
+      decision: 'team',
+      reason: 'Wave 1',
+      team: wave1Team,
+    }),
+    ...b.attachRunAgent({
+      agentId: 'ag-async-w1' as AgentId,
+      agentSessionId: 'as-async-w1' as AgentSessionId,
+      agentRole: 'worker',
+      teamMemberId: 'w1',
+      config: { ...asyncConfig, team: wave1Team, agentDepth: 1 },
+    }),
+  ]);
   expect(afterWave1.teams[runId]?.concurrency).toBe(5);
 
-  const afterTurn2 = projectBatch(
-    afterWave1,
-    [
-      fact('turn.queued', { turnId: turn2Id, ordinal: 2, inputMessageId: msg2Id }, 22, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 11,
-      }),
-      fact(
-        'message.user.added',
-        {
-          message: {
-            id: msg2Id,
-            agentSessionId: mainAgentSessionId,
-            runId,
-            turnId: turn2Id,
-            role: 'user',
-            content: [{ type: 'text', text: 'backfill' }],
-          },
-        },
-        23,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 12 },
-      ),
-      fact('turn.started', { turnId: turn2Id, startedAt: '2026-01-01T00:00:03Z' }, 24, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 13,
-      }),
-      fact(
-        'step.started',
-        { step: { id: step2Id, turnId: turn2Id, ordinal: 1, kind: 'model', status: 'running' } },
-        25,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 14 },
-      ),
-      fact('model.requested', { stepId: step2Id, request: makeReq(req2Id, turn2Id, 13) }, 26, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 15,
-      }),
-      fact('model.responded', { stepId: step2Id, response: makeResp(req2Id, 'r2', 'wave 2') }, 27, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 16,
-      }),
-      fact(
-        'message.assistant.added',
-        {
-          requestId: req2Id,
-          message: {
-            id: asst2Id,
-            agentSessionId: mainAgentSessionId,
-            runId,
-            turnId: turn2Id,
-            role: 'assistant',
-            content: [{ type: 'text', text: 'wave 2' }],
-            toolCalls: [],
-          },
-        },
-        28,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 17 },
-      ),
-      fact('step.completed', { stepId: step2Id }, 29, {
-        scope: mainRunScope,
-        stream: { kind: 'agent_session', id: mainAgentSessionId },
-        streamSeq: 18,
-      }),
-      fact(
-        'turn.completed',
-        {
-          turnId: turn2Id,
-          finalMessageId: asst2Id,
-          usage: { inputTokens: 10, outputTokens: 5, accuracy: 'reported' },
-        },
-        30,
-        { scope: mainRunScope, stream: { kind: 'agent_session', id: mainAgentSessionId }, streamSeq: 19 },
-      ),
-    ],
-    canonicalJson,
-  );
+  const afterTurn2 = apply(afterWave1, [
+    ...b.queueTurn(mainAgentId, mainAs, turn2Id, 2, msg2Id, 'backfill'),
+    b.startTurn(mainAgentId, mainAs, turn2Id),
+    ...b.completeModelTurn({
+      agentId: mainAgentId,
+      agentSessionId: mainAs,
+      turnId: turn2Id,
+      stepId: 'step-async-2' as StepId,
+      requestId: 'req-async-2' as RequestId,
+      assistantId: 'asst-async-2' as MessageId,
+      responseId: 'r2',
+      text: 'wave 2',
+      surfaceSeq: 13,
+    }),
+  ]);
 
-  const afterWave2 = projectBatch(
-    afterTurn2,
-    [
-      fact(
-        'run.team.planned',
-        {
-          plannerAgentSessionId: mainAgentSessionId,
-          decision: 'team',
-          reason: 'Backfill wave 2 with smaller concurrency',
-          team: wave2TeamReported,
-        },
-        31,
-        { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 6 },
-      ),
-      fact(
-        'agent.created',
-        {
-          agent: {
-            id: w2AgentId,
-            workspaceId,
-            role: 'worker',
-            defaultScope: 'run',
-            modeRef: 'review@1',
-            createdAt: '2026-01-01T00:00:04Z',
-          },
-        },
-        32,
-        { streamSeq: 4 },
-      ),
-      fact(
-        'agent_session.created',
-        {
-          agentSession: {
-            id: w2SessionId,
-            workspaceId,
-            agentId: w2AgentId,
-            owner: { scope: 'run', sessionId, runId },
-            status: 'open',
-            createdAt: '2026-01-01T00:00:04Z',
-          },
-        },
-        33,
-        {
-          scope: {
-            kind: 'agent_session',
-            workspaceId,
-            sessionId,
-            runId,
-            agentId: w2AgentId,
-            agentSessionId: w2SessionId,
-          },
-          stream: { kind: 'agent_session', id: w2SessionId },
-          streamSeq: 1,
-        },
-      ),
-      fact(
-        'run.agent.attached',
-        {
-          membership: {
-            runId,
-            agentId: w2AgentId,
-            agentSessionId: w2SessionId,
-            role: 'worker',
-            teamMemberId: 'w2',
-            config: { ...asyncConfig, team: wave2TeamReported, agentDepth: 1 },
-          },
-        },
-        34,
-        { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 7 },
-      ),
-    ],
-    canonicalJson,
-  );
+  const wave2Branch = b.fork();
+  const afterWave2 = apply(afterTurn2, [
+    wave2Branch.runEvent('run.team.planned', {
+      plannerAgentSessionId: mainAs,
+      decision: 'team',
+      reason: 'Backfill wave 2 with smaller concurrency',
+      team: wave2TeamReported,
+    }),
+    ...wave2Branch.attachRunAgent({
+      agentId: 'ag-async-w2' as AgentId,
+      agentSessionId: 'as-async-w2' as AgentSessionId,
+      agentRole: 'worker',
+      teamMemberId: 'w2',
+      config: { ...asyncConfig, team: wave2TeamReported, agentDepth: 1 },
+    }),
+  ]);
   expect(afterWave2.teams[runId]?.concurrency).toBe(5);
   expect(afterWave2.teams[runId]?.members.map((m) => m.id)).toEqual(['main', 'w1', 'w2']);
 
+  const wave3Branch = b.fork();
   expect(() =>
-    projectBatch(
-      afterTurn2,
-      [
-        fact(
-          'run.team.planned',
-          {
-            plannerAgentSessionId: mainAgentSessionId,
-            decision: 'team',
-            reason: 'Wave 3',
-            team: { members: wave3TeamTooHigh.members, concurrency: 5 },
-          },
-          31,
-          { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 6 },
-        ),
-        fact(
-          'agent.created',
-          {
-            agent: {
-              id: w3AgentId,
-              workspaceId,
-              role: 'worker',
-              defaultScope: 'run',
-              modeRef: 'review@1',
-              createdAt: '2026-01-01T00:00:05Z',
-            },
-          },
-          32,
-          { streamSeq: 4 },
-        ),
-        fact(
-          'agent_session.created',
-          {
-            agentSession: {
-              id: w3SessionId,
-              workspaceId,
-              agentId: w3AgentId,
-              owner: { scope: 'run', sessionId, runId },
-              status: 'open',
-              createdAt: '2026-01-01T00:00:05Z',
-            },
-          },
-          33,
-          {
-            scope: {
-              kind: 'agent_session',
-              workspaceId,
-              sessionId,
-              runId,
-              agentId: w3AgentId,
-              agentSessionId: w3SessionId,
-            },
-            stream: { kind: 'agent_session', id: w3SessionId },
-            streamSeq: 1,
-          },
-        ),
-        fact(
-          'run.agent.attached',
-          {
-            membership: {
-              runId,
-              agentId: w3AgentId,
-              agentSessionId: w3SessionId,
-              role: 'worker',
-              teamMemberId: 'w3',
-              config: { ...asyncConfig, team: wave3TeamTooHigh, agentDepth: 1 },
-            },
-          },
-          34,
-          { scope: runScope, stream: { kind: 'run', id: runId }, streamSeq: 7 },
-        ),
-      ],
-      canonicalJson,
-    ),
+    apply(afterTurn2, [
+      wave3Branch.runEvent('run.team.planned', {
+        plannerAgentSessionId: mainAs,
+        decision: 'team',
+        reason: 'Wave 3',
+        team: { members: wave3TeamTooHigh.members, concurrency: 5 },
+      }),
+      ...wave3Branch.attachRunAgent({
+        agentId: 'ag-async-w3' as AgentId,
+        agentSessionId: 'as-async-w3' as AgentSessionId,
+        agentRole: 'worker',
+        teamMemberId: 'w3',
+        config: { ...asyncConfig, team: wave3TeamTooHigh, agentDepth: 1 },
+      }),
+    ]),
   ).toThrow('invalid team worker membership');
 });
 
@@ -2437,26 +1064,7 @@ it('uses teamMaxConcurrency ceiling in projectTeamTurn under asyncCoordinator wh
     agentId: 'ag-main' as AgentId,
     agentSessionId: mainAs,
     role: 'main',
-    config: {
-      modeRef: 'review@1',
-      teamAsyncCoordinator: true,
-      teamMaxConcurrency: 3,
-      model: { providerId: 'p', modelId: 'm', profileRef: 'prof' },
-      policyVersion: '1',
-      toolSetVersion: '4',
-      limits: {
-        maxModelAttempts: 10,
-        maxToolCalls: 10,
-        maxSteps: 10,
-        maxTotalTokens: 10000,
-        wallTimeMs: 60000,
-        modelTimeoutMs: 10000,
-        toolTimeoutMs: 10000,
-        maxParallelTools: 2,
-      },
-      retry: { modelMaxAttemptsPerCall: 1, toolMaxAttemptsPerCall: 1, baseDelayMs: 10, maxDelayMs: 10 },
-      responses: { storage: 'local_stateless' },
-    },
+    config: makeRunConfig({ modeRef: 'review@1', teamAsyncCoordinator: true, teamMaxConcurrency: 3 }),
   };
   // Persisted team.concurrency is 2, while asyncCoordinator allows up to teamMaxConcurrency (3) non-main workers.
   state.teams[runId] = {
@@ -2497,6 +1105,20 @@ it('uses teamMaxConcurrency ceiling in projectTeamTurn under asyncCoordinator wh
     inbox: [],
   };
 
+  const turnStarted = (turnId: TurnId, agentSessionId: AgentSessionId, seq: number) =>
+    fact('turn.started', { turnId, startedAt: TS }, seq, {
+      scope: {
+        kind: 'agent_session',
+        workspaceId: 'w' as WorkspaceId,
+        sessionId: 's' as SessionId,
+        agentId: 'a' as AgentId,
+        agentSessionId,
+        runId,
+      },
+      stream: { kind: 'agent_session', id: agentSessionId },
+      streamSeq: 1,
+    });
+
   // Starting 3rd concurrent worker (h2) succeeds even though team.concurrency is 2 (3 <= teamMaxConcurrency=3).
   expect(() =>
     projectTeamTurn(
@@ -2509,18 +1131,7 @@ it('uses teamMaxConcurrency ceiling in projectTeamTurn under asyncCoordinator wh
         ordinal: 1,
         status: 'running',
       },
-      fact('turn.started', { turnId: 't-h2' as TurnId, startedAt: '2026-01-01T00:00:05Z' }, 10, {
-        scope: {
-          kind: 'agent_session',
-          workspaceId: 'w' as WorkspaceId,
-          sessionId: 's' as SessionId,
-          agentId: 'a' as AgentId,
-          agentSessionId: workerSessions[3]!,
-          runId,
-        },
-        stream: { kind: 'agent_session', id: workerSessions[3]! },
-        streamSeq: 1,
-      }),
+      turnStarted('t-h2' as TurnId, workerSessions[3]!, 10),
     ),
   ).not.toThrow();
 
@@ -2544,18 +1155,7 @@ it('uses teamMaxConcurrency ceiling in projectTeamTurn under asyncCoordinator wh
         ordinal: 1,
         status: 'running',
       },
-      fact('turn.started', { turnId: 't-h3' as TurnId, startedAt: '2026-01-01T00:00:06Z' }, 11, {
-        scope: {
-          kind: 'agent_session',
-          workspaceId: 'w' as WorkspaceId,
-          sessionId: 's' as SessionId,
-          agentId: 'a' as AgentId,
-          agentSessionId: overflowSession,
-          runId,
-        },
-        stream: { kind: 'agent_session', id: overflowSession },
-        streamSeq: 1,
-      }),
+      turnStarted('t-h3' as TurnId, overflowSession, 11),
     ),
   ).toThrow('team concurrency exceeded');
 });
@@ -2564,11 +1164,14 @@ it('replays a session mode selection and rejects a selection with an active Run'
   const workspaceId = 'workspace' as WorkspaceId;
   const sessionId = 'session' as SessionId;
   const runId = 'run' as RunId;
-  const status = 'open' as const;
-  const createdAt = '2026-01-01T00:00:00Z';
   const state = initialProjection();
-  state.workspaces[workspaceId] = { id: workspaceId, rootUri: 'file:///fixture', status, createdAt };
-  state.sessions[sessionId] = { id: sessionId, workspaceId, title: 'Fixture', status, createdAt };
+  state.workspaces[workspaceId] = {
+    id: workspaceId,
+    rootUri: 'file:///fixture',
+    status: 'open',
+    createdAt: TS,
+  };
+  state.sessions[sessionId] = { id: sessionId, workspaceId, title: 'Fixture', status: 'open', createdAt: TS };
   const selection = fact('session.mode.selected', { modeRef: 'beta@1' }, 1, {
     scope: { kind: 'session', workspaceId, sessionId },
     stream: { kind: 'session', id: sessionId },
@@ -2580,7 +1183,7 @@ it('replays a session mode selection and rejects a selection with an active Run'
     id: runId,
     workspaceId,
     sessionId,
-    createdAt,
+    createdAt: TS,
     status: 'created',
     inputMessageId: 'message' as MessageId,
     workingDirectoryUri: 'file:///fixture',

@@ -1,14 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import type { CommandId, RunId, SessionId, ToolBinding, WorkspaceId } from '@saturn-universe/core';
+import type { ToolBinding } from '@saturn-universe/core';
 import { openSqliteStore } from '@saturn-universe/storage';
 import { openMcpServer } from '@saturn-universe/tools';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { composeRuntime } from '../apps/runtime-host/src/composition.js';
-import * as envProbe from '../apps/runtime-host/src/env-probe.js';
-import { formatProviderCatalog, parseProviderCatalog } from '../apps/runtime-host/src/provider-catalog.js';
+import {
+  createWorkspaceSessionAndSubmit,
+  stubHostEnvProbe,
+  waitForRunTerminal,
+  writeFixtureCatalog,
+} from './fixtures/host-harness.js';
 import { callItem, modelFixture, nativeResponse, textItem } from './fixtures/responses-fixtures.js';
 
 vi.mock('@saturn-universe/tools', async (importOriginal) => ({
@@ -46,20 +49,7 @@ describe('project .mcp.json discovery, env expansion, and workspace trust gating
       'utf8',
     );
 
-    vi.spyOn(envProbe, 'probeHostEnvironment').mockResolvedValue({
-      platform: process.platform,
-      arch: process.arch,
-      pathSep: path.sep,
-      workspaceRoot: root,
-      availableReadonlyCommands: [],
-      missingReadonlyCommands: [],
-      availableRuntimes: [],
-      isGitRepo: false,
-    });
-    vi.spyOn(envProbe, 'collectWorkspaceSnapshot').mockResolvedValue({
-      workspaceEntries: [],
-      isGitRepo: false,
-    });
+    stubHostEnvProbe(root);
     vi.stubEnv('SATURN_HOME', home);
     vi.stubEnv('SATURN_MCP_TEST_KEY', 'model-key');
     vi.stubEnv('PROJ_MCP_TOKEN', 'live-secret-token');
@@ -84,31 +74,11 @@ describe('project .mcp.json discovery, env expansion, and workspace trust gating
     });
 
     const userConfig = path.join(home, 'config.toml');
-    const writeUserCatalog = async (trustedWorkspaces?: string[]) => {
-      await writeFile(
-        userConfig,
-        formatProviderCatalog(
-          parseProviderCatalog({
-            version: 1,
-            default_profile: 'fixture',
-            workspace_tools: true,
-            ...(trustedWorkspaces ? { trusted_mcp_workspaces: trustedWorkspaces } : {}),
-            profiles: {
-              fixture: {
-                provider_id: 'fixture',
-                revision: '1',
-                codec_version: 1,
-                base_url: fixture.baseURL,
-                model_id: 'fixed',
-                credential_ref: 'env:SATURN_MCP_TEST_KEY',
-                capabilities: { ...fixture.profile.models.fixed, streaming: false },
-              },
-            },
-          }),
-        ),
-        'utf8',
-      );
-    };
+    const writeUserCatalog = (trustedWorkspaces?: string[]) =>
+      writeFixtureCatalog(userConfig, fixture, {
+        credentialEnv: 'SATURN_MCP_TEST_KEY',
+        ...(trustedWorkspaces ? { extraCatalog: { trusted_mcp_workspaces: trustedWorkspaces } } : {}),
+      });
 
     try {
       // 1. Untrusted workspace: openMcpServer is NOT called, status reports pending_trust, normal run succeeds
@@ -132,42 +102,12 @@ describe('project .mcp.json discovery, env expansion, and workspace trust gating
           }),
         ]);
 
-        const ws = (await host1.handle({
-          protocolVersion: 1,
-          requestId: randomUUID(),
-          commandId: randomUUID() as CommandId,
-          command: { type: 'workspace.create', rootUri: pathToFileURL(root).href },
-        })) as { workspaceId: WorkspaceId };
-        const sess = (await host1.handle({
-          protocolVersion: 1,
-          requestId: randomUUID(),
-          commandId: randomUUID() as CommandId,
-          command: { type: 'session.create', workspaceId: ws.workspaceId, title: 'untrusted' },
-        })) as { sessionId: SessionId };
-        const run1 = (await host1.handle({
-          protocolVersion: 1,
-          requestId: randomUUID(),
-          commandId: randomUUID() as CommandId,
-          command: {
-            type: 'run.submit',
-            input: {
-              workspaceId: ws.workspaceId,
-              sessionId: sess.sessionId,
-              permissionMode: 'default',
-              content: [{ type: 'text', text: 'Hello' }],
-            },
-          },
-        })) as { runId: RunId };
-        for (let i = 0; i < 100; i += 1) {
-          const d = (await host1.handle({
-            protocolVersion: 1,
-            requestId: randomUUID(),
-            commandId: randomUUID() as CommandId,
-            command: { type: 'run.query', runId: run1.runId },
-          })) as { status: string };
-          if (d.status === 'completed') break;
-          await new Promise((r) => setTimeout(r, 25));
-        }
+        const { runId } = await createWorkspaceSessionAndSubmit(host1, root, {
+          title: 'untrusted',
+          prompt: 'Hello',
+          extraInput: { permissionMode: 'default' },
+        });
+        await waitForRunTerminal(store1, runId);
         expect(
           (fixture.requests[0]!.body.tools as { name: string }[]).some((t) => t.name.startsWith('mcp_')),
         ).toBe(false);

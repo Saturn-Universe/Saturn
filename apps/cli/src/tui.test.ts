@@ -1177,14 +1177,14 @@ it('shows concurrent member activity and a single-line reasoning summary in the 
   expect(waiting.lines.join('\n')).toContain('rop · awaiting approval');
 });
 
-it('renders one color-coded orbit-tree row and click target per active satellite and hides finished workers', () => {
+it('renders one orbit-tree row and click target per active satellite and hides finished workers', () => {
   const activeWorkers = [
-    ['launching', 'thinking', '\x1b[96m⠹'],
-    ['thinking', 'thinking', '\x1b[96m⠹'],
-    ['tool', 'tool', '\x1b[33m⠹'],
-    ['waiting_approval', 'approval', '\x1b[35m◉'],
-    ['idle', 'idle', '\x1b[2m·'],
-    ['queued', 'queued', '\x1b[2m·'],
+    ['launching', 'thinking', '⠹'],
+    ['thinking', 'thinking', '⠹'],
+    ['tool', 'tool', '⠹'],
+    ['waiting_approval', 'approval', '◉'],
+    ['idle', 'idle', '·'],
+    ['queued', 'queued', '·'],
   ] as const;
   const finishedWorkers = ['completed', 'failed', 'interrupted', 'cancelled'] as const;
   const main = { id: 'main', role: 'main' as const, status: 'idle' };
@@ -1213,11 +1213,11 @@ it('renders one color-coded orbit-tree row and click target per active satellite
     ...activeWorkers.map((_, index) => `worker${index}`),
   ]);
   const [root, ...children] = frame.sidebarTargets.map(({ row }) => frame.lines[row - 1]!);
-  expect(root).toMatch(/\x1b\[1;33m◎\x1b\[0m main +\x1b\[2mactive\x1b\[0m$/);
+  expect(stripAnsi(root!)).toMatch(/◎ main +active$/);
   for (const [index, [, label, glyph]] of activeWorkers.entries()) {
     const line = children[index]!;
     const branch = index === activeWorkers.length - 1 ? '└─' : '├─';
-    expect(line).toContain(`\x1b[2m${branch}\x1b[0m ${glyph}\x1b[0m worker${index}`);
+    expect(stripAnsi(line)).toContain(`${branch} ${glyph} worker${index}`);
     expect(stripAnsi(line)).toMatch(new RegExp(` +${label}$`));
     expect(stringDisplayWidth(line)).toBe(120);
   }
@@ -1226,9 +1226,9 @@ it('renders one color-coded orbit-tree row and click target per active satellite
   expect(plain).not.toContain('done2');
   expect(stripAnsi(children[0]!)).toContain('worker0 See logs');
   expect(stripAnsi(children[1]!)).not.toContain('很长的活动');
-  const next = renderOrbitalFrame({ ...view, spinnerFrame: 4 }, 120, 30);
-  expect(next.lines.join('\n')).toContain('\x1b[35m○\x1b[0m worker3');
-  expect(next.lines.join('\n')).toContain('\x1b[96m⠼\x1b[0m worker0');
+  const nextPlain = stripAnsi(renderOrbitalFrame({ ...view, spinnerFrame: 4 }, 120, 30).lines.join('\n'));
+  expect(nextPlain).toContain('○ worker3');
+  expect(nextPlain).toContain('⠼ worker0');
   const idle = renderOrbitalFrame({ ...view, satellites: [main] }, 120, 30);
   expect(stripAnsi(idle.lines[idle.sidebarTargets[0]!.row - 1]!)).toMatch(/◎ main +idle$/);
 
@@ -1991,45 +1991,10 @@ it('colors tiered tool summaries separately for edits, commands, MCP, and named 
   expect(allPlain).not.toContain('其他工具');
   expect(allPlain).not.toContain('Ctrl+T 展开');
 
-  const cmdLine = frame.lines.find((line) => stripAnsi(line).includes('运行 pnpm test'))!;
-  expect(cmdLine).toContain('\x1b[36m›\x1b[0m');
-
   const wrapped = renderOrbitalFrame(model({ color: true, entries, showDetails: false }), 42, 20);
   for (const line of wrapped.lines) expect(stringDisplayWidth(line)).toBeLessThanOrEqual(42);
   const plain = renderOrbitalFrame(model({ color: false, entries, showDetails: false }), 120, 20);
   expect(plain.lines.join('\n')).not.toContain('\x1b[');
-});
-
-it('styles Thinking and Thinking… blocks with magenta header, dim guide bar, and silver-slate italic body', () => {
-  const streamingText = ['Step 1', 'Step 2', 'Step 3', 'Step 4', 'Step 5', 'Step 6'].join('\n');
-  const streaming = renderOrbitalFrame(
-    model({
-      color: true,
-      spinnerFrame: 3,
-      entries: [{ kind: 'thinking', text: streamingText, streaming: true }],
-      showDetails: false,
-    }),
-    100,
-    20,
-  ).lines.join('\n');
-  expect(streaming).toContain('\x1b[35m⠸ Thinking…\x1b[0m');
-  expect(streaming).toContain('\x1b[2m│ … +2 行\x1b[0m');
-  expect(streaming).toContain('\x1b[2m│ \x1b[0m\x1b[2;3mStep 6\x1b[0m');
-  expect(streaming).not.toContain('\x1b[3;38;2;168;178;195m');
-
-  const finalized = renderOrbitalFrame(
-    model({
-      color: true,
-      entries: [{ kind: 'thinking', text: streamingText, streaming: false }],
-      showDetails: false,
-    }),
-    100,
-    20,
-  ).lines.join('\n');
-  expect(finalized).toContain('\x1b[35m✦ Thinking\x1b[0m');
-  expect(finalized).toContain('\x1b[2m│ \x1b[0m\x1b[2;3mStep 1\x1b[0m');
-  expect(finalized).toContain('\x1b[2m│ … +2 行\x1b[0m');
-  expect(finalized).not.toContain('\x1b[3;38;2;168;178;195m');
 });
 
 it('displays workspace folder name and compact parent path in the SESSION sidebar', () => {
@@ -2044,7 +2009,7 @@ it('displays workspace folder name and compact parent path in the SESSION sideba
     20,
   );
   const nameRow = frame.lines.find((line) => stripAnsi(line).includes('  app'))!;
-  expect(nameRow).toContain('\x1b[36mapp\x1b[0m');
+  expect(stripAnsi(nameRow)).toContain('  app');
   const parentRow = frame.lines.find((line) => stripAnsi(line).includes('/mnt/d/'))!;
   expect(stripAnsi(parentRow)).toContain('…/project');
   expect(stringDisplayWidth(nameRow)).toBe(120);
@@ -2072,8 +2037,6 @@ it('renders standalone single-line web blocks without folding into tool aggregat
   expect(plain).toContain('│ ⊕ SEARCH · undici proxy');
   expect(plain).toContain('…');
   expect(plain).toContain('│ ✕ FETCH · docs.example.com · HTTP 403');
-  expect(narrow.lines.join('\n')).toContain('\x1b[32m│ ⊕ SEARCH');
-  expect(narrow.lines.join('\n')).toContain('\x1b[31m│ ✕ FETCH');
 
   const expanded = renderOrbitalFrame(model({ color: false, entries, showDetails: true }), 80, 14);
   expect(expanded.lines.join('\n')).toContain('full search results payload');

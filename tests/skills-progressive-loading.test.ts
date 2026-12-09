@@ -1,13 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import type { CommandId, EventPosition, RunId, SessionId, WorkspaceId } from '@saturn-universe/core';
+import type { EventPosition, RunId } from '@saturn-universe/core';
 import { openSqliteStore } from '@saturn-universe/storage';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { composeRuntime } from '../apps/runtime-host/src/composition.js';
-import * as envProbe from '../apps/runtime-host/src/env-probe.js';
-import { formatProviderCatalog, parseProviderCatalog } from '../apps/runtime-host/src/provider-catalog.js';
+import {
+  createWorkspaceSessionAndSubmit,
+  sendHostCmd,
+  stubHostEnvProbe,
+  waitForRunTerminal,
+  writeFixtureCatalog,
+} from './fixtures/host-harness.js';
 import { callItem, modelFixture, nativeResponse, textItem } from './fixtures/responses-fixtures.js';
 
 afterEach(() => {
@@ -73,20 +77,7 @@ describe('Agent Skills progressive disclosure integration', () => {
       );
     }
 
-    vi.spyOn(envProbe, 'probeHostEnvironment').mockResolvedValue({
-      platform: process.platform,
-      arch: process.arch,
-      pathSep: path.sep,
-      workspaceRoot: root,
-      availableReadonlyCommands: [],
-      missingReadonlyCommands: [],
-      availableRuntimes: [],
-      isGitRepo: false,
-    });
-    vi.spyOn(envProbe, 'collectWorkspaceSnapshot').mockResolvedValue({
-      workspaceEntries: [],
-      isGitRepo: false,
-    });
+    stubHostEnvProbe(root);
     vi.stubEnv('SATURN_HOME', home);
     vi.stubEnv('SATURN_SKILL_TEST_KEY', 'test-key');
 
@@ -114,28 +105,7 @@ describe('Agent Skills progressive disclosure integration', () => {
     });
 
     const configFile = path.join(home, 'config.toml');
-    await writeFile(
-      configFile,
-      formatProviderCatalog(
-        parseProviderCatalog({
-          version: 1,
-          default_profile: 'fixture',
-          workspace_tools: true,
-          profiles: {
-            fixture: {
-              provider_id: 'fixture',
-              revision: '1',
-              codec_version: 1,
-              base_url: fixture.baseURL,
-              model_id: 'fixed',
-              credential_ref: 'env:SATURN_SKILL_TEST_KEY',
-              capabilities: { ...fixture.profile.models.fixed, streaming: false },
-            },
-          },
-        }),
-      ),
-      'utf8',
-    );
+    await writeFixtureCatalog(configFile, fixture, { credentialEnv: 'SATURN_SKILL_TEST_KEY' });
 
     const store = await openSqliteStore({
       filename: path.join(root, 'runtime.sqlite'),
@@ -155,75 +125,42 @@ describe('Agent Skills progressive disclosure integration', () => {
         ]),
       );
 
-      const ws = (await host.handle({
-        protocolVersion: 1,
-        requestId: randomUUID(),
-        commandId: randomUUID() as CommandId,
-        command: { type: 'workspace.create', rootUri: pathToFileURL(root).href },
-      })) as { workspaceId: WorkspaceId };
-      const sess = (await host.handle({
-        protocolVersion: 1,
-        requestId: randomUUID(),
-        commandId: randomUUID() as CommandId,
-        command: { type: 'session.create', workspaceId: ws.workspaceId, title: 'skills' },
-      })) as { sessionId: SessionId };
+      const {
+        workspaceId,
+        sessionId,
+        runId: run1Id,
+      } = await createWorkspaceSessionAndSubmit(host, root, {
+        title: 'skills',
+        prompt: 'Run with skills',
+        extraInput: { permissionMode: 'strict' },
+      });
 
-      const run1 = (await host.handle({
-        protocolVersion: 1,
-        requestId: randomUUID(),
-        commandId: randomUUID() as CommandId,
-        command: {
-          type: 'run.submit',
-          input: {
-            workspaceId: ws.workspaceId,
-            sessionId: sess.sessionId,
-            permissionMode: 'strict',
-            content: [{ type: 'text', text: 'Run with skills' }],
-          },
-        },
-      })) as { runId: RunId };
-
-      // Poll until completed
-      for (let i = 0; i < 100; i += 1) {
-        const details = (await host.handle({
-          protocolVersion: 1,
-          requestId: randomUUID(),
-          commandId: randomUUID() as CommandId,
-          command: { type: 'run.query', runId: run1.runId },
-        })) as {
-          status: string;
-          tools: { call: { providerCallId: string }; result?: { outcome: unknown } }[];
-        };
-        if (details.status === 'completed') {
-          const byCall = new Map(details.tools.map((t) => [t.call.providerCallId, t.result?.outcome]));
-          expect(byCall.get('s-load')).toMatchObject({
-            status: 'success',
-            data: expect.objectContaining({ skill: 'repo-audit', scope: 'project' }),
-          });
-          expect(JSON.stringify(byCall.get('s-load'))).toContain('PROJECT_BODY_TOKEN');
-          expect(JSON.stringify(byCall.get('s-load'))).not.toContain('USER_BODY_TOKEN');
-          expect(JSON.stringify(byCall.get('s-ref'))).toContain('REF_TOKEN_OK');
-          expect(byCall.get('s-dotdot')).toMatchObject({
-            status: 'error',
-            error: expect.objectContaining({ code: 'PATH_TRAVERSAL_DENIED' }),
-          });
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 25));
-      }
+      await waitForRunTerminal(store, run1Id);
+      const details = (await sendHostCmd(host, { type: 'run.query', runId: run1Id })) as {
+        status: string;
+        tools: { call: { providerCallId: string }; result?: { outcome: unknown } }[];
+      };
+      expect(details.status).toBe('completed');
+      const byCall = new Map(details.tools.map((t) => [t.call.providerCallId, t.result?.outcome]));
+      expect(byCall.get('s-load')).toMatchObject({
+        status: 'success',
+        data: expect.objectContaining({ skill: 'repo-audit', scope: 'project' }),
+      });
+      expect(JSON.stringify(byCall.get('s-load'))).toContain('PROJECT_BODY_TOKEN');
+      expect(JSON.stringify(byCall.get('s-load'))).not.toContain('USER_BODY_TOKEN');
+      expect(JSON.stringify(byCall.get('s-ref'))).toContain('REF_TOKEN_OK');
+      expect(byCall.get('s-dotdot')).toMatchObject({
+        status: 'error',
+        error: expect.objectContaining({ code: 'PATH_TRAVERSAL_DENIED' }),
+      });
 
       // Initial prompt contains <available_skills> index ONLY (no full body / reference)
-      const progress = await host.handle({
-        protocolVersion: 1,
-        requestId: randomUUID(),
-        commandId: randomUUID() as CommandId,
-        command: {
-          type: 'run.progress',
-          runId: run1.runId,
-          after: '0' as EventPosition,
-          limit: 128,
-          interactive: true,
-        },
+      const progress = await sendHostCmd(host, {
+        type: 'run.progress',
+        runId: run1Id,
+        after: '0' as EventPosition,
+        limit: 128,
+        interactive: true,
       });
       expect(progress).toMatchObject({
         events: expect.arrayContaining([
@@ -254,31 +191,17 @@ describe('Agent Skills progressive disclosure integration', () => {
 
       // Second run with disabledSkills omits disabled skill from <available_skills>
       const reqCountBefore = fixture.requests.length;
-      const run2 = (await host.handle({
-        protocolVersion: 1,
-        requestId: randomUUID(),
-        commandId: randomUUID() as CommandId,
-        command: {
-          type: 'run.submit',
-          input: {
-            workspaceId: ws.workspaceId,
-            sessionId: sess.sessionId,
-            permissionMode: 'strict',
-            config: { disabledSkills: ['user-only'] },
-            content: [{ type: 'text', text: 'Second run' }],
-          },
+      const run2 = (await sendHostCmd(host, {
+        type: 'run.submit',
+        input: {
+          workspaceId,
+          sessionId,
+          permissionMode: 'strict',
+          config: { disabledSkills: ['user-only'] },
+          content: [{ type: 'text', text: 'Second run' }],
         },
       })) as { runId: RunId };
-      for (let i = 0; i < 100; i += 1) {
-        const details = (await host.handle({
-          protocolVersion: 1,
-          requestId: randomUUID(),
-          commandId: randomUUID() as CommandId,
-          command: { type: 'run.query', runId: run2.runId },
-        })) as { status: string };
-        if (details.status === 'completed') break;
-        await new Promise((r) => setTimeout(r, 25));
-      }
+      await waitForRunTerminal(store, run2.runId);
       const secondInstructions = String(fixture.requests[reqCountBefore]!.body.instructions ?? '');
       expect(secondInstructions).toContain('repo-audit [project]');
       expect(secondInstructions).not.toContain('user-only [user]');
@@ -310,20 +233,7 @@ describe('Agent Skills progressive disclosure integration', () => {
       'utf8',
     );
 
-    vi.spyOn(envProbe, 'probeHostEnvironment').mockResolvedValue({
-      platform: process.platform,
-      arch: process.arch,
-      pathSep: path.sep,
-      workspaceRoot: root,
-      availableReadonlyCommands: [],
-      missingReadonlyCommands: [],
-      availableRuntimes: [],
-      isGitRepo: false,
-    });
-    vi.spyOn(envProbe, 'collectWorkspaceSnapshot').mockResolvedValue({
-      workspaceEntries: [],
-      isGitRepo: false,
-    });
+    stubHostEnvProbe(root);
     vi.stubEnv('SATURN_HOME', home);
     vi.stubEnv('SATURN_AGENTS_HOME', agentsHome);
     vi.stubEnv('SATURN_SKILL_TEST_KEY', 'test-key');
@@ -333,33 +243,10 @@ describe('Agent Skills progressive disclosure integration', () => {
     }));
 
     const configFile = path.join(home, 'config.toml');
-    await writeFile(
-      configFile,
-      formatProviderCatalog(
-        parseProviderCatalog({
-          version: 1,
-          default_profile: 'fixture',
-          workspace_tools: true,
-          modes: {
-            'review@1': {
-              sandbox: { backend: 'host', scope: 'none' },
-            },
-          },
-          profiles: {
-            fixture: {
-              provider_id: 'fixture',
-              revision: '1',
-              codec_version: 1,
-              base_url: fixture.baseURL,
-              model_id: 'fixed',
-              credential_ref: 'env:SATURN_SKILL_TEST_KEY',
-              capabilities: { ...fixture.profile.models.fixed, streaming: false },
-            },
-          },
-        }),
-      ),
-      'utf8',
-    );
+    await writeFixtureCatalog(configFile, fixture, {
+      credentialEnv: 'SATURN_SKILL_TEST_KEY',
+      extraCatalog: { modes: { 'review@1': { sandbox: { backend: 'host', scope: 'none' } } } },
+    });
 
     const runInMode = async (mode: string) => {
       const store = await openSqliteStore({
@@ -370,42 +257,12 @@ describe('Agent Skills progressive disclosure integration', () => {
       const reqStart = fixture.requests.length;
       try {
         await host.recover();
-        const ws = (await host.handle({
-          protocolVersion: 1,
-          requestId: randomUUID(),
-          commandId: randomUUID() as CommandId,
-          command: { type: 'workspace.create', rootUri: pathToFileURL(root).href },
-        })) as { workspaceId: WorkspaceId };
-        const sess = (await host.handle({
-          protocolVersion: 1,
-          requestId: randomUUID(),
-          commandId: randomUUID() as CommandId,
-          command: { type: 'session.create', workspaceId: ws.workspaceId, title: mode },
-        })) as { sessionId: SessionId };
-        const run = (await host.handle({
-          protocolVersion: 1,
-          requestId: randomUUID(),
-          commandId: randomUUID() as CommandId,
-          command: {
-            type: 'run.submit',
-            input: {
-              workspaceId: ws.workspaceId,
-              sessionId: sess.sessionId,
-              permissionMode: 'full',
-              content: [{ type: 'text', text: 'Inspect target' }],
-            },
-          },
-        })) as { runId: RunId };
-        for (let i = 0; i < 100; i += 1) {
-          const details = (await host.handle({
-            protocolVersion: 1,
-            requestId: randomUUID(),
-            commandId: randomUUID() as CommandId,
-            command: { type: 'run.query', runId: run.runId },
-          })) as { status: string };
-          if (details.status === 'completed') break;
-          await new Promise((r) => setTimeout(r, 25));
-        }
+        const { runId } = await createWorkspaceSessionAndSubmit(host, root, {
+          title: mode,
+          prompt: 'Inspect target',
+          extraInput: { permissionMode: 'full' },
+        });
+        await waitForRunTerminal(store, runId);
         return String(fixture.requests[reqStart]!.body.instructions ?? '');
       } finally {
         await host.close();

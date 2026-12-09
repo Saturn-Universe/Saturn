@@ -254,6 +254,302 @@ function makeSurfaceWithSteps(
   };
 }
 
+function createProjectionLedger(options: {
+  workspaceId: WorkspaceId;
+  sessionId: SessionId;
+  runId: RunId;
+  agentId: AgentId;
+  agentSessionId: AgentSessionId;
+  turnId: TurnId;
+  inputMsgId: MessageId;
+  title: string;
+  userText: string;
+  config?: RunConfig;
+  startTurn?: boolean;
+}) {
+  const { workspaceId, sessionId, runId, agentId, agentSessionId, turnId, inputMsgId } = options;
+  const now = '2026-11-24T00:00:00.000Z';
+  let position = 0n;
+  const streamSeqs = new Map<string, number>();
+  const allEvents: RuntimeEvent[] = [];
+  let projection: ProjectionState = initialProjection();
+
+  const commitEvents = (
+    events: readonly { type: RuntimeEvent['type']; scope: RuntimeEvent['scope']; payload: unknown }[],
+  ): RuntimeEvent[] => {
+    const built: RuntimeEvent[] = events.map((ev, idx) => {
+      position += 1n;
+      const streamKind = ev.scope.kind;
+      const streamId =
+        ev.scope.kind === 'workspace'
+          ? ev.scope.workspaceId
+          : ev.scope.kind === 'session'
+            ? ev.scope.sessionId
+            : ev.scope.kind === 'run'
+              ? ev.scope.runId
+              : ev.scope.agentSessionId;
+      const key = `${streamKind}:${streamId}`;
+      const nextSeq = (streamSeqs.get(key) ?? 0) + 1;
+      streamSeqs.set(key, nextSeq);
+      return {
+        id: randomUUID() as EventId,
+        type: ev.type,
+        envelopeVersion: 1,
+        eventVersion: 1,
+        scope: ev.scope,
+        stream: { kind: streamKind, id: streamId },
+        streamSeq: nextSeq,
+        position: position.toString() as EventPosition,
+        occurredAt: now,
+        recordedAt: now,
+        metadata: {
+          actor: { kind: 'runtime', id: 'saturn' },
+          correlationId: 'corr',
+          causationId: null,
+          commandId: randomUUID() as CommandId,
+          commandHash: 'h',
+          commandEventIndex: idx,
+          commandEventCount: events.length,
+        },
+        payload: ev.payload,
+      } as RuntimeEvent;
+    });
+    projection = projectBatch(projection, built, hash);
+    allEvents.push(...built);
+    return built;
+  };
+
+  const wsScope = { kind: 'workspace' as const, workspaceId };
+  const sessScope = { kind: 'session' as const, workspaceId, sessionId };
+  const runScope = { kind: 'run' as const, workspaceId, sessionId, runId };
+  const agScope: AgentExecutionScope = {
+    kind: 'agent_session',
+    workspaceId,
+    sessionId,
+    runId,
+    agentId,
+    agentSessionId,
+  };
+
+  commitEvents([
+    {
+      type: 'workspace.created',
+      scope: wsScope,
+      payload: { workspace: { id: workspaceId, rootUri: 'file:///ws', status: 'open', createdAt: now } },
+    },
+    {
+      type: 'agent.created',
+      scope: wsScope,
+      payload: {
+        agent: {
+          id: agentId,
+          workspaceId,
+          role: 'main',
+          defaultScope: 'session',
+          modeRef: 'default@1',
+          createdAt: now,
+        },
+      },
+    },
+    {
+      type: 'session.created',
+      scope: sessScope,
+      payload: {
+        session: { id: sessionId, workspaceId, title: options.title, status: 'open', createdAt: now },
+      },
+    },
+    {
+      type: 'agent_session.created',
+      scope: { kind: 'agent_session', workspaceId, sessionId, agentId, agentSessionId },
+      payload: {
+        agentSession: {
+          id: agentSessionId,
+          workspaceId,
+          agentId,
+          owner: { scope: 'session', sessionId },
+          status: 'open',
+          createdAt: now,
+        },
+      },
+    },
+    {
+      type: 'session.agent.bound',
+      scope: sessScope,
+      payload: { binding: { sessionId, agentId, agentSessionId, role: 'main' } },
+    },
+    {
+      type: 'run.created',
+      scope: runScope,
+      payload: { runId, inputMessageId: inputMsgId, workingDirectoryUri: 'file:///ws' },
+    },
+    {
+      type: 'run.agent.attached',
+      scope: runScope,
+      payload: {
+        membership: { runId, agentId, agentSessionId, role: 'main', config: options.config ?? testConfig },
+      },
+    },
+    { type: 'turn.queued', scope: agScope, payload: { turnId, ordinal: 1, inputMessageId: inputMsgId } },
+    {
+      type: 'message.user.added',
+      scope: agScope,
+      payload: {
+        message: {
+          id: inputMsgId,
+          agentSessionId,
+          runId,
+          turnId,
+          role: 'user',
+          content: [{ type: 'text', text: options.userText }],
+        },
+      },
+    },
+    { type: 'run.started', scope: runScope, payload: { startedAt: now } },
+    ...(options.startTurn
+      ? [{ type: 'turn.started' as const, scope: agScope, payload: { turnId, startedAt: now } }]
+      : []),
+  ]);
+
+  const stateReader = {
+    workspace: async (id: WorkspaceId) => projection.workspaces[id]!,
+    session: async (id: SessionId) => projection.sessions[id]!,
+    agentSession: async (id: AgentSessionId) => projection.agentSessions[id]!,
+    run: async (id: RunId) => projection.runStates[id]!,
+    turn: async (id: TurnId) => projection.turns[id]!,
+    turns: async (id: RunId) => Object.values(projection.turns).filter((t) => t.runId === id),
+    ownedAgentSessions: async () => [],
+    steps: async (id: TurnId) =>
+      Object.values(projection.steps)
+        .filter((s) => s.turnId === id)
+        .sort((a, b) => a.ordinal - b.ordinal),
+    modelAttempts: async (id: TurnId) =>
+      Object.values(projection.models)
+        .filter((m) => m.request.turnId === id)
+        .map((m) =>
+          m.status === 'requested'
+            ? { status: 'requested' as const, request: m.request, stepId: m.stepId }
+            : m.status === 'responded'
+              ? {
+                  status: 'responded' as const,
+                  request: m.request,
+                  stepId: m.stepId,
+                  response: m.response!,
+                  assistant: projection.surfaces[agentSessionId]!.items.find(
+                    (i) => i.message.id === m.assistantMessageId,
+                  )!.message as AssistantMessage,
+                }
+              : {
+                  status: 'failed' as const,
+                  request: m.request,
+                  stepId: m.stepId,
+                  error: m.failure!,
+                  ...(m.chargedUsage ? { chargedUsage: m.chargedUsage } : {}),
+                  ...(m.retryAt ? { retryAt: m.retryAt } : {}),
+                },
+        ),
+    turnResult: async (id: TurnId) => projection.terminal[id] ?? null,
+    pendingTools: async (id: TurnId) =>
+      Object.values(projection.calls).filter((c) => c.turnId === id && c.status !== 'settled'),
+    calls: async (id: TurnId) => Object.values(projection.calls).filter((c) => c.turnId === id),
+    surface: async (id: AgentSessionId) => projection.surfaces[id]!,
+  };
+
+  const createJournal = () =>
+    ({
+      event: (type: RuntimeEvent['type'], scope: RuntimeEvent['scope'], payload: unknown) =>
+        ({
+          id: randomUUID() as EventId,
+          type,
+          eventVersion: 1,
+          scope,
+          payload,
+          occurredAt: now,
+          causationId: null,
+        }) as never,
+      append: async (_key: string, events: readonly EventIntent[]) => {
+        let nextOrdinal =
+          (Object.values(projection.steps)
+            .filter((s) => s.turnId === turnId)
+            .sort((a, b) => a.ordinal - b.ordinal)
+            .at(-1)?.ordinal ?? 0) + 1;
+        const list = events.map((event) =>
+          event.type === 'step.started' && event.payload.step.ordinal === 0
+            ? { ...event, payload: { step: { ...event.payload.step, ordinal: nextOrdinal++ } } }
+            : event,
+        );
+        const committed = commitEvents(
+          list.map((e) => ({ type: e.type, scope: e.scope, payload: e.payload })),
+        );
+        return {
+          commandId: randomUUID() as CommandId,
+          events: committed,
+          lastPosition: position.toString() as EventPosition,
+          deduplicated: false,
+        };
+      },
+    }) as never;
+
+  const createComposer = (
+    gateway: ModelGateway,
+    builder: ReturnType<typeof createHistoryBuilder>,
+    options?: { exposeFailedActiveRequest?: boolean },
+  ) =>
+    createContextComposer({
+      reader: {
+        read: async (id, rId) => {
+          const lastModel = options?.exposeFailedActiveRequest
+            ? Object.values(projection.models)
+                .filter((m) => m.request.turnId === turnId)
+                .at(-1)
+            : undefined;
+          return {
+            generation: projection.surfaces[id]!.generation,
+            throughPosition: projection.surfaces[id]!.throughPosition,
+            workspace: projection.workspaces[workspaceId]!,
+            session: projection.sessions[sessionId]!,
+            agent: projection.agents[agentId]!,
+            agentSession: projection.agentSessions[id]!,
+            run: projection.runs[rId]!,
+            runState: projection.runStates[rId]!,
+            surface: projection.surfaces[id]!,
+            ...(lastModel?.status === 'failed' ? { activeRequest: lastModel.request } : {}),
+          };
+        },
+      },
+      describe: gateway,
+      builder,
+      providers: createBuiltinProviders([
+        {
+          canonicalName: 'read_file',
+          wireName: 'read_file',
+          version: '1',
+          description: 'Read a file',
+          inputSchema: testToolDef.inputSchema,
+        },
+      ]),
+      hash,
+    });
+
+  return {
+    now,
+    wsScope,
+    sessScope,
+    runScope,
+    agScope,
+    allEvents,
+    commitEvents,
+    stateReader,
+    createJournal,
+    createComposer,
+    get projection() {
+      return projection;
+    },
+    get position() {
+      return position;
+    },
+  };
+}
+
 describe('Module A: Two-stage auto-compaction', () => {
   it('Stage 1 Pruner deterministically middle-truncates old large tool outputs while preserving recent 2 steps and immutable originals', () => {
     const { surface } = makeSurfaceWithSteps(5, 12000);
@@ -478,144 +774,19 @@ describe('Module A: Two-stage auto-compaction', () => {
     const agentSessionId = 'as-live' as AgentSessionId;
     const turnId = 'turn-live' as TurnId;
     const inputMsgId = 'msg-in-0' as MessageId;
-    const now = '2026-11-24T00:00:00.000Z';
-
-    let position = 0n;
-    const streamSeqs = new Map<string, number>();
-    const allEvents: RuntimeEvent[] = [];
-    let projection: ProjectionState = initialProjection();
-
-    const commitEvents = (
-      events: { type: RuntimeEvent['type']; scope: RuntimeEvent['scope']; payload: unknown }[],
-    ) => {
-      const built: RuntimeEvent[] = events.map((ev, idx) => {
-        position += 1n;
-        const streamKind = ev.scope.kind;
-        const streamId =
-          ev.scope.kind === 'workspace'
-            ? ev.scope.workspaceId
-            : ev.scope.kind === 'session'
-              ? ev.scope.sessionId
-              : ev.scope.kind === 'run'
-                ? ev.scope.runId
-                : ev.scope.agentSessionId;
-        const key = `${streamKind}:${streamId}`;
-        const nextSeq = (streamSeqs.get(key) ?? 0) + 1;
-        streamSeqs.set(key, nextSeq);
-        return {
-          id: randomUUID() as EventId,
-          type: ev.type,
-          envelopeVersion: 1,
-          eventVersion: 1,
-          scope: ev.scope,
-          stream: { kind: streamKind, id: streamId },
-          streamSeq: nextSeq,
-          position: position.toString() as EventPosition,
-          occurredAt: now,
-          recordedAt: now,
-          metadata: {
-            actor: { kind: 'runtime', id: 'saturn' },
-            correlationId: 'corr',
-            causationId: null,
-            commandId: randomUUID() as CommandId,
-            commandHash: 'h',
-            commandEventIndex: idx,
-            commandEventCount: events.length,
-          },
-          payload: ev.payload,
-        } as RuntimeEvent;
-      });
-      projection = projectBatch(projection, built, hash);
-      allEvents.push(...built);
-    };
-
-    const wsScope = { kind: 'workspace' as const, workspaceId };
-    const sessScope = { kind: 'session' as const, workspaceId, sessionId };
-    const runScope = { kind: 'run' as const, workspaceId, sessionId, runId };
-    const agScope: AgentExecutionScope = {
-      kind: 'agent_session',
+    const ledger = createProjectionLedger({
       workspaceId,
       sessionId,
       runId,
       agentId,
       agentSessionId,
-    };
-
-    commitEvents([
-      {
-        type: 'workspace.created',
-        scope: wsScope,
-        payload: { workspace: { id: workspaceId, rootUri: 'file:///ws', status: 'open', createdAt: now } },
-      },
-      {
-        type: 'agent.created',
-        scope: wsScope,
-        payload: {
-          agent: {
-            id: agentId,
-            workspaceId,
-            role: 'main',
-            defaultScope: 'session',
-            modeRef: 'default@1',
-            createdAt: now,
-          },
-        },
-      },
-      {
-        type: 'session.created',
-        scope: sessScope,
-        payload: { session: { id: sessionId, workspaceId, title: 'live', status: 'open', createdAt: now } },
-      },
-      {
-        type: 'agent_session.created',
-        scope: { kind: 'agent_session', workspaceId, sessionId, agentId, agentSessionId },
-        payload: {
-          agentSession: {
-            id: agentSessionId,
-            workspaceId,
-            agentId,
-            owner: { scope: 'session', sessionId },
-            status: 'open',
-            createdAt: now,
-          },
-        },
-      },
-      {
-        type: 'session.agent.bound',
-        scope: sessScope,
-        payload: { binding: { sessionId, agentId, agentSessionId, role: 'main' } },
-      },
-    ]);
-
-    commitEvents([
-      {
-        type: 'run.created',
-        scope: runScope,
-        payload: { runId, inputMessageId: inputMsgId, workingDirectoryUri: 'file:///ws' },
-      },
-      {
-        type: 'run.agent.attached',
-        scope: runScope,
-        payload: { membership: { runId, agentId, agentSessionId, role: 'main', config: testConfig } },
-      },
-      { type: 'turn.queued', scope: agScope, payload: { turnId, ordinal: 1, inputMessageId: inputMsgId } },
-      {
-        type: 'message.user.added',
-        scope: agScope,
-        payload: {
-          message: {
-            id: inputMsgId,
-            agentSessionId,
-            runId,
-            turnId,
-            role: 'user',
-            content: [{ type: 'text', text: 'Inspect 4 modules in one turn.' }],
-          },
-        },
-      },
-      { type: 'run.started', scope: runScope, payload: { startedAt: now } },
-      { type: 'turn.started', scope: agScope, payload: { turnId, startedAt: now } },
-    ]);
+      turnId,
+      inputMsgId,
+      title: 'live',
+      userText: 'Inspect 4 modules in one turn.',
+      startTurn: true,
+    });
+    const { now, agScope, allEvents, commitEvents } = ledger;
 
     // Simulate 4 completed tool steps inside the SAME active running turn.
     for (let s = 1; s <= 4; s++) {
@@ -654,8 +825,8 @@ describe('Module A: Two-stage auto-compaction', () => {
         maxOutputTokens: 256,
         budget: { estimatedInputTokens: 500, reservedTotalTokens: 756, accuracy: 'conservative_estimate' },
         context: {
-          surfaceSeq: projection.surfaces[agentSessionId]!.lastStreamSeq,
-          selectedMessageIds: projection.surfaces[agentSessionId]!.items.filter((i) => i.active).map(
+          surfaceSeq: ledger.projection.surfaces[agentSessionId]!.lastStreamSeq,
+          selectedMessageIds: ledger.projection.surfaces[agentSessionId]!.items.filter((i) => i.active).map(
             (i) => i.message.id,
           ),
           assemblyHash: 'ah',
@@ -799,13 +970,13 @@ describe('Module A: Two-stage auto-compaction', () => {
     }
 
     // Both attempts read the same running Turn before either compaction commits.
-    const beforeCompaction = projection.surfaces[agentSessionId]!;
+    const beforeCompaction = ledger.projection.surfaces[agentSessionId]!;
     const receipts = new Map<string, CommitReceipt>();
     const compact = () =>
       autoCompactSurface(
         {
           surface: { read: async () => beforeCompaction },
-          state: { turn: async (id: TurnId) => projection.turns[id]! } as never,
+          state: { turn: async (id: TurnId) => ledger.projection.turns[id]! } as never,
           journal: {
             event: (type: RuntimeEvent['type'], scope: RuntimeEvent['scope'], payload: unknown) => ({
               id: randomUUID() as EventId,
@@ -824,7 +995,7 @@ describe('Module A: Two-stage auto-compaction', () => {
               const receipt = {
                 commandId: key as CommandId,
                 events: allEvents.slice(start),
-                lastPosition: position.toString() as EventPosition,
+                lastPosition: ledger.position.toString() as EventPosition,
                 deduplicated: false,
               };
               receipts.set(key, receipt);
@@ -884,7 +1055,7 @@ describe('Module A: Two-stage auto-compaction', () => {
         replacedCount: 5,
       });
     }
-    const compactedSurface = projection.surfaces[agentSessionId]!;
+    const compactedSurface = ledger.projection.surfaces[agentSessionId]!;
     // All old continuations must be inactive.
     expect(compactedSurface.continuations.every((block) => !block.active)).toBe(true);
     // Active items = [summaryUser, asst3, tool3, asst4, tool4]
@@ -948,138 +1119,19 @@ describe('Module A: Two-stage auto-compaction', () => {
     const agentSessionId = 'as-prune' as AgentSessionId;
     const turnId = 'turn-prune' as TurnId;
     const inputMsgId = 'msg-prune-0' as MessageId;
-    const now = '2026-11-24T00:00:00.000Z';
-
-    let position = 0n;
-    const streamSeqs = new Map<string, number>();
-    let projection: ProjectionState = initialProjection();
-    const commitEvents = (
-      events: { type: RuntimeEvent['type']; scope: RuntimeEvent['scope']; payload: unknown }[],
-    ) => {
-      const built: RuntimeEvent[] = events.map((ev, idx) => {
-        position += 1n;
-        const streamKind = ev.scope.kind;
-        const streamId =
-          ev.scope.kind === 'workspace'
-            ? ev.scope.workspaceId
-            : ev.scope.kind === 'session'
-              ? ev.scope.sessionId
-              : ev.scope.kind === 'run'
-                ? ev.scope.runId
-                : ev.scope.agentSessionId;
-        const key = `${streamKind}:${streamId}`;
-        const nextSeq = (streamSeqs.get(key) ?? 0) + 1;
-        streamSeqs.set(key, nextSeq);
-        return {
-          id: randomUUID() as EventId,
-          type: ev.type,
-          envelopeVersion: 1,
-          eventVersion: 1,
-          scope: ev.scope,
-          stream: { kind: streamKind, id: streamId },
-          streamSeq: nextSeq,
-          position: position.toString() as EventPosition,
-          occurredAt: now,
-          recordedAt: now,
-          metadata: {
-            actor: { kind: 'runtime', id: 'saturn' },
-            correlationId: 'corr',
-            causationId: null,
-            commandId: randomUUID() as CommandId,
-            commandHash: 'h',
-            commandEventIndex: idx,
-            commandEventCount: events.length,
-          },
-          payload: ev.payload,
-        } as RuntimeEvent;
-      });
-      projection = projectBatch(projection, built, hash);
-    };
-
-    const wsScope = { kind: 'workspace' as const, workspaceId };
-    const sessScope = { kind: 'session' as const, workspaceId, sessionId };
-    const runScope = { kind: 'run' as const, workspaceId, sessionId, runId };
-    const agScope: AgentExecutionScope = {
-      kind: 'agent_session',
+    const ledger = createProjectionLedger({
       workspaceId,
       sessionId,
       runId,
       agentId,
       agentSessionId,
-    };
-
-    commitEvents([
-      {
-        type: 'workspace.created',
-        scope: wsScope,
-        payload: { workspace: { id: workspaceId, rootUri: 'file:///ws', status: 'open', createdAt: now } },
-      },
-      {
-        type: 'agent.created',
-        scope: wsScope,
-        payload: {
-          agent: {
-            id: agentId,
-            workspaceId,
-            role: 'main',
-            defaultScope: 'session',
-            modeRef: 'default@1',
-            createdAt: now,
-          },
-        },
-      },
-      {
-        type: 'session.created',
-        scope: sessScope,
-        payload: { session: { id: sessionId, workspaceId, title: 'prune', status: 'open', createdAt: now } },
-      },
-      {
-        type: 'agent_session.created',
-        scope: { kind: 'agent_session', workspaceId, sessionId, agentId, agentSessionId },
-        payload: {
-          agentSession: {
-            id: agentSessionId,
-            workspaceId,
-            agentId,
-            owner: { scope: 'session', sessionId },
-            status: 'open',
-            createdAt: now,
-          },
-        },
-      },
-      {
-        type: 'session.agent.bound',
-        scope: sessScope,
-        payload: { binding: { sessionId, agentId, agentSessionId, role: 'main' } },
-      },
-      {
-        type: 'run.created',
-        scope: runScope,
-        payload: { runId, inputMessageId: inputMsgId, workingDirectoryUri: 'file:///ws' },
-      },
-      {
-        type: 'run.agent.attached',
-        scope: runScope,
-        payload: { membership: { runId, agentId, agentSessionId, role: 'main', config: testConfig } },
-      },
-      { type: 'turn.queued', scope: agScope, payload: { turnId, ordinal: 1, inputMessageId: inputMsgId } },
-      {
-        type: 'message.user.added',
-        scope: agScope,
-        payload: {
-          message: {
-            id: inputMsgId,
-            agentSessionId,
-            runId,
-            turnId,
-            role: 'user',
-            content: [{ type: 'text', text: 'Read 5 big logs.' }],
-          },
-        },
-      },
-      { type: 'run.started', scope: runScope, payload: { startedAt: now } },
-      { type: 'turn.started', scope: agScope, payload: { turnId, startedAt: now } },
-    ]);
+      turnId,
+      inputMsgId,
+      title: 'prune',
+      userText: 'Read 5 big logs.',
+      startTurn: true,
+    });
+    const { now, agScope, commitEvents } = ledger;
 
     const builder = createHistoryBuilder({
       hash,
@@ -1093,7 +1145,7 @@ describe('Module A: Two-stage auto-compaction', () => {
     });
 
     for (let s = 1; s <= 5; s++) {
-      const surfaceNow = projection.surfaces[agentSessionId]!;
+      const surfaceNow = ledger.projection.surfaces[agentSessionId]!;
       const builtStep = await builder.build({
         surface: surfaceNow,
         model: testConfig.model,
@@ -1271,7 +1323,7 @@ describe('Module A: Two-stage auto-compaction', () => {
       ]);
     }
 
-    const finalSurface = projection.surfaces[agentSessionId]!;
+    const finalSurface = ledger.projection.surfaces[agentSessionId]!;
     const unpruned = await builder.build({
       surface: finalSurface,
       model: testConfig.model,
@@ -1505,8 +1557,6 @@ describe('Module A: Two-stage auto-compaction', () => {
     const agentSessionId = 'as-s2-recheck' as AgentSessionId;
     const turnId = 'turn-s2-recheck' as TurnId;
     const inputMsgId = 'msg-s2-in' as MessageId;
-    const now = '2026-11-24T00:00:00.000Z';
-
     const loopConfig: RunConfig = {
       ...testConfig,
       limits: {
@@ -1516,142 +1566,19 @@ describe('Module A: Two-stage auto-compaction', () => {
       retry: { ...testConfig.retry, modelMaxAttemptsPerCall: 3 },
       ...(compaction ? { compaction } : {}),
     };
-
-    let position = 0n;
-    const streamSeqs = new Map<string, number>();
-    const allEvents: RuntimeEvent[] = [];
-    let projection: ProjectionState = initialProjection();
-
-    const commitEvents = (
-      events: readonly { type: RuntimeEvent['type']; scope: RuntimeEvent['scope']; payload: unknown }[],
-    ): RuntimeEvent[] => {
-      const built: RuntimeEvent[] = events.map((ev, idx) => {
-        position += 1n;
-        const streamKind = ev.scope.kind;
-        const streamId =
-          ev.scope.kind === 'workspace'
-            ? ev.scope.workspaceId
-            : ev.scope.kind === 'session'
-              ? ev.scope.sessionId
-              : ev.scope.kind === 'run'
-                ? ev.scope.runId
-                : ev.scope.agentSessionId;
-        const key = `${streamKind}:${streamId}`;
-        const nextSeq = (streamSeqs.get(key) ?? 0) + 1;
-        streamSeqs.set(key, nextSeq);
-        return {
-          id: randomUUID() as EventId,
-          type: ev.type,
-          envelopeVersion: 1,
-          eventVersion: 1,
-          scope: ev.scope,
-          stream: { kind: streamKind, id: streamId },
-          streamSeq: nextSeq,
-          position: position.toString() as EventPosition,
-          occurredAt: now,
-          recordedAt: now,
-          metadata: {
-            actor: { kind: 'runtime', id: 'saturn' },
-            correlationId: 'corr',
-            causationId: null,
-            commandId: randomUUID() as CommandId,
-            commandHash: 'h',
-            commandEventIndex: idx,
-            commandEventCount: events.length,
-          },
-          payload: ev.payload,
-        } as RuntimeEvent;
-      });
-      projection = projectBatch(projection, built, hash);
-      allEvents.push(...built);
-      return built;
-    };
-
-    const wsScope = { kind: 'workspace' as const, workspaceId };
-    const sessScope = { kind: 'session' as const, workspaceId, sessionId };
-    const runScope = { kind: 'run' as const, workspaceId, sessionId, runId };
-    const agScope: AgentExecutionScope = {
-      kind: 'agent_session',
+    const ledger = createProjectionLedger({
       workspaceId,
       sessionId,
       runId,
       agentId,
       agentSessionId,
-    };
-
-    commitEvents([
-      {
-        type: 'workspace.created',
-        scope: wsScope,
-        payload: { workspace: { id: workspaceId, rootUri: 'file:///ws', status: 'open', createdAt: now } },
-      },
-      {
-        type: 'agent.created',
-        scope: wsScope,
-        payload: {
-          agent: {
-            id: agentId,
-            workspaceId,
-            role: 'main',
-            defaultScope: 'session',
-            modeRef: 'default@1',
-            createdAt: now,
-          },
-        },
-      },
-      {
-        type: 'session.created',
-        scope: sessScope,
-        payload: {
-          session: { id: sessionId, workspaceId, title: 's2-recheck', status: 'open', createdAt: now },
-        },
-      },
-      {
-        type: 'agent_session.created',
-        scope: { kind: 'agent_session', workspaceId, sessionId, agentId, agentSessionId },
-        payload: {
-          agentSession: {
-            id: agentSessionId,
-            workspaceId,
-            agentId,
-            owner: { scope: 'session', sessionId },
-            status: 'open',
-            createdAt: now,
-          },
-        },
-      },
-      {
-        type: 'session.agent.bound',
-        scope: sessScope,
-        payload: { binding: { sessionId, agentId, agentSessionId, role: 'main' } },
-      },
-      {
-        type: 'run.created',
-        scope: runScope,
-        payload: { runId, inputMessageId: inputMsgId, workingDirectoryUri: 'file:///ws' },
-      },
-      {
-        type: 'run.agent.attached',
-        scope: runScope,
-        payload: { membership: { runId, agentId, agentSessionId, role: 'main', config: loopConfig } },
-      },
-      { type: 'turn.queued', scope: agScope, payload: { turnId, ordinal: 1, inputMessageId: inputMsgId } },
-      {
-        type: 'message.user.added',
-        scope: agScope,
-        payload: {
-          message: {
-            id: inputMsgId,
-            agentSessionId,
-            runId,
-            turnId,
-            role: 'user',
-            content: [{ type: 'text', text: 'Inspect modules even when local token estimate undercounts.' }],
-          },
-        },
-      },
-      { type: 'run.started', scope: runScope, payload: { startedAt: now } },
-    ]);
+      turnId,
+      inputMsgId,
+      title: 's2-recheck',
+      userText: 'Inspect modules even when local token estimate undercounts.',
+      config: loopConfig,
+    });
+    const { now, agScope, allEvents, commitEvents, stateReader } = ledger;
 
     let mainCalls = 0;
     const summaryTimeouts: number[] = [];
@@ -1806,127 +1733,25 @@ describe('Module A: Two-stage auto-compaction', () => {
       },
       codecs: { get: () => testCodec },
     });
-    const stateReader = {
-      workspace: async (id: WorkspaceId) => projection.workspaces[id]!,
-      session: async (id: SessionId) => projection.sessions[id]!,
-      agentSession: async (id: AgentSessionId) => projection.agentSessions[id]!,
-      run: async (id: RunId) => projection.runStates[id]!,
-      turn: async (id: TurnId) => projection.turns[id]!,
-      turns: async (id: RunId) => Object.values(projection.turns).filter((t) => t.runId === id),
-      ownedAgentSessions: async () => [],
-      steps: async (id: TurnId) =>
-        Object.values(projection.steps)
-          .filter((s) => s.turnId === id)
-          .sort((a, b) => a.ordinal - b.ordinal),
-      modelAttempts: async (id: TurnId) =>
-        Object.values(projection.models)
-          .filter((m) => m.request.turnId === id)
-          .map((m) =>
-            m.status === 'requested'
-              ? { status: 'requested' as const, request: m.request, stepId: m.stepId }
-              : m.status === 'responded'
-                ? {
-                    status: 'responded' as const,
-                    request: m.request,
-                    stepId: m.stepId,
-                    response: m.response!,
-                    assistant: projection.surfaces[agentSessionId]!.items.find(
-                      (i) => i.message.id === m.assistantMessageId,
-                    )!.message as AssistantMessage,
-                  }
-                : {
-                    status: 'failed' as const,
-                    request: m.request,
-                    stepId: m.stepId,
-                    error: m.failure!,
-                    ...(m.chargedUsage ? { chargedUsage: m.chargedUsage } : {}),
-                    ...(m.retryAt ? { retryAt: m.retryAt } : {}),
-                  },
-          ),
-      turnResult: async (id: TurnId) => projection.terminal[id] ?? null,
-      pendingTools: async (id: TurnId) =>
-        Object.values(projection.calls).filter((c) => c.turnId === id && c.status !== 'settled'),
-      calls: async (id: TurnId) => Object.values(projection.calls).filter((c) => c.turnId === id),
-      surface: async (id: AgentSessionId) => projection.surfaces[id]!,
-    };
-    const testModelTools = [
-      {
-        canonicalName: 'read_file',
-        wireName: 'read_file',
-        version: '1',
-        description: 'Read a file',
-        inputSchema: testToolDef.inputSchema,
-      },
-    ];
-    const composer = createContextComposer({
-      reader: {
-        read: async (id, rId) => ({
-          generation: projection.surfaces[id]!.generation,
-          throughPosition: projection.surfaces[id]!.throughPosition,
-          workspace: projection.workspaces[workspaceId]!,
-          session: projection.sessions[sessionId]!,
-          agent: projection.agents[agentId]!,
-          agentSession: projection.agentSessions[id]!,
-          run: projection.runs[rId]!,
-          runState: projection.runStates[rId]!,
-          surface: projection.surfaces[id]!,
-        }),
-      },
-      describe: gateway,
-      builder: historyBuilder,
-      providers: createBuiltinProviders(testModelTools),
-      hash,
-    });
+    const composer = ledger.createComposer(gateway, historyBuilder);
     const update = vi.fn();
     const loop = createAgentLoop({
       liveAgents: { update, clearAgent() {} },
       logger: { info: () => {}, error: () => {} },
       environment: { load: async () => ({ route: agScope, config: loopConfig }) } as never,
       state: stateReader as never,
-      surface: { read: async (id) => projection.surfaces[id]! },
-      journal: {
-        event: (type: RuntimeEvent['type'], scope: RuntimeEvent['scope'], payload: unknown) =>
-          ({
-            id: randomUUID() as EventId,
-            type,
-            eventVersion: 1,
-            scope,
-            payload,
-            occurredAt: now,
-            causationId: null,
-          }) as never,
-        append: async (_key: string, events: readonly EventIntent[]) => {
-          let nextOrdinal =
-            (Object.values(projection.steps)
-              .filter((s) => s.turnId === turnId)
-              .sort((a, b) => a.ordinal - b.ordinal)
-              .at(-1)?.ordinal ?? 0) + 1;
-          const list = events.map((event) =>
-            event.type === 'step.started' && event.payload.step.ordinal === 0
-              ? { ...event, payload: { step: { ...event.payload.step, ordinal: nextOrdinal++ } } }
-              : event,
-          );
-          const committed = commitEvents(
-            list.map((e) => ({ type: e.type, scope: e.scope, payload: e.payload })),
-          );
-          return {
-            commandId: randomUUID() as CommandId,
-            events: committed,
-            lastPosition: position.toString() as EventPosition,
-            deduplicated: false,
-          };
-        },
-      } as never,
+      surface: { read: async (id) => ledger.projection.surfaces[id]! },
+      journal: ledger.createJournal(),
       clock: { now: () => now, delay: async () => {} },
       composer,
       gateway,
       executor: {
         executeBatch: async ({ assistantMessageId }: { readonly assistantMessageId: MessageId }) => {
           const settled: ToolMessage[] = [];
-          const pendingCalls = Object.values(projection.calls).filter(
+          const pendingCalls = Object.values(ledger.projection.calls).filter(
             (c) => c.call.assistantMessageId === assistantMessageId && c.status !== 'settled',
           );
-          const existingSteps = Object.values(projection.steps).filter((s) => s.turnId === turnId);
+          const existingSteps = Object.values(ledger.projection.steps).filter((s) => s.turnId === turnId);
           let nextOrdinal = (existingSteps.at(-1)?.ordinal ?? 0) + 1;
           for (const exec of pendingCalls) {
             const call = exec.call;
@@ -2021,7 +1846,7 @@ describe('Module A: Two-stage auto-compaction', () => {
     expect(seenDecisions.includes('reset:compacted')).toBe(compacted);
     // Deterministic replay check.
     expect(projectBatch(initialProjection(), allEvents, hash).surfaces[agentSessionId]).toEqual(
-      projection.surfaces[agentSessionId],
+      ledger.projection.surfaces[agentSessionId],
     );
   });
 
@@ -2034,151 +1859,24 @@ describe('Module A: Two-stage auto-compaction', () => {
       const agentSessionId = randomUUID() as AgentSessionId;
       const turnId = randomUUID() as TurnId;
       const inputMsgId = randomUUID() as MessageId;
-      const now = '2026-11-24T00:00:00.000Z';
-
       const loopConfig: RunConfig = {
         ...testConfig,
         retry: { ...testConfig.retry, modelMaxAttemptsPerCall: 3 },
         ...(pruneOldResults ? { compaction: { enabled: true, minPrefixChars: 100_000 } } : {}),
       };
-
-      let position = 0n;
-      const streamSeqs = new Map<string, number>();
-      const allEvents: RuntimeEvent[] = [];
-      let projection: ProjectionState = initialProjection();
-
-      const commitEvents = (
-        events: readonly { type: RuntimeEvent['type']; scope: RuntimeEvent['scope']; payload: unknown }[],
-      ): RuntimeEvent[] => {
-        const built: RuntimeEvent[] = events.map((ev, idx) => {
-          position += 1n;
-          const streamKind = ev.scope.kind;
-          const streamId =
-            ev.scope.kind === 'workspace'
-              ? ev.scope.workspaceId
-              : ev.scope.kind === 'session'
-                ? ev.scope.sessionId
-                : ev.scope.kind === 'run'
-                  ? ev.scope.runId
-                  : ev.scope.agentSessionId;
-          const key = `${streamKind}:${streamId}`;
-          const nextSeq = (streamSeqs.get(key) ?? 0) + 1;
-          streamSeqs.set(key, nextSeq);
-          return {
-            id: randomUUID() as EventId,
-            type: ev.type,
-            envelopeVersion: 1,
-            eventVersion: 1,
-            scope: ev.scope,
-            stream: { kind: streamKind, id: streamId },
-            streamSeq: nextSeq,
-            position: position.toString() as EventPosition,
-            occurredAt: now,
-            recordedAt: now,
-            metadata: {
-              actor: { kind: 'runtime', id: 'saturn' },
-              correlationId: 'corr',
-              causationId: null,
-              commandId: randomUUID() as CommandId,
-              commandHash: 'h',
-              commandEventIndex: idx,
-              commandEventCount: events.length,
-            },
-            payload: ev.payload,
-          } as RuntimeEvent;
-        });
-        projection = projectBatch(projection, built, hash);
-        allEvents.push(...built);
-        return built;
-      };
-
-      const wsScope = { kind: 'workspace' as const, workspaceId };
-      const sessScope = { kind: 'session' as const, workspaceId, sessionId };
-      const runScope = { kind: 'run' as const, workspaceId, sessionId, runId };
-      const agScope: AgentExecutionScope = {
-        kind: 'agent_session',
+      const ledger = createProjectionLedger({
         workspaceId,
         sessionId,
         runId,
         agentId,
         agentSessionId,
-      };
-
-      commitEvents([
-        {
-          type: 'workspace.created',
-          scope: wsScope,
-          payload: { workspace: { id: workspaceId, rootUri: 'file:///ws', status: 'open', createdAt: now } },
-        },
-        {
-          type: 'agent.created',
-          scope: wsScope,
-          payload: {
-            agent: {
-              id: agentId,
-              workspaceId,
-              role: 'main',
-              defaultScope: 'session',
-              modeRef: 'default@1',
-              createdAt: now,
-            },
-          },
-        },
-        {
-          type: 'session.created',
-          scope: sessScope,
-          payload: {
-            session: { id: sessionId, workspaceId, title: 'overflow', status: 'open', createdAt: now },
-          },
-        },
-        {
-          type: 'agent_session.created',
-          scope: { kind: 'agent_session', workspaceId, sessionId, agentId, agentSessionId },
-          payload: {
-            agentSession: {
-              id: agentSessionId,
-              workspaceId,
-              agentId,
-              owner: { scope: 'session', sessionId },
-              status: 'open',
-              createdAt: now,
-            },
-          },
-        },
-        {
-          type: 'session.agent.bound',
-          scope: sessScope,
-          payload: { binding: { sessionId, agentId, agentSessionId, role: 'main' } },
-        },
-        {
-          type: 'run.created',
-          scope: runScope,
-          payload: { runId, inputMessageId: inputMsgId, workingDirectoryUri: 'file:///ws' },
-        },
-        {
-          type: 'run.agent.attached',
-          scope: runScope,
-          payload: { membership: { runId, agentId, agentSessionId, role: 'main', config: loopConfig } },
-        },
-        { type: 'turn.queued', scope: agScope, payload: { turnId, ordinal: 1, inputMessageId: inputMsgId } },
-        {
-          type: 'message.user.added',
-          scope: agScope,
-          payload: {
-            message: {
-              id: inputMsgId,
-              agentSessionId,
-              runId,
-              turnId,
-              role: 'user',
-              content: [
-                { type: 'text', text: 'Run multi-step investigation and recover from context_overflow.' },
-              ],
-            },
-          },
-        },
-        { type: 'run.started', scope: runScope, payload: { startedAt: now } },
-      ]);
+        turnId,
+        inputMsgId,
+        title: 'overflow',
+        userText: 'Run multi-step investigation and recover from context_overflow.',
+        config: loopConfig,
+      });
+      const { now, agScope, allEvents, commitEvents, stateReader } = ledger;
 
       let mainCalls = 0;
       let summaryCalls = 0;
@@ -2328,132 +2026,23 @@ describe('Module A: Two-stage auto-compaction', () => {
         },
         codecs: { get: () => testCodec },
       });
-      const stateReader = {
-        workspace: async (id: WorkspaceId) => projection.workspaces[id]!,
-        session: async (id: SessionId) => projection.sessions[id]!,
-        agentSession: async (id: AgentSessionId) => projection.agentSessions[id]!,
-        run: async (id: RunId) => projection.runStates[id]!,
-        turn: async (id: TurnId) => projection.turns[id]!,
-        turns: async (id: RunId) => Object.values(projection.turns).filter((t) => t.runId === id),
-        ownedAgentSessions: async () => [],
-        steps: async (id: TurnId) =>
-          Object.values(projection.steps)
-            .filter((s) => s.turnId === id)
-            .sort((a, b) => a.ordinal - b.ordinal),
-        modelAttempts: async (id: TurnId) =>
-          Object.values(projection.models)
-            .filter((m) => m.request.turnId === id)
-            .map((m) =>
-              m.status === 'requested'
-                ? { status: 'requested' as const, request: m.request, stepId: m.stepId }
-                : m.status === 'responded'
-                  ? {
-                      status: 'responded' as const,
-                      request: m.request,
-                      stepId: m.stepId,
-                      response: m.response!,
-                      assistant: projection.surfaces[agentSessionId]!.items.find(
-                        (i) => i.message.id === m.assistantMessageId,
-                      )!.message as AssistantMessage,
-                    }
-                  : {
-                      status: 'failed' as const,
-                      request: m.request,
-                      stepId: m.stepId,
-                      error: m.failure!,
-                      ...(m.chargedUsage ? { chargedUsage: m.chargedUsage } : {}),
-                      ...(m.retryAt ? { retryAt: m.retryAt } : {}),
-                    },
-            ),
-        turnResult: async (id: TurnId) => projection.terminal[id] ?? null,
-        pendingTools: async (id: TurnId) =>
-          Object.values(projection.calls).filter((c) => c.turnId === id && c.status !== 'settled'),
-        calls: async (id: TurnId) => Object.values(projection.calls).filter((c) => c.turnId === id),
-        surface: async (id: AgentSessionId) => projection.surfaces[id]!,
-      };
-      const testModelTools = [
-        {
-          canonicalName: 'read_file',
-          wireName: 'read_file',
-          version: '1',
-          description: 'Read a file',
-          inputSchema: testToolDef.inputSchema,
-        },
-      ];
-      const composer = createContextComposer({
-        reader: {
-          read: async (id, rId) => {
-            const lastModel = Object.values(projection.models)
-              .filter((m) => m.request.turnId === turnId)
-              .at(-1);
-            return {
-              generation: projection.surfaces[id]!.generation,
-              throughPosition: projection.surfaces[id]!.throughPosition,
-              workspace: projection.workspaces[workspaceId]!,
-              session: projection.sessions[sessionId]!,
-              agent: projection.agents[agentId]!,
-              agentSession: projection.agentSessions[id]!,
-              run: projection.runs[rId]!,
-              runState: projection.runStates[rId]!,
-              surface: projection.surfaces[id]!,
-              // Expose failed attempt as activeRequest (matching SQLite contextReader) to verify stale frozenRequest is skipped after compaction.
-              ...(lastModel?.status === 'failed' ? { activeRequest: lastModel.request } : {}),
-            };
-          },
-        },
-        describe: gateway,
-        builder: historyBuilder,
-        providers: createBuiltinProviders(testModelTools),
-        hash,
-      });
+      const composer = ledger.createComposer(gateway, historyBuilder, { exposeFailedActiveRequest: true });
       const loop = createAgentLoop({
         logger: { info: () => {}, error: () => {} },
         environment: { load: async () => ({ route: agScope, config: loopConfig }) } as never,
         state: stateReader as never,
-        surface: { read: async (id) => projection.surfaces[id]! },
-        journal: {
-          event: (type: RuntimeEvent['type'], scope: RuntimeEvent['scope'], payload: unknown) =>
-            ({
-              id: randomUUID() as EventId,
-              type,
-              eventVersion: 1,
-              scope,
-              payload,
-              occurredAt: now,
-              causationId: null,
-            }) as never,
-          append: async (_key: string, events: readonly EventIntent[]) => {
-            let nextOrdinal =
-              (Object.values(projection.steps)
-                .filter((s) => s.turnId === turnId)
-                .sort((a, b) => a.ordinal - b.ordinal)
-                .at(-1)?.ordinal ?? 0) + 1;
-            const list = events.map((event) =>
-              event.type === 'step.started' && event.payload.step.ordinal === 0
-                ? { ...event, payload: { step: { ...event.payload.step, ordinal: nextOrdinal++ } } }
-                : event,
-            );
-            const committed = commitEvents(
-              list.map((e) => ({ type: e.type, scope: e.scope, payload: e.payload })),
-            );
-            return {
-              commandId: randomUUID() as CommandId,
-              events: committed,
-              lastPosition: position.toString() as EventPosition,
-              deduplicated: false,
-            };
-          },
-        } as never,
+        surface: { read: async (id) => ledger.projection.surfaces[id]! },
+        journal: ledger.createJournal(),
         clock: { now: () => now, delay: async () => {} },
         composer,
         gateway,
         executor: {
           executeBatch: async ({ assistantMessageId }: { readonly assistantMessageId: MessageId }) => {
             const settled: ToolMessage[] = [];
-            const pendingCalls = Object.values(projection.calls).filter(
+            const pendingCalls = Object.values(ledger.projection.calls).filter(
               (c) => c.call.assistantMessageId === assistantMessageId && c.status !== 'settled',
             );
-            const existingSteps = Object.values(projection.steps).filter((s) => s.turnId === turnId);
+            const existingSteps = Object.values(ledger.projection.steps).filter((s) => s.turnId === turnId);
             let nextOrdinal = (existingSteps.at(-1)?.ordinal ?? 0) + 1;
             for (const exec of pendingCalls) {
               const call = exec.call;
@@ -2533,7 +2122,7 @@ describe('Module A: Two-stage auto-compaction', () => {
         overflowThrown,
         recordedRequests,
         allEvents,
-        projection,
+        projection: ledger.projection,
         agentSessionId,
       };
     };

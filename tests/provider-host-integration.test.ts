@@ -1,10 +1,10 @@
 import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import path from 'node:path';
-import { it, expect, vi } from 'vitest';
+import { it, expect } from 'vitest';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import type { HostCommand, CommandId, RunId, WorkspaceId, SessionId } from '@saturn-universe/core';
+import type { HostCommand, RunId, WorkspaceId, SessionId } from '@saturn-universe/core';
 import { ProviderRegistry } from '@saturn-universe/model';
 import { openSqliteStore } from '@saturn-universe/storage';
 import { decodeCommand } from '@saturn-universe/protocol';
@@ -34,6 +34,12 @@ import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
 import { Sqlite } from '../packages/storage/src/driver.js';
 import { saveProviderLogin } from '../apps/cli/src/auth-config.js';
 import { runProviderCommand } from '../apps/cli/src/provider.js';
+import {
+  createWorkspaceSessionAndSubmit,
+  sendHostCmd,
+  waitForRunTerminal,
+  writeFixtureCatalog,
+} from './fixtures/host-harness.js';
 
 const example = `version = 1
 default_profile = "reasoning"
@@ -383,13 +389,7 @@ it('freezes Host selection at startup, persists actual binding and changes defau
     instanceId: randomUUID(),
   });
   let host = await composeRuntime(store, root);
-  const send = (command: HostCommand) =>
-    host.handle({
-      protocolVersion: 1,
-      requestId: randomUUID(),
-      commandId: randomUUID() as CommandId,
-      command,
-    });
+  const send = (command: HostCommand) => sendHostCmd(host, command);
   const submit = async (workspaceId: WorkspaceId, profile?: string) => {
     const session = (await send({ type: 'session.create', workspaceId, title: 'profile test' })) as {
       sessionId: SessionId;
@@ -403,14 +403,7 @@ it('freezes Host selection at startup, persists actual binding and changes defau
         ...(profile ? { profile } : {}),
       },
     })) as { runId: RunId };
-    for (let i = 0; i < 200; i++) {
-      const state = await store.stateReader.run(run.runId);
-      if (['completed', 'failed'].includes(state.status)) {
-        expect(state.status).toBe('completed');
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    expect((await waitForRunTerminal(store, run.runId, 2000)).status).toBe('completed');
     return (await store.environmentReader.load(run.runId)).config;
   };
   try {
@@ -503,33 +496,12 @@ it('uses the same effective workspace and saved user Provider routes for tests a
     host = await composeRuntime(store, root);
     expect(host.status.defaultProfile).toBe('fixture/fixed');
     expect(host.status.profiles?.map(({ name }) => name)).toEqual(['fixture/fixed', 'added-provider/fixed']);
-    const send = (command: HostCommand) =>
-      host!.handle({
-        protocolVersion: 1,
-        requestId: randomUUID(),
-        commandId: randomUUID() as CommandId,
-        command,
-      });
-    const { workspaceId } = (await send({ type: 'workspace.create', rootUri: pathToFileURL(root).href })) as {
-      workspaceId: WorkspaceId;
-    };
-    const { sessionId } = (await send({
-      type: 'session.create',
-      workspaceId,
+    const { runId } = await createWorkspaceSessionAndSubmit(host, root, {
       title: 'Existing workspace',
-    })) as { sessionId: SessionId };
-    const { runId } = (await send({
-      type: 'run.submit',
-      input: {
-        workspaceId,
-        sessionId,
-        profile: 'added-provider/fixed',
-        content: [{ type: 'text', text: 'Next turn' }],
-      },
-    })) as { runId: RunId };
-    await expect
-      .poll(async () => (await store.stateReader.run(runId)).status, { timeout: 5000 })
-      .toBe('completed');
+      prompt: 'Next turn',
+      profile: 'added-provider/fixed',
+    });
+    expect((await waitForRunTerminal(store, runId, 5000)).status).toBe('completed');
     expect(workspaceProvider.requests.map((entry) => entry.headers.authorization)).toEqual([
       'Bearer synthetic-workspace-fixture',
     ]);
@@ -563,52 +535,21 @@ it.each([true, false])(
         index === 0 ? callItem('view_image', '{"path":"sample.png"}') : textItem('Done'),
       ]),
     }));
-    const catalog = parseProviderCatalog({
-      version: 1,
-      workspace_tools: true,
-      default_profile: 'fixture',
-      profiles: {
-        fixture: {
-          ...base,
-          base_url: fixture.baseURL,
-          capabilities: { ...fixture.profile.models.fixed, images, streaming: false },
-        },
-      },
+    await writeFixtureCatalog(path.join(data, 'config.toml'), fixture, {
+      credentialEnv: 'M4C_FIXTURE_KEY',
+      capabilityOverrides: { images },
     });
-    await writeFile(path.join(data, 'config.toml'), formatProviderCatalog(catalog));
     const store = await openSqliteStore({
       filename: path.join(data, 'runtime.sqlite'),
       instanceId: randomUUID(),
     });
     const host = await composeRuntime(store, root);
-    const send = (command: HostCommand) =>
-      host.handle({
-        protocolVersion: 1,
-        requestId: randomUUID(),
-        commandId: randomUUID() as CommandId,
-        command,
-      });
     try {
-      const { workspaceId } = (await send({
-        type: 'workspace.create',
-        rootUri: pathToFileURL(root).href,
-      })) as {
-        workspaceId: WorkspaceId;
-      };
-      const { sessionId } = (await send({
-        type: 'session.create',
-        workspaceId,
+      const { runId } = await createWorkspaceSessionAndSubmit(host, root, {
         title: 'Workspace image',
-      })) as {
-        sessionId: SessionId;
-      };
-      const { runId } = (await send({
-        type: 'run.submit',
-        input: { workspaceId, sessionId, content: [{ type: 'text', text: 'Open sample.png' }] },
-      })) as { runId: RunId };
-      await vi.waitFor(async () => expect((await store.stateReader.run(runId)).status).toBe('completed'), {
-        timeout: 5000,
+        prompt: 'Open sample.png',
       });
+      expect((await waitForRunTerminal(store, runId, 5000)).status).toBe('completed');
       expect(fixture.requests).toHaveLength(2);
       const tools = fixture.requests[0]!.body.tools;
       const viewImage = expect.arrayContaining([expect.objectContaining({ name: 'view_image' })]);

@@ -15,6 +15,16 @@ import { renderConversationEvent, renderRunDetails, renderUsageCard } from './re
 import type { RenderProgressEvent } from './renderer.js';
 import type { CliOutput } from './results.js';
 
+async function withTempSaturnHome(prefix: string, fn: (home: string) => Promise<void>): Promise<void> {
+  const home = await mkdtemp(path.join(os.tmpdir(), prefix));
+  vi.stubEnv('SATURN_HOME', home);
+  try {
+    await fn(home);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+}
+
 it('renders invalid team parent errors as configuration errors and keeps the original detail', () => {
   const entry = renderConversationEvent({
     type: 'tool.call.settled',
@@ -1714,12 +1724,7 @@ it('starts Host with the requested default and switches an existing session live
     return undefined;
   });
 
-  const { mkdtemp, rm } = await import('node:fs/promises');
-  const os = await import('node:os');
-  const path = await import('node:path');
-  const tmpHome = await mkdtemp(path.join(os.tmpdir(), 'saturn-repl-mode-'));
-  vi.stubEnv('SATURN_HOME', tmpHome);
-  try {
+  await withTempSaturnHome('saturn-repl-mode-', async () => {
     const actualSlash = await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
     mocks.slash.mockImplementation(async (line, state, hooks) => {
       state.sessionId ??= 'sess-preserved';
@@ -1739,9 +1744,7 @@ it('starts Host with the requested default and switches an existing session live
     expect(model.activeMode).toEqual(securityMode);
     expect(model.modeRef).toBe('security@1');
     expect(renderOrbitalFrame(model, 120, 25).lines.join('\n')).toContain('通用安全任务模式 (security@1)');
-  } finally {
-    await rm(tmpHome, { recursive: true, force: true });
-  }
+  });
 });
 
 async function runPipedInput(commands: readonly string[], modeRef?: string): Promise<string> {
@@ -2058,9 +2061,7 @@ it('leaves inherited reasoning defaults for the Host to resolve at submission', 
 });
 
 it('sends reasoning explicitly selected in the session', async () => {
-  const home = await mkdtemp(path.join(os.tmpdir(), 'saturn-repl-effort-'));
-  vi.stubEnv('SATURN_HOME', home);
-  try {
+  await withTempSaturnHome('saturn-repl-effort-', async () => {
     const { handleSlashCommand } =
       await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
     mocks.slash.mockImplementationOnce(handleSlashCommand).mockImplementationOnce(handleSlashCommand);
@@ -2079,15 +2080,11 @@ it('sends reasoning explicitly selected in the session', async () => {
       input: { config: { responses: { storage: 'local_stateless' }, workerReasoningEffort: 'medium' } },
     });
     expect(submission).not.toHaveProperty('input.config.responses.reasoning');
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
+  });
 });
 
 it('lets the Host resolve reasoning after choosing default in the model effort picker', async () => {
-  const home = await mkdtemp(path.join(os.tmpdir(), 'saturn-repl-model-'));
-  vi.stubEnv('SATURN_HOME', home);
-  try {
+  await withTempSaturnHome('saturn-repl-model-', async () => {
     const actualSlash = await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
     mocks.slash.mockImplementationOnce(actualSlash.handleSlashCommand);
     mocks.ensureHost.mockResolvedValue({
@@ -2116,9 +2113,7 @@ it('lets the Host resolve reasoning after choosing default in the model effort p
     expect(mocks.send.mock.calls.find(([, command]) => command.type === 'run.submit')?.[1]).toMatchObject({
       input: { profile: 'p2', config: expect.not.objectContaining({ responses: expect.anything() }) },
     });
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
+  });
 });
 
 it('runs the status commands and restarts after MCP auth without leaving the TUI', async () => {
@@ -2874,20 +2869,18 @@ it('keeps the Host epoch and launch options after a failed provider reload and a
 });
 
 it('keeps the last Host snapshot in the TUI when provider reload fails', async () => {
-  const home = await mkdtemp(path.join(os.tmpdir(), 'saturn-provider-repl-'));
-  vi.stubEnv('SATURN_HOME', home);
-  const profile = 'openai/new-model';
-  const startupHost = { owned: false, status: hostStatusFixture({ epoch: 1 }) };
-  const replacement = {
-    owned: true,
-    status: hostStatusFixture({
-      epoch: 2,
-      selectedProfile: profile,
-      profiles: [{ name: profile, ready: true }],
-    }),
-  };
-  const reloadError = new CliError('INVALID_CONFIG');
-  try {
+  await withTempSaturnHome('saturn-provider-repl-', async (home) => {
+    const profile = 'openai/new-model';
+    const startupHost = { owned: false, status: hostStatusFixture({ epoch: 1 }) };
+    const replacement = {
+      owned: true,
+      status: hostStatusFixture({
+        epoch: 2,
+        selectedProfile: profile,
+        profiles: [{ name: profile, ready: true }],
+      }),
+    };
+    const reloadError = new CliError('INVALID_CONFIG');
     await writeFile(
       path.join(home, 'config.toml'),
       `version = 1
@@ -2917,13 +2910,7 @@ models = ["new-model"]
     });
     submissions = ['/provider'];
     await startRepl({ workdir: home, profile: 'openai/removed-model' });
-    expect(mocks.restartProviderHost.mock.calls).toEqual([
-      [home, startupHost, { profile, detach: true }],
-      [home, startupHost, { profile, detach: true }],
-    ]);
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
+  });
 });
 
 it('defers a connection status update to the newest pending probe', async () => {

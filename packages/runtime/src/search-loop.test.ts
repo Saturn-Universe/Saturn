@@ -1,14 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type {
   AgentExecutionScope,
-  AgentId,
   AgentLoop,
   AgentResult,
-  AgentSession,
   AgentSessionId,
-  CommitReceipt,
   EventId,
-  EventIntent,
   EventPosition,
   ExecutionEnvironment,
   MessageId,
@@ -16,34 +12,35 @@ import type {
   RunId,
   RunScope,
   RunState,
-  RuntimeEvent,
   SearchTreeState,
-  SessionId,
   SessionSurface,
   ToolCallId,
   Turn,
   TurnId,
-  WorkspaceId,
   WorkspaceSnapshotPort,
 } from '@saturn-universe/core';
 import { driveSelectiveSearch, hasSearchBudget } from './search-loop.js';
+import {
+  createJournal,
+  createStateReader,
+  createSurfaceReader,
+  makeBaseRunConfig,
+  makeBaseRunState,
+  makeUserSurfaceItem,
+  TEST_MAIN_ROUTE,
+  TEST_MAIN_SESSION_ID as mainSessionId,
+  TEST_RUN_ID as runId,
+  TEST_SESSION_ID as sessionId,
+  TEST_TS,
+  TEST_WORKSPACE_ID as workspaceId,
+} from './test-harness.js';
 
-const workspaceId = 'w-1' as WorkspaceId;
-const sessionId = 's-1' as SessionId;
-const runId = 'r-1' as RunId;
-const mainAgentId = 'a-main' as AgentId;
-const mainSessionId = 'as-main' as AgentSessionId;
 const scope: RunScope = { kind: 'run', workspaceId, sessionId, runId };
 
 function makeConfig(): RunConfig {
-  return {
-    modeRef: 'm1',
+  return makeBaseRunConfig({
     planner: { mode: 'auto' },
-    continuation: { enabled: true, maxTurns: 3 },
     search: { mode: 'selective', isolation: 'isolated', maxRollouts: 4, maxDepth: 2, concurrency: 2 },
-    model: { providerId: 'p', modelId: 'm', profileRef: 'prof' },
-    policyVersion: '1',
-    toolSetVersion: '4',
     toolSnapshot: {
       version: '4',
       definitions: [
@@ -115,9 +112,7 @@ function makeConfig(): RunConfig {
       toolTimeoutMs: 10000,
       maxParallelTools: 2,
     },
-    retry: { modelMaxAttemptsPerCall: 1, toolMaxAttemptsPerCall: 1, baseDelayMs: 10, maxDelayMs: 10 },
-    responses: { storage: 'local_stateless' },
-  };
+  });
 }
 
 function createSearchHarness(options: {
@@ -137,43 +132,22 @@ function createSearchHarness(options: {
 }) {
   let seq = 0;
   const baseConfig = makeConfig();
-  const committed: { key: string; events: readonly EventIntent[] }[] = [];
   const attachedConfigs = new Map<string, RunConfig>();
   const environments = new Map<AgentSessionId, ExecutionEnvironment>([
-    [
-      mainSessionId,
-      {
-        route: {
-          kind: 'agent_session',
-          workspaceId,
-          sessionId,
-          runId,
-          agentId: mainAgentId,
-          agentSessionId: mainSessionId,
-        },
-        config: baseConfig,
-        workingDirectory: 'F:\\w',
-      },
-    ],
+    [mainSessionId, { route: TEST_MAIN_ROUTE, config: baseConfig, workingDirectory: 'F:\\w' }],
   ]);
   const surfaces = new Map<AgentSessionId, SessionSurface['items']>([
     [
       mainSessionId,
       [
-        {
-          sourceEventId: 'e-u' as EventId,
-          orderSeq: 1,
-          orderPart: 0,
-          active: true,
-          message: {
-            id: 'm-u' as MessageId,
-            agentSessionId: mainSessionId,
-            runId,
-            turnId: 't-main' as TurnId,
-            role: 'user',
-            content: [{ type: 'text', text: 'Fix failing parser test' }],
-          },
-        },
+        makeUserSurfaceItem(
+          't-main' as TurnId,
+          'm-u' as MessageId,
+          'Fix failing parser test',
+          mainSessionId,
+          1,
+          'e-u' as EventId,
+        ),
       ],
     ],
   ]);
@@ -189,21 +163,14 @@ function createSearchHarness(options: {
   ];
   const searches: SearchTreeState[] = [...(options.initialSearches ?? [])];
   const branchIdsBySession = new Map<AgentSessionId, string>();
-  const runState: RunState = {
-    runId,
+  const runState = makeBaseRunState({
     status: 'running',
-    lastRunSeq: 1,
-    throughPosition: '1' as EventPosition,
-    activeTurnIds: [],
-    blockedTurnIds: [],
-    unresolvedCallIds: [],
     modelAttempts: 2,
     toolCallsStarted: 1,
     stepsStarted: 2,
     chargedUsage: { inputTokens: options.initialTokensUsed ?? 500, outputTokens: 100, accuracy: 'reported' },
-    reservedTokens: 0,
     deadlineAt: '2099-01-01T00:00:00Z',
-  };
+  });
 
   const agent: AgentLoop = {
     async execute() {
@@ -246,9 +213,124 @@ function createSearchHarness(options: {
     },
   };
 
+  const { committed, journal } = createJournal(
+    () => `ev-${++seq}` as EventId,
+    (_key, events) => {
+      for (const event of events) {
+        if (event.type === 'run.agent.attached') {
+          const m = event.payload.membership;
+          if (m.searchBranchId) {
+            branchIdsBySession.set(m.agentSessionId, m.searchBranchId);
+            attachedConfigs.set(m.searchBranchId, m.config);
+          }
+          environments.set(m.agentSessionId, {
+            route: {
+              kind: 'agent_session',
+              workspaceId,
+              sessionId,
+              runId,
+              agentId: m.agentId,
+              agentSessionId: m.agentSessionId,
+            } as AgentExecutionScope,
+            config: m.config,
+            workingDirectory: m.branchWorkingDirectoryUri ?? 'F:\\w',
+          });
+        } else if (event.type === 'turn.queued') {
+          turns.push({
+            id: event.payload.turnId,
+            runId,
+            agentSessionId: (event.scope as AgentExecutionScope).agentSessionId,
+            inputMessageId: event.payload.inputMessageId,
+            ordinal: event.payload.ordinal,
+            status: 'queued',
+          });
+        } else if (event.type === 'message.user.added') {
+          const sid = event.payload.message.agentSessionId;
+          surfaces.set(sid, [
+            ...(surfaces.get(sid) ?? []),
+            {
+              sourceEventId: event.id,
+              orderSeq: (surfaces.get(sid)?.length ?? 0) + 1,
+              orderPart: 0,
+              active: true,
+              message: event.payload.message,
+            },
+          ]);
+        } else if (event.type === 'run.search.started') {
+          searches.push({
+            searchId: event.payload.searchId,
+            runId,
+            trigger: event.payload.trigger,
+            anchorAgentSessionId: event.payload.anchorAgentSessionId,
+            goal: event.payload.goal,
+            isolation: event.payload.isolation,
+            maxRollouts: event.payload.maxRollouts,
+            branchFactor: event.payload.branchFactor,
+            maxDepth: event.payload.maxDepth,
+            concurrency: event.payload.concurrency,
+            status: 'running',
+            branches: [],
+            mergedReflections: [],
+          });
+        } else if (event.type === 'run.search.branch.created') {
+          const tree = searches.find((s) => s.searchId === event.payload.searchId)!;
+          const idx = searches.indexOf(tree);
+          searches[idx] = {
+            ...tree,
+            branches: [
+              ...tree.branches,
+              {
+                branchId: event.payload.branchId,
+                parentBranchId: event.payload.parentBranchId,
+                depth: event.payload.depth,
+                mode: event.payload.mode,
+                hypothesis: event.payload.hypothesis,
+                strategy: event.payload.strategy,
+                agentSessionId: event.payload.agentSessionId,
+                workspaceKind: event.payload.workspaceKind,
+                ...(event.payload.degradedToReadonly ? { degradedToReadonly: true } : {}),
+                status: 'running',
+              },
+            ],
+          };
+        } else if (event.type === 'run.search.branch.evaluated') {
+          const tree = searches.find((s) => s.searchId === event.payload.searchId)!;
+          const idx = searches.indexOf(tree);
+          searches[idx] = {
+            ...tree,
+            branches: tree.branches.map((b) =>
+              b.branchId === event.payload.branchId
+                ? {
+                    ...b,
+                    status: event.payload.verdict,
+                    softScore: event.payload.softScore,
+                    combinedScore: event.payload.combinedScore,
+                    summary: event.payload.summary,
+                    ...(event.payload.hardScore !== undefined ? { hardScore: event.payload.hardScore } : {}),
+                    ...(event.payload.reflection ? { reflection: event.payload.reflection } : {}),
+                  }
+                : b,
+            ),
+          };
+        } else if (event.type === 'run.search.converged') {
+          const tree = searches.find((s) => s.searchId === event.payload.searchId)!;
+          const idx = searches.indexOf(tree);
+          searches[idx] = {
+            ...tree,
+            status: event.payload.outcome,
+            winnerBranchId: event.payload.winnerBranchId,
+            winnerSummary: event.payload.winnerSummary,
+            mergedReflections: event.payload.mergedReflections,
+            ...(event.payload.mergedFiles ? { mergedFiles: event.payload.mergedFiles } : {}),
+          };
+        }
+      }
+    },
+  );
+
   const deps = {
     agent,
-    now: () => '2026-01-01T00:00:00Z',
+    now: () => TEST_TS,
     id: () => `id-${++seq}`,
     ...(options.workspace ? { workspace: options.workspace } : {}),
     environment: {
@@ -256,186 +338,9 @@ function createSearchHarness(options: {
         return environments.get(agentSessionId ?? mainSessionId)!;
       },
     },
-    state: {
-      async run() {
-        return runState;
-      },
-      async searches() {
-        return searches;
-      },
-      async turn(id: TurnId) {
-        return turns.find((t) => t.id === id)!;
-      },
-      async turns() {
-        return turns;
-      },
-      async ownedAgentSessions(): Promise<readonly AgentSession[]> {
-        return [];
-      },
-      async turnResult() {
-        return null;
-      },
-      async steps() {
-        return [];
-      },
-      async modelAttempts() {
-        return [];
-      },
-      async pendingTools() {
-        return [];
-      },
-    },
-    surface: {
-      async read(agentSessionId: AgentSessionId): Promise<SessionSurface> {
-        return {
-          agentSessionId,
-          projectionVersion: 2,
-          lastStreamSeq: 1,
-          throughPosition: '1' as EventPosition,
-          generation: 1,
-          groups: [],
-          continuations: [],
-          pendingRequestIds: [],
-          items: surfaces.get(agentSessionId) ?? [],
-        };
-      },
-    },
-    journal: {
-      event(type: EventIntent['type'], eventScope: EventIntent['scope'], payload: EventIntent['payload']) {
-        return {
-          id: `ev-${++seq}` as EventId,
-          type,
-          eventVersion: 1,
-          scope: eventScope,
-          occurredAt: '2026-01-01T00:00:00Z',
-          causationId: null,
-          payload,
-        } as EventIntent;
-      },
-      async receipt() {
-        return null;
-      },
-      async append(key: string, events: readonly EventIntent[]) {
-        committed.push({ key, events });
-        for (const event of events) {
-          if (event.type === 'run.agent.attached') {
-            const m = event.payload.membership;
-            if (m.searchBranchId) {
-              branchIdsBySession.set(m.agentSessionId, m.searchBranchId);
-              attachedConfigs.set(m.searchBranchId, m.config);
-            }
-            environments.set(m.agentSessionId, {
-              route: {
-                kind: 'agent_session',
-                workspaceId,
-                sessionId,
-                runId,
-                agentId: m.agentId,
-                agentSessionId: m.agentSessionId,
-              } as AgentExecutionScope,
-              config: m.config,
-              workingDirectory: m.branchWorkingDirectoryUri ?? 'F:\\w',
-            });
-          } else if (event.type === 'turn.queued') {
-            turns.push({
-              id: event.payload.turnId,
-              runId,
-              agentSessionId: (event.scope as AgentExecutionScope).agentSessionId,
-              inputMessageId: event.payload.inputMessageId,
-              ordinal: event.payload.ordinal,
-              status: 'queued',
-            });
-          } else if (event.type === 'message.user.added') {
-            const sid = event.payload.message.agentSessionId;
-            surfaces.set(sid, [
-              ...(surfaces.get(sid) ?? []),
-              {
-                sourceEventId: event.id,
-                orderSeq: (surfaces.get(sid)?.length ?? 0) + 1,
-                orderPart: 0,
-                active: true,
-                message: event.payload.message,
-              },
-            ]);
-          } else if (event.type === 'run.search.started') {
-            searches.push({
-              searchId: event.payload.searchId,
-              runId,
-              trigger: event.payload.trigger,
-              anchorAgentSessionId: event.payload.anchorAgentSessionId,
-              goal: event.payload.goal,
-              isolation: event.payload.isolation,
-              maxRollouts: event.payload.maxRollouts,
-              branchFactor: event.payload.branchFactor,
-              maxDepth: event.payload.maxDepth,
-              concurrency: event.payload.concurrency,
-              status: 'running',
-              branches: [],
-              mergedReflections: [],
-            });
-          } else if (event.type === 'run.search.branch.created') {
-            const tree = searches.find((s) => s.searchId === event.payload.searchId)!;
-            const idx = searches.indexOf(tree);
-            searches[idx] = {
-              ...tree,
-              branches: [
-                ...tree.branches,
-                {
-                  branchId: event.payload.branchId,
-                  parentBranchId: event.payload.parentBranchId,
-                  depth: event.payload.depth,
-                  mode: event.payload.mode,
-                  hypothesis: event.payload.hypothesis,
-                  strategy: event.payload.strategy,
-                  agentSessionId: event.payload.agentSessionId,
-                  workspaceKind: event.payload.workspaceKind,
-                  ...(event.payload.degradedToReadonly ? { degradedToReadonly: true } : {}),
-                  status: 'running',
-                },
-              ],
-            };
-          } else if (event.type === 'run.search.branch.evaluated') {
-            const tree = searches.find((s) => s.searchId === event.payload.searchId)!;
-            const idx = searches.indexOf(tree);
-            searches[idx] = {
-              ...tree,
-              branches: tree.branches.map((b) =>
-                b.branchId === event.payload.branchId
-                  ? {
-                      ...b,
-                      status: event.payload.verdict,
-                      softScore: event.payload.softScore,
-                      combinedScore: event.payload.combinedScore,
-                      summary: event.payload.summary,
-                      ...(event.payload.hardScore !== undefined
-                        ? { hardScore: event.payload.hardScore }
-                        : {}),
-                      ...(event.payload.reflection ? { reflection: event.payload.reflection } : {}),
-                    }
-                  : b,
-              ),
-            };
-          } else if (event.type === 'run.search.converged') {
-            const tree = searches.find((s) => s.searchId === event.payload.searchId)!;
-            const idx = searches.indexOf(tree);
-            searches[idx] = {
-              ...tree,
-              status: event.payload.outcome,
-              winnerBranchId: event.payload.winnerBranchId,
-              winnerSummary: event.payload.winnerSummary,
-              mergedReflections: event.payload.mergedReflections,
-              ...(event.payload.mergedFiles ? { mergedFiles: event.payload.mergedFiles } : {}),
-            };
-          }
-        }
-        return {
-          commandId: key as CommitReceipt['commandId'],
-          events: events as unknown as readonly RuntimeEvent[],
-          lastPosition: '10' as EventPosition,
-          deduplicated: false,
-        };
-      },
-    },
+    state: createStateReader({ getRunState: () => runState, getSearches: () => searches, turns }),
+    surface: createSurfaceReader((sid) => surfaces.get(sid) ?? [], mainSessionId),
+    journal,
   };
 
   return { deps, committed, searches, attachedConfigs, baseConfig };
