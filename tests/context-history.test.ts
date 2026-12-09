@@ -32,6 +32,7 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { LocalArtifactStore } from '@saturn-universe/storage';
 import { responsesCodecs } from '@saturn-universe/model';
+import type { BackgroundSection } from '@saturn-universe/plugin-sdk';
 
 const agentSessionId = 'agent-session' as AgentSessionId;
 const runId = 'run' as RunId;
@@ -296,6 +297,156 @@ it('retains twelve Turns by token budget and replays changing context as a suffi
     ];
     previous = built;
   }
+});
+
+it('appends and deduplicates plugin background across Turns and within a frozen continuation', async () => {
+  const s = surface();
+  const snapshot = state(s);
+  const original = s.items[0]!;
+  const plugin = extra('plugin');
+  const section: BackgroundSection = {
+    id: 'plugin:section',
+    source: plugin.id,
+    priority: 0,
+    required: true,
+    placement: 'suffix',
+    text: 'First update',
+  };
+  let text = section.text;
+  const c = composer(
+    [
+      ...createBuiltinProviders([]),
+      {
+        ...plugin,
+        async collect(input) {
+          return {
+            ...(await plugin.collect(input)),
+            background: [
+              {
+                id: 'plugin-reference',
+                source: plugin.id,
+                priority: 0,
+                required: true,
+                text: 'Static reference',
+              },
+              { ...section, text },
+            ],
+          };
+        },
+      },
+    ],
+    snapshot,
+  );
+  const legacy = await c.assemble(request);
+  expect(legacy.responses.appendedBackground).toBeUndefined();
+  expect(slimResponsesPlan(legacy.responses, legacy.messages).initialBackground).toHaveLength(2);
+
+  const secondTurn = 'second-turn' as TurnId;
+  const thirdTurn = 'third-turn' as TurnId;
+  const steps = [
+    { id: turnId, text: 'First update', deliver: true },
+    { id: secondTurn, text: 'Second update', deliver: true },
+    { id: thirdTurn, text: 'Second update', deliver: false },
+    { id: thirdTurn, text: 'Third update', deliver: true },
+  ];
+  let previous: Awaited<ReturnType<typeof c.assemble>> | undefined;
+  for (const [index, step] of steps.entries()) {
+    if (previous && snapshot.activeRequest?.turnId !== step.id)
+      s.items = [
+        ...s.items,
+        {
+          ...original,
+          sourceEventId: `user-event-${index}` as EventId,
+          orderSeq: s.items.length + 1,
+          message: { ...original.message, id: `user-${index}` as MessageId, turnId: step.id },
+        },
+      ];
+
+    text = step.text;
+    const current = {
+      ...request,
+      turnId: step.id,
+      config: { ...config, toolSetVersion: compactToolSetVersion },
+    };
+    const built = await c.assemble(current);
+    expect(built.responses.decision.kind).toBe(previous ? 'append' : 'new');
+    expect(built.responses.backgroundDigest).toBeDefined();
+    if (previous) {
+      expect(built.responses.backgroundDigest).toBe(previous.responses.backgroundDigest);
+      expect(built.responses.fullInput.slice(0, previous.responses.fullInput.length)).toEqual(
+        previous.responses.fullInput,
+      );
+    }
+    expect(built.warnings.includes('session: FROZEN_CONTEXT')).toBe(index === 3);
+    if (step.deliver) {
+      expect(built.responses.appendedBackground).toMatchObject([
+        { sourceBackgroundId: `${runId}:plugin:section:${hash(step.text)}` },
+      ]);
+      expect(built.responses.fullInput.at(-1)).toMatchObject({
+        role: 'user',
+        content: [{ text: expect.stringContaining(step.text) }],
+      });
+    } else expect(built.responses.appendedBackground).toBeUndefined();
+
+    const {
+      assistant,
+      response,
+      request: modelRequest,
+    } = modelPair({ ...current, kind: 'agent_session' }, step.id, built.responses, false);
+    s.items = [
+      ...s.items,
+      {
+        ...original,
+        sourceEventId: `assistant-event-${index}` as EventId,
+        orderSeq: s.items.length + 1,
+        message: assistant,
+      },
+    ];
+    snapshot.activeRequest = slimModelRequest({ ...modelRequest, messages: built.messages });
+    s.continuations = [
+      ...s.continuations,
+      {
+        requestEventId: `request-${index}` as EventId,
+        responseEventId: `response-${index}` as EventId,
+        assistantMessageId: assistant.id,
+        requestPlan: snapshot.activeRequest.responses,
+        selectedMessageIds: built.selectedMessageIds,
+        state: response.continuation,
+        active: true,
+        callBindings: [],
+      },
+    ];
+    previous = built;
+  }
+});
+
+it('rejects an unsupported background placement returned by a plugin', async () => {
+  const plugin = extra('plugin');
+  const c = composer([
+    ...createBuiltinProviders([]),
+    {
+      ...plugin,
+      async collect(input) {
+        return {
+          ...(await plugin.collect(input)),
+          background: [
+            {
+              id: 'plugin:section',
+              source: plugin.id,
+              priority: 0,
+              required: true,
+              placement: 'tail' as 'suffix',
+              text: 'Plugin update',
+            },
+          ],
+        };
+      },
+    },
+  ]);
+  await expect(c.assemble(request)).rejects.toMatchObject({
+    code: 'CONTEXT_PROVIDER_FAILED',
+    cause: { code: 'PROVIDER_CONFLICT', message: 'invalid background section placement' },
+  });
 });
 
 it('records the versions of explicitly selected extensions and keeps skill resources in user background', async () => {

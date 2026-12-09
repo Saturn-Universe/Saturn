@@ -22,6 +22,7 @@ import type {
 
 export type { ContextProviderInput, ToolContext };
 export type {
+  BackgroundSection,
   SandboxLaunchConfig,
   SettledToolExecution,
   SettledToolExecutionPage,
