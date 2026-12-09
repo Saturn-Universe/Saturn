@@ -1733,7 +1733,62 @@ describe('/export and interactive /resume slash commands', () => {
   });
 });
 
+it.each([true, false])('starts an empty new session with a TUI hook (%s)', async (tui) => {
+  const state = { ...createState(), workspaceId: 'workspace', sessionId: 'previous' };
+  const { hooks, lines } = createHooks();
+  hooks.onSessionChanged = vi.fn();
+  if (tui) hooks.onNewSession = vi.fn(() => expect(state.sessionId).toBe('created'));
+  vi.mocked(client.request).mockResolvedValueOnce({
+    requestId: 'req-new',
+    ok: true,
+    result: { sessionId: 'created' },
+  });
+
+  expect(await handleSlashCommand('/new', state, hooks)).toBe('continue');
+  expect(hooks.onSessionChanged).toHaveBeenCalledWith(expect.objectContaining({ id: 'created' }));
+  if (tui) expect(hooks.onNewSession).toHaveBeenCalledOnce();
+  expect(lines).toEqual(tui ? [] : ['Session created']);
+});
+
 describe('/board slash command', () => {
+  it.each([
+    [
+      'http://127.0.0.1:41234/?filter=all#runs',
+      'http://127.0.0.1:41234/?filter=all&session=main-session#runs',
+    ],
+    ['http://127.0.0.1:41234/?sessionId=plugin', 'http://127.0.0.1:41234/?sessionId=plugin'],
+  ])('formats %s for the parent session', async (boardUrl, expected) => {
+    const state = createState();
+    state.sessionId = 'worker-session';
+    state.member = { id: 'worker', agentSessionId: 'worker-session', parentSessionId: 'main-session' };
+    state.host = { owned: true, status: hostStatusFixture({ boardUrl }) };
+    const { hooks, lines } = createHooks();
+    hooks.ensureConnected = vi.fn(async () => state.host!);
+
+    await handleSlashCommand('/board', state, hooks);
+    expect(lines).toEqual([`Board: ${expected}`]);
+  });
+
+  it.each([true, false])('only announces the switched Mode Board in the piped REPL (TUI %s)', async (tui) => {
+    const first = { ref: 'default@1', displayName: 'Default', description: '' };
+    const second = { ref: 'review@1', displayName: 'Review', description: '' };
+    const state = createState();
+    state.activeMode = first;
+    state.host = {
+      owned: true,
+      status: hostStatusFixture({ activeMode: first, availableModes: [first, second] }),
+    };
+    const { hooks, lines } = createHooks();
+    hooks.boardInStatus = tui;
+    hooks.switchMode = vi.fn(async () =>
+      hostStatusFixture({ activeMode: second, boardUrl: 'http://localhost:4000' }),
+    );
+
+    await handleSlashCommand('/mode review', state, hooks);
+    expect(lines[0]).toContain('Review');
+    expect(lines.slice(1)).toEqual(tui ? [] : ['Board: http://localhost:4000']);
+  });
+
   it('prints the active boardUrl from host status or refreshes host.status when absent', async () => {
     const state = createState();
     state.host = {

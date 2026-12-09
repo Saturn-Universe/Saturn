@@ -443,6 +443,32 @@ export async function restartHost(
   return connectWithRetry(root, options, signal);
 }
 
+export async function restartProviderHost(
+  root: string,
+  currentHost: ManagedHost | undefined,
+  options: HostLaunchOptions,
+): Promise<ManagedHost> {
+  if (!currentHost) {
+    try {
+      currentHost = await probeHost(root, {}, HOST_SHUTDOWN_REQUEST_TIMEOUT_MS);
+    } catch (error) {
+      if (!(error instanceof CliError) || error.code !== 'HOST_UNAVAILABLE') throw error;
+      // There is no epoch to stop. A concurrent startup may still win the workspace lock.
+      const host = await connectWithRetry(root, options);
+      if (host.owned) return host;
+      currentHost = host;
+    }
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const host = await restartHost(root, currentHost, options);
+    if (host.owned) return host;
+    // A replacement connected by another client may still be using the previous credentials.
+    // Use the observed epoch if we request another idle shutdown.
+    currentHost = host;
+  }
+  throw new CliError('HOST_EPOCH_MISMATCH', undefined, true);
+}
+
 async function connectWithRetry(root: string, options: HostLaunchOptions, signal?: AbortSignal) {
   const deadline = performance.now() + HOST_SHUTDOWN_TIMEOUT_MS;
   for (;;) {

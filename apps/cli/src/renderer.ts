@@ -1473,6 +1473,7 @@ export function renderReplHelp(): string {
     '  /clear                                 清屏',
     '  /update                                检查并安装 Saturn 更新',
     '  /help                                  命令与快捷键速查',
+    '  /shutdown                              关闭当前工作区 Host',
     '  /exit                                  退出 Saturn',
     '',
     renderShortcutHelp(),

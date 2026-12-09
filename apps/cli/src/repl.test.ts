@@ -10,6 +10,7 @@ import type { ManagedHost } from './host-launcher.js';
 import { createReplHostConnection } from './repl-host.js';
 import type { OrbitalTelemetryPatch, OrbitalTuiOptions, OrbitalViewModel } from './tui.js';
 import { renderOrbitalFrame } from './tui.js';
+import type { ProviderWizardDeps } from './tui-provider-wizard.js';
 import { renderConversationEvent, renderRunDetails, renderUsageCard } from './renderer.js';
 import type { RenderProgressEvent } from './renderer.js';
 import type { CliOutput } from './results.js';
@@ -78,6 +79,7 @@ const mocks = vi.hoisted(() => ({
   attach: vi.fn(),
   ensureHost: vi.fn(),
   restartHost: vi.fn(),
+  restartProviderHost: vi.fn(),
   stopHost: vi.fn(),
   send: vi.fn(),
   slash: vi.fn(),
@@ -99,6 +101,7 @@ vi.mock('./host-launcher.js', async (original) => ({
   ...(await original<typeof import('./host-launcher.js')>()),
   ensureHost: mocks.ensureHost,
   restartHost: mocks.restartHost,
+  restartProviderHost: mocks.restartProviderHost,
   stopHost: mocks.stopHost,
 }));
 vi.mock('./slash-commands.js', async (original) => ({
@@ -171,6 +174,7 @@ beforeEach(() => {
     return {
       enter: enterTui,
       leave: leaveTui,
+      restartWelcomeAnimation() {},
       renderNow() {},
       appendEntry,
       restoreInput,
@@ -1563,6 +1567,48 @@ it('switches active satellite view via tui.onSelectSatellite and returns to main
   expect(navigated).toEqual(['/team run-1 --member reviewer', '/session session']);
 });
 
+it('publishes a Board link outside the transcript and keeps the parent URL while viewing members', async () => {
+  const boardUrl = 'http://localhost:4000/';
+  const main = 'main-session';
+  const member = { id: 'reviewer', parentSessionId: main, agentSessionId: 'reviewer-session' };
+  mocks.ensureHost.mockResolvedValue({ owned: false, status: hostStatusFixture({ boardUrl }) });
+  submissions = ['/check', null];
+  mocks.slash.mockImplementationOnce(async (_line, state, hooks) => {
+    expect(model.boardUrl).toBe(boardUrl);
+    for (const current of [main, member.agentSessionId, main, member.agentSessionId, main, 'second']) {
+      state.sessionId = current;
+      state.member = current === member.agentSessionId ? member : undefined;
+      await hooks.onSessionChanged?.({ id: current, ...(state.member ? { member: state.member } : {}) });
+      expect(model.boardUrl).toBe(`${boardUrl}?session=${state.member?.parentSessionId ?? current}`);
+    }
+    return 'continue';
+  });
+
+  await startRepl({ workdir: process.cwd() });
+  expect(appendEntry.mock.calls.some(([, text]) => String(text).startsWith('Board:'))).toBe(false);
+});
+
+it('publishes a late Board from host.status without adding a transcript entry', async () => {
+  const boardUrl = 'http://localhost:4000/';
+  const pending = hostStatusFixture({ boardPending: true });
+  mocks.ensureHost.mockResolvedValue({ owned: false, status: pending });
+  mocks.send.mockResolvedValue(hostStatusFixture({ boardUrl, boardPending: false }));
+  submissions = ['/check', null];
+  mocks.slash.mockImplementationOnce(async () => {
+    expect(model.boardUrl).toBeUndefined();
+    vi.advanceTimersByTime(4000);
+    await vi.waitFor(() => expect(model.boardUrl).toBe(boardUrl));
+    return 'continue';
+  });
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  try {
+    await startRepl({ workdir: process.cwd() });
+    expect(appendEntry.mock.calls.some(([, text]) => String(text).startsWith('Board:'))).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('keeps usage telemetry with its own member across navigation and partial progress pages', async () => {
   const member = { id: 'reviewer', parentSessionId: 'session', agentSessionId: 'reviewer-session' };
   mocks.slash.mockImplementation(async (_line, state, hooks) => {
@@ -2789,6 +2835,94 @@ it('discards a status response from the previous Host after reloading the connec
     expect(model.sandbox?.activeContainers).toBe(0);
   } finally {
     releaseStatus();
+  }
+});
+
+it('keeps the Host epoch and launch options after a failed provider reload and adopts the ready profile on retry', async () => {
+  const old = { owned: false, status: hostStatusFixture({ epoch: 1 }) };
+  const profile = 'openrouter/new-model';
+  const replacement = {
+    owned: true,
+    status: hostStatusFixture({
+      epoch: 2,
+      selectedProfile: 'same-binding-alias',
+      profiles: [
+        { name: 'same-binding-alias', ready: true },
+        { name: profile, ready: true },
+      ],
+    }),
+  };
+  const state = { workdir: process.cwd(), host: old };
+  const connection = createReplHostConnection(state, { taskProfile: 'old-task', detach: true });
+  mocks.restartProviderHost
+    .mockRejectedValueOnce(new CliError('INVALID_CONFIG'))
+    .mockResolvedValueOnce(replacement);
+
+  await expect(connection.reloadProvider(profile)).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
+  expect(state.host).toBe(old);
+  await connection.launch();
+  expect(mocks.ensureHost).toHaveBeenLastCalledWith(state.workdir, { taskProfile: 'old-task', detach: true });
+
+  await expect(connection.reloadProvider(profile)).resolves.toBe(replacement);
+  expect(mocks.restartProviderHost.mock.calls).toEqual([
+    [state.workdir, old, { profile, detach: true }],
+    [state.workdir, old, { profile, detach: true }],
+  ]);
+  expect(state.host).toBe(replacement);
+  await connection.launch();
+  expect(mocks.ensureHost).toHaveBeenLastCalledWith(state.workdir, { profile, detach: true });
+});
+
+it('keeps the last Host snapshot in the TUI when provider reload fails', async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'saturn-provider-repl-'));
+  vi.stubEnv('SATURN_HOME', home);
+  const profile = 'openai/new-model';
+  const startupHost = { owned: false, status: hostStatusFixture({ epoch: 1 }) };
+  const replacement = {
+    owned: true,
+    status: hostStatusFixture({
+      epoch: 2,
+      selectedProfile: profile,
+      profiles: [{ name: profile, ready: true }],
+    }),
+  };
+  const reloadError = new CliError('INVALID_CONFIG');
+  try {
+    await writeFile(
+      path.join(home, 'config.toml'),
+      `version = 1
+default_profile = "${profile}"
+[providers.openai]
+base_url = "https://api.openai.com/v1"
+protocol = "openai-responses"
+credential_ref = "env:OPENAI_API_KEY"
+models = ["new-model"]
+`,
+    );
+    mocks.ensureHost.mockResolvedValueOnce(startupHost);
+    mocks.restartProviderHost.mockRejectedValueOnce(reloadError).mockResolvedValueOnce(replacement);
+    mocks.slash.mockImplementationOnce(async (_line, state, hooks) => {
+      const tui = mocks.createTui.mock.results.at(-1)!.value;
+      tui.openProviderWizard.mockImplementationOnce(async (deps: ProviderWizardDeps) => {
+        const result = { provider: 'openai', defaultModel: 'new-model', defaultProfile: profile };
+        await expect(deps.onSavedReload!(result)).rejects.toBe(reloadError);
+        expect(state.host).toBe(startupHost);
+        await expect(deps.onSavedReload!(result)).resolves.toBeUndefined();
+        return { saved: true, ...result };
+      });
+      await hooks.openProviderWizard();
+      expect(state.host).toBe(replacement);
+      expect(state.profile).toBe(profile);
+      return 'exit';
+    });
+    submissions = ['/provider'];
+    await startRepl({ workdir: home, profile: 'openai/removed-model' });
+    expect(mocks.restartProviderHost.mock.calls).toEqual([
+      [home, startupHost, { profile, detach: true }],
+      [home, startupHost, { profile, detach: true }],
+    ]);
+  } finally {
+    await rm(home, { recursive: true, force: true });
   }
 });
 

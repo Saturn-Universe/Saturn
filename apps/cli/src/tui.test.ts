@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { hostStatusFixture } from '../test-fixtures/host-status.js';
 import { argumentsFor } from './commands.js';
+import { openBoardUrl } from './board-url.js';
 import { stringDisplayWidth, stripAnsi } from './terminal-text.js';
 import * as terminalText from './terminal-text.js';
 import { renderConversationEvent, renderReplHelp, renderSaturnLogo, renderShortcutHelp } from './renderer.js';
@@ -14,6 +15,41 @@ import { createTerminalInput } from './terminal-input.js';
 import { copySelection, selectRows } from './terminal-selection.js';
 
 vi.mock('./terminal-selection.js', { spy: true });
+
+function captureScreen() {
+  const lines = new Map<number, string>();
+  const highlights = new Map<number, string>();
+  const output = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+    const text = String(chunk);
+    if (text.includes('\x1b[?1049h')) {
+      lines.clear();
+      highlights.clear();
+    }
+    const painted = new Set<number>();
+    for (const [, row, col, payload] of text.matchAll(/\x1b\[(\d+);(\d+)H(.*?)(?=\x1b\[\d+;\d+H|$)/gs)) {
+      const content = payload!.replaceAll(/\x1b\[\?(?:7|25)[hl]/g, '');
+      if (!content) continue;
+      const y = Number(row);
+      if (col === '1' && !painted.has(y)) {
+        lines.set(y, content.replace(/\x1b\[K$/, ''));
+        highlights.delete(y);
+        painted.add(y);
+      } else {
+        highlights.set(y, content);
+      }
+    }
+    return true;
+  });
+  const readLines = () =>
+    Array.from({ length: Math.max(0, ...lines.keys()) }, (_, index) => lines.get(index + 1) ?? '');
+  return {
+    output,
+    readLines,
+    screen: () => stripAnsi(readLines().join('\n')),
+    highlight: (row: number) => highlights.get(row),
+  };
+}
+vi.mock('./board-url.js', { spy: true });
 
 it('decodes split SGR mouse reports without forwarding them as keyboard input', () => {
   const key = vi.fn();
@@ -64,7 +100,7 @@ it('formats durations with whole seconds and uses the Host run start for live el
   expect(frame.lines.join('\n')).toContain('1m 07s');
 });
 
-it('copies a completed drag once and continues run animation while waiting for approval', async () => {
+it('copies a completed drag once and pauses the hidden activity spinner during approval', async () => {
   const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
@@ -98,7 +134,7 @@ it('copies a completed drag once and continues run animation while waiting for a
     });
     output.mockClear();
     vi.advanceTimersByTime(spinnerFrameMs);
-    expect(output).toHaveBeenCalledTimes(1);
+    expect(output).not.toHaveBeenCalled();
     process.stdin.emit('data', 'd');
     await expect(approval).resolves.toBe('d');
   } finally {
@@ -141,13 +177,13 @@ it.each([false, true])('keeps one prompt when history arrives before rekeying: %
 });
 
 it('keeps each timeline and its scroll position when progress arrives in a background timeline', () => {
-  const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+  const { output, screen } = captureScreen();
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
   const tui = createOrbitalTui({ hints: [], initialModel: model() });
   const frame = () => {
     tui.renderNow();
-    return stripAnsi(String(output.mock.calls.at(-1)?.[0]));
+    return screen();
   };
   try {
     tui.enter();
@@ -187,7 +223,7 @@ it('keeps each timeline and its scroll position when progress arrives in a backg
 });
 
 it('reuses unchanged transcript rows and matches a fresh layout across edits and view changes', () => {
-  const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+  const { output, readLines } = captureScreen();
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
   const wrap = vi.spyOn(terminalText, 'wrapTextByWidth');
@@ -195,13 +231,12 @@ it('reuses unchanged transcript rows and matches a fresh layout across edits and
   const tui = createOrbitalTui({ hints: [], initialModel: initial });
   const compare = (entries: OrbitalEntry[], changes: Partial<OrbitalViewModel> = {}) => {
     tui.renderNow();
-    const actual = String(output.mock.calls.at(-1)?.[0]);
     const expected = renderOrbitalFrame(
       { ...initial, entries, ...changes },
       process.stdout.columns ?? 100,
       process.stdout.rows ?? 30,
     );
-    expect(actual).toContain(expected.lines.map((line, i) => `\x1b[${i + 1};1H${line}`).join(''));
+    expect(readLines().map((line) => line.trimEnd())).toEqual(expected.lines.map((line) => line.trimEnd()));
   };
   const first: OrbitalEntry = { kind: 'user', text: '固定历史📅' };
   const activity: OrbitalEntry = { kind: 'tool', text: 'Read', activity: 'read_file' };
@@ -250,7 +285,7 @@ it('reuses unchanged transcript rows and matches a fresh layout across edits and
 
 it('refreshes the streaming thinking header while retaining earlier history rows', () => {
   vi.useFakeTimers();
-  const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+  const { output, screen } = captureScreen();
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
   const wrap = vi.spyOn(terminalText, 'wrapTextByWidth');
@@ -266,7 +301,7 @@ it('refreshes the streaming thinking header while retaining earlier history rows
     expect(wrap.mock.calls.some(([text]) => text === 'Earlier message')).toBe(false);
     tui.setEntry({ kind: 'thinking', text: 'Finished' }, 'thought');
     vi.advanceTimersByTime(spinnerFrameMs);
-    expect(String(output.mock.calls.at(-1)?.[0])).toContain('✦ Thinking');
+    expect(screen()).toContain('✦ Thinking');
   } finally {
     tui.leave();
     wrap.mockRestore();
@@ -305,7 +340,7 @@ it('animates deterministic Braille frames and switches to the compact logo below
   expect(atWidth(69)).toContain('(=================)');
 });
 
-it('runs the frame timer on landing and during activity, then stops for an idle conversation and on leave', async () => {
+it('plays a short welcome animation on entry and on request, then idles without repainting', async () => {
   const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
@@ -314,8 +349,12 @@ it('runs the frame timer on landing and during activity, then stops for an idle 
   try {
     tui.enter();
     const landing = output.mock.calls.at(-1)?.[0];
-    vi.advanceTimersByTime(spinnerFrameMs);
+    vi.advanceTimersByTime(250);
     expect(output.mock.calls.at(-1)?.[0]).not.toBe(landing);
+    vi.advanceTimersByTime(1_750);
+    output.mockClear();
+    vi.advanceTimersByTime(500);
+    expect(output).not.toHaveBeenCalled();
 
     tui.setEntry({ kind: 'user', text: 'hello' }, 'one');
     await vi.advanceTimersByTimeAsync(1);
@@ -323,27 +362,39 @@ it('runs the frame timer on landing and during activity, then stops for an idle 
     vi.advanceTimersByTime(spinnerFrameMs * 2);
     expect(output).not.toHaveBeenCalled();
 
-    for (const [active, idle] of [
-      [{ activeRun: true }, { activeRun: false }],
-      [{ hostPhase: 'connecting' }, { hostPhase: 'ready' }],
-      [{ thinking: { label: 'Thinking', startedAt: Date.now() } }, { thinking: undefined }],
+    for (const [active, idle, interval] of [
+      [{ activeRun: true }, { activeRun: false }, spinnerFrameMs],
+      [{ hostPhase: 'connecting' }, { hostPhase: 'ready' }, 250],
+      [{ thinking: { label: 'Thinking', startedAt: Date.now() } }, { thinking: undefined }, spinnerFrameMs],
     ] as const) {
       tui.updateTelemetry(active);
       await vi.advanceTimersByTimeAsync(1);
       output.mockClear();
-      vi.advanceTimersByTime(spinnerFrameMs);
+      vi.advanceTimersByTime(interval);
       expect(output).toHaveBeenCalledTimes(1);
       tui.updateTelemetry(idle);
       await vi.advanceTimersByTimeAsync(1);
       output.mockClear();
-      vi.advanceTimersByTime(spinnerFrameMs);
+      vi.advanceTimersByTime(interval);
       expect(output).not.toHaveBeenCalled();
     }
 
     tui.removeEntry('one');
     await vi.advanceTimersByTimeAsync(1);
     output.mockClear();
-    vi.advanceTimersByTime(spinnerFrameMs);
+    vi.advanceTimersByTime(250);
+    expect(output).not.toHaveBeenCalled();
+    tui.selectTimeline('worker');
+    await vi.advanceTimersByTimeAsync(1);
+    output.mockClear();
+    vi.advanceTimersByTime(250);
+    expect(output).not.toHaveBeenCalled();
+
+    tui.selectTimeline('new-session');
+    tui.restartWelcomeAnimation();
+    await vi.advanceTimersByTimeAsync(1);
+    output.mockClear();
+    vi.advanceTimersByTime(250);
     expect(output).toHaveBeenCalledTimes(1);
     tui.leave();
     output.mockClear();
@@ -352,6 +403,146 @@ it('runs the frame timer on landing and during activity, then stops for an idle 
   } finally {
     tui.leave();
     vi.useRealTimers();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
+it.each([false, true])(
+  'keeps the welcome static with a compact terminal or reduced motion (%s)',
+  (reduced) => {
+    vi.useFakeTimers();
+    vi.stubEnv('SATURN_REDUCED_MOTION', reduced ? '1' : undefined);
+    const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+    const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+    const columns = process.stdout.columns;
+    process.stdout.columns = reduced ? 100 : 69;
+    const tui = createOrbitalTui({ hints: [], initialModel: model() });
+    try {
+      tui.enter();
+      output.mockClear();
+      vi.advanceTimersByTime(2_000);
+      expect(output).not.toHaveBeenCalled();
+      tui.restartWelcomeAnimation();
+      vi.advanceTimersByTime(1);
+      output.mockClear();
+      vi.advanceTimersByTime(2_000);
+      expect(output).not.toHaveBeenCalled();
+    } finally {
+      tui.leave();
+      process.stdout.columns = columns;
+      vi.unstubAllEnvs();
+      vi.useRealTimers();
+      output.mockRestore();
+      resume.mockRestore();
+      pause.mockRestore();
+    }
+  },
+);
+
+it('coalesces new frames under backpressure and restores the terminal without waiting for drain', () => {
+  vi.useFakeTimers();
+  const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const tui = createOrbitalTui({ hints: [], initialModel: model({ activeRun: true }) });
+  const drainListeners = process.stdout.listenerCount('drain');
+  try {
+    tui.enter();
+    output.mockClear();
+    output.mockReturnValue(false);
+    tui.setEntry({ kind: 'system', text: 'Submitted frame' }, 'status');
+    tui.renderNow();
+    tui.setEntry({ kind: 'system', text: 'Discarded intermediate update' }, 'status');
+    tui.renderNow();
+    tui.setEntry({ kind: 'system', text: 'Latest update' }, 'status');
+    vi.advanceTimersByTime(1_000);
+    expect(output).toHaveBeenCalledTimes(1);
+    expect(process.stdout.listenerCount('drain')).toBe(drainListeners + 1);
+
+    output.mockReturnValue(true);
+    process.stdout.emit('drain');
+    expect(output).toHaveBeenCalledTimes(2);
+    expect(String(output.mock.calls.at(-1)?.[0])).toContain('Latest update');
+    expect(String(output.mock.calls.at(-1)?.[0])).not.toContain('Discarded intermediate update');
+
+    output.mockReturnValue(false);
+    tui.setEntry({ kind: 'system', text: 'Last submitted frame' }, 'status');
+    tui.renderNow();
+    tui.setEntry({ kind: 'system', text: 'Discarded exit update' }, 'status');
+    tui.leave();
+    expect(process.stdout.listenerCount('drain')).toBe(drainListeners);
+    expect(String(output.mock.calls.at(-1)?.[0])).toContain('\x1b]8;;\x1b\\\x1b[0m\x1b[?1049l');
+    output.mockClear();
+    process.stdout.emit('drain');
+    vi.advanceTimersByTime(1_000);
+    expect(output).not.toHaveBeenCalled();
+  } finally {
+    tui.leave();
+    vi.useRealTimers();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
+it('repaints only changed rows and refreshes the entire screen on resize', () => {
+  const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const tui = createOrbitalTui({ hints: [], initialModel: model() });
+  const lastPaintedRows = () =>
+    Array.from(String(output.mock.calls.at(-1)?.[0]).matchAll(/\x1b\[(\d+);1H/g), (row) => Number(row[1]));
+  const fullScreen = Array.from({ length: Math.max(10, process.stdout.rows ?? 30) }, (_, index) => index + 1);
+  try {
+    tui.setEntry({ kind: 'system', text: 'A long status line' }, 'status');
+    tui.enter();
+    expect(lastPaintedRows()).toEqual(fullScreen);
+    output.mockClear();
+    tui.renderNow();
+    expect(output).not.toHaveBeenCalled();
+
+    tui.setEntry({ kind: 'system', text: 'Short' }, 'status');
+    tui.renderNow();
+    expect(lastPaintedRows()).toEqual([1]);
+    expect(String(output.mock.calls.at(-1)?.[0])).toContain('Short\x1b[K');
+    process.stdout.emit('resize');
+    expect(lastPaintedRows()).toEqual(fullScreen);
+  } finally {
+    tui.leave();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
+it('repaints rows that lose reverse video when a drag shrinks or is cancelled', () => {
+  const { output, highlight } = captureScreen();
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const tui = createOrbitalTui({ hints: [], initialModel: model() });
+  try {
+    tui.setEntry({ kind: 'user', text: 'first\nsecond\nthird' }, 'message');
+    tui.enter();
+    process.stdin.emit('data', '\x1b[<0;3;1M\x1b[<32;8;3M');
+    expect(highlight(1)).toContain('\x1b[7mfirst');
+    expect(highlight(2)).toContain('second');
+    expect(highlight(3)).toContain('third');
+
+    process.stdin.emit('data', '\x1b[<32;5;2M');
+    expect(String(output.mock.calls.at(-1)?.[0])).toContain('\x1b[3;1H┃ third\x1b[K');
+    expect(highlight(1)).toContain('first');
+    expect(highlight(2)).not.toContain('second');
+    expect(highlight(3)).toBeUndefined();
+
+    process.stdin.emit('data', '\x1b[<32;3;1M\x1b[<0;3;1m');
+    expect(highlight(1)).toBeUndefined();
+    expect(highlight(2)).toBeUndefined();
+    expect(highlight(3)).toBeUndefined();
+  } finally {
+    tui.leave();
     output.mockRestore();
     resume.mockRestore();
     pause.mockRestore();
@@ -744,7 +935,7 @@ it.each([
 });
 
 it('moves from the highlighted completion after telemetry removes candidates', async () => {
-  const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const { output, screen } = captureScreen();
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
   const values = ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight'];
@@ -763,7 +954,6 @@ it('moves from the highlighted completion after telemetry removes candidates', a
   try {
     tui.enter();
     const submission = tui.waitForSubmission();
-    const screen = () => stripAnsi(String(output.mock.calls.at(-1)?.[0]));
     process.stdin.emit('data', '/choose ');
     process.stdin.emit('data', '\x1b[A');
     expect(screen()).toContain('▸ eight');
@@ -1462,7 +1652,7 @@ it('styles non-zero command entries in amber (never red), true errors in red, an
 });
 
 it('keeps the focused satellite visible and selected by identity as the team changes', () => {
-  const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const { output, screen } = captureScreen();
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
   const columns = Object.getOwnPropertyDescriptor(process.stdout, 'columns');
@@ -1481,7 +1671,6 @@ it('keeps the focused satellite visible and selected by identity as the team cha
   });
   const selected = vi.fn();
   tui.onSelectSatellite?.(selected);
-  const screen = () => stripAnsi(String(output.mock.calls.at(-1)?.[0]));
   const highlight = () => screen().match(/▸[├└]─ \S+ (reviewer-\d+)/)?.[1];
   try {
     tui.enter();
@@ -1904,7 +2093,7 @@ it('decodes SGR right-click events and supports right-click copy of retained sel
   ]);
   input.reset();
 
-  const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const { output, screen, highlight } = captureScreen();
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
   vi.mocked(copySelection).mockResolvedValue('copied');
@@ -1916,9 +2105,9 @@ it('decodes SGR right-click events and supports right-click copy of retained sel
     process.stdin.emit('data', '\x1b[<0;3;1M\x1b[<32;13;1M\x1b[<0;13;1m');
     await vi.waitFor(() => {
       expect(copySelection).toHaveBeenCalledTimes(1);
-      expect(stripAnsi(String(output.mock.calls.at(-1)?.[0]))).toContain('已复制');
+      expect(screen()).toContain('已复制');
     });
-    expect(String(output.mock.calls.at(-1)?.[0])).toContain('\x1b[7mcopy target');
+    expect(highlight(1)).toContain('\x1b[7mcopy target');
     process.stdin.emit('data', '\x1b[<2;5;1M');
     await vi.waitFor(() => expect(copySelection).toHaveBeenCalledTimes(2));
     expect(copySelection).toHaveBeenLastCalledWith('copy target', expect.any(Function));
@@ -2103,7 +2292,7 @@ it('renders the interactive /resume picker and supports ↑/↓/Enter/Esc select
 });
 
 it('submits bare /model and renders successive choices in the same terminal screen', async () => {
-  const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const { output, screen } = captureScreen();
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
   const tui = createOrbitalTui({
@@ -2116,7 +2305,6 @@ it('submits bare /model and renders successive choices in the same terminal scre
     process.stdin.emit('data', '/model \r');
     expect((await command)?.trim()).toBe('/model');
 
-    const screen = () => stripAnsi(String(output.mock.calls.at(-1)?.[0]));
     const pick = tui.promptChoice({
       title: '选择模型',
       options: Array.from({ length: 14 }, (_, index) => ({
@@ -2193,13 +2381,13 @@ it('accepts arrow keys and a mouse click in the update choice overlay', async ()
 });
 
 it('masks typed and pasted secrets, handles backspace, and keeps secrets out of the composer', async () => {
-  const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const { output, screen: readScreen } = captureScreen();
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
   const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model() });
   const screen = () => {
     tui.renderNow();
-    return stripAnsi(String(output.mock.calls.at(-1)?.[0]));
+    return readScreen();
   };
   try {
     tui.enter();
@@ -2364,7 +2552,7 @@ it.each([true, false])(
 );
 
 it('opens a temporary /btw overlay during a run and consumes its close keys', async () => {
-  const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const { output, screen } = captureScreen();
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
   const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model({ activeRun: true }) });
@@ -2377,7 +2565,6 @@ it('opens a temporary /btw overlay during a run and consumes its close keys', as
   tui.onInterrupt?.(interrupt);
   tui.onImmediateSubmission(immediate);
   const type = (value: string) => process.stdin.emit('data', value);
-  const screen = () => stripAnsi(String(output.mock.calls.at(-1)?.[0]));
   const overlayTitle = 'BTW · Side Question（不写入历史）';
   try {
     tui.enter();
@@ -2407,13 +2594,12 @@ it('opens a temporary /btw overlay during a run and consumes its close keys', as
 });
 
 it('shares pending operator requests across timelines and dispatches a response during a follow', async () => {
-  const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const { output, screen } = captureScreen();
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
   const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model({ activeRun: true }) });
   const immediate = vi.fn();
   tui.onImmediateSubmission(immediate);
-  const screen = () => stripAnsi(String(output.mock.calls.at(-1)?.[0]));
 
   try {
     tui.enter();
@@ -2450,7 +2636,7 @@ it('shares pending operator requests across timelines and dispatches a response 
 });
 
 it('dispatches reconciliation immediately and explains queued slash commands during a follow', async () => {
-  const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const { output, screen } = captureScreen();
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
   const tui = createOrbitalTui({
@@ -2459,7 +2645,6 @@ it('dispatches reconciliation immediately and explains queued slash commands dur
   });
   const immediate = vi.fn();
   tui.onImmediateSubmission(immediate);
-  const screen = () => stripAnsi(String(output.mock.calls.at(-1)?.[0]));
   try {
     tui.enter();
     expect(screen()).toContain('/reconcile · 工具操作结果待核对');
@@ -2503,6 +2688,46 @@ it('displays boardUrl in the sidebar at wide width and in dock status at narrow 
   );
   const narrowText = stripAnsi(narrowFrame.lines.join('\n'));
   expect(narrowText).toContain('Board: http://127.0.0.1:45678');
+});
+
+it.each([true, false])('opens the full Board URL via the mouse target (sidebar %s)', async (showSidebar) => {
+  const boardUrl = 'http://localhost:45678/?session=abcdefghijklmnopqrstuvwxyz';
+  const initialModel = model({ showSidebar, boardUrl, hyperlinks: true, color: false });
+  const cols = process.stdout.columns ?? 100;
+  const rows = process.stdout.rows ?? 30;
+  const frame = renderOrbitalFrame(initialModel, cols, rows);
+  const target = frame.sidebarTargets.find((candidate) => candidate.boardUrl === boardUrl)!;
+  const line = frame.lines[target.row - 1]!;
+  expect(line).toContain('\x1b]8;id=board;' + boardUrl + '\x1b\\');
+  expect(line).toContain('\x1b]8;;\x1b\\');
+  expect(line).not.toContain('\x1b[36m');
+  expect(target.colStart > 1).toBe(showSidebar && cols >= 100);
+
+  const open = vi.mocked(openBoardUrl).mockResolvedValue(true);
+  const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+  const tui = createOrbitalTui({ hints: [], initialModel });
+  try {
+    tui.enter();
+    process.stdin.emit('data', '\x1b[<0;' + target.colStart + ';' + target.row + 'M');
+    await vi.waitFor(() => expect(open).toHaveBeenCalledExactlyOnceWith(boardUrl));
+  } finally {
+    tui.leave();
+    open.mockRestore();
+    output.mockRestore();
+  }
+});
+
+it('keeps unsafe Board targets plain and omits their mouse hit areas', () => {
+  for (const boardUrl of [
+    'file:///local.html',
+    'https://example.org/a\x07b',
+    'https://example.org/\x1b[31m',
+  ]) {
+    const frame = renderOrbitalFrame(model({ boardUrl, hyperlinks: true, color: false }), 120, 24);
+    expect(frame.lines.join('\n')).toContain('Board:');
+    expect(frame.lines.join('\n')).not.toContain('\x1b]8;');
+    expect(frame.sidebarTargets.some((target) => target.boardUrl)).toBe(false);
+  }
 });
 
 it('displays Coordinator Idle status when main is waiting on active workers', () => {
@@ -2694,13 +2919,12 @@ it('inserts a newline on Shift+Enter and displays composer scroll indicators for
 it('supports wheel scrolling, Space pagination, and copying inside /btw and choice picker overlays', async () => {
   const rowsDesc = Object.getOwnPropertyDescriptor(process.stdout, 'rows');
   const colsDesc = Object.getOwnPropertyDescriptor(process.stdout, 'columns');
-  const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const { output, screen } = captureScreen();
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
   Object.defineProperty(process.stdout, 'columns', { configurable: true, value: 90 });
   Object.defineProperty(process.stdout, 'rows', { configurable: true, value: 22 });
   const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model() });
-  const screen = () => stripAnsi(String(output.mock.calls.at(-1)?.[0]));
   try {
     tui.enter();
     const longAnswer = Array.from({ length: 30 }, (_, idx) => `btw-line-${idx + 1}`).join('\n');

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createTerminalPainter, stripAnsi } from './terminal-text.js';
@@ -11,6 +11,7 @@ import {
 } from './tui-provider-wizard.js';
 import { addPresets } from './provider.js';
 import { saveProviderLogin } from './auth-config.js';
+import { CliError } from './cli-diagnostics.js';
 import { handleSlashCommand, SLASH_COMMAND_HINTS, type ReplHooks, type ReplState } from './slash-commands.js';
 import { hostStatusFixture } from '../test-fixtures/host-status.js';
 
@@ -74,6 +75,7 @@ describe('TUI provider wizard', () => {
     expect(saveLogin).toHaveBeenCalledWith(
       expect.objectContaining({ providerId: 'ollama', apiKey: '', credentialRef: 'none' }),
       expect.any(Object),
+      process.cwd(),
     );
   });
 
@@ -266,14 +268,16 @@ describe('TUI provider wizard', () => {
     });
   });
 
-  it('saves a long credential once and retries only the failed Host reload', async () => {
+  it('saves around a workspace credential override and retries without saving again', async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), 'saturn-provider-reload-'));
     try {
       const secret = 'fixture-key-' + 'k'.repeat(630);
+      await writeFile(path.join(home, '.env'), 'SATURN_PROVIDER_OPENROUTER_API_KEY=workspace-key\n');
       const saveLogin = vi.fn(saveProviderLogin);
       const onSavedReload = vi
         .fn()
-        .mockRejectedValueOnce(new Error('reload failed'))
+        .mockRejectedValueOnce(new CliError('INVALID_CONFIG', 'reload-diagnostic'))
+        .mockResolvedValueOnce('deferred')
         .mockResolvedValueOnce(undefined);
       const model = { id: 'test-model' };
       const onResolve = vi.fn();
@@ -302,16 +306,27 @@ describe('TUI provider wizard', () => {
       await flush();
       controller.handleKey('\r', key('return'));
       await expect.poll(() => controller.view().savedSummary?.reloadState).toBe('failed');
-      expect(controller.view()).toMatchObject({ step: 'done', doneFocus: 'reload', apiKeyLength: 0 });
+      expect(controller.view()).toMatchObject({ step: 'done', doneFocus: 'finish', apiKeyLength: 0 });
+      expect(
+        renderProviderWizardOverlay(controller.view(), 90, 16, 0, createTerminalPainter(false)).join('\n'),
+      ).toContain('INVALID_CONFIG diagnosticId=reload-diagnostic');
       expect(saveLogin).toHaveBeenCalledTimes(1);
-      expect(await readFile(path.join(home, 'credentials.env'), 'utf8')).toContain(secret);
+      expect(await readFile(path.join(home, 'credentials.env'), 'utf8')).toContain(
+        `SATURN_PROVIDER_OPENROUTER_LOCAL_1_API_KEY=${secret}`,
+      );
       const config = await readFile(path.join(home, 'config.toml'), 'utf8');
       expect(config).toContain('openrouter/test-model');
+      expect(config).toContain('env:SATURN_PROVIDER_OPENROUTER_LOCAL_1_API_KEY');
       expect(config).not.toContain(secret);
+      controller.handleKey(undefined, key('left'));
+      controller.handleKey('\r', key('return'));
+      await expect.poll(() => controller.view().savedSummary?.reloadState).toBe('deferred');
+      expect(controller.view()).toMatchObject({ doneFocus: 'reload' });
+      expect(controller.view().reloadError).toBeUndefined();
       controller.handleKey('\r', key('return'));
       await expect.poll(() => controller.view().savedSummary?.reloadState).toBe('active');
       expect(saveLogin).toHaveBeenCalledTimes(1);
-      expect(onSavedReload).toHaveBeenCalledTimes(2);
+      expect(onSavedReload).toHaveBeenCalledTimes(3);
       controller.cancel();
       expect(onResolve).toHaveBeenCalledWith(expect.objectContaining({ saved: true, reloadState: 'active' }));
     } finally {
