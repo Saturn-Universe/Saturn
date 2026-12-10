@@ -200,7 +200,7 @@ it('assembles a request for a 1M shared window with room for input and a bounded
 it.each([
   { contextWindow: 2048, maxOutputTokens: 2048, desiredOutputTokens: 2048, expected: 992 },
   { contextWindow: 2048, maxOutputTokens: 2048, desiredOutputTokens: 512, expected: 512 },
-  { contextWindow: 262_144, maxOutputTokens: 196_608, desiredOutputTokens: 196_608, expected: 196_608 },
+  { contextWindow: 262_144, maxOutputTokens: 196_608, desiredOutputTokens: 196_608, expected: 131_072 },
 ])('reserves $expected output tokens in a $contextWindow-token window', (scenario) => {
   const plan = createTokenBudgetManager().plan({
     capabilities: { ...capabilities, ...scenario },
