@@ -549,7 +549,7 @@ it('configures generous 15s timeouts on builtin context and extension providers'
   }
 });
 
-it('sorts assembled tool definitions deterministically by wireName for prompt cache stability', async () => {
+it('preserves the tool order supplied by context providers', async () => {
   const { dependencies, request } = contextFixture();
   const makeTool = (name: string) => ({
     canonicalName: name,
@@ -563,5 +563,5 @@ it('sorts assembled tool definitions deterministically by wireName for prompt ca
     providers: createBuiltinProviders([makeTool('zeta_tool'), makeTool('alpha_tool'), makeTool('mid_tool')]),
   });
   const assembly = await composer.assemble(request);
-  expect(assembly.tools.map((tool) => tool.wireName)).toEqual(['alpha_tool', 'mid_tool', 'zeta_tool']);
+  expect(assembly.tools.map((tool) => tool.wireName)).toEqual(['zeta_tool', 'alpha_tool', 'mid_tool']);
 });
