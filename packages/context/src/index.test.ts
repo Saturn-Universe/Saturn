@@ -548,3 +548,24 @@ it('configures generous 15s timeouts on builtin context and extension providers'
     expect(provider.timeoutMs).toBeGreaterThanOrEqual(15_000);
   }
 });
+
+it('sorts assembled tool definitions deterministically by wireName for prompt cache stability', async () => {
+  const { dependencies, request } = contextFixture();
+  const makeTool = (name: string) => ({
+    canonicalName: name,
+    wireName: name,
+    version: '1',
+    description: `Tool ${name}`,
+    inputSchema: { type: 'object', properties: {} },
+  });
+  const composer = createContextComposer({
+    ...dependencies,
+    providers: createBuiltinProviders([makeTool('zeta_tool'), makeTool('alpha_tool'), makeTool('mid_tool')]),
+  });
+  const assembly = await composer.assemble(request);
+  expect(assembly.tools.map((tool) => tool.wireName)).toEqual([
+    'alpha_tool',
+    'mid_tool',
+    'zeta_tool',
+  ]);
+});

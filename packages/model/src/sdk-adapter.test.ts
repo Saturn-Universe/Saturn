@@ -360,6 +360,9 @@ it('marks the final Anthropic message block for a discovered compatible endpoint
   );
   await gateway.generate(makeRequest(), options);
   expect(server.requests[0]?.body).not.toHaveProperty('cache_control');
+  expect(server.requests[0]?.body).toHaveProperty('system.0.cache_control', {
+    type: 'ephemeral',
+  });
   expect(server.requests[0]?.body).toHaveProperty('messages.0.content.0.cache_control', {
     type: 'ephemeral',
   });
