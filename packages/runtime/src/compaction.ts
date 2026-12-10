@@ -133,8 +133,9 @@ async function compactionBoundary(
   return 'turn';
 }
 
-function prepareCompaction(
+async function prepareCompaction(
   { hash, id: nextId }: Pick<CommandDependencies, 'hash' | 'id'>,
+  state: RuntimeStateReader,
   {
     id,
     route,
@@ -152,12 +153,15 @@ function prepareCompaction(
     summaryModelRef?: string | undefined;
     boundary?: SurfaceCompaction['boundary'];
   },
-): { scope: ScopeFor<'surface.compacted'>; compaction: SurfaceCompaction } {
+): Promise<{ scope: ScopeFor<'surface.compacted'>; compaction: SurfaceCompaction }> {
   const { kind, workspaceId, sessionId, agentSessionId, agentId } = route;
+  const owned = await state.ownedAgentSessions(route.runId);
   const messages = prefix.map(({ message }) => message);
   const { runId, turnId } = messages.at(-1)!;
   return {
-    scope: { kind, workspaceId, sessionId, agentSessionId, agentId },
+    scope: owned.some((session) => session.id === agentSessionId)
+      ? route
+      : { kind, workspaceId, sessionId, agentSessionId, agentId },
     compaction: {
       id,
       expectedSurfaceSeq,
@@ -706,8 +710,7 @@ export async function commitAutoCompaction(
     )
       return { compacted: false, reason: 'stale_candidate' };
     const boundary = await compactionBoundary(deps.state, active, prefix);
-    if (signal?.aborted) return { compacted: false, reason: 'summary_cancelled' };
-    const { scope, compaction } = prepareCompaction(deps, {
+    const { scope, compaction } = await prepareCompaction(deps, deps.state, {
       id: deps.id(),
       route,
       expectedSurfaceSeq: surface.lastStreamSeq,
@@ -716,6 +719,7 @@ export async function commitAutoCompaction(
       summaryModelRef: candidate.summaryModelRef,
       boundary,
     });
+    if (signal?.aborted) return { compacted: false, reason: 'summary_cancelled' };
     const receipt = await deps.journal.append(
       compactionKey,
       [deps.journal.event('surface.compacted', scope, { compaction })],
@@ -729,6 +733,8 @@ export async function commitAutoCompaction(
     deps.logger?.error(
       {
         code: error instanceof RuntimeError ? error.code : 'COMPACTION_COMMIT_FAILED',
+        ...(error instanceof RuntimeError ? { reason: error.message } : {}),
+        agentSessionId: route.agentSessionId,
         runId: route.runId,
         turnId,
       },
@@ -842,7 +848,7 @@ export async function compactSurface(
     }
 
     const id = d.id() as EventId;
-    const { scope, compaction } = prepareCompaction(d, {
+    const { scope, compaction } = await prepareCompaction(d, d.stateReader, {
       id,
       route,
       expectedSurfaceSeq: surface.lastStreamSeq,
@@ -851,13 +857,18 @@ export async function compactSurface(
       summaryModelRef,
       boundary,
     });
+    const expected = [{ stream: streamForScope(scope), lastSeq: surface.lastStreamSeq }];
+    if (scope.runId) {
+      const run = await d.stateReader.run(scope.runId);
+      expected.push({ stream: { kind: 'run', id: scope.runId }, lastSeq: run.lastRunSeq });
+    }
     receipt = await d.commit.commit({
       commandId,
       commandHash,
       correlationId: commandId,
       actor: { kind: 'user', id: 'local' },
       hostEpoch: d.epoch,
-      expected: [{ stream: streamForScope(scope), lastSeq: surface.lastStreamSeq }],
+      expected,
       events: [
         {
           id,

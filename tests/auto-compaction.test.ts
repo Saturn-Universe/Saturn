@@ -976,7 +976,10 @@ describe('Module A: Two-stage auto-compaction', () => {
       autoCompactSurface(
         {
           surface: { read: async () => beforeCompaction },
-          state: { turn: async (id: TurnId) => ledger.projection.turns[id]! } as never,
+          state: {
+            turn: async (id: TurnId) => ledger.projection.turns[id]!,
+            ownedAgentSessions: async () => [],
+          } as never,
           journal: {
             event: (type: RuntimeEvent['type'], scope: RuntimeEvent['scope'], payload: unknown) => ({
               id: randomUUID() as EventId,
@@ -1388,6 +1391,7 @@ describe('Module A: Two-stage auto-compaction', () => {
       } as never,
       surfaceReader: { read: async () => surface },
       stateReader: {
+        ownedAgentSessions: async () => [],
         turn: async () => ({
           id: turnId,
           runId: route.runId,
