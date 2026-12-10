@@ -761,7 +761,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         if (
           error.code !== 'EEXIST' ||
           !(await lstat(ignorePath)).isFile() ||
-          (await readFile(ignorePath, 'utf8')) !== '*\n'
+          (await readFile(ignorePath, 'utf8')).trim() !== '*'
         ) {
           throw error;
         }
@@ -839,8 +839,9 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       const mountRejected =
         error instanceof RuntimeError &&
         ['SANDBOX_START_FAILED', 'SANDBOX_TARGET_START_FAILED'].includes(error.code) &&
-        error.message.toLowerCase().includes(path.basename(directory)) &&
-        /\bmount(?:s|ing)?\b|\bbind source\b/i.test(error.message);
+        /\b(?:file[- ]?sharing|not (?:been )?shared|volumes?|bind(?:s|ing)?|mount(?:s|ed|ing)?|permission denied)\b/i.test(
+          error.message,
+        );
       if (unavailable || mountRejected) return useLegacy(error);
       throw error;
     }

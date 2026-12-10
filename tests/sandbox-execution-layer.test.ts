@@ -2219,7 +2219,57 @@ fallback_policy = "fail_closed"
     }
   });
 
-  it('retries only an initial project bind mount rejection using the old work path', async () => {
+  it('reopens a recorded project work directory with a CRLF .gitignore', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/sandbox-work-crlf-'));
+    const mock = createMockRunner();
+    const makeManager = () =>
+      createSandboxManager({
+        root,
+        mode: {
+          ...containerMode,
+          sandbox: { ...containerMode.sandbox, network: 'none', allowTargetServices: false },
+        },
+        logger: { info: () => {}, error: () => {} },
+        runner: mock.runner,
+      });
+    const manager = makeManager();
+    const reopened = makeManager();
+    const runId = 'crlf-run' as RunId;
+    const agentSessionId = 'crlf-main' as AgentSessionId;
+    try {
+      await manager.activate();
+      await manager.ensureMainSandbox(runId, agentSessionId);
+      const workDir = mock.started[0]!.spec.workDirHost;
+      expect(workDir.startsWith(path.join(await realpath(root), '.saturn', 'sandboxes') + path.sep)).toBe(
+        true,
+      );
+      const ignorePath = path.join(path.dirname(workDir), '.gitignore');
+      await writeFile(ignorePath, '*\r\n');
+      await writeFile(path.join(workDir, 'retained.txt'), 'previous output');
+      await manager.dispose();
+
+      await reopened.activate();
+      await reopened.ensureMainSandbox(runId, agentSessionId, undefined, undefined, {
+        preserveJobOutputs: true,
+      });
+      expect(mock.started[1]?.spec.workDirHost).toBe(workDir);
+      await expect(readFile(ignorePath, 'utf8')).resolves.toBe('*\r\n');
+      await expect(readFile(path.join(workDir, 'retained.txt'), 'utf8')).resolves.toBe('previous output');
+    } finally {
+      await manager.dispose();
+      await reopened.dispose();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    'Drive has not been shared',
+    'Filesharing has been cancelled',
+    'invalid volume specification',
+    'invalid bind source',
+    'Mounts denied',
+    'permission denied',
+  ])('retries an initial project bind mount rejection reported as %s', async (message) => {
     const root = await mkdtemp(path.resolve('.tmp/sandbox-work-bind-'));
     const mock = createMockRunner();
     const log = vi.fn();
@@ -2238,7 +2288,7 @@ fallback_policy = "fail_closed"
       const rejectMount = (workDir: string, code: string) => {
         if (!workDir.startsWith(project)) return;
         refused.push(workDir);
-        throw new RuntimeError(code, `Mounts denied: The path ${workDir} is not shared from the host`);
+        throw new RuntimeError(code, message);
       };
       vi.spyOn(mock.runner, 'startContainer').mockImplementation(async (spec) => {
         rejectMount(spec.workDirHost, 'SANDBOX_START_FAILED');
@@ -2261,7 +2311,7 @@ fallback_policy = "fail_closed"
           code: 'SANDBOX_WORK_DIR_FALLBACK',
           projectWorkDir: refused[0],
           workDir: mock.started[0]?.spec.workDirHost,
-          reason: expect.stringContaining('Mounts denied'),
+          reason: message,
         }),
         expect.any(String),
       );
