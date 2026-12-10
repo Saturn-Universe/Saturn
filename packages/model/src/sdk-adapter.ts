@@ -143,11 +143,16 @@ export function createSdkSettings(
     (protocol === 'openai-chat' && url.origin === 'https://api.openai.com');
   const promptCache = connection.promptCache ?? nativeEndpoint;
   const prompt = sdkMessages(request, protocol);
+  let sdkPrompt: {
+    system?: string | { role: 'system'; content: string; providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } } };
+    messages: typeof prompt.messages;
+  } = prompt;
   if (protocol === 'anthropic' && promptCache === 'anthropic-messages') {
-    for (let index = prompt.messages.length - 1; index >= 0; index--) {
-      const message = prompt.messages[index]!;
+    const messages = [...prompt.messages];
+    for (let index = messages.length - 1; index >= 0; index--) {
+      const message = messages[index]!;
       if (message.role !== 'user' && message.role !== 'tool') continue;
-      prompt.messages[index] = {
+      messages[index] = {
         ...message,
         providerOptions: {
           ...message.providerOptions,
@@ -156,6 +161,16 @@ export function createSdkSettings(
       };
       break;
     }
+    sdkPrompt = {
+      system: prompt.system
+        ? {
+            role: 'system',
+            content: prompt.system,
+            providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } },
+          }
+        : prompt.system,
+      messages,
+    };
   }
   const modelId = request.model.modelId;
   const headers = new Headers(connection.headers);
@@ -234,7 +249,7 @@ export function createSdkSettings(
 
   return {
     model,
-    ...prompt,
+    ...sdkPrompt,
     tools: Object.fromEntries(
       request.tools.map((tool) => [
         tool.wireName,
