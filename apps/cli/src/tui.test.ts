@@ -1578,9 +1578,11 @@ it('fits Scheme B telemetry through each width tier and shows permission only in
   expect(footer(tiny)).toBe('CTX 45% · 72 t/s');
   const withInputBudget = renderOrbitalFrame(
     model({
+      contextWindow: 300_000,
+      teamMember: 'reviewer',
       usage: {
         contextWindow: 1_000_000,
-        windowInputTokens: 615_936,
+        windowInputTokens: 868_864,
         lastInputTokens: 480_000,
         lastOutputTokens: 12_000,
       },
@@ -1588,7 +1590,7 @@ it('fits Scheme B telemetry through each width tier and shows permission only in
     120,
     14,
   );
-  expect(footer(withInputBudget)).toContain('78% 480k/616k');
+  expect(footer(withInputBudget)).toContain('49% 492k/1M');
   for (const line of tiny.lines) expect(stringDisplayWidth(line)).toBeLessThanOrEqual(20);
   const pending = renderOrbitalFrame(model({ modelId: 'saturn', contextWindow: 100_000 }), 80, 14);
   expect(footer(pending)).toContain('saturn');

@@ -225,7 +225,7 @@ it(
           15000,
         );
       const { runId, sessionId } = await submit('EXACT_USAGE_FIXTURE');
-      const strict = await submit('STRICT_CAP_FIXTURE', { maxTotalTokens: 500000 });
+      const strict = await submit('STRICT_CAP_FIXTURE', { maxTotalTokens: 200_000 });
       const deadline = await submit('RETRY_DEADLINE_FIXTURE', { wallTimeMs: 5000 });
       const charged = await submit('REPORTED_FAILURE_FIXTURE');
       const [, capped] = await Promise.all([
@@ -271,7 +271,7 @@ it(
           .filter((event) => event.run_id === runId && event.event_type === 'model.requested')
           .slice(-3)
           .map((event) => (event.payload.request as { maxOutputTokens: number }).maxOutputTokens),
-      ).toEqual([384000, 384000, 384000]);
+      ).toEqual([131_072, 131_072, 131_072]);
 
       const entry = path.resolve('apps/cli/dist/index.js');
       const query = await runCli(process.execPath, [entry, 'query', runId, '--timeline'], { cwd, env }).catch(

@@ -79,9 +79,11 @@ it('shows the recorded input budget on the usage card and accepts older usage re
     total: { ...counts, requests: 1, unknownUsageRequests: 0 },
   };
   expect(stripAnsi(renderUsageCard(usage))).toContain('500k / 1M (50.0%)');
-  expect(
-    stripAnsi(renderUsageCard({ ...usage, latest: { ...counts, windowInputTokens: 615_936 } })),
-  ).toContain('480k / 616k (77.9%)');
+  const withInputBudget = stripAnsi(
+    renderUsageCard({ ...usage, latest: { ...counts, windowInputTokens: 868_864 } }),
+  );
+  expect(withInputBudget).toContain('500k / 1M (50.0%)');
+  expect(withInputBudget).toContain('有效输入上限: 868,864 tokens');
 });
 
 it('shows the worker and the completed response count when a worker reaches its round limit', () => {

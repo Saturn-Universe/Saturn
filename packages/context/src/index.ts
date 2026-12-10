@@ -87,10 +87,8 @@ function outputReserve(
 ): number {
   const { contextWindow, maxOutputTokens } = capabilities;
   const limit =
-    maxOutputTokens >= contextWindow
-      ? Math.min(maxSharedWindowOutput, Math.floor((contextWindow - safetyMargin) / 2))
-      : maxOutputTokens;
-  return Math.min(desired, limit);
+    maxOutputTokens >= contextWindow ? Math.floor((contextWindow - safetyMargin) / 2) : maxOutputTokens;
+  return Math.min(desired, limit, maxSharedWindowOutput);
 }
 
 export function createTokenBudgetManager(): TokenBudgetManager {
