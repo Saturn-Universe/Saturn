@@ -4,8 +4,12 @@ import { stat } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { contextExtensionRefPattern, modeSelectorPattern } from '@saturn-universe/protocol';
-import { workspaceRoot } from './client.js';
+import {
+  contextExtensionRefPattern,
+  modeSelectorPattern,
+  parseSessionListResult,
+} from '@saturn-universe/protocol';
+import { LocalHostUnavailableError, workspaceRoot } from './client.js';
 import {
   AuthError,
   CliError,
@@ -15,6 +19,7 @@ import {
   exitCode,
   formatCommandDiagnostic,
   formatDiagnosticReference,
+  safeCode,
 } from './cli-diagnostics.js';
 import { argumentsFor, execute, integer, knownSubcommands, settingsSubcommands } from './commands.js';
 import { helpTarget, requestedHelp, unknownCommand } from './cli-help.js';
@@ -192,6 +197,47 @@ function stripWorkspaceFlag(args: readonly string[]): { workspace?: string; rest
   return { ...(workspace !== undefined ? { workspace } : {}), rest };
 }
 
+async function listWorkspaceSessions(root: string) {
+  const limit = 50;
+  try {
+    const workspaces = await sendHostCommand(root, { type: 'workspace.query' });
+    return workspaces[0]
+      ? await sendHostCommand(root, { type: 'session.list', workspaceId: workspaces[0].id, limit })
+      : [];
+  } catch (error) {
+    if (!(error instanceof LocalHostUnavailableError)) throw error;
+  }
+
+  const { readOfflineWorkspaceSessions, SessionPreviewError } = await import('@saturn-universe/storage');
+  try {
+    const sessions = await readOfflineWorkspaceSessions(root, limit);
+    if (!parseSessionListResult(sessions, undefined, limit))
+      throw new SessionPreviewError('SESSION_PREVIEW_CORRUPT');
+    return sessions;
+  } catch (error) {
+    if (!(error instanceof SessionPreviewError)) throw error;
+    const details = {
+      SESSION_PREVIEW_UNREADABLE: '离线会话列表无法读取工作区数据库或 SQLite 日志文件。',
+      SESSION_PREVIEW_LOCKED: '工作区数据库正被占用，请稍后重试。',
+      SESSION_PREVIEW_CORRUPT: '工作区数据库或会话索引已损坏，无法离线列出会话。',
+      SESSION_PREVIEW_UNSUPPORTED: '工作区数据库版本或会话索引状态不支持离线读取。请启动 Saturn 后重试。',
+      SESSION_PREVIEW_WORKSPACE_MISMATCH: '数据库记录与当前工作区不匹配，无法离线列出会话。',
+    };
+    if (error.code === 'SESSION_PREVIEW_UNREADABLE') {
+      const cause = error.cause as { code?: string; errcode?: number; errstr?: string } | undefined;
+      const directory = error.dataDir ? ` 数据目录为 ${error.dataDir}。` : '';
+      const sqlite =
+        cause?.code === 'ERR_SQLITE_ERROR' && typeof cause.errcode === 'number'
+          ? ` (SQLite ${cause.errcode}${typeof cause.errstr === 'string' ? `, ${cause.errstr}` : ''})`
+          : '';
+      const underlying =
+        typeof cause?.code === 'string' ? ` 底层错误为 ${safeCode(cause.code)}${sqlite}。` : '';
+      throw new CommandError(error.code, details[error.code] + directory + underlying);
+    }
+    throw new CommandError(error.code, details[error.code]);
+  }
+}
+
 async function runFlagFirst(args: string[], workspace?: string): Promise<void> {
   const [group, action, ...tail] = args;
   const rootForGroup = () => workspaceRoot(workspace ?? process.cwd());
@@ -199,10 +245,7 @@ async function runFlagFirst(args: string[], workspace?: string): Promise<void> {
   if ((group === 'run' || group === 'session') && (!action || action === 'list' || action === '--json')) {
     if (tail.some((arg) => arg !== '--json')) throw new CliError('USAGE');
     const root = await rootForGroup();
-    const workspaces = await sendHostCommand(root, { type: 'workspace.query' });
-    const sessions = workspaces[0]
-      ? await sendHostCommand(root, { type: 'session.list', workspaceId: workspaces[0].id, limit: 50 })
-      : [];
+    const sessions = await listWorkspaceSessions(root);
     const items =
       group === 'session'
         ? sessions
