@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { workspaceHashKey } from '@saturn-universe/protocol';
 import { hostStatusFixture } from '../test-fixtures/host-status.js';
 import {
   DEFAULT_HOST_READY_TIMEOUT_MS,
@@ -121,11 +122,131 @@ describe('resolveHostReadyTimeoutMs', () => {
     expect(resolveHostReadyTimeoutMs({ SATURN_HOST_READY_TIMEOUT_MS: ' 90000 ' })).toBe(90_000);
   });
 
-  it('falls back to 60s for empty, malformed, non-integer, or sub-1000ms values', () => {
-    for (const raw of ['', '   ', 'abc', '12.5', '0', '-100', '500']) {
+  it('falls back to 60s for invalid values or values outside the timer range', () => {
+    for (const raw of ['', '   ', 'abc', '12.5', '0', '-100', '500', '2147483648']) {
       expect(resolveHostReadyTimeoutMs({ SATURN_HOST_READY_TIMEOUT_MS: raw })).toBe(60_000);
     }
   });
+});
+
+describe('ensureHost ownership contention', () => {
+  const request = vi.mocked(client.request);
+
+  async function withStartupFailure(code: string, test: (root: string) => Promise<void>) {
+    const root = await mkdtemp(path.resolve('.tmp/host-startup-contention-'));
+    const script = path.join(root, 'host.mjs');
+    await writeFile(
+      script,
+      `console.error(JSON.stringify({ error: ${JSON.stringify(code)} })); process.exitCode = 1;`,
+    );
+    vi.stubEnv('SATURN_HOST_ENTRY', script);
+    request.mockRejectedValue(new CliError('HOST_UNAVAILABLE'));
+    try {
+      await test(root);
+    } finally {
+      request.mockReset();
+      vi.unstubAllEnvs();
+    }
+  }
+
+  it('adopts the ready Host without treating per-Run profiles as Host configuration', async () => {
+    await withStartupFailure('WORKSPACE_OWNED', async (root) => {
+      const config = path.join(root, 'host.toml');
+      const status = hostStatusFixture({
+        epoch: 2,
+        selectedProfile: 'owner/main',
+        defaultProfile: 'owner/main',
+        launch: { configPathKey: workspaceHashKey(config), allowUnsafeSandboxFallback: false },
+      });
+      request
+        .mockRejectedValueOnce(new CliError('HOST_UNAVAILABLE'))
+        .mockRejectedValueOnce(new CliError('HOST_DISCONNECTED'))
+        .mockResolvedValueOnce({ requestId: 'ready', ok: true, result: status });
+      await expect(
+        ensureHost(root, {
+          config: path.relative(process.cwd(), config),
+          profile: 'caller/main',
+          taskProfile: 'caller/task',
+        }),
+      ).resolves.toEqual({ owned: false, status });
+      expect(request.mock.calls.map(([, command]) => command)).toEqual([
+        { type: 'host.status' },
+        { type: 'host.status' },
+        { type: 'host.status' },
+      ]);
+    });
+  });
+
+  it.each([
+    [{ mode: 'security' }, 'MODE_MISMATCH'],
+    [{ config: 'another.toml' }, 'HOST_CONFIG_MISMATCH'],
+    [{ allowUnsafeSandboxFallback: true }, 'HOST_CONFIG_MISMATCH'],
+  ])('surfaces incompatible settings after startup contention (%j)', async (options, code) => {
+    await withStartupFailure('WORKSPACE_OWNED', async (root) => {
+      request.mockRejectedValueOnce(new CliError('HOST_UNAVAILABLE')).mockResolvedValueOnce({
+        requestId: 'ready',
+        ok: true,
+        result: hostStatusFixture({
+          launch: {
+            configPathKey: workspaceHashKey(path.join(root, 'owner.toml')),
+            allowUnsafeSandboxFallback: false,
+          },
+        }),
+      });
+      await expect(ensureHost(root, options)).rejects.toMatchObject({ code });
+      expect(request).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it('returns the abort reason while waiting for the contender', async () => {
+    await withStartupFailure('WORKSPACE_OWNED', async (root) => {
+      const controller = new AbortController();
+      const reason = new Error('Cancelled before readiness');
+      const waiting = expect(ensureHost(root, {}, controller.signal)).rejects.toBe(reason);
+      try {
+        await vi.waitFor(() => expect(request.mock.calls.length).toBeGreaterThan(1));
+      } finally {
+        controller.abort(reason);
+        await waiting;
+      }
+    });
+  });
+
+  it('returns HOST_TIMEOUT when the contender never becomes ready', async () => {
+    await withStartupFailure('WORKSPACE_OWNED', async (root) => {
+      vi.stubEnv('SATURN_HOST_READY_TIMEOUT_MS', '1000');
+      await expect(ensureHost(root)).rejects.toMatchObject({ code: 'HOST_TIMEOUT' });
+      expect(request.mock.calls.length).toBeGreaterThan(1);
+    });
+  });
+
+  it('keeps the existing recovery deadline when the old process still holds the lock', async () => {
+    await withStartupFailure('WORKSPACE_OWNED', async (root) => {
+      vi.stubEnv('SATURN_HOST_READY_TIMEOUT_MS', '1000');
+      let elapsed = 0;
+      const now = vi.spyOn(performance, 'now').mockImplementation(() => elapsed);
+      request.mockImplementation(async () => {
+        if (request.mock.calls.length === 2) elapsed = 24_000;
+        throw new CliError('HOST_UNAVAILABLE');
+      });
+      try {
+        await expect(restartHost(root, undefined, {})).rejects.toMatchObject({ code: 'WORKSPACE_OWNED' });
+        expect(request).toHaveBeenCalledTimes(2);
+      } finally {
+        now.mockRestore();
+      }
+    });
+  });
+
+  it.each(['OWNERSHIP_FAILED', 'OWNERSHIP_TIMEOUT', 'INVALID_CONFIG'])(
+    'preserves startup failure %s without probing for another Host',
+    async (code) => {
+      await withStartupFailure(code, async (root) => {
+        await expect(ensureHost(root)).rejects.toMatchObject({ code });
+        expect(request).toHaveBeenCalledOnce();
+      });
+    },
+  );
 });
 
 describe('Host restart and shutdown', () => {
@@ -374,7 +495,10 @@ setTimeout(() => clearInterval(waiting), 3000).unref();`,
     expect(stop).toHaveBeenCalledOnce();
   });
 
-  it('retries startup while the old process is still releasing ownership', async () => {
+  it.each([
+    { operation: 'cold start', start: (root: string) => ensureHost(root) },
+    { operation: 'restart', start: (root: string) => restartHost(root, undefined, {}) },
+  ])('takes over during $operation after the first contender releases ownership', async ({ start }) => {
     const root = await mkdtemp(path.resolve('.tmp/host-restart-owner-'));
     const script = path.join(root, 'host.mjs');
     await writeFile(
@@ -393,7 +517,7 @@ if (existsSync(marker)) {
     vi.stubEnv('SATURN_HOST_ENTRY', script);
     const request = vi.mocked(client.request).mockRejectedValue(new CliError('HOST_UNAVAILABLE'));
     try {
-      const host = await restartHost(root, undefined, {});
+      const host = await start(root);
       try {
         expect(host).toMatchObject({ owned: true, status: { epoch: 2 } });
       } finally {

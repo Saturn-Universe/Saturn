@@ -1,7 +1,7 @@
-import { it, expect } from 'vitest';
+import { it, expect, vi } from 'vitest';
 import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { spawn, execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
@@ -75,6 +75,112 @@ it('exec runs from environment-only configuration, streams progress, and keeps t
     await fixture.close();
   }
 }, 25000);
+
+it.each([2, 8])(
+  'lets %i simultaneous cold-start CLIs share one Host and submit once each',
+  async (clients) => {
+    const root = await realpath(await mkdtemp(path.resolve('.tmp/host-cold-start-race-')));
+    const fixture = await modelFixture((body) => ({
+      response: nativeResponse([textItem('Ready.')], { model: String(body.model) }),
+    }));
+    const entry = path.join(root, 'gated-host.mjs');
+    const release = path.join(root, 'release');
+    const contended = path.join(root, 'contended');
+    const { endpoint } = resolveHostEndpoint(root);
+    await mkdir(path.join(root, '.saturn'));
+    await writeFile(
+      path.join(root, '.saturn', 'config.toml'),
+      `version = 1
+default_profile = "local/fixed"
+
+[providers.local]
+protocol = "openai-responses"
+base_url = ${JSON.stringify(fixture.baseURL)}
+credential_ref = "none"
+models = ["fixed", "alternate"]
+`,
+    );
+    // Keep the real listener closed until every losing CLI's Host reports lock contention.
+    await writeFile(
+      entry,
+      `import { appendFileSync, existsSync } from 'node:fs';
+import { Server } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
+const listen = Server.prototype.listen;
+Server.prototype.listen = function (address, ...args) {
+  if (address !== ${JSON.stringify(endpoint)}) return listen.call(this, address, ...args);
+  void (async () => {
+    while (!existsSync(${JSON.stringify(release)})) await delay(15);
+    listen.call(this, address, ...args);
+  })();
+  return this;
+};
+const write = process.stderr.write;
+process.stderr.write = function (chunk, ...args) {
+  if (String(chunk).includes('"error":"WORKSPACE_OWNED"')) appendFileSync(${JSON.stringify(contended)}, process.ppid + '\\n');
+  return write.call(this, chunk, ...args);
+};
+await import(${JSON.stringify(pathToFileURL(path.resolve('apps/runtime-host/dist/index.js')).href)});
+`,
+    );
+    const env = fixtureProcessEnvironment({
+      ...process.env,
+      SATURN_HOME: path.join(root, 'user'),
+      SATURN_HOST_ENTRY: entry,
+      SATURN_HOST_READY_TIMEOUT_MS: '35000',
+      NO_PROXY: '127.0.0.1,localhost',
+      no_proxy: '127.0.0.1,localhost',
+    });
+    const models = Array.from({ length: clients }, (_, index) => (index % 2 === 0 ? 'fixed' : 'alternate'));
+    const executions = Promise.allSettled(
+      models.map((model, index) =>
+        execute(
+          process.execPath,
+          [
+            'apps/cli/dist/index.js',
+            '-C',
+            root,
+            'exec',
+            '--text',
+            `Report readiness for client ${index + 1} with ${model}.`,
+            '--profile',
+            `local/${model}`,
+            '--permission-mode',
+            'strict',
+            '--json',
+          ],
+          { env, windowsHide: true, timeout: 45000 },
+        ),
+      ),
+    );
+    try {
+      await vi.waitFor(
+        async () => {
+          const contenders = (await readFile(contended, 'utf8')).trim().split('\n');
+          expect(new Set(contenders).size).toBe(clients - 1);
+        },
+        { timeout: 20000 },
+      );
+      await writeFile(release, '');
+      const runIds = [];
+      for (const execution of await executions) {
+        if (execution.status === 'rejected') throw execution.reason;
+        const frame = JSON.parse(execution.value.stdout.trim().split('\n').at(-1)!);
+        expect(frame).toMatchObject({ ok: true, type: 'result', result: { status: 'completed' } });
+        runIds.push(frame.result.runId);
+      }
+      expect(new Set(runIds).size).toBe(clients);
+      expect(fixture.requests.map(({ body }) => body.model).sort()).toEqual(models.sort());
+      expect((await ipc(root, { type: 'host.status' })).result).toMatchObject({ epoch: 1 });
+    } finally {
+      await writeFile(release, '');
+      await executions;
+      await stopHost(root).catch(() => undefined);
+      await fixture.close();
+    }
+  },
+  60000,
+);
 
 it('submit rejects human approvals in a strict non-interactive Run without blocking', async () => {
   const root = await mkdtemp(path.resolve('.tmp/host-headless-permission-'));
