@@ -416,9 +416,7 @@ export function createContextComposer(
         background.push(environment);
       }
     }
-    const tools = contributions
-      .flatMap((c) => c.tools)
-      .sort((a, b) => a.wireName.localeCompare(b.wireName) || a.canonicalName.localeCompare(b.canonicalName));
+    const tools = contributions.flatMap((c) => c.tools);
     unique([...prompt.map((section) => section.id), ...background.map((section) => section.id)], 'section');
     unique(
       tools.map((tool) => tool.canonicalName),

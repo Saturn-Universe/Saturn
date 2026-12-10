@@ -141,9 +141,19 @@ function createContextService(
         ...provider,
         async collect(input) {
           const specs = await saturnTools.registry.specs(input.config);
-          const tools = isCompactToolSet(input.config.toolSetVersion)
-            ? exposeTools(input, specs, (await saturnModel.gateway.describe(input.config.model)).capabilities)
-            : specs;
+          let tools = specs;
+          if (isCompactToolSet(input.config.toolSetVersion)) {
+            const { profile, capabilities } = saturnModel.providers.resolve(input.config.model);
+            const orderedSpecs =
+              profile.protocol === 'anthropic' && profile.promptCache === 'anthropic-messages'
+                ? [...specs].sort(
+                    (a, b) =>
+                      a.wireName.localeCompare(b.wireName) || a.canonicalName.localeCompare(b.canonicalName),
+                  )
+                : specs;
+            // Tool discovery appends to the visible prefix in discovery order.
+            tools = exposeTools(input, orderedSpecs, capabilities);
+          }
           return {
             ...(await provider.collect(input)),
             prompt: teamHintSections(input.config.teamHint, tools),

@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 import type { Context } from '@deepseek-ai/cordis';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as context from '@saturn-universe/context';
-import { canonicalJson } from '@saturn-universe/core';
+import { canonicalJson, compactToolSetVersion } from '@saturn-universe/core';
 import type {
   CommandId,
   ContextProviderInput,
@@ -405,6 +405,76 @@ it('composes, recovers and handles Host commands, then unsubscribes and deactiva
     title: 'Closed',
   });
   expect(listener).toHaveBeenCalledOnce();
+});
+
+it('sorts the Anthropic-compatible compact tool prefix before appending discovered MCP tools', async () => {
+  const baseUrl = 'http://127.0.0.1:8999/v1';
+  const catalog = parseProviderCatalog({
+    version: 1,
+    default_profile: 'fixture/fixed',
+    providers: {
+      fixture: {
+        base_url: baseUrl,
+        protocol: 'anthropic',
+        credential_ref: 'env:FIXTURE_KEY',
+        models: {
+          fixed: {
+            prompt_cache_auto: { base_url: baseUrl, protocol: 'anthropic', mode: 'anthropic-messages' },
+          },
+        },
+      },
+    },
+  });
+  const hash = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex');
+  const { ctx, dispose } = await startHostContext(store, root, {
+    envProbe: { probeHostEnvironment: async () => staticEnvironment() },
+    tools: { config: { workspaceTools: true }, trustedConfig: true, hash },
+    model: {
+      catalog,
+      entryProfile: undefined,
+      profile: undefined,
+      taskProfile: undefined,
+      credential: () => 'fixture',
+      hash,
+    },
+  });
+  closeHost = dispose;
+  const discovered = ['mcp_zeta', 'mcp_alpha'];
+  vi.spyOn(ctx.saturnTools.registry, 'specs').mockResolvedValue(
+    ['zeta', 'mcp_alpha', 'tool_search', 'alpha', 'mcp_zeta'].map((name) => ({
+      canonicalName: name,
+      wireName: name,
+      version: '1',
+      description: name,
+      inputSchema: { type: 'object', properties: {} },
+    })),
+  );
+  const { tools } = await ctx.saturnContext.resolveProvider('tools', '1').collect({
+    config: {
+      model: ctx.saturnModel.defaultModel!,
+      toolSetVersion: compactToolSetVersion,
+      pluginBindings: {
+        tools: discovered.map((name) => ({
+          name,
+          source: { kind: 'mcp', serverId: 'fixture', remoteName: name },
+        })),
+      },
+    },
+    state: {
+      surface: {
+        items: [
+          { message: { role: 'assistant', toolCalls: [{ id: 'search', toolName: 'tool_search' }] } },
+          {
+            message: {
+              role: 'tool',
+              result: { toolCallId: 'search', outcome: { status: 'success', data: discovered } },
+            },
+          },
+        ],
+      },
+    },
+  } as unknown as ContextProviderInput);
+  expect(tools.map(({ wireName }) => wireName)).toEqual(['alpha', 'tool_search', 'zeta', ...discovered]);
 });
 
 it('propagates the env-probe startup error before tools start and removes the storage listener', async () => {
