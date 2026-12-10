@@ -1,5 +1,12 @@
 import { saturnHomeDir } from '@saturn-universe/protocol';
-import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
+import {
+  projectSandboxWorkDir,
+  removeSandboxWorkDir,
+  resolveSandboxWorkDir,
+  sandboxDirectoryExists,
+  workspaceDataDir,
+} from '@saturn-universe/storage/workspace-paths';
+import type { SandboxWorkRecord } from '@saturn-universe/storage/workspace-paths';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import {
@@ -17,6 +24,7 @@ import {
   rmdir,
   symlink,
   unlink,
+  writeFile,
 } from 'node:fs/promises';
 import path from 'node:path';
 import { RuntimeError, validateWorkSubpath, waitForOperation } from '@saturn-universe/core';
@@ -77,6 +85,7 @@ export interface SandboxMetaRecord {
   readonly containerId: string;
   readonly containerName: string;
   readonly workDir: string;
+  readonly workLocation?: 'project';
   readonly readonly: boolean;
   readonly workSubpath?: string;
   readonly network: SandboxNetworkMode;
@@ -351,7 +360,12 @@ async function resolveContainedSubpathDir(baseDir: string, subpath: string): Pro
   try {
     const realTarget = await realpath(candidate);
     const info = await lstat(realTarget);
-    if (canonicalBase !== realTarget && isContainedPath(canonicalBase, realTarget) && info.isDirectory()) {
+    if (
+      canonicalBase !== realTarget &&
+      isContainedPath(canonicalBase, realTarget) &&
+      !path.relative(canonicalBase, realTarget).split(path.sep).some(isProtectedSnapshotName) &&
+      info.isDirectory()
+    ) {
       return realTarget;
     }
   } catch {
@@ -459,7 +473,11 @@ async function resolveWorkSubpathSource(
       ancestor = path.dirname(ancestor);
     }
     const realAncestor = await realpath(ancestor);
-    if (!isContainedPath(canonicalRoot, realAncestor) || !(await lstat(realAncestor)).isDirectory())
+    if (
+      !isContainedPath(canonicalRoot, realAncestor) ||
+      path.relative(canonicalRoot, realAncestor).split(path.sep).some(isProtectedSnapshotName) ||
+      !(await lstat(realAncestor)).isDirectory()
+    )
       throw invalidDirectory();
     const target = path.join(realAncestor, ...missing);
     if (missing.length > 0) await mkdir(target, { recursive: true });
@@ -546,6 +564,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
   const launchConfig = createSandboxLaunchConfig(sandboxConfig);
   const lifetime = new AbortController();
   const workspaceHash = computeWorkspaceHash(root);
+  const workspaceRoot = realpathSync.native(root);
   const dataDir = workspaceDataDir(root);
   const sandboxesRoot = path.join(dataDir, 'sandboxes');
   const sessionsRoot = path.join(dataDir, 'sessions');
@@ -593,6 +612,11 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     readonly seedDir: string;
     readonly metaPath: string;
     meta: SandboxMetaRecord;
+  }
+
+  interface UnrecordedProjectWork {
+    readonly memberDir: string;
+    readonly record: SandboxWorkRecord;
   }
 
   interface MemberNetworkState {
@@ -709,6 +733,119 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     sandboxConfig.resources?.diskSoftLimitMb !== undefined
       ? sandboxConfig.resources.diskSoftLimitMb * 1024 * 1024
       : undefined;
+
+  async function readStoredSandbox(memberDir: string): Promise<Partial<SandboxMetaRecord> | undefined> {
+    if (!(await sandboxDirectoryExists(dataDir, memberDir))) return;
+    const metaPath = path.join(memberDir, 'meta.json');
+    const info = await lstat(metaPath).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (!info) return;
+    if (!info.isFile()) throw new Error(`Sandbox metadata is not a regular file: ${metaPath}`);
+    return JSON.parse(await readFile(metaPath, 'utf8')) as Partial<SandboxMetaRecord>;
+  }
+
+  async function storedWorkDir(memberDir: string, record: SandboxWorkRecord): Promise<string> {
+    const workDir = resolveSandboxWorkDir(workspaceRoot, dataDir, memberDir, record);
+    await sandboxDirectoryExists(record.workLocation === 'project' ? workspaceRoot : dataDir, workDir);
+    return workDir;
+  }
+
+  async function prepareProjectWorkDir(memberDir: string, workDir: string): Promise<void> {
+    await sandboxDirectoryExists(workspaceRoot, workDir);
+    const directory = path.dirname(workDir);
+    const created = await mkdir(directory, { recursive: true });
+    const ignorePath = path.join(directory, '.gitignore');
+    try {
+      await writeFile(ignorePath, '*\n', { flag: 'wx' }).catch(async (error: NodeJS.ErrnoException) => {
+        if (
+          error.code !== 'EEXIST' ||
+          !(await lstat(ignorePath)).isFile() ||
+          (await readFile(ignorePath, 'utf8')).trim() !== '*'
+        ) {
+          throw error;
+        }
+      });
+    } catch (error) {
+      if (created) {
+        await removeSandboxWorkDir(workspaceRoot, dataDir, memberDir, {
+          workDir,
+          workLocation: 'project',
+        }).catch(() => {});
+      }
+      throw error;
+    }
+  }
+
+  async function startWithSandboxWork<T>(
+    memberDir: string,
+    previous: Partial<SandboxMetaRecord> | undefined,
+    signal: AbortSignal,
+    prepare: (workDir: string) => Promise<void>,
+    start: (workDir: string) => Promise<T>,
+  ): Promise<{ workDir: string; workLocation?: 'project'; started: T }> {
+    const legacyWorkDir = path.join(memberDir, 'work');
+    const useLegacy = async (reason?: unknown) => {
+      signal.throwIfAborted();
+      if (reason !== undefined) {
+        logger.info(
+          {
+            code: 'SANDBOX_WORK_DIR_FALLBACK',
+            projectWorkDir: projectSandboxWorkDir(workspaceRoot, dataDir, memberDir),
+            workDir: legacyWorkDir,
+            reason: reason instanceof Error ? reason.message : String(reason),
+          },
+          'Using the original sandbox work directory because the project copy is unavailable',
+        );
+      }
+      await sandboxDirectoryExists(dataDir, legacyWorkDir);
+      await prepare(legacyWorkDir);
+      signal.throwIfAborted();
+      return { workDir: legacyWorkDir, started: await start(legacyWorkDir) };
+    };
+    if (previous) {
+      const workDir = await storedWorkDir(memberDir, previous);
+      if (previous.workLocation === 'project') await prepareProjectWorkDir(memberDir, workDir);
+      await prepare(workDir);
+      signal.throwIfAborted();
+      return {
+        workDir,
+        ...(previous.workLocation ? { workLocation: previous.workLocation } : {}),
+        started: await start(workDir),
+      };
+    }
+    if (await sandboxDirectoryExists(dataDir, legacyWorkDir)) return useLegacy();
+
+    const workDir = projectSandboxWorkDir(workspaceRoot, dataDir, memberDir);
+    const directory = path.dirname(workDir);
+    const record = { workDir, workLocation: 'project' as const };
+    try {
+      await prepareProjectWorkDir(memberDir, workDir);
+    } catch (error) {
+      return useLegacy(error);
+    }
+    try {
+      await prepare(workDir);
+      signal.throwIfAborted();
+      return { ...record, started: await start(workDir) };
+    } catch (error) {
+      await removeSandboxWorkDir(workspaceRoot, dataDir, memberDir, record).catch(() => {});
+      signal.throwIfAborted();
+      const failure = error as (NodeJS.ErrnoException & { dest?: string }) | undefined;
+      const unavailable =
+        ['EACCES', 'EPERM', 'EROFS', 'ENOENT', 'ENOSPC', 'ENOTDIR', 'ENOTSUP'].includes(
+          failure?.code ?? '',
+        ) && [failure?.path, failure?.dest].some((file) => file && isContainedPath(directory, file));
+      const mountRejected =
+        error instanceof RuntimeError &&
+        ['SANDBOX_START_FAILED', 'SANDBOX_TARGET_START_FAILED'].includes(error.code) &&
+        /\b(?:file[- ]?sharing|not (?:been )?shared|volumes?|bind(?:s|ing)?|mount(?:s|ed|ing)?|permission denied)\b/i.test(
+          error.message,
+        );
+      if (unavailable || mountRejected) return useLegacy(error);
+      throw error;
+    }
+  }
 
   async function startMemberContainer(params: {
     readonly runId: RunId;
@@ -900,8 +1037,12 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         memberNetworks.get(agentSessionId)?.connectedContainers.delete(liveEntry.session.containerId);
         strictEgress.get(agentSessionId)?.connectedContainers.delete(liveEntry.session.containerId);
       }
+      const workDir = await storedWorkDir(entry.memberDir, entry.meta);
+      if (!(await lstat(workDir)).isDirectory()) {
+        throw new RuntimeError('SANDBOX_UNAVAILABLE', 'The original sandbox work directory is missing');
+      }
       if (!liveEntry && record && softLimitBytes !== undefined && record.consecutiveFailures >= 3) {
-        const currentBytes = await computeDirectoryBytes(record.entry.session.hostWorkDir);
+        const currentBytes = await computeDirectoryBytes(workDir);
         if (currentBytes > softLimitBytes) {
           throw new RuntimeError(
             'SANDBOX_DISK_LIMIT_EXCEEDED',
@@ -923,7 +1064,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           runId: prevSession.runId,
           agentSessionId,
           memberId: prevSession.memberId,
-          workDir: prevSession.hostWorkDir,
+          workDir,
           containerWorkDir: prevSession.containerWorkDir,
           readonly: prevSession.readonly,
           effectiveNetwork: prevSession.network,
@@ -1183,11 +1324,12 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       for (const metaPath of metas) {
         if (disposed) return;
         try {
-          if (!(await lstat(metaPath)).isFile()) continue;
-          const parsed = JSON.parse(await readFile(metaPath, 'utf8')) as Partial<SandboxMetaRecord>;
+          const memberDir = path.dirname(metaPath);
+          const parsed = await readStoredSandbox(memberDir);
+          if (!parsed) continue;
           const expired = parsed.expiresAt !== undefined && Date.parse(parsed.expiresAt) <= now;
           if (parsed.status && parsed.status !== 'running' && expired) {
-            const memberDir = path.dirname(metaPath);
+            await removeSandboxWorkDir(workspaceRoot, dataDir, memberDir, parsed);
             await rm(memberDir, { recursive: true, force: true });
             for (let parent = path.dirname(memberDir); parent !== baseRoot; parent = path.dirname(parent)) {
               // Only remove empty directories. A sibling can belong to a different retention policy.
@@ -1265,6 +1407,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       const signal = params.signal ? AbortSignal.any([params.signal, lifetime.signal]) : lifetime.signal;
       const release = await reserveContainer(params.runId, params.agentSessionId, signal);
       let startedContainerId: string | undefined;
+      let unrecorded: UnrecordedProjectWork | undefined;
       try {
         signal.throwIfAborted();
         const effectiveSessionId = params.sessionId ?? findMainSessionForRun(params.runId)?.meta.sessionId;
@@ -1276,7 +1419,6 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           params.role === 'main'
             ? path.join(runSandboxesRoot, safeRun, 'main')
             : path.join(runSandboxesRoot, safeRun, 'workers', safeMember);
-        const workDir = path.join(memberDir, 'work');
         const metaPath = path.join(memberDir, 'meta.json');
 
         const inheritedSubpath =
@@ -1291,15 +1433,17 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
             `Worker "${params.memberId}" in an async container team requires a non-empty workSubpath`,
           );
         }
+        const mainDir = path.join(runSandboxesRoot, safeRun, 'main');
         const mainWorkDir =
-          params.role === 'worker'
+          params.role === 'worker' && inheritedSubpath !== undefined
             ? (findMainSessionForRun(params.runId)?.session.hostWorkDir ??
-              path.join(runSandboxesRoot, safeRun, 'main', 'work'))
+              (await storedWorkDir(mainDir, (await readStoredSandbox(mainDir)) ?? {})))
             : undefined;
         const resolvedSubpath =
           inheritedSubpath !== undefined
             ? await resolveWorkSubpathSource(root, inheritedSubpath, effectiveSessionId, mainWorkDir)
             : undefined;
+        let previous: Partial<SandboxMetaRecord> | undefined;
         if (params.preserveJobOutputs) {
           // An unacknowledged delivery may still need the original bind-mounted files.
           // Verify the prior allocation before using it in a replacement container.
@@ -1309,16 +1453,11 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
               'The original sandbox work directory could not be verified',
             );
           try {
+            previous = await readStoredSandbox(memberDir);
             if (
               (sandboxConfig.network ?? 'none') !== 'none' ||
               isTargetServicesEnabled() ||
-              path.relative(metaPath, await assertSandboxPathContained(dataDir, metaPath)) ||
-              path.relative(workDir, await assertSandboxPathContained(dataDir, workDir)) ||
-              !(await lstat(workDir)).isDirectory()
-            )
-              throw invalid();
-            const previous = JSON.parse(await readFile(metaPath, 'utf8')) as Partial<SandboxMetaRecord>;
-            if (
+              !previous ||
               previous.version !== 1 ||
               previous.workspaceHash !== workspaceHash ||
               previous.modeRef !== mode.ref ||
@@ -1326,53 +1465,65 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
               previous.sessionId !== effectiveSessionId ||
               previous.agentSessionId !== params.agentSessionId ||
               previous.role !== 'main' ||
-              previous.workDir !== workDir ||
               previous.network !== 'none' ||
               previous.readonly !== false
             )
               throw invalid();
+            const originalWorkDir = await storedWorkDir(memberDir, previous);
+            if (previous.workDir !== originalWorkDir || !(await lstat(originalWorkDir)).isDirectory())
+              throw invalid();
           } catch {
             throw invalid();
           }
-        } else if (resolvedSubpath) {
-          await snapshotWorkspaceToWorkDir(
-            resolvedSubpath.sourceDir,
-            workDir,
-            snapshotExclusions,
-            softLimitBytes,
-          );
-        } else if (asyncCoordinator && params.role === 'main' && effectiveSessionId) {
-          const assetsDir = resolveSessionPaths(root, effectiveSessionId).assetsDir;
-          if (existsSync(assetsDir) && (await lstat(assetsDir).catch(() => undefined))?.isDirectory()) {
-            await snapshotWorkspaceToWorkDir(assetsDir, workDir, snapshotExclusions, softLimitBytes);
-          } else {
-            await rm(workDir, { recursive: true, force: true });
-            await mkdir(workDir, { recursive: true });
-          }
         } else {
-          await snapshotWorkspaceToWorkDir(root, workDir, snapshotExclusions, softLimitBytes);
+          previous = await readStoredSandbox(memberDir);
         }
 
         const readonly = params.sandboxProfile === 'readonly';
         const effectiveNetwork: SandboxNetworkMode = readonly ? 'none' : (sandboxConfig.network ?? 'none');
         const containerWorkDir = '/workspace';
         const readonlyMounts = resolveReadonlyMounts(root, launch.readonlyMounts);
-        signal.throwIfAborted();
-        const { containerId, containerName, kvmActive } = await startMemberContainer({
-          runId: params.runId,
-          agentSessionId: params.agentSessionId,
-          memberId: params.memberId,
-          workDir,
-          containerWorkDir,
-          readonly,
-          effectiveNetwork,
-          readonlyMounts,
-          launch,
+        const { workDir, workLocation, started } = await startWithSandboxWork(
+          memberDir,
+          previous,
           signal,
-          logKvmUnavailable: true,
-          role: params.role,
-        });
+          async (workDir) => {
+            if (params.preserveJobOutputs) return;
+            const source =
+              resolvedSubpath?.sourceDir ??
+              (asyncCoordinator && params.role === 'main' && effectiveSessionId
+                ? resolveSessionPaths(root, effectiveSessionId).assetsDir
+                : root);
+            if (
+              source !== root &&
+              !resolvedSubpath &&
+              !(await lstat(source).catch(() => undefined))?.isDirectory()
+            ) {
+              await rm(workDir, { recursive: true, force: true });
+              await mkdir(workDir, { recursive: true });
+              return;
+            }
+            await snapshotWorkspaceToWorkDir(source, workDir, snapshotExclusions, softLimitBytes);
+          },
+          (workDir) =>
+            startMemberContainer({
+              runId: params.runId,
+              agentSessionId: params.agentSessionId,
+              memberId: params.memberId,
+              workDir,
+              containerWorkDir,
+              readonly,
+              effectiveNetwork,
+              readonlyMounts,
+              launch,
+              signal,
+              logKvmUnavailable: true,
+              role: params.role,
+            }),
+        );
+        const { containerId, containerName, kvmActive } = started;
         startedContainerId = containerId;
+        if (workLocation && !previous) unrecorded = { memberDir, record: { workDir, workLocation } };
         signal.throwIfAborted();
 
         const nowIso = new Date().toISOString();
@@ -1392,6 +1543,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           containerId,
           containerName,
           workDir,
+          ...(workLocation ? { workLocation } : {}),
           readonly,
           ...(resolvedSubpath ? { workSubpath: resolvedSubpath.subpath } : {}),
           network: effectiveNetwork,
@@ -1404,6 +1556,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           status: 'running',
         };
         await writeMetaAtomic(metaPath, meta);
+        unrecorded = undefined;
         signal.throwIfAborted();
 
         const session: ContainerSandboxSession = {
@@ -1476,7 +1629,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           });
         }
       } catch (error) {
-        if (startedContainerId) await runner.removeContainer(startedContainerId).catch(() => {});
+        await discardFailedAllocation(startedContainerId, unrecorded);
         await removeStrictEgress(params.agentSessionId);
         throw error;
       } finally {
@@ -1653,6 +1806,31 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     return mounts;
   }
 
+  async function discardFailedAllocation(
+    containerId?: string,
+    work?: UnrecordedProjectWork,
+  ): Promise<boolean> {
+    if (containerId) {
+      try {
+        await runner.removeContainer(containerId);
+      } catch {
+        return false;
+      }
+    }
+    if (work) {
+      await removeSandboxWorkDir(workspaceRoot, dataDir, work.memberDir, work.record).catch(() => {});
+    }
+    return true;
+  }
+
+  async function removeSeedMounts(seedDir: string): Promise<void> {
+    try {
+      if (await sandboxDirectoryExists(dataDir, seedDir)) await rm(seedDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup of target seed files.
+    }
+  }
+
   async function finalizeTargetEntry(entry: ActiveTargetEntry): Promise<void> {
     await runner.removeContainer(entry.containerId);
     confirmWorkspaceContainerStopped(entry.containerId);
@@ -1660,7 +1838,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     if (targets?.get(entry.name) === entry) targets.delete(entry.name);
     if (targets?.size === 0) memberTargets.delete(entry.ownerAgentSessionId);
     dispatchSlots();
-    await rm(entry.seedDir, { recursive: true, force: true }).catch(() => {});
+    await removeSeedMounts(entry.seedDir);
     const updatedAt = new Date().toISOString();
     const updated: SandboxMetaRecord = {
       ...entry.meta,
@@ -1730,7 +1908,9 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     if (!entry) {
       await removeStrictEgress(agentSessionId);
       if (quotaEntry && sandboxConfig.retention?.mode === 'on_success' && terminalStatus === 'completed') {
-        await rm(quotaEntry.session.hostWorkDir, { recursive: true, force: true }).catch(() => {});
+        await removeSandboxWorkDir(workspaceRoot, dataDir, quotaEntry.memberDir, quotaEntry.meta).catch(
+          () => {},
+        );
       }
       return;
     }
@@ -1754,7 +1934,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     entry.meta = updated;
     await writeMetaAtomic(entry.metaPath, updated).catch(() => {});
     if (sandboxConfig.retention?.mode === 'on_success' && terminalStatus === 'completed') {
-      await rm(entry.session.hostWorkDir, { recursive: true, force: true }).catch(() => {});
+      await removeSandboxWorkDir(workspaceRoot, dataDir, entry.memberDir, entry.meta).catch(() => {});
     }
   }
 
@@ -2193,7 +2373,6 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       const safeOwner = sanitizeSandboxSegment(ownerEntry.session.memberId);
       const runSandboxesRoot = resolveSandboxesBase(ownerEntry.meta.sessionId);
       const targetDir = path.join(runSandboxesRoot, safeRun, 'targets', safeOwner, targetName);
-      const workDir = path.join(targetDir, 'work');
       const seedDir = path.join(targetDir, 'seeds');
       const metaPath = path.join(targetDir, 'meta.json');
 
@@ -2202,22 +2381,15 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       pendingTargets.set(ownerSessionId, pendingForMember);
       let release: (() => void) | undefined;
       let startedContainerId: string | undefined;
+      let unrecorded: UnrecordedProjectWork | undefined;
       try {
         release = await reserveContainer(input.runId, ownerSessionId, signal);
         signal.throwIfAborted();
         if (sessionsByAgentSession.get(ownerSessionId) !== ownerEntry || pendingRunTeardowns.has(input.runId))
           throw new RuntimeError('SANDBOX_UNAVAILABLE', 'The target owner sandbox is being closed');
-        await snapshotWorkspaceToWorkDir(
-          ownerEntry.session.hostWorkDir,
-          workDir,
-          snapshotExclusions,
-          softLimitBytes,
-        );
-        if (process.platform !== 'win32' && validatedCaps.length > 0) {
-          await chmod(workDir, 0o777).catch(() => {});
-        }
+        const previous = await readStoredSandbox(targetDir);
+        await sandboxDirectoryExists(dataDir, seedDir);
         const seedMounts = await writeSeedMounts(seedDir, input.seedFiles);
-        const networkState = await ensureMemberInternalNetwork(ownerEntry);
         const posixUser =
           validatedCaps.length === 0 &&
           process.platform !== 'win32' &&
@@ -2227,30 +2399,53 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
             ? `${process.getuid()}:${process.getgid()}`
             : undefined;
         const containerName = `saturn-target-${workspaceHash.slice(0, 8)}-${safeRun.slice(0, 8)}-${safeOwner.slice(0, 10)}-${targetName.slice(0, 14)}-${randomUUID().slice(0, 6)}`;
-        const started = await runner.startTargetContainer({
-          backend: containerBackend,
-          name: containerName,
-          image: resolvedImage,
-          workDirHost: workDir,
-          workDirContainer: '/workspace',
-          networkName: networkState.networkName,
-          networkAlias: targetName,
-          command: input.command,
-          capAdd: validatedCaps,
-          allowedCapabilities: allowedCaps,
-          seedMounts,
-          ...(sandboxConfig.tmpfsSizeMb !== undefined ? { tmpfsSizeMb: sandboxConfig.tmpfsSizeMb } : {}),
-          ...(sandboxConfig.resources ? { resources: sharedResourceLimits } : {}),
-          ...(posixUser ? { user: posixUser } : {}),
-          workspaceHash,
-          runId: input.runId,
-          targetName,
-          extraLabels: {
-            'saturn.agent_session': ownerSessionId,
-            'saturn.owner_member': ownerEntry.session.memberId,
+        const { workDir, workLocation, started } = await startWithSandboxWork(
+          targetDir,
+          previous,
+          signal,
+          async (workDir) => {
+            await snapshotWorkspaceToWorkDir(
+              ownerEntry.session.hostWorkDir,
+              workDir,
+              snapshotExclusions,
+              softLimitBytes,
+            );
+            if (process.platform !== 'win32' && validatedCaps.length > 0) {
+              await chmod(workDir, 0o777).catch(() => {});
+            }
           },
-        });
+          async (workDir) => {
+            const { networkName } = await ensureMemberInternalNetwork(ownerEntry);
+            signal.throwIfAborted();
+            const result = await runner.startTargetContainer!({
+              backend: containerBackend,
+              name: containerName,
+              image: resolvedImage,
+              workDirHost: workDir,
+              workDirContainer: '/workspace',
+              networkName,
+              networkAlias: targetName,
+              command: input.command,
+              capAdd: validatedCaps,
+              allowedCapabilities: allowedCaps,
+              seedMounts,
+              ...(sandboxConfig.tmpfsSizeMb !== undefined ? { tmpfsSizeMb: sandboxConfig.tmpfsSizeMb } : {}),
+              ...(sandboxConfig.resources ? { resources: sharedResourceLimits } : {}),
+              ...(posixUser ? { user: posixUser } : {}),
+              workspaceHash,
+              runId: input.runId,
+              targetName,
+              extraLabels: {
+                'saturn.agent_session': ownerSessionId,
+                'saturn.owner_member': ownerEntry.session.memberId,
+              },
+            });
+            return { ...result, networkName };
+          },
+        );
         startedContainerId = started.containerId;
+        if (workLocation && !previous)
+          unrecorded = { memberDir: targetDir, record: { workDir, workLocation } };
 
         const deadline = Date.now() + readyTimeoutMs;
         let running = false;
@@ -2311,9 +2506,10 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           containerId: startedContainerId,
           containerName,
           workDir,
+          ...(workLocation ? { workLocation } : {}),
           readonly: false,
           network: 'internal',
-          networkName: networkState.networkName,
+          networkName: started.networkName,
           port: input.port,
           createdAt: nowIso,
           updatedAt: nowIso,
@@ -2321,6 +2517,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           status: 'running',
         };
         await writeMetaAtomic(metaPath, meta);
+        unrecorded = undefined;
 
         targetsForMember = memberTargets.get(ownerSessionId);
         if (!targetsForMember) {
@@ -2333,7 +2530,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           ownerAgentSessionId: ownerSessionId,
           containerId: startedContainerId,
           containerName,
-          networkName: networkState.networkName,
+          networkName: started.networkName,
           port: input.port,
           targetDir,
           workDir,
@@ -2346,15 +2543,12 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           name: targetName,
           host: targetName,
           port: input.port,
-          network: networkState.networkName,
+          network: started.networkName,
           status: 'running',
           initialLogs: initialLogResult.logs,
         };
       } catch (error) {
-        if (startedContainerId) {
-          await runner.removeContainer(startedContainerId).catch(() => {});
-        }
-        await rm(seedDir, { recursive: true, force: true }).catch(() => {});
+        if (await discardFailedAllocation(startedContainerId, unrecorded)) await removeSeedMounts(seedDir);
         throw error;
       } finally {
         release?.();

@@ -1550,10 +1550,12 @@ export function createDockerContainerRunner(dockerBinary = 'docker'): ContainerR
       const res = await runSimpleCli(dockerBinary, args, 30_000);
       if (res.error || res.exitCode !== 0) {
         const msg = res.stderr.trim() || res.error?.message || `docker run exited ${res.exitCode}`;
+        if (!/already in use/i.test(msg)) await runSimpleCli(dockerBinary, ['rm', '-f', spec.name]);
         throw new RuntimeError('SANDBOX_TARGET_START_FAILED', `Failed to start target container: ${msg}`);
       }
       const containerId = res.stdout.trim().split(/\r?\n/)[0]?.trim();
       if (!containerId) {
+        await runSimpleCli(dockerBinary, ['rm', '-f', spec.name]);
         throw new RuntimeError('SANDBOX_TARGET_START_FAILED', 'docker run returned no target container ID');
       }
       return { containerId };

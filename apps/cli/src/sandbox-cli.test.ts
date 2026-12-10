@@ -1,5 +1,5 @@
-import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
-import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { projectSandboxWorkDir, workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
+import { access, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { hostStatusFixture } from '../test-fixtures/host-status.js';
@@ -144,6 +144,56 @@ describe('saturn sandbox CLI & TUI status display', () => {
     expect(cleanedSess1.removedSandboxes).toBe(1);
     await expect(access(sess1Dir)).rejects.toThrow();
     await expect(access(sess2Dir)).resolves.toBeUndefined();
+  });
+
+  it('lists and cleans a recorded project copy while leaving adjacent project data alone', async () => {
+    const root = await makeTempWorkspace();
+    const dataDir = workspaceDataDir(root);
+    const memberDir = path.join(dataDir, 'sessions', 'session', 'sandboxes', 'run', 'main');
+    const workDir = projectSandboxWorkDir(root, dataDir, memberDir);
+    const adjacent = path.join(root, '.saturn', 'keep.txt');
+    await mkdir(memberDir, { recursive: true });
+    await mkdir(workDir, { recursive: true });
+    await writeFile(adjacent, 'project data');
+    const meta = JSON.stringify({ workLocation: 'project', workDir, status: 'completed' });
+    await writeFile(path.join(memberDir, 'meta.json'), meta);
+    await writeFile(path.join(workDir, 'output.bin'), Buffer.alloc(1024));
+
+    await expect(listSandboxes(root, { sessionId: 'session' })).resolves.toMatchObject({
+      sandboxes: [{ workDir, sizeBytes: Buffer.byteLength(meta) + 1024 }],
+    });
+    await expect(cleanSandboxes(root, { sessionId: 'session' })).resolves.toMatchObject({
+      removedSandboxes: 1,
+    });
+    await expect(access(path.dirname(workDir))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(access(memberDir)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(access(adjacent)).resolves.toBeUndefined();
+  });
+
+  it('keeps the sandbox record for retry when project work cleanup cannot verify its directory', async () => {
+    const root = await makeTempWorkspace();
+    const other = await makeTempWorkspace();
+    const dataDir = workspaceDataDir(root);
+    const memberDir = path.join(dataDir, 'sandboxes', 'run', 'main');
+    const workDir = projectSandboxWorkDir(root, dataDir, memberDir);
+    const otherFile = path.join(other, 'work', 'retained.txt');
+    await mkdir(path.dirname(otherFile));
+    await writeFile(otherFile, 'adjacent data');
+    await mkdir(path.dirname(path.dirname(workDir)), { recursive: true });
+    await symlink(other, path.dirname(workDir), 'junction');
+    await mkdir(memberDir, { recursive: true });
+    await writeFile(
+      path.join(memberDir, 'meta.json'),
+      JSON.stringify({ workLocation: 'project', workDir, status: 'completed' }),
+    );
+
+    await expect(cleanSandboxes(root)).resolves.toMatchObject({ removedSandboxes: 0 });
+    await expect(access(memberDir)).resolves.toBeUndefined();
+    await expect(access(otherFile)).resolves.toBeUndefined();
+    await rm(path.dirname(workDir));
+    await mkdir(workDir, { recursive: true });
+    await expect(cleanSandboxes(root)).resolves.toMatchObject({ removedSandboxes: 1 });
+    await expect(access(otherFile)).resolves.toBeUndefined();
   });
 
   it('renders active sandbox and unsafe fallback status in TUI dock, sidebar, and banner', () => {
