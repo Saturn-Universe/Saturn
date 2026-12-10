@@ -12,6 +12,7 @@ import type {
   AgentSessionId,
   CommandId,
   CommitReceipt,
+  EventId,
   EventIntent,
   EventPosition,
   MessageId,
@@ -33,6 +34,8 @@ import {
 } from '../packages/runtime/src/compaction.js';
 import { BackgroundCompaction } from '../packages/runtime/src/background-compaction.js';
 import { commandFailure } from '../apps/runtime-host/src/ipc.js';
+import { createHistoryBuilder } from '@saturn-universe/context';
+import { responsesCodecs } from '@saturn-universe/model';
 import { binding, capabilities, config, hash } from './fixtures/event-fixtures.js';
 import { runtimeHarness } from './fixtures/runtime-fixtures.js';
 import { RuntimeError } from '@saturn-universe/core';
@@ -152,22 +155,46 @@ const reviewItems = [
   reviewItem(5, 'startup-review', 'Review #149 startup now. ' + 'Third source packet\n'.repeat(100)),
 ];
 
-it('keeps each older completed review and its verified facts in the committed handoff', async () => {
-  const currentUser = reviewItem(6, 'recent-turn', 'Combine all five reviews, including #151.');
-  const activeTail = reviewItem(7, 'recent-turn', 'Current step', 'assistant');
-  const d = generator([
-    {
-      finishReason: 'stop',
-      text: '## Source 1\n#152 checked ownership.\n\n## Source 2\n#153 checked the budget.\n\n## Source 3\n#149 startup review is pending.',
-    },
-  ]);
+it.each([
+  {
+    name: 'numbered handoff with Markdown titles',
+    summary:
+      '### Source 1: Ownership\n#152 checked ownership.\n\n## **Source 2** — Budget\n#153 checked the budget.\n\n## Source 3\n#149 startup review is pending.',
+    count: 5,
+  },
+  {
+    name: 'reply to the last embedded prompt',
+    summary: '## #149 startup review\nHere are the startup findings.',
+    count: 4,
+  },
+  {
+    name: 'partial recap that omits the second completed review',
+    summary: '## Source 1\nOwnership and follow-up.\n\n## Source 3\nStartup result.',
+    count: 4,
+  },
+  {
+    name: 'reply to a historical prompt with a split startup turn',
+    summary: '## #149 startup review\nHere are the startup findings.',
+    count: 4,
+    splitStartup: true,
+  },
+])('keeps completed review facts after a $name', async ({ summary, count, splitStartup }) => {
+  const startup = splitStartup
+    ? [reviewItem(6, 'startup-review', 'First #149 assistant step.', 'assistant')]
+    : [];
+  const activeTail = splitStartup
+    ? reviewItem(7, 'startup-review', 'Last #149 assistant step.', 'assistant')
+    : reviewItem(7, 'offline-review', 'Earlier #150 findings.', 'assistant');
+  const currentUser = reviewItem(8, 'recent-turn', 'Combine all five reviews, including #151.');
+  const reply = { finishReason: 'stop' as const, text: summary };
+  const d = generator([reply, reply]);
   const current: SessionSurface = {
     agentSessionId: route.agentSessionId,
     projectionVersion: 1,
     lastStreamSeq: 8,
     throughPosition: '8' as EventPosition,
     generation: 1,
-    items: [...reviewItems, currentUser, activeTail],
+    items: [...reviewItems, ...startup, activeTail, currentUser],
     groups: [],
     pendingRequestIds: [],
     continuations: [],
@@ -179,7 +206,10 @@ it('keeps each older completed review and its verified facts in the committed ha
     ...d,
     surface: { read: async () => current },
     state: {
-      turn: async () => ({ status: 'completed' }),
+      turn: async (id: TurnId) => ({
+        status:
+          id === turnId || (!splitStartup && id === reviewItems[4]!.message.turnId) ? 'running' : 'completed',
+      }),
       ownedAgentSessions: async () => [],
     } as never,
     journal: {
@@ -194,16 +224,13 @@ it('keeps each older completed review and its verified facts in the committed ha
       contextWindow: 100_000,
       options: { minRecentSteps: 1, tailWindowRatio: 0.001 },
     }),
-  ).resolves.toMatchObject({ compacted: true, replacedCount: 5 });
+  ).resolves.toMatchObject({ compacted: true, replacedCount: count });
+  expect(d.generate).toHaveBeenCalledOnce();
   const event = append.mock.calls[0]?.[1][0];
-  expect(event).toMatchObject({
-    type: 'surface.compacted',
-    payload: {
-      compaction: { replacedMessageIds: ['message-1', 'message-2', 'message-3', 'message-4', 'message-5'] },
-    },
-  });
   if (event?.type !== 'surface.compacted') throw new Error('Missing compaction event');
-  const handoff = event.payload.compaction.replacement.content[0];
+  const { replacedMessageIds, replacement, summaryModelRef } = event.payload.compaction;
+  expect(replacedMessageIds).toEqual(reviewItems.slice(0, count).map(({ message }) => message.id));
+  const handoff = replacement.content[0];
   expect(handoff).toMatchObject({
     type: 'text',
     text: expect.stringContaining('Verified #152 replays run-owned Worker events. Check cross-run scope.'),
@@ -212,21 +239,64 @@ it('keeps each older completed review and its verified facts in the committed ha
     type: 'text',
     text: expect.stringContaining('Verified #153 has 131072 output reserve and 868864 effective input.'),
   });
-  expect(handoff).toMatchObject({
-    type: 'text',
-    text: expect.stringContaining('#149 startup review is pending.'),
+  if (count === 5) {
+    expect(summaryModelRef).toBe(`${config.model.providerId}/${config.model.modelId}`);
+    expect(handoff).toMatchObject({ text: expect.stringContaining('#149 startup review is pending.') });
+  } else {
+    expect(event.payload.compaction).not.toHaveProperty('summaryModelRef');
+    expect(handoff).toMatchObject({ text: expect.stringContaining('Review #152 compaction ownership.') });
+    expect(handoff).toMatchObject({ text: expect.stringContaining('Review #153 budget.') });
+    expect(handoff).not.toMatchObject({ text: expect.stringContaining('startup findings') });
+    expect(handoff).not.toMatchObject({ text: expect.stringContaining('Startup result') });
+  }
+
+  const compactionEventId = 'compaction-source' as EventId;
+  const builder = createHistoryBuilder({
+    hash,
+    codecs: responsesCodecs,
+    counter: { estimate: async () => ({ inputTokens: 100, accuracy: 'conservative_estimate' }) },
   });
+  const next = await builder.build({
+    surface: {
+      ...current,
+      lastCompactionSeq: current.lastStreamSeq + 1,
+      items: [
+        { ...current.items[0]!, message: replacement, sourceEventId: compactionEventId },
+        ...current.items.map((source, index) =>
+          index < count ? { ...source, active: false, supersededBy: compactionEventId } : source,
+        ),
+      ],
+    },
+    model: config.model,
+    binding: { ...binding, codecId: 'saturn-responses' },
+    capabilities,
+    responsesPolicy: config.responses,
+    systemPrompt: 'Continue the review.',
+    tools: [],
+    background: [],
+    budget: { contextWindow: 100_000, maxInputTokens: 94_000, outputReserve: 4096, safetyMargin: 64 },
+    selection: { requiredTurnId: turnId, relevantTurnIds: [], keepRecentTurns: 'budget' },
+  });
+  if (next.status !== 'ready') throw new Error('Continuation is not ready');
+  const wire = JSON.stringify(next.responses.fullInput);
+  expect(wire).toContain('131072 output reserve and 868864 effective input.');
+  expect(wire).toContain('Verified #152 replays run-owned Worker events.');
+  expect(wire).toContain('including #151');
+  if (count === 4) expect(wire).toContain('Review #149 startup now.');
+  if (splitStartup) expect(wire).toContain('First #149 assistant step.');
 });
 
 it('refuses a reply to the last embedded prompt even though it stops and fits', async () => {
   const d = generator([
     { finishReason: 'stop', text: '#149 startup review\nHere are the startup findings.' },
-    { finishReason: 'stop', text: '#152 ownership review\nHere are the ownership findings.' },
+    { finishReason: 'stop', text: '#149 startup review\nHere are the startup findings.' },
   ]);
-  await expect(generateCompactionSummary(d, summaryInput(reviewItems))).resolves.toEqual({
-    ok: false,
-    reason: 'summary_coverage_incomplete',
-  });
+  await expect(
+    generateCompactionSummary(d, {
+      ...summaryInput(reviewItems),
+      isTurnComplete: async () => false,
+    }),
+  ).resolves.toEqual({ ok: false, reason: 'summary_coverage_incomplete' });
   const [first, retry] = d.generate.mock.calls.map(([request]) => {
     const message = request.messages[1];
     if (message?.role !== 'user') throw new Error('Missing summary transcript');

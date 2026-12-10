@@ -304,7 +304,11 @@ function isPriorHandoff(item: SurfaceItem): boolean {
 }
 
 function parseSummarySections(summary: string, count: number): readonly string[] {
-  const headings = [...summary.matchAll(/^## Source ([1-9]\d*)[ \t]*\r?$/gm)];
+  const headings = [
+    ...summary.matchAll(
+      /^#{1,6}[ \t]+(?:\*\*)?source[ \t]+([1-9]\d*)(?:\*\*)?(?:[ \t]*[:：–—-][^\r\n]*)?[ \t]*(?:#+[ \t]*)?\r?$/gim,
+    ),
+  ];
   const accepted: string[] = [];
   if (headings[0]?.index !== 0) return accepted;
   for (const [index, heading] of headings.entries()) {
@@ -323,7 +327,15 @@ function quoteHistory(text: string): string {
     .join('\n');
 }
 
-function renderSummarySections(sources: readonly SummarySource[], sections: readonly string[]): string {
+function historyExcerpt(text: string, head: number, tail: number): string {
+  return text.length > head + tail ? text.slice(0, head) + '\n[…]\n' + text.slice(-tail) : text;
+}
+
+function renderSummarySections(
+  sources: readonly SummarySource[],
+  sections: readonly string[],
+  abridgeReplies = false,
+): string {
   return sections
     .map((section, index) => {
       const { items } = sources[index]!;
@@ -333,15 +345,14 @@ function renderSummarySections(sources: readonly SummarySource[], sections: read
         last.message.role === 'assistant' && last.message.toolCalls.length === 0 ? textContent(last) : '';
       const earlierHandoff = isPriorHandoff(first) ? textContent(first) : '';
       // Keep the actual answer even when the generated notes miss its findings or follow-ups.
-      const retained = earlierHandoff || earlierReply;
-      return [
-        `## Source ${index + 1}`,
-        section,
-        retained
-          ? (earlierHandoff ? 'Earlier handoff (verbatim):\n' : 'Earlier assistant reply (verbatim):\n') +
-            quoteHistory(retained)
-          : '',
-      ]
+      const replyExcerpt = abridgeReplies ? historyExcerpt(earlierReply, 2048, 1024) : earlierReply;
+      const retained = earlierHandoff || replyExcerpt;
+      const label = earlierHandoff
+        ? 'Earlier handoff (verbatim)'
+        : replyExcerpt === earlierReply
+          ? 'Earlier assistant reply (verbatim)'
+          : 'Earlier assistant reply (excerpt)';
+      return [`## Source ${index + 1}`, section, retained ? `${label}:\n${quoteHistory(retained)}` : '']
         .filter(Boolean)
         .join('\n\n');
     })
@@ -353,6 +364,74 @@ function estimateSummaryPayloadTokens(text: string): number {
     responses: { fullInput: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }] },
     tools: [],
   });
+}
+
+function completedTurnCheck(
+  state: RuntimeStateReader,
+  active: readonly SurfaceItem[],
+  prefixLength: number,
+): (turnId: TurnId) => Promise<boolean> {
+  const tailTurns = new Set(active.slice(prefixLength).map(({ message }) => message.turnId));
+  return async (turnId) => !tailTurns.has(turnId) && (await state.turn(turnId)).status === 'completed';
+}
+
+async function retainCompletedPrefix(
+  units: readonly SurfaceUnit[],
+  isComplete: (turnId: TurnId) => Promise<boolean>,
+  signal: AbortSignal,
+  prunedToolCallIds: ReadonlySet<ToolCallId>,
+  inputBudget: number,
+): Promise<{ summary: string; plan: PreflightSummaryPlan } | undefined> {
+  const blocks: string[] = [];
+  const included: SurfaceUnit[] = [];
+  for (const source of summarySources(units)) {
+    const first = source.items[0]!;
+    const last = source.items.at(-1)!;
+    if (!included.length && source.items.length === 1 && isPriorHandoff(first)) {
+      blocks.push('Earlier handoff (verbatim):\n' + quoteHistory(textContent(first)));
+      included.push(...source.units);
+      continue;
+    }
+    if (first.message.role !== 'user' || last.message.role !== 'assistant' || last.message.toolCalls.length)
+      break;
+    const userMessages = source.items.filter(({ message }) => message.role === 'user');
+    if (
+      userMessages.some(
+        ({ message }) => message.role === 'user' && message.content.some(({ type }) => type !== 'text'),
+      )
+    )
+      break;
+    const request = userMessages.map(textContent).filter(Boolean).join('\n\n');
+    const reply = textContent(last);
+    if (!request || !reply || !(await waitForOperation(signal, () => isComplete(last.message.turnId)))) break;
+
+    const excerpt = historyExcerpt(request, 1024, 512);
+    blocks.push(
+      [
+        'Earlier user request (excerpt):\n' + quoteHistory(excerpt),
+        'Earlier assistant reply (verbatim):\n' + quoteHistory(reply),
+      ].join('\n\n'),
+    );
+    included.push(...source.units);
+  }
+  if (included.length < 2 || !included.some((unit) => unit.kind === 'step')) return undefined;
+  const items = included.flatMap((unit) => unit.items);
+  const transcript = serializeItemsForSummary(items, undefined, prunedToolCallIds);
+  const summary = blocks.join('\n\n');
+  const originalTokens = estimateSummaryPayloadTokens(transcript);
+  const replacementTokens = estimateSummaryPayloadTokens(`${COMPACTION_SUMMARY_MARKER}\n${summary}`);
+  if (replacementTokens >= originalTokens || replacementTokens > inputBudget) return undefined;
+  return {
+    summary,
+    plan: {
+      units: included,
+      items,
+      transcript,
+      estimatedTokens: originalTokens,
+      rawPrefixChars: included.reduce((sum, unit) => sum + unit.estimatedChars, 0),
+      halvings: 0,
+    },
+  };
 }
 
 export function preparePreflightSummaryPlan(
@@ -423,6 +502,7 @@ export async function generateCompactionSummary(
     readonly units: readonly SurfaceUnit[];
     readonly prunedToolCallIds?: readonly ToolCallId[] | undefined;
     readonly signal: AbortSignal;
+    readonly isTurnComplete?: (turnId: TurnId) => Promise<boolean>;
     readonly options?: Pick<
       AutoCompactionOptions,
       'preflightWindowRatio' | 'maxHalvings' | 'summaryTimeoutMs'
@@ -433,7 +513,7 @@ export async function generateCompactionSummary(
       readonly ok: true;
       readonly summary: string;
       readonly plan: PreflightSummaryPlan;
-      readonly modelRef: string;
+      readonly modelRef?: string;
     }
   | { readonly ok: false; readonly reason: CompactionFailureReason }
 > {
@@ -635,6 +715,7 @@ export async function generateCompactionSummary(
         'Compaction summary attempt finished',
       );
       if (!reason) {
+        let renderAbridged: (() => string) | undefined;
         if (requireSections) {
           const sources = summarySources(plan.units);
           const sections = parseSummarySections(summary, sources.length);
@@ -651,6 +732,24 @@ export async function generateCompactionSummary(
             );
           }
           const covered = sources.slice(0, sections.length).flatMap(({ units }) => units);
+          if (sections.length < sources.length && input.isTurnComplete) {
+            const fallback = await retainCompletedPrefix(
+              input.units,
+              input.isTurnComplete,
+              signal,
+              prunedToolCallIds,
+              contextWindow - firstOutput,
+            );
+            if (fallback && fallback.plan.units.length >= covered.length) {
+              signal.throwIfAborted();
+              if (performance.now() >= deadline) return { ok: false, reason: 'summary_timeout' };
+              deps.logger?.info(
+                { runId: input.runId, turnId: input.turnId, replacedCount: fallback.plan.items.length },
+                'Compaction retained completed turns from local history',
+              );
+              return { ok: true, ...fallback };
+            }
+          }
           if (!covered.length || (covered.length === 1 && isPriorHandoff(covered[0]!.items[0]!))) {
             if (adapted || sources.length < 2 || plan.halvings >= maxHalvings)
               return { ok: false, reason: 'summary_coverage_incomplete' };
@@ -671,11 +770,16 @@ export async function generateCompactionSummary(
             plan = { ...partial, halvings: plan.halvings + partial.halvings };
           }
           summary = renderSummarySections(sources, sections);
+          renderAbridged = () => renderSummarySections(sources, sections, true);
         }
         const originalTokens = estimateSummaryPayloadTokens(
           serializeItemsForSummary(plan.items, undefined, prunedToolCallIds),
         );
-        const replacementTokens = estimateSummaryPayloadTokens(`${COMPACTION_SUMMARY_MARKER}\n${summary}`);
+        let replacementTokens = estimateSummaryPayloadTokens(`${COMPACTION_SUMMARY_MARKER}\n${summary}`);
+        if (replacementTokens >= originalTokens && renderAbridged) {
+          summary = renderAbridged();
+          replacementTokens = estimateSummaryPayloadTokens(`${COMPACTION_SUMMARY_MARKER}\n${summary}`);
+        }
         deps.logger?.info(
           {
             runId: input.runId,
@@ -749,7 +853,7 @@ export interface AutoCompactionCandidate {
   readonly sourceIdentity: string;
   readonly replacedCount: number;
   readonly summary: string;
-  readonly summaryModelRef: string;
+  readonly summaryModelRef?: string;
   readonly halvings: number;
 }
 
@@ -770,7 +874,7 @@ function prefixIdentity(hash: Hash, surface: SessionSurface, prefix: readonly Su
 }
 
 export async function prepareAutoCompaction(
-  deps: Omit<AutoCompactionDependencies, 'state' | 'journal'>,
+  deps: Omit<AutoCompactionDependencies, 'journal'>,
   input: AutoCompactionInput,
 ): Promise<
   | { readonly prepared: true; readonly candidate: AutoCompactionCandidate }
@@ -796,6 +900,11 @@ export async function prepareAutoCompaction(
     units: selected.units,
     prunedToolCallIds: [...(surface.prunedToolCallIds ?? []), ...(surface.prunedEmergencyToolCallIds ?? [])],
     signal: input.signal,
+    isTurnComplete: completedTurnCheck(
+      deps.state,
+      surface.items.filter((item) => item.active),
+      selected.items.length,
+    ),
     options: opts,
   });
   if (!generated.ok) return { prepared: false, reason: generated.reason };
@@ -808,7 +917,7 @@ export async function prepareAutoCompaction(
       sourceIdentity: prefixIdentity(deps.hash, surface, generated.plan.items),
       replacedCount: generated.plan.items.length,
       summary: generated.summary,
-      summaryModelRef: generated.modelRef,
+      ...(generated.modelRef ? { summaryModelRef: generated.modelRef } : {}),
       halvings: generated.plan.halvings,
     },
   };
@@ -980,6 +1089,11 @@ export async function compactSurface(
               ...(surface.prunedEmergencyToolCallIds ?? []),
             ],
             signal: controller.signal,
+            isTurnComplete: completedTurnCheck(
+              d.stateReader,
+              active,
+              targetUnits.reduce((count, unit) => count + unit.items.length, 0),
+            ),
             ...(config.compaction ? { options: config.compaction } : {}),
           },
         );
