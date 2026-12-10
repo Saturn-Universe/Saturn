@@ -1,7 +1,12 @@
-import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
+import {
+  removeSandboxWorkDir,
+  resolveSandboxWorkDir,
+  sandboxDirectoryExists,
+  workspaceDataDir,
+} from '@saturn-universe/storage/workspace-paths';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, opendir, readdir, readFile, rm, rmdir } from 'node:fs/promises';
+import { lstat, opendir, readdir, readFile, realpath, rm, rmdir } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { parseArgs, promisify } from 'node:util';
@@ -18,6 +23,7 @@ type DockerContainer = { readonly id: string; readonly state: ContainerState };
 type DiskSandbox = SandboxListEntry & {
   readonly memberDir: string;
   readonly runDir: string;
+  readonly workLocation?: 'project';
   readonly live?: DockerContainer;
 };
 
@@ -138,6 +144,7 @@ function active(container: DockerContainer): boolean {
 }
 
 interface RawMeta {
+  readonly workLocation?: unknown;
   readonly sessionId?: string;
   readonly runId?: string;
   readonly role?: 'main' | 'worker' | 'target';
@@ -246,8 +253,7 @@ async function listRunMembers(runDir: string): Promise<string[]> {
   return members;
 }
 
-async function listSandboxesRoots(root: string): Promise<{ sessionId?: string; dir: string }[]> {
-  const dataDir = workspaceDataDir(root);
+async function listSandboxesRoots(dataDir: string): Promise<{ sessionId?: string; dir: string }[]> {
   const roots: { sessionId?: string; dir: string }[] = [{ dir: path.join(dataDir, 'sandboxes') }];
   const sessionsDir = path.join(dataDir, 'sessions');
   for (const sessionId of await listDirectories(sessionsDir)) {
@@ -260,32 +266,43 @@ async function collectSandboxes(
   root: string,
   sessionIdFilter?: string,
 ): Promise<{
+  dataDir: string;
+  workspaceRoot: string;
   workspaceHash: string;
   liveContainers: readonly DockerContainer[] | undefined;
   entries: DiskSandbox[];
 }> {
   const workspaceHash = workspaceHashFor(root);
-  const candidateRoots = await listSandboxesRoots(root);
+  const workspaceRoot = await realpath(root);
+  const dataDir = workspaceDataDir(root);
+  const candidateRoots = await listSandboxesRoots(dataDir);
   const liveContainers = await listLiveContainers(workspaceHash);
   const results: DiskSandbox[] = [];
 
   for (const { sessionId: dirSessionId, dir: sandboxesRoot } of candidateRoots) {
+    if (!(await sandboxDirectoryExists(dataDir, sandboxesRoot).catch(() => false))) continue;
     for (const runEntry of await listDirectories(sandboxesRoot)) {
       const runDir = path.join(sandboxesRoot, runEntry);
       for (const memberDir of await listRunMembers(runDir)) {
         const metaPath = path.join(memberDir, 'meta.json');
         let raw: RawMeta;
+        let workDir: string;
         try {
+          if (!(await sandboxDirectoryExists(dataDir, memberDir))) continue;
           if (!(await lstat(metaPath)).isFile()) continue;
           raw = JSON.parse(await readFile(metaPath, 'utf8')) as RawMeta;
+          if (!raw || typeof raw !== 'object') continue;
+          workDir = resolveSandboxWorkDir(workspaceRoot, dataDir, memberDir, raw);
         } catch {
           continue;
         }
-        if (!raw || typeof raw !== 'object') continue;
         const effectiveSessionId = raw.sessionId ?? dirSessionId;
         if (sessionIdFilter && effectiveSessionId !== sessionIdFilter) continue;
-        const workDir = raw.workDir ?? path.join(memberDir, 'work');
-        const sizeBytes = await computeDirBytes(memberDir);
+        const projectWork = raw.workLocation === 'project';
+        let sizeBytes = await computeDirBytes(memberDir);
+        if (projectWork && (await sandboxDirectoryExists(workspaceRoot, workDir).catch(() => false))) {
+          sizeBytes += await computeDirBytes(workDir);
+        }
         const containerId = raw.containerId ?? '';
         const matches = isDockerId(containerId)
           ? liveContainers?.filter(({ id }) => id.startsWith(containerId))
@@ -313,13 +330,14 @@ async function collectSandboxes(
           ...(raw.expiresAt ? { expiresAt: raw.expiresAt } : {}),
           memberDir,
           runDir,
+          ...(projectWork ? { workLocation: 'project' } : {}),
           ...(live ? { live } : {}),
         });
       }
     }
   }
 
-  return { workspaceHash, liveContainers, entries: results };
+  return { dataDir, workspaceRoot, workspaceHash, liveContainers, entries: results };
 }
 
 export async function listSandboxes(
@@ -328,7 +346,7 @@ export async function listSandboxes(
 ): Promise<SandboxListResult> {
   const { workspaceHash, liveContainers, entries } = await collectSandboxes(root, options.sessionId);
   const sandboxes: SandboxListEntry[] = entries.map(
-    ({ memberDir: _m, runDir: _r, live: _live, ...rest }) => rest,
+    ({ memberDir: _m, runDir: _r, live: _live, workLocation: _location, ...rest }) => rest,
   );
   return {
     workspaceRoot: root,
@@ -352,7 +370,10 @@ export async function cleanSandboxes(
     readonly confirmActive?: (count: number) => Promise<boolean>;
   } = {},
 ): Promise<SandboxCleanResult> {
-  const { workspaceHash, liveContainers, entries } = await collectSandboxes(root, options.sessionId);
+  const { dataDir, workspaceRoot, workspaceHash, liveContainers, entries } = await collectSandboxes(
+    root,
+    options.sessionId,
+  );
   const now = Date.now();
   const cutoffMs =
     options.olderThanHours !== undefined ? now - options.olderThanHours * 3600 * 1000 : undefined;
@@ -422,20 +443,26 @@ export async function cleanSandboxes(
   }
   for (const entry of selected) {
     if (entry.live && !removedIds.has(entry.live.id)) continue;
-    const current = await readFile(path.join(entry.memberDir, 'meta.json'), 'utf8')
-      .then(
-        (value) => JSON.parse(value) as RawMeta,
-        () => undefined,
+    try {
+      if (!(await sandboxDirectoryExists(dataDir, entry.memberDir))) continue;
+      const metaPath = path.join(entry.memberDir, 'meta.json');
+      if (!(await lstat(metaPath)).isFile()) continue;
+      const current = JSON.parse(await readFile(metaPath, 'utf8')) as RawMeta;
+      if (
+        !current ||
+        (current.containerId ?? '') !== entry.containerId ||
+        (current.updatedAt ?? '') !== entry.updatedAt ||
+        (current.status ?? 'unknown') !== entry.status ||
+        current.workLocation !== entry.workLocation ||
+        path.relative(entry.workDir, resolveSandboxWorkDir(workspaceRoot, dataDir, entry.memberDir, current))
       )
-      .catch(() => undefined);
-    if (
-      !current ||
-      (current.containerId ?? '') !== entry.containerId ||
-      (current.updatedAt ?? '') !== entry.updatedAt ||
-      (current.status ?? 'unknown') !== entry.status
-    )
+        continue;
+      await removeSandboxWorkDir(workspaceRoot, dataDir, entry.memberDir, current);
+      await rm(entry.memberDir, { recursive: true, force: true });
+    } catch {
+      // Preserve metadata so a failed cleanup can be retried.
       continue;
-    await rm(entry.memberDir, { recursive: true, force: true });
+    }
     base.removedSandboxes++;
     base.freedBytes += entry.sizeBytes;
     let parent = path.dirname(entry.memberDir);
@@ -545,7 +572,7 @@ export async function runSandboxCommand(args: string[], root: string): Promise<v
         : 'none';
       const sessionTag = item.sessionId ? `${item.sessionId.slice(0, 8)}/` : '';
       process.stdout.write(
-        `  - ${sessionTag}${item.runId} [${item.role}:${item.memberId}/${item.sandboxProfile}] ${item.backend} status=${item.status} container=${containerTag} size=${formatBytes(item.sizeBytes)}\n`,
+        `  - ${sessionTag}${item.runId} [${item.role}:${item.memberId}/${item.sandboxProfile}] ${item.backend} status=${item.status} container=${containerTag} size=${formatBytes(item.sizeBytes)}\n    ${item.workDir}\n`,
       );
     }
     return;

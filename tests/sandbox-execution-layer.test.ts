@@ -16,6 +16,7 @@ import {
 } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { RuntimeError } from '@saturn-universe/core';
 import type {
   AgentId,
   AgentSessionId,
@@ -2135,6 +2136,12 @@ fallback_policy = "fail_closed"
       });
       const mainDir = path.join(mock.started[0]!.spec.workDirHost, 'project');
       const targetDir = mock.startedTargets[0]!.spec.workDirHost;
+      const sandboxRoot = path.join(await realpath(root), '.saturn', 'sandboxes');
+      for (const workDir of [mock.started[0]!.spec.workDirHost, workerDir, targetDir]) {
+        expect(workDir.startsWith(sandboxRoot + path.sep)).toBe(true);
+        await expect(readFile(path.join(path.dirname(workDir), '.gitignore'), 'utf8')).resolves.toBe('*\n');
+        await expect(access(path.join(workDir, '.saturn'))).rejects.toMatchObject({ code: 'ENOENT' });
+      }
       for (const workDir of [mainDir, workerDir, targetDir]) {
         await expect(readFile(path.join(workDir, 'source.txt'), 'utf8')).resolves.toBe('keep');
         await expect(readFile(path.join(workDir, 'target'), 'utf8')).resolves.toBe('same-named file stays');
@@ -2156,6 +2163,144 @@ fallback_policy = "fail_closed"
         'updated after initial snapshot',
       );
       await expect(access(path.join(mainDir, 'nested', 'node_modules'))).rejects.toThrow();
+    } finally {
+      await manager.dispose();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('uses the original data directory when the project sandbox directory is redirected', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/sandbox-work-junction-'));
+    const other = await mkdtemp(path.resolve('.tmp/sandbox-work-junction-target-'));
+    const mock = createMockRunner();
+    const makeManager = () =>
+      createSandboxManager({
+        root,
+        mode: {
+          ...containerMode,
+          sandbox: { ...containerMode.sandbox, network: 'none', allowTargetServices: false },
+        },
+        logger: { info: () => {}, error: () => {} },
+        runner: mock.runner,
+      });
+    const manager = makeManager();
+    const runId = 'fallback-run' as RunId;
+    const agentSessionId = 'fallback-main' as AgentSessionId;
+    const memberDir = path.join(workspaceDataDir(root), 'sandboxes', runId, 'main');
+    const legacyWorkDir = path.join(memberDir, 'work');
+    const dotSaturn = path.join(root, '.saturn');
+    const reopened = makeManager();
+    try {
+      await symlink(other, dotSaturn, 'junction');
+      await manager.activate();
+      await manager.ensureMainSandbox(runId, agentSessionId);
+      expect(mock.started[0]?.spec.workDirHost).toBe(legacyWorkDir);
+      expect(await readdir(other)).toEqual([]);
+      const meta = JSON.parse(await readFile(path.join(memberDir, 'meta.json'), 'utf8'));
+      expect(meta).toHaveProperty('workDir', legacyWorkDir);
+      expect(meta).not.toHaveProperty('workLocation');
+      await writeFile(path.join(legacyWorkDir, 'retained.txt'), 'previous allocation');
+      await manager.dispose();
+      await rm(dotSaturn);
+
+      await reopened.activate();
+      await reopened.ensureMainSandbox(runId, agentSessionId, undefined, undefined, {
+        preserveJobOutputs: true,
+      });
+      expect(mock.started[1]?.spec.workDirHost).toBe(legacyWorkDir);
+      await expect(readFile(path.join(legacyWorkDir, 'retained.txt'), 'utf8')).resolves.toBe(
+        'previous allocation',
+      );
+    } finally {
+      await manager.dispose();
+      await reopened.dispose();
+      await rm(root, { recursive: true, force: true });
+      await rm(other, { recursive: true, force: true });
+    }
+  });
+
+  it('retries only an initial project bind mount rejection using the old work path', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/sandbox-work-bind-'));
+    const mock = createMockRunner();
+    const log = vi.fn();
+    const manager = createSandboxManager({
+      root,
+      mode: containerMode,
+      logger: { info: log, error: () => {} },
+      runner: mock.runner,
+    });
+    const { startContainer, startTargetContainer } = mock.runner;
+    const runId = 'bind-run' as RunId;
+    const agentSessionId = 'bind-main' as AgentSessionId;
+    try {
+      const project = path.join(await realpath(root), '.saturn', 'sandboxes') + path.sep;
+      const refused: string[] = [];
+      const rejectMount = (workDir: string, code: string) => {
+        if (!workDir.startsWith(project)) return;
+        refused.push(workDir);
+        throw new RuntimeError(code, `Mounts denied: The path ${workDir} is not shared from the host`);
+      };
+      vi.spyOn(mock.runner, 'startContainer').mockImplementation(async (spec) => {
+        rejectMount(spec.workDirHost, 'SANDBOX_START_FAILED');
+        return startContainer(spec);
+      });
+      vi.spyOn(mock.runner, 'startTargetContainer').mockImplementation(async (spec) => {
+        rejectMount(spec.workDirHost, 'SANDBOX_TARGET_START_FAILED');
+        return startTargetContainer!(spec);
+      });
+      await writeFile(path.join(root, 'source.txt'), 'copied to both fallbacks');
+      await manager.activate();
+      await manager.ensureMainSandbox(runId, agentSessionId);
+      await manager.startTarget({ runId, name: 'server', command: 'serve', port: 8080 });
+      expect(refused).toHaveLength(2);
+      for (const workDir of refused) await expect(access(workDir)).rejects.toMatchObject({ code: 'ENOENT' });
+      const runDir = path.join(workspaceDataDir(root), 'sandboxes', runId);
+      expect(mock.started[0]?.spec.workDirHost).toBe(path.join(runDir, 'main', 'work'));
+      expect(log).toHaveBeenCalledWith(
+        expect.objectContaining({
+          code: 'SANDBOX_WORK_DIR_FALLBACK',
+          projectWorkDir: refused[0],
+          workDir: mock.started[0]?.spec.workDirHost,
+          reason: expect.stringContaining('Mounts denied'),
+        }),
+        expect.any(String),
+      );
+      expect(mock.startedTargets[0]?.spec.workDirHost).toBe(
+        path.join(runDir, 'targets', 'main', 'server', 'work'),
+      );
+      for (const { spec } of [...mock.started, ...mock.startedTargets]) {
+        await expect(readFile(path.join(spec.workDirHost, 'source.txt'), 'utf8')).resolves.toBe(
+          'copied to both fallbacks',
+        );
+      }
+    } finally {
+      await manager.dispose();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('removes an unrecorded project copy when a newly started target exits', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/sandbox-target-unrecorded-'));
+    const mock = createMockRunner({ targetInspectState: { exists: true, running: false, status: 'exited' } });
+    const manager = createSandboxManager({
+      root,
+      mode: containerMode,
+      logger: { info: () => {}, error: () => {} },
+      runner: mock.runner,
+    });
+    const runId = 'target-exit-run' as RunId;
+    try {
+      await manager.activate();
+      await manager.ensureMainSandbox(runId, 'target-exit-main' as AgentSessionId);
+      await expect(
+        manager.startTarget({ runId, name: 'server', command: 'serve', port: 8080 }),
+      ).rejects.toMatchObject({
+        code: 'SANDBOX_TARGET_EXITED',
+      });
+      const target = mock.startedTargets[0]!;
+      expect(mock.removed).toContain(target.containerId);
+      await expect(access(path.dirname(target.spec.workDirHost))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(access(mock.started[0]!.spec.workDirHost)).resolves.toBeUndefined();
     } finally {
       await manager.dispose();
       await rm(root, { recursive: true, force: true });
@@ -2264,25 +2409,37 @@ fallback_policy = "fail_closed"
     }
     const reloaded = makeManager();
     try {
-      for (const { spec } of mock.started) {
+      for (const [index, { spec }] of mock.started.entries()) {
         await expect(readFile(path.join(spec.workDirHost, 'source.txt'), 'utf8')).resolves.toBe('retain');
-        const metaPath = path.join(path.dirname(spec.workDirHost), 'meta.json');
-        const meta = JSON.parse(await readFile(metaPath, 'utf8')) as { expiresAt: string; updatedAt: string };
+        const metaPath = path.join(
+          workspaceDataDir(root),
+          'sandboxes',
+          `ttl-run-${index}`,
+          'main',
+          'meta.json',
+        );
+        const meta = JSON.parse(await readFile(metaPath, 'utf8')) as {
+          expiresAt: string;
+          updatedAt: string;
+          workDir: string;
+        };
         expect(Date.parse(meta.expiresAt) - Date.parse(meta.updatedAt)).toBe(3600000);
+        expect(meta.workDir).toBe(spec.workDirHost);
       }
       const expired = path.dirname(mock.started[0]!.spec.workDirHost);
-      const metaPath = path.join(expired, 'meta.json');
+      const metaPath = path.join(workspaceDataDir(root), 'sandboxes', 'ttl-run-0', 'main', 'meta.json');
       const meta = JSON.parse(await readFile(metaPath, 'utf8')) as object;
       await writeFile(metaPath, JSON.stringify({ ...meta, expiresAt: '2000-01-01T00:00:00.000Z' }));
       await reloaded.activate();
       await expect
         .poll(() =>
-          access(expired).then(
+          access(metaPath).then(
             () => true,
             () => false,
           ),
         )
         .toBe(false);
+      await expect(access(expired)).rejects.toMatchObject({ code: 'ENOENT' });
       for (const { spec } of mock.started.slice(1)) {
         await expect(access(spec.workDirHost)).resolves.toBeUndefined();
       }
@@ -2601,9 +2758,20 @@ fallback_policy = "fail_closed"
       expect(mgrSess.isAgentIsolated(runA, mainA)).toBe(true);
 
       const mainASpec = mockSess.started[0]!.spec;
-      expect(mainASpec.workDirHost).toContain(
-        path.join(workspaceDataDir(sessionRoot), 'sessions', 'sess-alpha', 'sandboxes'),
-      );
+      expect(mainASpec.workDirHost).toContain(path.join(await realpath(sessionRoot), '.saturn', 'sandboxes'));
+      await expect(
+        access(
+          path.join(
+            workspaceDataDir(sessionRoot),
+            'sessions',
+            'sess-alpha',
+            'sandboxes',
+            runA,
+            'main',
+            'meta.json',
+          ),
+        ),
+      ).resolves.toBeUndefined();
       await expect(access(path.join(mainASpec.workDirHost, 'root-unrelated.txt'))).rejects.toThrow();
       expect(await readFile(path.join(mainASpec.workDirHost, 'chal-1', 'flag.txt'), 'utf8')).toBe(
         'alpha-secret',
