@@ -52,7 +52,7 @@ import {
 import type { ResumeSessionPage } from './slash-commands.js';
 import { pausePrompt } from './reconcile-command.js';
 import { createTerminalInput } from './terminal-input.js';
-import { decodeKeySequence, isPasteMarker } from './terminal-keys.js';
+import { decodeKeySequence } from './terminal-keys.js';
 import { renderMarkdown } from './markdown.js';
 import { formatDuration, spinnerFrameMs } from './duration.js';
 import { copySelection, selectRows } from './terminal-selection.js';
@@ -2681,9 +2681,8 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         if (!decoded.release) onKeypress(decoded.text, decoded.key);
         return;
       }
-      // Bracketed paste markers and plain text still go through readline. Escape sequences it
-      // cannot decode are dropped, otherwise it spills their tail into the composer as text.
-      if (text.startsWith('\x1b[') && !isPasteMarker(text)) return;
+      // Readline can emit the suffix of an unrecognized CSI sub-parameter as typed text.
+      if (text.startsWith('\x1b[') && text.includes(':')) return;
       keyboardInput.write(text);
     },
     ({ x, y, direction }) => {

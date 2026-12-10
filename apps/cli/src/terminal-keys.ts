@@ -1,8 +1,7 @@
 import type { Key } from 'node:readline';
 
-const csiKey = /^\x1b\[([0-?]*[ -/]*)([@-~])$/;
+const csiKey = /^\x1b\[([0-9;:]*)([A-Zu~])$/;
 const modifyOtherKeys = /^\x1b\[27;(\d+);(\d+)~$/;
-const pasteMarkers = new Set(['\x1b[200~', '\x1b[201~']);
 const maxCodepoint = 0x10ffff;
 const privateUseStart = 57344;
 const privateUseEnd = 63743;
@@ -90,10 +89,6 @@ export interface DecodedKey {
   readonly release?: boolean;
 }
 
-export function isPasteMarker(sequence: string): boolean {
-  return pasteMarkers.has(sequence);
-}
-
 function modifierState(modifiers: number): Pick<Key, 'ctrl' | 'meta' | 'shift'> {
   const bits = Math.max(0, modifiers - 1);
   return { ctrl: Boolean(bits & 4), meta: Boolean(bits & (2 | 32)), shift: Boolean(bits & 1) };
@@ -104,58 +99,55 @@ function pressKey(sequence: string, name: string, modifiers: number, event: numb
   return event === 3 ? { key, release: true } : { key };
 }
 
+function isCodepoint(code: number): boolean {
+  return Number.isInteger(code) && code >= 0 && code <= maxCodepoint && (code < 0xd800 || code > 0xdfff);
+}
+
+function associatedText(fields: readonly string[] | undefined): string | undefined {
+  if (!fields) return;
+  const codes = fields.map(Number);
+  if (codes.every((code) => isCodepoint(code) && code >= 32 && (code < 127 || code > 159))) {
+    return codes.map((code) => String.fromCodePoint(code)).join('');
+  }
+}
+
 function textKey(
   sequence: string,
   code: number,
   modifiers: number,
   event: number,
-  reported?: number,
-): DecodedKey {
+  textFields?: readonly string[],
+): DecodedKey | undefined {
+  if (!isCodepoint(code)) return;
   const name = codepointNames[code] ?? aliases[code] ?? String.fromCodePoint(code).toLowerCase();
   const decoded = pressKey(sequence, name, modifiers, event);
   if (decoded.release || decoded.key.ctrl || decoded.key.meta) return decoded;
+  const reported = associatedText(textFields);
+  if (reported !== undefined) return { key: decoded.key, text: reported };
   if (code < 32 || code === 127 || (code >= privateUseStart && code <= privateUseEnd)) return decoded;
-  const text = reported !== undefined && reported > 0 && reported <= maxCodepoint ? reported : code;
-  return { key: decoded.key, text: String.fromCodePoint(text) };
-}
-
-function parseParameters(parameters: string): string[][] {
-  return parameters.split(';').map((field) => field.split(':'));
-}
-
-function parameterAt(fields: readonly string[][], field: number, sub = 0): number | undefined {
-  const value = fields[field]?.[sub];
-  if (value === undefined || value === '') return undefined;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : undefined;
+  return { key: decoded.key, text: String.fromCodePoint(code) };
 }
 
 /**
- * Decodes the escape sequences node's readline keypress parser cannot handle: kitty's `CSI … u`
- * form and any CSI sequence carrying `:` sub-parameters, such as the event types and alternate keys
- * appended by kitty, tmux and zellij (`CSI 1;1:9A`). Readline treats those tails as literal text, so
- * the TUI decodes them here and keeps readline for the sequences this function does not recognize.
+ * Decodes Kitty CSI u, xterm modifyOtherKeys and functional keys with colon sub-parameters.
+ * Ordinary terminal keys and bracketed paste markers are handled by readline.
  */
 export function decodeKeySequence(sequence: string): DecodedKey | undefined {
   const legacy = modifyOtherKeys.exec(sequence);
   if (legacy) return textKey(sequence, Number(legacy[2]), Number(legacy[1]), 1);
   const match = csiKey.exec(sequence);
   if (!match) return;
-  const fields = parseParameters(match[1]!);
-  const modifiers = parameterAt(fields, 1) ?? 1;
-  const event = parameterAt(fields, 1, 1) ?? 1;
+  const parameters = match[1]!;
   const terminator = match[2]!;
+  if (terminator !== 'u' && !parameters.includes(':')) return;
+  const [keyFields, modifierFields, textFields] = parameters.split(';').map((field) => field.split(':'));
+  const keyCode = keyFields?.[0];
+  const modifiers = Number(modifierFields?.[0] || 1);
+  const event = Number(modifierFields?.[1] || 1);
   if (terminator === 'u') {
-    const code = parameterAt(fields, 0);
-    if (code === undefined || code > maxCodepoint) return;
-    return textKey(sequence, code, modifiers, event, parameterAt(fields, 2));
+    if (!keyCode) return;
+    return textKey(sequence, Number(keyCode), modifiers, event, textFields);
   }
-  if (terminator === '~') {
-    const name = tildeNames[parameterAt(fields, 0) ?? 0];
-    return name ? pressKey(sequence, name, modifiers, event) : undefined;
-  }
-  // `CSI Z` is shift+tab and carries no modifier parameter of its own.
-  if (terminator === 'Z') return pressKey(sequence, 'tab', Math.max(2, modifiers), event);
-  const name = letterNames[terminator];
+  const name = terminator === '~' ? tildeNames[Number(keyCode)] : letterNames[terminator];
   return name ? pressKey(sequence, name, modifiers, event) : undefined;
 }

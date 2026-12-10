@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { decodeKeySequence, isPasteMarker } from './terminal-keys.js';
+import { decodeKeySequence } from './terminal-keys.js';
 
 function decoded(sequence: string) {
   const result = decodeKeySequence(sequence);
@@ -35,27 +35,36 @@ it('drops kitty release events and keeps repeats', () => {
   expect(decoded('\x1b[1;1:2A')).toMatchObject({ name: 'up', release: false });
 });
 
-it('decodes function, home and editing keys in both legacy forms', () => {
-  expect(decoded('\x1b[3~')).toMatchObject({ name: 'delete' });
-  expect(decoded('\x1b[5;2~')).toMatchObject({ name: 'pageup', shift: true });
-  expect(decoded('\x1b[1;2H')).toMatchObject({ name: 'home', shift: true });
-  expect(decoded('\x1b[24~')).toMatchObject({ name: 'f12' });
-  expect(decoded('\x1b[Z')).toMatchObject({ name: 'tab', shift: true });
+it('decodes extended function, home and editing keys', () => {
+  expect(decoded('\x1b[3;1:1~')).toMatchObject({ name: 'delete' });
+  expect(decoded('\x1b[5;2:2~')).toMatchObject({ name: 'pageup', shift: true });
+  expect(decoded('\x1b[1;2:1H')).toMatchObject({ name: 'home', shift: true });
+  expect(decoded('\x1b[24;1:3~')).toMatchObject({ name: 'f12', release: true });
 });
 
-it('decodes kitty codepoint keys while keeping their text', () => {
+it('decodes kitty codepoint keys and associated text', () => {
   expect(decoded('\x1b[57352;1:1u')).toMatchObject({ name: 'up', text: undefined });
   expect(decoded('\x1b[57420;1:3u')).toMatchObject({ name: 'down', release: true });
   expect(decoded('\x1b[47u')).toMatchObject({ name: '/', text: '/' });
   expect(decoded('\x1b[97;5u')).toMatchObject({ name: 'a', ctrl: true, text: undefined });
-  expect(decoded('\x1b[97;1;65u')).toMatchObject({ name: 'a', text: 'A' });
+  expect(decoded('\x1b[97;2;65u')).toMatchObject({ name: 'a', shift: true, text: 'A' });
+  expect(decoded('\x1b[0;;229u')).toMatchObject({ text: 'å' });
+  expect(decoded('\x1b[97;1;97:769u')).toMatchObject({ name: 'a', text: 'a\u0301' });
 });
 
-it('leaves sequences without a key meaning to the caller', () => {
+it('validates the codepoint range in both xterm and kitty encodings', () => {
+  expect(decoded(`\x1b[27;1;${0x10ffff}~`)).toMatchObject({ text: '\u{10ffff}' });
+  expect(decodeKeySequence(`\x1b[27;1;${0x110000}~`)).toBeUndefined();
+  expect(decodeKeySequence(`\x1b[${0x110000}u`)).toBeUndefined();
+});
+
+it('leaves legacy keys, bracketed paste and terminal reports to the caller', () => {
   expect(decodeKeySequence('\x1b[<0;3;1M')).toBeUndefined();
   expect(decodeKeySequence('\x1b[200~')).toBeUndefined();
+  expect(decodeKeySequence('\x1b[201~')).toBeUndefined();
   expect(decodeKeySequence('\x1b[?1;2c')).toBeUndefined();
-  expect(isPasteMarker('\x1b[200~')).toBe(true);
-  expect(isPasteMarker('\x1b[201~')).toBe(true);
-  expect(isPasteMarker('\x1b[A')).toBe(false);
+  expect(decodeKeySequence('\x1b[A')).toBeUndefined();
+  expect(decodeKeySequence('\x1b[a')).toBeUndefined();
+  expect(decodeKeySequence('\x1b[5;2~')).toBeUndefined();
+  expect(decodeKeySequence('\x1b[Z')).toBeUndefined();
 });

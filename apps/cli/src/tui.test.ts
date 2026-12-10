@@ -974,7 +974,10 @@ it('moves from the highlighted completion after telemetry removes candidates', a
   }
 });
 
-it('navigates the slash palette with kitty arrows that carry event type sub-parameters', () => {
+it.each([
+  { terminal: 'kitty', up: '\x1b[1;1:9A', down: '\x1b[1;1:9B' },
+  { terminal: 'rxvt', up: '\x1b[a', down: '\x1b[b' },
+])('navigates the slash palette with $terminal arrows', ({ up, down }) => {
   const { output, screen } = captureScreen();
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
@@ -983,10 +986,10 @@ it('navigates the slash palette with kitty arrows that carry event type sub-para
     tui.enter();
     process.stdin.emit('data', '/');
     expect(screen()).toContain(`▸ ${SLASH_COMMAND_HINTS[0]!.command}`);
-    process.stdin.emit('data', '\x1b[1;1:9A');
+    process.stdin.emit('data', up);
     expect(screen()).toContain(`▸ ${SLASH_COMMAND_HINTS.at(-1)!.command}`);
     expect(screen()).not.toContain('/9A');
-    process.stdin.emit('data', '\x1b[1;1:9B');
+    process.stdin.emit('data', down);
     expect(screen()).toContain(`▸ ${SLASH_COMMAND_HINTS[0]!.command}`);
     expect(screen()).not.toContain('/9B');
   } finally {
