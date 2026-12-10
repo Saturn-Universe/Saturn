@@ -49,8 +49,12 @@ saturn
 
 > 看看这个项目怎么启动，给第一次接手它的同事写一段本地运行说明。
 
+脚本也可以用 `saturn exec --text-file task.md --permission-mode strict` 执行 UTF-8 任务文件。文件输入与管道输入可通过 npm 的 `dev` 通道试用。详见 [CLI 命令参考](https://saturn-universe.github.io/Saturn-docs/reference/cli-and-slash)。
+
 <details>
 <summary>其他安装方式（含沙箱镜像一键脚本 / 源码构建）</summary>
+
+预发行版可以用 `npm install -g @saturn-universe/cli@dev` 安装。
 
 **一键安装 CLI 与容器镜像**（宿主机直跑无需 Docker；未启动 Docker 时会自动跳过镜像拉取，也可传入 `--no-docker` / `-NoDocker` 跳过，或 `--registry` / `-Registry` 指定 npm 镜像源）：
 
