@@ -4,9 +4,13 @@ import { expect, it, vi } from 'vitest';
 import { estimateResponsesInputTokens, groupSurfaceUnits } from '@saturn-universe/core';
 import type {
   AgentExecutionScope,
+  AgentId,
+  AgentSessionId,
+  CommandId,
   CommitReceipt,
   EventIntent,
   EventPosition,
+  MessageId,
   ModelCapabilities,
   ModelGateway,
   ModelRequest,
@@ -17,12 +21,16 @@ import type {
   TurnId,
 } from '@saturn-universe/core';
 import {
+  autoCompactSurface,
+  compactSurface,
   commitAutoCompaction,
   generateCompactionSummary,
   prepareAutoCompaction,
 } from '../packages/runtime/src/compaction.js';
+import { BackgroundCompaction } from '../packages/runtime/src/background-compaction.js';
 import { commandFailure } from '../apps/runtime-host/src/ipc.js';
 import { binding, capabilities, config, hash } from './fixtures/event-fixtures.js';
+import { runtimeHarness } from './fixtures/runtime-fixtures.js';
 import { RuntimeError } from '@saturn-universe/core';
 
 const route = {
@@ -331,7 +339,10 @@ it('keeps a candidate valid when a settled step is appended and rejects changed 
   const deps = {
     ...make,
     surface: { read: async () => current },
-    state: { turn: async (id: TurnId) => ({ status: id === turnId ? 'running' : 'completed' }) } as never,
+    state: {
+      turn: async (id: TurnId) => ({ status: id === turnId ? 'running' : 'completed' }),
+      ownedAgentSessions: async () => [],
+    } as never,
     journal: {
       append,
       receipt: async () => saved ?? null,
@@ -369,4 +380,171 @@ it('keeps a candidate valid when a settled step is appended and rejects changed 
   });
   await expect(commitAutoCompaction(deps, prepared.candidate)).resolves.toEqual(committed);
   expect(append).toHaveBeenCalledTimes(1);
+});
+
+it.each(['automatic', 'background', 'manual'] as const)(
+  'commits and replays %s compaction for a run-owned Worker',
+  async (mode) => {
+    const fixture = await runtimeHarness();
+    try {
+      const { store, task, environment, clock, runtime } = fixture;
+      const { journal } = runtime;
+      const main = await environment.load(task.runId);
+      const { workspaceId, sessionId, runId } = main.route;
+      const runScope = { kind: 'run', workspaceId, sessionId, runId } as const;
+      const agentId = randomUUID() as AgentId;
+      const agentSessionId = randomUUID() as AgentSessionId;
+      const workerRoute = { ...main.route, agentId, agentSessionId };
+      await journal.append('attach-worker', [
+        journal.event('run.started', runScope, { startedAt: clock.now() }),
+        journal.event(
+          'agent.created',
+          { kind: 'workspace', workspaceId },
+          {
+            agent: {
+              id: agentId,
+              workspaceId,
+              role: 'worker',
+              defaultScope: 'run',
+              modeRef: config.modeRef,
+              createdAt: clock.now(),
+            },
+          },
+        ),
+        journal.event('agent_session.created', workerRoute, {
+          agentSession: {
+            id: agentSessionId,
+            workspaceId,
+            agentId,
+            owner: { scope: 'run', sessionId, runId },
+            status: 'open',
+            createdAt: clock.now(),
+          },
+        }),
+        journal.event('run.agent.attached', runScope, {
+          membership: { runId, agentId, agentSessionId, role: 'worker', config },
+        }),
+      ]);
+      const turns = Array.from({ length: 3 }, () => ({
+        id: randomUUID() as TurnId,
+        inputMessageId: randomUUID() as MessageId,
+      }));
+      for (const [index, turn] of turns.entries()) {
+        const { id: turnId, inputMessageId } = turn;
+        await journal.append(`worker-turn-${index}`, [
+          journal.event('turn.queued', workerRoute, { turnId, inputMessageId, ordinal: index + 1 }),
+          journal.event('message.user.added', workerRoute, {
+            message: {
+              id: inputMessageId,
+              agentSessionId,
+              runId,
+              turnId,
+              role: 'user',
+              content: [
+                { type: 'text', text: index < 2 ? 'Earlier task results. '.repeat(200) : 'Keep this.' },
+              ],
+            },
+          }),
+          journal.event('turn.started', workerRoute, { turnId, startedAt: clock.now() }),
+          ...(index < 2
+            ? [
+                journal.event('turn.interrupted', workerRoute, {
+                  turnId,
+                  reason: 'cancelled',
+                  usage: { inputTokens: 0, outputTokens: 0, accuracy: 'reported' },
+                  unresolvedCallIds: [],
+                }),
+              ]
+            : []),
+        ]);
+      }
+      const summary = 'Earlier task results summarized.';
+      const generated = generator([{ finishReason: 'stop', text: summary }]);
+      const deps = {
+        ...generated,
+        journal,
+        surface: store.surfaceReader,
+        state: store.stateReader,
+      };
+      const input = {
+        route: workerRoute,
+        turnId: turns[2]!.id,
+        config,
+        contextWindow: 100_000,
+        signal: new AbortController().signal,
+        options: { minRecentSteps: 0, tailWindowRatio: 0.001 },
+      };
+      if (mode === 'manual') {
+        const submit = () =>
+          compactSurface(
+            {
+              ...runtime.deps,
+              environment: { load: (id) => environment.load(id, agentSessionId) },
+              surfaceReader: store.surfaceReader,
+            },
+            'manual-worker-compaction' as CommandId,
+            { type: 'surface.compact', runId, throughTurnId: turns[1]!.id, summary },
+          );
+        const receipt = await submit();
+        expect(receipt.replacedCount).toBe(2);
+        await expect(submit()).resolves.toEqual(receipt);
+      } else if (mode === 'background') {
+        const background = new BackgroundCompaction();
+        background.warm(deps, input, 72_000, 80_000);
+        await expect(background.compact(deps, input)).resolves.toMatchObject({
+          compacted: true,
+          replacedCount: 2,
+        });
+        expect(generated.generate).toHaveBeenCalledOnce();
+      } else {
+        await expect(autoCompactSurface(deps, input)).resolves.toMatchObject({
+          compacted: true,
+          replacedCount: 2,
+        });
+      }
+      const surface = await store.surfaceReader.read(agentSessionId);
+      expect(surface.items.filter(({ active }) => active).map(({ message }) => message)).toEqual([
+        expect.objectContaining({ runId, turnId: turns[1]!.id }),
+        expect.objectContaining({ id: turns[2]!.inputMessageId }),
+      ]);
+      const events = await store.readStream({ kind: 'agent_session', id: agentSessionId }, 0, 100);
+      expect(events.filter(({ type }) => type === 'surface.compacted')).toMatchObject([
+        { scope: workerRoute },
+      ]);
+      await store.rebuild();
+      expect((await store.surfaceReader.read(agentSessionId)).items).toEqual(surface.items);
+    } finally {
+      await fixture.close();
+    }
+  },
+);
+
+it('keeps an earlier Run as the summary source on the shared Main Surface', async () => {
+  const fixture = await runtimeHarness();
+  try {
+    const { task: first, runtime, store, environment } = fixture;
+    const signal = new AbortController().signal;
+    await runtime.loop.drive(first.runId, signal);
+    const second = await fixture.submit();
+    await runtime.loop.drive(second.runId, signal);
+    const { route } = await environment.load(second.runId);
+    const summary = 'Work from the earlier Run.';
+    await compactSurface(
+      { ...runtime.deps, environment, surfaceReader: store.surfaceReader },
+      'compact-earlier-run' as CommandId,
+      { type: 'surface.compact', runId: second.runId, throughTurnId: first.turnId, summary },
+    );
+    const events = await store.readStream({ kind: 'agent_session', id: route.agentSessionId }, 0, 100);
+    const compaction = events.find((event) => event.type === 'surface.compacted');
+    expect(compaction).toMatchObject({
+      payload: { compaction: { replacement: { runId: first.runId, turnId: first.turnId } } },
+    });
+    expect(compaction?.scope).not.toHaveProperty('runId');
+    const surface = await store.surfaceReader.read(route.agentSessionId);
+    expect(surface.items.some(({ active, message }) => active && message.runId === second.runId)).toBe(true);
+    await store.rebuild();
+    expect((await store.surfaceReader.read(route.agentSessionId)).items).toEqual(surface.items);
+  } finally {
+    await fixture.close();
+  }
 });
