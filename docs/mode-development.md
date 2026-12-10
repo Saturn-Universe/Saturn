@@ -323,7 +323,7 @@ For an existing Mode that still needs the previous tool schemas, set `tool_set_v
 ### Constants & Helpers
 
 - `SATURN_PLUGIN_API_VERSION` = `1`
-- `SATURN_PLUGIN_SDK_VERSION` = `'0.1.4-dev.4'` (package dependency checks pass `{ includePrerelease: true }`; `devDependencies` is exempted)
+- `SATURN_PLUGIN_SDK_VERSION` = `'0.1.4-dev.6'` (package dependency checks pass `{ includePrerelease: true }`; `devDependencies` is exempted)
 - `SUPPORTED_CORDIS_VERSION` = `'4.1.0'`
 - `defineSaturnPlugin(declaration)` — creates a `kind: 'saturn-registrar'` descriptor
 - `defineCordisPlugin<Config, Context>(declaration)` — creates a `kind: 'cordis'` descriptor (must resolve the Host's `@deepseek-ai/cordis` `Context` instance)

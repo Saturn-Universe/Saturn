@@ -563,9 +563,5 @@ it('sorts assembled tool definitions deterministically by wireName for prompt ca
     providers: createBuiltinProviders([makeTool('zeta_tool'), makeTool('alpha_tool'), makeTool('mid_tool')]),
   });
   const assembly = await composer.assemble(request);
-  expect(assembly.tools.map((tool) => tool.wireName)).toEqual([
-    'alpha_tool',
-    'mid_tool',
-    'zeta_tool',
-  ]);
+  expect(assembly.tools.map((tool) => tool.wireName)).toEqual(['alpha_tool', 'mid_tool', 'zeta_tool']);
 });
