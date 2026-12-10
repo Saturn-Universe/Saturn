@@ -1,7 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, rmdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { canonicalJson, MAX_SESSION_HISTORY_PAGE_SIZE } from '@saturn-universe/core';
@@ -255,22 +257,54 @@ describe('real worker SQLite commits', () => {
     });
 
     await rm(filename);
-    const lock = new Sqlite(filename);
+    const seed = new Sqlite(filename);
     try {
-      lock.exec('CREATE TABLE unrelated (id INTEGER)');
-      await expect(readOfflineWorkspaceSessions(root, 50)).rejects.toMatchObject({
-        code: 'SESSION_PREVIEW_UNSUPPORTED',
-      });
-      lock.exec('BEGIN EXCLUSIVE');
+      seed.exec('CREATE TABLE unrelated (id INTEGER)');
+    } finally {
+      seed.close();
+    }
+    await expect(readOfflineWorkspaceSessions(root, 50)).rejects.toMatchObject({
+      code: 'SESSION_PREVIEW_UNSUPPORTED',
+    });
+
+    // Hold the rollback-journal lock in another process because POSIX file locks are process-scoped.
+    const lock = spawn(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import { DatabaseSync } from 'node:sqlite';
+         const db = new DatabaseSync(process.argv[1]);
+         db.exec('PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE');
+         process.once('disconnect', () => {
+           db.exec('ROLLBACK');
+           db.close();
+         });
+         process.send('locked');`,
+        '--',
+        filename,
+      ],
+      { stdio: ['ignore', 'inherit', 'inherit', 'ipc'], windowsHide: true },
+    );
+    const exited = once(lock, 'exit');
+    try {
+      const [message] = await Promise.race([
+        once(lock, 'message'),
+        exited.then(([code, signal]) => {
+          throw new Error(`SQLite lock process exited before acquiring the lock (${code ?? signal})`);
+        }),
+      ]);
+      expect(message).toBe('locked');
       await expect(readOfflineWorkspaceSessions(root, 50)).rejects.toMatchObject({
         code: 'SESSION_PREVIEW_LOCKED',
       });
-      const pending = readOfflineWorkspaceSessions(root, 50);
-      lock.exec('ROLLBACK');
-      await expect(pending).rejects.toMatchObject({ code: 'SESSION_PREVIEW_UNSUPPORTED' });
     } finally {
-      lock.close();
+      if (lock.connected) lock.disconnect();
+      await expect(exited).resolves.toEqual([0, null]);
     }
+    await expect(readOfflineWorkspaceSessions(root, 50)).rejects.toMatchObject({
+      code: 'SESSION_PREVIEW_UNSUPPORTED',
+    });
   });
   it('reports a stable storage error when SQLite cannot open during worker startup', async () => {
     const root = await mkdtemp(path.resolve('.tmp/storage-worker-startup-error-'));
