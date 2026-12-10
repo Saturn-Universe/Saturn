@@ -416,17 +416,14 @@ function paintTerminalRow(line: string): string {
 
 function renderDockMetadata(model: OrbitalViewModel, cols: number, p: Painter): string[] {
   const isMain = (model.teamMember ?? 'main') === 'main';
-  const inputLimit = model.usage?.windowInputTokens;
-  const contextWindow =
-    inputLimit ?? model.usage?.contextWindow ?? (isMain ? model.contextWindow : undefined);
+  const contextWindow = model.usage?.contextWindow ?? (isMain ? model.contextWindow : undefined);
   const {
     lastInputTokens: lastInput,
     lastOutputTokens: lastOutput,
     lastCachedInputTokens: lastCached,
     outputTokensPerSec: tps,
   } = model.usage ?? {};
-  const used =
-    lastInput === undefined ? undefined : lastInput + (inputLimit === undefined ? (lastOutput ?? 0) : 0);
+  const used = lastInput === undefined ? undefined : lastInput + (lastOutput ?? 0);
   const context =
     used !== undefined && contextWindow !== undefined && contextWindow > 0
       ? {

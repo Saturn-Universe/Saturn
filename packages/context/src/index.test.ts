@@ -103,6 +103,28 @@ it('reserves output and safety margin before calculating an available input budg
   ).toThrowError(expect.objectContaining({ code: 'RUN_BUDGET_EXCEEDED' }));
 });
 
+it.each([
+  [1_000_000, 384_000, 384_000, 131_072, 868_864],
+  [1_000_000, 128_000, 128_000, 128_000, 871_936],
+  [1_000_000, 384_000, 512, 512, 999_424],
+  [4_096, 4_096, 4_096, 2_016, 2_016],
+])(
+  'plans shared-window output for context %i, model maximum %i, and requested output %i',
+  (contextWindow, maxOutputTokens, desiredOutputTokens, outputTokens, maxInputTokens) => {
+    expect(
+      createTokenBudgetManager().plan({
+        capabilities: { ...contextFixture().capabilities, contextWindow, maxOutputTokens },
+        remainingRunTokens: Infinity,
+        desiredOutputTokens,
+        safetyMargin: 64,
+      }),
+    ).toMatchObject({
+      outputTokens,
+      history: { contextWindow, maxInputTokens, outputReserve: outputTokens },
+    });
+  },
+);
+
 function contextFixture() {
   const agentSessionId = 'as-1' as AgentSessionId;
   const runId = 'r-1' as RunId;
@@ -247,7 +269,7 @@ function contextFixture() {
     config,
     signal: new AbortController().signal,
   };
-  return { dependencies, request };
+  return { dependencies, request, capabilities };
 }
 
 it('injects planner-summary background section when state.planSummary is present', async () => {

@@ -1531,7 +1531,7 @@ describe('Module A: Two-stage auto-compaction', () => {
       summaryTimeouts: [],
     },
     {
-      label: 'a 1M window with a 384k output reserve and threshold of 0.72',
+      label: 'a 1M window with a 384k model output limit and threshold of 0.72',
       compaction: { thresholdRatio: 0.72, tailWindowRatio: 0 },
       summaryTimeouts: [90_000],
       largeWindow: true,
@@ -1586,6 +1586,7 @@ describe('Module A: Two-stage auto-compaction', () => {
     const capabilities = largeWindow
       ? { ...testCapabilities, contextWindow: 1_000_000, maxOutputTokens: 384_000 }
       : testCapabilities;
+    const expectedOutputReserve = largeWindow ? 131_072 : testCapabilities.maxOutputTokens;
 
     const generateOrExecute: ModelGateway['generate'] = async (req, opts): Promise<ModelResponse> => {
       // Distinguish compaction summary requests from main turn requests.
@@ -1617,10 +1618,8 @@ describe('Module A: Two-stage auto-compaction', () => {
       }
 
       mainCalls += 1;
-      expect(req.maxOutputTokens).toBe(capabilities.maxOutputTokens);
-      expect(req.budget.windowInputTokens).toBe(
-        capabilities.contextWindow - capabilities.maxOutputTokens - 64,
-      );
+      expect(req.maxOutputTokens).toBe(expectedOutputReserve);
+      expect(req.budget.windowInputTokens).toBe(capabilities.contextWindow - expectedOutputReserve - 64);
       seenDecisions.push(
         req.responses.decision.kind === 'reset'
           ? `reset:${req.responses.decision.reason}`
@@ -1669,7 +1668,7 @@ describe('Module A: Two-stage auto-compaction', () => {
           turnDisposition: 'tool_calls',
           finishReason: 'tool_calls',
           usage: {
-            inputTokens: mainCalls === 4 ? (largeWindow ? 550_400 : 8500) : largeWindow ? 500_000 : 3000,
+            inputTokens: mainCalls === 4 ? (largeWindow ? 720_000 : 8500) : largeWindow ? 500_000 : 3000,
             outputTokens: 100,
             accuracy: 'reported',
           },

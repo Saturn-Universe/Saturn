@@ -1397,10 +1397,8 @@ export function renderConfigInit(result: InitUserConfigResult): string {
 
 export function renderUsageCard(usage: SessionUsageView): string {
   const inputLimit = usage.latest?.windowInputTokens;
-  const window = inputLimit ?? usage.contextWindow;
-  const ctxUsed = usage.latest
-    ? usage.latest.inputTokens + (inputLimit === undefined ? usage.latest.outputTokens : 0)
-    : undefined;
+  const window = usage.contextWindow;
+  const ctxUsed = usage.latest ? usage.latest.inputTokens + usage.latest.outputTokens : undefined;
   const ctxLine =
     ctxUsed !== undefined && window && window > 0
       ? `${formatTokenCompact(ctxUsed)} / ${formatTokenCompact(window)} (${((ctxUsed / window) * 100).toFixed(1)}%)`
@@ -1431,6 +1429,7 @@ export function renderUsageCard(usage: SessionUsageView): string {
   const lines = [
     `${cyan('[Usage]')}${usage.modelId ? ` ${bold(usage.modelId)}` : ''}`,
     `  当前上下文: ${ctxLine}`,
+    ...(inputLimit === undefined ? [] : [`  有效输入上限: ${formatTokenExact(inputLimit)} tokens`]),
     formatBucket('主代理:', usage.main),
     ...(usage.subagent.inputTokens > 0 ||
     usage.subagent.outputTokens > 0 ||
