@@ -974,6 +974,32 @@ it('moves from the highlighted completion after telemetry removes candidates', a
   }
 });
 
+it.each([
+  { terminal: 'kitty', up: '\x1b[1;1:9A', down: '\x1b[1;1:9B' },
+  { terminal: 'rxvt', up: '\x1b[a', down: '\x1b[b' },
+])('navigates the slash palette with $terminal arrows', ({ up, down }) => {
+  const { output, screen } = captureScreen();
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model() });
+  try {
+    tui.enter();
+    process.stdin.emit('data', '/');
+    expect(screen()).toContain(`▸ ${SLASH_COMMAND_HINTS[0]!.command}`);
+    process.stdin.emit('data', up);
+    expect(screen()).toContain(`▸ ${SLASH_COMMAND_HINTS.at(-1)!.command}`);
+    expect(screen()).not.toContain('/9A');
+    process.stdin.emit('data', down);
+    expect(screen()).toContain(`▸ ${SLASH_COMMAND_HINTS[0]!.command}`);
+    expect(screen()).not.toContain('/9B');
+  } finally {
+    tui.leave();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
 it('preserves explicit slash arguments separated by Unicode whitespace when completing or submitting', async () => {
   const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);

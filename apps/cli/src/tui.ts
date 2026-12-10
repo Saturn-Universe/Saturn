@@ -51,7 +51,8 @@ import {
 } from './slash-commands.js';
 import type { ResumeSessionPage } from './slash-commands.js';
 import { pausePrompt } from './reconcile-command.js';
-import { createTerminalInput, decodeEnhancedKey } from './terminal-input.js';
+import { createTerminalInput } from './terminal-input.js';
+import { decodeKeySequence } from './terminal-keys.js';
 import { renderMarkdown } from './markdown.js';
 import { formatDuration, spinnerFrameMs } from './duration.js';
 import { copySelection, selectRows } from './terminal-selection.js';
@@ -2675,9 +2676,14 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   readline.emitKeypressEvents(keyboardInput);
   const terminalInput = createTerminalInput(
     (text) => {
-      const enhanced = decodeEnhancedKey(text);
-      if (enhanced) onKeypress(enhanced.text, enhanced.key);
-      else keyboardInput.write(text);
+      const decoded = decodeKeySequence(text);
+      if (decoded) {
+        if (!decoded.release) onKeypress(decoded.text, decoded.key);
+        return;
+      }
+      // Readline can emit the suffix of an unrecognized CSI sub-parameter as typed text.
+      if (text.startsWith('\x1b[') && text.includes(':')) return;
+      keyboardInput.write(text);
     },
     ({ x, y, direction }) => {
       if (sideQuestion) {

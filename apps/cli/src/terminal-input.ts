@@ -1,39 +1,10 @@
 import { StringDecoder } from 'node:string_decoder';
-import type { Key } from 'node:readline';
 
 const mousePrefix = '\x1b[<';
 const mouseReport = /^(\d{1,3});(\d{1,7});(\d{1,7})([Mm])$/;
 const partialReportTimeout = 50;
 const csi = '\x1b[';
 const csiFields = /^[0-?]*[ -/]*/;
-
-export function decodeEnhancedKey(sequence: string): { text?: string; key: Key } | undefined {
-  const kitty = /^\x1b\[(\d+)(?::[\d:]*)?(?:;(\d+)(?::[12])?)?u$/.exec(sequence);
-  const xterm = /^\x1b\[27;(\d+);(\d+)~$/.exec(sequence);
-  if (!kitty && !xterm) return;
-  const code = Number(kitty?.[1] ?? xterm?.[2]);
-  if (code > 0x10ffff) return;
-  const modifiers = Number(kitty?.[2] ?? xterm?.[1] ?? 1) - 1;
-  const ctrl = Boolean(modifiers & 4);
-  const meta = Boolean(modifiers & (2 | 32));
-  const shift = Boolean(modifiers & 1);
-  const char = String.fromCodePoint(code);
-  const aliases: Partial<Record<number, string>> = {
-    8: 'backspace',
-    9: 'tab',
-    10: 'enter',
-    13: 'return',
-    27: 'escape',
-    32: 'space',
-    127: 'backspace',
-    57414: 'return',
-  };
-  const name = aliases[code] ?? char.toLowerCase();
-  const key = { sequence, name, ctrl, meta, shift };
-  return !ctrl && !meta && code >= 32 && code !== 127 && !(code >= 57344 && code <= 63743)
-    ? { key, text: char }
-    : { key };
-}
 
 export interface TerminalWheelEvent {
   readonly x: number;
