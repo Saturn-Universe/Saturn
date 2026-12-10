@@ -196,3 +196,20 @@ it('cleans a real ownership process after startup timeout and permits reacquisit
   const next = await acquireOwnership(key, root);
   await next.release();
 }, 15000);
+
+it('reports ownership helper spawn failures separately from lock contention', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/ownership-helper-'));
+  vi.stubEnv(process.platform === 'win32' ? 'SystemRoot' : 'PATH', root);
+  try {
+    await expect(acquireOwnership(randomUUID(), root)).rejects.toMatchObject({ code: 'OWNERSHIP_FAILED' });
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it.skipIf(process.platform === 'win32')('reports an inaccessible lock path as a helper failure', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/ownership-path-'));
+  await expect(acquireOwnership(randomUUID(), path.join(root, 'missing'))).rejects.toMatchObject({
+    code: 'OWNERSHIP_FAILED',
+  });
+});

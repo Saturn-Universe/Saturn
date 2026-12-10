@@ -6,9 +6,9 @@ import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { matchesModeSelector, parseHostStatusResult } from '@saturn-universe/protocol';
+import { matchesModeSelector, parseHostStatusResult, workspaceHashKey } from '@saturn-universe/protocol';
 import type { HostStatusSnapshot, ModeSummary, PermissionMode } from '@saturn-universe/protocol';
-import { request } from './client.js';
+import { request, workspaceRoot } from './client.js';
 import { CliError, isHostConnectionError, safeCode } from './cli-diagnostics.js';
 import { sendHostCommand } from './host-command.js';
 
@@ -35,7 +35,7 @@ export function resolveHostReadyTimeoutMs(env: NodeJS.ProcessEnv = process.env):
   const raw = env.SATURN_HOST_READY_TIMEOUT_MS?.trim();
   if (!raw) return DEFAULT_HOST_READY_TIMEOUT_MS;
   const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 1000) {
+  if (!Number.isInteger(parsed) || parsed < 1000 || parsed > 2_147_483_647) {
     return DEFAULT_HOST_READY_TIMEOUT_MS;
   }
   return parsed;
@@ -176,30 +176,106 @@ function waitForChildExit(child: ChildProcess): Promise<void> {
 
 async function probeHost(
   root: string,
-  options: HostLaunchOptions,
+  options: HostLaunchOptions | undefined,
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<ManagedHost> {
   const status = await sendHostCommand(root, { type: 'host.status' }, { timeoutMs, signal });
-  if (options.mode && !matchesModeSelector(options.mode, status.activeMode.ref, status.availableModes)) {
+  signal?.throwIfAborted();
+  if (options?.mode && !matchesModeSelector(options.mode, status.activeMode.ref, status.availableModes)) {
     throw new CliError('MODE_MISMATCH');
+  }
+  if (
+    options &&
+    ((options.config && workspaceHashKey(path.resolve(options.config)) !== status.launch?.configPathKey) ||
+      Boolean(options.allowUnsafeSandboxFallback) !== Boolean(status.launch?.allowUnsafeSandboxFallback))
+  ) {
+    throw new CliError('HOST_CONFIG_MISMATCH');
   }
   return { owned: false, status };
 }
 
-export async function ensureHost(
+export function ensureHost(
   root: string,
   options: HostLaunchOptions = {},
   signal?: AbortSignal,
 ): Promise<ManagedHost> {
-  try {
-    return await probeHost(root, options, 8000, signal);
-  } catch (error) {
-    if (!(error instanceof CliError) || error.code !== 'HOST_UNAVAILABLE') throw error;
-  }
+  return connectOrLaunchHost(root, options, signal, true);
+}
 
-  const hostEntry = await resolveHostEntry();
-  signal?.throwIfAborted();
+async function connectOrLaunchHost(
+  root: string,
+  options: HostLaunchOptions,
+  signal: AbortSignal | undefined,
+  waitForContender: boolean,
+): Promise<ManagedHost> {
+  const timeoutMs = resolveHostReadyTimeoutMs();
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const startup = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const deadline = performance.now() + timeoutMs;
+  try {
+    startup.throwIfAborted();
+    const workspace = await workspaceRoot(root);
+    startup.throwIfAborted();
+    try {
+      return await probeHost(workspace, options, Math.min(8000, timeoutMs), startup);
+    } catch (error) {
+      startup.throwIfAborted();
+      if (
+        !(error instanceof CliError) ||
+        (error.code !== 'HOST_UNAVAILABLE' && (!waitForContender || !isHostConnectionError(error.code)))
+      )
+        throw error;
+    }
+
+    const hostEntry = await resolveHostEntry();
+    try {
+      return await launchHost(workspace, hostEntry, options, startup);
+    } catch (error) {
+      startup.throwIfAborted();
+      if (!waitForContender || !(error instanceof CliError) || error.code !== 'WORKSPACE_OWNED') throw error;
+    }
+
+    // Probe IPC while the winner initializes. A few spaced lock attempts allow a takeover if it exits.
+    const contendedAt = performance.now();
+    const remainingMs = deadline - contendedAt;
+    const takeovers = [Math.min(250, remainingMs / 8), Math.min(2000, remainingMs / 3), remainingMs * 0.75];
+    let nextTakeoverAt = contendedAt + takeovers.shift()!;
+    for (let backoffMs = 50; ; backoffMs = Math.min(500, backoffMs * 2)) {
+      startup.throwIfAborted();
+      try {
+        return await probeHost(workspace, options, 500, startup);
+      } catch (error) {
+        startup.throwIfAborted();
+        if (!(error instanceof CliError) || !isHostConnectionError(error.code)) throw error;
+      }
+      if (performance.now() >= nextTakeoverAt) {
+        try {
+          return await launchHost(workspace, hostEntry, options, startup);
+        } catch (error) {
+          startup.throwIfAborted();
+          if (!(error instanceof CliError) || error.code !== 'WORKSPACE_OWNED') throw error;
+        }
+        nextTakeoverAt = contendedAt + (takeovers.shift() ?? Infinity);
+      }
+      await delay(Math.min(backoffMs, Math.max(0, nextTakeoverAt - performance.now())), undefined, {
+        signal: startup,
+      });
+    }
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (timeout.aborted) throw new CliError('HOST_TIMEOUT');
+    throw error;
+  }
+}
+
+async function launchHost(
+  root: string,
+  hostEntry: string,
+  options: HostLaunchOptions,
+  signal: AbortSignal,
+): Promise<ManagedHost> {
+  signal.throwIfAborted();
   const flags: string[] = [];
   if (options.config) flags.push('--config', options.config);
   if (options.profile) flags.push('--profile', options.profile);
@@ -218,12 +294,6 @@ export async function ensureHost(
   let stderrBuffer = '';
   const status = await new Promise<HostStatusSnapshot | undefined>((resolve, reject) => {
     let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      stopBeforeReady(new CliError('HOST_TIMEOUT'));
-    }, resolveHostReadyTimeoutMs());
 
     const onStdout = (chunk: Buffer | string) => {
       stdoutBuffer += String(chunk);
@@ -274,32 +344,27 @@ export async function ensureHost(
       if (settled) return;
       settled = true;
       cleanup();
-      stopBeforeReady(signal?.reason);
-    };
-
-    function stopBeforeReady(error: unknown) {
       child.stdout.resume();
       child.stderr.resume();
       const exited = waitForChildExit(child);
       if (childIsRunning(child)) child.kill();
-      void exited.then(() => reject(error), reject);
-    }
+      void exited.then(() => reject(signal.reason), reject);
+    };
 
     const cleanup = () => {
-      clearTimeout(timer);
       child.stdout.off('data', onStdout);
       child.stderr.off('data', onStderr);
       child.off('error', onError);
       child.off('close', onClose);
-      signal?.removeEventListener('abort', onAbort);
+      signal.removeEventListener('abort', onAbort);
     };
 
     child.stdout.on('data', onStdout);
     child.stderr.on('data', onStderr);
     child.once('error', onError);
     child.once('close', onClose);
-    signal?.addEventListener('abort', onAbort, { once: true });
-    if (signal?.aborted) onAbort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
   });
 
   // Drain remaining stdio streams so child buffers never block.
@@ -450,7 +515,7 @@ export async function restartProviderHost(
 ): Promise<ManagedHost> {
   if (!currentHost) {
     try {
-      currentHost = await probeHost(root, {}, HOST_SHUTDOWN_REQUEST_TIMEOUT_MS);
+      currentHost = await probeHost(root, undefined, HOST_SHUTDOWN_REQUEST_TIMEOUT_MS);
     } catch (error) {
       if (!(error instanceof CliError) || error.code !== 'HOST_UNAVAILABLE') throw error;
       // There is no epoch to stop. A concurrent startup may still win the workspace lock.
@@ -474,7 +539,8 @@ async function connectWithRetry(root: string, options: HostLaunchOptions, signal
   for (;;) {
     signal?.throwIfAborted();
     try {
-      return await ensureHost(root, options, signal);
+      // Recovery already has a lock retry deadline from the shutdown path.
+      return await connectOrLaunchHost(root, options, signal, false);
     } catch (error) {
       signal?.throwIfAborted();
       const remaining = deadline - performance.now();

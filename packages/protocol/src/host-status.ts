@@ -46,6 +46,10 @@ export interface HostStatusFields extends HostModelDisplay {
   readonly epoch: number;
   readonly cursor: string;
   readonly configSource?: string;
+  readonly launch?: {
+    readonly configPathKey?: string;
+    readonly allowUnsafeSandboxFallback: boolean;
+  };
   readonly workspaceTools?: boolean;
   readonly defaultProfile?: string;
   readonly selectedProfile?: string;
@@ -88,6 +92,15 @@ const hostStatus = z.object({
   epoch: z.number().int().positive(),
   cursor: z.custom<string>(isEventPosition),
   configSource: z.string().optional(),
+  launch: z
+    .object({
+      configPathKey: z
+        .string()
+        .regex(/^[a-f0-9]{64}$/)
+        .optional(),
+      allowUnsafeSandboxFallback: z.boolean(),
+    })
+    .optional(),
   workspaceTools: z.boolean().optional(),
   defaultProfile: z.string().optional(),
   selectedProfile: z.string().optional(),

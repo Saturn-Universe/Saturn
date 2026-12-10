@@ -15,7 +15,7 @@ import {
 } from '@saturn-universe/core';
 import { openSqliteStore } from '@saturn-universe/storage/open';
 import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
-import { resolveHostEndpoint } from '@saturn-universe/protocol/host-bootstrap';
+import { resolveHostEndpoint, workspaceHashKey } from '@saturn-universe/protocol/host-bootstrap';
 import type { HostStatusSnapshot } from '@saturn-universe/protocol';
 import { acquireOwnership } from './ownership.js';
 import type { ReplyWriter as HostReplyWriter } from './ipc.js';
@@ -105,12 +105,17 @@ async function main(): Promise<void> {
       latestCursor = cursor;
     });
     const { version: hostVersion } = createRequire(import.meta.url)('../package.json') as { version: string };
+    const launch = {
+      ...(args.configFile ? { configPathKey: workspaceHashKey(path.resolve(args.configFile)) } : {}),
+      allowUnsafeSandboxFallback: Boolean(args.allowUnsafeSandboxFallback),
+    };
     const statusSnapshot = () =>
       ({
         hostVersion,
         epoch: store!.epoch,
         cursor: latestCursor,
         ...runtime.status,
+        launch,
       }) satisfies HostStatusSnapshot;
     const [
       { ReplyWriter, receiveCommands, commandFailure },

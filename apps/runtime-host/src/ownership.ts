@@ -5,6 +5,9 @@ import { RuntimeError } from '@saturn-universe/core';
 import { windowsPowerShell, pipeScriptArgs } from '@saturn-universe/protocol/host-bootstrap';
 import { windowsGatewayGrant } from './gateway-ipc.js';
 
+// flock uses sysexits codes for its own failures, including 73 for EX_CANTCREAT.
+const OWNERSHIP_CONFLICT_EXIT_CODE = process.platform === 'win32' ? 73 : 200;
+
 export async function acquireOwnership(
   key: string,
   dataDir: string,
@@ -54,6 +57,8 @@ function startOwner(key: string, dataDir: string): ChildProcessWithoutNullStream
       // exec keeps the lock descriptor in the observed process; killing a flock parent can orphan its lock holder.
       [
         '-n',
+        '-E',
+        String(OWNERSHIP_CONFLICT_EXIT_CODE),
         '--no-fork',
         path.join(dataDir, 'host.lock'),
         'sh',
@@ -70,7 +75,7 @@ $m=[Threading.Mutex]::new($false,$env:SATURN_MUTEX_NAME)
 $held=$false
 try {
   try { $held=$m.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held=$true }
-  if (-not $held) { exit 73 }
+  if (-not $held) { exit ${OWNERSHIP_CONFLICT_EXIT_CODE} }
   [Console]::Out.WriteLine('OWNED')
   [Console]::Out.Flush()
   $line=[Console]::In.ReadLine()
@@ -103,15 +108,16 @@ function waitForReply(
       clearTimeout(timer);
       child.stdout.off('data', data);
       child.off('error', error);
-      child.off('exit', exit);
+      child.off('close', close);
     };
     const error = () => {
       cleanup();
-      reject(new RuntimeError('WORKSPACE_OWNED', 'OS ownership process failed'));
+      reject(new RuntimeError('OWNERSHIP_FAILED', 'OS ownership process failed'));
     };
-    const exit = () => {
+    const close = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (expected !== 'OWNED' || signal || code !== OWNERSHIP_CONFLICT_EXIT_CODE) return error();
       cleanup();
-      reject(new RuntimeError('WORKSPACE_OWNED', 'Workspace is already owned or OS ownership failed'));
+      reject(new RuntimeError('WORKSPACE_OWNED', 'Workspace is already owned'));
     };
     const data = (chunk: Buffer) => {
       buffer += chunk.toString();
@@ -121,7 +127,11 @@ function waitForReply(
         resolve();
       } else {
         cleanup();
-        reject(new Error('Windows ownership helper failed to apply gateway access'));
+        reject(
+          expected === 'OWNED'
+            ? new RuntimeError('OWNERSHIP_FAILED', 'Invalid OS ownership response')
+            : new Error('Windows ownership helper failed to apply gateway access'),
+        );
       }
     };
     const timer = setTimeout(() => {
@@ -132,9 +142,9 @@ function waitForReply(
           : new Error('Windows gateway access timed out'),
       );
     }, timeoutMs);
-    if (child.exitCode !== null || child.signalCode !== null) return exit();
+    if (child.exitCode !== null || child.signalCode !== null) return close(child.exitCode, child.signalCode);
     child.once('error', error);
-    child.once('exit', exit);
+    child.once('close', close);
     child.stdout.on('data', data);
   });
 }
