@@ -1234,7 +1234,13 @@ describe('Durable model and tool execution', () => {
       },
       model: (body, index) => {
         if (JSON.stringify(body).includes('You are compacting earlier conversation history'))
-          return { response: nativeResponse([textItem(`User constraint to retain: ${constraint}`)]) };
+          return {
+            response: nativeResponse([
+              textItem(
+                `## Source 1\nUser constraint to retain: ${constraint}\n\n## Source 2\nEarlier task request.`,
+              ),
+            ]),
+          };
         if (index === 3) return { status: 400, text: '{"error":{"code":"context_length_exceeded"}}' };
         const text =
           [earlierDetail, 'Earlier progress.', recentDetail][index] ?? 'Completed after compaction.';

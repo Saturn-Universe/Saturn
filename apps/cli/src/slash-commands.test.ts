@@ -1092,6 +1092,39 @@ describe('/effort, /usage, bare /compact, and removed commands', () => {
 });
 
 describe('/compact arguments', () => {
+  it('reports retained history when there is no current run or eligible prefix', async () => {
+    const state = createState();
+    const { hooks, lines } = createHooks();
+    await expect(handleSlashCommand('/compact', state, hooks)).resolves.toBe('continue');
+    expect(hooks.ensureConnected).not.toHaveBeenCalled();
+
+    state.lastRunId = 'run-recent';
+    vi.mocked(client.request).mockResolvedValueOnce({
+      requestId: 'short-history',
+      ok: false,
+      error: new CliError('COMPACTION_FAILED', 'short-history', false, {
+        kind: 'compaction_failed',
+        reason: 'no_safe_prefix',
+      }),
+    });
+    await expect(handleSlashCommand('/compact', state, hooks)).resolves.toBe('continue');
+    expect(lines).toEqual(Array(2).fill('暂无可压缩的历史，已保留最近对话。'));
+  });
+
+  it.each([
+    new CliError('INVALID_COMMAND'),
+    new CliError('COMPACTION_FAILED', 'summary-failed', false, {
+      kind: 'compaction_failed',
+      reason: 'summary_call_failed',
+    }),
+  ])('keeps compaction command failures actionable (%s)', async (error) => {
+    const state = { ...createState(), lastRunId: 'run-recent' };
+    const { hooks, lines } = createHooks();
+    vi.mocked(client.request).mockResolvedValueOnce({ requestId: 'compact-failure', ok: false, error });
+    await expect(handleSlashCommand('/compact', state, hooks)).rejects.toBe(error);
+    expect(lines).toEqual([]);
+  });
+
   it.each([
     { text: 'run-target', runId: 'run-target', fields: {} },
     { text: 'turn-1', runId: 'run-recent', fields: { throughTurnId: 'turn-1' } },

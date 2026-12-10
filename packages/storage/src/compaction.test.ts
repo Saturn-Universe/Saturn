@@ -2,7 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { canonicalJson, eventPositionCodec, slimModelRequest } from '@saturn-universe/core';
+import {
+  COMPACTION_SUMMARY_MARKER,
+  canonicalJson,
+  eventPositionCodec,
+  slimModelRequest,
+} from '@saturn-universe/core';
 import type {
   AgentId,
   AgentSessionId,
@@ -740,6 +745,36 @@ describe('storage & projection compaction regression', () => {
         `req-${steps - 1}`,
         `msg-asst-${steps - 1}`,
       ]);
+
+      const source = surfaceView.items.filter(({ active }) => active).map(({ message }) => message);
+      const { runId: _scopeRun, ...surfaceScope } = agentScope;
+      await commitBatch(
+        [
+          ev('surface.compacted', surfaceScope, {
+            compaction: {
+              id: 'legacy-compaction',
+              expectedSurfaceSeq: asSeq,
+              replacedMessageIds: source.map(({ id }) => id),
+              sourceDigest: hash(source),
+              replacement: {
+                id: 'legacy-summary' as MessageId,
+                agentSessionId,
+                runId,
+                turnId,
+                role: 'user',
+                content: [{ type: 'text', text: `${COMPACTION_SUMMARY_MARKER}\nRecorded work.` }],
+              },
+            },
+          }),
+        ],
+        [{ kind: 'agent_session', id: agentSessionId, lastSeq: asSeq }],
+      );
+      await store.close();
+      store = await openSqliteStore({ filename, instanceId: 'compact-3' });
+      expect((await store.sessionUsage(sessionId)).latestCompaction).toEqual({
+        completedAt: time,
+        replacedCount: source.length,
+      });
     } finally {
       await store.close();
       await rm(dir, { recursive: true, force: true });

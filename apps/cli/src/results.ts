@@ -22,6 +22,7 @@ export interface CliResult
     Partial<Pick<HostCommandResults['surface.compact'], 'compactionId' | 'replacedCount'>> {
   help?: string;
   workspaceId?: string;
+  compacted?: false;
   cursor?: string;
   events?: readonly RenderProgressEvent[];
   epoch?: HostCommandResults['host.status']['epoch'];

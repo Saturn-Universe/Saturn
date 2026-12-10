@@ -82,6 +82,8 @@ it(
     vi.stubEnv('PROGRESS_FIXTURE_KEY', 'synthetic-progress-key');
     const capabilities = {
       ...defaultCapabilities,
+      contextWindow: 272_000,
+      maxOutputTokens: 10_000,
       tools: true,
       responses: {
         ...defaultCapabilities.responses,
@@ -110,6 +112,7 @@ it(
           },
           modes: {
             'default@1': {
+              compaction: { threshold_ratio: 0.8, headroom_ratio: 0 },
               plugins: {
                 telemetry_fixture: {
                   enabled: false,
@@ -259,6 +262,16 @@ it(
       const { sessionId } = (await send({ type: 'session.create', workspaceId, title: 'Live team' })) as {
         sessionId: SessionId;
       };
+      const queryUsage = async () => {
+        const query = { type: 'session.usage', sessionId } as const;
+        const result = await send(query);
+        expect(validHostCommandResult(query, result)).toBe(true);
+        return result as unknown as SessionUsageReport;
+      };
+      expect(await queryUsage()).toMatchObject({
+        contextWindow: 272_000,
+        autoCompaction: { enabled: true, thresholdTokens: 217_600 },
+      });
       const { runId } = (await send({
         type: 'run.submit',
         input: {
@@ -267,6 +280,7 @@ it(
           content: [{ type: 'text', text: 'TELEMETRY_ROOT_TASK' }],
           config: {
             streamText: true,
+            compaction: { thresholdRatio: 0.95, headroomRatio: 0.1, maxHeadroomTokens: 40_000 },
             team: {
               concurrency: 2,
               members: [
@@ -351,9 +365,11 @@ it(
         lastInputTokens: 20,
         lastOutputTokens: 10,
       });
-      const usage = (await send({ type: 'session.usage', sessionId })) as unknown as SessionUsageReport;
+      const usage = await queryUsage();
       expect(usage.sessionId).toBe(sessionId);
       expect(usage.contextWindow).toBe(capabilities.contextWindow);
+      expect(usage.autoCompaction).toEqual({ enabled: true, thresholdTokens: 235_743 });
+      expect(usage.latestCompaction).toBeUndefined();
       expect(usage.main.inputTokens).toBeGreaterThanOrEqual(20);
       expect(usage.main.outputTokens).toBeGreaterThanOrEqual(10);
       expect(usage.subagent.requests).toBeGreaterThanOrEqual(2);
@@ -362,6 +378,8 @@ it(
       expect(usage.latest).toMatchObject({
         inputTokens: 20,
         outputTokens: 10,
+        windowInputTokens: 261_936,
+        estimatedInputTokens: expect.any(Number),
       });
       const { requestId, agentSessionId } = thinkAgent;
       const text = 'Reviewing the evidence and recording the result';
@@ -381,6 +399,32 @@ it(
           expect.objectContaining({ role: 'assistant', text: 'Complete' }),
         ],
       });
+      const { route } = await store.environmentReader.load(runId);
+      const active = (await store.surfaceReader.read(route.agentSessionId)).items.filter(
+        (item) => item.active,
+      );
+      const receipt = await send({
+        type: 'surface.compact',
+        runId,
+        throughTurnId: active.at(-1)!.message.turnId,
+        summary: 'Recorded the team responses.',
+      });
+      expect(receipt).toMatchObject({ replacedCount: active.length });
+      expect((await queryUsage()).latestCompaction).toEqual({
+        completedAt: expect.any(String),
+        trigger: 'manual',
+        replacedCount: active.length,
+      });
+      await send({
+        type: 'run.submit',
+        input: {
+          workspaceId,
+          sessionId,
+          content: [{ type: 'text', text: 'Finish the review.' }],
+          config: { compaction: { enabled: false } },
+        },
+      });
+      expect((await queryUsage()).autoCompaction).toEqual({ enabled: false });
     } finally {
       releaseTool();
       finishThinking?.();

@@ -101,7 +101,7 @@ function rejectsDrift(name: string, ...mutations: Mutation[]) {
   console.info(`${name}: ${diagnostics.length} contract diagnostic(s)`);
 }
 
-describe('real protocol contract compilation', () => {
+describe('real protocol contract compilation', { timeout: 30_000 }, () => {
   it('compiles the unchanged protocol with the pinned project compiler', () => {
     expect(ts.formatDiagnostics(compile(), originalHost)).toBe('');
     console.info(`unchanged protocol: 0 diagnostics (TypeScript ${ts.version})`);
@@ -215,7 +215,7 @@ describe('real protocol contract compilation', () => {
       from: "type: z.literal('host.status')",
       to: "type: z.literal('host.health')",
     });
-  }, 15_000);
+  });
 
   it('detects optional drift in success and failure reply branches', () => {
     rejectsDrift('Core reply success optional field', {

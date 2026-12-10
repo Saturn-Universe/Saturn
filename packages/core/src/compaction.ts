@@ -14,10 +14,12 @@ export const DEFAULT_SUMMARY_PREFLIGHT_WINDOW_RATIO = 0.75;
 export const DEFAULT_SUMMARY_MAX_HALVINGS = 3;
 
 export const compactionFailureReasons = [
+  'no_safe_prefix',
   'gateway_generate_unavailable',
   'preflight_window_insufficient',
   'incomplete_summary',
   'empty_summary',
+  'summary_coverage_incomplete',
   'summary_not_shorter',
   'summary_timeout',
   'summary_cancelled',

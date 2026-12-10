@@ -632,6 +632,12 @@ export interface SessionUsageSummary {
   readonly latest?: SessionUsageCounts & {
     readonly outputTokensPerSec?: number;
     readonly windowInputTokens?: number;
+    readonly estimatedInputTokens?: number;
+  };
+  readonly latestCompaction?: {
+    readonly completedAt: ISODateTime;
+    readonly trigger?: SurfaceCompaction['trigger'];
+    readonly replacedCount: number;
   };
   readonly main: SessionUsageBucket;
   readonly subagent: SessionUsageBucket;
@@ -1176,6 +1182,7 @@ export interface SurfaceCompaction {
   readonly sourceDigest: string;
   readonly summaryModelRef?: string;
   readonly boundary?: 'turn' | 'step_prefix';
+  readonly trigger?: 'manual' | 'automatic' | 'background';
 }
 export interface SurfaceToolResultPruning {
   readonly emergencyToolCallIds?: readonly ToolCallId[];

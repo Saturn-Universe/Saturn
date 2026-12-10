@@ -79,23 +79,28 @@ export function createPromptComposer(hash: Hash): PromptComposer {
   };
 }
 const maxSharedWindowOutput = 131_072;
+const defaultSafetyMargin = 64;
 
-function outputReserve(
+export function planContextWindow(
   capabilities: { contextWindow: number; maxOutputTokens: number },
-  desired: number,
-  safetyMargin: number,
-): number {
+  desiredOutputTokens = capabilities.maxOutputTokens,
+  safetyMargin = defaultSafetyMargin,
+): { readonly outputTokens: number; readonly windowInputTokens: number } {
   const { contextWindow, maxOutputTokens } = capabilities;
   const limit =
     maxOutputTokens >= contextWindow ? Math.floor((contextWindow - safetyMargin) / 2) : maxOutputTokens;
-  return Math.min(desired, limit, maxSharedWindowOutput);
+  const outputTokens = Math.min(desiredOutputTokens, limit, maxSharedWindowOutput);
+  return { outputTokens, windowInputTokens: contextWindow - outputTokens - safetyMargin };
 }
 
 export function createTokenBudgetManager(): TokenBudgetManager {
   return {
     plan({ capabilities, remainingRunTokens, desiredOutputTokens, safetyMargin }) {
-      const outputTokens = outputReserve(capabilities, desiredOutputTokens, safetyMargin);
-      const windowInputTokens = capabilities.contextWindow - outputTokens - safetyMargin;
+      const { outputTokens, windowInputTokens } = planContextWindow(
+        capabilities,
+        desiredOutputTokens,
+        safetyMargin,
+      );
       if (outputTokens < 1 || windowInputTokens < 1)
         throw new RuntimeError('CONTEXT_BUDGET_EXCEEDED', 'no input/output budget');
       const unlimited = remainingRunTokens === Infinity;
@@ -465,23 +470,20 @@ export function createContextComposer(
           .sort((a, b) => a.remaining - b.remaining)[0];
     const remaining = tokenBudget?.remaining ?? Infinity;
     const desiredOutputTokens = side ? 512 : (d.desiredOutputTokens ?? capabilities.maxOutputTokens);
-    const safetyMargin = d.safetyMargin ?? 64;
-    const output = outputReserve(capabilities, desiredOutputTokens, safetyMargin);
-    if (
-      tokenBudget &&
-      remaining <= output &&
-      output > 0 &&
-      capabilities.contextWindow > output + safetyMargin
-    )
-      throw runTokenError(1, output);
+    const safetyMargin = d.safetyMargin ?? defaultSafetyMargin;
+    const { outputTokens, windowInputTokens } = planContextWindow(
+      capabilities,
+      desiredOutputTokens,
+      safetyMargin,
+    );
+    if (tokenBudget && remaining <= outputTokens && outputTokens > 0 && windowInputTokens > 0)
+      throw runTokenError(1, outputTokens);
     const budget = budgetManager.plan({
       capabilities,
       remainingRunTokens: remaining,
       desiredOutputTokens,
       safetyMargin,
     });
-    const windowInputTokens =
-      budget.history.contextWindow - budget.outputTokens - budget.history.safetyMargin;
     while (true) {
       const { systemPrompt } = promptComposer.compose(prompt);
       const orderedBackground = [...background].sort(

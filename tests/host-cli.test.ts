@@ -8,7 +8,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { once } from 'node:events';
-import { parseHostStatusResult, resolveHostEndpoint } from '@saturn-universe/protocol';
+import { maxFrameBytes, parseHostStatusResult, resolveHostEndpoint } from '@saturn-universe/protocol';
 import { request } from '../apps/cli/dist/client.js';
 import { stopHost } from '../apps/cli/dist/host-launcher.js';
 import { config } from './fixtures/event-fixtures.js';
@@ -271,6 +271,142 @@ it('exec honors a workspace permission default without a CLI flag', async () => 
     await fixture.close();
   }
 }, 25000);
+
+function invokeTaskCli(root: string, env: NodeJS.ProcessEnv, args: string[], stdin?: string | Buffer) {
+  const child = execute(process.execPath, ['apps/cli/dist/index.js', '-C', root, ...args, '--json'], {
+    env,
+    windowsHide: true,
+    timeout: 15000,
+  });
+  if (stdin !== undefined) {
+    child.child.stdin?.on('error', () => {
+      /* A CLI that rejects oversized input can close the pipe early. */
+    });
+    child.child.stdin?.end(stdin);
+  }
+  return child.then(
+    ({ stdout }) => ({
+      exitCode: 0,
+      frames: stdout
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line)),
+    }),
+    (error: { code: unknown; stdout: string }) => {
+      if (typeof error.code !== 'number') throw error;
+      return {
+        exitCode: error.code,
+        frames: error.stdout
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line)),
+      };
+    },
+  );
+}
+
+it('exec and submit preserve UTF-8 file or stdin text and select the exact explicit Host config', async () => {
+  const root = await realpath(await mkdtemp(path.resolve('.tmp/host-headless-explicit-')));
+  const fixture = await modelFixture((body) => ({
+    response: nativeResponse([textItem('Done')], { model: String(body.model) }),
+  }));
+  const env = fixtureProcessEnvironment({ ...process.env, SATURN_HOME: path.join(root, 'user') });
+  const config = path.join(root, 'explicit config.toml');
+  const otherConfig = path.join(root, 'another config.toml');
+  const configText = `version = 1
+default_profile = "fixture/explicit-model"
+[providers.fixture]
+protocol = "openai-responses"
+base_url = ${JSON.stringify(fixture.baseURL)}
+credential_ref = "none"
+models = ["explicit-model"]
+[run_defaults]
+permission_mode = "strict"
+`;
+  const filename = path.join(root, 'task prompt.md');
+  const filePrompt =
+    '\ufeff  请保留原始格式\r\n```ts\r\nconst text = "原文";\r\n```\r\n' + 'source line\r\n'.repeat(3000);
+  const stdinPrompt = '说明 "你好"\n\n```sh\necho 🪐\n```\n  \n';
+  try {
+    await Promise.all([
+      writeFile(config, configText),
+      writeFile(otherConfig, configText),
+      writeFile(filename, filePrompt),
+    ]);
+    const run = (args: string[], input?: string) => invokeTaskCli(root, env, args, input);
+    const relativeConfig = path.relative(process.cwd(), config);
+    const relativePrompt = path.relative(process.cwd(), filename);
+    const exec = await run(['exec', '--config', relativeConfig, '--text-file', relativePrompt]);
+    expect(exec.exitCode).toBe(0);
+    expect(exec.frames.at(-1)).toMatchObject({ type: 'result', result: { status: 'completed' } });
+    const before = (await ipc(root, { type: 'host.status' })).result;
+
+    const submit = await run(['--config', relativeConfig, 'submit', '--stdin'], stdinPrompt);
+    expect(submit).toMatchObject({
+      exitCode: 0,
+      frames: [{ ok: true, result: { runId: expect.any(String) } }],
+    });
+    await expect(run(['wait', submit.frames[0].result.runId])).resolves.toMatchObject({ exitCode: 0 });
+    expect((await ipc(root, { type: 'host.status' })).result).toMatchObject({ epoch: before.epoch });
+    expect(fixture.requests).toHaveLength(2);
+    for (const [index, prompt] of [filePrompt, stdinPrompt].entries()) {
+      expect(fixture.requests[index]!.body.model).toBe('explicit-model');
+      expect(JSON.stringify(fixture.requests[index]!.body.input)).toContain(JSON.stringify(prompt));
+    }
+
+    for (const args of [
+      ['--config', otherConfig, 'exec', '--text', 'Do not submit'],
+      ['submit', '--start-host', '--config', otherConfig, '--text', 'Do not submit'],
+      ['submit', '--config', otherConfig, '--text', 'Do not submit'],
+    ]) {
+      await expect(run(args)).resolves.toMatchObject({
+        exitCode: 3,
+        frames: [
+          { ok: false, error: { code: 'HOST_CONFIG_MISMATCH', detail: expect.stringContaining('TOML') } },
+        ],
+      });
+    }
+    expect((await ipc(root, { type: 'host.status' })).result).toMatchObject({ epoch: before.epoch });
+    expect(fixture.requests).toHaveLength(2);
+  } finally {
+    await stopHost(root).catch(() => undefined);
+    await fixture.close();
+  }
+}, 35000);
+
+it('rejects invalid submission sources before starting a Host and reports structured errors', async () => {
+  const root = await realpath(await mkdtemp(path.resolve('.tmp/host-headless-prompt-errors-')));
+  const env = fixtureProcessEnvironment({ ...process.env, SATURN_HOME: path.join(root, 'user') });
+  const invalidUtf8 = path.join(root, 'invalid.md');
+  const oversized = path.join(root, 'oversized.md');
+  await Promise.all([
+    writeFile(invalidUtf8, Buffer.from([0xc0, 0xaf])),
+    // JSON escaping can exceed the Host frame limit even when the source file fits.
+    writeFile(oversized, '\0'.repeat(Math.ceil(maxFrameBytes / 6))),
+  ]);
+  const cases: [args: string[], message: string, stdin?: string | Buffer][] = [
+    [['exec'], '选择一种'],
+    [['exec', '--text', 'task', '--stdin'], '选择一种'],
+    [['submit', '--text-file', oversized, '--stdin'], '选择一种'],
+    [['submit', '--text-file', path.join(root, 'missing.md')], '无法读取 --text-file'],
+    [['exec', '--text-file', root], '普通文件'],
+    [['submit', '--text-file', invalidUtf8], 'UTF-8'],
+    [['submit', '--text-file', oversized], '8 MiB'],
+    [['exec', '--stdin'], '内容为空', ' \r\n  '],
+    [['submit', '--stdin'], '8 MiB', Buffer.alloc(maxFrameBytes + 1, 'x')],
+  ];
+  await Promise.all(
+    cases.map(async ([flags, message, stdin]) => {
+      await expect(invokeTaskCli(root, env, [...flags, '--start-host'], stdin)).resolves.toMatchObject({
+        exitCode: 2,
+        frames: [
+          { ok: false, error: { code: 'USAGE', detail: expect.stringContaining(message), retryable: false } },
+        ],
+      });
+    }),
+  );
+  await expect(ipc(root, { type: 'host.status' })).rejects.toMatchObject({ code: 'HOST_UNAVAILABLE' });
+}, 20000);
 
 it.each(['workspace', 'environment'])(
   'exec sends no Authorization for a local keyless provider from %s',

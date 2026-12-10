@@ -10,19 +10,22 @@ type HelpTopic = {
         Record<string, readonly [options: string, summary: string, example?: string]>
       >;
     }
-  | { readonly options: string }
+  | { readonly options: string; readonly notes?: string }
 );
+
+const promptOptions = '(--text "内容" | --text-file FILE | --stdin)';
+const configPlacement = '--config FILE 可以放在子命令前或后。相对路径以命令运行目录为准。';
 
 const topics: Readonly<Record<string, HelpTopic>> = {
   exec: {
     summary: '在无人值守环境中执行任务并跟踪到结束',
-    options:
-      '--text "内容" [--mode MODE] [--profile PROFILE] [--permission-mode strict|default|full] [--timeout-ms MS] [--json]',
+    options: `${promptOptions} [--config FILE] [--mode MODE] [--profile PROFILE] [--permission-mode strict|default|full] [--timeout-ms MS] [--json]`,
+    notes: configPlacement + ' --stdin 从管道或重定向读取 UTF-8 文本。',
   },
   submit: {
     summary: '提交任务并返回 Run ID',
-    options:
-      '--text "内容" [--mode MODE] [--permission-mode strict|default|full] [--non-interactive] [--start-host] [--json]',
+    options: `${promptOptions} [--config FILE] [--mode MODE] [--permission-mode strict|default|full] [--non-interactive] [--start-host] [--json]`,
+    notes: configPlacement + ' --stdin 从管道或重定向读取 UTF-8 文本。需要启动 Host 时加 --start-host。',
   },
   update: { summary: '检查并安装 Saturn 更新', options: '' },
   shutdown: { summary: '关闭当前工作区 Host', options: '' },
@@ -177,7 +180,7 @@ export const help = [
   '  --profile PROFILE      选择主模型配置',
   '  --task-profile NAME    选择任务配置',
   '  --skill SKILL           启用 Skill，可重复传入',
-  '  --config FILE           使用指定的 TOML 配置',
+  '  --config FILE           为本地工作台、exec、submit 或 host 指定 TOML 配置',
   '',
   ...Object.entries(topics).map(([name, { summary }]) => '  saturn ' + name.padEnd(16) + summary),
   '',
@@ -235,7 +238,12 @@ export function topicHelp(topic?: string, action?: string): string {
   const command = `saturn ${topic}`;
   if ('options' in entry) {
     if (action !== undefined) throw new CliError('USAGE');
-    return [summary, '', `  ${command} ${entry.options}`].join('\n');
+    return [
+      summary,
+      '',
+      `  ${command} ${entry.options}`.trimEnd(),
+      ...(entry.notes ? ['', entry.notes] : []),
+    ].join('\n');
   }
   const { actions } = entry;
   if (action !== undefined) {

@@ -4,11 +4,13 @@ import { randomUUID, createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
+import { planContextWindow } from '@saturn-universe/context';
 import {
   RuntimeError,
   agentExecutionRole,
   canonicalJson,
   configForDerivedAgent,
+  contextCompactionThreshold,
   earlierDeadline,
   isAsyncCoordinatorConfig,
   isTerminalRunStatus,
@@ -67,6 +69,7 @@ import {
   createRunLoop,
   recoverRuntime,
   compactSurface,
+  resolveAutoCompactionOptions,
 } from '@saturn-universe/runtime';
 import { createHostLogger, redactExportValue } from './logger.js';
 import { createBoardGrants } from './board-grants.js';
@@ -2375,6 +2378,7 @@ async function assembleRuntime(
       }
       case 'session.usage': {
         const usage = await store.sessionUsage(command.sessionId);
+        const session = await store.sessionDetails(command.sessionId);
         const targetModel = usage.model ?? saturnModel.defaultModel;
         let contextWindow: number | undefined;
         if (targetModel) {
@@ -2384,34 +2388,48 @@ async function assembleRuntime(
             // Model may no longer be registered; omit contextWindow cleanly.
           }
         }
-        const latestRunId = (await store.sessionDetails(command.sessionId).catch(() => undefined))?.latestRun
-          ?.id;
-        let liveOutputTokensPerSec: number | undefined;
-        if (latestRunId) {
-          const mainEnv = await store.environmentReader.load(latestRunId as RunId).catch(() => undefined);
-          if (mainEnv) {
-            liveOutputTokensPerSec = liveProgress.sessionMetrics(
-              mainEnv.route.agentSessionId,
-            )?.outputTokensPerSec;
+        const env = session.latestRun
+          ? await store.environmentReader
+              .load(
+                session.latestRun.id as RunId,
+                session.member?.agentSessionId as AgentSessionId | undefined,
+              )
+              .catch(() => undefined)
+          : undefined;
+        const sessionMode =
+          resolveModeSelector(session.modeRef ?? activeMode.ref, availableModes) ?? activeMode;
+        const policy = resolveAutoCompactionOptions(env ? env.config.compaction : sessionMode.compaction);
+        let thresholdTokens: number | undefined;
+        if (policy.enabled) {
+          try {
+            const capabilities = env
+              ? resolveFrozenModel(env.config).capabilities
+              : targetModel && saturnModel.providers.resolve(targetModel).capabilities;
+            if (capabilities) {
+              const { windowInputTokens } = planContextWindow(capabilities);
+              if (windowInputTokens > 0)
+                thresholdTokens = contextCompactionThreshold(
+                  capabilities.contextWindow,
+                  windowInputTokens,
+                  policy,
+                );
+            }
+          } catch {
+            // The frozen model may no longer be available.
           }
         }
+        const liveOutputTokensPerSec =
+          env && liveProgress.sessionMetrics(env.route.agentSessionId)?.outputTokensPerSec;
         const report = {
           ...usage,
           ...(targetModel ? { modelId: targetModel.modelId } : {}),
           ...(contextWindow !== undefined ? { contextWindow } : {}),
           ...(targetModel ? saturnModel.pricingForModel(targetModel) : {}),
-          ...(liveOutputTokensPerSec !== undefined
-            ? {
-                latest: {
-                  ...usage.latest,
-                  inputTokens: usage.latest?.inputTokens ?? 0,
-                  cachedInputTokens: usage.latest?.cachedInputTokens ?? 0,
-                  outputTokens: usage.latest?.outputTokens ?? 0,
-                  reasoningTokens: usage.latest?.reasoningTokens ?? 0,
-                  outputTokensPerSec: liveOutputTokensPerSec,
-                },
-              }
-            : {}),
+          autoCompaction: {
+            enabled: policy.enabled,
+            ...(thresholdTokens === undefined ? {} : { thresholdTokens }),
+          },
+          ...(liveOutputTokensPerSec === undefined ? {} : { liveOutputTokensPerSec }),
         } satisfies SessionUsageReport;
         return report as unknown as JsonValue;
       }

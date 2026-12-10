@@ -21,7 +21,13 @@ import type {
 import { CliError, CommandError, UsageError } from './cli-diagnostics.js';
 import { closestCommand } from './cli-help.js';
 import { configActions, inspectCliConfig } from './config-cli.js';
-import { compactionArguments, compactionOptions, compactionOptionUsage } from './compaction-command.js';
+import {
+  compactionArguments,
+  compactionOptions,
+  compactionOptionUsage,
+  compactRun,
+  nothingToCompact,
+} from './compaction-command.js';
 import type { ChoicePrompt, SlashCommandHint } from './composer.js';
 import {
   ensureHostWorkspace,
@@ -1437,14 +1443,22 @@ export async function handleSlashCommand(
         summary = args.join(' ').trim();
       }
       const parameters = compactionArguments({ 'through-turn': throughTurnId, summary });
+      if (!runId && !state.lastRunId && parameters.throughTurnId === undefined) {
+        hooks.writeLine(nothingToCompact);
+        return 'continue';
+      }
       const target = requireRunId(runId, state);
       await hooks.ensureConnected();
-      const result = await sendHostCommand(state.workdir, {
+      const result = await compactRun(state.workdir, {
         type: 'surface.compact',
         runId: target,
         ...parameters,
       });
-      hooks.writeLine(`Compaction ${result.compactionId} replaced=${result.replacedCount}`);
+      hooks.writeLine(
+        'compacted' in result
+          ? nothingToCompact
+          : `Compaction ${result.compactionId} replaced=${result.replacedCount}`,
+      );
       return 'continue';
     }
 
