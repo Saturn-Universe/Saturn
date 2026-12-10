@@ -473,7 +473,7 @@ it('sorts the Anthropic-compatible compact tool prefix before appending discover
         ],
       },
     },
-  } as ContextProviderInput);
+  } as unknown as ContextProviderInput);
   expect(tools.map(({ wireName }) => wireName)).toEqual(['alpha', 'tool_search', 'zeta', ...discovered]);
 });
 
