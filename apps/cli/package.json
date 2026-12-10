@@ -1,6 +1,6 @@
 {
   "name": "@saturn-universe/cli",
-  "version": "0.1.4-dev.4",
+  "version": "0.1.4-dev.5",
   "description": "Saturn local multi-agent runtime CLI",
   "license": "AGPL-3.0-only",
   "type": "module",
