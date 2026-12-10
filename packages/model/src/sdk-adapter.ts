@@ -144,7 +144,13 @@ export function createSdkSettings(
   const promptCache = connection.promptCache ?? nativeEndpoint;
   const prompt = sdkMessages(request, protocol);
   let sdkPrompt: {
-    system?: string | { role: 'system'; content: string; providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } } };
+    system?:
+      | string
+      | {
+          role: 'system';
+          content: string;
+          providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } };
+        };
     messages: typeof prompt.messages;
   } = prompt;
   if (protocol === 'anthropic' && promptCache === 'anthropic-messages') {
