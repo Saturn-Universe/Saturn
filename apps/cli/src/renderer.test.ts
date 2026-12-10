@@ -86,6 +86,40 @@ it('shows the recorded input budget on the usage card and accepts older usage re
   expect(withInputBudget).toContain('有效输入上限: 868,864 tokens');
 });
 
+it('labels compaction pressure separately from the last completed request and shows persisted results', () => {
+  const usage = {
+    contextWindow: 272_000,
+    main: { inputTokens: 170_000, outputTokens: 3_000, cachedInputTokens: 0, reasoningTokens: 0 },
+    subagent: { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, reasoningTokens: 0 },
+    total: { inputTokens: 170_000, outputTokens: 3_000, cachedInputTokens: 0, reasoningTokens: 0 },
+    latest: {
+      inputTokens: 170_000,
+      outputTokens: 3_000,
+      cachedInputTokens: 0,
+      reasoningTokens: 0,
+      estimatedInputTokens: 161_126,
+    },
+  };
+  const latestCompaction = { completedAt: '2026-12-10T01:00:00.000Z', replacedCount: 5 };
+  const card = stripAnsi(
+    renderUsageCard({
+      ...usage,
+      autoCompaction: { enabled: true, thresholdTokens: 217_600 },
+      latestCompaction: { ...latestCompaction, trigger: 'automatic' },
+    }),
+  );
+  expect(card).toContain('上次完成请求的上下文 (CTX): 173k / 272k (63.6%)');
+  expect(card).toContain('上次请求的输入估算: 161,126 tokens');
+  expect(card).toContain('自动压缩触发线: 217,600 tokens（发送前估算输入）');
+  expect(card).toContain('最近一次压缩: 2026-12-10T01:00:00.000Z · 自动 · 替换 5 条消息');
+
+  const disabled = stripAnsi(
+    renderUsageCard({ ...usage, autoCompaction: { enabled: false }, latestCompaction }),
+  );
+  expect(disabled).toContain('自动压缩触发线: 已禁用');
+  expect(disabled).toContain('方式未知 · 替换 5 条消息');
+});
+
 it('shows the worker and the completed response count when a worker reaches its round limit', () => {
   const event = {
     type: 'turn.interrupted',

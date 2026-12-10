@@ -27,15 +27,18 @@ import { attach } from './attach.js';
 import { sendHostCommand } from './host-command.js';
 import {
   buildHostSpawnEnv,
+  connectHost,
   ensureHost,
   inspectHostPermission,
   recoverHost,
   resolveHostEntry,
   shouldEnableEnvProxy,
 } from './host-launcher.js';
+import type { HostLaunchOptions } from './host-launcher.js';
 import { renderModelFailure } from './renderer.js';
 import { runConfigCommand } from './config-cli.js';
 import type { CliOutput, CliResult } from './results.js';
+import { readSubmissionPrompt } from './submission-prompt.js';
 import { inspectUserConfig } from './user-config.js';
 import { SATURN_CLI_VERSION } from './version.js';
 import { printUpdateNotice, scheduleUpdateCheck } from './update-notifier.js';
@@ -62,6 +65,7 @@ async function main(): Promise<void> {
     const separator = args.indexOf('--');
     args.splice(separator < 0 ? args.length : separator, 0, flag);
   }
+  prioritizeConfiguredSubmission(args);
   const [head, action] = args;
   const headless =
     head === 'exec' ||
@@ -239,6 +243,7 @@ async function listWorkspaceSessions(root: string) {
 }
 
 async function runFlagFirst(args: string[], workspace?: string): Promise<void> {
+  prioritizeConfiguredSubmission(args);
   const [group, action, ...tail] = args;
   const rootForGroup = () => workspaceRoot(workspace ?? process.cwd());
   const tty = process.stdin.isTTY && process.stdout.isTTY && !json;
@@ -414,6 +419,16 @@ async function runFlagFirst(args: string[], workspace?: string): Promise<void> {
   });
 }
 
+function prioritizeConfiguredSubmission(args: string[]): void {
+  const first = args[0];
+  const offset = first === '--config' ? 2 : first?.startsWith('--config=') ? 1 : 0;
+  const command = args[offset];
+  if (offset && (command === 'exec' || command === 'submit')) {
+    args.splice(offset, 1);
+    args.unshift(command);
+  }
+}
+
 async function runSubcommand(root: string, subArgv: string[]): Promise<void> {
   if (subArgv[0] === 'doctor') {
     const { runDoctorCommand } = await import('./doctor-cli.js');
@@ -421,16 +436,19 @@ async function runSubcommand(root: string, subArgv: string[]): Promise<void> {
     return;
   }
   const args = argumentsFor(subArgv);
-  if (args.name === 'exec') return runManagedExec(root, args);
-  const startHost = args.values['start-host'] && args.name !== 'help' && args.name !== 'shutdown';
-  const launchOptions = {
+  const launchOptions: HostLaunchOptions = {
     detach: true,
-    ...(args.values.mode ? { mode: String(args.values.mode) } : {}),
+    ...(args.values.config ? { config: path.resolve(args.values.config) } : {}),
+    ...(args.values.mode ? { mode: args.values.mode } : {}),
     ...(args.values['allow-unsafe-sandbox-fallback'] ? { allowUnsafeSandboxFallback: true } : {}),
   };
+  if (args.name === 'exec') return runManagedExec(root, args, launchOptions);
+  const startHost = args.values['start-host'] && args.name !== 'help' && args.name !== 'shutdown';
   if (args.name !== 'attach' && args.name !== 'wait') {
+    const prompt = args.name === 'submit' ? await readSubmissionPrompt(args.values) : undefined;
     if (startHost) await ensureHost(root, launchOptions);
-    const result = await execute(root, args);
+    else if (launchOptions.config) await connectHost(root, launchOptions);
+    const result = await execute(root, { ...args, ...(prompt === undefined ? {} : { prompt }) });
     output({ ok: true, commandId: args.commandId, result });
     if (['query', 'refresh', 'progress'].includes(args.name)) runExit(result);
     return;
@@ -470,7 +488,11 @@ async function runSubcommand(root: string, subArgv: string[]): Promise<void> {
   }
 }
 
-async function runManagedExec(root: string, args: ReturnType<typeof argumentsFor>): Promise<void> {
+async function runManagedExec(
+  root: string,
+  args: ReturnType<typeof argumentsFor>,
+  launchOptions: HostLaunchOptions,
+): Promise<void> {
   const rawTimeout = args.values['timeout-ms'];
   const timeoutMs = rawTimeout === undefined || rawTimeout === '0' ? 0 : integer(rawTimeout, 0, 2147483647);
   const deadline = timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined;
@@ -483,13 +505,8 @@ async function runManagedExec(root: string, args: ReturnType<typeof argumentsFor
   let runId: string | undefined;
   const progress = (frame: CliOutput) => output(frame, process.stderr);
   try {
-    const launchOptions = {
-      detach: true,
-      ...(args.values.mode ? { mode: args.values.mode } : {}),
-      ...(args.values['allow-unsafe-sandbox-fallback'] ? { allowUnsafeSandboxFallback: true } : {}),
-    };
-    const permissionMode =
-      args.permissionMode ?? (await inspectHostPermission(root, launchOptions.mode, signal));
+    const prompt = await readSubmissionPrompt(args.values, signal);
+    const permissionMode = args.permissionMode ?? (await inspectHostPermission(root, launchOptions, signal));
     if (!permissionMode)
       throw new UsageError(
         'saturn exec 需要明确的权限策略。请传 --permission-mode strict|default|full，或在配置中设置 run_defaults.permission_mode。',
@@ -497,7 +514,7 @@ async function runManagedExec(root: string, args: ReturnType<typeof argumentsFor
     let host = await ensureHost(root, launchOptions, signal);
     signal.throwIfAborted();
     // Once submission starts, wait for its receipt so an interrupt can cancel the admitted Run.
-    const submitted = await execute(root, { ...args, permissionMode });
+    const submitted = await execute(root, { ...args, permissionMode, prompt });
     runId = submitted.runId;
     if (!runId) throw new CliError('INVALID_REPLY');
     progress({ ok: true, type: 'submitted', commandId: args.commandId, result: submitted });
@@ -566,6 +583,8 @@ function output(value: CliOutput, destination: NodeJS.WritableStream = process.s
   if (result.cursor !== undefined) destination.write('cursor=' + result.cursor + '\n');
   if (result.compactionId)
     destination.write('Compaction ' + result.compactionId + ' replaced=' + result.replacedCount + '\n');
+  if (result.compacted === false)
+    destination.write('No eligible history to compact. Recent conversation was kept.\n');
   if (result.pauseReason) destination.write('Paused: ' + result.pauseReason + '\n');
   if (result.completionWarning)
     destination.write('Completion warning: ' + result.completionWarning.message + '\n');

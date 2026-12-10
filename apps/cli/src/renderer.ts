@@ -1397,6 +1397,7 @@ export function renderConfigInit(result: InitUserConfigResult): string {
 
 export function renderUsageCard(usage: SessionUsageView): string {
   const inputLimit = usage.latest?.windowInputTokens;
+  const estimatedInput = usage.latest?.estimatedInputTokens;
   const window = usage.contextWindow;
   const ctxUsed = usage.latest ? usage.latest.inputTokens + usage.latest.outputTokens : undefined;
   const ctxLine =
@@ -1413,9 +1414,11 @@ export function renderUsageCard(usage: SessionUsageView): string {
     return `  ${label.padEnd(6)} Input ${formatTokenExact(bucket.inputTokens)} · Cache ${formatTokenCompact(bucket.cachedInputTokens)} (${cacheRate}) · Output ${formatTokenExact(bucket.outputTokens)} · Reasoning ${formatTokenCompact(bucket.reasoningTokens)}${bucket.unknownUsageRequests ? ` · 用量未知 ${formatTokenExact(bucket.unknownUsageRequests)} 次请求` : ''}`;
   };
 
+  const liveTps = usage.liveOutputTokensPerSec;
   const latestTps = usage.latest?.outputTokensPerSec;
   const avgTps = usage.avgOutputTokensPerSec;
   const speedParts = [
+    liveTps !== undefined ? `实时 ${liveTps.toFixed(1)} tok/s` : undefined,
     latestTps !== undefined ? `最近 ${latestTps.toFixed(1)} tok/s` : undefined,
     avgTps !== undefined ? `平均 ${avgTps.toFixed(1)} tok/s` : undefined,
   ].filter(Boolean);
@@ -1426,10 +1429,27 @@ export function renderUsageCard(usage: SessionUsageView): string {
     ? `${formatUsd(estimateUsageCostUsd(usage.total, resolvedPricing.pricing))} USD (${resolvedPricing.source === 'config' ? 'config.toml 单价' : '参考单价'})`
     : '未配置单价（可在 config.toml 添加 pricing）';
 
+  const auto = usage.autoCompaction;
+  const triggerLine = auto?.enabled
+    ? auto.thresholdTokens === undefined
+      ? '阈值未知'
+      : `${formatTokenExact(auto.thresholdTokens)} tokens（发送前估算输入）`
+    : '已禁用';
+  const lastCompaction = usage.latestCompaction;
+  const compactionModes = { manual: '手动', automatic: '自动', background: '后台自动' };
+  const compactionLine = lastCompaction
+    ? `${lastCompaction.completedAt} · ${lastCompaction.trigger ? compactionModes[lastCompaction.trigger] : '方式未知'} · 替换 ${lastCompaction.replacedCount} 条消息`
+    : '暂无';
+
   const lines = [
     `${cyan('[Usage]')}${usage.modelId ? ` ${bold(usage.modelId)}` : ''}`,
-    `  当前上下文: ${ctxLine}`,
+    `  上次完成请求的上下文 (CTX): ${ctxLine}`,
     ...(inputLimit === undefined ? [] : [`  有效输入上限: ${formatTokenExact(inputLimit)} tokens`]),
+    ...(estimatedInput === undefined
+      ? []
+      : [`  上次请求的输入估算: ${formatTokenExact(estimatedInput)} tokens`]),
+    ...(auto ? [`  自动压缩触发线: ${triggerLine}`] : []),
+    ...(auto || lastCompaction ? [`  最近一次压缩: ${compactionLine}`] : []),
     formatBucket('主代理:', usage.main),
     ...(usage.subagent.inputTokens > 0 ||
     usage.subagent.outputTokens > 0 ||

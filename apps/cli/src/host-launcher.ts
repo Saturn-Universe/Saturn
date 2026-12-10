@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { matchesModeSelector, parseHostStatusResult, workspaceHashKey } from '@saturn-universe/protocol';
 import type { HostStatusSnapshot, ModeSummary, PermissionMode } from '@saturn-universe/protocol';
 import { request, workspaceRoot } from './client.js';
-import { CliError, isHostConnectionError, safeCode } from './cli-diagnostics.js';
+import { CliError, CommandError, isHostConnectionError, safeCode } from './cli-diagnostics.js';
 import { sendHostCommand } from './host-command.js';
 
 export interface HostLaunchOptions {
@@ -106,27 +106,29 @@ export async function inspectHostModes(root: string, signal?: AbortSignal): Prom
 
 export async function inspectHostPermission(
   root: string,
-  mode: string | undefined,
+  options: HostLaunchOptions,
   signal: AbortSignal,
 ): Promise<PermissionMode | undefined> {
+  const { config, mode } = options;
   const currentMode =
     mode ??
     (
-      await sendHostCommand(
-        root,
-        { type: 'host.status' },
-        {
-          timeoutMs: 1_000,
-          signal,
-        },
-      ).catch(() => undefined)
-    )?.activeMode.ref;
+      await probeHost(root, config ? options : undefined, 1_000, signal).catch((error) => {
+        if (config && (!(error instanceof CliError) || !isHostConnectionError(error.code))) throw error;
+      })
+    )?.status.activeMode.ref;
   signal.throwIfAborted();
   const entry = await resolveHostEntry();
   try {
     const { stdout } = await promisify(execFile)(
       process.execPath,
-      [entry, root, '--inspect-permission', ...(currentMode ? ['--mode', currentMode] : [])],
+      [
+        entry,
+        root,
+        '--inspect-permission',
+        ...(config ? ['--config', config] : []),
+        ...(currentMode ? ['--mode', currentMode] : []),
+      ],
       { timeout: resolveHostReadyTimeoutMs(), windowsHide: true, signal },
     );
     const { permissionMode } = JSON.parse(stdout) as { permissionMode?: unknown };
@@ -182,17 +184,26 @@ async function probeHost(
 ): Promise<ManagedHost> {
   const status = await sendHostCommand(root, { type: 'host.status' }, { timeoutMs, signal });
   signal?.throwIfAborted();
+  if (options?.config && workspaceHashKey(path.resolve(options.config)) !== status.launch?.configPathKey) {
+    throw new CommandError(
+      'HOST_CONFIG_MISMATCH',
+      '当前工作区 Host 使用了不同的配置。请指定启动该 Host 时使用的 TOML，或运行 saturn shutdown 后重试。',
+    );
+  }
   if (options?.mode && !matchesModeSelector(options.mode, status.activeMode.ref, status.availableModes)) {
     throw new CliError('MODE_MISMATCH');
   }
   if (
     options &&
-    ((options.config && workspaceHashKey(path.resolve(options.config)) !== status.launch?.configPathKey) ||
-      Boolean(options.allowUnsafeSandboxFallback) !== Boolean(status.launch?.allowUnsafeSandboxFallback))
+    Boolean(options.allowUnsafeSandboxFallback) !== Boolean(status.launch?.allowUnsafeSandboxFallback)
   ) {
     throw new CliError('HOST_CONFIG_MISMATCH');
   }
   return { owned: false, status };
+}
+
+export function connectHost(root: string, options: HostLaunchOptions): Promise<ManagedHost> {
+  return probeHost(root, options, Math.min(8_000, resolveHostReadyTimeoutMs()));
 }
 
 export function ensureHost(

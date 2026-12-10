@@ -30,6 +30,7 @@ import type {
   RunState,
   RunConfig,
   RunId,
+  RuntimeEvent,
   SessionDetails,
   SessionId,
   SessionExportPage,
@@ -663,8 +664,26 @@ export function createProjectionReaders(
     },
     sessionUsage(id: SessionId): SessionUsageSummary {
       const { state, generation } = current();
-      const targetSessionId = state.sessions[id] ? id : teamMemberSession(state, id).run.sessionId;
+      const mainSession = state.sessions[id];
+      const targetSessionId = mainSession ? id : teamMemberSession(state, id).run.sessionId;
       found(state.sessions[targetSessionId]);
+      const agentSessionId = mainSession ? state.indexes.mainBindingBySession[id] : id;
+      const lastCompactionSeq = agentSessionId
+        ? state.surfaces[agentSessionId]?.lastCompactionSeq
+        : undefined;
+      const completed =
+        !agentSessionId || lastCompactionSeq === undefined
+          ? undefined
+          : db
+              .prepare(
+                `SELECT occurred_at, payload_json FROM events_decoded
+                 WHERE scope_kind='agent_session' AND stream_id=? AND stream_seq=? AND event_type='surface.compacted'`,
+              )
+              .get(agentSessionId, lastCompactionSeq);
+      const compaction = completed
+        ? (JSON.parse(String(completed.payload_json)) as RuntimeEvent<'surface.compacted'>['payload'])
+            .compaction
+        : undefined;
       const runIds = state.indexes.runIdsBySession[targetSessionId] ?? [];
       const mainBucket = {
         inputTokens: 0,
@@ -740,6 +759,7 @@ export function createProjectionReaders(
               ...(fact.request.budget.windowInputTokens !== undefined
                 ? { windowInputTokens: fact.request.budget.windowInputTokens }
                 : {}),
+              estimatedInputTokens: fact.request.budget.estimatedInputTokens,
               inputTokens: usage.inputTokens,
               cachedInputTokens: usage.cachedInputTokens ?? 0,
               ...(usage.cacheWriteInputTokens !== undefined
@@ -776,6 +796,15 @@ export function createProjectionReaders(
         sessionId: targetSessionId,
         ...(latestModel ? { model: latestModel } : {}),
         ...(latest ? { latest } : {}),
+        ...(completed && compaction
+          ? {
+              latestCompaction: {
+                completedAt: completed.occurred_at as RuntimeEvent['occurredAt'],
+                replacedCount: compaction.replacedMessageIds.length,
+                ...(compaction.trigger ? { trigger: compaction.trigger } : {}),
+              },
+            }
+          : {}),
         main: { ...main, ...(mainWrites !== undefined ? { cacheWriteInputTokens: mainWrites } : {}) },
         subagent: { ...subagent, ...(subWrites !== undefined ? { cacheWriteInputTokens: subWrites } : {}) },
         total,

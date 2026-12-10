@@ -38,6 +38,8 @@ export interface SessionUsageReport extends SessionUsageSummary {
   readonly contextWindow?: number;
   readonly pricing?: ModelPricing;
   readonly pricingSource?: 'builtin';
+  readonly autoCompaction?: { readonly enabled: boolean; readonly thresholdTokens?: number };
+  readonly liveOutputTokensPerSec?: number;
 }
 
 type UsageBucketResult = SessionUsageCounts &
@@ -70,12 +72,22 @@ const sessionUsage = z.object({
       ...usageCounts,
       outputTokensPerSec: z.number().nonnegative().optional(),
       windowInputTokens: count.optional(),
+      estimatedInputTokens: count.optional(),
     })
     .optional(),
+  latestCompaction: z
+    .object({
+      completedAt: z.string(),
+      trigger: z.enum(['manual', 'automatic', 'background']).optional(),
+      replacedCount: count,
+    })
+    .optional(),
+  autoCompaction: z.object({ enabled: z.boolean(), thresholdTokens: count.optional() }).optional(),
   main: usageBucket,
   subagent: usageBucket,
   total: usageBucket,
   avgOutputTokensPerSec: z.number().nonnegative().optional(),
+  liveOutputTokensPerSec: z.number().nonnegative().optional(),
   modelId: z.string().optional(),
   contextWindow: z.number().optional(),
   pricing: modelPricingSchema.optional(),

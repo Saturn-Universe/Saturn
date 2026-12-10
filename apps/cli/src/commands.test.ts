@@ -129,6 +129,23 @@ it.each([
   );
 });
 
+it('reports a short history as a successful compaction no-op', async () => {
+  mockedRequest.mockReset();
+  mockedRequest.mockResolvedValueOnce({
+    requestId: 'short-history',
+    ok: false,
+    error: new CliError('COMPACTION_FAILED', 'short-history', false, {
+      kind: 'compaction_failed',
+      reason: 'no_safe_prefix',
+    }),
+  });
+  await expect(execute(process.cwd(), argumentsFor(['compact', runId]))).resolves.toEqual({
+    runId,
+    compacted: false,
+    reason: 'no_safe_prefix',
+  });
+});
+
 const toolCallId = 'call-1';
 const recoveredResult = {
   toolCallId,

@@ -3,13 +3,14 @@ import { randomUUID, createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import {
   contextExtensionRefPattern,
+  maxFrameBytes,
   MAX_RUN_PROGRESS_PAGE_SIZE,
   modeSelectorPattern,
   parseTeamConfig,
 } from '@saturn-universe/protocol';
 import type { HostCommandInput, PermissionMode } from '@saturn-universe/protocol';
-import { CliError } from './cli-diagnostics.js';
-import { compactionArguments, compactionOptions } from './compaction-command.js';
+import { CliError, UsageError } from './cli-diagnostics.js';
+import { compactionArguments, compactionOptions, compactRun } from './compaction-command.js';
 import {
   ensureHostWorkspace,
   reconcileRunTool,
@@ -21,6 +22,7 @@ import { reconciliationCommand, reconciliationOptions } from './reconcile-comman
 import type { RenderProgressEvent } from './renderer.js';
 import type { CliResult } from './results.js';
 import { help } from './cli-help.js';
+import { readSubmissionPrompt, submissionPromptUsage, submissionTooLarge } from './submission-prompt.js';
 
 export const settingsSubcommands = new Set(['config', 'skill', 'mcp', 'sandbox', 'mode']);
 
@@ -61,6 +63,9 @@ function parseSubcommandArgs(args: string[]) {
         'allow-unsafe-sandbox-fallback': { type: 'boolean' },
         'command-id': { type: 'string' },
         text: { type: 'string' },
+        'text-file': { type: 'string' },
+        stdin: { type: 'boolean' },
+        config: { type: 'string', multiple: true },
         session: { type: 'string' },
         title: { type: 'string' },
         profile: { type: 'string' },
@@ -97,6 +102,9 @@ export function argumentsFor(args: string[]) {
   const [name, runId, ...extra] = parsed.positionals;
   const submitOptions = [
     'text',
+    'text-file',
+    'stdin',
+    'config',
     'session',
     'title',
     'profile',
@@ -155,7 +163,10 @@ export function argumentsFor(args: string[]) {
       : ['json', 'command-id', 'start-host', 'allow-unsafe-sandbox-fallback'];
   for (const key of Object.keys(parsed.values))
     if (![...globalAllowed, ...allowed[name]!].includes(key)) throw new CliError('USAGE');
-  const { skill: skillRefs, ...values } = parsed.values;
+  const { config: configPaths, skill: skillRefs, ...options } = parsed.values;
+  if (configPaths && (configPaths.length !== 1 || !configPaths[0]?.trim()))
+    throw new UsageError('请用 --config FILE 指定一份 TOML 配置。');
+  const values = { ...options, ...(configPaths?.[0] ? { config: configPaths[0] } : {}) };
   const permissionMode = values['permission-mode'];
   if (
     permissionMode !== undefined &&
@@ -170,7 +181,8 @@ export function argumentsFor(args: string[]) {
   )
     throw new CliError('USAGE');
   if (name === 'submit' || name === 'exec') {
-    if (!values.text) throw new CliError('USAGE');
+    const sources = [values.text !== undefined, values['text-file'] !== undefined, Boolean(values.stdin)];
+    if (sources.filter(Boolean).length !== 1) throw new UsageError(submissionPromptUsage);
     if (name === 'exec') {
       if (values['poll-ms'] !== undefined) integer(values['poll-ms'], 250, 60000);
       if (values['timeout-ms'] !== undefined && values['timeout-ms'] !== '0')
@@ -213,7 +225,7 @@ export function integer(value: string | boolean | undefined, fallback: number, m
   return number;
 }
 
-type CliArguments = ReturnType<typeof argumentsFor> & { interactiveProgress?: boolean };
+type CliArguments = ReturnType<typeof argumentsFor> & { interactiveProgress?: boolean; prompt?: string };
 export type RunProgressArguments = Pick<
   CliArguments,
   'runId' | 'values' | 'commandId' | 'interactiveProgress'
@@ -252,6 +264,7 @@ export async function execute(
     }
     case 'exec':
     case 'submit': {
+      const text = args.prompt ?? (await readSubmissionPrompt(values, signal));
       const teamFile = values['team-file'];
       const team = typeof teamFile === 'string' ? await readTeamFile(teamFile) : undefined;
       const concurrency = values.concurrency === undefined ? undefined : integer(values.concurrency, 1, 16);
@@ -284,7 +297,7 @@ export async function execute(
         input: {
           workspaceId: w.workspaceId,
           sessionId,
-          content: [{ type: 'text', text: values.text! }],
+          content: [{ type: 'text', text }],
           ...(values.profile ? { profile: values.profile } : {}),
           ...(values['task-profile'] ? { taskProfile: values['task-profile'] } : {}),
           ...(values.mode || team
@@ -302,6 +315,9 @@ export async function execute(
           ...(name === 'exec' || values['non-interactive'] ? { nonInteractive: true } : {}),
         },
       } satisfies Extract<HostCommandInput, { type: 'run.submit' }>;
+      // Check the encoded body, including IDs and options, before admitting any Run.
+      const body = JSON.stringify({ protocolVersion: 1, requestId: randomUUID(), commandId, command });
+      if (Buffer.byteLength(body) > maxFrameBytes) throw submissionTooLarge();
       const result = await retryRunSubmission(
         commandId,
         () => sendHostCommand(root, command, options),
@@ -351,7 +367,7 @@ export async function execute(
     case 'resume':
       return sendHostCommand(root, { type: 'run.resume', runId }, options);
     case 'compact':
-      return sendHostCommand(root, { type: 'surface.compact', runId, ...args.compaction }, options);
+      return compactRun(root, { type: 'surface.compact', runId, ...args.compaction }, options);
     case 'reconcile': {
       const command = reconciliationCommand(values);
       if ('error' in command) throw new CliError('USAGE');

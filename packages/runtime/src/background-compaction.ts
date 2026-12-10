@@ -47,6 +47,7 @@ export class BackgroundCompaction {
             deps,
             prepared.candidate,
             AbortSignal.any([input.signal, pending.controller.signal]),
+            'background',
           );
           if (committed.compacted || committed.reason !== 'stale_candidate') return committed;
         }

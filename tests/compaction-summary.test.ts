@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
-import { estimateResponsesInputTokens, groupSurfaceUnits } from '@saturn-universe/core';
+import {
+  COMPACTION_SUMMARY_MARKER,
+  estimateResponsesInputTokens,
+  groupSurfaceUnits,
+} from '@saturn-universe/core';
 import type {
   AgentExecutionScope,
   AgentId,
@@ -120,6 +124,152 @@ const longPrefix = [
   item(2, 'Earlier assistant progress. '.repeat(90), 'assistant'),
   item(3, 'Keep the last finding. '.repeat(100)),
 ];
+
+function reviewItem(index: number, turn: string, text: string, role: 'user' | 'assistant' = 'user') {
+  const source = item(index, text, role);
+  return { ...source, message: { ...source.message, turnId: turn as TurnId } };
+}
+
+const reviewItems = [
+  reviewItem(
+    1,
+    'compaction-review',
+    'Review #152 compaction ownership. ' + 'First source packet\n'.repeat(100),
+  ),
+  reviewItem(
+    2,
+    'compaction-review',
+    'Verified #152 replays run-owned Worker events. Check cross-run scope.',
+    'assistant',
+  ),
+  reviewItem(3, 'budget-review', 'Review #153 budget. ' + 'Second source packet\n'.repeat(100)),
+  reviewItem(
+    4,
+    'budget-review',
+    'Verified #153 has 131072 output reserve and 868864 effective input.',
+    'assistant',
+  ),
+  reviewItem(5, 'startup-review', 'Review #149 startup now. ' + 'Third source packet\n'.repeat(100)),
+];
+
+it('keeps each older completed review and its verified facts in the committed handoff', async () => {
+  const currentUser = reviewItem(6, 'recent-turn', 'Combine all five reviews, including #151.');
+  const activeTail = reviewItem(7, 'recent-turn', 'Current step', 'assistant');
+  const d = generator([
+    {
+      finishReason: 'stop',
+      text: '## Source 1\n#152 checked ownership.\n\n## Source 2\n#153 checked the budget.\n\n## Source 3\n#149 startup review is pending.',
+    },
+  ]);
+  const current: SessionSurface = {
+    agentSessionId: route.agentSessionId,
+    projectionVersion: 1,
+    lastStreamSeq: 8,
+    throughPosition: '8' as EventPosition,
+    generation: 1,
+    items: [...reviewItems, currentUser, activeTail],
+    groups: [],
+    pendingRequestIds: [],
+    continuations: [],
+  };
+  const append = vi.fn(
+    async (_key, events: readonly EventIntent[]) => ({ events }) as unknown as CommitReceipt,
+  );
+  const deps = {
+    ...d,
+    surface: { read: async () => current },
+    state: {
+      turn: async () => ({ status: 'completed' }),
+      ownedAgentSessions: async () => [],
+    } as never,
+    journal: {
+      append,
+      event: (type: string, scope: unknown, payload: unknown) => ({ type, scope, payload }),
+    } as never,
+  };
+  await expect(
+    autoCompactSurface(deps, {
+      ...summaryInput(current.items),
+      route,
+      contextWindow: 100_000,
+      options: { minRecentSteps: 1, tailWindowRatio: 0.001 },
+    }),
+  ).resolves.toMatchObject({ compacted: true, replacedCount: 5 });
+  const event = append.mock.calls[0]?.[1][0];
+  expect(event).toMatchObject({
+    type: 'surface.compacted',
+    payload: {
+      compaction: { replacedMessageIds: ['message-1', 'message-2', 'message-3', 'message-4', 'message-5'] },
+    },
+  });
+  if (event?.type !== 'surface.compacted') throw new Error('Missing compaction event');
+  const handoff = event.payload.compaction.replacement.content[0];
+  expect(handoff).toMatchObject({
+    type: 'text',
+    text: expect.stringContaining('Verified #152 replays run-owned Worker events. Check cross-run scope.'),
+  });
+  expect(handoff).toMatchObject({
+    type: 'text',
+    text: expect.stringContaining('Verified #153 has 131072 output reserve and 868864 effective input.'),
+  });
+  expect(handoff).toMatchObject({
+    type: 'text',
+    text: expect.stringContaining('#149 startup review is pending.'),
+  });
+});
+
+it('refuses a reply to the last embedded prompt even though it stops and fits', async () => {
+  const d = generator([
+    { finishReason: 'stop', text: '#149 startup review\nHere are the startup findings.' },
+    { finishReason: 'stop', text: '#152 ownership review\nHere are the ownership findings.' },
+  ]);
+  await expect(generateCompactionSummary(d, summaryInput(reviewItems))).resolves.toEqual({
+    ok: false,
+    reason: 'summary_coverage_incomplete',
+  });
+  const [first, retry] = d.generate.mock.calls.map(([request]) => {
+    const message = request.messages[1];
+    if (message?.role !== 'user') throw new Error('Missing summary transcript');
+    return message.content;
+  });
+  expect(first).toMatchObject([{ type: 'text', text: expect.stringContaining('"source":3') }]);
+  expect(retry).toMatchObject([{ type: 'text', text: expect.stringContaining('"source":1') }]);
+  expect(retry).not.toMatchObject([{ type: 'text', text: expect.stringContaining('Review #149') }]);
+});
+
+it('replaces only the contiguous covered prefix when the summary skips an older source', async () => {
+  const d = generator([
+    {
+      finishReason: 'stop',
+      text: '## Source 1\nOwnership and follow-up.\n\n## Source 3\nStartup result.',
+    },
+  ]);
+  const result = await generateCompactionSummary(d, summaryInput(reviewItems));
+  expect(result).toMatchObject({ ok: true, plan: { items: reviewItems.slice(0, 2) } });
+  if (!result.ok) throw new Error(result.reason);
+  expect(result.summary).toContain('Verified #152 replays run-owned Worker events.');
+  expect(result.summary).not.toContain('Startup result.');
+});
+
+it('preserves the previous handoff when compacting new steps from the same turn', async () => {
+  const previous = reviewItem(
+    1,
+    'same-turn',
+    `${COMPACTION_SUMMARY_MARKER}\n## Source 1\nKeep the verified 868864 figure.`,
+  );
+  const followUp = reviewItem(2, 'same-turn', 'Follow-up source material. '.repeat(100));
+  const newStep = reviewItem(3, 'same-turn', 'Newly verified follow-up.', 'assistant');
+  const d = generator([
+    {
+      finishReason: 'stop',
+      text: '## Source 1\nThe previous work remains relevant.\n\n## Source 2\nFollow-up finished.',
+    },
+  ]);
+  const result = await generateCompactionSummary(d, summaryInput([previous, followUp, newStep]));
+  expect(result).toMatchObject({ ok: true, plan: { items: [previous, followUp, newStep] } });
+  if (!result.ok) throw new Error(result.reason);
+  expect(result.summary).toContain('Keep the verified 868864 figure.');
+});
 
 it.each(['length', 'stop'] as const)(
   'retries a reasoning summary with more output after %s',
@@ -459,7 +609,12 @@ it.each(['automatic', 'background', 'manual'] as const)(
         ]);
       }
       const summary = 'Earlier task results summarized.';
-      const generated = generator([{ finishReason: 'stop', text: summary }]);
+      const generated = generator([
+        {
+          finishReason: 'stop',
+          text: `## Source 1\n${summary}\n\n## Source 2\n${summary}`,
+        },
+      ]);
       const deps = {
         ...generated,
         journal,
