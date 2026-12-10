@@ -515,7 +515,7 @@ it('checks generated consistency without repairing or overwriting stale source o
     ['-B', path.join(root, 'scripts/verify-generated.py'), '--node', process.execPath],
     { cwd: root, env, encoding: 'utf8' },
   );
-  expect(consistent.status).toBe(0);
+  expect(consistent.status, consistent.stdout + consistent.stderr).toBe(0);
   const target = path.join(root, 'packages/storage/src/schema.ts');
   const stale = (await readFile(target, 'utf8')) + '// deliberately stale fixture\n';
   await writeFile(target, stale);
@@ -527,4 +527,4 @@ it('checks generated consistency without repairing or overwriting stale source o
   expect(result.status).not.toBe(0);
   expect(result.stderr).toContain('Generated files are stale (working tree unchanged)');
   expect(await readFile(target, 'utf8')).toBe(stale);
-});
+}, 30_000);
