@@ -34,6 +34,12 @@ export interface HostTransport {
 
 export type HostTarget = string | HostTransport;
 
+export class LocalHostUnavailableError extends CliError {
+  constructor() {
+    super('HOST_UNAVAILABLE', undefined, true);
+  }
+}
+
 export function localHostTransport(root: string, gateway = false): HostTransport {
   const { endpoint } = resolveHostEndpoint(root, { gateway });
   return { exchange: (envelope, timeout, signal) => exchangeIpc(endpoint, envelope, timeout, signal) };
@@ -115,7 +121,11 @@ async function exchangeIpc(
     function fail(code: string): void {
       if (!settle()) return;
       socket.destroy();
-      reject(new CliError(code, undefined, isHostConnectionError(code)));
+      reject(
+        code === 'HOST_UNAVAILABLE'
+          ? new LocalHostUnavailableError()
+          : new CliError(code, undefined, isHostConnectionError(code)),
+      );
     }
 
     socket.setEncoding('utf8');

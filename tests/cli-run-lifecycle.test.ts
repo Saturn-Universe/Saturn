@@ -1,10 +1,11 @@
 import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { expect, it } from 'vitest';
-import { mkdir, mkdtemp, writeFile, readFile, realpath } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, writeFile, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
+import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { modelFixture, nativeResponse, callItem, textItem } from './fixtures/responses-fixtures.js';
 import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
@@ -17,7 +18,7 @@ import {
   resolveHostEndpoint,
   type HostCommandInput,
 } from '@saturn-universe/protocol';
-import { openSqliteStore } from '@saturn-universe/storage';
+import { compactSqliteHistory, openSqliteStore } from '@saturn-universe/storage';
 import { ensureHostWorkspace, retryRunSubmission, sendHostCommand } from '../apps/cli/src/host-command.js';
 import { CliError } from '../apps/cli/src/cli-diagnostics.js';
 import { hostStatusFixture } from '../apps/cli/test-fixtures/host-status.js';
@@ -166,6 +167,137 @@ it('lists older sessions through the Host after the first page', async () => {
     await f.close();
   }
 }, 20_000);
+
+it('lists the same 50 recent sessions and latest runs online and from ordinary and compacted storage', async () => {
+  const f = await setup(() => ({ response: nativeResponse([textItem('Done')]) }));
+  try {
+    const { workspaceId } = await ensureHostWorkspace(f.root);
+    const sessionIds: string[] = [];
+    for (let i = 0; i < 51; i++) {
+      const { sessionId } = await sendHostCommand(f.root, {
+        type: 'session.create',
+        workspaceId,
+        title: `Session ${i + 1}`,
+      });
+      sessionIds.push(sessionId);
+    }
+    const { runId } = await sendHostCommand(f.root, {
+      type: 'run.submit',
+      input: {
+        workspaceId,
+        sessionId: sessionIds.at(-1)!,
+        content: [{ type: 'text', text: 'Session list fixture' }],
+      },
+    });
+    await expect(f.cli(['wait', runId])).resolves.toMatchObject({ exitCode: 0 });
+
+    const onlineSessions = await f.cli(['session', 'list']);
+    expect(onlineSessions.exitCode).toBe(0);
+    expect(onlineSessions.frames[0].result.map(({ id }: { id: string }) => id)).toEqual(
+      sessionIds.slice(1).reverse(),
+    );
+    const onlineRuns = await f.cli(['run', 'list']);
+    expect(onlineRuns).toMatchObject({
+      exitCode: 0,
+      frames: [{ ok: true, result: [{ id: runId, title: 'Session 51', status: 'completed' }] }],
+    });
+
+    await expect(f.cli(['shutdown'])).resolves.toMatchObject({ exitCode: 0 });
+    await f.host.exited;
+    await expect(f.cli(['session', 'list'])).resolves.toEqual(onlineSessions);
+    await expect(f.cli(['run', 'list'])).resolves.toEqual(onlineRuns);
+
+    await compactSqliteHistory(path.join(workspaceDataDir(f.root, f.env), 'runtime.sqlite'));
+    await expect(f.cli(['session', 'list'])).resolves.toEqual(onlineSessions);
+    await expect(f.cli(['run', 'list'])).resolves.toEqual(onlineRuns);
+    await expect(sendHostCommand(f.root, { type: 'host.status' })).rejects.toMatchObject({
+      code: 'HOST_UNAVAILABLE',
+    });
+  } finally {
+    await f.close();
+  }
+}, 30_000);
+
+it('distinguishes an empty offline workspace from a corrupt database in both output modes', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/cli-session-offline-'));
+  const env = fixtureProcessEnvironment();
+  await expect(invokeCli(root, ['session', 'list'], env)).resolves.toMatchObject({
+    exitCode: 0,
+    stderr: '',
+    frames: [{ ok: true, result: [] }],
+  });
+  await expect(invokeCli(root, ['session', 'list'], env, false)).resolves.toMatchObject({
+    exitCode: 0,
+    stdout: '当前工作区还没有记录。\n',
+  });
+  const data = path.join(root, '.saturn');
+  await mkdir(data);
+  await writeFile(path.join(data, 'runtime.sqlite'), 'not a SQLite database');
+  await expect(invokeCli(root, ['session', 'list'], env)).resolves.toMatchObject({
+    exitCode: 1,
+    frames: [{ ok: false, error: { code: 'SESSION_PREVIEW_CORRUPT', detail: expect.any(String) } }],
+  });
+  await expect(invokeCli(root, ['session', 'list'], env, false)).resolves.toMatchObject({
+    exitCode: 1,
+    stdout: '',
+    stderr: expect.stringContaining('已损坏'),
+  });
+});
+
+it('reports the data directory and SQLite error when the WAL sidecar cannot be opened offline', async () => {
+  const root = await realpath(await mkdtemp(path.resolve('.tmp/cli-session-wal-')));
+  const data = path.join(root, '.saturn');
+  const filename = path.join(data, 'runtime.sqlite');
+  await mkdir(data);
+  const source = path.join(root, 'source.sqlite');
+  const db = new DatabaseSync(source);
+  try {
+    db.exec('PRAGMA journal_mode=WAL; CREATE TABLE fixture (id INTEGER)');
+    await copyFile(source, filename);
+  } finally {
+    db.close();
+  }
+  await mkdir(filename + '-wal');
+  const result = await invokeCli(root, ['session', 'list'], fixtureProcessEnvironment());
+  expect(result).toMatchObject({
+    exitCode: 1,
+    frames: [{ ok: false, error: { code: 'SESSION_PREVIEW_UNREADABLE' } }],
+  });
+  expect(result.frames[0].error.detail).toContain(data);
+  expect(result.frames[0].error.detail).toMatch(/ERR_SQLITE_ERROR \(SQLite \d+/);
+});
+
+it.each(['HOST_DISCONNECTED', 'HOST_UNAVAILABLE'] as const)(
+  'keeps %s from a reachable Host on the online path',
+  async (code) => {
+    const root = await realpath(await mkdtemp(path.resolve('.tmp/cli-session-online-')));
+    const { endpoint } = resolveHostEndpoint(root);
+    if (process.platform !== 'win32') await mkdir(path.dirname(endpoint), { recursive: true });
+    const server = createServer((socket) => {
+      const frames = new IpcFrameReader(maxFrameBytes);
+      socket.on('data', (chunk) => {
+        frames.append(String(chunk));
+        const frame = frames.take();
+        if (!frame) return;
+        if (code === 'HOST_DISCONNECTED') {
+          socket.destroy();
+          return;
+        }
+        const { requestId } = decodeCommand(frame);
+        socket.end(encodeIpcFrame({ requestId, ok: false, error: { code, retryable: true, message: code } }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(endpoint, resolve));
+    try {
+      await expect(invokeCli(root, ['session', 'list'], fixtureProcessEnvironment())).resolves.toMatchObject({
+        exitCode: 3,
+        frames: [{ ok: false, error: { code } }],
+      });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  },
+);
 
 it('follows the admitted exec run to completion after repeated progress disconnections', async () => {
   const root = await realpath(await mkdtemp(path.resolve('.tmp/m5-exec-reconnect-')));

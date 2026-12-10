@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { copyFile, mkdir, mkdtemp, readFile, readdir } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, rmdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
@@ -32,7 +32,8 @@ import {
 import { writeFixtureBackupManifest } from '../test/backup-fixtures.js';
 import { Sqlite } from './driver.js';
 import { openHistoryReader } from './archive-database.js';
-import { readWorkspaceSessionPreview } from './session-preview.js';
+import { readOfflineWorkspaceSessions, readWorkspaceSessionPreview } from './session-preview.js';
+import { workspaceDataDir } from './workspace-paths.js';
 import { storeEventPayload } from './event-payload.js';
 import { decompressStoredJson, packStoredJson } from './stored-json.js';
 import { migration } from './migration.js';
@@ -74,6 +75,7 @@ describe('real worker SQLite commits', () => {
     try {
       await store.commit(request(store.epoch, [workspace(pathToFileURL(root).href)]));
       expect(readWorkspaceSessionPreview(root)).toEqual([]);
+      await expect(readOfflineWorkspaceSessions(root, 50)).resolves.toEqual([]);
     } finally {
       await store.close();
     }
@@ -83,15 +85,191 @@ describe('real worker SQLite commits', () => {
       expect(readWorkspaceSessionPreview(root)).toEqual([]);
       db.prepare('UPDATE workspaces SET root_uri=?').run(pathToFileURL(data).href);
       expect(readWorkspaceSessionPreview(root)).toBeUndefined();
+      await expect(readOfflineWorkspaceSessions(root, 50)).rejects.toMatchObject({
+        code: 'SESSION_PREVIEW_WORKSPACE_MISMATCH',
+      });
       db.prepare('UPDATE workspaces SET root_uri=?').run(pathToFileURL(root).href);
       db.exec('UPDATE projection_generations SET through_position=0');
       expect(readWorkspaceSessionPreview(root)).toBeUndefined();
+      await expect(readOfflineWorkspaceSessions(root, 50)).rejects.toMatchObject({
+        code: 'SESSION_PREVIEW_UNSUPPORTED',
+      });
       db.exec(
         "UPDATE projection_generations SET through_position=1; UPDATE schema_migrations SET checksum='old' WHERE version=1",
       );
       expect(readWorkspaceSessionPreview(root)).toBeUndefined();
+      await expect(readOfflineWorkspaceSessions(root, 50)).rejects.toMatchObject({
+        code: 'SESSION_PREVIEW_UNSUPPORTED',
+      });
     } finally {
       db.close();
+    }
+  });
+
+  it('reads committed sessions from the WAL with missing shared memory and reports a blocked sidecar', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/session-preview-wal-'));
+    const data = path.join(root, '.saturn');
+    await mkdir(data);
+    const filename = path.join(data, 'runtime.sqlite');
+    const source = path.join(root, 'source.sqlite');
+    const agentId = 'wal-agent' as AgentId;
+    const agentSessionId = 'wal-agent-session' as AgentSessionId;
+    const sessionId = 'wal-only' as SessionId;
+    const seed = await openSqliteStore({ filename: source, instanceId: 'seed' });
+    try {
+      const createWorkspace = workspace(pathToFileURL(root).href);
+      await seed.commit(
+        request(seed.epoch, [
+          createWorkspace,
+          {
+            ...createWorkspace,
+            id: randomUUID() as EventId,
+            type: 'agent.created',
+            scope: { kind: 'workspace', workspaceId },
+            payload: {
+              agent: {
+                id: agentId,
+                workspaceId,
+                role: 'main',
+                defaultScope: 'session',
+                modeRef: 'm1',
+                createdAt: time,
+              },
+            },
+          },
+        ]),
+      );
+    } finally {
+      await seed.close();
+    }
+    await copyFile(source, filename);
+    await expect(readOfflineWorkspaceSessions(root, 50)).resolves.toEqual([]);
+    await rm(filename + '-shm', { force: true });
+
+    const writer = await openSqliteStore({ filename: source, instanceId: 'writer' });
+    try {
+      const event: EventIntent = {
+        id: randomUUID() as EventId,
+        type: 'session.created',
+        eventVersion: 1,
+        scope: { kind: 'session', workspaceId, sessionId },
+        occurredAt: time,
+        causationId: null,
+        payload: {
+          session: { id: sessionId, workspaceId, title: 'From WAL', status: 'open', createdAt: time },
+        },
+      };
+      const events: EventIntent[] = [
+        event,
+        {
+          ...event,
+          id: randomUUID() as EventId,
+          type: 'agent_session.created',
+          scope: { kind: 'agent_session', workspaceId, sessionId, agentId, agentSessionId },
+          payload: {
+            agentSession: {
+              id: agentSessionId,
+              workspaceId,
+              agentId,
+              owner: { scope: 'session', sessionId },
+              status: 'open',
+              createdAt: time,
+            },
+          },
+        },
+        {
+          ...event,
+          id: randomUUID() as EventId,
+          type: 'session.agent.bound',
+          payload: { binding: { sessionId, agentId, agentSessionId, role: 'main' } },
+        },
+      ];
+      await writer.commit({
+        ...request(writer.epoch, events),
+        expected: [
+          { stream: { kind: 'session', id: sessionId }, lastSeq: 0 },
+          { stream: { kind: 'agent_session', id: agentSessionId }, lastSeq: 0 },
+        ],
+      });
+      await copyFile(source + '-wal', filename + '-wal');
+    } finally {
+      await writer.close();
+    }
+
+    const main = await readFile(filename);
+    const wal = await readFile(filename + '-wal');
+    expect(wal.length).toBeGreaterThan(32);
+    expect(await readdir(data)).not.toContain('runtime.sqlite-shm');
+    await expect(readOfflineWorkspaceSessions(root, 50)).resolves.toMatchObject([{ id: sessionId }]);
+    expect(await readFile(filename)).toEqual(main);
+    expect(await readFile(filename + '-wal')).toEqual(wal);
+
+    const blockedRoot = await mkdtemp(path.resolve('.tmp/session-preview-blocked-wal-'));
+    const blockedData = path.join(blockedRoot, '.saturn');
+    const blockedFile = path.join(blockedData, 'runtime.sqlite');
+    await mkdir(blockedData);
+    await copyFile(filename, blockedFile);
+    await mkdir(blockedFile + '-wal');
+    await expect(readOfflineWorkspaceSessions(blockedRoot, 50)).rejects.toMatchObject({
+      code: 'SESSION_PREVIEW_UNREADABLE',
+      dataDir: blockedData,
+      cause: { code: 'ERR_SQLITE_ERROR', errcode: expect.any(Number) },
+    });
+    expect(await readFile(filename)).toEqual(main);
+    expect(await readFile(filename + '-wal')).toEqual(wal);
+  });
+
+  it.each(['workspace', 'Saturn home'])(
+    'reports a nonempty WAL without its main database in %s',
+    async (location) => {
+      const root = await mkdtemp(path.resolve('.tmp/session-preview-orphaned-wal-'));
+      const data = location === 'workspace' ? path.join(root, '.saturn') : workspaceDataDir(root);
+      await mkdir(data, { recursive: true });
+      const wal = path.join(data, 'runtime.sqlite-wal');
+      await writeFile(wal, '');
+      await expect(readOfflineWorkspaceSessions(root, 50)).resolves.toEqual([]);
+      await writeFile(wal, 'orphaned data');
+      await expect(readOfflineWorkspaceSessions(root, 50)).rejects.toMatchObject({
+        code: 'SESSION_PREVIEW_UNREADABLE',
+        dataDir: data,
+        cause: { code: 'ENOENT' },
+      });
+      expect(await readFile(wal, 'utf8')).toBe('orphaned data');
+    },
+  );
+
+  it('distinguishes absent, unreadable, unsupported, corrupt and locked session databases', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/session-preview-errors-'));
+    const data = path.join(root, '.saturn');
+    const filename = path.join(data, 'runtime.sqlite');
+    await expect(readOfflineWorkspaceSessions(root, 50)).resolves.toEqual([]);
+
+    await mkdir(filename, { recursive: true });
+    await expect(readOfflineWorkspaceSessions(root, 50)).rejects.toMatchObject({
+      code: 'SESSION_PREVIEW_UNREADABLE',
+    });
+    await rmdir(filename);
+    await writeFile(filename, 'not a SQLite database');
+    await expect(readOfflineWorkspaceSessions(root, 50)).rejects.toMatchObject({
+      code: 'SESSION_PREVIEW_CORRUPT',
+    });
+
+    await rm(filename);
+    const lock = new Sqlite(filename);
+    try {
+      lock.exec('CREATE TABLE unrelated (id INTEGER)');
+      await expect(readOfflineWorkspaceSessions(root, 50)).rejects.toMatchObject({
+        code: 'SESSION_PREVIEW_UNSUPPORTED',
+      });
+      lock.exec('BEGIN EXCLUSIVE');
+      await expect(readOfflineWorkspaceSessions(root, 50)).rejects.toMatchObject({
+        code: 'SESSION_PREVIEW_LOCKED',
+      });
+      const pending = readOfflineWorkspaceSessions(root, 50);
+      lock.exec('ROLLBACK');
+      await expect(pending).rejects.toMatchObject({ code: 'SESSION_PREVIEW_UNSUPPORTED' });
+    } finally {
+      lock.close();
     }
   });
   it('reports a stable storage error when SQLite cannot open during worker startup', async () => {
