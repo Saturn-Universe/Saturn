@@ -49,8 +49,12 @@ On first launch, follow the prompt to connect a model. Then give Saturn a task i
 
 > Find out how to run this project locally and write a short guide for a teammate who's just joined.
 
+In scripts, run a UTF-8 task file with `saturn exec --text-file task.md --permission-mode strict`. File and piped input are available on the npm `dev` channel. See the [CLI reference](https://saturn-universe.github.io/Saturn-docs/en/reference/cli-and-slash).
+
 <details>
 <summary>Other installation options (sandbox image installer / build from source)</summary>
+
+Install the prerelease with `npm install -g @saturn-universe/cli@dev`.
 
 **Install CLI + sandbox image** (Docker is optional for host-only execution; if Docker is unavailable the installer warns and skips image pull, or pass `--no-docker` / `-NoDocker` to skip and `--registry` / `-Registry` for a custom npm registry):
 
