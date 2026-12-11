@@ -481,13 +481,18 @@ describe('real worker SQLite commits', () => {
     'leaves requests after a FIFO probe alone (earlier replay lost=$lostReplay, probe failed=$probeFailed)',
     async ({ lostReplay, probeFailed }) => {
       const root = await mkdtemp(path.resolve('.tmp/storage-probe-fifo-'));
+      const stallTimeoutMs = 100;
       const store = await openSqliteStore({
         filename: path.join(root, 'runtime.sqlite'),
         instanceId: 'owner',
-        stallTimeoutMs: 100,
+        stallTimeoutMs,
       });
       const originalPost = Worker.prototype.postMessage;
       const originalEmit = Worker.prototype.emit;
+      let onReplayPosted!: () => void;
+      const replayPosted = new Promise<void>((resolve) => {
+        onReplayPosted = resolve;
+      });
       let missingId: number | undefined;
       let failingProbeId: number | undefined;
       let probes = 0;
@@ -500,7 +505,10 @@ describe('real worker SQLite commits', () => {
           missingId = message.id;
           return;
         }
-        if (lostReplay && message.id === missingId) return;
+        if (lostReplay && message.id === missingId) {
+          onReplayPosted();
+          return;
+        }
         originalPost.call(this, message);
         if (
           !newer &&
@@ -528,10 +536,19 @@ describe('real worker SQLite commits', () => {
           });
         return originalEmit.call(this, event, ...args);
       });
+      // Advance only the watchdog clock. SQLite and worker replies still run normally, even on a slow runner.
+      vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
       try {
         const earlier = store.head();
-        if (lostReplay) await expect(earlier).rejects.toMatchObject({ code: 'STORAGE_UNAVAILABLE' });
-        else await expect(earlier).resolves.toBe('0');
+        const earlierOutcome = lostReplay
+          ? expect(earlier).rejects.toMatchObject({ code: 'STORAGE_UNAVAILABLE' })
+          : expect(earlier).resolves.toBe('0');
+        vi.advanceTimersByTime(stallTimeoutMs);
+        if (lostReplay) {
+          await replayPosted;
+          vi.advanceTimersByTime(stallTimeoutMs);
+        }
+        await earlierOutcome;
         expect(await newer).toEqual([
           { status: 'fulfilled', value: expect.objectContaining({ through: '0' }) },
           { status: 'fulfilled', value: '0' },
@@ -547,7 +564,11 @@ describe('real worker SQLite commits', () => {
       } finally {
         post.mockRestore();
         emit.mockRestore();
-        await store.close();
+        try {
+          await store.close();
+        } finally {
+          vi.useRealTimers();
+        }
       }
     },
   );
