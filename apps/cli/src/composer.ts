@@ -88,37 +88,89 @@ export interface VisualLine {
   readonly endOffset: number;
 }
 
+export const composerTabWidth = 4;
+
+export function composerDisplayText(text: string): string {
+  return text.replace(/\t/g, ' '.repeat(composerTabWidth));
+}
+
 export function wrapBuffer(buffer: string, innerWidth: number): VisualLine[] {
-  return Array.from(wrapDisplayRanges(buffer, innerWidth), ({ start, end }) => ({
+  return Array.from(wrapDisplayRanges(buffer, innerWidth, composerTabWidth), ({ start, end }) => ({
     text: buffer.slice(start, end),
     startOffset: start,
     endOffset: end,
   }));
 }
 
+// At a soft break the cursor belongs to the following row. A hard newline stays on its preceding row.
+function visualRowAt(lines: readonly VisualLine[], offset: number): number {
+  let low = 0;
+  let high = lines.length;
+  while (low + 1 < high) {
+    const mid = (low + high) >>> 1;
+    if (lines[mid]!.startOffset <= offset) low = mid;
+    else high = mid;
+  }
+  return low;
+}
+
+// One layout per live composer, shared by scrolling, painting and cursor movement.
+export class ComposerLayout {
+  #buffer: string | undefined;
+  #width = 0;
+  #rows: VisualLine[] = [];
+
+  rows(buffer: string, width: number): readonly VisualLine[] {
+    if (buffer !== this.#buffer || width !== this.#width) {
+      this.#rows = wrapBuffer(buffer, width);
+      this.#buffer = buffer;
+      this.#width = width;
+    }
+    return this.#rows;
+  }
+
+  edit(buffer: string, start: number, end: number, inserted: string): string {
+    const next = buffer.slice(0, start) + inserted + buffer.slice(end);
+    if (buffer !== this.#buffer) return next;
+    const rows = this.#rows;
+    let first = visualRowAt(rows, start);
+    // Include a preceding soft row: newly joined graphemes can change the break before the edit.
+    if (first > 0 && rows[first - 1]!.endOffset === rows[first]!.startOffset) first--;
+    const from = rows[first]!.startOffset;
+    const newline = buffer.indexOf('\n', end);
+    const until = newline < 0 ? buffer.length : newline;
+    const last = visualRowAt(rows, until);
+    const delta = inserted.length - (end - start);
+    const suffix = rows.slice(last + 1);
+    rows.length = first;
+    for (const row of wrapBuffer(next.slice(from, until + delta), this.#width)) {
+      rows.push({ text: row.text, startOffset: from + row.startOffset, endOffset: from + row.endOffset });
+    }
+    for (const row of suffix) {
+      rows.push(
+        delta ? { ...row, startOffset: row.startOffset + delta, endOffset: row.endOffset + delta } : row,
+      );
+    }
+    this.#buffer = next;
+    return next;
+  }
+}
+
 export function locateCursor(
   visualLines: readonly VisualLine[],
   cursorOffset: number,
 ): { row: number; col: number } {
-  for (let i = 0; i < visualLines.length; i++) {
-    const line = visualLines[i]!;
-    const isLastForParagraph =
-      i === visualLines.length - 1 || visualLines[i + 1]!.startOffset > line.endOffset;
-    if (
-      cursorOffset >= line.startOffset &&
-      (cursorOffset < line.endOffset || (isLastForParagraph && cursorOffset <= line.endOffset))
-    ) {
-      const before = line.text.slice(0, cursorOffset - line.startOffset);
-      return { row: i, col: stringDisplayWidth(before) };
-    }
-  }
-  const last = visualLines[visualLines.length - 1]!;
-  return { row: visualLines.length - 1, col: stringDisplayWidth(last.text) };
+  const row = visualRowAt(visualLines, cursorOffset);
+  const line = visualLines[row]!;
+  return {
+    row,
+    col: stringDisplayWidth(composerDisplayText(line.text.slice(0, cursorOffset - line.startOffset))),
+  };
 }
 
 export function offsetAtColumn(line: VisualLine, column: number): number {
   let width = 0;
-  for (const { index, width: cells } of displayGraphemes(line.text)) {
+  for (const { index, width: cells } of displayGraphemes(line.text, composerTabWidth)) {
     width += cells;
     if (width > column) return line.startOffset + index;
   }
@@ -136,6 +188,7 @@ export function nextCharOffset(text: string, cursor: number): number {
 }
 
 export function normalizeCursorOffset(text: string, cursor: number): number {
+  if (cursor <= 0 || cursor >= text.length) return cursor;
   const current = segmentGraphemes(text).containing(cursor);
   return current && current.index < cursor ? current.index + current.segment.length : cursor;
 }

@@ -1,4 +1,5 @@
 import { CliError, UsageError } from './cli-diagnostics.js';
+import { subcommandOptions } from './subcommand-options.js';
 import { compactionOptionUsage } from './compaction-command.js';
 import { reconciliationUsage } from './reconcile-command.js';
 
@@ -281,19 +282,60 @@ export const advancedHelp = [
   'compact RUN ' + compactionOptionUsage,
 ].join('\n');
 
+// The generic commands share their parser's arity. These additional switches belong to the
+// specialized settings, provider and gateway parsers; every other bare option consumes a value.
+const helpSwitches = new Set([
+  ...Object.entries(subcommandOptions)
+    .filter(([, option]) => option.type === 'boolean')
+    .map(([name]) => '--' + name),
+  '--all',
+  '--all-agents',
+  '--all-sessions',
+  '--api-key-stdin',
+  '--dry-run',
+  '--force',
+  '--keep-config',
+  '--no-auth',
+  '--no-probe',
+  '--token-stdin',
+  '--unsafe-http',
+  '--vision',
+  '--yes',
+]);
+
 export function requestedHelp(args: readonly string[]): string | undefined {
   const end = args.indexOf('--');
-  const options = args.slice(0, end < 0 ? args.length : end).filter((arg) => arg !== '--json');
-  const [head, second, third, ...extra] = options;
+  const options = args.slice(0, end < 0 ? args.length : end);
   const isHelpFlag = (arg: string | undefined) => arg === '--help' || arg === '-h';
-  if (head === '--advanced-help' && options.length === 1) return advancedHelp;
+  const first = options.findIndex((arg) => arg !== '--json');
+  const head = options[first];
+  const tail = options.slice(first + 1);
+  if (head === '--advanced-help' && tail.every((arg) => arg === '--json')) return advancedHelp;
   if (head === 'help') {
+    const [topic, action, ...extra] = tail.filter((arg) => arg !== '--json');
     if (extra.length) throw new CliError('USAGE');
-    return topicHelp(isHelpFlag(second) ? undefined : second, third);
+    return topicHelp(isHelpFlag(topic) ? undefined : topic, action);
   }
   if (isHelpFlag(head)) return help;
   if (!hasHelpTopic(head)) return undefined;
-  if (isHelpFlag(second) || second === 'help') return topicHelp(head, second === 'help' ? third : undefined);
-  if (isHelpFlag(third)) return topicHelp(head, second);
+
+  // Bare "help" is the legacy immediate alias (e.g. provider help add), not a trailing flag.
+  const firstArgument = tail.findIndex((arg) => arg !== '--json');
+  if (tail[firstArgument] === 'help')
+    return topicHelp(
+      head,
+      tail.slice(firstArgument + 1).find((arg) => arg !== '--json'),
+    );
+
+  let action: string | undefined;
+  for (let i = 0; i < tail.length; i++) {
+    const arg = tail[i]!;
+    if (isHelpFlag(arg)) return topicHelp(head, action);
+    if (arg.startsWith('-')) {
+      if (!arg.includes('=') && !helpSwitches.has(arg)) i++;
+    } else if (action === undefined && 'actions' in topics[head]!) {
+      action = arg;
+    }
+  }
   return undefined;
 }

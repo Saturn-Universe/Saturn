@@ -869,10 +869,12 @@ const visibleHistory = `(
   ))
 )`;
 
-function historyMessage(
-  row: { payload_json: string; run_id: string; actor_json: string },
+type HistoryRow = { payload_json: string; run_id: string; actor_json: string };
+
+function decodeHistoryMessage(
+  row: HistoryRow,
   position: string,
-  offset: number,
+  includeToolDetails: boolean,
   state: ProjectionState,
 ): SessionHistoryMessage {
   const { message, requestId, response, reasoningSummary, steering } = JSON.parse(row.payload_json) as {
@@ -912,16 +914,11 @@ function historyMessage(
           .filter((part) => part.type === 'text')
           .map((part) => part.text ?? '')
           .join('\n');
-  if (offset > text.length || (offset > 0 && /[\uDC00-\uDFFF]/.test(text[offset] ?? '')))
-    throw new RuntimeError('INVALID_CURSOR', 'Invalid message offset');
-  let end = Math.min(text.length, offset + 16_384);
-  if (end < text.length && /[\uDC00-\uDFFF]/.test(text[end]!)) end--;
-
   let toolFields: Pick<
     SessionHistoryMessage,
     'toolName' | 'toolStatus' | 'toolArguments' | 'toolOutput' | 'toolData' | 'error'
   > = {};
-  if (message?.role === 'tool' && message.result && offset === 0) {
+  if (message?.role === 'tool' && message.result && includeToolDetails) {
     const toolName = call?.call.toolName;
     const isBlockTool = Boolean(toolName && blockHistoryTools.has(toolName));
     const outcome = message.result.outcome;
@@ -966,12 +963,73 @@ function historyMessage(
     runId: message?.runId ?? row.run_id,
     role: message?.role ?? 'thinking',
     position,
-    text: text.slice(offset, end),
+    text,
     ...(requestId ? { requestId } : {}),
     ...(callId ? { toolCallId: callId } : {}),
     ...toolFields,
-    ...(end < text.length ? { nextOffset: end } : {}),
   };
+}
+
+const HISTORY_CHUNK_SIZE = 16_384;
+const HISTORY_CACHE_BYTES = 32 * 1024 * 1024;
+const HISTORY_CACHE_ENTRIES = 4;
+type HistoryCacheEntry = { message: SessionHistoryMessage; bytes: number };
+type HistoryCache = {
+  generation: number;
+  through: ProjectionState['through'];
+  entries: Map<string, HistoryCacheEntry>;
+  bytes: number;
+};
+// Storage workers own their connection. Reopening an archive or rebuilding projections must not
+// reuse an old lookup, nor can a main-session lookup reuse a member's broader visibility.
+const historyCaches = new WeakMap<Database, HistoryCache>();
+
+function historyCache(db: Database, generation: number, through: ProjectionState['through']): HistoryCache {
+  const current = historyCaches.get(db);
+  if (current && current.generation === generation && current.through === through) return current;
+  const cache = { generation, through, entries: new Map<string, HistoryCacheEntry>(), bytes: 0 };
+  historyCaches.set(db, cache);
+  return cache;
+}
+
+function readCachedHistory(cache: HistoryCache, key: string): SessionHistoryMessage | undefined {
+  const hit = cache.entries.get(key);
+  if (hit) {
+    cache.entries.delete(key);
+    cache.entries.set(key, hit);
+  }
+  return hit?.message;
+}
+
+function retainHistory(cache: HistoryCache, key: string, row: HistoryRow, message: SessionHistoryMessage) {
+  if (message.text.length <= HISTORY_CHUNK_SIZE || message.role === 'tool') return;
+  // Count UTF-16 source strings conservatively: slices returned by JSON.parse can retain their
+  // backing string as well as the joined text. Never retain arbitrary structured tool output.
+  const bytes =
+    2 *
+    (key.length + row.actor_json.length + row.run_id.length + row.payload_json.length + message.text.length);
+  if (bytes > HISTORY_CACHE_BYTES) return;
+  const old = cache.entries.get(key);
+  if (old) {
+    cache.entries.delete(key);
+    cache.bytes -= old.bytes;
+  }
+  while (cache.entries.size >= HISTORY_CACHE_ENTRIES || cache.bytes + bytes > HISTORY_CACHE_BYTES) {
+    const oldest = cache.entries.keys().next().value!;
+    cache.bytes -= cache.entries.get(oldest)!.bytes;
+    cache.entries.delete(oldest);
+  }
+  cache.entries.set(key, { message, bytes });
+  cache.bytes += bytes;
+}
+
+function historyChunk(message: SessionHistoryMessage, offset: number): SessionHistoryMessage {
+  const { text } = message;
+  if (offset > text.length || (offset > 0 && /[\uDC00-\uDFFF]/.test(text[offset] ?? '')))
+    throw new RuntimeError('INVALID_CURSOR', 'Invalid message offset');
+  let end = Math.min(text.length, offset + HISTORY_CHUNK_SIZE);
+  if (end < text.length && /[\uDC00-\uDFFF]/.test(text[end]!)) end--;
+  return { ...message, text: text.slice(offset, end), ...(end < text.length ? { nextOffset: end } : {}) };
 }
 
 const SESSION_PAGE_TARGET_BYTES = 256 * 1024;
@@ -1010,18 +1068,33 @@ export function readSessionHistory(
   const visible = agentSessionId
     ? "(e.event_type='message.user.added' OR " + visibleHistory + ')'
     : visibleHistory;
+  const cache = historyCache(db, generation, state.through);
+  const keyFor = (position: string) =>
+    JSON.stringify([sessionId, agent ?? null, Boolean(agentSessionId), position]);
+  const fromRow = (row: HistoryRow, position: string, offset: number) => {
+    const full = decodeHistoryMessage(row, position, offset === 0, state);
+    const chunk = historyChunk(full, offset);
+    if (full.text.length > HISTORY_CHUNK_SIZE) retainHistory(cache, keyFor(position), row, full);
+    return chunk;
+  };
   if (command.type === 'session.history.message') {
+    const { position, offset } = command;
+    const dbPosition = eventPositionCodec.toDatabase(position);
+    if (!Number.isSafeInteger(offset) || offset < 0)
+      throw new RuntimeError('INVALID_CURSOR', 'Invalid message offset');
+    const full = readCachedHistory(cache, keyFor(position));
+    if (full) return historyChunk(full, offset);
+    // At most one row matches this position. Materialize before testing visibility, so SQLite
+    // does not decompress the same payload once for the predicate and again for the result.
     const row = db
       .prepare(
-        `SELECT payload_json, run_id, actor_json FROM events_decoded e WHERE e.position=? AND e.session_id=? AND e.agent_session_id=? AND ${visible}`,
+        `WITH candidate AS MATERIALIZED (
+           SELECT payload_json, run_id, actor_json, event_type FROM events_decoded
+           WHERE position=? AND session_id=? AND agent_session_id=?
+         ) SELECT payload_json, run_id, actor_json FROM candidate e WHERE ${visible}`,
       )
-      .get(eventPositionCodec.toDatabase(command.position), sessionId, agent ?? null, generation);
-    return historyMessage(
-      found(row) as { payload_json: string; run_id: string; actor_json: string },
-      command.position,
-      command.offset,
-      state,
-    );
+      .get(dbPosition, sessionId, agent ?? null, generation);
+    return fromRow(found(row) as HistoryRow, position, offset);
   }
   const through = command.through ?? state.through;
   const snapshotEnd = eventPositionCodec.toDatabase(through);
@@ -1039,12 +1112,7 @@ export function readSessionHistory(
         .iterate(agent, sessionId, pageEnd, generation, command.limit + 1)
     : [];
   const { entries: messages, nextPosition: nextBefore } = collectSessionPage(rows, command.limit, (row) => {
-    return historyMessage(
-      row as { payload_json: string; run_id: string; actor_json: string },
-      eventPositionCodec.fromDatabase(row.position as bigint),
-      0,
-      state,
-    );
+    return fromRow(row as HistoryRow, eventPositionCodec.fromDatabase(row.position as bigint), 0);
   });
   return { through, messages: messages.reverse(), ...(nextBefore ? { nextBefore } : {}) };
 }

@@ -6,6 +6,7 @@ import net from 'node:net';
 import { createHash } from 'node:crypto';
 import type { ToolContext } from '@saturn-universe/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { terminalManagedShellObservation } from './managed-shell-fixture.js';
 import { CONTAINER_PROCESS_LAUNCH_SCRIPT, CONTAINER_PROCESS_STOP_SCRIPT } from '../src/container-sandbox.js';
 import { createHostExecutionBackend } from '../src/execution-backend.js';
 import { createProcessManager, processEnvironment } from '../src/process-manager.js';
@@ -222,24 +223,26 @@ it('checks a lost stdin acknowledgement after restart without sending stdin agai
 it('retains an observed exit and the original supervisor exception if output finalization is interrupted', async () => {
   const { root, directory, manager } = await fixture();
   const key = 'fault-supervisor-close';
-  const shell = createWorkspaceTools(root, false, { processManager: manager, streamlined: true }).find(
-    ({ definition }) => definition.name === 'shell',
-  )!;
-  const input = { command: 'echo PARTIAL_OUTPUT' };
-  const observation = await shell.handler.invoke(input, {
-    ...scope,
-    executionKey: key,
-    workingDirectory: root,
-    signal: new AbortController().signal,
-    resources: await shell.handler.resolveResources!(input, root),
-  } as unknown as ToolContext);
-  expect(observation).toMatchObject({
-    effect: 'applied',
-    outcome: {
-      status: 'error',
-      error: { code: 'PROCESS_OUTPUT_INCOMPLETE', retryable: false },
-      data: { exit_code: 0, output_complete: false, stdout: expect.stringContaining('PARTIAL_OUTPUT') },
-    },
+  const bindings = createWorkspaceTools(root, false, { processManager: manager, streamlined: true });
+  const invoke = async (name: string, input: Record<string, string | number>, executionKey: string) => {
+    const { handler } = bindings.find(({ definition }) => definition.name === name)!;
+    return handler.invoke(input, {
+      ...scope,
+      executionKey,
+      workingDirectory: root,
+      signal: new AbortController().signal,
+      resources: await handler.resolveResources!(input, root),
+    } as unknown as ToolContext);
+  };
+  const started = await invoke('shell', { command: 'echo PARTIAL_OUTPUT' }, key);
+  expect(started.effect).toBe('applied');
+  const observation = await terminalManagedShellObservation(started, (id) =>
+    invoke('read_process', { process_id: id, wait_ms: 1000 }, 'read-partial-output'),
+  );
+  expect(observation.outcome).toMatchObject({
+    status: 'error',
+    error: { code: 'PROCESS_OUTPUT_INCOMPLETE', retryable: false },
+    data: { exit_code: 0, output_complete: false, stdout: expect.stringContaining('PARTIAL_OUTPUT') },
   });
   const restarted = createProcessManager({ directory, onSupervisorError: vi.fn() });
   managers.push(restarted);

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { lstat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -66,10 +67,14 @@ export interface HostEndpointOptions {
   readonly mountsContent?: string;
 }
 
-export function resolveHostEndpoint(
-  root: string,
-  options: HostEndpointOptions = {},
-): { readonly key: string; readonly endpoint: string } {
+interface HostEndpoint {
+  readonly key: string;
+  readonly endpoint: string;
+  /** Only the Host creates this directory, never clients resolving an address. */
+  readonly privateFallback?: { readonly directory: string; readonly unavailableMessage: string };
+}
+
+export function resolveHostEndpoint(root: string, options: HostEndpointOptions = {}): HostEndpoint {
   const platform = options.platform ?? process.platform;
   const workspaceKey = workspaceHashKey(root, platform);
   const key = options.gateway
@@ -86,7 +91,36 @@ export function resolveHostEndpoint(
     (platform === 'linux' && isUnsupportedUnixSocketFs(root, options.mountsContent));
   if (needsFallback) {
     const socketDir = options.tmpdir ?? os.tmpdir();
-    return { key, endpoint: path.posix.join(socketDir, `saturn-${key.slice(0, 32)}.sock`) };
+    const filename = `saturn-${key.slice(0, 32)}.sock`;
+    const tmpEndpoint = path.posix.join(socketDir, filename);
+    const tmpEndpointBytes = Buffer.byteLength(tmpEndpoint);
+    if (tmpEndpointBytes <= MAX_UNIX_SOCKET_PATH_BYTES) return { key, endpoint: tmpEndpoint };
+    // Bounded, independent of both the workspace and TMPDIR, and unique per OS user.
+    // The filename retains its workspace and runtime/gateway identity.
+    const directory = `/tmp/saturn-ipc-${process.geteuid?.() ?? 'local'}`;
+    return {
+      key,
+      endpoint: path.posix.join(directory, filename),
+      privateFallback: {
+        directory,
+        unavailableMessage: `TMPDIR socket path is ${tmpEndpointBytes} bytes; no usable short private socket directory. Set TMPDIR to a shorter local directory.`,
+      },
+    };
   }
   return { key, endpoint: defaultEndpoint };
+}
+
+// Do not follow symlinks or adopt another user's directory. Clients may probe
+// before the Host creates the directory, which is distinct from an invalid path.
+export async function privateIpcDirectoryState(
+  directory: string,
+): Promise<'ready' | 'absent' | 'unavailable'> {
+  try {
+    const stat = await lstat(directory);
+    return stat.isDirectory() && stat.uid === process.geteuid?.() && (stat.mode & 0o777) === 0o700
+      ? 'ready'
+      : 'unavailable';
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'absent' : 'unavailable';
+  }
 }

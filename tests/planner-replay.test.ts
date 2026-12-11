@@ -391,6 +391,73 @@ it('replays historical planner and run.search.* events cleanly in SQLite project
   }
 });
 
+// Two probes may each need a wait for output and one more to observe process exit.
+const maxProbeReads = 2;
+const scenarioModelAttempts = 12;
+type FixtureInput = { type: string; call_id?: string; output?: string };
+type ProbeView = {
+  process_id: string;
+  status: string;
+  exit_code: number | null;
+  next_stdout_offset: number;
+  next_stderr_offset: number;
+  stdout: string;
+};
+
+function nextProbe(input: readonly FixtureInput[], id: string, marker: string) {
+  const outputs = input.filter(
+    (item) =>
+      item.type === 'function_call_output' &&
+      (item.call_id === id || item.call_id?.startsWith(`${id}-read-`)),
+  );
+  const latest = outputs.at(-1);
+  if (!latest) return callItem('shell', JSON.stringify({ command: `echo ${marker}`, yield_ms: 0 }), id);
+  // A successful shell call can return a running handle, not the command's exit status.
+  const result = JSON.parse(latest.output!) as { status: string; data?: ProbeView };
+  const data = result.data;
+  if (result.status === 'success' && data?.status === 'running' && outputs.length <= maxProbeReads) {
+    const args = {
+      process_id: data.process_id,
+      stdout_offset: data.next_stdout_offset,
+      stderr_offset: data.next_stderr_offset,
+      wait_ms: 6000,
+    };
+    return callItem('read_process', JSON.stringify(args), `${id}-read-${outputs.length}`);
+  }
+  if (result.status !== 'success' || data?.status !== 'exited' || data.exit_code !== 0)
+    return textItem(`Probe ${id} did not exit successfully.`, 'final_answer', 'probe-failed');
+  return undefined;
+}
+
+it('follows the original process cursor without starting the same planner probe again', () => {
+  const output = (call_id: string, status: string, exit_code: number | null, offset: number) => ({
+    type: 'function_call_output',
+    call_id,
+    output: JSON.stringify({
+      status: 'success',
+      data: {
+        status,
+        exit_code,
+        process_id: 'fixture-process',
+        next_stdout_offset: offset,
+        next_stderr_offset: 0,
+      },
+    }),
+  });
+  const started = output('probe', 'running', null, 7);
+  const read = output('probe-read-1', 'running', null, 10);
+  const next = nextProbe([started, read], 'probe', 'HEADER_CHECK_OK');
+  expect(next).toMatchObject({ name: 'read_process', call_id: 'probe-read-2' });
+  expect(JSON.parse(String(next?.arguments))).toMatchObject({
+    process_id: 'fixture-process',
+    stdout_offset: 10,
+    stderr_offset: 0,
+  });
+  expect(
+    nextProbe([started, read, output('probe-read-2', 'exited', 0, 10)], 'probe', 'HEADER_CHECK_OK'),
+  ).toBeUndefined();
+});
+
 it.each([
   { name: 'enabled', search: { mode: 'selective', triggers: ['stagnation'] }, expected: true },
   { name: 'from TOML defaults', search: undefined, expected: true },
@@ -433,7 +500,7 @@ it.each([
     let usedLinearFallback = false;
     const fixture = await modelFixture((body) => {
       const tools = Array.isArray(body.tools) ? (body.tools as { name: string }[]).map((t) => t.name) : [];
-      const input = body.input as { type: string; call_id?: string }[];
+      const input = body.input as FixtureInput[];
       const joined = JSON.stringify(input);
       const respond = (text: string, id: string) => ({
         response: nativeResponse([textItem(text, 'final_answer', id)]),
@@ -457,20 +524,18 @@ it.each([
         return respond('Completed with verified evidence.', 'search-followup');
       }
       if (semantic) {
-        const hasOutput = (id: string) =>
-          input.some((item) => item.type === 'function_call_output' && item.call_id === id);
-        const probe = (id: string, message: string) => ({
-          response: nativeResponse([callItem('shell', JSON.stringify({ command: `echo ${message}` }), id)]),
-        });
         if (joined.includes('Pivot protocol')) {
           usedLinearFallback = joined.includes('Your previous response reported a partial result');
           return respond('Completed after the linear verification reminder.', 'linear-completed');
         }
-        if (hasOutput('continued-probe'))
-          return respond('The delimiter check is still a partial result only.', 'continued-partial');
-        if (joined.includes('OLD SPECULATION')) return probe('continued-probe', 'DELIMITER_CHECK_OK');
-        if (!hasOutput('initial-probe')) return probe('initial-probe', 'HEADER_CHECK_OK');
-        return respond('OLD SPECULATION: The header check is a partial result only.', 'initial-partial');
+        const continued = joined.includes('OLD SPECULATION');
+        const next = continued
+          ? nextProbe(input, 'continued-probe', 'DELIMITER_CHECK_OK')
+          : nextProbe(input, 'initial-probe', 'HEADER_CHECK_OK');
+        if (next) return { response: nativeResponse([next]) };
+        return continued
+          ? respond('The delimiter check is still a partial result only.', 'continued-partial')
+          : respond('OLD SPECULATION: The header check is a partial result only.', 'initial-partial');
       }
       if (joined.includes('OLD SPECULATION'))
         return respond('No additional changes were made.', 'linear-followup');
@@ -492,7 +557,8 @@ it.each([
       run_defaults: {
         planner: 'auto',
         search: 'selective',
-        max_model_attempts: 12,
+        // Preserve the original model budget for the scenario after transport-only process polls.
+        max_model_attempts: scenarioModelAttempts + (semantic ? 2 * maxProbeReads : 0),
         ...(maxTotalTokens === undefined ? {} : { max_total_tokens: maxTotalTokens }),
       },
       profiles: {
@@ -556,10 +622,29 @@ it.each([
           tools: ToolExecution[];
         };
         const probes = details.tools.filter(({ call }) => call.toolName === 'shell');
-        expect(probes.map(({ result }) => result?.outcome)).toEqual([
-          expect.objectContaining({ status: 'success', data: expect.objectContaining({ exitCode: 0 }) }),
-          expect.objectContaining({ status: 'success', data: expect.objectContaining({ exitCode: 0 }) }),
-        ]);
+        expect(probes.map(({ call }) => call.providerCallId)).toEqual(['initial-probe', 'continued-probe']);
+        for (const [index, probe] of probes.entries()) {
+          const reads = details.tools.filter(
+            ({ call }) =>
+              call.toolName === 'read_process' &&
+              call.providerCallId.startsWith(`${probe.call.providerCallId}-read-`),
+          );
+          const observations = [probe, ...reads].map(({ result }) => result?.outcome);
+          const views = observations.map((outcome) => outcome?.data as ProbeView | undefined);
+          const processId = views[0]?.process_id;
+          expect(processId).toEqual(expect.any(String));
+          for (const outcome of observations)
+            expect(outcome).toMatchObject({ status: 'success', data: { process_id: processId } });
+          expect(observations.at(-1)).toMatchObject({ data: { status: 'exited', exit_code: 0 } });
+          if (!reads.length) expect(observations[0]).toMatchObject({ data: { exitCode: 0 } });
+          expect(views.map((view) => view?.stdout).join('')).toContain(
+            index === 0 ? 'HEADER_CHECK_OK' : 'DELIMITER_CHECK_OK',
+          );
+        }
+        const pollCount = details.tools.filter(({ call }) => call.toolName === 'read_process').length;
+        expect((await store.stateReader.run(runId)).modelAttempts - pollCount).toBeLessThanOrEqual(
+          scenarioModelAttempts,
+        );
         expect(probes[0]!.call.arguments).not.toEqual(probes[1]!.call.arguments);
         expect(usedLinearFallback).toBe(!expected);
         if (expected) expect(searches[0]?.searchId).toBe('execution-t2');
@@ -590,14 +675,21 @@ it.each([
         expect(branchToolNames).toEqual([]);
       }
 
-      const progress = (await send({
-        type: 'run.progress',
-        runId,
-        after: '0' as EventPosition,
-        limit: 100,
-      })) as { events: { type: string }[] };
-      const searchEvents = progress.events.filter((e) => e.type.startsWith('run.search.'));
-      if (expected) expect(searchEvents.map((event) => event.type)).toContain('run.search.converged');
+      const searchEvents: string[] = [];
+      let after = '0' as EventPosition;
+      for (;;) {
+        const page = (await send({
+          type: 'run.progress',
+          runId,
+          after,
+          limit: 100,
+        })) as unknown as RunProgressPage;
+        searchEvents.push(...page.events.map((e) => e.type).filter((type) => type.startsWith('run.search.')));
+        if (!page.hasMore) break;
+        expect(BigInt(page.cursor)).toBeGreaterThan(BigInt(after));
+        after = page.cursor;
+      }
+      if (expected) expect(searchEvents).toContain('run.search.converged');
       else expect(searchEvents).toEqual([]);
     } finally {
       await host.close();

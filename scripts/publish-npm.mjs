@@ -6,12 +6,18 @@ import semver from 'semver';
 import { readWorkspacePackages } from './workspace-packages.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
-const { version } = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
+const { version, engines } = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
 assert.equal(semver.valid(version), version, 'Invalid release version');
 if (process.env.GITHUB_REF_TYPE === 'tag')
   assert.equal(process.env.GITHUB_REF_NAME, 'v' + version, 'Tag must match the package version');
-for (const [name, { manifest }] of readWorkspacePackages(root))
+const packages = readWorkspacePackages(root);
+for (const [name, { manifest }] of packages)
   assert.equal(manifest.version, version, name + ' has a different version');
+assert.equal(
+  packages.get('@saturn-universe/cli')?.manifest.engines?.node,
+  engines.node,
+  'Published CLI must declare the same Node.js requirement as the workspace',
+);
 
 const args = process.argv.slice(2);
 assert.ok(args.length === 0 || (args.length === 1 && args[0] === '--dry-run'), 'Expected only --dry-run');

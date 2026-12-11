@@ -10,12 +10,13 @@ import {
   IpcFrameReader,
   maxReplyBodyBytes,
   parseCommandErrorDetail,
+  privateIpcDirectoryState,
   resolveHostEndpoint,
   restoreRunProgressActivities,
   validHostCommandResult,
 } from '@saturn-universe/protocol';
 import type { ProtocolReply } from '@saturn-universe/protocol';
-import { CliError, isHostConnectionError, safeCode } from './cli-diagnostics.js';
+import { CliError, CommandError, isHostConnectionError, safeCode } from './cli-diagnostics.js';
 
 export const MAX_HOST_REQUEST_TIMEOUT_MS = 30_000;
 const MAX_COMPACTION_REQUEST_TIMEOUT_MS = 605_000;
@@ -41,8 +42,24 @@ export class LocalHostUnavailableError extends CliError {
 }
 
 export function localHostTransport(root: string, gateway = false): HostTransport {
-  const { endpoint } = resolveHostEndpoint(root, { gateway });
+  const { endpoint, privateFallback } = resolveHostEndpoint(root, { gateway });
+  if (privateFallback) {
+    return {
+      async exchange(envelope, timeout, signal) {
+        const state = await privateIpcDirectoryState(privateFallback.directory);
+        if (state === 'absent') throw new LocalHostUnavailableError();
+        if (state !== 'ready')
+          throw new CommandError('IPC_DIRECTORY_UNAVAILABLE', privateFallback.unavailableMessage);
+        return exchangeIpc(endpoint, envelope, timeout, signal);
+      },
+    };
+  }
   return { exchange: (envelope, timeout, signal) => exchangeIpc(endpoint, envelope, timeout, signal) };
+}
+
+// The Host body budget excludes the newline that delimits a local IPC frame.
+export function serializeCommandBody(command: unknown, commandId: string): string {
+  return JSON.stringify({ protocolVersion: 1, requestId: randomUUID(), commandId, command });
 }
 
 export async function request(
@@ -56,7 +73,7 @@ export async function request(
   let decoded: ReturnType<typeof decodeCommand>;
   try {
     const decode = typeof target === 'string' ? decodeCommand : decodeCommandInput;
-    decoded = decode(JSON.stringify({ protocolVersion: 1, requestId: randomUUID(), commandId, command }));
+    decoded = decode(serializeCommandBody(command, commandId));
   } catch {
     throw new CliError('INVALID_COMMAND');
   }

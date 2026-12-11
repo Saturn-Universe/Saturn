@@ -5,10 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import type { HostCommandResults } from '@saturn-universe/protocol';
+import { maxFrameBytes, type HostCommandResults } from '@saturn-universe/protocol';
 import { beforeEach, expect, expectTypeOf, it, vi } from 'vitest';
 import { CliError } from './cli-diagnostics.js';
-import { request } from './client.js';
+import { request, serializeCommandBody } from './client.js';
 import { argumentsFor, execute } from './commands.js';
 import { sendHostCommand } from './host-command.js';
 import { ensureWorkspaceId, handleSlashCommand } from './slash-commands.js';
@@ -58,6 +58,41 @@ beforeEach(() => {
       ok: true,
       result: { runId, status: 'running', events: [firstEvent], nextAfter: firstPosition },
     });
+});
+
+it('honors the exact encoded submission body limit including explicit IDs and options', async () => {
+  const args = argumentsFor([
+    'submit',
+    '--text',
+    'x',
+    '--session',
+    'saved-session',
+    '--command-id',
+    'fixed-command',
+    '--profile',
+    'fixture/model',
+    '--permission-mode',
+    'strict',
+  ]);
+  const root = process.cwd();
+  function prime() {
+    mockedRequest.mockReset();
+    mockedRequest.mockResolvedValueOnce({ requestId: 'fixture', ok: true, result: [{ id: 'workspace' }] });
+    mockedRequest.mockResolvedValueOnce({ requestId: 'fixture', ok: true, result: { runId } });
+  }
+  prime();
+  await execute(root, args);
+  const [, command] = mockedRequest.mock.calls[1]!;
+  const available = maxFrameBytes - Buffer.byteLength(serializeCommandBody(command, args.commandId)) + 1;
+  prime();
+  await expect(execute(root, { ...args, prompt: 'a'.repeat(available) })).resolves.toMatchObject({
+    sessionId: 'saved-session',
+  });
+  prime();
+  await expect(execute(root, { ...args, prompt: 'a'.repeat(available + 1) })).rejects.toMatchObject({
+    code: 'USAGE',
+  });
+  expect(mockedRequest.mock.calls.map(([, command]) => command)).toEqual([{ type: 'workspace.query' }]);
 });
 
 it('preserves the command ID, timeout, cancellation and Host diagnostics', async () => {

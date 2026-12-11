@@ -8,6 +8,7 @@ export interface SelectionRow {
   readonly indent: number;
   readonly soft: boolean;
   readonly columns: number;
+  readonly tabWidth?: number;
 }
 
 export interface SelectionPoint {
@@ -27,7 +28,7 @@ export function selectRows(rows: readonly SelectionRow[], anchor: SelectionPoint
     let from = -1;
     let to = -1;
     let text = '';
-    for (const { segment, width } of displayGraphemes(stripAnsi(row.text))) {
+    for (const { segment, width } of displayGraphemes(stripAnsi(row.text), row.tabWidth)) {
       if (column + width > row.columns || column >= stop) break;
       if (column + width > start) {
         if (from < 0) from = column;

@@ -44,4 +44,40 @@ describe('endpoint', () => {
     });
     expect(result.endpoint).toBe(`/tmp/saturn-${result.key.slice(0, 32)}.sock`);
   });
+
+  it.each([
+    ['x', 57],
+    ['界', 19],
+  ] as const)('uses byte length for the configured temp endpoint (%s)', (character, count) => {
+    const root = '/projects/' + 'w'.repeat(100);
+    const tmp = '/' + character.repeat(count);
+    for (const gateway of [false, true]) {
+      const options = { platform: 'linux', gateway, mountsContent: WSL_MOUNTS };
+      const fits = resolveHostEndpoint(root, { ...options, tmpdir: tmp });
+      expect(fits.endpoint).toBe(`${tmp}/saturn-${fits.key.slice(0, 32)}.sock`);
+      expect(Buffer.byteLength(fits.endpoint)).toBeLessThanOrEqual(103);
+      const longer = tmp + character;
+      const fallback = resolveHostEndpoint(root, { ...options, tmpdir: longer });
+      const bytes = Buffer.byteLength(`${longer}/saturn-${fallback.key.slice(0, 32)}.sock`);
+      expect(fallback.privateFallback?.unavailableMessage).toContain(`${bytes} bytes`);
+      expect(Buffer.byteLength(fallback.endpoint)).toBeLessThanOrEqual(103);
+      expect(fallback.endpoint).toBe(
+        `${fallback.privateFallback?.directory}/saturn-${fits.key.slice(0, 32)}.sock`,
+      );
+      expect(resolveHostEndpoint(root, { ...options, tmpdir: longer }).endpoint).toBe(fallback.endpoint);
+    }
+  });
+
+  it('keeps runtime, gateway and other workspaces distinct under an oversized TMPDIR', () => {
+    const root = '/projects/' + 'w'.repeat(100);
+    const options = { platform: 'linux', mountsContent: WSL_MOUNTS, tmpdir: '/tmp/' + 't'.repeat(110) };
+    const endpoints = [
+      resolveHostEndpoint(root, options),
+      resolveHostEndpoint(root, { ...options, gateway: true }),
+      resolveHostEndpoint(root + '2', options),
+    ];
+    expect(new Set(endpoints.map(({ endpoint }) => endpoint)).size).toBe(3);
+    expect(new Set(endpoints.map(({ privateFallback }) => privateFallback?.directory)).size).toBe(1);
+    expect(resolveHostEndpoint('/short', options).endpoint).toBe('/short/.saturn/runtime.sock');
+  });
 });
