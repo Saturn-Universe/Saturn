@@ -9,6 +9,8 @@ import stat
 import sqlite3
 import subprocess
 import tempfile
+from urllib.parse import urljoin
+from urllib.request import build_opener, ProxyHandler
 from zipfile import ZipFile
 
 
@@ -73,6 +75,13 @@ def verify(archive, node, scenarios):
             if (web['status'] != 'running' or web['pid'] != login['pid']
                     or not login['url'].startswith(web['url'] + '?token=')):
                 raise RuntimeError('Packaged Web gateway did not report readiness')
+            opener = build_opener(ProxyHandler({}))
+            with opener.open(web['url'], timeout=5) as response:
+                if b'Saturn Workspace' not in response.read():
+                    raise RuntimeError('Packaged Web gateway did not serve the built UI')
+            with opener.open(urljoin(web['url'], '/saturn.svg'), timeout=5) as response:
+                if response.headers.get_content_type() != 'image/svg+xml':
+                    raise RuntimeError('Packaged Web gateway did not serve the static assets')
         finally:
             command('shutdown', 'web', '--json')
         if (saturn_home / 'web-gateway.json').exists():

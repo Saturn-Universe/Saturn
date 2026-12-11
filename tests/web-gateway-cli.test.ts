@@ -267,3 +267,196 @@ models = ["fixed"]
     await remove();
   }
 }, 50_000);
+it('hosts the Web build and isolates concurrent organization Runs across session Modes', async () => {
+  const { cli, root, home, remove } = await testWorkspace();
+  let releaseFirst!: () => void;
+  const hold = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const provider = await modelFixture(async (_body, index) => {
+    if (index === 0) await hold;
+    return { response: nativeResponse() };
+  });
+  try {
+    const { webOrgInit } = await cli('web', 'org', 'init', '--org', 'Engineering', '--admin', 'admin');
+    expect(webOrgInit).toMatchObject({ username: 'admin', password: expect.stringMatching(/^[\w-]{32}$/) });
+    await expect(cli('web', 'org', 'init', '--org', 'Again', '--admin', 'other')).rejects.toMatchObject({
+      code: 'ORG_ALREADY_INITIALIZED',
+    });
+    await writeFile(
+      path.join(home, 'config.toml'),
+      `version = 1
+
+[modes."review@1"]
+instructions = "ORG_REVIEW_MARKER"
+allowed_tools = []
+`,
+    );
+    const { workspaceId } = await cli('init', '--start-host');
+    const { webLogin } = await cli('web', '--org-mode', '--port', '0');
+    const origin = new URL(webLogin.url).origin;
+    expect(webLogin.url).toBe(origin + '/');
+    await expect(cli('web')).rejects.toMatchObject({ code: 'WEB_LISTEN_CONFLICT' });
+    const page = await (await fetch(origin)).text();
+    expect(page).toContain('Saturn Workspace');
+    const script = /src="([^"]+\.js)"/.exec(page)?.[1];
+    expect(script).toBeDefined();
+    expect((await fetch(origin + script)).headers.get('Content-Type')).toContain('javascript');
+
+    async function api(endpoint: string, body?: object, cookie?: string, method = body ? 'POST' : 'GET') {
+      const response = await fetch(origin + '/api/' + endpoint, {
+        method,
+        headers: {
+          Origin: origin,
+          'X-Saturn-CSRF': '1',
+          ...(cookie ? { Cookie: cookie } : {}),
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      const responseCookie = response.headers.get('set-cookie')?.split(';')[0];
+      return { body: await response.json(), status: response.status, cookie: responseCookie };
+    }
+    async function authenticate(username: string, password: string) {
+      const login = await api('auth/login', { username, password });
+      expect(login.status).toBe(200);
+      const change = await api(
+        'auth/change-password',
+        { currentPassword: password, newPassword: 'replacement-password-' + username },
+        login.cookie,
+      );
+      expect(change.status).toBe(200);
+      return change.cookie!;
+    }
+    const admin = await authenticate('admin', webOrgInit.password);
+    const registered = await api(
+      'org/providers',
+      {
+        label: 'Test',
+        modelId: 'fixed',
+        baseURL: provider.baseURL,
+        apiKey: 'org-e2e-test-key',
+        protocol: 'openai-responses',
+        contextWindow: 128000,
+        maxOutputTokens: 4096,
+        inputPerMillion: 5,
+        outputPerMillion: 10,
+      },
+      admin,
+    );
+    expect(registered.status).toBe(201);
+    const providerId = registered.body.id;
+    async function member(
+      username: string,
+      allowedModes: string[],
+      budgetPolicy: 'alert' | 'block' = 'block',
+    ) {
+      const result = await api(
+        'org/members',
+        {
+          username,
+          allowedWorkspaces: [root],
+          allowedModes,
+          allowedProviders: [providerId],
+          perTaskBudgetCapUsd: 0.25,
+          budgetPolicy,
+          ...(budgetPolicy === 'alert' ? { dailyTokenLimit: 1 } : {}),
+        },
+        admin,
+      );
+      expect(result.status).toBe(201);
+      return { id: result.body.member.id, cookie: await authenticate(username, result.body.password) };
+    }
+    const [first, second] = await Promise.all([
+      member('alice', ['default@1']),
+      member('bob', ['default@1', 'review@1'], 'alert'),
+    ]);
+    const rpc = (cookie: string, command: object, extras = {}) => api('rpc', { command, ...extras }, cookie);
+    const create = (cookie: string) =>
+      rpc(cookie, { type: 'session.create', workspaceId, title: 'New task' });
+    const forbidden = await rpc(
+      first.cookie,
+      { type: 'session.create', workspaceId, title: 'Denied' },
+      { modeRef: 'review@1' },
+    );
+    expect(forbidden).toMatchObject({ status: 403, body: { error: 'MODE_FORBIDDEN' } });
+    const one = (await create(first.cookie)).body.result.sessionId;
+    const two = (await create(second.cookie)).body.result.sessionId;
+    expect(one).not.toBe(two);
+    expect(
+      (await rpc(first.cookie, { type: 'session.list' })).body.result.map((row: { id: string }) => row.id),
+    ).toEqual([one]);
+    expect(await rpc(first.cookie, { type: 'session.query', sessionId: two })).toMatchObject({
+      status: 403,
+      body: { error: 'SESSION_FORBIDDEN' },
+    });
+    expect(
+      await rpc(first.cookie, { type: 'session.mode.select', sessionId: one, modeRef: 'review@1' }),
+    ).toMatchObject({
+      status: 403,
+      body: { error: 'MODE_FORBIDDEN' },
+    });
+    const submit = (cookie: string, sessionId: string, selector?: string) =>
+      rpc(
+        cookie,
+        {
+          type: 'run.submit',
+          input: {
+            workspaceId,
+            sessionId,
+            content: [{ type: 'text', text: 'Summarize the task.' }],
+            ...(selector ? { config: { modeRef: selector } } : {}),
+          },
+        },
+        { providerId },
+      );
+    expect(await submit(first.cookie, one, 'review@1')).toMatchObject({
+      status: 403,
+      body: { error: 'MODE_FORBIDDEN' },
+    });
+    const run1 = await submit(first.cookie, one);
+    expect(run1.body).toMatchObject({ ok: true, result: { runId: expect.any(String) } });
+    await vi.waitFor(() => expect(provider.requests).toHaveLength(1), { timeout: 10_000 });
+    expect(
+      await rpc(second.cookie, { type: 'session.mode.select', sessionId: two, modeRef: 'review@1' }),
+    ).toMatchObject({
+      status: 200,
+      body: { ok: true },
+    });
+    const run2 = await submit(second.cookie, two);
+    expect(run2.body).toMatchObject({
+      ok: true,
+      result: { runId: expect.any(String) },
+      warnings: ['member'],
+    });
+    await vi.waitFor(() => expect(provider.requests).toHaveLength(2), { timeout: 10_000 });
+    expect(provider.requests[0]?.body.instructions).not.toContain('ORG_REVIEW_MARKER');
+    expect(provider.requests[1]?.body.instructions).toContain('ORG_REVIEW_MARKER');
+    expect(await rpc(first.cookie, { type: 'run.query', runId: run2.body.result.runId })).toMatchObject({
+      status: 403,
+      body: { error: 'RUN_FORBIDDEN' },
+    });
+    releaseFirst();
+    await cli('wait', run1.body.result.runId, '--timeout-ms', '15000');
+    await cli('wait', run2.body.result.runId, '--timeout-ms', '15000');
+    await vi.waitFor(
+      async () => {
+        const result = await api('org/audit/sessions?action=run.finish', undefined, admin);
+        expect(result.body.entries).toHaveLength(2);
+      },
+      { timeout: 10_000 },
+    );
+    const patched = await api('org/members/' + first.id, { dailyCostLimitUsd: 0 }, admin, 'PATCH');
+    expect(patched.status).toBe(200);
+    expect(await submit(first.cookie, one)).toMatchObject({
+      status: 429,
+      body: { error: 'BUDGET_EXCEEDED' },
+    });
+  } finally {
+    releaseFirst();
+    await cli('shutdown', 'web').catch(() => {});
+    await cli('shutdown').catch(() => {});
+    await provider.close();
+    await remove();
+  }
+}, 50_000);

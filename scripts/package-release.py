@@ -215,7 +215,7 @@ def package(output, node, verify_workspace=False):
                     elif name not in optional:
                         raise ValueError(f"{spec['name']} requires missing {name}")
             host = ROOT / 'apps/runtime-host'
-            archive.getinfo((top / '@saturn-universe/web-gateway/dist/index.js').as_posix())
+            archive.getinfo((top / '@saturn-universe/web-gateway/dist/ui/index.html').as_posix())
             for source in (host / 'src/cordis').rglob('*.ts'):
                 if source.name.endswith(('.test.ts', '.d.ts')):
                     continue
