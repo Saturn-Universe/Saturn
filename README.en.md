@@ -49,6 +49,8 @@ On first launch, follow the prompt to connect a model. Then give Saturn a task i
 
 > Find out how to run this project locally and write a short guide for a teammate who's just joined.
 
+Use `/exit` to leave the interface. The workspace Host keeps running tasks already submitted. When you launch `saturn` again, use `/resume` to reopen the session. See the [TUI guide](https://saturn-universe.github.io/Saturn-docs/en/guide/tui-and-workflow).
+
 In scripts, run a UTF-8 task file with `saturn exec --text-file task.md --permission-mode strict`. File and piped input are available on the npm `dev` channel. See the [CLI reference](https://saturn-universe.github.io/Saturn-docs/en/reference/cli-and-slash).
 
 <details>
