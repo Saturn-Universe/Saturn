@@ -6,6 +6,7 @@ import net from 'node:net';
 import { createHash } from 'node:crypto';
 import type { ToolContext } from '@saturn-universe/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { terminalManagedShellObservation } from './managed-shell-fixture.js';
 import { CONTAINER_PROCESS_LAUNCH_SCRIPT, CONTAINER_PROCESS_STOP_SCRIPT } from '../src/container-sandbox.js';
 import { createHostExecutionBackend } from '../src/execution-backend.js';
 import { createProcessManager, processEnvironment } from '../src/process-manager.js';
@@ -222,24 +223,26 @@ it('checks a lost stdin acknowledgement after restart without sending stdin agai
 it('retains an observed exit and the original supervisor exception if output finalization is interrupted', async () => {
   const { root, directory, manager } = await fixture();
   const key = 'fault-supervisor-close';
-  const shell = createWorkspaceTools(root, false, { processManager: manager, streamlined: true }).find(
-    ({ definition }) => definition.name === 'shell',
-  )!;
-  const input = { command: 'echo PARTIAL_OUTPUT' };
-  const observation = await shell.handler.invoke(input, {
-    ...scope,
-    executionKey: key,
-    workingDirectory: root,
-    signal: new AbortController().signal,
-    resources: await shell.handler.resolveResources!(input, root),
-  } as unknown as ToolContext);
-  expect(observation).toMatchObject({
-    effect: 'applied',
-    outcome: {
-      status: 'error',
-      error: { code: 'PROCESS_OUTPUT_INCOMPLETE', retryable: false },
-      data: { exit_code: 0, output_complete: false, stdout: expect.stringContaining('PARTIAL_OUTPUT') },
-    },
+  const bindings = createWorkspaceTools(root, false, { processManager: manager, streamlined: true });
+  const invoke = async (name: string, input: Record<string, string | number>, executionKey: string) => {
+    const { handler } = bindings.find(({ definition }) => definition.name === name)!;
+    return handler.invoke(input, {
+      ...scope,
+      executionKey,
+      workingDirectory: root,
+      signal: new AbortController().signal,
+      resources: await handler.resolveResources!(input, root),
+    } as unknown as ToolContext);
+  };
+  const started = await invoke('shell', { command: 'echo PARTIAL_OUTPUT' }, key);
+  expect(started.effect).toBe('applied');
+  const observation = await terminalManagedShellObservation(started, (id) =>
+    invoke('read_process', { process_id: id, wait_ms: 1000 }, 'read-partial-output'),
+  );
+  expect(observation.outcome).toMatchObject({
+    status: 'error',
+    error: { code: 'PROCESS_OUTPUT_INCOMPLETE', retryable: false },
+    data: { exit_code: 0, output_complete: false, stdout: expect.stringContaining('PARTIAL_OUTPUT') },
   });
   const restarted = createProcessManager({ directory, onSupervisorError: vi.fn() });
   managers.push(restarted);
@@ -302,6 +305,12 @@ describe('host process environment', () => {
       const credential = 'SATURN_TEST_PROVIDER_API_KEY';
       vi.stubEnv(credential, 'fixture');
       const host = createHostExecutionBackend((workingDirectory) => workingDirectory);
+      // Use a direct local version query as a control for the shell path. No connection is made.
+      const nativeStart = Date.now();
+      const started = await manager.start({ program, args: ['-V'], cwd: root }, scope, 'ssh-managed');
+      const result = await poll(manager, started.processId, ({ status }) => status === 'exited');
+      const nativeMs = Date.now() - nativeStart;
+      const shellStart = Date.now();
       const shell = await host.runCommand({
         ...host.shellInvocation(
           `if (Test-Path Env:${credential}) { exit 77 }; & '${program.replaceAll("'", "''")}' -V`,
@@ -312,14 +321,22 @@ describe('host process environment', () => {
         output: new ProcessOutput(root, ['ssh-shell']),
         effect: 'none',
       });
+      if (process.env.CI === 'true') {
+        console.info('Windows local OpenSSH version probe', {
+          nativeMs,
+          nativeExitCode: result.exitCode,
+          nativeVersionSeen: result.stderr.includes('OpenSSH_for_Windows'),
+          shellMs: Date.now() - shellStart,
+          shellOutcome: shell.outcome.status,
+          shellError: shell.outcome.status === 'error' ? shell.outcome.error.code : null,
+          shellExitCode: (shell.outcome.data as { exitCode?: number } | undefined)?.exitCode,
+        });
+      }
       expect(shell.outcome).toMatchObject({
         status: 'success',
         data: { exitCode: 0 },
         content: [{ type: 'text', text: expect.stringContaining('OpenSSH_for_Windows') }],
       });
-
-      const started = await manager.start({ program, args: ['-V'], cwd: root }, scope, 'ssh-managed');
-      const result = await poll(manager, started.processId, ({ status }) => status === 'exited');
       expect(result).toMatchObject({ exitCode: 0, stderr: expect.stringContaining('OpenSSH_for_Windows') });
       const { env } = JSON.parse(await readFile(path.join(directory, `${started.processId}.json`), 'utf8'));
       expect(env).not.toHaveProperty(credential);

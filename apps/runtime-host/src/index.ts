@@ -15,7 +15,11 @@ import {
 } from '@saturn-universe/core';
 import { openSqliteStore } from '@saturn-universe/storage/open';
 import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
-import { resolveHostEndpoint, workspaceHashKey } from '@saturn-universe/protocol/host-bootstrap';
+import {
+  privateIpcDirectoryState,
+  resolveHostEndpoint,
+  workspaceHashKey,
+} from '@saturn-universe/protocol/host-bootstrap';
 import type { HostStatusSnapshot } from '@saturn-universe/protocol';
 import { acquireOwnership } from './ownership.js';
 import type { ReplyWriter as HostReplyWriter } from './ipc.js';
@@ -75,7 +79,24 @@ async function main(): Promise<void> {
   }
   const lockDir = path.join(root, '.saturn');
   await mkdir(lockDir, { recursive: true });
-  const { key, endpoint } = resolveHostEndpoint(root);
+  const { key, endpoint, privateFallback } = resolveHostEndpoint(root);
+  if (privateFallback) {
+    const { directory, unavailableMessage } = privateFallback;
+    // Shared by this user's workspaces; concurrent starts may both attempt mkdir.
+    // Never chmod or follow existing paths in the system temp directory.
+    const unavailable = () => new RuntimeError('IPC_DIRECTORY_UNAVAILABLE', unavailableMessage);
+    if (args.gatewayIdentity)
+      throw new RuntimeError(
+        'IPC_DIRECTORY_UNAVAILABLE',
+        `${unavailableMessage} A separate gateway account needs a trusted socket directory it can traverse.`,
+      );
+    try {
+      await mkdir(directory, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw unavailable();
+    }
+    if ((await privateIpcDirectoryState(directory)) !== 'ready') throw unavailable();
+  }
   const dataDir = workspaceDataDir(root);
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
   const ownership = await acquireOwnership(key, lockDir);

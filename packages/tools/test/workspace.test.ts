@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import {
   chmod,
   mkdir,
@@ -13,7 +14,8 @@ import {
 } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { JsonValue, ToolBinding, ToolContext } from '@saturn-universe/core';
+import { terminalManagedShellObservation } from './managed-shell-fixture.js';
+import type { JsonValue, ToolBinding, ToolContext, ToolObservation } from '@saturn-universe/core';
 import {
   createHostExecutionBackend,
   createProcessManager,
@@ -23,8 +25,24 @@ import {
 } from '../dist/index.js';
 
 const tempDirs: string[] = [];
+const foregroundProcesses = new Map<AbortController, Promise<ToolObservation>>();
+const pendingManagedShellCleanup = new Set<() => Promise<void>>();
+
+async function stopPendingManagedShells() {
+  await Promise.all([...pendingManagedShellCleanup].map((close) => close()));
+}
+
+async function stopPendingForegroundProcesses() {
+  // Vitest can time out while PowerShell still owns the fixture cwd; join it before deleting files.
+  const pending = [...foregroundProcesses];
+  for (const [controller] of pending) controller.abort(new Error('Foreground process fixture ended'));
+  await Promise.allSettled(pending.map(([, result]) => result));
+}
 
 afterEach(async () => {
+  await stopPendingForegroundProcesses();
+  // The test body may still be waiting on a managed process when Vitest starts this hook.
+  await stopPendingManagedShells();
   while (tempDirs.length) {
     const dir = tempDirs.pop()!;
     const relative = path.relative(path.resolve('.tmp'), path.resolve(dir));
@@ -43,24 +61,181 @@ async function makeWorkspace() {
   return { root, bindings, byName };
 }
 
+async function makeManagedShellWorkspace() {
+  const { root } = await makeWorkspace();
+  const manager = createProcessManager({ directory: path.join(root, '.saturn/processes') });
+  const bindings = new Map(
+    createWorkspaceTools(root, false, { processManager: manager, streamlined: true }).map((b) => [
+      b.definition.name,
+      b,
+    ]),
+  );
+  const scope = { workspaceId: 'workspace', runId: 'run', agentId: 'main' };
+  const invoke = async (
+    name: string,
+    input: Record<string, JsonValue>,
+    executionKey: string,
+    signal = new AbortController().signal,
+    agentId = scope.agentId,
+  ) => {
+    const tool = bindings.get(name)!;
+    return tool.handler.invoke(input, {
+      ...scope,
+      agentId,
+      executionKey,
+      workingDirectory: root,
+      signal,
+      resources: await tool.handler.resolveResources!(input, root),
+    } as unknown as ToolContext);
+  };
+  return { root, manager, bindings, scope, invoke };
+}
+
+// Each independent contract gets its own process manager and the original per-case ceiling.
+function testManagedShell(
+  name: string,
+  check: (workspace: Awaited<ReturnType<typeof makeManagedShellWorkspace>>) => Promise<void>,
+) {
+  it(
+    name,
+    async () => {
+      const workspace = await makeManagedShellWorkspace();
+      let closing: Promise<void> | undefined;
+      const close = () => (closing ??= workspace.manager.close());
+      pendingManagedShellCleanup.add(close);
+      try {
+        await check(workspace);
+      } finally {
+        try {
+          await close();
+        } finally {
+          pendingManagedShellCleanup.delete(close);
+        }
+      }
+    },
+    20_000,
+  );
+}
+
 async function runTool(
   binding: ToolBinding,
   input: Record<string, JsonValue>,
   cwd: string,
   fileSnapshots?: Map<string, string>,
 ) {
-  const resources = binding.handler.resolveResources
-    ? await binding.handler.resolveResources(input, cwd)
-    : [];
-  const context = {
-    workingDirectory: cwd,
-    resources,
-    signal: new AbortController().signal,
-    executionKey: 'fixture-execution',
-    attemptId: 'fixture-attempt',
-    fileSnapshots,
-  } as unknown as ToolContext;
-  return binding.handler.invoke(input, context);
+  const controller = new AbortController();
+  const result = (async () => {
+    const resources = binding.handler.resolveResources
+      ? await binding.handler.resolveResources(input, cwd)
+      : [];
+    return binding.handler.invoke(input, {
+      workingDirectory: cwd,
+      resources,
+      signal: controller.signal,
+      executionKey: 'fixture-execution',
+      attemptId: 'fixture-attempt',
+      fileSnapshots,
+    } as unknown as ToolContext);
+  })();
+  if (binding.definition.name !== 'shell' && binding.definition.name !== 'run_process') return result;
+  foregroundProcesses.set(controller, result);
+  try {
+    return await result;
+  } finally {
+    foregroundProcesses.delete(controller);
+  }
+}
+
+const traceWindowsShell = process.platform === 'win32' && process.env.CI === 'true';
+const installedPowerShell7 = traceWindowsShell
+  ? path.join(
+      process.env.ProgramW6432 ?? process.env.ProgramFiles ?? 'C:\\Program Files',
+      'PowerShell',
+      '7',
+      'pwsh.exe',
+    )
+  : undefined;
+
+function markPowerShell(phase: string) {
+  return `[Console]::WriteLine('SATURN_PS_${phase}:' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())`;
+}
+
+function reportPowerShellTiming(observation: ToolObservation, label: string, startedAt: number) {
+  const { outcome } = observation;
+  const output =
+    outcome.status === 'success'
+      ? outcome.content.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join('\n')
+      : ((outcome.data as { stdout?: string } | undefined)?.stdout ?? '');
+  const mark = (name: string) => Number(output.match(new RegExp(`SATURN_PS_${name}:(\\d+)`))?.[1]);
+  const elapsed = (start: number, end: number) =>
+    Number.isFinite(start) && Number.isFinite(end) ? end - start : null;
+  console.info('Windows PowerShell cmdlet A/B', {
+    probe: label,
+    startupMs: elapsed(startedAt, mark('BEGIN')),
+    rawFileReadMs: elapsed(mark('BEGIN'), mark('RAW_END')),
+    firstCmdletMs: elapsed(mark('RAW_END'), mark('FIRST_END')),
+    sameProcessRepeatMs: elapsed(mark('FIRST_END'), mark('REPEAT_END')),
+    pipelineMs: elapsed(mark('REPEAT_END'), mark('PIPELINE_END')),
+    totalMs: Date.now() - startedAt,
+    outcome: outcome.status,
+    errorCode: outcome.status === 'error' ? outcome.error.code : null,
+  });
+}
+
+async function checkShellFileTransform(
+  probe: 'winps-default' | 'winps-qualified' | 'pwsh7' = 'winps-default',
+) {
+  const { root, byName } = await makeWorkspace();
+  const filename = path.join(root, 'sub', 'input.txt');
+  await mkdir(path.dirname(filename));
+  await writeFile(filename, 'shell payload');
+  let shell = byName.get('shell')!;
+  if (probe === 'pwsh7') {
+    const backend = createHostExecutionBackend(() => root);
+    const originalInvocation = backend.shellInvocation.bind(backend);
+    // Vary only the installed interpreter, not the tool implementation, arguments, cwd, or environment.
+    backend.shellInvocation = (command, target) => ({
+      ...originalInvocation(command, target),
+      program: installedPowerShell7!,
+    });
+    shell = createWorkspaceTools(root, false, { executionBackend: backend }).find(
+      ({ definition }) => definition.name === 'shell',
+    )!;
+  }
+  const cmdlet = probe === 'winps-qualified' ? 'Microsoft.PowerShell.Management\\Get-Content' : 'Get-Content';
+  const windowsScript = traceWindowsShell
+    ? [
+        markPowerShell('BEGIN'),
+        `$fixtureRaw = [System.IO.File]::ReadAllText('${filename.replaceAll("'", "''")}')`,
+        markPowerShell('RAW_END'),
+        `$fixtureFirst = ${cmdlet} -LiteralPath input.txt`,
+        markPowerShell('FIRST_END'),
+        `$fixtureRepeat = ${cmdlet} -LiteralPath input.txt`,
+        markPowerShell('REPEAT_END'),
+        'if ($fixtureRaw -cne $fixtureFirst -or $fixtureFirst -cne $fixtureRepeat) { exit 8 }',
+        '$fixtureFirst | ForEach-Object { $_.ToUpperInvariant() }',
+        markPowerShell('PIPELINE_END'),
+        'exit 7',
+      ].join('; ')
+    : 'Get-Content input.txt | ForEach-Object { $_.ToUpperInvariant() }; exit 7';
+  const command =
+    process.platform === 'win32' ? windowsScript : "cat input.txt | tr '[:lower:]' '[:upper:]'; exit 7";
+  const startedAt = Date.now();
+  const result = await runTool(shell, { command, cwd: 'sub', description: 'Transform text' }, root);
+  if (traceWindowsShell) reportPowerShellTiming(result, probe, startedAt);
+  expect(result).toMatchObject({
+    effect: 'applied',
+    outcome: {
+      status: 'success',
+      content: [{ text: expect.stringContaining('SHELL PAYLOAD') }],
+      data: { exitCode: 7 },
+    },
+  });
+  if (probe === 'winps-default') {
+    await expect(runTool(shell, { command, cwd: '..' }, root)).rejects.toMatchObject({
+      code: 'WORKSPACE_PATH_INVALID',
+    });
+  }
 }
 
 describe('workspace discovery and implicit revisions', () => {
@@ -561,31 +736,76 @@ describe('workspace tools', () => {
     });
   });
 
-  it('runs shell syntax with a workspace-only cwd, non-zero exit and a shorter timeout', async () => {
+  it('runs shell syntax with a workspace-only cwd and returns its non-zero exit', () =>
+    checkShellFileTransform());
+
+  it.runIf(process.platform === 'win32')(
+    'runs built-in Windows shell cmdlets without module discovery',
+    async () => {
+      const { root, byName } = await makeWorkspace();
+      await writeFile(path.join(root, 'input.txt'), 'shell payload');
+      const command = [
+        "$PSModuleAutoLoadingPreference = 'None'",
+        "$payload = Get-Content -ErrorAction Stop -LiteralPath 'input.txt'",
+        'Write-Output -ErrorAction Stop $payload.ToUpperInvariant()',
+        'exit 7',
+      ].join('; ');
+      await expect(runTool(byName.get('shell')!, { command }, root)).resolves.toMatchObject({
+        effect: 'applied',
+        outcome: {
+          status: 'success',
+          content: [{ text: expect.stringContaining('SHELL PAYLOAD') }],
+          data: { exitCode: 7 },
+        },
+      });
+    },
+  );
+
+  it.runIf(traceWindowsShell)('matches the same shell result with a module-qualified WinPS built-in', () =>
+    checkShellFileTransform('winps-qualified'),
+  );
+
+  it.runIf(!!installedPowerShell7 && existsSync(installedPowerShell7))(
+    'matches the same shell result with the installed PowerShell 7',
+    () => checkShellFileTransform('pwsh7'),
+  );
+
+  it('terminates a sleeping foreground shell at the shorter explicit timeout', async () => {
     const { root, byName } = await makeWorkspace();
     const shell = byName.get('shell')!;
-    await mkdir(path.join(root, 'sub'));
-    await writeFile(path.join(root, 'sub', 'input.txt'), 'shell payload');
-    const command =
-      process.platform === 'win32'
-        ? 'Get-Content input.txt | ForEach-Object { $_.ToUpperInvariant() }; exit 7'
-        : "cat input.txt | tr '[:lower:]' '[:upper:]'; exit 7";
-    await expect(
-      runTool(shell, { command, cwd: 'sub', description: 'Transform text' }, root),
-    ).resolves.toMatchObject({
-      effect: 'applied',
-      outcome: {
-        status: 'success',
-        content: [{ text: expect.stringContaining('SHELL PAYLOAD') }],
-        data: { exitCode: 7 },
-      },
-    });
-    await expect(runTool(shell, { command, cwd: '..' }, root)).rejects.toMatchObject({
-      code: 'WORKSPACE_PATH_INVALID',
-    });
-    const timeoutCommand = process.platform === 'win32' ? 'Start-Sleep -Seconds 10' : 'while :; do :; done';
+    const timeoutCommand = process.platform === 'win32' ? 'Start-Sleep -Seconds 10' : 'exec sleep 10';
     await expect(runTool(shell, { command: timeoutCommand, timeout_ms: 800 }, root)).resolves.toMatchObject({
-      outcome: { status: 'error', error: { code: 'TIMEOUT' } },
+      effect: 'applied',
+      outcome: { status: 'error', error: { code: 'TIMEOUT' }, data: { terminationConfirmed: true } },
+    });
+  });
+
+  it('joins a pending foreground process before the fixture directory is removed', async () => {
+    const { root, byName } = await makeWorkspace();
+    // Use the same real child on both platforms; this tests cleanup, not shell startup time.
+    const running = runTool(
+      byName.get('run_process')!,
+      {
+        program: process.execPath,
+        args: ['-e', "require('node:fs').writeFileSync('shell-ready','READY'); setInterval(() => {}, 1000)"],
+        cwd: '.',
+      },
+      root,
+    );
+    await expect
+      .poll(async () => {
+        try {
+          return (await readFile(path.join(root, 'shell-ready'), 'utf8')).trim();
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          return '';
+        }
+      })
+      .toBe('READY');
+    await stopPendingForegroundProcesses();
+    await expect(running).resolves.toMatchObject({
+      effect: 'applied',
+      outcome: { status: 'cancelled', error: { code: 'CANCELLED' }, data: { terminationConfirmed: true } },
     });
   });
 
@@ -790,86 +1010,94 @@ describe('workspace tools', () => {
     }
   });
 
-  it('uses shell for short commands and resumable background processes', async () => {
-    const { root } = await makeWorkspace();
-    const manager = createProcessManager({ directory: path.join(root, '.saturn/processes') });
-    const bindings = new Map(
-      createWorkspaceTools(root, false, { processManager: manager, streamlined: true }).map((b) => [
-        b.definition.name,
-        b,
-      ]),
-    );
-    const controller = new AbortController();
-    const scope = { workspaceId: 'workspace', runId: 'run', agentId: 'main' };
-    const invoke = async (
-      name: string,
-      input: Record<string, JsonValue>,
-      executionKey: string,
-      signal = new AbortController().signal,
-      agentId = scope.agentId,
-    ) => {
-      const tool = bindings.get(name)!;
-      return tool.handler.invoke(input, {
-        ...scope,
-        agentId,
-        executionKey,
-        workingDirectory: root,
-        signal,
-        resources: await tool.handler.resolveResources!(input, root),
-      } as unknown as ToolContext);
-    };
-    try {
-      const read = vi.spyOn(manager, 'read');
-      await expect(invoke('shell', { command: 'echo SUCCESS; exit 7' }, 'short')).resolves.toMatchObject({
-        effect: 'applied',
-        outcome: {
+  for (const yieldMs of [undefined, 0] as const) {
+    testManagedShell(
+      `retains the stdout and non-zero exit of a short shell with ${yieldMs === undefined ? 'default' : 'immediate'} yield`,
+      async ({ invoke }) => {
+        const dependsOnRelease =
+          process.platform === 'win32'
+            ? 'while (!(Test-Path short-release)) { Start-Sleep -Milliseconds 25 }; '
+            : 'while [ ! -f short-release ]; do sleep 0.025; done; ';
+        const command = (yieldMs === 0 ? dependsOnRelease : '') + 'echo SUCCESS; exit 7';
+        const started = await invoke(
+          'shell',
+          { command, ...(yieldMs === undefined ? {} : { yield_ms: yieldMs }) },
+          'short',
+        );
+        expect(started.effect).toBe('applied');
+        if (yieldMs === 0) {
+          // Prevent an already-exited child from making the continuation branch disappear on quick runners.
+          expect(started.outcome).toMatchObject({ status: 'success', data: { status: 'running' } });
+          await expect(
+            invoke('write_file', { path: 'short-release', content: 'go' }, 'release'),
+          ).resolves.toMatchObject({
+            effect: 'applied',
+          });
+        }
+        const final = await terminalManagedShellObservation(started, (id) =>
+          invoke('read_process', { process_id: id, wait_ms: 1000 }, 'read-short'),
+        );
+        expect(final.outcome).toMatchObject({
           status: 'success',
           data: { status: 'exited', exit_code: 7, stdout: expect.stringContaining('SUCCESS') },
-        },
-      });
-      const quietCommand =
-        process.platform === 'win32'
-          ? 'Start-Sleep -Milliseconds 400; echo LONG_WAIT'
-          : 'sleep 0.4; echo LONG_WAIT';
-      await expect(
-        invoke('shell', { command: quietCommand, yield_ms: 60_000 }, 'long-wait'),
-      ).resolves.toMatchObject({
-        outcome: {
-          status: 'success',
-          data: { status: 'exited', stdout: expect.stringContaining('LONG_WAIT') },
-        },
-      });
-      expect(read.mock.lastCall?.[2]?.waitMs).toBeGreaterThan(30_000);
-      const command =
-        process.platform === 'win32' ? 'echo READY; Start-Sleep -Seconds 30' : 'echo READY; sleep 30';
-      const started = await invoke('shell', { command, yield_ms: 0 }, 'long', controller.signal);
-      expect(started).toMatchObject({
-        effect: 'applied',
-        outcome: {
-          status: 'success',
-          content: [{ text: expect.stringContaining('Read more with read_process') }],
-        },
-      });
-      const id = (started.outcome.data as { process_id: string }).process_id;
-      controller.abort();
-      await expect(
-        invoke('write_file', { path: 'after-yield.txt', content: 'continued' }, 'write'),
-      ).resolves.toMatchObject({
-        effect: 'applied',
-      });
-      await expect
-        .poll(() => invoke('read_process', { process_id: id, wait_ms: 1500 }, 'read'), { timeout: 10_000 })
-        .toMatchObject({
-          outcome: {
-            status: 'success',
-            data: { stdout: expect.stringContaining('READY'), next_stdout_offset: expect.any(Number) },
-          },
         });
-      await expect(invoke('stop_process', { process_id: id }, 'stop')).resolves.toMatchObject({
-        outcome: { status: 'success', data: { status: 'exited' } },
-      });
+      },
+    );
+  }
 
-      read.mockClear();
+  testManagedShell('honors an explicit long foreground wait', async ({ manager, invoke }) => {
+    const read = vi.spyOn(manager, 'read');
+    const quietCommand =
+      process.platform === 'win32'
+        ? 'Start-Sleep -Milliseconds 400; echo LONG_WAIT'
+        : 'sleep 0.4; echo LONG_WAIT';
+    await expect(
+      invoke('shell', { command: quietCommand, yield_ms: 60_000 }, 'long-wait'),
+    ).resolves.toMatchObject({
+      outcome: {
+        status: 'success',
+        data: { status: 'exited', stdout: expect.stringContaining('LONG_WAIT') },
+      },
+    });
+    expect(read.mock.lastCall?.[2]?.waitMs).toBeGreaterThan(30_000);
+  });
+
+  testManagedShell('resumes the background process after the caller stops waiting', async ({ invoke }) => {
+    const controller = new AbortController();
+    const command =
+      process.platform === 'win32' ? 'echo READY; Start-Sleep -Seconds 30' : 'echo READY; sleep 30';
+    const started = await invoke('shell', { command, yield_ms: 0 }, 'long', controller.signal);
+    expect(started).toMatchObject({
+      effect: 'applied',
+      outcome: {
+        status: 'success',
+        content: [{ text: expect.stringContaining('Read more with read_process') }],
+      },
+    });
+    const id = (started.outcome.data as { process_id: string }).process_id;
+    controller.abort();
+    await expect(
+      invoke('write_file', { path: 'after-yield.txt', content: 'continued' }, 'write'),
+    ).resolves.toMatchObject({
+      effect: 'applied',
+    });
+    await expect
+      .poll(() => invoke('read_process', { process_id: id, wait_ms: 1500 }, 'read'), { timeout: 10_000 })
+      .toMatchObject({
+        outcome: {
+          status: 'success',
+          data: { stdout: expect.stringContaining('READY'), next_stdout_offset: expect.any(Number) },
+        },
+      });
+    await expect(invoke('stop_process', { process_id: id }, 'stop')).resolves.toMatchObject({
+      outcome: { status: 'success', data: { status: 'exited' } },
+    });
+  });
+
+  testManagedShell(
+    'lets a second agent write while an explicit shell wait is pending',
+    async ({ manager, invoke }) => {
+      const read = vi.spyOn(manager, 'read');
       const waitForOtherAgent =
         process.platform === 'win32'
           ? 'while (!(Test-Path parallel.txt)) { Start-Sleep -Milliseconds 25 }; echo CONTINUED'
@@ -889,8 +1117,36 @@ describe('workspace tools', () => {
           data: { status: 'exited', stdout: expect.stringContaining('CONTINUED') },
         },
       });
+    },
+  );
 
-      read.mockClear();
+  testManagedShell(
+    'drains a known live managed process before workspace cleanup',
+    async ({ root, manager, scope }) => {
+      const started = await manager.start(
+        {
+          program: process.execPath,
+          args: ['-e', 'setInterval(() => {}, 1000)'],
+          cwd: root,
+        },
+        scope,
+        'teardown-control',
+      );
+      expect(started.status).toBe('running');
+      await stopPendingManagedShells();
+      await expect(manager.read(started.processId, scope)).resolves.toMatchObject({
+        status: 'exited',
+        terminationConfirmed: true,
+      });
+    },
+  );
+
+  testManagedShell(
+    'cancels the wait without cancelling its resumable process',
+    async ({ manager, bindings, scope, invoke }) => {
+      const read = vi.spyOn(manager, 'read');
+      const command =
+        process.platform === 'win32' ? 'echo READY; Start-Sleep -Seconds 30' : 'echo READY; sleep 30';
       const cancelled = new AbortController();
       const wait = invoke('shell', { command, yield_ms: 2000 }, 'cancelled', cancelled.signal).catch(
         (error: unknown) => error,
@@ -907,10 +1163,8 @@ describe('workspace tools', () => {
           outcome: { status: 'success', data: { status: 'running', process_id: expect.any(String) } },
         },
       });
-    } finally {
-      await manager.close();
-    }
-  }, 20_000);
+    },
+  );
 
   it('distinguishes caller cancellation from a process timeout while preserving partial output', async () => {
     const { root, byName } = await makeWorkspace();

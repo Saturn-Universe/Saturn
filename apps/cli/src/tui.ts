@@ -20,7 +20,9 @@ import {
   prevWordOffset,
   resolvePaletteAction,
   resolvePaletteState,
-  wrapBuffer,
+  ComposerLayout,
+  composerDisplayText,
+  composerTabWidth,
 } from './composer.js';
 import type { ChoicePrompt, PaletteState, SlashCommandContext, SlashCommandHint } from './composer.js';
 import {
@@ -1585,11 +1587,14 @@ function renderLandingPane(model: OrbitalViewModel, leftWidth: number, height: n
   return out;
 }
 
-function terminalText(text: string): string {
+function cleanDraftText(text: string): string {
   return stripAnsi(text)
     .replace(/\r\n?/g, '\n')
-    .replace(/\t/g, '    ')
     .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
+}
+
+function terminalText(text: string): string {
+  return composerDisplayText(cleanDraftText(text));
 }
 
 type FeedRow = FeedAnchor & {
@@ -2285,6 +2290,8 @@ function renderInputDock(
   cols: number,
   maxDockLines: number,
   p: Painter,
+  layout: ComposerLayout,
+  followCursor: boolean,
   hideBoard = false,
 ): {
   lines: string[];
@@ -2297,7 +2304,7 @@ function renderInputDock(
   composerColEnd: number;
   composerScrollOffset: number;
   composerMaxScroll: number;
-  composerRows: SelectionRow[];
+  composerRows: () => SelectionRow[];
   board: BoardTarget | undefined;
   animatedActivity: boolean;
   animatedConnection: boolean;
@@ -2319,7 +2326,7 @@ function renderInputDock(
   const showActivity =
     maxDockLines >= 4 && (model.detaching || ((model.activeRun || model.thinking) && !model.approvalPrompt));
   const headerLines = showActivity ? [renderActivityLine(model, cols, p)] : [];
-  if ((model.activeRun || model.thinking) && model.queuedPrompt) {
+  if (maxDockLines - headerLines.length >= 4 && (model.activeRun || model.thinking) && model.queuedPrompt) {
     const { text, count } = model.queuedPrompt;
     const prefix = `↳ Queued (${count}): "`;
     const suffix = `"${count > 1 ? ` (+${count - 1})` : ''} · Enter 插队`;
@@ -2336,28 +2343,29 @@ function renderInputDock(
       : `↳ Queued (${count})${count > 1 ? ` (+${count - 1})` : ''}: ${plain}`;
     headerLines.push(p.dim(truncateDisplay(line, cols)));
   }
-  const topBorderIndex = headerLines.length;
-  const metadata = renderDockMetadata(model, cols, p);
+  const framed = maxDockLines >= 3;
+  const borderRows = framed ? 2 : 0;
+  const inputTop = headerLines.length + (framed ? 1 : 0);
+  // On a short terminal keep a real input row before reserving space for badges and status.
+  const optionalRows = Math.max(0, maxDockLines - headerLines.length - borderRows - 1);
+  const metadata = renderDockMetadata(model, cols, p).slice(0, optionalRows);
   const dockStatus = renderDockStatus(model, cols, p, hideBoard);
-  const status = dockStatus.lines.slice(
-    0,
-    Math.max(0, maxDockLines - 3 - headerLines.length - metadata.length),
-  );
+  const status = dockStatus.lines.slice(0, optionalRows - metadata.length);
   const maxInputLines = Math.max(
     1,
     Math.min(
       maxDockLines >= 14 ? 6 : 4,
-      maxDockLines - 2 - headerLines.length - metadata.length - status.length,
+      maxDockLines - borderRows - headerLines.length - metadata.length - status.length,
     ),
   );
   const inputLines: string[] = [];
 
-  let cursorInputRowOffset = topBorderIndex + 1;
+  let cursorInputRowOffset = inputTop;
   let cursorCol = Math.min(cols - 1, 6);
   let cursorVisible = true;
   let composerScrollOffset = 0;
   let composerMaxScroll = 0;
-  let composerRows: SelectionRow[] = [];
+  let composerRows = (): SelectionRow[] => [];
   let visibleInputCount = 1;
 
   if (!model.buffer.length) {
@@ -2367,7 +2375,7 @@ function renderInputDock(
       `${borderColor('│')} ${p.brightCyan('◎ >')} ${p.dim(placeholder)}${pad} ${borderColor('│')}`,
     );
   } else {
-    const visualLines = wrapBuffer(model.buffer, innerWidth);
+    const visualLines = layout.rows(model.buffer, innerWidth);
     const active = locateCursor(visualLines, model.cursor);
     composerMaxScroll = Math.max(0, visualLines.length - maxInputLines);
     const defaultWindowStart = Math.max(0, Math.min(active.row - maxInputLines + 1, composerMaxScroll));
@@ -2375,23 +2383,31 @@ function renderInputDock(
       model.composerScrollOffset !== undefined
         ? Math.max(0, Math.min(model.composerScrollOffset, composerMaxScroll))
         : defaultWindowStart;
+    if (followCursor) {
+      // Use this frame's viewport, not the previous frame's height (including after a resize).
+      composerScrollOffset = Math.max(defaultWindowStart, Math.min(composerScrollOffset, active.row));
+    }
     const windowEnd = Math.min(visualLines.length, composerScrollOffset + maxInputLines);
     visibleInputCount = Math.max(1, windowEnd - composerScrollOffset);
     for (let i = composerScrollOffset; i < windowEnd; i++) {
       const vline = visualLines[i]!;
       const lead = i === 0 ? p.brightCyan('◎ >') : '   ';
-      const content = padEndDisplay(truncateDisplay(vline.text, innerWidth), innerWidth);
+      const content = padEndDisplay(truncateDisplay(composerDisplayText(vline.text), innerWidth), innerWidth);
       inputLines.push(`${borderColor('│')} ${lead} ${content} ${borderColor('│')}`);
     }
-    composerRows = visualLines.map((vline, i) => ({
-      text: vline.text,
-      indent: 6,
-      soft: i > 0 && vline.startOffset === visualLines[i - 1]!.endOffset,
-      columns: 6 + innerWidth,
-    }));
+    // Selection is rare; ordinary typing and animated frames only need the visible rows.
+    let selectedRows: SelectionRow[] | undefined;
+    composerRows = () =>
+      (selectedRows ??= visualLines.map((vline, i) => ({
+        text: vline.text,
+        indent: 6,
+        soft: i > 0 && vline.startOffset === visualLines[i - 1]!.endOffset,
+        columns: 6 + innerWidth,
+        tabWidth: composerTabWidth,
+      })));
     cursorVisible = active.row >= composerScrollOffset && active.row < windowEnd;
     cursorInputRowOffset =
-      topBorderIndex + 1 + Math.max(0, Math.min(visibleInputCount - 1, active.row - composerScrollOffset));
+      inputTop + Math.max(0, Math.min(visibleInputCount - 1, active.row - composerScrollOffset));
     cursorCol = Math.min(cols - 2, 6 + active.col);
   }
 
@@ -2411,9 +2427,8 @@ function renderInputDock(
   const titleText = truncateDisplay(rawTitle, titleBudget);
   const topFill = Math.max(0, cols - 2 - stringDisplayWidth(titleText) - stringDisplayWidth(scrollTag));
   const topBorder = borderColor(`╭${titleText}${'─'.repeat(topFill)}${scrollTag}╮`);
-  const lines: string[] = [...headerLines, topBorder, ...inputLines];
-
-  lines.push(botBorder);
+  const lines: string[] = [...headerLines, ...(framed ? [topBorder] : []), ...inputLines];
+  if (framed) lines.push(botBorder);
 
   const board =
     dockStatus.board && dockStatus.board.row <= status.length
@@ -2428,8 +2443,8 @@ function renderInputDock(
     cursorInputRowOffset,
     cursorCol,
     cursorVisible,
-    composerTopOffset: topBorderIndex + 1,
-    composerBottomOffset: topBorderIndex + visibleInputCount,
+    composerTopOffset: inputTop,
+    composerBottomOffset: inputTop + visibleInputCount - 1,
     composerColStart: 7,
     composerColEnd: 6 + innerWidth,
     composerScrollOffset,
@@ -2472,17 +2487,19 @@ function renderFrame(
   feedLayout: FeedLayout,
   anchor?: FeedAnchor,
   selectionPoints?: readonly FeedSelectionPoint[],
+  composerLayout = new ComposerLayout(),
+  followComposerCursor = false,
 ) {
   const safeCols = Math.max(20, Math.floor(cols));
-  const safeRows = Math.max(10, Math.floor(rows));
+  const safeRows = Math.max(1, Math.floor(rows));
   const p = createTerminalPainter(terminalColorEnabled(model.color));
 
   const wide = safeCols >= 100 && model.showSidebar;
   const modal = model.providerWizard || model.secretPrompt || model.choicePicker;
   const choiceRows = model.choicePicker ? Math.min(5, model.choicePicker.options.length + 3) : 0;
-  const maxDockLines = safeRows - (modal ? Math.max(3, choiceRows) : 1);
-  const dock = renderInputDock(model, safeCols, maxDockLines, p, wide);
-  const bodyHeight = Math.max(1, safeRows - dock.lines.length);
+  const maxDockLines = Math.max(1, safeRows - (modal ? Math.max(3, choiceRows) : 1));
+  const dock = renderInputDock(model, safeCols, maxDockLines, p, composerLayout, followComposerCursor, wide);
+  const bodyHeight = safeRows - dock.lines.length;
 
   const tree = wide ? satelliteTree(model.satellites) : [];
   const liveWorkers = model.activeRun && model.liveAgents && tree.length > 1;
@@ -2519,7 +2536,7 @@ function renderFrame(
   if (!modal && !sideQuestion && palette) {
     overlays.push(...renderPaletteOverlay(palette, model.paletteIndex ?? 0, leftWidth, p, bodyHeight));
   }
-  const clippedOverlays = overlays.length > bodyHeight ? overlays.slice(-bodyHeight) : overlays;
+  const clippedOverlays = overlays.slice(Math.max(0, overlays.length - bodyHeight));
   const baseHeight = Math.max(0, bodyHeight - clippedOverlays.length);
 
   const feedModel = model.operatorRequests?.length
@@ -2586,7 +2603,9 @@ function renderFrame(
       colEnd: dock.composerColEnd,
       scrollOffset: dock.composerScrollOffset,
       maxScroll: dock.composerMaxScroll,
-      rows: dock.composerRows,
+      get rows() {
+        return dock.composerRows();
+      },
     },
     sidebarTargets,
     sidebarNavigation: sidebar?.navigation,
@@ -2634,6 +2653,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   let feed = timelineFeed('main');
   let welcome: { readonly feed: TimelineFeed; readonly startedAt: number } | undefined;
   const feedLayout = new FeedLayout(queueRender);
+  const composerLayout = new ComposerLayout();
   let viewport: OrbitalFrame['viewport'] | undefined;
   let lastFrame: ReturnType<typeof renderFrame> | undefined;
   let painted:
@@ -2695,7 +2715,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   let ctrlCTimer: ReturnType<typeof setTimeout> | undefined;
   let ctrlCArmed = false;
   let pendingRender: ReturnType<typeof setImmediate> | undefined;
-  let resizeComposer = false;
+  let followComposerCursor = false;
   let waitingForDrain = false;
   let renderAfterDrain = false;
   let detachHandler: (() => void) | undefined;
@@ -2782,11 +2802,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       return;
     }
     const cols = Math.max(20, stdout.columns ?? 100);
-    const rows = Math.max(10, stdout.rows ?? 30);
-    if (resizeComposer) {
-      resizeComposer = false;
-      syncComposerScrollToCursor();
-    }
+    const rows = Math.max(1, stdout.rows ?? 30);
     const frame = renderFrame(
       buildViewModel(),
       cols,
@@ -2794,7 +2810,10 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       feedLayout,
       feed.scrollOffset > 0 ? feed.scrollAnchor : undefined,
       selection?.target === 'feed' ? [selection.start, selection.end] : undefined,
+      composerLayout,
+      followComposerCursor,
     );
+    followComposerCursor = false;
     if (focusArea === 'sidebar') {
       const navigation = frame.sidebarNavigation;
       if (navigation) focusedSatelliteId = navigation.memberIds[navigation.selectedIndex];
@@ -2840,7 +2859,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
           const relIdx = highlight.firstRow + index - cr.scrollOffset;
           if (relIdx < 0 || relIdx >= visCount || from < 0 || to <= from) return;
           const row = cr.topRow + relIdx;
-          highlights[row - 1] = `\x1b[${row};${from + 1}H\x1b[7m${text}\x1b[0m`;
+          highlights[row - 1] = `\x1b[${row};${from + 1}H\x1b[7m${composerDisplayText(text)}\x1b[0m`;
         });
       }
     }
@@ -3416,9 +3435,8 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     )
       return;
     if (value !== null) {
-      const trimmed = value.trim();
-      if (trimmed && history[history.length - 1] !== trimmed) {
-        history.push(trimmed);
+      if (value.trim() && history[history.length - 1] !== value) {
+        history.push(value);
         if (history.length > 200) history.shift();
       }
       historyIndex = history.length;
@@ -3483,7 +3501,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     const queueIndex = draft.trim() ? -1 : submissionQueue.findIndex(isPrompt);
     if (queueIndex >= 0 && steeringQueuedPrompt) return;
     const queued = submissionQueue[queueIndex];
-    const text = draft.trim() || queued?.trim();
+    const text = draft.trim() ? draft : queued;
     if (!text) return;
     resetFeedScroll();
     if (queueIndex >= 0) {
@@ -3520,29 +3538,14 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   }
 
   const composerInnerWidth = () => Math.max(4, Math.max(20, stdout.columns ?? 100) - 8);
-  const composerMaxVisibleLines = () =>
-    lastFrame ? Math.max(1, lastFrame.composerRegion.bottomRow - lastFrame.composerRegion.topRow + 1) : 4;
-
   const syncComposerScrollToCursor = () => {
-    if (!buffer.length) {
-      composerScrollOffset = 0;
-      return;
-    }
     cursor = normalizeCursorOffset(buffer, cursor);
-    const visualLines = wrapBuffer(buffer, composerInnerWidth());
-    const active = locateCursor(visualLines, cursor);
-    const maxLines = composerMaxVisibleLines();
-    const maxScroll = Math.max(0, visualLines.length - maxLines);
-    if (active.row < composerScrollOffset) composerScrollOffset = active.row;
-    else if (active.row >= composerScrollOffset + maxLines) {
-      composerScrollOffset = active.row - maxLines + 1;
-    }
-    composerScrollOffset = Math.max(0, Math.min(composerScrollOffset, maxScroll));
+    followComposerCursor = true;
   };
 
   const moveCursorVertical = (direction: -1 | 1): boolean => {
     if (!buffer.length) return false;
-    const visualLines = wrapBuffer(buffer, composerInnerWidth());
+    const visualLines = composerLayout.rows(buffer, composerInnerWidth());
     const active = locateCursor(visualLines, cursor);
     const targetRow = active.row + direction;
     if (targetRow < 0 || targetRow >= visualLines.length) return false;
@@ -3559,6 +3562,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
 
   const resetBuffer = () => {
     buffer = '';
+    composerLayout.rows(buffer, composerInnerWidth());
     cursor = 0;
     composerScrollOffset = 0;
     resetPalette();
@@ -3584,11 +3588,11 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     painted = undefined;
     clearDragScroll();
     if (selection?.target === 'composer') selection = undefined;
-    resizeComposer = true;
+    followComposerCursor = true;
     // The terminal can ask for a redraw with no geometry change. Genuine resize bursts use the latest dimensions.
     if (
       previous?.cols === Math.max(20, stdout.columns ?? 100) &&
-      previous.rows === Math.max(10, stdout.rows ?? 30)
+      previous.rows === Math.max(1, stdout.rows ?? 30)
     )
       renderNow();
     else {
@@ -3617,7 +3621,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
             (telemetry.operatorRequests?.length &&
               (isSlashDraft(buffer) || isOperatorResponseCommand(content))))
         )
-          insertText(terminalText(content));
+          insertText(cleanDraftText(content));
       } else if (str) paste += str;
       return;
     }
@@ -3874,7 +3878,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     }
     if (enter) {
       if (cursor === buffer.length && buffer.endsWith('\\')) {
-        buffer = buffer.slice(0, -1) + '\n';
+        buffer = composerLayout.edit(buffer, buffer.length - 1, buffer.length, '\n');
         cursor = buffer.length;
         renderNow();
         return;
@@ -3949,7 +3953,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     if (key.name === 'backspace') {
       if (cursor > 0) {
         const prev = prevCharOffset(buffer, cursor);
-        buffer = buffer.slice(0, prev) + buffer.slice(cursor);
+        buffer = composerLayout.edit(buffer, prev, cursor, '');
         cursor = prev;
         syncComposerScrollToCursor();
         resetPalette();
@@ -3961,7 +3965,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     if (key.name === 'delete') {
       if (cursor < buffer.length) {
         const next = nextCharOffset(buffer, cursor);
-        buffer = buffer.slice(0, cursor) + buffer.slice(next);
+        buffer = composerLayout.edit(buffer, cursor, next, '');
         syncComposerScrollToCursor();
         resetPalette();
         renderNow();
@@ -3984,7 +3988,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     }
 
     if (key.ctrl && key.name === 'u') {
-      buffer = buffer.slice(cursor);
+      buffer = composerLayout.edit(buffer, 0, cursor, '');
       cursor = 0;
       syncComposerScrollToCursor();
       resetPalette();
@@ -3994,7 +3998,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
 
     if (key.ctrl && key.name === 'w') {
       const prev = prevWordOffset(buffer, cursor);
-      buffer = buffer.slice(0, prev) + buffer.slice(cursor);
+      buffer = composerLayout.edit(buffer, prev, cursor, '');
       cursor = prev;
       syncComposerScrollToCursor();
       resetPalette();
@@ -4046,7 +4050,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   };
 
   function insertText(text: string) {
-    buffer = buffer.slice(0, cursor) + text + buffer.slice(cursor);
+    buffer = composerLayout.edit(buffer, cursor, cursor, text);
     cursor += text.length;
     syncComposerScrollToCursor();
     resetPalette();

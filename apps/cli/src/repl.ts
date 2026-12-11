@@ -845,7 +845,7 @@ async function runPipedRepl(options: ReplOptions, hostOptions: HostLaunchOptions
           );
           if (action === 'exit') break;
         } else {
-          await submitAndFollow({ text: trimmed });
+          await submitAndFollow({ text: rawLine });
         }
       } catch (error) {
         writeLine(formatCliError(error));
@@ -2704,11 +2704,12 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
           if (exiting || action === 'exit') break;
           syncTuiTelemetry(state.host ? (state.host.owned ? 'ready' : 'attached') : 'connecting');
         } else {
-          await submitAndFollow({ text: trimmed }, rawLine);
+          // Trimming is for blank/command detection only. Preserve significant prompt whitespace.
+          await submitAndFollow({ text: rawLine }, rawLine);
         }
       } catch (error) {
         if (exiting) break;
-        if (!command) tui.appendEntry('user', trimmed);
+        if (!command) tui.appendEntry('user', rawLine);
         tui.appendEntry('error', formatCliError(error));
       }
       if (scheduledUpdate && !unfinishedRun) readyUpdate = scheduledUpdate;

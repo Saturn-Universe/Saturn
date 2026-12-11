@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { accessDirectory } from '../apps/cli/src/access-paths.js';
 import { listenGateway } from '../apps/cli/src/gateway.js';
 import { gatewayHostTransport } from '../apps/cli/src/gateway-host.js';
 import { AccessStore } from '../apps/cli/src/access-store.js';
@@ -23,7 +24,8 @@ it('delivers in commit order across devices and a Host crash, with exact targets
   const root = await mkdtemp(path.resolve('.tmp/remote-delivery-'));
   const dir = path.join(root, '.saturn');
   await mkdir(dir);
-  const deviceDir = await mkdtemp(path.resolve('.tmp/remote-device-'));
+  const deviceRoot = await mkdtemp(path.resolve('.tmp/remote-device-'));
+  const deviceDir = path.join(deviceRoot, 'keys');
   const config = path.join(dir, 'config.toml');
   let release!: () => void;
   let gate = new Promise<void>((resolve) => {
@@ -167,6 +169,12 @@ it('delivers in commit order across devices and a Host crash, with exact targets
       sendHostCommand(a.client, also, key),
     ]);
     // Exercise alias resolution, stdin device credentials and server-side member lookup.
+    vi.stubEnv('SATURN_ACCESS_DIR', deviceDir);
+    try {
+      await accessDirectory();
+    } finally {
+      vi.unstubAllEnvs();
+    }
     await writeFile(path.join(deviceDir, 'remote-lab.json'), JSON.stringify({ origin }));
     const cli = spawn(
       process.execPath,
@@ -418,7 +426,7 @@ it('delivers in commit order across devices and a Host crash, with exact targets
     await new Promise<void>((resolve) => server.close(() => resolve()));
     credentials.close();
     await fixture.close();
-    for (const tmp of [root, deviceDir]) {
+    for (const tmp of [root, deviceRoot]) {
       if (path.dirname(tmp) === path.resolve('.tmp') && path.basename(tmp).startsWith('remote-'))
         await rm(tmp, { recursive: true, force: true });
     }

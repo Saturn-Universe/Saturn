@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import {
   canonicalJson,
+  eventPositionCodec,
   RuntimeError,
   slimModelRequest,
   streamForScope,
@@ -20,6 +21,8 @@ import type {
   RunId,
   RunProgressPage,
   SessionId,
+  SessionHistoryMessage,
+  SessionHistoryPage,
   TurnId,
   WorkspaceId,
   RuntimeEvent,
@@ -41,6 +44,8 @@ import {
 import { openSqliteStore, restoreSqliteBackup } from '@saturn-universe/storage';
 import type { SqliteStore } from '@saturn-universe/storage';
 import { Sqlite } from '../packages/storage/src/driver.js';
+import { captureHistory, restoreHistory } from '../packages/storage/src/history-archive.js';
+import { decodeEventPayload } from '../packages/storage/src/stored-json.js';
 import { persistProjection } from '../packages/storage/src/projection-checkpoint.js';
 import {
   createProjectionReaders,
@@ -106,7 +111,7 @@ afterEach(async () => {
   stores.clear();
 });
 
-async function fixture(withArtifact = false) {
+async function fixture(withArtifact = false, prompt = 'audit') {
   const root = await mkdtemp(path.resolve('.tmp/audit-storage-'));
   const filename = path.join(root, 'runtime.sqlite');
   const store = await openSqliteStore({ filename, instanceId: 'audit' });
@@ -140,7 +145,7 @@ async function fixture(withArtifact = false) {
     input: {
       ...w,
       ...s,
-      content: artifact ? [{ type: 'file', artifact, name: 'audit.bin' }] : [{ type: 'text', text: 'audit' }],
+      content: artifact ? [{ type: 'file', artifact, name: 'audit.bin' }] : [{ type: 'text', text: prompt }],
       config,
     },
   })) as { runId: RunId; turnId: TurnId };
@@ -709,6 +714,107 @@ it('loads visible history positions and payloads in the same SQLite query', asyn
     db.close();
   }
 });
+
+it.each([false, true])(
+  'reuses decoded chunks within the authorized history route (packed=%s)',
+  async (packed) => {
+    // Put a surrogate pair directly across the requested UTF-16 boundary.
+    const text = 'A'.repeat(16_383) + '🪐' + 'B'.repeat(96 * 1024);
+    const otherText = 'C'.repeat(70 * 1024);
+    const f = await fixture(false, text);
+    const { workspaceId, sessionId } = f.route;
+    const { sessionId: other } = (await f.handler.handle(randomUUID() as CommandId, {
+      type: 'session.create',
+      workspaceId,
+      title: 'second history',
+    })) as { sessionId: SessionId };
+    await f.handler.handle(randomUUID() as CommandId, {
+      type: 'run.submit',
+      input: { workspaceId, sessionId: other, content: [{ type: 'text', text: otherText }], config },
+    });
+    const { state, generation } = await f.store.snapshot();
+    const source = new Sqlite(f.filename, { readonly: true });
+    const db = packed ? new Sqlite(':memory:') : source;
+    try {
+      const registered = vi.spyOn(db, 'function');
+      if (packed) {
+        const bytes = source.transaction(() => captureHistory(source).encode())();
+        // Restore the mutually referencing archive tables before enabling constraints, as the worker does.
+        db.pragma('foreign_keys=OFF');
+        db.transaction(() => restoreHistory(db, bytes, new Map()))();
+        db.pragma('foreign_keys=ON');
+        expect(db.pragma('foreign_key_check')).toEqual([]);
+      }
+      const decode =
+        registered.mock.calls.find(([name]) => name === 'saturn_decode_event')?.[2] ?? decodeEventPayload;
+      registered.mockRestore();
+      let decodes = 0;
+      db.function('saturn_decode_event', { deterministic: true }, (value: string, blob: Buffer | null) => {
+        decodes++;
+        return decode(value, blob);
+      });
+      const first = (id: SessionId) =>
+        (
+          readSessionHistory(db, state, generation, {
+            type: 'session.history',
+            sessionId: id,
+            limit: 1,
+          }) as SessionHistoryPage
+        ).messages[0]!;
+      const part = (id: SessionId, position: string, offset: number, gen = generation) =>
+        readSessionHistory(db, state, gen, {
+          type: 'session.history.message',
+          sessionId: id,
+          position: eventPositionCodec.parse(position),
+          offset,
+        }) as SessionHistoryMessage;
+      const a = first(sessionId);
+      const b = first(other);
+      expect(a.nextOffset).toBe(16_383);
+      const coldDecodes = decodes;
+      expect(coldDecodes).toBeGreaterThan(0);
+      expect(() => part(sessionId, a.position, 16_384)).toThrow('Invalid message offset');
+      expect(() => part(sessionId, a.position, text.length + 1)).toThrow('Invalid message offset');
+      expect(() => part(other, a.position, a.nextOffset!)).toThrow();
+      expect(() =>
+        readSessionHistory(db, state, generation, {
+          type: 'session.history.message',
+          sessionId,
+          agentSessionId: f.route.agentSessionId,
+          position: eventPositionCodec.parse(a.position),
+          offset: a.nextOffset!,
+        }),
+      ).toThrow();
+      let pa = a,
+        pb = b;
+      let ta = a.text,
+        tb = b.text;
+      // Interleave the real CLI's page -> history.message cursor sequence for two readers.
+      while (pa.nextOffset !== undefined || pb.nextOffset !== undefined) {
+        if (pa.nextOffset !== undefined) {
+          pa = part(sessionId, a.position, pa.nextOffset);
+          ta += pa.text;
+        }
+        if (pb.nextOffset !== undefined) {
+          pb = part(other, b.position, pb.nextOffset);
+          tb += pb.text;
+        }
+      }
+      expect([ta, tb]).toEqual([text, otherText]);
+      expect(decodes).toBe(coldDecodes);
+      // A generation without this main-session binding cannot use either cached value.
+      expect(() => part(sessionId, a.position, a.nextOffset!, generation + 1)).toThrow();
+      const before = decodes;
+      expect(part(sessionId, a.position, a.nextOffset!).text).toBe(text.slice(16_383, 32_767));
+      expect(decodes - before).toBe(1);
+      expect(part(sessionId, a.position, text.length)).toMatchObject({ text: '' });
+      expect(decodes - before).toBe(1);
+    } finally {
+      if (db !== source) db.close();
+      source.close();
+    }
+  },
+);
 
 it('reports Surface protocol errors as INVALID_TRANSITION', () => {
   const state = initialSurface(

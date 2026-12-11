@@ -4,6 +4,9 @@
   "description": "Saturn local multi-agent runtime CLI",
   "license": "AGPL-3.0-only",
   "type": "module",
+  "engines": {
+    "node": ">=26.0.0"
+  },
   "files": [
     "dist"
   ],

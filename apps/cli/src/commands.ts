@@ -22,6 +22,8 @@ import { reconciliationCommand, reconciliationOptions } from './reconcile-comman
 import type { RenderProgressEvent } from './renderer.js';
 import type { CliResult } from './results.js';
 import { help } from './cli-help.js';
+import { serializeCommandBody } from './client.js';
+import { subcommandOptions } from './subcommand-options.js';
 import { readSubmissionPrompt, submissionPromptUsage, submissionTooLarge } from './submission-prompt.js';
 
 export const settingsSubcommands = new Set(['config', 'skill', 'mcp', 'sandbox', 'mode']);
@@ -55,42 +57,7 @@ function parseSubcommandArgs(args: string[]) {
       args,
       allowPositionals: true,
       strict: true,
-      options: {
-        json: { type: 'boolean' },
-        'start-host': { type: 'boolean' },
-        'non-interactive': { type: 'boolean' },
-        'permission-mode': { type: 'string' },
-        'allow-unsafe-sandbox-fallback': { type: 'boolean' },
-        'command-id': { type: 'string' },
-        text: { type: 'string' },
-        'text-file': { type: 'string' },
-        stdin: { type: 'boolean' },
-        config: { type: 'string', multiple: true },
-        session: { type: 'string' },
-        title: { type: 'string' },
-        profile: { type: 'string' },
-        'task-profile': { type: 'string' },
-        mode: { type: 'string' },
-        skill: { type: 'string', multiple: true },
-        'team-file': { type: 'string' },
-        'team-preset': { type: 'string' },
-        concurrency: { type: 'string' },
-        'max-members': { type: 'string' },
-        member: { type: 'string' },
-        after: { type: 'string' },
-        timeline: { type: 'boolean' },
-        limit: { type: 'string' },
-        approval: { type: 'string' },
-        ...compactionOptions,
-        ...reconciliationOptions,
-        approve: { type: 'boolean' },
-        deny: { type: 'boolean' },
-        'decided-at': { type: 'string' },
-        'defer-resume': { type: 'boolean' },
-        reconnect: { type: 'boolean' },
-        'poll-ms': { type: 'string' },
-        'timeout-ms': { type: 'string' },
-      },
+      options: subcommandOptions,
     });
   } catch {
     throw new CliError('USAGE');
@@ -279,24 +246,13 @@ export async function execute(
             }
           : undefined;
       const w = await ensureHostWorkspace(root, options);
-      const sessionId =
-        values.session === undefined
-          ? (
-              await sendHostCommand(
-                root,
-                { type: 'session.create', workspaceId: w.workspaceId, title: values.title ?? 'CLI task' },
-                {
-                  ...options,
-                  commandId: 'cli:session:' + createHash('sha256').update(commandId).digest('hex'),
-                },
-              )
-            ).sessionId
-          : String(values.session);
       const command = {
         type: 'run.submit' as const,
         input: {
           workspaceId: w.workspaceId,
-          sessionId,
+          // The local Host generates session IDs with randomUUID(). Budget the same wire width
+          // before session.create; an explicitly selected session uses its actual ID.
+          sessionId: values.session ?? randomUUID(),
           content: [{ type: 'text', text }],
           ...(values.profile ? { profile: values.profile } : {}),
           ...(values['task-profile'] ? { taskProfile: values['task-profile'] } : {}),
@@ -315,15 +271,22 @@ export async function execute(
           ...(name === 'exec' || values['non-interactive'] ? { nonInteractive: true } : {}),
         },
       } satisfies Extract<HostCommandInput, { type: 'run.submit' }>;
-      // Check the encoded body, including IDs and options, before admitting any Run.
-      const body = JSON.stringify({ protocolVersion: 1, requestId: randomUUID(), commandId, command });
-      if (Buffer.byteLength(body) > maxFrameBytes) throw submissionTooLarge();
+      if (Buffer.byteLength(serializeCommandBody(command, commandId)) > maxFrameBytes)
+        throw submissionTooLarge();
+      if (values.session === undefined) {
+        const created = await sendHostCommand(
+          root,
+          { type: 'session.create', workspaceId: w.workspaceId, title: values.title ?? 'CLI task' },
+          { ...options, commandId: 'cli:session:' + createHash('sha256').update(commandId).digest('hex') },
+        );
+        command.input.sessionId = created.sessionId;
+      }
       const result = await retryRunSubmission(
         commandId,
         () => sendHostCommand(root, command, options),
         signal,
       );
-      return { ...result, sessionId };
+      return { ...result, sessionId: command.input.sessionId };
     }
     case 'query': {
       if (!values.timeline) return sendHostCommand(root, { type: 'run.query', runId }, options);

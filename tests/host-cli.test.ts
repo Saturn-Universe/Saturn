@@ -374,6 +374,41 @@ permission_mode = "strict"
   }
 }, 35000);
 
+it('rejects a file that only exceeds the limit in the full request without adding an empty session', async () => {
+  const root = await realpath(await mkdtemp(path.resolve('.tmp/host-prompt-frame-budget-')));
+  const fixture = await modelFixture();
+  const env = headlessEnvironment(root, fixture.baseURL);
+  const run = (...args: string[]) => invokeTaskCli(root, env, args);
+  const file = path.join(root, 'near-limit.txt');
+  try {
+    const control = await run('exec', '--text', 'Report readiness.', '--permission-mode', 'strict');
+    expect(control.exitCode).toBe(0);
+    const sessions = () => ipc(root, { type: 'session.list' }).then((reply) => reply.result);
+    const before = await sessions();
+    expect(before).toHaveLength(1);
+
+    for (const [command, character] of [
+      ['exec', 'x'],
+      ['submit', '"'],
+      ['exec', '界'],
+    ] as const) {
+      const encodedBytes = Buffer.byteLength(JSON.stringify(character)) - 2;
+      const text = character.repeat(Math.floor((maxFrameBytes - 8) / encodedBytes));
+      await writeFile(file, text);
+      const result = await run(command, '--text-file', file, '--permission-mode', 'strict');
+      expect(result).toMatchObject({
+        exitCode: 2,
+        frames: [{ ok: false, error: { code: 'USAGE', detail: expect.stringContaining('8 MiB') } }],
+      });
+      expect(await sessions()).toEqual(before);
+    }
+    expect(fixture.requests).toHaveLength(1);
+  } finally {
+    await stopHost(root).catch(() => undefined);
+    await fixture.close();
+  }
+}, 30000);
+
 it('rejects invalid submission sources before starting a Host and reports structured errors', async () => {
   const root = await realpath(await mkdtemp(path.resolve('.tmp/host-headless-prompt-errors-')));
   const env = fixtureProcessEnvironment({ ...process.env, SATURN_HOME: path.join(root, 'user') });

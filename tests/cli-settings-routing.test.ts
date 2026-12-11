@@ -73,6 +73,30 @@ it('resolves the same workspace before or after a CLI command and handles an exi
   });
 }, 15_000);
 
+it('resolves trailing help before dispatch without interpreting values or arguments following -- as help', async () => {
+  const { run } = await fixture();
+  const direct = await run('exec', '--help');
+  expect(direct.code).toBe(0);
+  expect(await run('exec', '--permission-mode', 'strict', '--help')).toEqual(direct);
+  const json = await run('exec', '--permission-mode', 'strict', '--json', '-h');
+  expect(json.code).toBe(0);
+  const help = JSON.parse(json.stdout).result.help;
+  expect(help).toContain('saturn exec');
+  expect(await run('provider', 'add', '--name', 'fixture', '--no-probe', '--help')).toEqual(
+    await run('provider', 'add', '--help'),
+  );
+  for (const args of [
+    ['exec', '--text=--help'],
+    ['exec', '--text', '--help'],
+    ['exec', '--text', 'task', 'help'],
+    ['exec', '--permission-mode', 'strict', '--', '--help'],
+  ]) {
+    const result = await run('--json', ...args);
+    expect(result.code).toBe(2);
+    expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, error: { code: 'USAGE' } });
+  }
+}, 20000);
+
 it('treats JSON flags after the delimiter as literal arguments', async () => {
   const { workspace, run } = await fixture();
   const checked = await run('-C', workspace, '--json', 'config', 'check');

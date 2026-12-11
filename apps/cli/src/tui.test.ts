@@ -1071,6 +1071,73 @@ it('uses LF for Ctrl+J, keeps pasted newlines in the draft, and submits on CR', 
   }
 });
 
+it('renders pasted TSV and indented text as cells but submits the original tab bytes', async () => {
+  const screen = captureScreen();
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model() });
+  try {
+    tui.enter();
+    const submission = tui.waitForSubmission();
+    process.stdin.emit('data', '\x1b[200~A\tB\r\n\techo ok\x07\x1b[201~');
+    expect(screen.screen()).toContain('A    B');
+    expect(screen.screen()).toContain('    echo ok');
+    expect(screen.screen()).not.toContain('\t');
+    process.stdin.emit('data', '\r');
+    expect(Buffer.from((await submission)!)).toEqual(Buffer.from('A\tB\n\techo ok'));
+  } finally {
+    tui.leave();
+    screen.output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
+it('keeps the unsent draft and every painted cursor address inside the real terminal on resize', async () => {
+  const screen = captureScreen();
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const originalCols = Object.getOwnPropertyDescriptor(process.stdout, 'columns');
+  const originalRows = Object.getOwnPropertyDescriptor(process.stdout, 'rows');
+  const size = (cols: number, rows: number) => {
+    Object.defineProperty(process.stdout, 'columns', { configurable: true, value: cols });
+    Object.defineProperty(process.stdout, 'rows', { configurable: true, value: rows });
+  };
+  size(80, 6);
+  const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model() });
+  try {
+    tui.enter();
+    const submission = tui.waitForSubmission();
+    process.stdin.emit('data', 'ORBIT-SHORT');
+    for (const height of [6, 8, 10, 2, 1, 6]) {
+      for (const width of [80, 81]) {
+        screen.output.mockClear();
+        size(width, height);
+        process.stdout.emit('resize');
+        tui.renderNow();
+        const output = screen.output.mock.calls.map((args) => String(args[0])).join('');
+        const positions = Array.from(output.matchAll(/\x1b\[(\d+);(\d+)H/g));
+        expect(positions.length).toBeGreaterThan(0);
+        expect(positions.every(([, y, x]) => +y! >= 1 && +y! <= height && +x! >= 1 && +x! <= width)).toBe(
+          true,
+        );
+        expect(screen.readLines().slice(0, height).join('\n')).toContain('ORBIT-SHORT');
+      }
+    }
+    process.stdin.emit('data', '\r');
+    expect(await submission).toBe('ORBIT-SHORT');
+  } finally {
+    tui.leave();
+    screen.output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+    if (originalCols) Object.defineProperty(process.stdout, 'columns', originalCols);
+    else Reflect.deleteProperty(process.stdout, 'columns');
+    if (originalRows) Object.defineProperty(process.stdout, 'rows', originalRows);
+    else Reflect.deleteProperty(process.stdout, 'rows');
+  }
+});
+
 it('preserves the display column when moving to a line with a combining character', async () => {
   const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);

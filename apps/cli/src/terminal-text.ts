@@ -159,14 +159,15 @@ function charDisplayWidth(ch: string): number {
   return isWideCodePoint(cp) ? 2 : 1;
 }
 
-export function* displayGraphemes(text: string) {
+export function* displayGraphemes(text: string, tabWidth = 0) {
   if (printableAscii.test(text)) {
     for (let index = 0; index < text.length; index++) yield { index, segment: text[index]!, width: 1 };
     return;
   }
   for (const { index, segment } of segmentGraphemes(text)) {
     let width = 0;
-    if (emojiPresentation.test(segment)) width = 2;
+    if (segment === '\t') width = tabWidth;
+    else if (emojiPresentation.test(segment)) width = 2;
     else for (const ch of segment) width += charDisplayWidth(ch);
     yield { index, segment, width };
   }
@@ -185,12 +186,12 @@ export function stringDisplayWidth(text: string): number {
   return width;
 }
 
-function* displayTokens(text: string) {
+function* displayTokens(text: string, tabWidth = 0) {
   const escapes = text.matchAll(ANSI_ESCAPE);
   let escape = escapes.next().value;
   const visible = escape ? stripAnsi(text) : text;
   let hidden = 0;
-  for (const { index, segment, width } of displayGraphemes(visible)) {
+  for (const { index, segment, width } of displayGraphemes(visible, tabWidth)) {
     // Standalone controls keep their original position at a wrapping boundary.
     while (escape && escape.index === index + hidden) {
       yield { end: escape.index + escape[0].length, width: 0, hasSgr: isSgr(escape[0]) };
@@ -279,7 +280,7 @@ export function truncateDisplayPath(text: string, maxWidth: number): string {
 }
 
 // Offsets refer to the original string, excluding hard newlines. Soft marks a continuation row.
-export function* wrapDisplayRanges(text: string, maxWidth: number) {
+export function* wrapDisplayRanges(text: string, maxWidth: number, tabWidth = 0) {
   const limit = Math.max(1, maxWidth);
   let paragraphStart = 0;
   for (const paragraph of text.split('\n')) {
@@ -299,7 +300,7 @@ export function* wrapDisplayRanges(text: string, maxWidth: number) {
         lineWidth += width;
       }
     } else {
-      for (const { end: tokenEnd, width } of displayTokens(paragraph)) {
+      for (const { end: tokenEnd, width } of displayTokens(paragraph, tabWidth)) {
         if (lineWidth > 0 && width > 0 && lineWidth + width > limit) {
           yield { start, end, soft: start !== paragraphStart };
           start = end;

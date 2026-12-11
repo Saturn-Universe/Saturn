@@ -3833,6 +3833,17 @@ it.skipIf(!process.env.SATURN_NAV_BENCH)(
   30000,
 );
 
+it('preserves leading, embedded, and trailing TAB bytes in the actual run.submit payload', async () => {
+  mocks.attach.mockResolvedValue({ cursor: '1', status: 'completed' });
+  const prompt = '\techo A\tB\n\techo next\t';
+  submissions = ['  \t ', prompt, null];
+  await startRepl({ workdir: process.cwd() });
+  const texts = mocks.send.mock.calls.flatMap(([, command]) =>
+    command.type === 'run.submit' ? [command.input.content[0]?.text] : [],
+  );
+  expect(texts).toEqual([prompt]);
+});
+
 it('submits natural-language "继续" as a normal prompt when no run is paused or unconfirmed', async () => {
   mocks.attach.mockResolvedValue({ cursor: '1', status: 'completed' });
   submissions = ['第一步', '继续', null];
