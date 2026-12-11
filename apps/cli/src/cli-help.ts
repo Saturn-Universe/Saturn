@@ -328,6 +328,7 @@ export function requestedHelp(args: readonly string[]): string | undefined {
     );
 
   let action: string | undefined;
+  let mcpAddPositionals = 0;
   for (let i = 0; i < tail.length; i++) {
     const arg = tail[i]!;
     if (isHelpFlag(arg)) return topicHelp(head, action);
@@ -335,6 +336,10 @@ export function requestedHelp(args: readonly string[]): string | undefined {
       if (!arg.includes('=') && !helpSwitches.has(arg)) i++;
     } else if (action === undefined && 'actions' in topics[head]!) {
       action = arg;
+    } else if (head === 'mcp' && action === 'add' && ++mcpAddPositionals === 2) {
+      // After NAME and COMMAND/URL, the MCP command parser owns trailing arguments.
+      // A stdio command's --help or -h is not Saturn CLI help.
+      return undefined;
     }
   }
   return undefined;
