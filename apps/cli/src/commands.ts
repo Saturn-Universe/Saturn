@@ -9,7 +9,9 @@ import {
   parseTeamConfig,
 } from '@saturn-universe/protocol';
 import type { HostCommandInput, PermissionMode } from '@saturn-universe/protocol';
+import { normalizeGatewayHost } from '@saturn-universe/web-gateway';
 import { CliError, UsageError } from './cli-diagnostics.js';
+import { LocalHostUnavailableError } from './client.js';
 import { compactionArguments, compactionOptions, compactRun } from './compaction-command.js';
 import {
   ensureHostWorkspace,
@@ -23,6 +25,7 @@ import type { RenderProgressEvent } from './renderer.js';
 import type { CliResult } from './results.js';
 import { help } from './cli-help.js';
 import { readSubmissionPrompt, submissionPromptUsage, submissionTooLarge } from './submission-prompt.js';
+import { launchWebGateway, shutdownWebGateway, webGatewayStatus } from './web-gateway.js';
 
 export const settingsSubcommands = new Set(['config', 'skill', 'mcp', 'sandbox', 'mode']);
 
@@ -45,6 +48,7 @@ export const knownSubcommands = new Set([
   'approval',
   'status',
   'doctor',
+  'web',
   'shutdown',
   'help',
 ]);
@@ -57,6 +61,9 @@ function parseSubcommandArgs(args: string[]) {
       strict: true,
       options: {
         json: { type: 'boolean' },
+        host: { type: 'string' },
+        port: { type: 'string' },
+        open: { type: 'boolean' },
         'start-host': { type: 'boolean' },
         'non-interactive': { type: 'boolean' },
         'permission-mode': { type: 'string' },
@@ -145,6 +152,7 @@ export function argumentsFor(args: string[]) {
       'defer-resume',
     ],
     status: [],
+    web: ['host', 'port', 'open'],
     shutdown: [],
     help: [],
   };
@@ -152,15 +160,19 @@ export function argumentsFor(args: string[]) {
     !name ||
     !allowed[name] ||
     extra.length ||
-    (['init', 'session', 'submit', 'exec', 'status', 'shutdown', 'help'].includes(name)
-      ? runId !== undefined
-      : !runId)
+    (name === 'shutdown'
+      ? runId !== undefined && runId !== 'web'
+      : ['init', 'session', 'submit', 'exec', 'status', 'web', 'help'].includes(name)
+        ? runId !== undefined
+        : !runId)
   )
     throw new CliError('USAGE');
   const globalAllowed =
-    name === 'help'
-      ? ['json', 'command-id']
-      : ['json', 'command-id', 'start-host', 'allow-unsafe-sandbox-fallback'];
+    name === 'web'
+      ? ['json']
+      : name === 'help'
+        ? ['json', 'command-id']
+        : ['json', 'command-id', 'start-host', 'allow-unsafe-sandbox-fallback'];
   for (const key of Object.keys(parsed.values))
     if (![...globalAllowed, ...allowed[name]!].includes(key)) throw new CliError('USAGE');
   const { config: configPaths, skill: skillRefs, ...options } = parsed.values;
@@ -391,9 +403,35 @@ export async function execute(
       if (!resolved) throw new CliError('INVALID_COMMAND');
       return resolved.receipt;
     }
-    case 'status':
-      return sendHostCommand(root, { type: 'host.status' }, options);
+    case 'status': {
+      const [host, webGateway] = await Promise.all([
+        sendHostCommand(root, { type: 'host.status' }, options).catch((error: unknown) => {
+          if (!(error instanceof LocalHostUnavailableError)) throw error;
+          return { host: { status: 'stopped' } } as const;
+        }),
+        webGatewayStatus(),
+      ]);
+      return { ...host, webGateway };
+    }
+    case 'web': {
+      let host: string | undefined;
+      if (values.host !== undefined) {
+        try {
+          host = normalizeGatewayHost(values.host);
+        } catch {
+          throw new UsageError('--host 需要有效的主机名或 IP 地址。');
+        }
+      }
+      const port = values.port === undefined ? undefined : Number(values.port);
+      if (
+        values.port !== undefined &&
+        (!/^\d+$/.test(values.port) || !Number.isInteger(port) || port! > 65535)
+      )
+        throw new UsageError('--port 需要 0 到 65535 之间的整数。');
+      return { webLogin: await launchWebGateway(root, host, port) };
+    }
     case 'shutdown':
+      if (runId === 'web') return { webShutdown: await shutdownWebGateway() };
       return sendHostCommand(root, { type: 'host.shutdown' }, options);
     default:
       throw new CliError('USAGE');

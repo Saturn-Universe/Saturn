@@ -12,6 +12,7 @@
     "@saturn-universe/protocol": "workspace:*",
     "@saturn-universe/runtime-host": "workspace:*",
     "@saturn-universe/storage": "workspace:*",
+    "@saturn-universe/web-gateway": "workspace:*",
     "better-sqlite3": "13.0.3",
     "mdast-util-from-markdown": "^2.1.0",
     "mdast-util-gfm": "^3.1.0",

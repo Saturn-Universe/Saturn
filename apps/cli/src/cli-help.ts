@@ -28,7 +28,17 @@ const topics: Readonly<Record<string, HelpTopic>> = {
     notes: configPlacement + ' --stdin 从管道或重定向读取 UTF-8 文本。需要启动 Host 时加 --start-host。',
   },
   update: { summary: '检查并安装 Saturn 更新', options: '' },
-  shutdown: { summary: '关闭当前工作区 Host', options: '' },
+  web: {
+    summary: '启动或复用 Web 网关并生成一次性登录链接',
+    options: '[--port N] [--host ADDRESS] [--open] [--json]',
+    notes: '默认监听 127.0.0.1 并自动分配端口。登录链接 5 分钟内有效，只能使用一次。',
+  },
+  status: { summary: '查看当前工作区 Host 和 Web 网关的状态', options: '[--json]' },
+  shutdown: {
+    summary: '关闭当前工作区 Host 或 Web 网关',
+    options: '[web] [--json]',
+    notes: 'saturn shutdown web 只关闭 Web 网关。',
+  },
   steer: {
     summary: '远程定向纠偏',
     options: 'saturn --remote ALIAS steer --run RUN_ID [--member MEMBER_ID] [--token-stdin] "内容"',
@@ -227,6 +237,7 @@ export function helpTarget(args: readonly string[]): string[] {
   const [topic, action] = args;
   if (!hasHelpTopic(topic)) return [];
   const entry = topics[topic]!;
+  if (topic === 'shutdown' && action === 'web') return [topic, action];
   return action && 'actions' in entry && Object.hasOwn(entry.actions, action) ? [topic, action] : [topic];
 }
 
@@ -236,6 +247,7 @@ export function topicHelp(topic?: string, action?: string): string {
   const entry = topics[topic]!;
   const { summary } = entry;
   const command = `saturn ${topic}`;
+  if (topic === 'shutdown' && action === 'web') return '关闭 Web 网关\n\n  saturn shutdown web [--json]';
   if ('options' in entry) {
     if (action !== undefined) throw new CliError('USAGE');
     return [

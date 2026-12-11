@@ -42,6 +42,7 @@ import { readSubmissionPrompt } from './submission-prompt.js';
 import { inspectUserConfig } from './user-config.js';
 import { SATURN_CLI_VERSION } from './version.js';
 import { printUpdateNotice, scheduleUpdateCheck } from './update-notifier.js';
+import { openBoardUrl } from './board-url.js';
 
 const argv = process.argv.slice(2);
 const positionalSeparator = argv.indexOf('--');
@@ -436,6 +437,13 @@ async function runSubcommand(root: string, subArgv: string[]): Promise<void> {
     return;
   }
   const args = argumentsFor(subArgv);
+  if (args.name === 'web' || (args.name === 'shutdown' && args.runId === 'web')) {
+    const result = await execute(root, args);
+    output({ ok: true, result });
+    if (args.values.open && result.webLogin && !(await openBoardUrl(result.webLogin.url)))
+      process.stderr.write('无法打开默认浏览器，请使用输出的登录链接。\n');
+    return;
+  }
   const launchOptions: HostLaunchOptions = {
     detach: true,
     ...(args.values.config ? { config: path.resolve(args.values.config) } : {}),
@@ -575,6 +583,14 @@ function output(value: CliOutput, destination: NodeJS.WritableStream = process.s
     destination.write(result.help + '\n');
     return;
   }
+  if (result.webLogin) {
+    destination.write(result.webLogin.url + '\n');
+    return;
+  }
+  if (result.webShutdown) {
+    destination.write(result.webShutdown.alreadyStopped ? 'Web 网关未运行。\n' : 'Web 网关已关闭。\n');
+    return;
+  }
   if (value.commandId) destination.write('commandId=' + value.commandId + '\n');
   if (result.runId)
     destination.write('Run ' + result.runId + (result.status ? ' ' + result.status : '') + '\n');
@@ -631,6 +647,18 @@ function output(value: CliOutput, destination: NodeJS.WritableStream = process.s
     if (event.error) process.stderr.write(formatDiagnosticReference(event.error) + '\n');
   }
   if (result.epoch) destination.write('Host epoch=' + result.epoch + '\n');
+  if (result.host?.status === 'stopped') destination.write('Host stopped\n');
+  if (result.webGateway) {
+    const web = result.webGateway;
+    destination.write(
+      'Web gateway ' +
+        web.status +
+        (web.status === 'running' ? ' ' + web.url + ' PID=' + web.pid : '') +
+        ' log=' +
+        web.logPath +
+        '\n',
+    );
+  }
   if (result.stopping) destination.write('Host stopping\n');
 }
 

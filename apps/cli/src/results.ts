@@ -4,6 +4,7 @@ import type {
   RunQueryResult,
   TeamQueryResult,
 } from '@saturn-universe/protocol';
+import type { GatewayStatus } from '@saturn-universe/web-gateway';
 import type { CliDiagnostic } from './cli-diagnostics.js';
 import type { RenderProgressEvent } from './renderer.js';
 
@@ -27,6 +28,10 @@ export interface CliResult
   events?: readonly RenderProgressEvent[];
   epoch?: HostCommandResults['host.status']['epoch'];
   stopping?: HostCommandResults['host.shutdown']['stopping'];
+  host?: { status: 'stopped' };
+  webGateway?: GatewayStatus;
+  webLogin?: { url: string; pid: number; logPath: string; reused: boolean };
+  webShutdown?: { stopped: boolean; alreadyStopped: boolean };
   [key: string]: unknown;
 }
 
