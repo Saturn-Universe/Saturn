@@ -67,6 +67,17 @@ def verify(archive, node, scenarios):
         def cli(workspace, *args):
             return json.loads(command('cli', workspace, *args, '--json'))['result']
 
+        try:
+            login = json.loads(command('web', '--port', '0', '--json'))['result']['webLogin']
+            web = json.loads(command('status', '--json'))['result']['webGateway']
+            if (web['status'] != 'running' or web['pid'] != login['pid']
+                    or not login['url'].startswith(web['url'] + '?token=')):
+                raise RuntimeError('Packaged Web gateway did not report readiness')
+        finally:
+            command('shutdown', 'web', '--json')
+        if (saturn_home / 'web-gateway.json').exists():
+            raise RuntimeError('Packaged Web gateway did not remove daemon state')
+
         def with_host(workspace, check, *args, cwd=root):
             with subprocess.Popen([*launcher, 'host', *map(str, args)], cwd=cwd, env=env, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, encoding='utf-8') as host:
@@ -142,14 +153,15 @@ def verify(archive, node, scenarios):
             subprocess.run([*vitest,
                             'tests/cli-single-agent.test.ts',
                             'tests/cli-mcp-approval.test.ts',
-                            'tests/cli-team-tree.test.ts'],
+                            'tests/cli-team-tree.test.ts',
+                            'tests/web-gateway-cli.test.ts'],
                            cwd=checkout, env=release_env, check=True)
             plugin_results.update({
                 'externalPlugins': {'trustedRegistrar': True, 'workspaceRejected': True,
                                     'sharedCordis': True, 'duplicateCordisRejected': True},
                 'hostReadyMs': timings,
             })
-        print(json.dumps({'archive': str(archive), 'startup': True, 'cli': True, 'backup': True,
+        print(json.dumps({'archive': str(archive), 'startup': True, 'cli': True, 'webGateway': True, 'backup': True,
                           'dashPrefixedWorkspace': True,
                           'restore': True, 'restoredEvents': restored['eventCount'], 'scenarios': scenarios,
                           **plugin_results}))
