@@ -14,9 +14,10 @@ import {
 import { afterEach, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { gatewayAuth } from './auth.js';
+import { workspacePath } from './ipc.js';
 import { rotatingLog } from './log.js';
 import { startGateway } from './server.js';
-import { gatewayUrl, newToken } from './state.js';
+import { gatewayUrl, newToken, normalizePublicOrigin } from './state.js';
 
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => {
@@ -56,7 +57,7 @@ async function gateway(root: string, assets = path.join(root, 'dist')) {
   const rpc = (command: unknown, headers: Record<string, string> = {}, workspaceRoot?: string) =>
     fetch(origin + '/api/rpc', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', ...headers },
+      headers: { 'content-type': 'application/json', 'x-saturn-csrf': '1', ...headers },
       body: JSON.stringify({ command, workspaceRoot }),
     });
   return { gw, origin, control, login, rpc };
@@ -89,7 +90,13 @@ it('expires unused bootstrap tokens and consumes valid tokens exactly once', () 
 
 it('guards login, HTTP and WebSocket routes with control identity, Origin, Host and the session cookie', async () => {
   const g = await gateway(await temporary());
-  expect(await (await fetch(g.origin + '/internal/health')).json()).toMatchObject({
+  expect(
+    await (
+      await fetch(g.origin + '/internal/health', {
+        headers: { 'x-saturn-control-token': g.gw.state.controlToken },
+      })
+    ).json(),
+  ).toMatchObject({
     pid: process.pid,
     epoch: g.gw.state.epoch,
     version: 'test',
@@ -336,3 +343,107 @@ it('bridges framed RPC and batches Run and workspace events, resumes after Host 
   expect(messages.at(-1)).toEqual({ type: 'gateway.shutting_down' });
   await g.gw.stopped;
 }, 15_000);
+
+it('rejects non-loopback startup, unauthenticated control and proxy request headers', async () => {
+  const root = await temporary();
+  for (const host of ['0.0.0.0', '::', 'localhost', '192.0.2.1']) {
+    await expect(
+      startGateway({ host, defaultRoot: root, port: 0, version: 'test', logPath: '' }),
+    ).rejects.toThrow(/127\.0\.0\.1 or ::1/);
+  }
+  const g = await gateway(root);
+  const url = g.origin + '/internal/health';
+  expect((await fetch(url)).status).toBe(403);
+  for (const name of ['Origin', 'Sec-Fetch-Site', 'Forwarded', 'X-Forwarded-Anything']) {
+    expect(
+      (
+        await fetch(url, {
+          headers: {
+            'X-Saturn-Control-Token': g.gw.state.controlToken,
+            [name]: g.origin,
+          },
+        })
+      ).status,
+    ).toBe(403);
+  }
+  const { cookie } = await g.login();
+  const headers = { origin: g.origin, cookie, 'x-saturn-csrf': '0' };
+  expect((await g.rpc({ type: 'host.status' }, headers)).status).toBe(403);
+  expect((await fetch(g.origin)).headers.get('x-frame-options')).toBe('DENY');
+  for (let i = 0; i < 8; i++) expect((await fetch(g.origin + '/?token=bad')).status).toBe(403);
+  const limited = await fetch(g.origin + '/?token=bad');
+  expect(limited.status).toBe(429);
+  expect(Number(limited.headers.get('retry-after'))).toBeGreaterThan(0);
+});
+
+it('pins proxy traffic to its configured HTTPS origin and issues a Secure cookie', async () => {
+  const root = await temporary();
+  for (const invalid of [
+    'http://example.test',
+    'https://example.test/a',
+    'https://example.test?',
+    'https://u@example.test',
+  ])
+    expect(() => normalizePublicOrigin(invalid)).toThrow();
+  const publicOrigin = 'https://saturn.example.test';
+  const gw = await startGateway({
+    host: '127.0.0.1',
+    port: 0,
+    defaultRoot: root,
+    publicOrigin,
+    version: 'test',
+    logPath: '',
+  });
+  cleanup.push(gw.stop);
+  const listener = gatewayUrl(gw.state);
+  const { token } = await (
+    await fetch(new URL('/internal/bootstrap', listener), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Saturn-Control-Token': gw.state.controlToken },
+      body: JSON.stringify({ expectedEpoch: gw.state.epoch }),
+    })
+  ).json();
+  expect((await fetch(listener)).status).toBe(403);
+  const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
+    const request = http.get(
+      listener,
+      {
+        path: '/?token=' + token,
+        headers: { Host: new URL(publicOrigin).host },
+        agent: false,
+      },
+      (reply) => {
+        reply.resume();
+        resolve(reply);
+      },
+    );
+    request.once('error', reject);
+  });
+  expect(response.statusCode).toBe(302);
+  expect(response.headers['set-cookie']?.[0]).toContain('; Secure');
+});
+
+it('rejects UNC, NUL and canonical workspace escapes on both transports', async () => {
+  const root = await temporary();
+  const outside = await temporary();
+  await symlink(outside, path.join(root, 'alias'), 'junction');
+  const g = await gateway(root);
+  const { cookie } = await g.login();
+  for (const name of ['\\\\server\\share', '//server/share', 'bad\u0000name', outside, 'alias'])
+    await expect(workspacePath(name, root)).rejects.toThrow();
+  expect(
+    await (await g.rpc({ type: 'host.status' }, { origin: g.origin, cookie }, 'alias')).json(),
+  ).toMatchObject({
+    ok: false,
+    error: { code: 'WORKSPACE_UNAVAILABLE' },
+  });
+  const client = new WebSocket(g.origin.replace('http:', 'ws:') + '/api/ws', {
+    origin: g.origin,
+    headers: { cookie },
+  });
+  cleanup.push(() => client.terminate());
+  await once(client, 'open');
+  const message = once(client, 'message');
+  client.send(JSON.stringify({ type: 'subscribe', subscriptionId: 'escape', workspaceRoot: 'alias' }));
+  expect(JSON.parse(String((await message)[0]))).toMatchObject({ code: 'WORKSPACE_UNAVAILABLE' });
+});

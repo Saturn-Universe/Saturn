@@ -558,6 +558,21 @@ function createToolsService(
   const policy: ToolPermissionPolicy = {
     async evaluate({ definition, policyVersion, resources }) {
       const deny = { decision: 'deny', reason: 'Tool permission denied' } as const;
+      if (policyVersion === 'web-org-v1') {
+        if (
+          definition.source.kind !== 'builtin' ||
+          !['read_file', 'list_dir'].includes(definition.name) ||
+          resources.some(
+            (resource) =>
+              resource.startsWith(outsideWorkspacePrefix) ||
+              resource
+                .split(/[\\/]/)
+                .some((part) => /^(?:\.env(?:\.|$)|web-org\.(?:key|sqlite(?:[-.]|$)))/i.test(part)),
+          )
+        )
+          return deny;
+        return { decision: 'allow' };
+      }
       const legacy = policyVersion === '1';
       const strict =
         policyVersion === interactiveToolPolicies.strict || policyVersion === 'interactive-default-v1';

@@ -1,9 +1,7 @@
 import { spawn } from 'node:child_process';
-import { lookup } from 'node:dns/promises';
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, realpath, stat } from 'node:fs/promises';
 import http from 'node:http';
-import { isIP } from 'node:net';
-import { networkInterfaces } from 'node:os';
+import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { saturnHomeDir } from '@saturn-universe/protocol';
@@ -31,16 +29,7 @@ async function control(
 ): Promise<Record<string, unknown> | undefined> {
   const url = gatewayUrl(state);
   const hostname = url.hostname.replace(/^\[|\]$/g, '');
-  // Pin control requests to a local address. A changed DNS answer must never receive the control token.
-  const address = isIP(hostname) ? hostname : (await lookup(hostname)).address;
-  if (
-    address !== '::1' &&
-    !address.startsWith('127.') &&
-    !Object.values(networkInterfaces())
-      .flat()
-      .some((item) => item?.address === address)
-  )
-    return;
+  const address = hostname;
   const body = endpoint === 'health' ? undefined : JSON.stringify({ expectedEpoch: state.epoch });
   return new Promise((resolve, reject) => {
     const request = http.request(
@@ -51,9 +40,9 @@ async function control(
         method: body ? 'POST' : 'GET',
         headers: {
           Host: url.host,
+          'X-Saturn-Control-Token': state.controlToken,
           ...(body
             ? {
-                'X-Saturn-Control-Token': state.controlToken,
                 'Content-Type': 'application/json',
                 'Content-Length': Buffer.byteLength(body),
               }
@@ -109,7 +98,12 @@ export async function webGatewayStatus(): Promise<GatewayStatus> {
   const home = saturnHomeDir();
   const state = await readGatewayState(home).catch(() => undefined);
   if (state && (await healthy(state))) {
-    return { status: 'running', pid: state.pid, url: gatewayUrl(state).href, logPath: state.logPath };
+    return {
+      status: 'running',
+      pid: state.pid,
+      url: (state.publicOrigin ?? gatewayUrl(state).origin) + '/',
+      logPath: state.logPath,
+    };
   }
   return { status: 'stopped', logPath: gatewayPaths(home).log };
 }
@@ -118,33 +112,73 @@ async function login(
   state: GatewayState,
   host?: string,
   port?: number,
+  publicOrigin?: string,
+  orgMode = false,
+  requiredRoots: readonly string[] = [],
 ): Promise<{ url: string; pid: number; logPath: string } | undefined> {
-  if ((host !== undefined && host !== state.host) || (port && port !== state.port))
+  if (
+    (host !== undefined && host !== state.host) ||
+    (port && port !== state.port) ||
+    publicOrigin !== state.publicOrigin ||
+    orgMode !== (state.mode === 'org') ||
+    requiredRoots.some((root) => !state.workspaceRoots?.includes(root))
+  )
     throw new CommandError(
       'WEB_LISTEN_CONFLICT',
       'Web 网关已在 ' +
         gatewayUrl(state).origin +
         ' 运行。请先执行 saturn shutdown web，再更改监听地址或端口。',
     );
+  if (orgMode)
+    return { url: new URL(publicOrigin ?? gatewayUrl(state)).href, pid: state.pid, logPath: state.logPath };
   const reply = await control(state, 'bootstrap').catch(() => undefined);
   if (!validToken(reply?.token)) return;
   const url = gatewayUrl(state);
-  url.searchParams.set('token', reply.token);
-  return { url: url.href, pid: state.pid, logPath: state.logPath };
+  const browserUrl = new URL(state.publicOrigin ?? url.href);
+  browserUrl.searchParams.set('token', reply.token);
+  return { url: browserUrl.href, pid: state.pid, logPath: state.logPath };
 }
 
-export async function launchWebGateway(root: string, host?: string, port?: number) {
+export async function launchWebGateway(
+  root: string,
+  host?: string,
+  port?: number,
+  publicOrigin?: string,
+  workspaces: string[] = [],
+  orgMode = false,
+) {
   const home = saturnHomeDir();
+  const requiredRoots = await Promise.all(
+    workspaces.map(async (workspace) => {
+      const target = path.isAbsolute(workspace) ? workspace : path.resolve(root, workspace);
+      if (/^[\\/]{2}/.test(target) || target.includes('\0'))
+        throw new CommandError('USAGE', '授权目录必须是本地目录。');
+      return realpath(target).catch(() => {
+        throw new CommandError('USAGE', '授权目录不可用。');
+      });
+    }),
+  );
   const logPath = gatewayPaths(home).log;
   const existing = await readGatewayState(home);
   if (existing && (await healthy(existing))) {
-    const result = await login(existing, host, port);
+    const result = await login(existing, host, port, publicOrigin, orgMode, requiredRoots);
     if (result) return { ...result, reused: true };
   }
   const entry = fileURLToPath(import.meta.resolve('@saturn-universe/web-gateway/daemon'));
   const child = spawn(
     process.execPath,
-    [entry, '--host', host ?? defaultGatewayHost, '--port', String(port ?? 0), '--', root],
+    [
+      entry,
+      '--host',
+      host ?? defaultGatewayHost,
+      '--port',
+      String(port ?? 0),
+      ...(publicOrigin ? ['--public-origin', publicOrigin] : []),
+      ...(orgMode ? ['--org-mode'] : []),
+      ...requiredRoots.flatMap((workspace) => ['--workspace', workspace]),
+      '--',
+      root,
+    ],
     {
       detached: true,
       windowsHide: true,
@@ -171,7 +205,7 @@ export async function launchWebGateway(root: string, host?: string, port?: numbe
     while (performance.now() < deadline) {
       const state = await readGatewayState(home);
       if (state && (await healthy(state))) {
-        const result = await login(state, host, port);
+        const result = await login(state, host, port, publicOrigin, orgMode, requiredRoots);
         if (result) {
           keep = state.pid === child.pid;
           return { ...result, reused: !keep };

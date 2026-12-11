@@ -5,7 +5,8 @@ import type { ServerResponse } from 'node:http';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
-export const bundledAssets = new URL('../../web/dist/', import.meta.url);
+export const bundledAssets = new URL('./ui/', import.meta.url);
+const workspaceAssets = new URL('../../web/dist/', import.meta.url);
 
 const placeholderScript = `
 const state = document.querySelector('#connection');
@@ -58,19 +59,26 @@ function inside(root: string, candidate: string): boolean {
 export async function serveStatic(
   response: ServerResponse,
   pathname: string,
-  authority: string,
+  origin: URL,
   head: boolean,
   assets: string | URL,
 ): Promise<void> {
-  const root = await realpath(assets).catch(() => undefined);
+  const resolveAssets = async (directory: string | URL) => {
+    const candidate = await realpath(directory).catch(() => undefined);
+    if (candidate && (await stat(path.join(candidate, 'index.html')).catch(() => undefined))?.isFile())
+      return candidate;
+  };
+  const root =
+    (await resolveAssets(assets)) ??
+    (assets === bundledAssets ? await resolveAssets(workspaceAssets) : undefined);
   const index = pathname === '/';
   const scriptSrc = root ? "'self'" : "'sha256-" + placeholderHash + "'";
   response.setHeader(
     'Content-Security-Policy',
     "default-src 'self'; script-src " +
       scriptSrc +
-      "; connect-src 'self' ws://" +
-      authority +
+      "; connect-src 'self' " +
+      origin.origin.replace(/^http/, 'ws') +
       "; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
   );
   if (root) {

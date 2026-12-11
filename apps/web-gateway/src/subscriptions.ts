@@ -19,6 +19,13 @@ const runPollMs = 250;
 const workspacePollMs = 750;
 
 type SubMessage = { type: string; subscriptionId: string; [key: string]: unknown };
+interface SubscriptionScope {
+  resolve(value: unknown): Promise<string>;
+  allowsRun(root: string, runId: string): boolean;
+  allowsSession(root: string, sessionId: string): boolean;
+  valid(): boolean;
+}
+
 type Emit = (message: SubMessage) => void;
 
 class SubscriptionError extends Error {
@@ -34,6 +41,7 @@ async function poll(
   after: RunProgressPage['cursor'],
   signal: AbortSignal,
   emit: Emit,
+  scope?: SubscriptionScope,
 ) {
   let lastError: string | undefined;
   const request = async (command: HostCommandInput) => {
@@ -43,14 +51,14 @@ async function poll(
     return reply.result;
   };
   const send = (type: string, fields: Record<string, unknown>) => {
-    if (!signal.aborted) emit({ type, subscriptionId, ...fields });
+    if (!signal.aborted && (!scope || scope.valid())) emit({ type, subscriptionId, ...fields });
   };
   let cursor = after;
   let lastProgress: string | undefined;
   let lastScan = 0;
   let lastWorkspaceCursor: string | undefined;
   const sessionCursors = new Map<string, RunProgressPage['cursor']>();
-  while (!signal.aborted) {
+  while (!signal.aborted && (!scope || scope.valid())) {
     let wait = runId ? runPollMs : workspacePollMs;
     try {
       if (runId) {
@@ -89,6 +97,7 @@ async function poll(
             for (const { id } of sessions) {
               if (scanned.has(id)) continue;
               scanned.add(id);
+              if (scope && !scope.allowsSession(root, id)) continue;
               const start = sessionCursors.get(id) ?? after;
               if (BigInt(start) >= BigInt(status.cursor)) continue;
               const command = {
@@ -124,17 +133,24 @@ async function poll(
   }
 }
 
-export function gatewayWebSockets(defaultRoot: string) {
+export function gatewayWebSockets(defaultRoot: string, workspaceRoots?: readonly string[]) {
   const server = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024, perMessageDeflate: false });
 
-  function accept(ws: WebSocket, validSession: () => boolean, shutdown: AbortSignal) {
+  server.on('headers', (headers) => headers.push('X-Frame-Options: DENY'));
+
+  function accept(
+    ws: WebSocket,
+    validSession: () => boolean,
+    shutdown: AbortSignal,
+    scope?: SubscriptionScope,
+  ) {
     const subscriptions = new Map<string, AbortController>();
     let batch = new Map<string, string[]>();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let size = 0;
     let alive = true;
     function send(text: string) {
-      if (ws.readyState !== WebSocket.OPEN) return;
+      if (ws.readyState !== WebSocket.OPEN || !validSession()) return;
       if (ws.bufferedAmount + Buffer.byteLength(text) > maxBufferedBytes) ws.terminate();
       else ws.send(text);
     }
@@ -202,11 +218,19 @@ export function gatewayWebSockets(defaultRoot: string) {
         return send(JSON.stringify({ type: 'error', subscriptionId: id, code: 'INVALID_SUBSCRIPTION' }));
       const controller = new AbortController();
       subscriptions.set(id, controller);
-      void workspacePath(workspaceRoot, defaultRoot).then(
+      const resolveRoot = scope
+        ? scope.resolve(workspaceRoot)
+        : workspacePath(workspaceRoot, defaultRoot, workspaceRoots);
+      void resolveRoot.then(
         (root) => {
           if (controller.signal.aborted) return;
+          if (runId && scope && !scope.allowsRun(root, runId)) {
+            subscriptions.delete(id);
+            send(JSON.stringify({ type: 'error', subscriptionId: id, code: 'RUN_FORBIDDEN' }));
+            return;
+          }
           send(JSON.stringify({ type: 'subscribed', subscriptionId: id, workspaceRoot: root }));
-          return poll(id, root, runId, after, AbortSignal.any([controller.signal, shutdown]), enqueue);
+          return poll(id, root, runId, after, AbortSignal.any([controller.signal, shutdown]), enqueue, scope);
         },
         () => {
           if (controller.signal.aborted) return;

@@ -1040,6 +1040,8 @@ async function assembleRuntime(
       const ancestorParent = ancestor.parent;
       ancestor = team.members.find(({ id }) => id === ancestorParent);
     }
+    if (parent.policyVersion === 'web-org-v1')
+      throw new RuntimeError('MODE_FORBIDDEN', 'Managed web Runs cannot delegate to worker configurations');
     const selectedMode = resolveModeSelector(selector ?? parent.modeRef, availableModes);
     if (!selectedMode)
       throw new RuntimeError('INVALID_TEAM_CONFIG', `Unknown worker Mode: ${selector ?? parent.modeRef}`);
@@ -1606,7 +1608,8 @@ async function assembleRuntime(
   return runtime;
 
   async function handle(request: HostProtocolRequest, requestSignal?: AbortSignal): Promise<JsonValue> {
-    const { command, actor } = request;
+    const { actor, webProvider } = request;
+    const { command } = request;
     const commandId = actor
       ? (('member:' + hash([actor.memberId, request.commandId])) as typeof request.commandId)
       : request.commandId;
@@ -1716,7 +1719,26 @@ async function assembleRuntime(
             const turn = previous.events.find((e) => e.type === 'turn.queued')!;
             return { runId: run.payload.runId, turnId: turn.payload.turnId };
           }
-          const input = command.input;
+          let input = command.input;
+          if (webProvider) {
+            // The outer Host dispatch keeps Mode selection and submission serialized.
+            if (activeMode.ref !== webProvider.modeRef)
+              throw new RuntimeError('MODE_FORBIDDEN', 'Managed Run uses a different session Mode');
+            const { workspaceId, sessionId, content } = command.input;
+            input = {
+              workspaceId,
+              sessionId,
+              content,
+              model: saturnModel.registerWebProvider(webProvider),
+              config: {
+                modeRef: webProvider.modeRef,
+                policyVersion: 'web-org-v1',
+                limits: { maxTotalTokens: webProvider.maxTotalTokens },
+                responses: { storage: 'local_stateless' },
+              },
+              nonInteractive: true,
+            };
+          }
           for (const [name, value] of [
             ['profile', input.profile],
             ['taskProfile', input.taskProfile],
@@ -1728,8 +1750,9 @@ async function assembleRuntime(
           const defaults = catalog?.runDefaults;
           const defaultToolSet = tools.defaultVersion(resolvedModel.capabilities);
           let team: TeamConfig | undefined = input.config?.team;
-          const presetName =
-            input.teamPreset ?? (team === undefined ? activeMode.team?.defaultPreset : undefined);
+          const presetName = webProvider
+            ? undefined
+            : (input.teamPreset ?? (team === undefined ? activeMode.team?.defaultPreset : undefined));
           if (presetName !== undefined) {
             if (input.config?.team !== undefined)
               throw new RuntimeError('INVALID_CONFIG', 'teamPreset and config.team are mutually exclusive');
@@ -1797,8 +1820,9 @@ async function assembleRuntime(
             ...restInputConfig
           } = input.config ?? {};
           const timingOverrides = explicitTimingLimits(suppliedLimits);
-          const effectivePermissionMode =
-            input.permissionMode ?? toolLayers.permissionMode ?? defaults?.permission_mode;
+          const effectivePermissionMode = webProvider
+            ? undefined
+            : (input.permissionMode ?? toolLayers.permissionMode ?? defaults?.permission_mode);
           const runDefaults =
             defaultToolSet !== '1' ? { tool_set_version: defaultToolSet, ...defaults } : defaults;
           const defaultOptions = {
@@ -1813,6 +1837,9 @@ async function assembleRuntime(
             },
           };
           const defaultConfig = resolveRunDefaults(model, runDefaults, defaultOptions);
+          // Use the admitted ceiling even when the workspace configuration supplies its own defaults.
+          if (webProvider && defaultConfig.limits.maxTotalTokens > webProvider.maxTotalTokens)
+            throw new RuntimeError('INVALID_CONFIG', 'Managed Run token ceiling was overridden');
           const { mainEffort, workerEffort } = activeMode.reasoning ?? {};
           const { reasoning: _globalReasoning, ...responseDefaults } = defaultConfig.responses;
           const modeReasoning = mainEffort
@@ -1884,6 +1911,7 @@ async function assembleRuntime(
             ...(effectivePermissionMode
               ? { policyVersion: interactiveToolPolicies[effectivePermissionMode] }
               : {}),
+            ...(webProvider ? { continuation: { enabled: false }, search: { mode: 'off' } } : {}),
             ...(team ? { team } : {}),
             ...(teamHint ? { teamHint } : {}),
             providerBinding: resolvedModel.binding,
@@ -2453,8 +2481,19 @@ async function assembleRuntime(
         return saturnModel.modelDisplay(config.model, config.responses.reasoning?.effort);
       }
       case 'run.summary': {
-        const { runId, status } = await store.stateReader.run(command.runId);
-        return { runId, status } satisfies HostCommandResults['run.summary'];
+        const { runId, status, chargedUsage } = await store.stateReader.run(command.runId);
+        return {
+          runId,
+          status,
+          ...(command.usage
+            ? {
+                usage: {
+                  inputTokens: chargedUsage.inputTokens,
+                  outputTokens: chargedUsage.outputTokens,
+                },
+              }
+            : {}),
+        } satisfies HostCommandResults['run.summary'];
       }
       case 'run.query': {
         const details = await store.runDetails(command.runId);

@@ -2412,7 +2412,7 @@ export type HostCommand =
       readonly offset: number;
     }
   | { readonly type: 'run.model'; readonly runId: RunId }
-  | { readonly type: 'run.summary'; readonly runId: RunId }
+  | { readonly type: 'run.summary'; readonly runId: RunId; readonly usage?: boolean }
   | { readonly type: 'run.timeline'; readonly runId: RunId; readonly after: EventPosition }
   | {
       readonly type: 'board.action';
@@ -2467,9 +2467,23 @@ export interface MemberScope {
   readonly agentTargets?: readonly string[];
 }
 
+export interface WebProviderBinding {
+  readonly id: string;
+  readonly revision: string;
+  readonly modelId: string;
+  readonly protocol: ProviderProtocol;
+  readonly baseURL: string;
+  readonly apiKey: string;
+  readonly contextWindow: number;
+  readonly maxOutputTokens: number;
+  readonly modeRef: string;
+  readonly maxTotalTokens: number;
+}
+
 export type HostProtocolRequest = Omit<ProtocolRequest, 'command'> & {
   readonly actor?: MemberActor;
   readonly memberScope?: MemberScope;
+  readonly webProvider?: WebProviderBinding;
   readonly command: HostCommand;
 };
 

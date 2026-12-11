@@ -30,6 +30,7 @@ export interface CliResult
   stopping?: HostCommandResults['host.shutdown']['stopping'];
   host?: { status: 'stopped' };
   webGateway?: GatewayStatus;
+  webOrgInit?: { username: string; password: string };
   webLogin?: { url: string; pid: number; logPath: string; reused: boolean };
   webShutdown?: { stopped: boolean; alreadyStopped: boolean };
   [key: string]: unknown;

@@ -1,6 +1,13 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { canonicalJson, NO_PROVIDER_CREDENTIAL, RuntimeError } from '@saturn-universe/core';
-import type { Hash, HostCommand, ModelRef, ProviderProfile, RunConfig } from '@saturn-universe/core';
+import type {
+  Hash,
+  HostCommand,
+  ModelRef,
+  ProviderProfile,
+  RunConfig,
+  WebProviderBinding,
+} from '@saturn-universe/core';
 import { createModelGateway, GatewayError, ProviderRegistry } from '@saturn-universe/model';
 import type { CredentialVault } from '@saturn-universe/model';
 import type { ModelDisplay } from '@saturn-universe/protocol';
@@ -11,6 +18,7 @@ import {
   selectProfile,
 } from '../provider-catalog.js';
 import type { ProviderCatalog, ProviderProfileConfig } from '../provider-catalog.js';
+import { defaultCapabilities } from '../configuration.js';
 import { registerPluginContribution } from './plugin-contributions.js';
 
 declare module '@deepseek-ai/cordis' {
@@ -60,9 +68,40 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
         )
       : undefined;
 
+  // Local IPC carries managed credentials. They are kept in this mount's vault
+  // and excluded from the Run command, journal, Host status and client replies.
+  const managedCredentials = new Map<string, string>();
+  function registerWebProvider(binding: WebProviderBinding): ModelRef {
+    const profileRef = binding.id + '@' + binding.revision;
+    const model = { providerId: binding.id, modelId: binding.modelId, profileRef };
+    if (managedCredentials.get(profileRef) === binding.apiKey && providers.isActive(profileRef)) return model;
+    if (managedCredentials.has(profileRef))
+      throw new RuntimeError('INVALID_CONFIG', 'Managed Provider revision changed');
+    const capabilities = {
+      ...defaultCapabilities,
+      contextWindow: binding.contextWindow,
+      maxOutputTokens: binding.maxOutputTokens,
+    };
+    register({
+      id: binding.id,
+      revision: binding.revision,
+      protocol: binding.protocol,
+      baseURL: binding.baseURL,
+      apiKeyRef: profileRef,
+      credentialScopeRef: profileRef,
+      headers: {},
+      codecId: 'saturn-responses',
+      codecVersion: 1,
+      models: { [binding.modelId]: capabilities },
+    });
+    managedCredentials.set(profileRef, binding.apiKey);
+    contributed.add(profileRef);
+    return model;
+  }
+
   function requireCredential(ref: string): string {
     if (ref === NO_PROVIDER_CREDENTIAL) return '';
-    const value = credential(ref);
+    const value = managedCredentials.get(ref) ?? credential(ref);
     if (!value?.trim()) throw new RuntimeError('CREDENTIAL_UNAVAILABLE', 'Credential reference unavailable');
     return value;
   }
@@ -241,6 +280,7 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
       providers.release(profileRef);
     },
     requireActive,
+    registerWebProvider,
     selectRunModel,
     selectWorkerModel,
     resolveFrozenModel,

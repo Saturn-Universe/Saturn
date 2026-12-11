@@ -29,9 +29,11 @@ const topics: Readonly<Record<string, HelpTopic>> = {
   },
   update: { summary: '检查并安装 Saturn 更新', options: '' },
   web: {
-    summary: '启动或复用 Web 网关并生成一次性登录链接',
-    options: '[--port N] [--host ADDRESS] [--open] [--json]',
-    notes: '默认监听 127.0.0.1 并自动分配端口。登录链接 5 分钟内有效，只能使用一次。',
+    summary: '启动本地或组织 Web 网关',
+    options:
+      '[--port N] [--host ADDRESS] [--workspace DIR] [--org-mode] [--public-origin HTTPS_ORIGIN] [--open] [--json]',
+    notes:
+      '默认监听 127.0.0.1 并自动分配端口。本地链接 5 分钟内有效。组织管理员使用 saturn web org init --org NAME --admin USER 初始化。',
   },
   status: { summary: '查看当前工作区 Host 和 Web 网关的状态', options: '[--json]' },
   shutdown: {

@@ -583,6 +583,12 @@ function output(value: CliOutput, destination: NodeJS.WritableStream = process.s
     destination.write(result.help + '\n');
     return;
   }
+  if (result.webOrgInit) {
+    destination.write(
+      '管理员 ' + result.webOrgInit.username + '\n一次性初始密码 ' + result.webOrgInit.password + '\n',
+    );
+    return;
+  }
   if (result.webLogin) {
     destination.write(result.webLogin.url + '\n');
     return;

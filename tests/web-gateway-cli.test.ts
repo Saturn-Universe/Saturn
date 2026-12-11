@@ -36,7 +36,7 @@ async function testWorkspace() {
     return result.result;
   }
 
-  return { home, env, cli, state, remove: () => rm(root, { recursive: true, force: true }) };
+  return { home, root, env, cli, state, remove: () => rm(root, { recursive: true, force: true }) };
 }
 
 it('shares one detached daemon across simultaneous starts, issues fresh links, and recovers from stale state', async () => {
@@ -62,7 +62,7 @@ it('shares one detached daemon across simultaneous starts, issues fresh links, a
       code: 'WEB_LISTEN_CONFLICT',
       message: expect.stringContaining('saturn shutdown web'),
     });
-    await expect(cli('web', '--host', '0.0.0.0')).rejects.toMatchObject({ code: 'WEB_LISTEN_CONFLICT' });
+    await expect(cli('web', '--host', '0.0.0.0')).rejects.toMatchObject({ code: 'USAGE' });
     expect(await cli('status')).toMatchObject({
       host: { status: 'stopped' },
       webGateway: { status: 'running', url: url.origin + '/', pid: login.pid, logPath: login.logPath },
@@ -244,7 +244,7 @@ models = ["fixed"]
     const statusRpc = async () => {
       const response = await fetch(origin + '/api/rpc', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: cookie },
+        headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: cookie, 'X-Saturn-CSRF': '1' },
         body: JSON.stringify({ command: { type: 'host.status' } }),
       });
       return response.json();

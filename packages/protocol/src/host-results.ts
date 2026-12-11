@@ -91,6 +91,12 @@ const sessionModeSelection = sessionCreation.extend({ mode: modeSummary, cursor:
 const runId = z.custom<RunId>(hasIdentifier);
 const runSummary = z.strictObject({
   runId,
+  usage: z
+    .object({
+      inputTokens: z.number().int().nonnegative(),
+      outputTokens: z.number().int().nonnegative(),
+    })
+    .optional(),
   status: z.enum([...nonTerminalRunStatuses, ...terminalRunStatuses]),
 });
 const runSubmission = z.object({ runId, turnId: z.custom<TurnId>(hasIdentifier), cursor });

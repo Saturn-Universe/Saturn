@@ -9,7 +9,8 @@
   ],
   "exports": {
     ".": "./dist/state.js",
-    "./daemon": "./dist/index.js"
+    "./daemon": "./dist/index.js",
+    "./org": "./dist/org-store.js"
   },
   "dependencies": {
     "@saturn-universe/protocol": "workspace:*",

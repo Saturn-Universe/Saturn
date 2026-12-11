@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { saturnHomeDir } from '@saturn-universe/protocol';
+import { OrgStore } from './org-store.js';
 import { rotatingLog } from './log.js';
 import { startGateway } from './server.js';
 import {
@@ -55,10 +57,17 @@ async function main() {
   };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
+  let org: OrgStore | undefined;
   try {
     await clearGatewayState(home);
     const { values, positionals } = parseArgs({
-      options: { host: { type: 'string' }, port: { type: 'string' } },
+      options: {
+        host: { type: 'string' },
+        port: { type: 'string' },
+        'public-origin': { type: 'string' },
+        'org-mode': { type: 'boolean' },
+        workspace: { type: 'string', multiple: true },
+      },
       allowPositionals: true,
     });
     const host = normalizeGatewayHost(values.host ?? '');
@@ -69,8 +78,21 @@ async function main() {
     const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
       version: string;
     };
+    if (values['org-mode']) org = await OrgStore.open(home);
     if (closing) return;
-    gateway = await startGateway({ host, port, defaultRoot, version, logPath, log });
+    gateway = await startGateway({
+      host,
+      port,
+      ...(org ? { org } : {}),
+      defaultRoot,
+      version,
+      logPath,
+      log,
+      workspaceRoots: (values.workspace ?? []).map((root) =>
+        path.isAbsolute(root) ? root : path.resolve(defaultRoot, root),
+      ),
+      ...(values['public-origin'] !== undefined ? { publicOrigin: values['public-origin'] } : {}),
+    });
     if (!closing) {
       await publishGatewayState(home, gateway.state);
       log('Web gateway listening on ' + gatewayUrl(gateway.state).origin);
@@ -87,6 +109,7 @@ async function main() {
       : 1;
     await gateway?.stop();
   } finally {
+    org?.close();
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
     try {

@@ -2,7 +2,6 @@ import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { open, readFile, rename, unlink } from 'node:fs/promises';
-import { isIP } from 'node:net';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
@@ -21,6 +20,9 @@ export interface GatewayState {
   startedAt: string;
   controlToken: string;
   logPath: string;
+  publicOrigin?: string;
+  mode?: 'org';
+  workspaceRoots?: string[];
 }
 
 export type GatewayStatus =
@@ -44,17 +46,17 @@ export function validToken(value: unknown): value is string {
 }
 
 export function normalizeGatewayHost(value: string): string {
-  const text = value.startsWith('[') && value.endsWith(']') ? value.slice(1, -1) : value;
-  if (!text.includes('%') && isIP(text) === 6) return new URL('http://[' + text + ']/').hostname.slice(1, -1);
-  if (
-    !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(
-      text,
-    )
-  )
-    throw new Error('Invalid listen host');
-  const hostname = new URL('http://' + text + '/').hostname;
-  if (hostname !== text.toLowerCase()) throw new Error('Invalid listen host');
-  return hostname;
+  if (value === '127.0.0.1') return value;
+  if (value === '::1' || value === '[::1]') return '::1';
+  throw new Error('Web gateway listen host must be 127.0.0.1 or ::1');
+}
+
+export function normalizePublicOrigin(value: string): string {
+  if (!/^https:\/\/[^/?#\\\s\u0000-\u001f\u007f]+\/?$/i.test(value))
+    throw new Error('Public origin must be an HTTPS origin without a path');
+  const url = new URL(value);
+  if (url.username || url.password || value.includes('@')) throw new Error('Invalid public origin');
+  return url.origin;
 }
 
 export function gatewayAuthority(host: string, port: number): string {
@@ -62,8 +64,7 @@ export function gatewayAuthority(host: string, port: number): string {
 }
 
 export function gatewayUrl({ host, port }: Pick<GatewayState, 'host' | 'port'>): URL {
-  const address = host === '0.0.0.0' ? defaultGatewayHost : host === '::' ? '::1' : host;
-  return new URL('http://' + gatewayAuthority(address, port) + '/');
+  return new URL('http://' + gatewayAuthority(normalizeGatewayHost(host), port) + '/');
 }
 
 export async function readGatewayState(home: string): Promise<GatewayState | undefined> {
@@ -86,6 +87,12 @@ export async function readGatewayState(home: string): Promise<GatewayState | und
       typeof state.version === 'string' &&
       typeof state.startedAt === 'string' &&
       validToken(state.controlToken) &&
+      (state.publicOrigin === undefined ||
+        normalizePublicOrigin(state.publicOrigin) === state.publicOrigin) &&
+      (state.mode === undefined || state.mode === 'org') &&
+      (state.workspaceRoots === undefined ||
+        (Array.isArray(state.workspaceRoots) &&
+          state.workspaceRoots.every((root) => typeof root === 'string'))) &&
       state.logPath === paths.log
     )
       return state;
@@ -122,13 +129,11 @@ export async function clearGatewayState(home: string): Promise<void> {
   await Promise.all([removeFile(state), removeFile(state + '.tmp')]);
 }
 
-export async function publishGatewayState(home: string, value: GatewayState): Promise<void> {
-  const { state } = gatewayPaths(home);
-  const temporary = state + '.tmp';
-  const file = await open(temporary, 'wx', 0o600);
+export async function writePrivateFile(filename: string, value: string | Buffer): Promise<void> {
+  const file = await open(filename, 'wx', 0o600);
   try {
     if (process.platform === 'win32') {
-      // Windows ignores POSIX group and other bits. Apply an owner-only DACL before writing the token.
+      // Windows ignores POSIX group and other bits. Apply an owner-only DACL before writing secrets.
       const script = `
 $file = [IO.FileInfo]::new($env:SATURN_WEB_STATE_FILE)
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
@@ -138,14 +143,20 @@ foreach ($rule in @($acl.GetAccessRules($true,$true,[Security.Principal.Security
 $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($me,'FullControl','Allow'))
 $file.SetAccessControl($acl)`;
       await promisify(execFile)(windowsPowerShell(), pipeScriptArgs(script), {
-        env: { ...process.env, SATURN_WEB_STATE_FILE: temporary },
+        env: { ...process.env, SATURN_WEB_STATE_FILE: filename },
         windowsHide: true,
         timeout: 5000,
       });
     }
-    await file.writeFile(JSON.stringify(value) + '\n', 'utf8');
+    await file.writeFile(value);
   } finally {
     await file.close();
   }
+}
+
+export async function publishGatewayState(home: string, value: GatewayState): Promise<void> {
+  const { state } = gatewayPaths(home);
+  const temporary = state + '.tmp';
+  await writePrivateFile(temporary, JSON.stringify(value) + '\n');
   await rename(temporary, state);
 }

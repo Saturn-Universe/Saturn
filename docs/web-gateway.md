@@ -1,26 +1,44 @@
 # Saturn Web 网关
 
-`saturn web` 启动独立的后台网关并打印登录链接。重复执行会复用同一 `SATURN_HOME` 下的网关，并生成一条新的链接。链接 5 分钟内有效，只能使用一次。带 `--open` 时，CLI 会尝试用默认浏览器打开链接。
+## 启动
+
+`saturn web` 默认在 `127.0.0.1` 的空闲端口启动后台网关，打印有效期为 5 分钟的一次性登录链接。带 `--open` 时，CLI 会尝试用默认浏览器打开链接。首次启动目录是默认授权根目录。可重复指定 `--workspace DIR` 授权其他本地根目录。更改运行模式、监听地址、固定端口、公网来源或授权目录前，先运行 `saturn shutdown web`。
 
 ```sh
-saturn web --port 0
+saturn init --start-host
+saturn web --open
 saturn status
 saturn shutdown web
 ```
 
-默认监听 `127.0.0.1` 并分配空闲端口。已运行的网关接受省略的监听参数和 `--port 0`。若要更改监听地址或固定端口，先运行 `saturn shutdown web`。通过 `--host` 监听其他地址时仍使用明文 HTTP，请只在可信网络使用。登录后的浏览器会话可以调用本机 Host 命令，请勿共享登录链接。
+`saturn shutdown web` 关闭网关连接。Host 和已启动的 Run 会继续执行。`saturn shutdown` 只关闭当前工作区的 Host。网关连接已经运行的 Host。网关日志位于 `SATURN_HOME/logs/web-gateway.log`，达到 10 MiB 时轮转，保留一份 `.1`。
 
-`saturn status` 显示当前工作区 Host 和 Web 网关的状态。网关日志位于 `SATURN_HOME/logs/web-gateway.log`，达到 10 MiB 时轮转，保留一份 `.1`。正常关闭时删除 `web-gateway.json`，空的 `web-gateway.lock` 留在原处供后续进程安全加锁。如果网关异常退出，操作系统会释放锁，下一次启动会清理陈旧状态。
+## 组织模式
 
-`saturn shutdown web` 关闭网关连接。Host 和 Run 会继续执行。`saturn shutdown` 仍然只关闭当前工作区的 Host。网关按需连接已经运行的 Host。首次启动网关的工作区用于未指定 `workspaceRoot` 的请求。
+```sh
+saturn web org init --org Engineering --admin alice
+saturn web --org-mode --port 7440
+```
+
+初始化在当前 `SATURN_HOME` 下创建一个组织，并把当前工作区授权给首个管理员。CLI 只输出一次随机初始密码。请通过可信渠道交给管理员。用户首次登录必须改密。管理员可以在 WebUI 中创建、禁用成员、重置密码并分配工作区、Mode 和 Provider。组织只接收授权目录的精确路径。成员只能读取其本人创建的会话和 Run。更改密码、主动登出、禁用及重置密码会吊销此账号的全部 Web 会话并关闭在线连接。
+
+组织配置和双轨审计保存在 `web-org.sqlite`。管理入口只返回 Provider 元数据。凭据以 AES-256-GCM 加密，密钥保存在仅服务账号可读写的 `web-org.key`。备份时将两者作为一组，分别保护备份。启用成员自建 Provider 权限后，成员可以经 API 在获准的端点、模型和费率上使用自己的密钥。组织管理员负责配置可信 Provider；明文 HTTP 仅适用于本机回环 Provider。
+
+组织任务沿用 Host 的多 Mode 挂载和主 Agent，当前组织策略只允许工作区内的读取、目录浏览，禁用 Shell、外部工具和子任务委派。请使用专用服务账号并从可信目录配置 Host、Mode 和插件。网关授权不管理本机 CLI 或操作系统用户。
+
+日/月额度按 UTC 计算，费用按组织配置的模型价格和 Host 记录的 Token 计算。启动前预留 Token 和费用，单任务上限会换算为运行时 Token 上限。结束后按 Host 记录结算。实际账单可能因供应商的计费规则、缓存或用量估算而不同。网关在 IPC 中断且无法判断任务是否已受理时会保留该次预留，以免重复放行。组织 Provider 凭据只在执行挂载内缓存。Host 重启后，使用旧凭据快照的中断 Run 不保证自动恢复。
+
+## 公网代理
+
+网关只监听 `127.0.0.1` 或 `::1`。公网部署由前置反向代理使用 TLS 1.3 终止 HTTPS。固定使用 `--public-origin https://saturn.example.com`，代理保留客户端的公网 Host 和 WebSocket Origin，并转发 WebSocket Upgrade。请在代理层屏蔽 `/internal` 和 `/internal/` 下的所有路径。此配置会为会话 Cookie 启用 Secure。若使用本地模式的一次性链接，请关闭代理 URL 查询参数日志或遮蔽 `token`。登录限流使用网关看到的连接端地址，同一反向代理后的请求共用失败计数，建议在代理层加客户端限流。
 
 ## 浏览器协议
 
-浏览器打开 `/?token=…` 后，网关设置会话 Cookie 并跳转到 `/`。API 请求与 WebSocket 握手均须携带会话 Cookie 和与网关匹配的 `Origin`。浏览器从同源页面发起 JSON POST 或打开同源 WebSocket 时会自动带上所需信息。
+- `GET /api/auth/me` 返回运行模式和会话身份。本地模式兑换登录链接后跳转到工作区。组织模式使用 `POST /api/auth/login`、`POST /api/auth/change-password` 和 `POST /api/auth/logout`。
+- `POST /api/rpc` 接收 `workspaceRoot` 和 Host `command`。组织模式下，创建会话可指定外层 `modeRef`，执行 `run.submit` 时指定外层 `providerId`。RPC 沿用 Host 的成功和错误格式，组织权限拒绝会返回 HTTP 403，预算硬拦截返回 429。
+- `/api/org/` 仅在组织模式启用。操作及会话审计支持 `memberId`、`action`、`target`、`from`、`through`、`limit` 和 `before`。普通成员的审计身份由服务器固定为本人。
+- RPC 和所有认证及组织写请求都要求匹配的 `Origin` 和 `X-Saturn-CSRF: 1`。WebSocket 握手同样校验 Origin 和会话。
+- `GET /api/ws` 建立 WebSocket。发送 `{ "type":"subscribe", "subscriptionId":"run", "runId":"…", "after":"0" }` 订阅 Run。省略 `runId` 可以订阅授权工作区内的会话事件。更新以 `events` 批量返回。客户端可以用带同一 ID 的 `unsubscribe` 取消订阅，断线重连时可以从上一次游标恢复。
+- 内部引导、健康检查和关闭接口只接受直接回环控制请求，必须附带 `X-Saturn-Control-Token`。带浏览器 Origin 或代理转发头的请求会被拒绝。
 
-- `POST /api/rpc` 接收 JSON `{ "workspaceRoot": "/path/to/project", "command": { "type": "host.status" } }`。Host 结果沿用 `{ requestId, ok, result }` 或 `{ requestId, ok, error }` 格式。每次请求独立连接 IPC，Host 重启后下一次请求会使用新连接。
-- `GET /api/ws` 建立 WebSocket。发送 `{ "type": "subscribe", "subscriptionId": "local-run", "runId": "…", "after": "0" }` 订阅 Run。省略 `runId` 可订阅工作区各会话的已提交事件。两种请求都可带 `workspaceRoot`，`after` 是排除该位置的起始游标，缺省为 `"0"`。
-- 订阅成功时收到 `subscribed`。更新以 `{ "type": "events", "events": [...] }` 批量发送，每项带有 `subscriptionId` 和 `run.progress` 或 `workspace.events` 类型。Run 更新使用 Host 进度页，工作区更新使用按会话分页的 Host 导出记录。工作区更新在各会话内保持顺序。Host 短暂不可用时收到 `subscription.error`，订阅会自动从保留的游标继续读取。
-- 发送 `{ "type": "unsubscribe", "subscriptionId": "local-run" }` 停止订阅并收到 `unsubscribed`。网关关闭前会发送 `gateway.shutting_down`。
-
-网关优先托管 `apps/web/dist`。该目录不存在时，根路径显示一个用于检查 WebSocket 连接状态的占位页。
+网关优先托管 Web 构建产物。仅在缺少产物时显示连接检查页。
