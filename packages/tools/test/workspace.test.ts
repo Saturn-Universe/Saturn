@@ -634,13 +634,36 @@ describe('workspace tools', () => {
     const shell = byName.get('shell')!;
     await mkdir(path.join(root, 'sub'));
     await writeFile(path.join(root, 'sub', 'input.txt'), 'shell payload');
+    const traceTiming = process.platform === 'win32' && process.env.CI === 'true';
+    const measureStartup =
+      "[Console]::WriteLine('SATURN_PS_BEGIN:' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()); ";
+    const measureCmdlet =
+      "; [Console]::WriteLine('SATURN_PS_CMDLET_DONE:' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())";
     const command =
       process.platform === 'win32'
-        ? 'Get-Content input.txt | ForEach-Object { $_.ToUpperInvariant() }; exit 7'
+        ? (traceTiming ? measureStartup : '') +
+          'Get-Content input.txt | ForEach-Object { $_.ToUpperInvariant() }' +
+          (traceTiming ? measureCmdlet : '') +
+          '; exit 7'
         : "cat input.txt | tr '[:lower:]' '[:upper:]'; exit 7";
-    await expect(
-      runTool(shell, { command, cwd: 'sub', description: 'Transform text' }, root),
-    ).resolves.toMatchObject({
+    const started = Date.now();
+    const result = await runTool(shell, { command, cwd: 'sub', description: 'Transform text' }, root);
+    if (traceTiming) {
+      const { outcome } = result;
+      const output =
+        outcome.status === 'success'
+          ? outcome.content.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join('\n')
+          : ((outcome.data as { stdout?: string } | undefined)?.stdout ?? '');
+      const begin = output.match(/SATURN_PS_BEGIN:(\d+)/)?.[1];
+      const done = output.match(/SATURN_PS_CMDLET_DONE:(\d+)/)?.[1];
+      console.info('Windows PowerShell shell fixture timing', {
+        startupMs: begin ? Number(begin) - started : null,
+        builtInCmdletMs: begin && done ? Number(done) - Number(begin) : null,
+        totalMs: Date.now() - started,
+        outcome: outcome.status,
+      });
+    }
+    expect(result).toMatchObject({
       effect: 'applied',
       outcome: {
         status: 'success',

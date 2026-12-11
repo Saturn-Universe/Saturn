@@ -305,6 +305,12 @@ describe('host process environment', () => {
       const credential = 'SATURN_TEST_PROVIDER_API_KEY';
       vi.stubEnv(credential, 'fixture');
       const host = createHostExecutionBackend((workingDirectory) => workingDirectory);
+      // Use a direct local version query as a control for the shell path. No connection is made.
+      const nativeStart = Date.now();
+      const started = await manager.start({ program, args: ['-V'], cwd: root }, scope, 'ssh-managed');
+      const result = await poll(manager, started.processId, ({ status }) => status === 'exited');
+      const nativeMs = Date.now() - nativeStart;
+      const shellStart = Date.now();
       const shell = await host.runCommand({
         ...host.shellInvocation(
           `if (Test-Path Env:${credential}) { exit 77 }; & '${program.replaceAll("'", "''")}' -V`,
@@ -315,14 +321,22 @@ describe('host process environment', () => {
         output: new ProcessOutput(root, ['ssh-shell']),
         effect: 'none',
       });
+      if (process.env.CI === 'true') {
+        console.info('Windows local OpenSSH version probe', {
+          nativeMs,
+          nativeExitCode: result.exitCode,
+          nativeVersionSeen: result.stderr.includes('OpenSSH_for_Windows'),
+          shellMs: Date.now() - shellStart,
+          shellOutcome: shell.outcome.status,
+          shellError: shell.outcome.status === 'error' ? shell.outcome.error.code : null,
+          shellExitCode: (shell.outcome.data as { exitCode?: number } | undefined)?.exitCode,
+        });
+      }
       expect(shell.outcome).toMatchObject({
         status: 'success',
         data: { exitCode: 0 },
         content: [{ type: 'text', text: expect.stringContaining('OpenSSH_for_Windows') }],
       });
-
-      const started = await manager.start({ program, args: ['-V'], cwd: root }, scope, 'ssh-managed');
-      const result = await poll(manager, started.processId, ({ status }) => status === 'exited');
       expect(result).toMatchObject({ exitCode: 0, stderr: expect.stringContaining('OpenSSH_for_Windows') });
       const { env } = JSON.parse(await readFile(path.join(directory, `${started.processId}.json`), 'utf8'));
       expect(env).not.toHaveProperty(credential);
