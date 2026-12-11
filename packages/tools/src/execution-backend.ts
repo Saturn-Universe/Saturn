@@ -182,6 +182,18 @@ export function hostShellInvocation(command: string): {
   return { program: '/bin/sh', args: ['-c', command] };
 }
 
+function waitForChildEvent(child: ChildProcess, event: 'exit' | 'close', timeoutMs: number) {
+  return new Promise<void>((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      child.off(event, finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    child.once(event, finish);
+  });
+}
+
 export async function runBoundedHostProcess(
   program: string,
   args: readonly string[],
@@ -250,7 +262,10 @@ export async function runBoundedHostProcess(
         const terminationConfirmed = await terminateProcessTree(child.pid, program);
         if (!terminationConfirmed && child.exitCode === null && child.signalCode === null)
           child.kill('SIGKILL');
-        for (let i = 0; i < 30 && !closed; i++) await new Promise<void>((done) => setTimeout(done, 10));
+        // Windows can finish taskkill before the target exits and releases its working directory.
+        if (process.platform === 'win32' && launched && child.exitCode === null && child.signalCode === null)
+          await waitForChildEvent(child, 'exit', 3000);
+        if (!closed) await waitForChildEvent(child, 'close', 300);
         const confirmed = terminationConfirmed && (child.exitCode !== null || child.signalCode !== null);
         child.stdin?.destroy();
         child.stdout?.destroy();
