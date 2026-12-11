@@ -2452,6 +2452,10 @@ async function assembleRuntime(
         const { config } = await store.environmentReader.load(command.runId);
         return saturnModel.modelDisplay(config.model, config.responses.reasoning?.effort);
       }
+      case 'run.summary': {
+        const { runId, status } = await store.stateReader.run(command.runId);
+        return { runId, status } satisfies HostCommandResults['run.summary'];
+      }
       case 'run.query': {
         const details = await store.runDetails(command.runId);
         const result = {

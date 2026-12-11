@@ -17,6 +17,16 @@ import { hostStatusFixture } from '../test-fixtures/host-status.js';
 
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((ok, fail) => {
+    resolve = ok;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
 function makePresetStatuses() {
   return addPresets.map((preset) => ({
     preset,
@@ -35,7 +45,254 @@ function typeText(controller: ReturnType<typeof createProviderWizardSession>, te
   for (const ch of text) controller.handleKey(ch, { name: ch });
 }
 
+async function reachDiscovery(controller: ReturnType<typeof createProviderWizardSession>) {
+  await flush();
+  typeText(controller, 'openrouter');
+  controller.handleKey('\r', key('return'));
+  controller.handlePaste('sk-fixture-credential-keep-private');
+  controller.handleKey('\r', key('return'));
+}
+
+const fixtureModel = { id: 'test-model' };
+const fixtureDiscovery = {
+  protocol: 'openai-responses',
+  discovered: [fixtureModel],
+  candidates: [fixtureModel],
+} as const;
+
 describe('TUI provider wizard', () => {
+  it('closes on Escape during preset reads and aborts them', async () => {
+    const read = deferred<ReturnType<typeof makePresetStatuses>>();
+    const inspectPresets = vi.fn<NonNullable<ProviderWizardDeps['inspectPresets']>>(() => read.promise);
+    const onChange = vi.fn();
+    const onResolve = vi.fn();
+    const controller = createProviderWizardSession(
+      { workdir: process.cwd(), inspectPresets },
+      onChange,
+      onResolve,
+    );
+
+    controller.handleKey(undefined, key('escape'));
+    expect(onResolve).toHaveBeenCalledExactlyOnceWith({ saved: false });
+    expect(inspectPresets.mock.calls[0]?.[2]?.aborted).toBe(true);
+    read.resolve(makePresetStatuses());
+    await flush();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('closes on Escape during discovery and ignores a late result', async () => {
+    const probe = deferred<typeof fixtureDiscovery>();
+    const discoverModels = vi.fn<NonNullable<ProviderWizardDeps['discoverModels']>>(() => probe.promise);
+    const saveLogin = vi.fn();
+    const onChange = vi.fn();
+    const onResolve = vi.fn();
+    const controller = createProviderWizardSession(
+      { workdir: process.cwd(), inspectPresets: async () => makePresetStatuses(), discoverModels, saveLogin },
+      onChange,
+      onResolve,
+    );
+    await reachDiscovery(controller);
+    expect(controller.view().step).toBe('probing');
+    onChange.mockClear();
+
+    controller.handleKey(undefined, key('escape'));
+    expect(discoverModels.mock.calls[0]?.[0].signal?.aborted).toBe(true);
+    expect(onResolve).toHaveBeenCalledExactlyOnceWith({ saved: false });
+    expect(controller.view().apiKeyLength).toBe(0);
+    probe.resolve(fixtureDiscovery);
+    await flush();
+    expect(saveLogin).not.toHaveBeenCalled();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it.each(['success', 'failure'])(
+    'closes on Escape during a pending save and reports %s later',
+    async (outcome) => {
+      const save = deferred<void>();
+      const saveLogin = vi.fn(() => save.promise);
+      const onSavedReload = vi.fn().mockResolvedValue(undefined);
+      const onBackgroundResult = vi.fn();
+      const onChange = vi.fn();
+      const onResolve = vi.fn();
+      const controller = createProviderWizardSession(
+        {
+          workdir: process.cwd(),
+          inspectPresets: async () => makePresetStatuses(),
+          discoverModels: async () => fixtureDiscovery,
+          saveLogin,
+          onSavedReload,
+          onBackgroundResult,
+        },
+        onChange,
+        onResolve,
+      );
+      await reachDiscovery(controller);
+      await flush();
+      controller.handleKey('\r', key('return'));
+      expect(controller.view().step).toBe('saving');
+      expect(saveLogin).toHaveBeenCalledOnce();
+      onChange.mockClear();
+
+      controller.handleKey(undefined, key('escape'));
+      expect(onResolve).toHaveBeenCalledExactlyOnceWith({ saved: false, pending: true });
+      expect(controller.view().apiKeyLength).toBe(0);
+      expect(onBackgroundResult).not.toHaveBeenCalled();
+      expect(onSavedReload).not.toHaveBeenCalled();
+
+      if (outcome === 'failure') {
+        save.reject(new Error('write denied'));
+        await flush();
+        expect(onBackgroundResult).toHaveBeenCalledExactlyOnceWith({
+          saved: false,
+          saveError: 'write denied',
+        });
+        expect(onSavedReload).not.toHaveBeenCalled();
+      } else {
+        save.resolve();
+        await flush();
+        expect(onSavedReload).toHaveBeenCalledExactlyOnceWith({
+          provider: 'openrouter',
+          defaultModel: fixtureModel.id,
+          defaultProfile: `openrouter/${fixtureModel.id}`,
+        });
+        expect(onBackgroundResult).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ saved: true, reloadState: 'active' }),
+        );
+      }
+      expect(onResolve).toHaveBeenCalledOnce();
+      expect(onChange).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['success', 'failure'])(
+    'closes on Escape during a pending reload and reports %s later',
+    async (outcome) => {
+      const reload = deferred<void>();
+      const onSavedReload = vi.fn(() => reload.promise);
+      const onBackgroundResult = vi.fn();
+      const onChange = vi.fn();
+      const onResolve = vi.fn();
+      const controller = createProviderWizardSession(
+        {
+          workdir: process.cwd(),
+          inspectPresets: async () => makePresetStatuses(),
+          discoverModels: async () => fixtureDiscovery,
+          saveLogin: vi.fn().mockResolvedValue(undefined),
+          onSavedReload,
+          onBackgroundResult,
+        },
+        onChange,
+        onResolve,
+      );
+      await reachDiscovery(controller);
+      await flush();
+      controller.handleKey('\r', key('return'));
+      await flush();
+      expect(controller.view().savedSummary?.reloadState).toBe('reloading');
+      onChange.mockClear();
+
+      controller.handleKey(undefined, key('escape'));
+      expect(onResolve).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ saved: true, pending: true }),
+      );
+      expect(onBackgroundResult).not.toHaveBeenCalled();
+
+      if (outcome === 'failure') reload.reject(new Error('host unavailable'));
+      else reload.resolve();
+      await flush();
+      expect(onBackgroundResult).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          saved: true,
+          reloadState: outcome === 'success' ? 'active' : 'failed',
+        }),
+      );
+      expect(onResolve).toHaveBeenCalledOnce();
+      expect(onChange).not.toHaveBeenCalled();
+    },
+  );
+
+  it('drops optional metadata reads on Escape and still saves the accepted model', async () => {
+    const enrichModels = vi.fn<NonNullable<ProviderWizardDeps['enrichModels']>>(
+      (_url, _models, _fetch, signal) =>
+        new Promise((_, reject) =>
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true }),
+        ),
+    );
+    const saveLogin = vi.fn().mockResolvedValue(undefined);
+    const onResolve = vi.fn();
+    const onBackgroundResult = vi.fn();
+    const controller = createProviderWizardSession(
+      {
+        workdir: process.cwd(),
+        inspectPresets: async () => makePresetStatuses(),
+        discoverModels: async () => ({ protocol: 'openai-chat', discovered: [], candidates: [] }),
+        enrichModels,
+        saveLogin,
+        onBackgroundResult,
+      },
+      () => {},
+      onResolve,
+    );
+    await reachDiscovery(controller);
+    await flush();
+    controller.handleKey(undefined, key('down'));
+    controller.handleKey('\r', key('return'));
+    controller.handlePaste(fixtureModel.id);
+    controller.handleKey('\r', key('return'));
+    expect(enrichModels).toHaveBeenCalledOnce();
+    expect(saveLogin).not.toHaveBeenCalled();
+
+    controller.handleKey(undefined, key('escape'));
+    expect(onResolve).toHaveBeenCalledExactlyOnceWith({ saved: false, pending: true });
+    expect(enrichModels.mock.calls[0]?.[3]?.aborted).toBe(true);
+    await flush();
+    expect(saveLogin).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ models: [fixtureModel.id], defaultModel: fixtureModel.id }),
+      expect.any(Object),
+      process.cwd(),
+    );
+    expect(onBackgroundResult).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ saved: true }));
+  });
+
+  it('aborts a connection test on Escape and keeps the saved result', async () => {
+    const test = deferred<void>();
+    const runModelTest = vi.fn<NonNullable<ProviderWizardDeps['runModelTest']>>(() => test.promise);
+    const onResolve = vi.fn();
+    const onChange = vi.fn();
+    const controller = createProviderWizardSession(
+      {
+        workdir: process.cwd(),
+        inspectPresets: async () => makePresetStatuses(),
+        discoverModels: async () => fixtureDiscovery,
+        saveLogin: vi.fn().mockResolvedValue(undefined),
+        resolveEndpoint: async () => ({
+          baseUrl: 'https://openrouter.ai/api/v1',
+          key: 'sk-fixture-credential-keep-private',
+          model: fixtureModel.id,
+          protocol: 'openai-responses',
+        }),
+        runModelTest,
+      },
+      onChange,
+      onResolve,
+    );
+    await reachDiscovery(controller);
+    await flush();
+    controller.handleKey('\r', key('return'));
+    await flush();
+    controller.handleKey(undefined, key('left'));
+    controller.handleKey('\r', key('return'));
+    await flush();
+    onChange.mockClear();
+
+    controller.handleKey(undefined, key('escape'));
+    expect(runModelTest.mock.calls[0]?.[4]?.aborted).toBe(true);
+    expect(onResolve).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ saved: true }));
+    test.resolve();
+    await flush();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it('offers an explicit blank-key skip for a custom loopback endpoint', async () => {
     const model = { id: 'llama3' };
     const discoverModels = vi
@@ -252,6 +509,7 @@ describe('TUI provider wizard', () => {
       secret,
       'anthropic/claude-sonnet-4',
       'openai-responses',
+      expect.any(AbortSignal),
     );
     const doneView = stripAnsi(renderProviderWizardOverlay(controller.view(), 80, 20, 0, painter).join('\n'));
     expect(doneView).toContain('模型连接测试通过 · 420ms');

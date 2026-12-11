@@ -6,7 +6,6 @@ import type {
   PermissionMode,
   RunProgressLiveAgent,
   RunProgressPage,
-  SessionListItem,
   TodoItem,
   TodoStatus,
 } from '@saturn-universe/protocol';
@@ -26,6 +25,7 @@ import {
 import type { ChoicePrompt, PaletteState, SlashCommandContext, SlashCommandHint } from './composer.js';
 import {
   createTerminalPainter,
+  displayGraphemes,
   linkifyTerminalUrls,
   padEndDisplay,
   segmentGraphemes,
@@ -49,11 +49,12 @@ import {
   MORE_RESUME_SESSIONS,
   SLASH_COMMAND_HINTS,
 } from './slash-commands.js';
-import type { ResumeSessionPage } from './slash-commands.js';
+import type { LoadResumeSessions, ResumeSessionSelection } from './slash-commands.js';
 import { pausePrompt } from './reconcile-command.js';
 import { createTerminalInput } from './terminal-input.js';
 import { decodeKeySequence } from './terminal-keys.js';
-import { renderMarkdown } from './markdown.js';
+import { parseMarkdown, renderParsedMarkdown } from './markdown.js';
+import type { MarkdownRowPosition } from './markdown.js';
 import { formatDuration, spinnerFrameMs } from './duration.js';
 import { copySelection, selectRows } from './terminal-selection.js';
 import type { SelectionRow } from './terminal-selection.js';
@@ -281,13 +282,9 @@ export interface OrbitalViewModel extends SlashCommandContext {
   readonly color?: boolean | undefined;
 }
 
-export type ResumeSessionChoice = Pick<
-  SessionListItem,
-  'id' | 'title' | 'status' | 'updatedAt' | 'modeRef' | 'firstUserMessage' | 'runCount' | 'latestRunStatus'
->;
-
 interface ChoicePicker extends ChoicePrompt {
   readonly selectedIndex: number;
+  readonly loading?: true;
 }
 
 interface SideQuestion {
@@ -334,6 +331,10 @@ export interface OrbitalFrame {
 interface FeedAnchor {
   readonly entry: number;
   readonly line: number;
+  readonly part?: number | undefined;
+  readonly logicalLine?: number | undefined;
+  readonly offset?: number | undefined;
+  readonly tableCell?: number | undefined;
 }
 
 export type OrbitalTelemetryPatch = Omit<
@@ -364,7 +365,7 @@ export interface OrbitalTimeline {
 
 export interface OrbitalTui extends OrbitalTimeline {
   enter(): void;
-  leave(): void;
+  leave(): void | Promise<void>;
   appendEntry(kind: OrbitalEntryKind, text: string): void;
   selectTimeline(key: string): void;
   timelineFor(key: string): OrbitalTimeline;
@@ -381,11 +382,9 @@ export interface OrbitalTui extends OrbitalTimeline {
   promptChoice(prompt: ChoicePrompt): Promise<string | null>;
   promptSecret(label: string): Promise<string | null>;
   openProviderWizard(deps: ProviderWizardDeps): Promise<ProviderWizardResult>;
-  promptResumeSession?(
-    items: readonly ResumeSessionChoice[],
-    page?: ResumeSessionPage,
-  ): Promise<string | null>;
+  promptResumeSession?(load: LoadResumeSessions): Promise<ResumeSessionSelection>;
   onDetach(fn: () => void): void;
+  onExit(fn: () => void): void;
   onInterrupt?(fn: () => void): void;
   onImmediateSubmission(fn: (value: string) => boolean | void): void;
   onSteer(fn: (text: string) => Promise<boolean>): void;
@@ -401,6 +400,7 @@ const SPINNER_FRAMES = ['◐', '◓', '◑', '◒'] as const;
 const THINKING_SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
 const welcomeFrameMs = 250;
 const welcomeFrameCount = 8;
+const mouseHandoffMs = 25;
 
 function fitCell(text: string, width: number): string {
   const used = stringDisplayWidth(text);
@@ -1110,7 +1110,8 @@ function renderChoiceOverlay(picker: ChoicePicker, leftWidth: number, p: Painter
   const { options, selectedIndex, subtitle, details, title } = picker;
   const rows = [choiceHeader(`─ ${terminalText(title)} `, boxWidth, selectedIndex, options.length, p)];
   const row = (text: string) => `${p.cyan('│')} ${fitCell(text, innerWidth)} ${p.cyan('│')}`;
-  if (subtitle && maxRows >= 4) rows.push(row(p.dim(terminalText(subtitle))));
+  if (picker.loading && maxRows >= 3) rows.push(row(p.dim('正在加载…')));
+  else if (subtitle && maxRows >= 4) rows.push(row(p.dim(terminalText(subtitle))));
   const detailBudget = Math.max(0, maxRows - rows.length - 1 - options.length);
   if (details && detailBudget && innerWidth > 0) {
     const detailLines = details.flatMap((text) => wrapTextByWidth(terminalText(text), innerWidth));
@@ -1233,16 +1234,15 @@ function renderApprovalOverlay(
   return rows;
 }
 
-const markdownLayouts = new WeakMap<
-  OrbitalEntry,
-  {
-    width: number;
-    colored: boolean;
-    namespace?: string | undefined;
-    lines: string[];
-    soft: ReadonlySet<number>;
+const parsedMarkdown = new WeakMap<OrbitalEntry, ReturnType<typeof parseMarkdown>>();
+function parseEntryMarkdown(entry: OrbitalEntry, text: string) {
+  let parsed = parsedMarkdown.get(entry);
+  if (!parsed) {
+    parsed = parseMarkdown(text);
+    parsedMarkdown.set(entry, parsed);
   }
->();
+  return parsed;
+}
 const entryLinkIds = new WeakMap<OrbitalEntry, string>();
 let nextEntryLinkId = 0;
 
@@ -1396,6 +1396,7 @@ function formatEntryLines(
   showDetails = false,
   spinnerFrame = 0,
   namespace?: string,
+  positions?: MarkdownRowPosition[],
 ): string[] {
   if (entry.kind === 'thinking') {
     const layout = thinkingLayout(entry, Math.max(4, leftWidth - 2), showDetails);
@@ -1424,20 +1425,19 @@ function formatEntryLines(
       return out;
     }
     case 'assistant': {
-      const cached = markdownLayouts.get(entry);
-      if (cached?.width === leftWidth && cached.colored === p.colored && cached.namespace === namespace) {
-        for (const index of cached.soft) soft.add(index);
-        return cached.lines;
-      }
       const markdownWraps = new Set<number>();
       const lines = [
         p.green('◎ Saturn'),
-        ...renderMarkdown(plain, Math.max(4, leftWidth - 2), p.colored, markdownWraps, namespace).map(
-          (line) => `  ${line}`,
-        ),
+        ...renderParsedMarkdown(
+          parseEntryMarkdown(entry, plain),
+          Math.max(4, leftWidth - 2),
+          p.colored,
+          markdownWraps,
+          namespace,
+          positions,
+        ).map((line) => `  ${line}`),
       ];
       for (const index of markdownWraps) soft.add(index + 1);
-      markdownLayouts.set(entry, { width: leftWidth, colored: p.colored, namespace, lines, soft });
       return lines;
     }
     case 'planner': {
@@ -1454,11 +1454,6 @@ function formatEntryLines(
       return out;
     }
     case 'team': {
-      const cached = markdownLayouts.get(entry);
-      if (cached?.width === leftWidth && cached.colored === p.colored && cached.namespace === namespace) {
-        for (const index of cached.soft) soft.add(index);
-        return cached.lines;
-      }
       let header = entry.header ? terminalText(entry.header) : undefined;
       let body = plain;
       if (!header) {
@@ -1479,13 +1474,17 @@ function formatEntryLines(
       const markdownWraps = new Set<number>();
       const heading = header ? p.cyan(`◎ Team · ${header}`) : p.cyan('◎ Team');
       const renderedBody = body.trim()
-        ? renderMarkdown(body, Math.max(4, leftWidth - 2), p.colored, markdownWraps, namespace).map(
-            (line) => `  ${line}`,
-          )
+        ? renderParsedMarkdown(
+            parseEntryMarkdown(entry, body),
+            Math.max(4, leftWidth - 2),
+            p.colored,
+            markdownWraps,
+            namespace,
+            positions,
+          ).map((line) => `  ${line}`)
         : [];
       const lines = [heading, ...renderedBody];
       for (const index of markdownWraps) soft.add(index + 1);
-      markdownLayouts.set(entry, { width: leftWidth, colored: p.colored, namespace, lines, soft });
       return lines;
     }
     case 'ledger':
@@ -1593,59 +1592,233 @@ function terminalText(text: string): string {
     .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
 }
 
+type FeedRow = FeedAnchor & {
+  readonly text: string;
+  readonly selection: SelectionRow;
+  readonly cells?: MarkdownRowPosition['cells'];
+  fitted?: string;
+};
+
+interface FeedBlock {
+  readonly entries: { entry: OrbitalEntry; index: number; part: number }[];
+  readonly separated: boolean;
+  animated: boolean;
+  generation: number;
+  frame: number;
+  rows?: FeedRow[] | undefined;
+}
+
+const wrappedFeedEntries = new WeakMap<
+  OrbitalEntry,
+  {
+    columns: number;
+    colored: boolean;
+    details: boolean;
+    hyperlinks: boolean;
+    frame: number;
+    lines: string[];
+    soft: ReadonlySet<number>;
+    positions?: MarkdownRowPosition[] | undefined;
+  }
+>();
+
+const feedBlockSize = 16;
+const feedReflowBudgetMs = 4;
+
 class FeedLayout {
-  readonly lines: (FeedAnchor & { text: string; fitted?: string })[] = [];
-  readonly selection: SelectionRow[] = [];
+  readonly blocks: FeedBlock[] = [];
   dirtyFrom = 0;
-  firstAnimated = Infinity;
-  frame = -1;
-  width = 0;
-  colored = false;
-  hyperlinks = false;
-  details = false;
+  private frame = 0;
+  private width = 0;
+  private painter = createTerminalPainter(false);
+  private hyperlinks = false;
+  private details = false;
+  private generation = 0;
+  private nextBlock = 0;
+  private reflowChanged = false;
+  private pending?: ReturnType<typeof setImmediate> | undefined;
+
+  constructor(private readonly requestRender?: () => void) {}
 
   invalidate(index: number) {
     this.dirtyFrom = Math.min(this.dirtyFrom, index);
+    this.cancelReflow();
+  }
+
+  cancelReflow() {
+    if (this.pending) clearImmediate(this.pending);
+    this.pending = undefined;
+  }
+
+  update(model: OrbitalViewModel, width: number, painter: Painter) {
+    if (this.details !== Boolean(model.showDetails)) this.invalidate(0);
+    if (
+      this.width !== width ||
+      this.painter.colored !== painter.colored ||
+      this.hyperlinks !== Boolean(model.hyperlinks) ||
+      this.details !== Boolean(model.showDetails)
+    ) {
+      this.cancelReflow();
+      this.generation++;
+      this.nextBlock = 0;
+      this.reflowChanged = false;
+    }
+    this.width = width;
+    this.painter = painter;
+    this.hyperlinks = Boolean(model.hyperlinks);
+    this.details = Boolean(model.showDetails);
+    this.frame = Math.max(0, Math.floor(model.spinnerFrame ?? 0));
+    if (Number.isFinite(this.dirtyFrom)) updateFeedEntries(model, this);
+    if (!this.requestRender) for (const block of this.blocks) this.ensure(block);
+  }
+
+  truncate(index: number) {
+    let block = this.blocks.length;
+    while (block > 0 && this.blocks[block - 1]!.entries.at(-1)!.index >= index) block--;
+    if (block < this.blocks.length) index = this.blocks[block]!.entries[0]!.index;
+    this.blocks.length = block;
+    this.nextBlock = Math.min(this.nextBlock, block);
+    return index;
+  }
+
+  append(entry: OrbitalEntry, index: number) {
+    let block = this.blocks.at(-1);
+    const previous = block?.entries.at(-1);
+    if (!block || (previous?.index !== index && block.entries.length >= feedBlockSize)) {
+      block = {
+        entries: [],
+        separated: Boolean(previous),
+        generation: -1,
+        frame: -1,
+        animated: false,
+      };
+      this.blocks.push(block);
+    }
+    block.entries.push({ entry, index, part: previous?.index === index ? previous.part + 1 : 0 });
+    block.animated ||= entry.kind === 'thinking' && Boolean(entry.streaming);
+    block.generation = -1;
+    this.nextBlock = Math.min(this.nextBlock, this.blocks.length - 1);
+  }
+
+  ensure(block: FeedBlock) {
+    if (block.generation === this.generation && (!block.animated || block.frame === this.frame))
+      return block.rows!;
+    const rows: FeedRow[] = [];
+    const columns = this.width;
+    for (const { entry, index, part } of block.entries) {
+      if (block.separated || rows.length)
+        rows.push({
+          entry: index,
+          part,
+          line: -1,
+          text: '',
+          selection: { text: '', indent: 0, soft: false, columns },
+        });
+      const { lines, soft, positions } = this.formatEntry(entry);
+      let logicalLine = -1;
+      let offset = 0;
+      for (const [line, text] of lines.entries()) {
+        const isContinuation = soft.has(line);
+        if (!isContinuation) {
+          logicalLine++;
+          offset = 0;
+        }
+        const indent =
+          entry.kind === 'user' ||
+          ((entry.kind === 'assistant' || entry.kind === 'team' || entry.kind === 'thinking') && line > 0)
+            ? 2
+            : 0;
+        const plain = stripAnsi(text).slice(indent);
+        const position = positions?.[line - 1];
+        rows.push({
+          entry: index,
+          part,
+          line,
+          logicalLine: position ? position.line + 1 : logicalLine,
+          offset: position?.offset ?? offset,
+          ...(position?.cells ? { cells: position.cells } : {}),
+          text,
+          selection: { text: plain, indent, soft: isContinuation, columns },
+        });
+        offset += plain.length;
+      }
+    }
+    block.rows = rows;
+    block.generation = this.generation;
+    block.frame = this.frame;
+    return rows;
+  }
+
+  private formatEntry(entry: OrbitalEntry) {
+    const frame = entry.kind === 'thinking' && entry.streaming ? this.frame : 0;
+    const { width: columns, painter, details, hyperlinks } = this;
+    const cached = wrappedFeedEntries.get(entry);
+    if (
+      cached?.columns === columns &&
+      cached.colored === painter.colored &&
+      cached.details === details &&
+      cached.hyperlinks === hyperlinks &&
+      cached.frame === frame
+    )
+      return cached;
+    const soft = new Set<number>();
+    const positions =
+      entry.kind === 'assistant' || entry.kind === 'team' ? ([] as MarkdownRowPosition[]) : undefined;
+    const lines = formatEntryLines(
+      entry,
+      columns,
+      painter,
+      soft,
+      details,
+      frame,
+      hyperlinks ? entryLinkId(entry) : undefined,
+      positions,
+    );
+    const formatted = {
+      columns,
+      colored: painter.colored,
+      details,
+      hyperlinks,
+      frame,
+      lines,
+      soft,
+      positions,
+    };
+    wrappedFeedEntries.set(entry, formatted);
+    return formatted;
+  }
+
+  reflow() {
+    const requestRender = this.requestRender;
+    if (!requestRender || this.pending || this.nextBlock >= this.blocks.length) return;
+    this.pending = setImmediate(() => {
+      this.pending = undefined;
+      if (Number.isFinite(this.dirtyFrom)) return;
+      const until = performance.now() + feedReflowBudgetMs;
+      do {
+        const block = this.blocks[this.nextBlock++]!;
+        const oldCount = block.rows?.length ?? block.entries.length * 2;
+        const newCount = this.ensure(block).length;
+        this.reflowChanged ||= newCount !== oldCount;
+      } while (this.nextBlock < this.blocks.length && performance.now() < until);
+      if (this.nextBlock < this.blocks.length) this.reflow();
+      else if (this.reflowChanged) {
+        this.reflowChanged = false;
+        requestRender();
+      }
+    });
   }
 }
 
-function renderFeedPane(
-  model: OrbitalViewModel,
-  leftWidth: number,
-  height: number,
-  p: Painter,
-  layout: FeedLayout,
-  anchor?: FeedAnchor,
-) {
-  const feedLines = layout.lines;
-  const frame = Math.max(0, Math.floor(model.spinnerFrame ?? 0));
-  if (
-    layout.width !== leftWidth ||
-    layout.colored !== p.colored ||
-    layout.hyperlinks !== Boolean(model.hyperlinks) ||
-    layout.details !== !!model.showDetails
-  ) {
-    layout.invalidate(0);
-    layout.width = leftWidth;
-    layout.colored = p.colored;
-    layout.hyperlinks = Boolean(model.hyperlinks);
-    layout.details = !!model.showDetails;
+function updateFeedEntries(model: OrbitalViewModel, layout: FeedLayout) {
+  let start = Math.min(layout.dirtyFrom, model.entries.length);
+  // A tail edit can change the preceding collapsed activity group, even across invisible entries.
+  while (start > 0 && !model.showDetails) {
+    const previous = model.entries[start - 1]!;
+    if (!previous.activity && previous.text) break;
+    start--;
   }
-  if (layout.frame !== frame) layout.invalidate(layout.firstAnimated);
-  layout.frame = frame;
-  let start = layout.dirtyFrom;
-  if (Number.isFinite(start)) {
-    start = Math.min(start, model.entries.length);
-    // A tail edit can change the preceding collapsed activity group, even across invisible entries.
-    while (start > 0 && !model.showDetails) {
-      const previous = model.entries[start - 1]!;
-      if (!previous.activity && previous.text) break;
-      start--;
-    }
-    while (feedLines.length && feedLines.at(-1)!.entry >= start) feedLines.pop();
-    layout.selection.length = feedLines.length;
-    if (layout.firstAnimated >= start) layout.firstAnimated = Infinity;
-  }
+  start = layout.truncate(start);
   const counts = new Map<ToolActivity, number>();
   const readFiles = new Set<string>();
   const modifiedFiles = new Set<string>();
@@ -1657,34 +1830,7 @@ function renderFeedPane(
   const teamReporters: string[] = [];
   let activityStart = 0;
   let hasActivity = false;
-  function append(entry: OrbitalEntry, index: number) {
-    if (feedLines.length) {
-      feedLines.push({ entry: index, line: -1, text: '' });
-      layout.selection.push({ text: '', indent: 0, soft: false, columns: leftWidth });
-    }
-    if (entry.kind === 'thinking' && entry.streaming)
-      layout.firstAnimated = Math.min(layout.firstAnimated, index);
-    const soft = new Set<number>();
-    for (const [line, text] of formatEntryLines(
-      entry,
-      leftWidth,
-      p,
-      soft,
-      model.showDetails,
-      frame,
-      model.hyperlinks ? entryLinkId(entry) : undefined,
-    ).entries()) {
-      const indent =
-        entry.kind === 'user' || (['assistant', 'team', 'thinking'].includes(entry.kind) && line > 0) ? 2 : 0;
-      feedLines.push({ entry: index, line, text });
-      layout.selection.push({
-        text: stripAnsi(text).slice(indent),
-        indent,
-        soft: soft.has(line),
-        columns: leftWidth,
-      });
-    }
-  }
+  const append = (entry: OrbitalEntry, index: number) => layout.append(entry, index);
   function flushActivities() {
     if (!hasActivity) return;
     const listCount = counts.get('list_dir') ?? 0;
@@ -1861,18 +2007,224 @@ function renderFeedPane(
   }
   flushActivities();
   layout.dirtyFrom = Infinity;
+}
 
-  const maxScroll = Math.max(0, feedLines.length - height);
-  const anchorIndex = anchor
-    ? feedLines.findIndex(
-        (line) => line.entry > anchor.entry || (line.entry === anchor.entry && line.line >= anchor.line),
-      )
-    : -1;
-  const offset = anchorIndex >= 0 ? maxScroll - anchorIndex : model.scrollOffset;
-  const clampedScroll = Math.max(0, Math.min(offset, maxScroll));
-  const endIndex = feedLines.length - clampedScroll;
-  const startIndex = Math.max(0, endIndex - height);
-  const visible = feedLines.slice(startIndex, endIndex);
+class FeedRows {
+  private readonly blocks: { rows: FeedRow[] | undefined; end: number }[] = [];
+  readonly length: number;
+
+  constructor(blocks: readonly FeedBlock[]) {
+    let end = 0;
+    for (const { rows, entries } of blocks) {
+      // Stale rows provide a scroll estimate until that block is reflowed. They never enter the viewport.
+      end += rows?.length ?? entries.length * 2;
+      this.blocks.push({ rows, end });
+    }
+    this.length = end;
+  }
+
+  start(block: number) {
+    return this.blocks[block - 1]?.end ?? 0;
+  }
+
+  locate(index: number) {
+    let left = 0;
+    let right = this.blocks.length;
+    while (left < right) {
+      const middle = (left + right) >>> 1;
+      if (this.blocks[middle]!.end > index) right = middle;
+      else left = middle + 1;
+    }
+    return { block: left, index: index - this.start(left) };
+  }
+
+  at(index: number) {
+    if (index < 0 || index >= this.length) return undefined;
+    const location = this.locate(index);
+    return this.blocks[location.block]?.rows?.[location.index];
+  }
+
+  blockRows(block: number) {
+    return this.blocks[block]?.rows;
+  }
+
+  selection(
+    start: number,
+    end: number,
+    columns: number,
+    badgeRow = -1,
+    badgeColumns = 0,
+    completeBlock?: (block: number) => readonly FeedRow[],
+  ) {
+    const rows: SelectionRow[] = [];
+    if (start >= end) return rows;
+    const location = this.locate(start);
+    for (let block = location.block; block < this.blocks.length && start < end; block++) {
+      const current = this.blocks[block]!;
+      const blockStart = this.start(block);
+      // Selection endpoints are always laid out. An explicit copy can span unseen blocks in between.
+      if (!current.rows && completeBlock && blockStart === start && current.end <= end) {
+        for (const row of completeBlock(block)) rows.push(row.selection);
+        start = current.end;
+        continue;
+      }
+      for (; start < end && start < current.end; start++) {
+        const row = current.rows?.[start - blockStart]?.selection ?? {
+          text: '',
+          indent: 0,
+          soft: false,
+          columns,
+        };
+        rows.push(start === badgeRow ? { ...row, columns: badgeColumns } : row);
+      }
+    }
+    return rows;
+  }
+}
+
+function feedBlockAt(blocks: readonly FeedBlock[], entry: number) {
+  let left = 0;
+  let right = blocks.length;
+  while (left < right) {
+    const middle = (left + right) >>> 1;
+    if (blocks[middle]!.entries.at(-1)!.index >= entry) right = middle;
+    else left = middle + 1;
+  }
+  return left;
+}
+
+function feedRowAt(rows: readonly FeedRow[], anchor: FeedAnchor) {
+  let found = -1;
+  for (const [index, row] of rows.entries()) {
+    if (row.entry < anchor.entry || (row.entry === anchor.entry && (row.part ?? 0) < (anchor.part ?? 0)))
+      continue;
+    if (row.entry > anchor.entry || (row.part ?? 0) > (anchor.part ?? 0)) return found < 0 ? index : found;
+    if (anchor.logicalLine === undefined || row.logicalLine === undefined) {
+      if (row.line >= anchor.line) return index;
+    } else if (row.logicalLine === anchor.logicalLine) {
+      const target = anchor.offset ?? 0;
+      if (anchor.tableCell !== undefined) {
+        const cell = row.cells?.find(({ cell }) => cell === anchor.tableCell);
+        if (cell && cell.offset <= target && target < cell.offset + cell.end - cell.start) return index;
+        if (found < 0 || (cell && cell.offset <= target)) found = index;
+      } else {
+        if ((row.offset ?? 0) > target) return found < 0 ? index : found;
+        found = index;
+      }
+    } else if (row.logicalLine > anchor.logicalLine) return found < 0 ? index : found;
+  }
+  return found < 0 ? Math.max(0, rows.length - 1) : found;
+}
+
+function feedAnchor(row: FeedRow): FeedAnchor {
+  const { entry, line, part, logicalLine, offset } = row;
+  const cell = row.cells?.[0];
+  return cell
+    ? { entry, line, part, logicalLine, offset: cell.offset, tableCell: cell.cell }
+    : { entry, line, part, logicalLine, offset };
+}
+
+interface FeedSelectionPoint {
+  readonly anchor: FeedAnchor;
+  readonly cell: number;
+}
+
+function feedSelectionPoint(x: number, row: FeedRow): FeedSelectionPoint {
+  const anchor = feedAnchor(row);
+  let column = row.selection.indent + 1;
+  if (x < column || !row.selection.text) return { anchor, cell: x - column };
+  let last = 0;
+  let lastColumn = column;
+  for (const { index, width } of displayGraphemes(row.selection.text)) {
+    last = index;
+    lastColumn = column;
+    if (x < column + width) break;
+    column += width;
+  }
+  const cell = row.cells?.find(({ start, end }) => start <= last && last < end);
+  const offset = cell ? cell.offset + last - cell.start : (row.offset ?? 0) + last;
+  return { anchor: { ...anchor, offset, tableCell: cell?.cell }, cell: x - lastColumn };
+}
+
+function feedSelectionColumn(point: FeedSelectionPoint, row: FeedRow) {
+  const cell = row.cells?.find(({ cell }) => cell === point.anchor.tableCell);
+  const offset = (point.anchor.offset ?? 0) + (cell ? cell.start - cell.offset : -(row.offset ?? 0));
+  let column = row.selection.indent + 1;
+  if (offset > 0) {
+    for (const { index, width } of displayGraphemes(row.selection.text)) {
+      if (index >= offset) break;
+      column += width;
+    }
+  }
+  return Math.max(1, Math.min(row.selection.columns, column + point.cell));
+}
+
+function renderFeedPane(
+  model: OrbitalViewModel,
+  leftWidth: number,
+  height: number,
+  p: Painter,
+  layout: FeedLayout,
+  anchor?: FeedAnchor,
+  selectionPoints?: readonly FeedSelectionPoint[],
+) {
+  layout.update(model, leftWidth, p);
+  const { blocks } = layout;
+  const estimate = new FeedRows(blocks);
+  const estimatedStart = Math.max(0, estimate.length - height - model.scrollOffset);
+  let { block, index } = estimate.locate(estimatedStart);
+  const anchorBlock = anchor ? blocks[feedBlockAt(blocks, anchor.entry)] : undefined;
+  const visible: FeedRow[] = [];
+  let followTail = !anchorBlock && model.scrollOffset === 0;
+  let preserveAnchor = false;
+  if (height > 0 && blocks.length) {
+    if (anchor && anchorBlock) {
+      block = feedBlockAt(blocks, anchor.entry);
+      const rows = layout.ensure(anchorBlock);
+      index = feedRowAt(rows, anchor);
+      const row = rows[index];
+      preserveAnchor =
+        row !== undefined &&
+        row.entry === anchor.entry &&
+        row.part === anchor.part &&
+        row.logicalLine === anchor.logicalLine;
+    } else if (!followTail) {
+      block = Math.min(block, blocks.length - 1);
+      index = Math.min(index, Math.max(0, layout.ensure(blocks[block]!).length - 1));
+    }
+    if (!followTail) {
+      for (let i = block; i < blocks.length && visible.length < height; i++) {
+        const rows = layout.ensure(blocks[i]!);
+        const start = i === block ? index : 0;
+        visible.push(...rows.slice(start, start + height - visible.length));
+      }
+      followTail = visible.length < height;
+    }
+    if (followTail) {
+      visible.length = 0;
+      block = blocks.length - 1;
+      const fromBottom: FeedRow[][] = [];
+      let remaining = height;
+      for (; block >= 0; block--) {
+        const rows = layout.ensure(blocks[block]!);
+        index = Math.max(0, rows.length - remaining);
+        fromBottom.push(rows.slice(index));
+        remaining -= rows.length - index;
+        if (remaining <= 0 || block === 0) break;
+      }
+      for (const rows of fromBottom.reverse()) visible.push(...rows);
+    }
+    for (const point of selectionPoints ?? []) {
+      const selectedBlock = blocks[feedBlockAt(blocks, point.anchor.entry)];
+      if (selectedBlock) layout.ensure(selectedBlock);
+    }
+  }
+  const feedRows = new FeedRows(blocks);
+  const maxScroll = Math.max(0, feedRows.length - height);
+  const startIndex =
+    height === 0 ? Math.max(0, maxScroll - model.scrollOffset) : feedRows.start(block) + index;
+  const endIndex = startIndex + visible.length;
+  const clampedScroll = height === 0 ? maxScroll - startIndex : Math.max(0, feedRows.length - endIndex);
 
   const out: string[] = [];
   for (let i = 0; i < height; i++) {
@@ -1893,26 +2245,38 @@ function renderFeedPane(
     latestTarget = { row: row + 1, colStart: columns + 1, colEnd: leftWidth };
   }
   const first = visible[0];
-  const allSelectionRows = latestTarget ? layout.selection.slice() : layout.selection;
-  if (latestTarget && endIndex > 0) {
-    allSelectionRows[endIndex - 1] = {
-      ...allSelectionRows[endIndex - 1]!,
-      columns: latestTarget.colStart - 1,
-    };
-  }
+  const selectionRows = (start: number, end: number, forCopy = false) =>
+    feedRows.selection(
+      start,
+      end,
+      leftWidth,
+      latestTarget ? endIndex - 1 : -1,
+      (latestTarget?.colStart ?? 1) - 1,
+      forCopy ? (block) => layout.ensure(blocks[block]!) : undefined,
+    );
+  layout.reflow();
   return {
     lines: out,
     animated: visible.some(({ entry, line }) => {
       const item = model.entries[entry];
       return line === 0 && item?.kind === 'thinking' && item.streaming;
     }),
-    selectionRows: allSelectionRows.slice(startIndex, endIndex),
-    allSelectionRows,
+    selectionRows: selectionRows(startIndex, endIndex),
+    feedRows,
+    readSelectionRows: selectionRows,
+    resolvePoint(point: FeedSelectionPoint) {
+      const block = feedBlockAt(blocks, point.anchor.entry);
+      const rows = feedRows.blockRows(block);
+      if (!rows?.length) return undefined;
+      const index = feedRowAt(rows, point.anchor);
+      const row = rows[index]!;
+      return { absRow: feedRows.start(block) + index + 1, x: feedSelectionColumn(point, row) };
+    },
     feedStartIndex: startIndex,
     offset: clampedScroll,
     maxOffset: maxScroll,
     ...(latestTarget ? { latestTarget } : {}),
-    ...(first ? { anchor: { entry: first.entry, line: first.line } } : {}),
+    ...(first ? { anchor: !followTail && preserveAnchor ? anchor! : feedAnchor(first) } : {}),
   };
 }
 
@@ -2085,7 +2449,13 @@ export function renderOrbitalFrame(
   rows: number,
   anchor?: FeedAnchor,
 ): OrbitalFrame {
-  return renderFrame(model, cols, rows, new FeedLayout(), anchor);
+  const {
+    feedRows,
+    readSelectionRows,
+    resolveFeedPoint: _resolveFeedPoint,
+    ...frame
+  } = renderFrame(model, cols, rows, new FeedLayout(), anchor);
+  return { ...frame, allSelectionRows: readSelectionRows(0, feedRows.length) };
 }
 
 interface FrameAnimation {
@@ -2101,7 +2471,8 @@ function renderFrame(
   rows: number,
   feedLayout: FeedLayout,
   anchor?: FeedAnchor,
-): OrbitalFrame & { readonly animation: FrameAnimation } {
+  selectionPoints?: readonly FeedSelectionPoint[],
+) {
   const safeCols = Math.max(20, Math.floor(cols));
   const safeRows = Math.max(10, Math.floor(rows));
   const p = createTerminalPainter(terminalColorEnabled(model.color));
@@ -2154,7 +2525,7 @@ function renderFrame(
   const feedModel = model.operatorRequests?.length
     ? { ...model, entries: [...model.entries, ...model.operatorRequests] }
     : model;
-  const feed = renderFeedPane(feedModel, leftWidth, baseHeight, p, feedLayout, anchor);
+  const feed = renderFeedPane(feedModel, leftWidth, baseHeight, p, feedLayout, anchor, selectionPoints);
   const baseLeftRows = feedModel.entries.length
     ? feed.lines
     : renderLandingPane(model, leftWidth, baseHeight, p);
@@ -2203,7 +2574,9 @@ function renderFrame(
         }
       : {}),
     selectionRows: feed.selectionRows,
-    allSelectionRows: feed.allSelectionRows,
+    feedRows: feed.feedRows,
+    readSelectionRows: feed.readSelectionRows,
+    resolveFeedPoint: feed.resolvePoint,
     feedStartIndex: feed.feedStartIndex,
     ...(feed.latestTarget && !clippedOverlays.length ? { latestTarget: feed.latestTarget } : {}),
     composerRegion: {
@@ -2224,6 +2597,11 @@ function renderFrame(
       maxOffset: feed.maxOffset,
       ...(feed.anchor ? { anchor: feed.anchor } : {}),
     },
+  } satisfies Omit<OrbitalFrame, 'allSelectionRows'> & {
+    readonly animation: FrameAnimation;
+    readonly feedRows: FeedRows;
+    readonly readSelectionRows: typeof feed.readSelectionRows;
+    readonly resolveFeedPoint: typeof feed.resolvePoint;
   };
 }
 
@@ -2255,9 +2633,9 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   }
   let feed = timelineFeed('main');
   let welcome: { readonly feed: TimelineFeed; readonly startedAt: number } | undefined;
-  const feedLayout = new FeedLayout();
+  const feedLayout = new FeedLayout(queueRender);
   let viewport: OrbitalFrame['viewport'] | undefined;
-  let lastFrame: OrbitalFrame | undefined;
+  let lastFrame: ReturnType<typeof renderFrame> | undefined;
   let painted:
     | {
         readonly cols: number;
@@ -2267,10 +2645,11 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         readonly cursor: string;
       }
     | undefined;
-  type ActiveSelection = {
-    target: 'feed' | 'composer';
-    start: { x: number; absRow: number };
-    end: { x: number; absRow: number };
+  type ScreenSelectionPoint = { x: number; absRow: number };
+  type ActiveSelection = (
+    | { target: 'feed'; start: FeedSelectionPoint; end: FeedSelectionPoint; copiedText?: string }
+    | { target: 'composer'; start: ScreenSelectionPoint; end: ScreenSelectionPoint }
+  ) & {
     dragging: boolean;
     pointerX: number;
     pointerY: number;
@@ -2305,6 +2684,9 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   let entered = false;
   let left = false;
   let terminalRestored = false;
+  let mouseReporting = false;
+  let exitRequested = false;
+  let terminalHandoff: Promise<void> | undefined;
   let wasRaw = false;
   let restoreKeyboard = '';
   const terminalSignals: readonly NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
@@ -2313,9 +2695,11 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   let ctrlCTimer: ReturnType<typeof setTimeout> | undefined;
   let ctrlCArmed = false;
   let pendingRender: ReturnType<typeof setImmediate> | undefined;
+  let resizeComposer = false;
   let waitingForDrain = false;
   let renderAfterDrain = false;
   let detachHandler: (() => void) | undefined;
+  let exitHandler: (() => void) | undefined;
   let interruptHandler: (() => void) | undefined;
   let immediateHandler: ((value: string) => boolean | void) | undefined;
   let steerHandler: ((text: string) => Promise<boolean>) | undefined;
@@ -2331,6 +2715,14 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   let steeringQueuedPrompt = false;
   let approvalWaiter: ((value: 'y' | 'n' | 'd' | null) => void) | undefined;
   let choiceWaiter: ((id: string | null) => void) | undefined;
+  let resumePicker:
+    | {
+        readonly load: LoadResumeSessions;
+        readonly abort: AbortController;
+        readonly resolve: (result: ResumeSessionSelection) => void;
+        readonly reject: (error: unknown) => void;
+      }
+    | undefined;
 
   const isPaletteVisible = (): boolean => !paletteDismissed && isSlashDraft(buffer);
 
@@ -2391,12 +2783,17 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     }
     const cols = Math.max(20, stdout.columns ?? 100);
     const rows = Math.max(10, stdout.rows ?? 30);
+    if (resizeComposer) {
+      resizeComposer = false;
+      syncComposerScrollToCursor();
+    }
     const frame = renderFrame(
       buildViewModel(),
       cols,
       rows,
       feedLayout,
       feed.scrollOffset > 0 ? feed.scrollAnchor : undefined,
+      selection?.target === 'feed' ? [selection.start, selection.end] : undefined,
     );
     if (focusArea === 'sidebar') {
       const navigation = frame.sidebarNavigation;
@@ -2411,29 +2808,32 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       if (!feed.scrollOffset) feed.newFeedOutput = false;
     }
     const highlights: (string | undefined)[] = [];
-    if (
-      selection &&
-      !(selection.start.x === selection.end.x && selection.start.absRow === selection.end.absRow)
-    ) {
-      if (selection.target === 'feed' && frame.allSelectionRows.length > 0 && frame.viewport.rows > 0) {
-        const maxRow = frame.allSelectionRows.length;
-        const highlight = selectRows(
-          frame.allSelectionRows,
-          { x: selection.start.x, y: Math.max(1, Math.min(selection.start.absRow, maxRow)) },
-          { x: selection.end.x, y: Math.max(1, Math.min(selection.end.absRow, maxRow)) },
-        );
-        highlight.parts.forEach(({ from, to, text }, index) => {
-          const screenIdx = highlight.firstRow + index - frame.feedStartIndex;
-          if (screenIdx < 0 || screenIdx >= frame.viewport.rows || from < 0 || to <= from) return;
+    const points = selection && selectionEndpoints(selection, frame);
+    if (points) {
+      const [first, last] = points;
+      if (selection?.target === 'feed' && frame.selectionRows.length) {
+        const top = frame.feedStartIndex + 1;
+        const bottom = frame.feedStartIndex + frame.selectionRows.length;
+        const highlight =
+          first.absRow <= bottom && last.absRow >= top
+            ? selectRows(
+                frame.selectionRows,
+                { x: first.absRow < top ? 1 : first.x, y: Math.max(1, first.absRow - top + 1) },
+                { x: last.absRow > bottom ? Infinity : last.x, y: Math.min(bottom, last.absRow) - top + 1 },
+              )
+            : undefined;
+        highlight?.parts.forEach(({ from, to, text }, index) => {
+          const screenIdx = highlight.firstRow + index;
+          if (from < 0 || to <= from) return;
           highlights[screenIdx] = `\x1b[${screenIdx + 1};${from + 1}H\x1b[7m${text}\x1b[0m`;
         });
-      } else if (selection.target === 'composer' && frame.composerRegion.rows.length > 0) {
+      } else if (selection?.target === 'composer' && frame.composerRegion.rows.length > 0) {
         const cr = frame.composerRegion;
         const maxRow = cr.rows.length;
         const highlight = selectRows(
           cr.rows,
-          { x: selection.start.x, y: Math.max(1, Math.min(selection.start.absRow, maxRow)) },
-          { x: selection.end.x, y: Math.max(1, Math.min(selection.end.absRow, maxRow)) },
+          { x: first.x, y: Math.max(1, Math.min(first.absRow, maxRow)) },
+          { x: last.x, y: Math.max(1, Math.min(last.absRow, maxRow)) },
         );
         const visCount = cr.bottomRow - cr.topRow + 1;
         highlight.parts.forEach(({ from, to, text }, index) => {
@@ -2513,8 +2913,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       if (before < 0) entries.push(next);
       else {
         entries.splice(before, 0, next);
-        if (timeline.scrollAnchor && timeline.scrollAnchor.entry >= before)
-          timeline.scrollAnchor = { ...timeline.scrollAnchor, entry: timeline.scrollAnchor.entry + 1 };
+        shiftFeedPositions(timeline, before, 1);
       }
     }
     if (timeline === feed) queueRender();
@@ -2525,9 +2924,18 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     if (index < 0) return;
     if (timeline === feed) feedLayout.invalidate(timeline.historyPreview.length ? 0 : index);
     timeline.entries.splice(index, 1);
-    if (timeline.scrollAnchor && timeline.scrollAnchor.entry > index)
-      timeline.scrollAnchor = { ...timeline.scrollAnchor, entry: timeline.scrollAnchor.entry - 1 };
+    shiftFeedPositions(timeline, index + 1, -1);
     if (timeline === feed) queueRender();
+  }
+
+  function shiftFeedPositions(timeline: TimelineFeed, from: number, delta: number) {
+    const shift = (anchor: FeedAnchor) =>
+      anchor.entry >= from ? { ...anchor, entry: anchor.entry + delta } : anchor;
+    if (timeline.scrollAnchor) timeline.scrollAnchor = shift(timeline.scrollAnchor);
+    if (timeline === feed && selection?.target === 'feed') {
+      selection.start = { ...selection.start, anchor: shift(selection.start.anchor) };
+      selection.end = { ...selection.end, anchor: shift(selection.end.anchor) };
+    }
   }
 
   function rekeyEntryIn(timeline: TimelineFeed, from: string, to: string) {
@@ -2582,29 +2990,43 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       });
   }
 
-  function selectedText(sel: ActiveSelection, frame: OrbitalFrame): string {
-    const rows = sel.target === 'feed' ? frame.allSelectionRows : frame.composerRegion.rows;
+  function selectionEndpoints(sel: ActiveSelection, frame: ReturnType<typeof renderFrame>) {
+    const start = sel.target === 'feed' ? frame.resolveFeedPoint(sel.start) : sel.start;
+    const end = sel.target === 'feed' ? frame.resolveFeedPoint(sel.end) : sel.end;
+    if (!start || !end || (start.absRow === end.absRow && start.x === end.x)) return undefined;
+    return start.absRow < end.absRow || (start.absRow === end.absRow && start.x < end.x)
+      ? ([start, end] as const)
+      : ([end, start] as const);
+  }
+
+  function selectedText(sel: ActiveSelection, frame: ReturnType<typeof renderFrame>): string {
+    if (sel.target === 'feed' && sel.copiedText !== undefined) return sel.copiedText;
+    const points = selectionEndpoints(sel, frame);
+    if (!points) return '';
+    const [first, last] = points;
+    if (sel.target === 'feed') {
+      const rows = frame.readSelectionRows(first.absRow - 1, last.absRow, true);
+      return selectRows(rows, { x: first.x, y: 1 }, { x: last.x, y: rows.length }).text;
+    }
+    const rows = frame.composerRegion.rows;
     if (!rows.length) return '';
     return selectRows(
       rows,
-      { x: sel.start.x, y: Math.max(1, Math.min(sel.start.absRow, rows.length)) },
-      { x: sel.end.x, y: Math.max(1, Math.min(sel.end.absRow, rows.length)) },
+      { x: first.x, y: Math.max(1, Math.min(first.absRow, rows.length)) },
+      { x: last.x, y: Math.max(1, Math.min(last.absRow, rows.length)) },
     ).text;
   }
 
-  function updateFeedDragEnd(x: number, y: number, frame: OrbitalFrame) {
+  function updateFeedDragEnd(x: number, y: number, frame: ReturnType<typeof renderFrame>) {
     if (!selection || selection.target !== 'feed') return;
-    const maxRow = Math.max(1, frame.allSelectionRows.length);
     const visRows = Math.max(1, frame.selectionRows.length);
     const clampedX = Math.max(1, Math.min(x, frame.viewport.columns));
     const clampedY = Math.max(1, Math.min(y, visRows));
-    selection.end = {
-      x: clampedX,
-      absRow: Math.max(1, Math.min(maxRow, frame.feedStartIndex + clampedY)),
-    };
+    const row = frame.feedRows.at(frame.feedStartIndex + clampedY - 1);
+    if (row) selection.end = feedSelectionPoint(clampedX, row);
   }
 
-  function updateComposerDragEnd(x: number, y: number, frame: OrbitalFrame) {
+  function updateComposerDragEnd(x: number, y: number, frame: Pick<OrbitalFrame, 'composerRegion'>) {
     if (!selection || selection.target !== 'composer') return;
     const cr = frame.composerRegion;
     const maxRow = Math.max(1, cr.rows.length);
@@ -2632,8 +3054,9 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     if (offset === feed.scrollOffset) return;
     if (offset === 0) resetFeedScroll();
     else {
+      const row = lastFrame?.feedRows.at(lastFrame.feedStartIndex + feed.scrollOffset - offset);
       feed.scrollOffset = offset;
-      feed.scrollAnchor = undefined;
+      feed.scrollAnchor = row ? feedAnchor(row) : undefined;
     }
     renderNow();
   }
@@ -2676,6 +3099,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   readline.emitKeypressEvents(keyboardInput);
   const terminalInput = createTerminalInput(
     (text) => {
+      if (left || exitRequested) return;
       const decoded = decodeKeySequence(text);
       if (decoded) {
         if (!decoded.release) onKeypress(decoded.text, decoded.key);
@@ -2686,6 +3110,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       keyboardInput.write(text);
     },
     ({ x, y, direction }) => {
+      if (left || exitRequested) return;
       if (sideQuestion) {
         const scroll = Math.max(
           0,
@@ -2737,12 +3162,13 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       }
     },
     ({ kind, x, y }) => {
+      if (left || exitRequested) return;
       if (choicePicker) {
         if (kind === 'down') {
           const target = lastFrame?.choiceTargets?.find(
             ({ row, colEnd }) => row === y && x >= 1 && x <= colEnd,
           );
-          if (target) settleChoice(target.id);
+          if (target) selectChoice(target.id);
         }
         return;
       }
@@ -2778,17 +3204,15 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
           y >= 1 &&
           y <= lastFrame.selectionRows.length &&
           x >= 1 &&
-          x <= lastFrame.viewport.columns &&
-          lastFrame.allSelectionRows.length > 0
+          x <= lastFrame.viewport.columns
         ) {
-          const absRow = Math.max(
-            1,
-            Math.min(lastFrame.allSelectionRows.length, lastFrame.feedStartIndex + y),
-          );
+          const row = lastFrame.feedRows.at(lastFrame.feedStartIndex + y - 1);
+          if (!row) return;
+          const point = feedSelectionPoint(x, row);
           selection = {
             target: 'feed',
-            start: { x, absRow },
-            end: { x, absRow },
+            start: point,
+            end: point,
             dragging: true,
             pointerX: x,
             pointerY: y,
@@ -2841,16 +3265,18 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       }
       clearDragScroll();
       selection.dragging = false;
-      if (selection.start.x === selection.end.x && selection.start.absRow === selection.end.absRow) {
+      if (!selectionEndpoints(selection, lastFrame)) {
         selection = undefined;
         renderNow();
         return;
       }
       const text = selectedText(selection, lastFrame);
+      if (selection.target === 'feed') selection.copiedText = text;
       renderNow();
       triggerCopySelection(text);
     },
     ({ kind, y }) => {
+      if (left || exitRequested) return;
       if (
         kind !== 'down' ||
         sideQuestion ||
@@ -2881,12 +3307,20 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         triggerCopySelection(buffer);
       }
     },
+    () => onKeypress(undefined, { name: 'escape', sequence: '\x1b' }),
   );
+
+  function stopMouseReporting() {
+    if (!mouseReporting) return;
+    mouseReporting = false;
+    stdout.write('\x1b[?1002l\x1b[?1006l');
+  }
 
   function restoreTerminal() {
     if (terminalRestored) return;
     terminalRestored = true;
     stopSpinner();
+    feedLayout.cancelReflow();
     if (pendingRender) {
       clearImmediate(pendingRender);
       pendingRender = undefined;
@@ -2897,12 +3331,14 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     const keyboard = restoreKeyboard;
     restoreKeyboard = '';
     try {
-      if (stdin.isTTY) stdin.setRawMode(wasRaw);
+      stopMouseReporting();
     } finally {
-      // Control sequences must be submitted in order even when drawing is paused.
-      stdout.write(
-        `${keyboard}\x1b[?7h\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?25h\x1b]8;;\x1b\\\x1b[0m\x1b[?1049l`,
-      );
+      try {
+        if (stdin.isTTY) stdin.setRawMode(wasRaw);
+      } finally {
+        // Control sequences must be submitted in order even when drawing is paused.
+        stdout.write(`${keyboard}\x1b[?7h\x1b[?2004l\x1b[?25h\x1b]8;;\x1b\\\x1b[0m\x1b[?1049l`);
+      }
     }
   }
 
@@ -2955,7 +3391,19 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     spinTimer.unref();
   }
 
+  function requestExit(): boolean {
+    if (!exitHandler) return false;
+    if (!exitRequested) {
+      exitRequested = true;
+      submissionQueue.length = 0;
+      exitHandler();
+    }
+    return true;
+  }
+
   const emitSubmission = (value: string | null) => {
+    if (exitRequested) return;
+    if (value !== null && /^\/(?:exit|quit)(?:\s|$)/i.test(value.trim()) && requestExit()) return;
     if (feed.scrollOffset > 0 && (isPrompt(value) || /^\s*\/steer(?:\s|$)/i.test(value ?? ''))) {
       resetFeedScroll();
       renderNow();
@@ -3132,15 +3580,25 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   };
 
   const onResize = () => {
+    const previous = painted;
     painted = undefined;
     clearDragScroll();
-    selection = undefined;
-    syncComposerScrollToCursor();
-    renderNow();
+    if (selection?.target === 'composer') selection = undefined;
+    resizeComposer = true;
+    // The terminal can ask for a redraw with no geometry change. Genuine resize bursts use the latest dimensions.
+    if (
+      previous?.cols === Math.max(20, stdout.columns ?? 100) &&
+      previous.rows === Math.max(10, stdout.rows ?? 30)
+    )
+      renderNow();
+    else {
+      feedLayout.cancelReflow();
+      queueRender();
+    }
   };
 
   const onKeypress = (str: string | undefined, key: readline.Key) => {
-    if (!entered || left) return;
+    if (!entered || left || exitRequested) return;
     if (key.name === 'paste-start') {
       paste = '';
       return;
@@ -3193,23 +3651,21 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       return;
     }
 
-    if (choicePicker && choiceWaiter) {
+    if (choicePicker) {
       const { options, selectedIndex } = choicePicker;
-      if (key.name === 'up' || key.name === 'down') {
+      if ((key.name === 'up' || key.name === 'down') && options.length) {
         const direction = key.name === 'up' ? -1 : 1;
         choicePicker = {
           ...choicePicker,
           selectedIndex: (selectedIndex + direction + options.length) % options.length,
         };
         renderNow();
-      } else if (
-        key.name === 'escape' ||
-        (key.ctrl && key.name === 'c') ||
-        key.name === 'return' ||
-        key.name === 'enter'
-      ) {
-        const selected = key.name === 'escape' || key.ctrl ? null : (options[selectedIndex]?.id ?? null);
-        settleChoice(selected);
+      } else if (key.name === 'escape' || (key.ctrl && key.name === 'c')) {
+        settleChoice(null);
+      } else if (key.name === 'return' || key.name === 'enter') {
+        const selected = options[selectedIndex];
+        if (key.ctrl) settleChoice(null);
+        else if (selected) selectChoice(selected.id);
       }
       return;
     }
@@ -3323,7 +3779,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         renderNow();
       } else if (ctrlCArmed) {
         disarmCtrlC();
-        emitSubmission(null);
+        if (!requestExit()) emitSubmission(null);
       } else {
         disarmCtrlC();
         ctrlCArmed = true;
@@ -3598,6 +4054,10 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   }
 
   function settleChoice(selected: string | null): void {
+    if (resumePicker) {
+      closeResumePicker()?.resolve(selected === null ? null : { kind: 'selected', id: selected });
+      return;
+    }
     const resolve = choiceWaiter;
     choiceWaiter = undefined;
     choicePicker = undefined;
@@ -3605,8 +4065,73 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     if (!left) queueRender();
   }
 
+  function closeResumePicker() {
+    const picker = resumePicker;
+    if (!picker) return undefined;
+    resumePicker = undefined;
+    choicePicker = undefined;
+    picker.abort.abort();
+    if (!left) queueRender();
+    return picker;
+  }
+
+  function selectChoice(id: string): void {
+    if (resumePicker) {
+      if (!choicePicker) return;
+      const index = choicePicker.options.findIndex((option) => option.id === id);
+      if (index < 0) return;
+      if (id === MORE_RESUME_SESSIONS) {
+        if (choicePicker.loading) return;
+        choicePicker = { ...choicePicker, selectedIndex: index, loading: true };
+        renderNow();
+        void loadResumeSessionPage();
+        return;
+      }
+    }
+    settleChoice(id);
+  }
+
+  async function loadResumeSessionPage(): Promise<void> {
+    const picker = resumePicker;
+    if (!picker) return;
+    try {
+      const page = await picker.load(picker.abort.signal);
+      if (resumePicker !== picker || !choicePicker) return;
+      if (page.kind === 'resume-run') {
+        closeResumePicker()?.resolve({ kind: 'resume-run' });
+      } else if (page.kind !== 'page') {
+        closeResumePicker()?.resolve(null);
+      } else if (!page.sessions.length) {
+        closeResumePicker()?.resolve({ kind: 'empty' });
+      } else {
+        const previousIndex = choicePicker.selectedIndex;
+        const previousId = choicePicker.options[previousIndex]?.id;
+        const options = page.sessions.map((item) => {
+          const mode = item.modeRef?.replace(/@\d+$/, '') ?? 'default';
+          return {
+            id: item.id,
+            label: (item.firstUserMessage || item.title || '未命名会话').replace(/\s+/g, ' ').trim(),
+            meta: `${formatPickerTime(item.updatedAt)} [${mode}] (${item.latestRunStatus ?? item.status})`,
+          };
+        });
+        const choices = page.canLoadMore
+          ? [...options, { id: MORE_RESUME_SESSIONS, label: '加载更早的会话' }]
+          : options;
+        const index = choices.findIndex((option) => option.id === previousId);
+        choicePicker = {
+          title: choicePicker.title,
+          options: choices,
+          selectedIndex: index === -1 ? Math.min(previousIndex, choices.length - 1) : index,
+        };
+        renderNow();
+      }
+    } catch (error) {
+      if (resumePicker === picker) closeResumePicker()?.reject(error);
+    }
+  }
+
   function promptChoice(prompt: ChoicePrompt): Promise<string | null> {
-    if (left || choiceWaiter || secretPrompt || providerWizard || !prompt.options.length)
+    if (left || choicePicker || secretPrompt || providerWizard || !prompt.options.length)
       return Promise.resolve(null);
     clearDragScroll();
     selection = undefined;
@@ -3639,12 +4164,28 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     }
   }
 
+  function finishTerminalHandoff() {
+    stdin.off('data', terminalInput.write);
+    keyboardInput.off('keypress', onKeypress);
+    terminalInput.reset();
+    paste = undefined;
+    process.off('exit', restoreTerminal);
+    for (const signal of terminalSignals) process.off(signal, restoreOnSignal);
+    try {
+      restoreTerminal();
+    } finally {
+      stdin.pause();
+      if (typeof stdin.unref === 'function') stdin.unref();
+    }
+  }
+
   return {
     enter() {
-      if (entered && !left) return;
+      if ((entered && !left) || terminalHandoff) return;
       entered = true;
       left = false;
       terminalRestored = false;
+      exitRequested = false;
       painted = undefined;
       welcome = reducedMotion ? undefined : { feed, startedAt: Date.now() };
       wasRaw = Boolean(stdin.isRaw);
@@ -3669,26 +4210,18 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       stdin.on('data', terminalInput.write);
       stdin.resume();
       stdout.on('resize', onResize);
+      mouseReporting = true;
       writeFrameOutput(`\x1b[?1049h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[?25h${keyboard}`);
       renderNow();
     },
 
     leave() {
-      if (!entered || left) return;
+      if (!entered || left) return terminalHandoff;
       left = true;
       closeSideQuestion();
       disarmCtrlC();
       clearDragScroll();
-      stdin.off('data', terminalInput.write);
-      keyboardInput.off('keypress', onKeypress);
-      terminalInput.reset();
-      paste = undefined;
       stdout.off('resize', onResize);
-      process.off('exit', restoreTerminal);
-      for (const signal of terminalSignals) process.off(signal, restoreOnSignal);
-      restoreTerminal();
-      stdin.pause();
-      if (typeof stdin.unref === 'function') stdin.unref();
       if (submissionWaiter) {
         const resolve = submissionWaiter;
         submissionWaiter = undefined;
@@ -3706,6 +4239,18 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         active.cancel();
       }
       settleSecret(null);
+      if (!exitRequested || !stdin.isTTY || !stdout.isTTY) {
+        finishTerminalHandoff();
+        return;
+      }
+      // Keep the mouse decoder attached briefly while the terminal applies the mode change.
+      // Flushing the terminal input buffer would also discard unrelated shell input.
+      stopMouseReporting();
+      terminalHandoff = new Promise<void>((resolve) => setTimeout(resolve, mouseHandoffMs)).finally(() => {
+        terminalHandoff = undefined;
+        finishTerminalHandoff();
+      });
+      return terminalHandoff;
     },
 
     appendEntry(kind, text) {
@@ -3760,8 +4305,12 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       if (!older.length) return;
       feedLayout.invalidate(0);
       feed.entries.unshift(...older);
-      if (feed.scrollAnchor && feed.scrollOffset > 0)
-        feed.scrollAnchor = { ...feed.scrollAnchor, entry: feed.scrollAnchor.entry + older.length };
+      if (feed.scrollOffset > 0) shiftFeedPositions(feed, 0, older.length);
+      else if (selection?.target === 'feed') {
+        // The viewport follows the tail, but a selection still refers to the prior entries.
+        shiftFeedPositions(feed, 0, older.length);
+        feed.scrollAnchor = undefined;
+      }
       queueRender();
     },
 
@@ -3789,7 +4338,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     },
 
     waitForSubmission() {
-      if (left) return Promise.resolve(null);
+      if (left || exitRequested) return Promise.resolve(null);
       if (!steeringQueuedPrompt && submissionQueue.length > 0) {
         const next = submissionQueue.shift()!;
         queueRender();
@@ -3830,7 +4379,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     promptChoice,
 
     promptSecret(label) {
-      if (left || choiceWaiter || secretPrompt || providerWizard) return Promise.resolve(null);
+      if (left || choicePicker || secretPrompt || providerWizard) return Promise.resolve(null);
       clearDragScroll();
       selection = undefined;
       return new Promise((resolve) => {
@@ -3840,7 +4389,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     },
 
     openProviderWizard(deps) {
-      if (left || choiceWaiter || secretPrompt || providerWizard) return Promise.resolve({ saved: false });
+      if (left || choicePicker || secretPrompt || providerWizard) return Promise.resolve({ saved: false });
       clearDragScroll();
       selection = undefined;
       return new Promise((resolve) => {
@@ -3861,26 +4410,24 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       });
     },
 
-    promptResumeSession(items, page) {
-      return promptChoice({
-        title: 'Resume Session',
-        options: [
-          ...items.map((item) => {
-            const mode = item.modeRef?.replace(/@\d+$/, '') ?? 'default';
-            return {
-              id: item.id,
-              label: (item.firstUserMessage || item.title || '未命名会话').replace(/\s+/g, ' ').trim(),
-              meta: `${formatPickerTime(item.updatedAt)} [${mode}] (${item.latestRunStatus ?? item.status})`,
-              current: item.id === page?.focusedId,
-            };
-          }),
-          ...(page?.canLoadMore ? [{ id: MORE_RESUME_SESSIONS, label: '加载更早的会话' }] : []),
-        ],
+    promptResumeSession(load) {
+      if (left || choicePicker || secretPrompt || providerWizard) return Promise.resolve(null);
+      clearDragScroll();
+      selection = undefined;
+      return new Promise((resolve, reject) => {
+        resumePicker = { load, abort: new AbortController(), resolve, reject };
+        choicePicker = { title: 'Resume Session', options: [], selectedIndex: 0, loading: true };
+        renderNow();
+        void loadResumeSessionPage();
       });
     },
 
     onDetach(fn) {
       detachHandler = fn;
+    },
+
+    onExit(fn) {
+      exitHandler = fn;
     },
 
     onInterrupt(fn) {

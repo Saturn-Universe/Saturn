@@ -45,6 +45,8 @@ export interface ProviderWizardResult {
   readonly defaultModel?: string;
   readonly defaultProfile?: string;
   readonly reloadState?: ProviderReloadState;
+  readonly pending?: true;
+  readonly saveError?: string;
 }
 
 export interface ProviderWizardDeps {
@@ -56,6 +58,11 @@ export interface ProviderWizardDeps {
     readonly defaultModel: string;
     readonly defaultProfile: string;
   }) => Promise<void | 'deferred' | 'shadowed'>;
+  readonly runTransition?: (
+    operation: () => Promise<ProviderWizardResult>,
+    onFailure?: (error: unknown) => ProviderWizardResult,
+  ) => Promise<ProviderWizardResult>;
+  readonly onBackgroundResult?: (result: ProviderWizardResult) => void;
   readonly inspectPresets?: typeof inspectProviderPresets;
   readonly suggestName?: typeof suggestCustomProviderName;
   readonly discoverModels?: typeof discoverProviderModels;
@@ -602,8 +609,7 @@ export function createProviderWizardSession(
   let error: string | undefined;
   let savedSummary: ProviderWizardView['savedSummary'];
   let reloadError: string | undefined;
-  let writing = false;
-  let closeWhenSettled = false;
+  let transitionPending = false;
   let doneFocus: DoneButton = 'finish';
   let testState: ProviderWizardView['testState'] = { kind: 'idle' };
 
@@ -621,26 +627,26 @@ export function createProviderWizardSession(
     pastedTrimmed = false;
   };
 
+  const result = (): ProviderWizardResult => {
+    if (!savedSummary) return { saved: false };
+    const { modelCount: _modelCount, ...saved } = savedSummary;
+    return { saved: true, ...saved };
+  };
+
   const finish = () => {
     if (closed) return;
-    if (writing || savedSummary?.reloadState === 'reloading') {
-      closeWhenSettled = true;
-      return;
-    }
     closed = true;
     abortInFlight();
     clearSecret();
-    if (!savedSummary) {
-      onResolve({ saved: false });
-      return;
-    }
-    const { modelCount: _modelCount, reloadState, ...saved } = savedSummary;
-    onResolve({ saved: true, ...saved, reloadState });
+    onResolve(transitionPending ? { ...result(), pending: true } : result());
   };
 
-  void inspectPresets(deps.workdir, env)
+  const initialRead = new AbortController();
+  activeAbort = initialRead;
+  void inspectPresets(deps.workdir, env, initialRead.signal)
     .then((loaded) => {
       if (closed) return;
+      activeAbort = undefined;
       presets = loaded;
       step = 'provider';
       selectedIndex = 0;
@@ -648,6 +654,7 @@ export function createProviderWizardSession(
     })
     .catch((err) => {
       if (closed) return;
+      activeAbort = undefined;
       error = errorMessage(err);
       step = 'provider';
       notify();
@@ -747,11 +754,37 @@ export function createProviderWizardSession(
       const message = cause instanceof CliError ? formatDiagnosticReference(cause) : errorMessage(cause);
       reloadError = sanitizeLine(String(redactExportValue(message.replace(/\s+/g, ' '))));
     }
-    if (closed) return;
     savedSummary = { ...savedSummary, reloadState };
-    if (closeWhenSettled) return finish();
     doneFocus = reloadState === 'deferred' ? 'reload' : 'finish';
     notify();
+  };
+
+  const startTransition = (operation: () => Promise<void>) => {
+    if (transitionPending) return;
+    transitionPending = true;
+    const onFailure = (err: unknown): ProviderWizardResult => {
+      step = candidates.length > 0 ? 'model-select' : 'model-manual';
+      error = errorMessage(err);
+      notify();
+      return {
+        saved: false,
+        saveError: sanitizeLine(String(redactExportValue(error.replace(/\s+/g, ' ')))),
+      };
+    };
+    const run = async (): Promise<ProviderWizardResult> => {
+      try {
+        await operation();
+        return result();
+      } catch (err) {
+        return onFailure(err);
+      }
+    };
+    void (deps.runTransition ? deps.runTransition(run, onFailure) : run())
+      .catch(onFailure)
+      .then((outcome) => {
+        transitionPending = false;
+        if (closed) deps.onBackgroundResult?.(outcome);
+      });
   };
 
   const commitModels = (models: readonly string[], defaultModel: string) => {
@@ -768,23 +801,27 @@ export function createProviderWizardSession(
 
     const keyToSave = credentialRef ? '' : apiKey;
     const refToSave = credentialRef;
-    void (async () => {
+    startTransition(async () => {
       const manual = models.filter((id) => !discovered.some((model) => model.id === id));
       let metadata: readonly DiscoveredModel[] = [];
-      if (manual.length && (protocol === 'anthropic' || protocol === 'openai-chat')) {
+      if (!closed && manual.length && (protocol === 'anthropic' || protocol === 'openai-chat')) {
         const controller = new AbortController();
         activeAbort = controller;
-        metadata = await (deps.enrichModels ?? enrichPrices)(
-          resolvedBaseUrl(),
-          manual.map((id) => ({ id })),
-          undefined,
-          controller.signal,
-          protocol,
-        );
-        if (closed || activeAbort !== controller || controller.signal.aborted) return;
-        activeAbort = undefined;
+        try {
+          const enriched = await (deps.enrichModels ?? enrichPrices)(
+            resolvedBaseUrl(),
+            manual.map((id) => ({ id })),
+            undefined,
+            controller.signal,
+            protocol,
+          );
+          if (!controller.signal.aborted) metadata = enriched;
+        } catch (err) {
+          if (!controller.signal.aborted) throw err;
+        } finally {
+          if (activeAbort === controller) activeAbort = undefined;
+        }
       }
-      writing = true;
       await saveLogin(
         {
           providerId: id,
@@ -801,7 +838,6 @@ export function createProviderWizardSession(
         deps.workdir,
       );
       clearSecret();
-      writing = false;
       const defaultProfile = `${id}/${defaultModel}`;
       savedSummary = {
         provider: id,
@@ -810,19 +846,11 @@ export function createProviderWizardSession(
         modelCount: models.length,
         reloadState: 'saved',
       };
-      if (closeWhenSettled) return finish();
       doneFocus = 'finish';
       testState = { kind: 'idle' };
       step = 'done';
       notify();
       await reloadSaved();
-    })().catch((err) => {
-      writing = false;
-      if (closeWhenSettled) return finish();
-      if (closed) return;
-      step = candidates.length > 0 ? 'model-select' : 'model-manual';
-      error = errorMessage(err);
-      notify();
     });
   };
 
@@ -832,18 +860,25 @@ export function createProviderWizardSession(
     notify();
     const started = now();
     const profile = savedSummary.defaultProfile;
+    const controller = new AbortController();
+    activeAbort = controller;
     void (async () => {
-      const entry = await resolveEndpoint(profile, deps.workdir, env, deps.configFile);
-      await runTest(entry.baseUrl, entry.key, entry.model, entry.protocol);
+      const entry = await resolveEndpoint(profile, deps.workdir, env, deps.configFile, controller.signal);
+      controller.signal.throwIfAborted();
+      await runTest(entry.baseUrl, entry.key, entry.model, entry.protocol, controller.signal);
       if (closed) return;
       testState = { kind: 'passed', elapsedMs: Math.max(1, Math.round(now() - started)) };
       doneFocus = 'finish';
       notify();
-    })().catch((err) => {
-      if (closed) return;
-      testState = { kind: 'failed', message: errorMessage(err) };
-      notify();
-    });
+    })()
+      .catch((err) => {
+        if (closed) return;
+        testState = { kind: 'failed', message: errorMessage(err) };
+        notify();
+      })
+      .finally(() => {
+        if (activeAbort === controller) activeAbort = undefined;
+      });
   };
 
   const appendSingleLine = (current: string, input: string, maxLen: number): string =>
@@ -907,11 +942,21 @@ export function createProviderWizardSession(
 
     const isEnter = key.name === 'return' || key.name === 'enter';
     const isEsc = key.name === 'escape';
+    if (
+      isEsc &&
+      (step === 'loading-presets' ||
+        step === 'probing' ||
+        step === 'saving' ||
+        step === 'done' ||
+        (step === 'custom-endpoint' && activeAbort))
+    ) {
+      finish();
+      return;
+    }
     const printable = Boolean(str && !key.ctrl && !key.meta && !/[\x00-\x1f\x7f-\x9f]/.test(str));
 
     switch (step) {
       case 'loading-presets': {
-        if (isEsc) finish();
         return;
       }
 
@@ -1043,9 +1088,12 @@ export function createProviderWizardSession(
           }
           baseUrl = normalized;
           error = undefined;
-          void suggestName(normalized, env)
+          abortInFlight();
+          const controller = new AbortController();
+          activeAbort = controller;
+          void suggestName(normalized, env, controller.signal)
             .then(({ suggestion, used }) => {
-              if (closed || step !== 'custom-endpoint') return;
+              if (closed || activeAbort !== controller || baseUrl !== normalized) return;
               nameSuggestion = suggestion;
               usedNames = used;
               providerName = '';
@@ -1053,9 +1101,12 @@ export function createProviderWizardSession(
               notify();
             })
             .catch((err) => {
-              if (closed) return;
+              if (closed || activeAbort !== controller || baseUrl !== normalized) return;
               error = errorMessage(err);
               notify();
+            })
+            .finally(() => {
+              if (activeAbort === controller) activeAbort = undefined;
             });
           return;
         }
@@ -1238,10 +1289,6 @@ export function createProviderWizardSession(
       }
 
       case 'probing': {
-        if (isEsc) {
-          abortInFlight();
-          returnToApiKey();
-        }
         return;
       }
 
@@ -1410,10 +1457,6 @@ export function createProviderWizardSession(
       }
 
       case 'done': {
-        if (isEsc) {
-          finish();
-          return;
-        }
         if (key.name === 'left' || key.name === 'right' || key.name === 'tab') {
           const buttons: readonly DoneButton[] =
             savedSummary?.reloadState === 'failed' || savedSummary?.reloadState === 'deferred'
@@ -1430,7 +1473,7 @@ export function createProviderWizardSession(
           if (doneFocus === 'test') {
             triggerConnectionTest();
           } else if (doneFocus === 'reload') {
-            void reloadSaved();
+            startTransition(reloadSaved);
           } else {
             finish();
           }
@@ -1442,10 +1485,11 @@ export function createProviderWizardSession(
 
   return {
     isAnimating: () =>
-      step === 'loading-presets' ||
-      step === 'probing' ||
-      step === 'saving' ||
-      (step === 'done' && (testState.kind === 'testing' || savedSummary?.reloadState === 'reloading')),
+      !closed &&
+      (step === 'loading-presets' ||
+        step === 'probing' ||
+        step === 'saving' ||
+        (step === 'done' && (testState.kind === 'testing' || savedSummary?.reloadState === 'reloading'))),
     view: (): ProviderWizardView => ({
       step,
       custom,

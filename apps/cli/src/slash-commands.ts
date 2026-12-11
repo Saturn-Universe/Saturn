@@ -1,3 +1,4 @@
+import { addAbortListener } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
@@ -360,6 +361,21 @@ export interface ResumeSessionPage {
   readonly focusedId?: string | undefined;
 }
 
+export type ResumeSessionList =
+  | {
+      readonly kind: 'page';
+      readonly sessions: readonly SessionListItem[];
+      readonly canLoadMore: boolean;
+    }
+  | { readonly kind: 'resume-run' | 'unavailable' };
+
+export type ResumeSessionSelection =
+  | { readonly kind: 'selected'; readonly id: string }
+  | { readonly kind: 'resume-run' | 'empty' }
+  | null;
+
+export type LoadResumeSessions = (signal: AbortSignal) => Promise<ResumeSessionList>;
+
 export interface ReplState extends ReplHostState {
   sessionId?: string | undefined;
   member?: SessionSummary['member'] | undefined;
@@ -392,6 +408,7 @@ export interface SubmitRunOptions {
 }
 
 export interface ReplHooks {
+  readonly signal?: AbortSignal;
   write(text: string): void;
   writeLine(text: string): void;
   submitAndFollow(options: SubmitRunOptions): Promise<void>;
@@ -407,12 +424,17 @@ export interface ReplHooks {
   showInfoOverlay?(title: string, load: (signal?: AbortSignal) => Promise<string>, subtitle?: string): void;
   isPausedOrCheckpointedRun?(): boolean;
   retrySubmission?(): Promise<boolean>;
-  prepareResume?(previewList: boolean): Promise<readonly SessionListItem[] | 'startup-failed' | undefined>;
+  prepareResume?(
+    previewList: boolean,
+    signal?: AbortSignal,
+  ): Promise<readonly SessionListItem[] | 'startup-failed' | undefined>;
+  browseResumeSessions?(load: LoadResumeSessions): Promise<ResumeSessionSelection>;
   pickSession?(sessions: readonly SessionListItem[], page?: ResumeSessionPage): Promise<string | null>;
   promptChoice?(prompt: ChoicePrompt): Promise<string | null>;
   promptReconciliation?(prompt: ChoicePrompt): Promise<string | null>;
   runReconciliation?(runId: string, reconcile: (record: () => void) => Promise<boolean>): Promise<boolean>;
   openProviderWizard?(): Promise<ProviderWizardResult>;
+  waitForProviderTransition?(): Promise<void>;
   switchMode?(targetMode: string): Promise<HostStatusSnapshot>;
   restartHost?(): Promise<HostStatusSnapshot>;
   promptMcpSecret?(label: string): Promise<string | null>;
@@ -477,9 +499,108 @@ export function tokenizeCommandLine(line: string): string[] {
   return tokens;
 }
 
-export async function ensureWorkspaceId(state: ReplState): Promise<string> {
-  if (!state.workspaceId) state.workspaceId = (await ensureHostWorkspace(state.workdir)).workspaceId;
+export async function ensureWorkspaceId(state: ReplState, signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted();
+  if (!state.workspaceId) {
+    const { workspaceId } = await ensureHostWorkspace(state.workdir, signal ? { signal } : undefined);
+    signal?.throwIfAborted();
+    state.workspaceId = workspaceId;
+  }
   return state.workspaceId;
+}
+
+async function waitForResumeRead<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return operation();
+  signal.throwIfAborted();
+  // Leaving the picker cancels our wait for a shared operation such as Host startup.
+  let listener: ReturnType<typeof addAbortListener> | undefined;
+  const cancelled = new Promise<never>((_, reject) => {
+    listener = addAbortListener(signal, () => reject(signal.reason));
+  });
+  try {
+    return await Promise.race([cancelled, operation()]);
+  } finally {
+    listener?.[Symbol.dispose]();
+  }
+}
+
+async function browseResumeSessions(state: ReplState, hooks: ReplHooks): Promise<ResumeSessionSelection> {
+  let firstPage = true;
+  let usingPreview = false;
+  let offset = 0;
+  let sessions: readonly SessionListItem[] = [];
+  const readPage = async (signal?: AbortSignal) => {
+    await waitForResumeRead(() => hooks.ensureConnected(), signal);
+    const workspaceId = await ensureWorkspaceId(state, signal);
+    signal?.throwIfAborted();
+    return sendHostCommand(
+      state.workdir,
+      {
+        type: 'session.list',
+        workspaceId,
+        limit: DEFAULT_SESSION_LIST_LIMIT,
+        ...(offset ? { offset } : {}),
+      },
+      { signal },
+    );
+  };
+  const load = async (localSignal?: AbortSignal): Promise<ResumeSessionList> => {
+    const signal =
+      localSignal && hooks.signal
+        ? AbortSignal.any([localSignal, hooks.signal])
+        : (localSignal ?? hooks.signal);
+    let preview: readonly SessionListItem[] | undefined;
+    if (firstPage || usingPreview) {
+      const prepare = hooks.prepareResume;
+      if (prepare) {
+        const previewList = firstPage && !state.sessionId && !state.lastRunId;
+        const prepared = await waitForResumeRead(
+          () => (signal ? prepare(previewList, signal) : prepare(previewList)),
+          signal,
+        );
+        signal?.throwIfAborted();
+        if (prepared === 'startup-failed') return { kind: 'unavailable' };
+        preview = prepared;
+      }
+      if (firstPage && hooks.isPausedOrCheckpointedRun?.()) return { kind: 'resume-run' };
+    }
+    usingPreview = preview !== undefined;
+    const page = preview ?? (await readPage(signal));
+    signal?.throwIfAborted();
+    firstPage = false;
+    offset += page.length;
+    const shown = new Set(sessions.map(({ id }) => id));
+    sessions = [...sessions, ...page.filter(({ id }) => !shown.has(id))];
+    return { kind: 'page', sessions, canLoadMore: page.length === DEFAULT_SESSION_LIST_LIMIT };
+  };
+
+  const picked = hooks.browseResumeSessions
+    ? await hooks.browseResumeSessions(load)
+    : hooks.pickSession && (await chooseResumeSessionInLine(hooks.pickSession, load));
+  if (picked?.kind === 'selected' && usingPreview) {
+    if ((await hooks.prepareResume?.(false)) === 'startup-failed') return null;
+  }
+  return picked ?? null;
+}
+
+async function chooseResumeSessionInLine(
+  pick: NonNullable<ReplHooks['pickSession']>,
+  load: () => Promise<ResumeSessionList>,
+): Promise<ResumeSessionSelection> {
+  let previouslyShown = 0;
+  for (;;) {
+    const page = await load();
+    if (page.kind === 'resume-run') return { kind: 'resume-run' };
+    if (page.kind !== 'page') return null;
+    const { sessions, canLoadMore } = page;
+    if (!sessions.length) return { kind: 'empty' };
+    const focusedId = previouslyShown ? (sessions[previouslyShown]?.id ?? sessions.at(-1)?.id) : undefined;
+    const picked = await pick(sessions, { canLoadMore, focusedId });
+    if (!picked) return null;
+    if (picked !== MORE_RESUME_SESSIONS) return { kind: 'selected', id: picked };
+    if (!canLoadMore) return null;
+    previouslyShown = sessions.length;
+  }
 }
 
 async function selectSession(state: ReplState, hooks: ReplHooks, sessionId: string, summary: SessionSummary) {
@@ -506,14 +627,19 @@ async function switchSession(
   await selectSession(state, hooks, sessionId, session);
 }
 
-export async function ensureSessionId(state: ReplState, title = 'CLI session'): Promise<string> {
+export async function ensureSessionId(
+  state: ReplState,
+  title = 'CLI session',
+  signal?: AbortSignal,
+): Promise<string> {
+  signal?.throwIfAborted();
   if (state.sessionId) return state.sessionId;
-  const workspaceId = await ensureWorkspaceId(state);
-  const created = await sendHostCommand(state.workdir, {
-    type: 'session.create',
-    workspaceId,
-    title,
-  });
+  const workspaceId = await ensureWorkspaceId(state, signal);
+  const created = await sendHostCommand(
+    state.workdir,
+    { type: 'session.create', workspaceId, title },
+    signal ? { signal } : undefined,
+  );
   state.sessionId = created.sessionId;
   return state.sessionId;
 }
@@ -704,8 +830,9 @@ async function presentReadOnly(
   return 'continue';
 }
 
-async function openProviderWizard(hooks: ReplHooks) {
-  const result = await hooks.openProviderWizard?.();
+export function formatProviderWizardResult(result: ProviderWizardResult | undefined) {
+  if (result?.pending) return;
+  if (result?.saveError !== undefined) return `保存 Provider 配置失败。${result.saveError}`;
   if (!result?.saved || !result.defaultProfile) return;
   const status = {
     active: '当前模型已切换。',
@@ -715,7 +842,12 @@ async function openProviderWizard(hooks: ReplHooks) {
     reloading: '',
     saved: '',
   }[result.reloadState ?? 'saved'];
-  hooks.writeLine(`已保存 Provider ${result.provider ?? ''}（${result.defaultProfile}）。${status}`);
+  return `已保存 Provider ${result.provider ?? ''}（${result.defaultProfile}）。${status}`;
+}
+
+async function openProviderWizard(hooks: ReplHooks) {
+  const message = formatProviderWizardResult(await hooks.openProviderWizard?.());
+  if (message) hooks.writeLine(message);
 }
 
 export async function handleSlashCommand(
@@ -786,8 +918,16 @@ export async function handleSlashCommand(
       if (!id) hooks.writeLine('本次对话还没有任务。');
       else {
         await hooks.ensureConnected();
-        const task = await sendHostCommand(state.workdir, { type: 'run.query', runId: id });
-        hooks.writeLine('任务 ' + id + ' · ' + task.status);
+        const task = await sendHostCommand(
+          state.workdir,
+          { type: 'run.summary', runId: id },
+          { signal: hooks.signal },
+        ).catch((error: unknown) => {
+          if (error instanceof CliError && error.code === 'INVALID_COMMAND')
+            throw new Error('当前 Saturn Host 不支持任务摘要，请更新或重启 Host。', { cause: error });
+          throw error;
+        });
+        if (!hooks.signal?.aborted) hooks.writeLine('任务 ' + task.runId + ' · ' + task.status);
       }
       return 'continue';
     }
@@ -889,7 +1029,11 @@ export async function handleSlashCommand(
       ) {
         const runId = requireRunId(args[0], state);
         await hooks.ensureConnected();
-        const team = await sendHostCommand(state.workdir, { type: 'team.query', runId });
+        const team = await sendHostCommand(
+          state.workdir,
+          { type: 'team.query', runId },
+          hooks.signal ? { signal: hooks.signal } : undefined,
+        );
         hooks.writeLine(renderTeamBoard(team));
         return 'continue';
       }
@@ -1124,13 +1268,14 @@ export async function handleSlashCommand(
 
     case '/new': {
       await hooks.ensureConnected();
-      const workspaceId = await ensureWorkspaceId(state);
+      const workspaceId = await ensureWorkspaceId(state, hooks.signal);
       const title = args.join(' ').trim() || 'CLI session';
-      const created = await sendHostCommand(state.workdir, {
-        type: 'session.create',
-        workspaceId,
-        title,
-      });
+      const created = await sendHostCommand(
+        state.workdir,
+        { type: 'session.create', workspaceId, title },
+        hooks.signal ? { signal: hooks.signal } : undefined,
+      );
+      hooks.signal?.throwIfAborted();
       await selectSession(state, hooks, created.sessionId, {
         id: created.sessionId,
         runCount: 0,
@@ -1151,16 +1296,17 @@ export async function handleSlashCommand(
           return 'continue';
         }
         await hooks.ensureConnected();
-        const info = await sendHostCommand(state.workdir, {
-          type: 'session.query',
-          sessionId: state.sessionId,
-        });
+        const info = await sendHostCommand(
+          state.workdir,
+          { type: 'session.query', sessionId: state.sessionId },
+          hooks.signal ? { signal: hooks.signal } : undefined,
+        );
         hooks.writeLine(
           `Session: ${state.sessionId}\nRuns: ${info.runCount ?? 0} · Main turns: ${info.turnCount ?? 0} · Steps: ${info.stepCount ?? 0}`,
         );
         return 'continue';
       }
-      const navSignal = hooks.getNavigationSignal?.();
+      const navSignal = hooks.getNavigationSignal?.() ?? hooks.signal;
       await hooks.ensureConnected();
       await switchSession(state, hooks, targetId, navSignal);
       return 'continue';
@@ -1185,45 +1331,20 @@ export async function handleSlashCommand(
     case '/resume': {
       const target = args[0]?.trim();
       if (!target && (await hooks.retrySubmission?.())) return 'continue';
-      // An explicitly restored session may turn out to have a paused run once the Host is ready.
-      const preview = await hooks.prepareResume?.(
-        !target && !state.sessionId && !state.lastRunId && Boolean(hooks.pickSession),
-      );
-      if (preview === 'startup-failed') return 'continue';
-      if (!target && hooks.pickSession && !hooks.isPausedOrCheckpointedRun?.()) {
-        const readPage = async (offset = 0) => {
-          await hooks.ensureConnected();
-          return sendHostCommand(state.workdir, {
-            type: 'session.list',
-            workspaceId: await ensureWorkspaceId(state),
-            limit: DEFAULT_SESSION_LIST_LIMIT,
-            ...(offset ? { offset } : {}),
-          });
-        };
-        let sessions = preview ?? (await readPage());
-        if (!sessions.length) {
+      if (
+        !target &&
+        (hooks.browseResumeSessions || hooks.pickSession) &&
+        !hooks.isPausedOrCheckpointedRun?.()
+      ) {
+        const picked = await browseResumeSessions(state, hooks);
+        if (!picked) return 'continue';
+        if (picked.kind === 'empty') {
           hooks.writeLine('当前工作区没有可恢复的历史会话。');
           return 'continue';
         }
-        let offset = sessions.length;
-        let canLoadMore = sessions.length === DEFAULT_SESSION_LIST_LIMIT;
-        let focusedId: string | undefined;
-        let usingPreview = preview !== undefined;
-        for (;;) {
-          const picked = await hooks.pickSession(sessions, { canLoadMore, focusedId });
-          if (!picked) return 'continue';
-          if (usingPreview && (await hooks.prepareResume?.(false)) === 'startup-failed') return 'continue';
-          usingPreview = false;
-          if (picked !== MORE_RESUME_SESSIONS) return handleSlashCommand('/session ' + picked, state, hooks);
-          if (!canLoadMore) return 'continue';
-          const page = await readPage(offset);
-          offset += page.length;
-          canLoadMore = page.length === DEFAULT_SESSION_LIST_LIMIT;
-          const shown = new Set(sessions.map(({ id }) => id));
-          const added = page.filter(({ id }) => !shown.has(id));
-          focusedId = added[0]?.id ?? sessions.at(-1)?.id;
-          sessions = [...sessions, ...added];
-        }
+        if (picked.kind === 'selected') return handleSlashCommand('/session ' + picked.id, state, hooks);
+      } else if ((await hooks.prepareResume?.(false)) === 'startup-failed') {
+        return 'continue';
       }
       const runId = target || requireRunId(undefined, state);
       await hooks.ensureConnected();
@@ -1476,6 +1597,7 @@ export async function handleSlashCommand(
     case '/model': {
       const { args: cleanArgs, save } = extractSaveFlag(args);
       if (cleanArgs.length > 1) throw new UsageError(`Usage: ${cmd} [profile] [--save]`);
+      await hooks.waitForProviderTransition?.();
       let target = cleanArgs[0];
       let effort: string | null | undefined;
       let profileDefault: string | null | undefined;

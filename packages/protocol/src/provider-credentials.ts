@@ -118,30 +118,40 @@ export function parseDotenvText(text: string): ReadonlyMap<string, string> {
   return entries;
 }
 
-async function readDotenvLayer(filePath: string): Promise<ReadonlyMap<string, string> | undefined> {
+async function readDotenvLayer(
+  filePath: string,
+  signal?: AbortSignal,
+): Promise<ReadonlyMap<string, string> | undefined> {
   let text: string;
   try {
-    text = await readFile(filePath, 'utf8');
+    text = await readFile(filePath, { encoding: 'utf8', ...(signal ? { signal } : {}) });
   } catch (error) {
+    signal?.throwIfAborted();
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw new RuntimeError('INVALID_CONFIG', 'Provider .env file could not be loaded');
   }
   return parseDotenvText(text);
 }
 
-async function readCredentialsToml(filePath: string): Promise<ReadonlyMap<string, string> | undefined> {
+async function readCredentialsToml(
+  filePath: string,
+  signal?: AbortSignal,
+): Promise<ReadonlyMap<string, string> | undefined> {
   let text: string;
   try {
-    text = await readFile(filePath, 'utf8');
+    text = await readFile(filePath, { encoding: 'utf8', ...(signal ? { signal } : {}) });
   } catch (error) {
+    signal?.throwIfAborted();
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw new RuntimeError('INVALID_CONFIG', 'User credentials file could not be loaded');
   }
   try {
     const { parse } = await import('smol-toml');
+    signal?.throwIfAborted();
     const parsed = credentialsSchema.parse(parse(text));
     return new Map(Object.entries(parsed.credentials));
   } catch {
+    signal?.throwIfAborted();
     throw new RuntimeError('INVALID_CONFIG', 'User credentials file is invalid');
   }
 }
@@ -149,6 +159,7 @@ async function readCredentialsToml(filePath: string): Promise<ReadonlyMap<string
 export async function resolveCredentialMap(
   root: string,
   env: NodeJS.ProcessEnv = process.env,
+  signal?: AbortSignal,
 ): Promise<ResolvedCredentialMap> {
   const values = new Map<string, string>();
   const secrets = new Set<string>();
@@ -166,19 +177,19 @@ export async function resolveCredentialMap(
   };
 
   const userEnv = userEnvPath(env);
-  applyLayer(userEnv, await readDotenvLayer(userEnv));
+  applyLayer(userEnv, await readDotenvLayer(userEnv, signal));
 
   const userCredentials = userCredentialsPath(env);
-  applyLayer(userCredentials, await readCredentialsToml(userCredentials));
+  applyLayer(userCredentials, await readCredentialsToml(userCredentials, signal));
 
   const authCredentials = userAuthCredentialsPath(env);
-  applyLayer(authCredentials, await readDotenvLayer(authCredentials));
+  applyLayer(authCredentials, await readDotenvLayer(authCredentials, signal));
 
   const webSearchEnv = userWebSearchEnvPath(env);
-  applyLayer(webSearchEnv, await readDotenvLayer(webSearchEnv));
+  applyLayer(webSearchEnv, await readDotenvLayer(webSearchEnv, signal));
 
   const workspaceEnv = workspaceEnvPath(root);
-  applyLayer(workspaceEnv, await readDotenvLayer(workspaceEnv));
+  applyLayer(workspaceEnv, await readDotenvLayer(workspaceEnv, signal));
 
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) continue;

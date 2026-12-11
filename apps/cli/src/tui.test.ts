@@ -2,12 +2,13 @@ import { expect, it, vi } from 'vitest';
 import { hostStatusFixture } from '../test-fixtures/host-status.js';
 import { argumentsFor } from './commands.js';
 import { openBoardUrl } from './board-url.js';
+import { addPresets } from './provider.js';
 import { stringDisplayWidth, stripAnsi } from './terminal-text.js';
 import * as terminalText from './terminal-text.js';
 import { renderConversationEvent, renderReplHelp, renderSaturnLogo, renderShortcutHelp } from './renderer.js';
 import { handleSlashCommand, SLASH_COMMAND_HINTS } from './slash-commands.js';
 import { toolReconciliationPrompt } from './reconcile-command.js';
-import type { ReplHooks, ReplState } from './slash-commands.js';
+import type { LoadResumeSessions, ReplHooks, ReplState, ResumeSessionList } from './slash-commands.js';
 import { createOrbitalTui, renderOrbitalFrame } from './tui.js';
 import type { OrbitalEntry, OrbitalViewModel } from './tui.js';
 import { formatDuration, spinnerFrameMs } from './duration.js';
@@ -51,6 +52,140 @@ function captureScreen() {
 }
 vi.mock('./board-url.js', { spy: true });
 
+it('dispatches standalone Escape after only one ambiguity window and preserves split arrow and Alt input', async () => {
+  const { output } = captureScreen();
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  vi.useFakeTimers();
+  const tui = createOrbitalTui({ hints: [], initialModel: model() });
+  const type = (keys: string) => process.stdin.emit('data', keys);
+  try {
+    tui.enter();
+    const prompt = {
+      title: 'Choose',
+      options: [
+        { id: 'a', label: 'A' },
+        { id: 'b', label: 'B' },
+      ],
+    };
+    const choice = tui.promptChoice(prompt);
+    type('\x1b');
+    vi.advanceTimersByTime(25);
+    type('[B\r');
+    await expect(choice).resolves.toBe('b');
+
+    const cancelled = vi.fn();
+    void tui.promptChoice(prompt).then(cancelled);
+    type('\x1b');
+    await vi.advanceTimersByTimeAsync(49);
+    expect(cancelled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cancelled).toHaveBeenCalledExactlyOnceWith(null);
+
+    const submission = tui.waitForSubmission();
+    type('\x1bxplain\r');
+    await expect(submission).resolves.toBe('plain');
+  } finally {
+    await tui.leave();
+    vi.useRealTimers();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
+it.each(['save', 'reload'] as const)('accepts a prompt after Escape during provider %s', async (stage) => {
+  const { output } = captureScreen();
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  vi.useFakeTimers();
+  const tui = createOrbitalTui({ hints: [], initialModel: model() });
+  const type = (keys: string) => process.stdin.emit('data', keys);
+  let complete!: () => void;
+  const blocked = new Promise<void>((resolve) => (complete = resolve));
+  const saveLogin = vi.fn(async () => {
+    if (stage === 'save') await blocked;
+  });
+  const onSavedReload = vi.fn(async () => {
+    if (stage === 'reload') await blocked;
+  });
+  const onBackgroundResult = vi.fn();
+  try {
+    tui.enter();
+    const providerModel = { id: 'test-model' };
+    const wizard = tui.openProviderWizard({
+      workdir: process.cwd(),
+      inspectPresets: async () => addPresets.map((preset) => ({ preset, configured: false })),
+      discoverModels: async () => ({
+        protocol: 'openai-responses',
+        discovered: [providerModel],
+        candidates: [providerModel],
+      }),
+      saveLogin,
+      onSavedReload,
+      onBackgroundResult,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    type('openrouter\rsk-fixture-credential-keep-private\r');
+    await vi.advanceTimersByTimeAsync(0);
+    type('\r');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(saveLogin).toHaveBeenCalledOnce();
+    expect(onSavedReload).toHaveBeenCalledTimes(stage === 'reload' ? 1 : 0);
+
+    type('\x1b');
+    await vi.advanceTimersByTimeAsync(50);
+    await expect(wizard).resolves.toMatchObject({ pending: true });
+    const submission = tui.waitForSubmission();
+    type('next prompt\r');
+    await expect(submission).resolves.toBe('next prompt');
+    expect(onBackgroundResult).not.toHaveBeenCalled();
+
+    complete();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onBackgroundResult).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ saved: true, reloadState: 'active' }),
+    );
+  } finally {
+    complete();
+    await tui.leave();
+    vi.useRealTimers();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
+it.each(['\x03\x03', '/exit\r', '/quit\r'])(
+  'signals confirmed exit ahead of queued commands (%j)',
+  async (confirmation) => {
+    const { output } = captureScreen();
+    const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+    const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+    const tui = createOrbitalTui({ hints: [], initialModel: model() });
+    const exit = vi.fn();
+    const detach = vi.fn();
+    tui.onExit(exit);
+    tui.onDetach(detach);
+    try {
+      tui.enter();
+      tui.updateTelemetry({ activeRun: true });
+      process.stdin.emit('data', '\x03/provider\r');
+      expect(detach).toHaveBeenCalledOnce();
+      expect(exit).not.toHaveBeenCalled();
+      tui.updateTelemetry({ activeRun: false });
+      process.stdin.emit('data', confirmation);
+      expect(exit).toHaveBeenCalledOnce();
+      await expect(tui.waitForSubmission()).resolves.toBeNull();
+    } finally {
+      await tui.leave();
+      output.mockRestore();
+      resume.mockRestore();
+      pause.mockRestore();
+    }
+  },
+);
+
 it('decodes split SGR mouse reports without forwarding them as keyboard input', () => {
   const key = vi.fn();
   const wheel = vi.fn();
@@ -67,6 +202,53 @@ it('decodes split SGR mouse reports without forwarding them as keyboard input', 
   ]);
   expect(wheel).toHaveBeenCalledWith({ x: 2, y: 1, direction: -1 });
   input.reset();
+});
+
+it('disables mouse reporting while still reading raw input and before restoring the shell', async () => {
+  const input = process.stdin;
+  const output = process.stdout;
+  const descriptors = [
+    [input, 'isTTY'],
+    [input, 'setRawMode'],
+    [output, 'isTTY'],
+  ] as const;
+  const previous = descriptors.map(([stream, key]) => Object.getOwnPropertyDescriptor(stream, key));
+  const order: string[] = [];
+  const write = vi.spyOn(output, 'write').mockImplementation((chunk) => {
+    const text = String(chunk);
+    if (text.includes('\x1b[?1002l\x1b[?1006l')) order.push('mouse disabled');
+    if (text.includes('\x1b[?1049l')) order.push('alternate screen left');
+    return true;
+  });
+  const resume = vi.spyOn(input, 'resume').mockReturnValue(input);
+  const pause = vi.spyOn(input, 'pause').mockReturnValue(input);
+  Object.defineProperty(input, 'isTTY', { value: true, configurable: true });
+  Object.defineProperty(output, 'isTTY', { value: true, configurable: true });
+  Object.defineProperty(input, 'setRawMode', {
+    value: (raw: boolean) => order.push(raw ? 'raw enabled' : 'raw restored'),
+    configurable: true,
+  });
+  const tui = createOrbitalTui({ hints: [], initialModel: model() });
+  tui.onExit(() => {});
+  try {
+    tui.enter();
+    input.emit('data', '\x03\x03\x1b[<64;7;');
+    const leaving = tui.leave();
+    expect(order).toEqual(['raw enabled', 'mouse disabled']);
+    input.emit('data', '1M\x1b[<65;7;1M');
+    await leaving;
+    expect(order).toEqual(['raw enabled', 'mouse disabled', 'raw restored', 'alternate screen left']);
+  } finally {
+    await tui.leave();
+    descriptors.forEach(([stream, key], i) => {
+      const descriptor = previous[i];
+      if (descriptor) Object.defineProperty(stream, key, descriptor);
+      else Reflect.deleteProperty(stream, key);
+    });
+    write.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
 });
 
 it('copies a reverse selection across soft wraps while preserving code indentation and line breaks', () => {
@@ -2234,15 +2416,17 @@ it('supports composer multiline scrolling, drag copy, Ctrl+Y, multiline history,
 });
 
 it('renders the interactive /resume picker and supports ↑/↓/Enter/Esc selection', async () => {
-  const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const { output, screen } = captureScreen();
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
   const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model() });
   const sessions = [
     {
       id: 'sess-1',
+      workspaceId: 'ws',
       title: 'First',
       status: 'open',
+      createdAt: '2026-11-26T10:00:00.000Z',
       updatedAt: '2026-11-26T10:00:00.000Z',
       modeRef: 'default@1',
       firstUserMessage: 'Inspect web_fetch proxy',
@@ -2251,8 +2435,10 @@ it('renders the interactive /resume picker and supports ↑/↓/Enter/Esc select
     },
     {
       id: 'sess-2',
+      workspaceId: 'ws',
       title: 'Second',
       status: 'open',
+      createdAt: '2026-11-26T10:00:00.000Z',
       updatedAt: '2026-11-26T11:30:00.000Z',
       modeRef: 'security@1',
       firstUserMessage: 'Audit login endpoint',
@@ -2262,18 +2448,78 @@ it('renders the interactive /resume picker and supports ↑/↓/Enter/Esc select
   ];
   try {
     tui.enter();
-    const pick1 = tui.promptResumeSession!(sessions);
-    const frameStr = stripAnsi(String(output.mock.calls.at(-1)?.[0]));
-    expect(frameStr).toContain('Resume Session');
-    expect(frameStr).toContain('Inspect web_fetch proxy');
-    expect(frameStr).toContain('Audit login endpoint');
+    let finish!: (page: ResumeSessionList) => void;
+    const load = vi
+      .fn<LoadResumeSessions>()
+      .mockImplementation(() => new Promise((resolve) => (finish = resolve)));
+    const pick1 = tui.promptResumeSession!(load);
+    expect(screen()).toContain('Resume Session');
+    expect(screen()).toContain('正在加载…');
+    process.stdin.emit('data', '\r');
+    finish({ kind: 'page', sessions, canLoadMore: false });
+    await vi.waitFor(() => {
+      expect(screen()).toContain('Inspect web_fetch proxy');
+      expect(screen()).toContain('Audit login endpoint');
+    });
     process.stdin.emit('data', '\x1b[B');
     process.stdin.emit('data', '\r');
-    await expect(pick1).resolves.toBe('sess-2');
+    await expect(pick1).resolves.toEqual({ kind: 'selected', id: 'sess-2' });
 
-    const pick2 = tui.promptResumeSession!(sessions);
+    const pick2 = tui.promptResumeSession!(load);
+    const late = finish;
     process.stdin.emit('data', '\x1b');
     await expect(pick2).resolves.toBeNull();
+    expect(load.mock.calls.at(-1)?.[0].aborted).toBe(true);
+    const pick3 = tui.promptResumeSession!(load);
+    late({ kind: 'page', sessions, canLoadMore: false });
+    await Promise.resolve();
+    expect(screen()).toContain('正在加载…');
+    expect(screen()).not.toContain('Audit login endpoint');
+    process.stdin.emit('data', '\x1b');
+    await expect(pick3).resolves.toBeNull();
+  } finally {
+    tui.leave();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
+it('keeps resume choices and keyboard focus while loading older sessions', async () => {
+  const { output, screen } = captureScreen();
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model() });
+  const sessions = ['First session', 'Second session', 'Earlier session'].map((title, i) => ({
+    id: `sess-${i}`,
+    workspaceId: 'ws',
+    title,
+    status: 'open',
+    createdAt: '2026-11-26T10:00:00.000Z',
+    updatedAt: '2026-11-26T10:00:00.000Z',
+    runCount: 0,
+  }));
+  let resolvePage!: (page: ResumeSessionList) => void;
+  const load = vi
+    .fn<LoadResumeSessions>()
+    .mockResolvedValueOnce({ kind: 'page', sessions: sessions.slice(0, 2), canLoadMore: true })
+    .mockImplementation(() => new Promise((resolve) => (resolvePage = resolve)));
+  try {
+    tui.enter();
+    const pick = tui.promptResumeSession!(load);
+    await vi.waitFor(() => expect(screen()).toContain('▸ First session'));
+    process.stdin.emit('data', '\x1b[A');
+    process.stdin.emit('data', '\r');
+    expect(screen()).toContain('正在加载…');
+    expect(screen()).toContain('▸ 加载更早的会话');
+    expect(screen()).toContain('Second session');
+    process.stdin.emit('data', '\x1b[A');
+    expect(screen()).toContain('▸ Second session');
+    resolvePage({ kind: 'page', sessions, canLoadMore: false });
+    await vi.waitFor(() => expect(screen()).toContain('Earlier session'));
+    expect(screen()).toContain('▸ Second session');
+    process.stdin.emit('data', '\r');
+    await expect(pick).resolves.toEqual({ kind: 'selected', id: 'sess-1' });
   } finally {
     tui.leave();
     output.mockRestore();

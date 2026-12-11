@@ -23,8 +23,33 @@ import { parseHostArguments } from './host-arguments.js';
 import { createHostLogger, openHostDiagnostics } from './logger.js';
 import { authorizeMemberScope } from './remote-access.js';
 
+function waitForStartupPermit(): Promise<void> {
+  return new Promise((resolve, reject) => {
+    function cleanup() {
+      process.off('disconnect', disconnected);
+      process.off('message', receive);
+    }
+    function disconnected() {
+      cleanup();
+      reject(new Error('Launcher disconnected during Host startup'));
+    }
+    function receive(message: unknown) {
+      if (message !== 'saturn:host-start') return;
+      cleanup();
+      resolve();
+    }
+    if (!process.connected || !process.send) return disconnected();
+    process.once('disconnect', disconnected);
+    process.on('message', receive);
+    process.send('saturn:host-prepared', undefined, undefined, (error) => {
+      if (error) disconnected();
+    });
+  });
+}
+
 async function main(): Promise<void> {
   const startup = performance.now();
+  const usesStartupHandoff = process.env.SATURN_HOST_STARTUP_HANDOFF === '1' && Boolean(process.send);
   const args = parseHostArguments(process.argv.slice(2));
   const root = await realpath(path.resolve(args.root));
   if (args.inspectModes || args.inspectPermission) {
@@ -233,6 +258,7 @@ async function main(): Promise<void> {
       const gateway = resolveHostEndpoint(root, { gateway: true }).endpoint;
       await listen(gateway, true);
       await grantGatewayAccess(endpoint, gateway, args.gatewayIdentity, ownership.applyWindowsGrant);
+      if (usesStartupHandoff) await waitForStartupPermit();
       accepting = true;
     } catch (error) {
       stopListening();
@@ -250,14 +276,19 @@ async function main(): Promise<void> {
       },
       'Host ready',
     );
-    process.stdout.write(
-      JSON.stringify({
-        ready: true,
-        endpoint,
-        epoch: store.epoch,
-        status: statusSnapshot(),
-      }) + '\n',
-    );
+    if (usesStartupHandoff) {
+      if (process.connected)
+        process.send?.({ saturnHostReady: statusSnapshot() }, undefined, undefined, () => {});
+    } else {
+      process.stdout.write(
+        JSON.stringify({
+          ready: true,
+          endpoint,
+          epoch: store.epoch,
+          status: statusSnapshot(),
+        }) + '\n',
+      );
+    }
     function requestShutdown() {
       void shutdown().catch((error: unknown) => {
         startupLogger.error(errorFields(error, { stage: 'shutdown' }), 'Host shutdown failed');

@@ -183,24 +183,25 @@ function validateProfileBindings(config: TomlTable, profiles: readonly Configure
     throw new AuthError('A task profile references a model that would be removed.');
 }
 
-async function readOptional(file: string): Promise<string | undefined> {
+async function readOptional(file: string, signal?: AbortSignal): Promise<string | undefined> {
   try {
-    return await readFile(file, 'utf8');
+    return await readFile(file, { encoding: 'utf8', ...(signal ? { signal } : {}) });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
   }
 }
 
-async function readConfig(env: NodeJS.ProcessEnv): Promise<TomlTable> {
+async function readConfig(env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<TomlTable> {
   const filePath = userConfigPath(env);
   try {
-    const text = await readOptional(filePath);
+    const text = await readOptional(filePath, signal);
     if (text === undefined) return { version: 1 };
     const config = parse(text);
     if (config.version === 1) return config;
     throw new AuthError(`无法读取 ${filePath}：version 字段必须为 1。`);
   } catch (error) {
+    signal?.throwIfAborted();
     if (error instanceof AuthError) throw error;
     const loc = error as { line?: unknown; column?: unknown } | null;
     if (typeof loc?.line === 'number' && typeof loc?.column === 'number') {
@@ -391,8 +392,11 @@ export async function saveProviderLogin(
   });
 }
 
-export async function layeredProviderNames(env: NodeJS.ProcessEnv): Promise<ReadonlySet<string>> {
-  return new Set(Object.keys(table((await readConfig(env)).providers)));
+export async function layeredProviderNames(
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+): Promise<ReadonlySet<string>> {
+  return new Set(Object.keys(table((await readConfig(env, signal)).providers)));
 }
 
 export async function renameProviderLogin(
@@ -527,14 +531,15 @@ export async function configuredEndpoint(
   root: string,
   env: NodeJS.ProcessEnv,
   configFile?: string,
+  signal?: AbortSignal,
 ) {
-  const { catalog } = await loadProviderConfiguration(root, configFile, env);
+  const { catalog } = await loadProviderConfiguration(root, configFile, env, signal);
   const item = catalog?.profiles.find((p) => p.name === profile);
   if (!item) throw new AuthError('请选择支持对话的模型。');
   const key =
     item.credentialRef === NO_PROVIDER_CREDENTIAL
       ? ''
-      : (await resolveCredentialMap(root, env)).values.get(item.credentialRef.slice(4));
+      : (await resolveCredentialMap(root, env, signal)).values.get(item.credentialRef.slice(4));
   if (item.credentialRef !== NO_PROVIDER_CREDENTIAL && !key?.trim())
     throw new AuthError('尚未填写这个服务的密钥。');
   return {

@@ -11,6 +11,7 @@ const commandLanes = {
   'run.model': 'reads',
   'run.progress': 'progress',
   'run.query': 'reads',
+  'run.summary': 'reads',
   'run.timeline': 'reads',
   'session.export': 'reads',
   'session.history': 'reads',

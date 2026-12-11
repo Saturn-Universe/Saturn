@@ -11,6 +11,7 @@ import { createReplHostConnection } from './repl-host.js';
 import type { OrbitalTelemetryPatch, OrbitalTuiOptions, OrbitalViewModel } from './tui.js';
 import { renderOrbitalFrame } from './tui.js';
 import type { ProviderWizardDeps } from './tui-provider-wizard.js';
+import type { LoadResumeSessions, ResumeSessionSelection } from './slash-commands.js';
 import { renderConversationEvent, renderRunDetails, renderUsageCard } from './renderer.js';
 import type { RenderProgressEvent } from './renderer.js';
 import type { CliOutput } from './results.js';
@@ -137,12 +138,14 @@ let submissions: (string | null)[];
 let snapshots: OrbitalViewModel[];
 let selectSatelliteHandler: ((memberId: string) => void | Promise<void>) | undefined;
 let detachHandler: (() => void) | undefined;
+let exitHandler: (() => void) | undefined;
 let interruptHandler: (() => void) | undefined;
 let immediateHandler: ((line: string) => void) | undefined;
 let olderHistoryHandler: (() => void) | undefined;
 const approval = vi.fn();
 const promptChoice = vi.fn();
 const promptSecret = vi.fn();
+const promptResumeSession = vi.fn<(load: LoadResumeSessions) => Promise<ResumeSessionSelection>>();
 const enterTui = vi.fn();
 const leaveTui = vi.fn();
 const appendEntry = vi.fn();
@@ -158,6 +161,12 @@ let stdoutTty: PropertyDescriptor | undefined;
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.attach.mockReset();
+  promptResumeSession.mockReset().mockImplementation(async (load) => {
+    const page = await load(new AbortController().signal);
+    if (page.kind === 'resume-run') return { kind: 'resume-run' };
+    if (page.kind !== 'page') return null;
+    return page.sessions[0] ? { kind: 'selected', id: page.sessions[0].id } : { kind: 'empty' };
+  });
   stdinTty = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
   stdoutTty = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
   Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: true });
@@ -178,6 +187,7 @@ beforeEach(() => {
     model = { ...options.initialModel, entries: [], scrollOffset: 0, buffer: '', cursor: 0, color: false };
     selectSatelliteHandler = undefined;
     detachHandler = undefined;
+    exitHandler = undefined;
     interruptHandler = undefined;
     immediateHandler = undefined;
     olderHistoryHandler = undefined;
@@ -205,6 +215,9 @@ beforeEach(() => {
       onDetach(handler: () => void) {
         detachHandler = handler;
       },
+      onExit(handler: () => void) {
+        exitHandler = handler;
+      },
       onImmediateSubmission(handler: (line: string) => void) {
         immediateHandler = handler;
       },
@@ -218,7 +231,7 @@ beforeEach(() => {
       onInterrupt(handler: () => void) {
         interruptHandler = handler;
       },
-      promptResumeSession: vi.fn(async (items) => items[0]?.id ?? null),
+      promptResumeSession,
       promptChoice,
       promptSecret,
       onOlderHistory(handler: () => void) {
@@ -246,6 +259,62 @@ afterEach(() => {
   else Reflect.deleteProperty(process.stdout, 'isTTY');
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
+});
+
+it('returns on confirmed exit without waiting for cold Host startup', async () => {
+  const boot = deferred<ManagedHost>();
+  const started = deferred<AbortSignal>();
+  mocks.ensureHost.mockImplementationOnce((_root, _options, signal) => {
+    started.resolve(signal);
+    return boot.promise;
+  });
+  submissions = ['prompt before startup'];
+  const repl = startRepl({ workdir: process.cwd() });
+  try {
+    const signal = await started.promise;
+    exitHandler!();
+    await repl;
+    expect(signal.aborted).toBe(true);
+    expect(leaveTui).toHaveBeenCalledOnce();
+  } finally {
+    boot.resolve({ owned: false, status: hostStatusFixture({}) });
+  }
+  expect(mocks.send).not.toHaveBeenCalled();
+});
+
+it('abandons final telemetry reads and queued commands on confirmed exit', async () => {
+  let runEnded = false;
+  const status = hostStatusFixture({});
+  const hold = deferred<typeof status>();
+  const refreshing = deferred<AbortSignal>();
+  submissions = ['task', '/provider', '/provider'];
+  mocks.attach.mockImplementationOnce(async () => {
+    runEnded = true;
+    return { cursor: '9', status: 'completed' };
+  });
+  mocks.send.mockImplementation(async (_root, command, options) => {
+    if (command.type === 'run.submit') return { runId: 'run-1' };
+    if (command.type === 'session.history') return { through: '0', messages: [] };
+    if (command.type === 'session.query') return { id: command.sessionId };
+    if (command.type === 'host.status' && runEnded) {
+      refreshing.resolve(options.signal);
+      return hold.promise;
+    }
+    return status;
+  });
+  const repl = startRepl({ workdir: process.cwd() });
+  try {
+    const signal = await refreshing.promise;
+    expect(model.activeRun).toBe(false);
+    exitHandler!();
+    await repl;
+    expect(signal.aborted).toBe(true);
+    expect(leaveTui).toHaveBeenCalledOnce();
+  } finally {
+    hold.resolve(status);
+  }
+  expect(mocks.slash).not.toHaveBeenCalled();
+  expect(mocks.send.mock.calls.map(([, command]) => command.type)).not.toContain('run.cancel');
 });
 
 it.each(['completed', 'detached'] as const)(
@@ -294,7 +363,11 @@ it.each(['completed', 'detached'] as const)(
     await replDone;
     if (outcome === 'completed') {
       expect(mocks.installSelfUpdate).toHaveBeenCalledExactlyOnceWith(plan, expect.any(Function));
-      expect(mocks.ensureHost).toHaveBeenCalledWith(process.cwd(), expect.objectContaining({ detach: true }));
+      expect(mocks.ensureHost).toHaveBeenCalledWith(
+        process.cwd(),
+        expect.objectContaining({ detach: true }),
+        expect.any(AbortSignal),
+      );
       expect(stopHostProcess).not.toHaveBeenCalled();
       expect(leaveTui.mock.invocationCallOrder[0]).toBeLessThan(
         mocks.installSelfUpdate.mock.invocationCallOrder[0]!,
@@ -1734,7 +1807,11 @@ it('starts Host with the requested default and switches an existing session live
     submissions = ['/mode security', null];
     await startRepl({ workdir: process.cwd(), modeRef: 'default' });
 
-    expect(mocks.ensureHost).toHaveBeenCalledWith(process.cwd(), { mode: 'default', detach: true });
+    expect(mocks.ensureHost).toHaveBeenCalledWith(
+      process.cwd(),
+      { mode: 'default', detach: true },
+      expect.any(AbortSignal),
+    );
     expect(mocks.restartHost).not.toHaveBeenCalled();
     expect(mocks.send).toHaveBeenCalledWith(process.cwd(), {
       type: 'session.mode.select',
@@ -1881,7 +1958,12 @@ it.each(['TTY', 'piped'] as const)(
       mode: 'alternate@1',
       ...detach,
     });
-    expect(mocks.ensureHost).toHaveBeenNthCalledWith(2, process.cwd(), { mode: 'default', ...detach });
+    expect(mocks.ensureHost).toHaveBeenNthCalledWith(
+      2,
+      process.cwd(),
+      { mode: 'default', ...detach },
+      ...(kind === 'TTY' ? [expect.any(AbortSignal)] : []),
+    );
     expect(mocks.attach).toHaveBeenCalledTimes(1);
   },
 );
@@ -1996,12 +2078,13 @@ it('shows and clears the resume wait, reporting a failed launch once without ret
 it('waits for the restored session summary before routing a cold bare /resume to its paused run', async () => {
   const launch = deferred<ManagedHost>();
   const summary = deferred<{ id: string; latestRun: { id: string; status: string } }>();
+  const history = deferred<{ through: string; messages: [] }>();
   mocks.ensureHost.mockReturnValueOnce(launch.promise);
   const slash = await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
   mocks.slash.mockImplementationOnce(slash.handleSlashCommand);
   mocks.send.mockImplementation(async (_root, command) => {
     if (command.type === 'session.query') return summary.promise;
-    if (command.type === 'session.history') return { through: '0', messages: [] };
+    if (command.type === 'session.history') return history.promise;
     if (command.type === 'run.resume') return { runId: 'paused-run' };
     return hostStatusFixture({});
   });
@@ -2009,18 +2092,60 @@ it('waits for the restored session summary before routing a cold bare /resume to
   submissions = ['/resume', null];
   const done = startRepl({ workdir: process.cwd(), sessionId: 'saved' });
   try {
-    await vi.waitFor(() => expect(model.statusHint).toBe('正在启动 Saturn，随后恢复会话'));
+    await vi.waitFor(() => expect(promptResumeSession).toHaveBeenCalledOnce());
     launch.resolve({ owned: false, status: hostStatusFixture({}) });
     await vi.waitFor(() =>
       expect(mocks.send.mock.calls.some(([, cmd]) => cmd.type === 'session.query')).toBe(true),
     );
+    summary.resolve({ id: 'saved', latestRun: { id: 'paused-run', status: 'paused' } });
+    await vi.waitFor(() =>
+      expect(mocks.send).toHaveBeenCalledWith(process.cwd(), { type: 'run.resume', runId: 'paused-run' }),
+    );
   } finally {
     launch.resolve({ owned: false, status: hostStatusFixture({}) });
     summary.resolve({ id: 'saved', latestRun: { id: 'paused-run', status: 'paused' } });
+    history.resolve({ through: '0', messages: [] });
     await done;
   }
   expect(mocks.send).toHaveBeenCalledWith(process.cwd(), { type: 'run.resume', runId: 'paused-run' });
   expect(mocks.send.mock.calls.some(([, cmd]) => cmd.type === 'session.list')).toBe(false);
+});
+
+it('returns from a cold resume picker on cancellation while the shared Host continues to start', async () => {
+  const launch = deferred<ManagedHost>();
+  const nextSlash = deferred<void>();
+  const picker = new AbortController();
+  const slash = await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
+  mocks.ensureHost.mockReturnValueOnce(launch.promise);
+  promptResumeSession.mockImplementationOnce(async (load) => {
+    try {
+      await load(picker.signal);
+      throw new Error('The picker finished before cancellation');
+    } catch (error) {
+      if (error !== picker.signal.reason) throw error;
+      return null;
+    }
+  });
+  const next = vi.fn(async () => {
+    await nextSlash.promise;
+    return 'continue';
+  });
+  mocks.slash.mockImplementationOnce(slash.handleSlashCommand).mockImplementationOnce(next);
+  submissions = ['/resume', '/help', null];
+  const done = startRepl({ workdir: process.cwd(), sessionId: 'saved' });
+  try {
+    await vi.waitFor(() => expect(promptResumeSession).toHaveBeenCalledOnce());
+    picker.abort();
+    await vi.waitFor(() => expect(next).toHaveBeenCalledOnce());
+    launch.resolve({ owned: false, status: hostStatusFixture({}) });
+    await vi.waitFor(() => expect(model.hostPhase).toBe('attached'));
+    expect(mocks.ensureHost).toHaveBeenCalledOnce();
+    expect(mocks.send.mock.calls.some(([, command]) => command.type === 'session.list')).toBe(false);
+  } finally {
+    launch.resolve({ owned: false, status: hostStatusFixture({}) });
+    nextSlash.resolve();
+    await done;
+  }
 });
 
 it('leaves inherited reasoning defaults for the Host to resolve at submission', async () => {
@@ -2357,19 +2482,23 @@ it('cancels the active run via single Esc soft interrupt and drains queued messa
 it('passes promptResumeSession and paused-run state to /resume in TTY mode', async () => {
   mocks.slash.mockImplementationOnce(async (_line, state, hooks) => {
     expect(hooks.isPausedOrCheckpointedRun?.()).toBe(false);
-    const chosen = await hooks.pickSession?.([
-      {
-        id: 'sess-recent',
-        workspaceId: 'ws',
-        title: 'Recent',
-        status: 'open',
-        createdAt: '2026-11-26T10:00:00.000Z',
-        updatedAt: '2026-11-26T10:00:00.000Z',
-        runCount: 1,
-      },
-    ]);
-    expect(chosen).toBe('sess-recent');
-    state.sessionId = chosen ?? undefined;
+    const chosen = await hooks.browseResumeSessions?.(async () => ({
+      kind: 'page',
+      canLoadMore: false,
+      sessions: [
+        {
+          id: 'sess-recent',
+          workspaceId: 'ws',
+          title: 'Recent',
+          status: 'open',
+          createdAt: '2026-11-26T10:00:00.000Z',
+          updatedAt: '2026-11-26T10:00:00.000Z',
+          runCount: 1,
+        },
+      ],
+    }));
+    expect(chosen).toEqual({ kind: 'selected', id: 'sess-recent' });
+    if (chosen?.kind === 'selected') state.sessionId = chosen.id;
     return 'continue';
   });
   submissions = ['/resume', null];
@@ -2416,6 +2545,7 @@ it('looks up sessions for /resume after a previously paused Run is cancelled', a
   expect(mocks.send).toHaveBeenCalledWith(
     expect.any(String),
     expect.objectContaining({ type: 'session.list' }),
+    { signal: expect.any(AbortSignal) },
   );
   expect(appendEntry).not.toHaveBeenCalledWith('error', expect.stringContaining('INVALID_TRANSITION'));
 });
@@ -2911,6 +3041,140 @@ models = ["new-model"]
     submissions = ['/provider'];
     await startRepl({ workdir: home, profile: 'openai/removed-model' });
   });
+});
+
+it.each(['success', 'failure'] as const)(
+  'keeps a new prompt behind the background provider save and reload (%s)',
+  async (outcome) => {
+    await withTempSaturnHome('saturn-provider-submit-', async (home) => {
+      const profile = 'openai/new-model';
+      const provider = { provider: 'openai', defaultModel: 'new-model', defaultProfile: profile };
+      const startup = hostStatusFixture({
+        epoch: 1,
+        selectedProfile: 'openai/old-model',
+        profiles: [{ name: 'openai/old-model', ready: true }],
+      });
+      const replacement = {
+        owned: true,
+        status: hostStatusFixture({
+          epoch: 2,
+          selectedProfile: profile,
+          profiles: [{ name: profile, ready: true }],
+        }),
+      };
+      const inputRead = deferred<void>();
+      const reloadStarted = deferred<void>();
+      const saving = deferred<void>();
+      const reload = deferred<ManagedHost>();
+      mocks.ensureHost.mockResolvedValueOnce({ owned: false, status: startup });
+      mocks.attach.mockResolvedValue({ cursor: '1', status: 'completed' });
+      mocks.restartProviderHost.mockImplementationOnce(() => {
+        reloadStarted.resolve();
+        return reload.promise;
+      });
+      submissions = ['/provider', 'first prompt', null];
+      mocks.slash.mockImplementationOnce(async (_line, _state, hooks) => {
+        const tui = mocks.createTui.mock.results.at(-1)!.value;
+        const read = tui.waitForSubmission;
+        tui.waitForSubmission = async () => {
+          const value = await read();
+          if (value === 'first prompt') inputRead.resolve();
+          return value;
+        };
+        tui.openProviderWizard.mockImplementationOnce(async (deps: ProviderWizardDeps) => {
+          const transition = deps.runTransition!(async () => {
+            await saving.promise;
+            await writeFile(
+              path.join(home, 'config.toml'),
+              `version = 1
+default_profile = "${profile}"
+[providers.openai]
+base_url = "https://api.openai.com/v1"
+protocol = "openai-responses"
+credential_ref = "env:OPENAI_API_KEY"
+models = ["new-model"]
+`,
+            );
+            try {
+              await deps.onSavedReload!(provider);
+              return { saved: true, ...provider, reloadState: 'active' };
+            } catch {
+              return { saved: true, ...provider, reloadState: 'failed' };
+            }
+          });
+          void transition.then(deps.onBackgroundResult!);
+          return { saved: false, pending: true };
+        });
+        expect(await hooks.openProviderWizard()).toEqual({ saved: false, pending: true });
+        return 'continue';
+      });
+      const received = () => mocks.send.mock.calls.filter(([, command]) => command.type === 'run.submit');
+      const repl = startRepl({ workdir: home, profile: startup.selectedProfile });
+
+      await inputRead.promise;
+      expect(received()).toHaveLength(0);
+      expect(mocks.restartProviderHost).not.toHaveBeenCalled();
+      saving.resolve();
+      await reloadStarted.promise;
+      expect(received()).toHaveLength(0);
+      if (outcome === 'success') reload.resolve(replacement);
+      else reload.reject(new CliError('INVALID_CONFIG'));
+      await repl;
+
+      if (outcome === 'success') {
+        expect(received()).toHaveLength(1);
+        expect(received()[0]?.[1].input).toMatchObject({ profile });
+      } else {
+        expect(received()).toHaveLength(0);
+        expect(restoreInput).toHaveBeenCalledWith('first prompt');
+        expect(appendEntry).toHaveBeenCalledWith('error', expect.stringContaining('Host 重新加载失败'));
+      }
+    });
+  },
+);
+
+it('serializes accepted provider transitions and waits before changing profiles', async () => {
+  const first = deferred<void>();
+  const second = deferred<void>();
+  const firstOperation = vi.fn(async () => {
+    await first.promise;
+    return { saved: true };
+  });
+  const secondOperation = vi.fn(async () => {
+    await second.promise;
+    return { saved: true };
+  });
+  mocks.slash.mockImplementationOnce(async (_line, _state, hooks) => {
+    const tui = mocks.createTui.mock.results.at(-1)!.value;
+    let firstTransition: ReturnType<NonNullable<ProviderWizardDeps['runTransition']>> | undefined;
+    let secondTransition: ReturnType<NonNullable<ProviderWizardDeps['runTransition']>> | undefined;
+    tui.openProviderWizard
+      .mockImplementationOnce(async (deps: ProviderWizardDeps) => {
+        firstTransition = deps.runTransition!(firstOperation);
+        return { saved: false, pending: true };
+      })
+      .mockImplementationOnce(async (deps: ProviderWizardDeps) => {
+        secondTransition = deps.runTransition!(secondOperation);
+        return { saved: false, pending: true };
+      });
+    await hooks.openProviderWizard();
+    await hooks.openProviderWizard();
+    const ready = vi.fn();
+    const waiting = hooks.waitForProviderTransition().then(ready);
+    expect(firstOperation).toHaveBeenCalledOnce();
+    expect(secondOperation).not.toHaveBeenCalled();
+    first.resolve();
+    await firstTransition;
+    expect(secondOperation).toHaveBeenCalledOnce();
+    expect(ready).not.toHaveBeenCalled();
+    second.resolve();
+    await secondTransition;
+    await waiting;
+    expect(ready).toHaveBeenCalledOnce();
+    return 'continue';
+  });
+  submissions = ['/provider', null];
+  await startRepl({ workdir: process.cwd() });
 });
 
 it('defers a connection status update to the newest pending probe', async () => {

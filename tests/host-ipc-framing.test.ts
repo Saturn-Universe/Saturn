@@ -1,9 +1,15 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { connect, createServer } from 'node:net';
 import type { Socket } from 'node:net';
 import { once } from 'node:events';
+import { mkdtemp } from 'node:fs/promises';
+import path from 'node:path';
+import type { EventPosition, RunId, RunState } from '@saturn-universe/core';
 import { maxFrameBytes } from '@saturn-universe/protocol';
 import type { ProtocolReply } from '@saturn-universe/protocol';
+import { openSqliteStore } from '@saturn-universe/storage';
+import { createCommandDispatch } from '../apps/runtime-host/src/command-dispatch.js';
+import { composeRuntime } from '../apps/runtime-host/src/composition.js';
 import { receiveCommands, ReplyWriter } from '../apps/runtime-host/src/ipc.js';
 
 async function exchange(serve: (socket: Socket) => void, send: (socket: Socket) => void) {
@@ -51,6 +57,87 @@ const failure = (requestId: string): ProtocolReply => ({
   ok: false,
   error: { code: 'INVALID_COMMAND', message: 'invalid', retryable: false },
 });
+
+it('serves the run summary over IPC when the details exceed the frame limit', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/run-summary-ipc-'));
+  const store = await openSqliteStore({ filename: path.join(root, 'runtime.sqlite'), instanceId: 'summary' });
+  try {
+    const runtime = await composeRuntime(store, root);
+    const dispatch = createCommandDispatch({
+      execute: runtime.handle,
+      epoch: store.epoch,
+      status: vi.fn(),
+      prepareIdleShutdown: vi.fn(),
+      shutdown: vi.fn(),
+    });
+    try {
+      const runId = 'large-run' as RunId;
+      const state: RunState = {
+        runId,
+        status: 'failed',
+        lastRunSeq: 1,
+        throughPosition: '1' as EventPosition,
+        activeTurnIds: [],
+        blockedTurnIds: [],
+        unresolvedCallIds: [],
+        modelAttempts: 0,
+        toolCallsStarted: 0,
+        stepsStarted: 0,
+        chargedUsage: { inputTokens: 0, outputTokens: 0, accuracy: 'reported' },
+        reservedTokens: 0,
+      };
+      const readRun = vi.spyOn(store.stateReader, 'run').mockResolvedValue(state);
+      const readDetails = vi.spyOn(store, 'runDetails').mockResolvedValue({
+        ...state,
+        steps: [],
+        turns: [],
+        turnResults: {},
+        tools: [],
+        error: { code: 'FAILED', diagnosticId: 'large', message: 'x'.repeat(maxFrameBytes) },
+      });
+      const request = (type: 'run.summary' | 'run.query') =>
+        exchange(
+          (socket) => {
+            const writer = new ReplyWriter(socket);
+            receiveCommands(
+              socket,
+              writer,
+              async (request, connection) => {
+                const reply = await dispatch.submit(request, connection);
+                setImmediate(() => writer.end());
+                return reply;
+              },
+              failure,
+            );
+          },
+          (socket) => {
+            socket.write(
+              JSON.stringify({
+                protocolVersion: 1,
+                requestId: type,
+                commandId: type,
+                command: { type, runId },
+              }) + '\n',
+            );
+          },
+        );
+      await expect(request('run.summary')).resolves.toEqual([
+        { requestId: 'run.summary', ok: true, result: { runId, status: 'failed' } },
+      ]);
+      expect(readRun).toHaveBeenCalledExactlyOnceWith(runId);
+      expect(readDetails).not.toHaveBeenCalled();
+      await expect(request('run.query')).resolves.toMatchObject([
+        { requestId: 'run.query', ok: false, error: { code: 'REPLY_TOO_LARGE' } },
+      ]);
+      expect(readDetails).toHaveBeenCalledExactlyOnceWith(runId);
+    } finally {
+      await dispatch.close();
+      await runtime.close();
+    }
+  } finally {
+    await store.close();
+  }
+}, 15000);
 
 it('drains accepted replies before the byte-limit terminal error and rejects later writes', async () => {
   const payload = 'x'.repeat(maxFrameBytes - 1024);

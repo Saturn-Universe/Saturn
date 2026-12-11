@@ -68,6 +68,40 @@ function createHooks() {
   return { hooks, lines };
 }
 
+it('uses only the lightweight summary for /run', async () => {
+  const signal = new AbortController().signal;
+  const { hooks, lines } = createHooks();
+  const state = { ...createState(), lastRunId: 'current-run' };
+  const request = vi.mocked(client.request);
+  request.mockResolvedValueOnce({
+    requestId: 'summary',
+    ok: true,
+    result: { runId: 'current-run', status: 'completed' },
+  });
+
+  await expect(handleSlashCommand('/run', state, { ...hooks, signal })).resolves.toBe('continue');
+  expect(request).toHaveBeenCalledExactlyOnceWith(
+    state.workdir,
+    { type: 'run.summary', runId: 'current-run' },
+    expect.any(String),
+    undefined,
+    signal,
+  );
+  expect(lines).toEqual(['任务 current-run · completed']);
+});
+
+it('reports an older Host without requesting the full run details', async () => {
+  const { hooks } = createHooks();
+  const request = vi.mocked(client.request).mockRejectedValueOnce(new CliError('INVALID_COMMAND'));
+
+  await expect(handleSlashCommand('/run older-run', createState(), hooks)).rejects.toThrow(
+    '当前 Saturn Host 不支持任务摘要',
+  );
+  expect(request.mock.calls.map(([, command]) => command)).toEqual([
+    { type: 'run.summary', runId: 'older-run' },
+  ]);
+});
+
 it('validates configuration with the Host stopped and reports typos', async () => {
   const { hooks, lines } = createHooks();
   const state = { ...createState(), workdir: testSaturnHome! };
@@ -235,6 +269,71 @@ it('loads and selects the eleventh session without dropping the first page', asy
     focusedId: 'session-11',
   });
   expect(state.sessionId).toBe('session-11');
+});
+
+it.each([false, true])('aborts the resume list and ignores a late page (paging=%s)', async (paging) => {
+  const state = { ...createState(), workspaceId: 'workspace-1' };
+  const { hooks, lines } = createHooks();
+  const controller = new AbortController();
+  const request = vi.mocked(client.request);
+  const sessions = Array.from({ length: 10 }, (_, i) => ({ id: `session-${i + 1}` }));
+  let deliver!: () => void;
+  let capturedSignal: AbortSignal | undefined;
+  if (paging) request.mockResolvedValueOnce({ requestId: 'first', ok: true, result: sessions });
+  request.mockImplementationOnce(
+    (_root, command, _commandId, _timeout, signal) =>
+      new Promise((resolve) => {
+        capturedSignal = signal;
+        expect(command).toEqual({
+          type: 'session.list',
+          workspaceId: 'workspace-1',
+          limit: 10,
+          ...(paging ? { offset: 10 } : {}),
+        });
+        deliver = () => resolve({ requestId: 'late', ok: true, result: [{ id: 'stale-session' }] });
+      }),
+  );
+  let lateResult: Promise<unknown> | undefined;
+  hooks.browseResumeSessions = async (load) => {
+    if (paging) await expect(load(controller.signal)).resolves.toMatchObject({ sessions, canLoadMore: true });
+    lateResult = load(controller.signal).catch((error) => error);
+    await vi.waitFor(() => expect(capturedSignal).toBe(controller.signal));
+    controller.abort();
+    return null;
+  };
+
+  await expect(handleSlashCommand('/resume', state, hooks)).resolves.toBe('continue');
+  expect(capturedSignal?.aborted).toBe(true);
+  deliver();
+  await expect(lateResult).resolves.toBe(controller.signal.reason);
+  expect(request).toHaveBeenCalledTimes(paging ? 2 : 1);
+  expect(lines).toEqual([]);
+});
+
+it('keeps a confirmed session selection independent of the closed resume picker', async () => {
+  const state: ReplState = { ...createState(), workspaceId: 'workspace-1' };
+  const { hooks } = createHooks();
+  const controller = new AbortController();
+  const request = vi.mocked(client.request);
+  request
+    .mockResolvedValueOnce({ requestId: 'list', ok: true, result: [{ id: 'selected' }] })
+    .mockResolvedValueOnce({ requestId: 'open', ok: true, result: { id: 'selected' } });
+  hooks.browseResumeSessions = async (load) => {
+    await load(controller.signal);
+    controller.abort();
+    return { kind: 'selected', id: 'selected' };
+  };
+
+  await expect(handleSlashCommand('/resume', state, hooks)).resolves.toBe('continue');
+  expect(state.sessionId).toBe('selected');
+  expect(request).toHaveBeenNthCalledWith(
+    2,
+    state.workdir,
+    { type: 'session.query', sessionId: 'selected' },
+    expect.any(String),
+    undefined,
+    undefined,
+  );
 });
 
 it('runs /update immediately and rejects update subcommands', async () => {

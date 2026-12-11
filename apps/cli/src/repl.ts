@@ -22,6 +22,7 @@ import type {
   TodoItem,
 } from '@saturn-universe/protocol';
 import { formatDuration } from './duration.js';
+import { withProjectProviderTransitionLock } from './config-lock.js';
 import {
   CliError,
   formatCommandDiagnostic,
@@ -55,6 +56,7 @@ import {
   SLASH_COMMAND_NAMES,
   ensureSessionId,
   ensureWorkspaceId,
+  formatProviderWizardResult,
   handleSlashCommand,
   isCancelCommand,
   isOperatorResponseCommand,
@@ -63,6 +65,8 @@ import {
 } from './slash-commands.js';
 import type { ReplHooks, ReplState, SubmitRunOptions } from './slash-commands.js';
 import type { CliResult } from './results.js';
+import { inspectProviderPresets } from './provider.js';
+import type { ProviderWizardResult } from './tui-provider-wizard.js';
 import { createOrbitalTui } from './tui.js';
 import type {
   HostPhase,
@@ -89,16 +93,19 @@ function createReplSubmissions(state: ReplState) {
     get unconfirmed() {
       return state.sessionId ? pending.get(state.sessionId) : undefined;
     },
-    async submit(input: RunSubmissionInput, text: string, retry: boolean) {
+    async submit(input: RunSubmissionInput, text: string, retry: boolean, signal?: AbortSignal) {
       const attempt = retry ? pending.get(input.sessionId) : { input, text, commandId: randomUUID() };
       if (!attempt) throw new Error('当前会话没有等待确认的提交。');
       try {
-        const result = await retryRunSubmission(attempt.commandId, () =>
-          sendHostCommand(
-            state.workdir,
-            { type: 'run.submit', input: attempt.input },
-            { commandId: attempt.commandId },
-          ),
+        const result = await retryRunSubmission(
+          attempt.commandId,
+          () =>
+            sendHostCommand(
+              state.workdir,
+              { type: 'run.submit', input: attempt.input },
+              signal ? { commandId: attempt.commandId, signal } : { commandId: attempt.commandId },
+            ),
+          signal,
         );
         pending.delete(input.sessionId);
         return result;
@@ -869,9 +876,15 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   let retainedContextTelemetry: AgentContextMetrics | undefined;
   let todos: TodoItem[] = [];
   let exiting = false;
+  const exitController = new AbortController();
+  let confirmExit!: () => void;
+  const exitRequested = new Promise<void>((resolve) => {
+    confirmExit = resolve;
+  });
   const runObserver = createReplRunObserver(state.workdir, state.runCursors, connection.recover);
   let followingRun: string | undefined;
   let pendingRun: Promise<HostCommandResults['run.submit']> | undefined;
+  let providerTransition: Promise<ProviderWizardResult> | undefined;
   let waitingForInput = false;
   let updateDialogOpen = false;
   let scheduledUpdate: SelfUpdatePlan | undefined;
@@ -910,6 +923,11 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       satellites: [{ id: 'main', role: 'main', status: 'idle' }],
       showSidebar: true,
     },
+  });
+  tui.onExit(() => {
+    exiting = true;
+    exitController.abort();
+    confirmExit();
   });
 
   const syncTuiTelemetry = (phaseOverride?: HostPhase) => {
@@ -1331,28 +1349,34 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     return showConnectedHost(host);
   }
 
-  let hostBootPromise: Promise<ManagedHost | undefined> | undefined = connection.launch().then(
-    (host) => {
-      hostBootPromise = undefined;
-      return exiting ? host : adoptLaunchedHost(host);
-    },
-    (error) => {
-      hostBootPromise = undefined;
-      if (exiting) return undefined;
-      const message = formatCliError(error);
-      tui.updateTelemetry({ hostPhase: 'error', hostError: message, warning: message });
-      tui.appendEntry('error', message);
-      return undefined;
-    },
-  );
+  let hostBootPromise: Promise<ManagedHost | undefined> | undefined = connection
+    .launch(exitController.signal)
+    .then(
+      (host) => {
+        hostBootPromise = undefined;
+        return exiting ? host : adoptLaunchedHost(host);
+      },
+      (error) => {
+        hostBootPromise = undefined;
+        if (exiting) return undefined;
+        const message = formatCliError(error);
+        tui.updateTelemetry({ hostPhase: 'error', hostError: message, warning: message });
+        tui.appendEntry('error', message);
+        return undefined;
+      },
+    );
 
   async function ensureConnected(): Promise<ManagedHost> {
+    const signal = exitController.signal;
+    signal.throwIfAborted();
     const booted = hostBootPromise && (await hostBootPromise);
+    signal.throwIfAborted();
     if (booted) return booted;
     if (state.host) {
       if (followingRun || Date.now() - lastHostConnectedAt < 2000) return state.host;
       try {
-        const refreshed = await connection.refreshStatus();
+        const refreshed = await connection.refreshStatus({ signal });
+        signal.throwIfAborted();
         if (refreshed && state.host === refreshed.current) return showConnectedHost(refreshed.current);
         if (state.host) return state.host;
       } catch (error) {
@@ -1361,10 +1385,13 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       }
     }
     tui.updateTelemetry({ hostPhase: 'connecting' });
-    return adoptLaunchedHost(await connection.launch());
+    const launched = await connection.launch(signal);
+    signal.throwIfAborted();
+    return adoptLaunchedHost(launched);
   }
 
   async function restartConnection(targetMode?: string): Promise<HostStatusSnapshot> {
+    await waitForProviderTransition();
     if (followingRun) {
       throw new Error(activeRestartMessage(targetMode));
     }
@@ -1410,12 +1437,34 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     }
   }
 
+  function queueProviderTransition(
+    operation: () => Promise<ProviderWizardResult>,
+    onFailure?: (error: unknown) => ProviderWizardResult,
+  ) {
+    const start = () => withProjectProviderTransitionLock(state.workdir, operation);
+    const transition = (providerTransition ? providerTransition.then(start) : start()).catch(
+      (error: unknown) => onFailure?.(error) ?? { saved: false, saveError: formatCliError(error) },
+    );
+    providerTransition = transition;
+    const clear = () => {
+      if (providerTransition === transition) providerTransition = undefined;
+    };
+    void transition.then(clear, clear);
+    return transition;
+  }
+
+  async function waitForProviderTransition(): Promise<void> {
+    await providerTransition;
+    exitController.signal.throwIfAborted();
+  }
+
   async function followRun(
     runId: string,
     initialAfter = '0',
     initialInputKey?: string,
     submittedSessionId?: string,
   ): Promise<void> {
+    if (exiting) return;
     if (followingRun) throw new Error('当前正在跟随一个任务');
     state.lastRunId = runId;
     followingRun = runId;
@@ -1459,7 +1508,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       (pending) => updateOperatorRequests(runId, pending),
     );
     const modelRead = new AbortController();
-    void sendHostCommand(state.workdir, { type: 'run.model', runId }, { signal: modelRead.signal })
+    const readSignal = AbortSignal.any([modelRead.signal, exitController.signal]);
+    void sendHostCommand(state.workdir, { type: 'run.model', runId }, { signal: readSignal })
       .then((model) => {
         if (!exiting && !modelRead.signal.aborted && model?.modelId) {
           runningModel = model;
@@ -1468,11 +1518,11 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       })
       .catch(() => {});
     void refreshSummary();
-    void refreshHostStatus(modelRead.signal);
+    void refreshHostStatus(readSignal);
     const sandboxTimer =
       state.host?.status.sandbox && state.host.status.sandbox.backend !== 'host'
         ? setInterval(() => {
-            if (Date.now() - lastHostStatusRefresh >= 2000) void refreshHostStatus(modelRead.signal);
+            if (Date.now() - lastHostStatusRefresh >= 2000) void refreshHostStatus(readSignal);
           }, 2000)
         : undefined;
     sandboxTimer?.unref();
@@ -1620,7 +1670,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     try {
       if (initialAfter !== '0') {
         // The plan and earlier turns may precede the cursor when the user reattaches.
-        const options = { signal: modelRead.signal, timeoutMs: 1000 };
+        const options = { signal: readSignal, timeoutMs: 1000 };
         const [team, details] = await Promise.all([
           sendHostCommand(state.workdir, { type: 'team.query', runId }, options).catch(() => undefined),
           sendHostCommand(state.workdir, { type: 'run.query', runId }, options).catch(() => undefined),
@@ -1990,7 +2040,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
               (event.type === 'tool.call.settled' && event.toolName === 'spawn_team'),
           );
           if (sandboxLifecycleEvent || Date.now() - lastHostStatusRefresh >= 2000) {
-            void refreshHostStatus(modelRead.signal);
+            void refreshHostStatus(readSignal);
           }
 
           const draft = page.draft;
@@ -2141,10 +2191,11 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
           state: status === 'failed' && resumableCheckpoint ? 'checkpoint' : 'finished',
         };
       if (status === 'failed' && !result.reportedError) {
-        const details = await sendHostCommand(state.workdir, {
-          type: 'run.query',
-          runId,
-        });
+        const details = await sendHostCommand(
+          state.workdir,
+          { type: 'run.query', runId },
+          { signal: readSignal },
+        );
         if (!exiting && details.error)
           tui.appendEntry('error', `Error: ${formatDiagnosticReference(details.error)}`);
       }
@@ -2235,10 +2286,22 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   async function submitAndFollow(runOptions: SubmitRunOptions, draft?: string, retry = false): Promise<void> {
     if (state.member) throw new Error('请返回主会话提交任务（/team --member main）');
     if (!retry && submissions.unconfirmed) throw new Error(unconfirmedSubmissionMessage);
+    if (providerTransition) {
+      const outcome = await providerTransition;
+      exitController.signal.throwIfAborted();
+      if (!outcome.saved || outcome.reloadState === 'failed') {
+        const restored = draft !== undefined && tui.restoreInput(draft);
+        throw new Error(`模型配置未能切换，任务未提交。${restored ? '输入已放回输入框。' : ''}`);
+      }
+    }
     await ensureConnected();
-    const workspaceId = await ensureWorkspaceId(state);
+    const signal = exitController.signal;
+    signal.throwIfAborted();
+    const workspaceId = await ensureWorkspaceId(state, signal);
+    signal.throwIfAborted();
     const createsSession = !state.sessionId;
-    const sessionId = await ensureSessionId(state);
+    const sessionId = await ensureSessionId(state, undefined, signal);
+    signal.throwIfAborted();
     if (createsSession) bindHistory(sessionId);
 
     const input =
@@ -2255,7 +2318,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       thinking: { label: 'Saturn Orbiting', startedAt: Date.now(), tone: 'thinking' },
     });
     let result: HostCommandResults['run.submit'];
-    pendingRun = submissions.submit(input, runOptions.text, retry);
+    pendingRun = submissions.submit(input, runOptions.text, retry, signal);
     try {
       result = await pendingRun.finally(() => {
         pendingRun = undefined;
@@ -2278,6 +2341,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         await followRun(activeRunId, state.runCursors.get(activeRunId) ?? '0', undefined, sessionId);
       return;
     }
+    if (exiting) return;
     state.lastRunId = result.runId;
     state.hasRunHistory = true;
     state.runCursors.set(result.runId, '0');
@@ -2304,7 +2368,11 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       }
       const running = Boolean(followingRun || pendingRun);
       if (!running && unfinishedRun) {
-        const run = await sendHostCommand(state.workdir, { type: 'run.query', runId: unfinishedRun });
+        const run = await sendHostCommand(
+          state.workdir,
+          { type: 'run.query', runId: unfinishedRun },
+          { signal: exitController.signal },
+        );
         if (!isTerminalRunStatus(run.status)) {
           tui.updateTelemetry({ statusHint: 'Run 尚未结束。任务完成后再更新。' });
           return;
@@ -2337,6 +2405,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
 
   const hooks: ReplHooks = {
     promptMcpSecret: (label) => tui.promptSecret(label),
+    signal: exitController.signal,
     write: (text) => tui.appendEntry('system', text),
     writeLine: (text) => tui.appendEntry('system', text),
     clearScreen: () => tui.clearEntries(),
@@ -2354,7 +2423,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       updateOperatorRequests(runId, operatorRequests);
     },
     ensureConnected,
-    refreshHostStatus: connection.refreshSnapshot,
+    refreshHostStatus: () => connection.refreshSnapshot(exitController.signal),
     isRunActive: () => Boolean(followingRun),
     async steer(content) {
       const agentSessionId = state.member?.agentSessionId;
@@ -2401,27 +2470,28 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       await submitAndFollow({ text: attempt.text }, undefined, true);
       return true;
     },
-    async prepareResume(previewList) {
+    async prepareResume(previewList, signal) {
       const pending = hostBootPromise;
       if (!pending) {
         if (state.sessionId && !sessionSummary) await restoringSummary;
         return;
       }
-      tui.updateTelemetry({ statusHint: '正在启动 Saturn，随后恢复会话' });
+      // The picker already renders its own loading state.
+      if (!signal) tui.updateTelemetry({ statusHint: '正在启动 Saturn，随后恢复会话' });
       try {
         if (previewList) {
-          tui.renderNow();
           const snapshot = readWorkspaceSessionPreview(state.workdir);
           const preview = snapshot && parseSessionListResult(snapshot, undefined, DEFAULT_SESSION_LIST_LIMIT);
-          if (preview) return preview;
+          if (preview?.length) return preview;
         }
         if (!(await pending)) return 'startup-failed';
+        signal?.throwIfAborted();
         if (state.sessionId && !sessionSummary) await restoringSummary;
       } finally {
-        tui.updateTelemetry({ statusHint: undefined });
+        if (!signal) tui.updateTelemetry({ statusHint: undefined });
       }
     },
-    pickSession: (sessions, page) => tui.promptResumeSession?.(sessions, page) ?? Promise.resolve(null),
+    browseResumeSessions: (load) => tui.promptResumeSession?.(load) ?? Promise.resolve(null),
     onRunCancelRequested(runId) {
       if (state.lastRunId !== runId) return;
       if (unfinishedRun === runId) unfinishedRun = undefined;
@@ -2448,6 +2518,18 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       tui.openProviderWizard({
         workdir: state.workdir,
         ...(hostOptions.config ? { configFile: hostOptions.config } : {}),
+        inspectPresets: async (root, env, signal) => {
+          await providerTransition;
+          signal?.throwIfAborted();
+          return inspectProviderPresets(root, env, signal);
+        },
+        runTransition: queueProviderTransition,
+        onBackgroundResult(result) {
+          if (exiting) return;
+          const message = formatProviderWizardResult(result);
+          if (message)
+            tui.appendEntry(!result.saved || result.reloadState === 'failed' ? 'error' : 'system', message);
+        },
         onSavedReload: async ({ defaultProfile }) => {
           if (followingRun) return 'deferred';
           const { loadProviderConfiguration } = await import('@saturn-universe/runtime-host');
@@ -2473,6 +2555,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
           syncTuiTelemetry();
         },
       }),
+    waitForProviderTransition,
     switchMode: restartConnection,
     restartHost: restartConnection,
     getNavigationSignal: () => navigationAbort?.signal,
@@ -2598,12 +2681,12 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     }
   });
 
-  try {
+  async function consumeSubmissions() {
     while (!exiting && !readyUpdate) {
       waitingForInput = true;
       const rawLine = await tui.waitForSubmission();
       waitingForInput = false;
-      if (rawLine === null || readyUpdate) break;
+      if (exiting || rawLine === null || readyUpdate) break;
       const trimmed = rawLine.trim();
       if (!trimmed) continue;
       const hasResumableWork =
@@ -2618,19 +2701,25 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         if (command) {
           tui.appendEntry('user', trimmed);
           const action = await handleSlashCommand(command, state, hooks);
-          if (action === 'exit') break;
+          if (exiting || action === 'exit') break;
           syncTuiTelemetry(state.host ? (state.host.owned ? 'ready' : 'attached') : 'connecting');
         } else {
           await submitAndFollow({ text: trimmed }, rawLine);
         }
       } catch (error) {
+        if (exiting) break;
         if (!command) tui.appendEntry('user', trimmed);
         tui.appendEntry('error', formatCliError(error));
       }
       if (scheduledUpdate && !unfinishedRun) readyUpdate = scheduledUpdate;
     }
+  }
+
+  try {
+    await Promise.race([exitRequested, consumeSubmissions()]);
   } finally {
     exiting = true;
+    exitController.abort();
     clearTimeout(operatorRefreshTimer);
     clearInterval(gatewayTimer);
     stopUpdateNotice();
@@ -2638,8 +2727,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     navigationAbort?.abort();
     sessionToken.abort();
     for (const { loader } of viewHistory.values()) loader.close();
-    tui.leave();
-    await hostBootPromise;
+    await tui.leave();
     if (state.sessionId) {
       process.stdout.write(
         `\n会话已保存，使用以下命令恢复会话：\n  ${formatResumeCommand(state.workdir, state.sessionId)}\n`,
