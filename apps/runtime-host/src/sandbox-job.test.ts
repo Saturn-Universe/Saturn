@@ -69,7 +69,9 @@ it('reuses a managed process, scopes its handle and publishes complete binary ou
   const task = defineSandboxJob('reports', definition, services);
   const [a, b] = await Promise.all([task.start(ctx), task.start(ctx)]);
   expect(a.handle).toBe(b.handle);
-  expect(await readdir(path.join(root, 'processes'))).toHaveLength(1);
+  // The supervisor may still be staging an atomic update of the same journal.
+  const journal = await readdir(path.join(root, 'processes'));
+  expect(journal.filter((name) => /^[a-f0-9]{64}\.json$/.test(name))).toHaveLength(1);
   await expect(
     task.read({ ...ctx, agentSessionId: 'other' as ToolContext['agentSessionId'] }, a.handle),
   ).rejects.toMatchObject({ code: 'PROCESS_NOT_FOUND' });
