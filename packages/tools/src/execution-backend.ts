@@ -157,6 +157,8 @@ export function hostShellInvocation(command: string): {
   if (process.platform === 'win32') {
     const script = [
       '$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+      // Load the OS modules directly so common cmdlets do not trigger a search of installed modules.
+      'Import-Module -Name "$PSHOME\\Modules\\Microsoft.PowerShell.Management", "$PSHOME\\Modules\\Microsoft.PowerShell.Utility" -ErrorAction Stop',
       command,
       'if ($?) { exit 0 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1',
     ].join('\n');

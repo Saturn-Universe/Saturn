@@ -739,6 +739,28 @@ describe('workspace tools', () => {
   it('runs shell syntax with a workspace-only cwd and returns its non-zero exit', () =>
     checkShellFileTransform());
 
+  it.runIf(process.platform === 'win32')(
+    'runs built-in Windows shell cmdlets without module discovery',
+    async () => {
+      const { root, byName } = await makeWorkspace();
+      await writeFile(path.join(root, 'input.txt'), 'shell payload');
+      const command = [
+        "$PSModuleAutoLoadingPreference = 'None'",
+        "$payload = Get-Content -ErrorAction Stop -LiteralPath 'input.txt'",
+        'Write-Output -ErrorAction Stop $payload.ToUpperInvariant()',
+        'exit 7',
+      ].join('; ');
+      await expect(runTool(byName.get('shell')!, { command }, root)).resolves.toMatchObject({
+        effect: 'applied',
+        outcome: {
+          status: 'success',
+          content: [{ text: expect.stringContaining('SHELL PAYLOAD') }],
+          data: { exitCode: 7 },
+        },
+      });
+    },
+  );
+
   it.runIf(traceWindowsShell)('matches the same shell result with a module-qualified WinPS built-in', () =>
     checkShellFileTransform('winps-qualified'),
   );
