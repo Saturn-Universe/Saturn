@@ -1,9 +1,10 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { expect, it, vi } from 'vitest';
 import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
@@ -35,7 +36,7 @@ async function testWorkspace() {
     return result.result;
   }
 
-  return { home, cli, state, remove: () => rm(root, { recursive: true, force: true }) };
+  return { home, env, cli, state, remove: () => rm(root, { recursive: true, force: true }) };
 }
 
 it('shares one detached daemon across simultaneous starts, issues fresh links, and recovers from stale state', async () => {
@@ -129,6 +130,69 @@ it('reports an occupied TCP port and leaves no daemon state', async () => {
     await remove();
   }
 }, 15_000);
+
+it('reaps an unresponsive gateway after its authenticated shutdown acknowledgment', async () => {
+  const { env, cli, state, remove } = await testWorkspace();
+  const modulePath = env.SATURN_TEST_RELEASE
+    ? path.join(env.SATURN_TEST_RELEASE, 'node_modules/@saturn-universe/web-gateway/dist/state.js')
+    : path.resolve('apps/web-gateway/dist/state.js');
+  const script = `
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { gatewayPaths, newToken, publishGatewayState, tryGatewayLock } from ${JSON.stringify(pathToFileURL(modulePath).href)};
+const home = process.env.SATURN_HOME;
+const unlock = tryGatewayLock(home);
+if (!unlock) throw new Error('Fixture lock is already owned');
+process.once('exit', unlock);
+const state = { pid: process.pid, host: '127.0.0.1', port: 0, epoch: randomUUID(), version: 'test',
+  startedAt: new Date().toISOString(), controlToken: newToken(), logPath: gatewayPaths(home).log };
+const server = createServer(async (request, response) => {
+  if (request.url === '/internal/health') {
+    const { pid, epoch, version, host, port } = state;
+    response.end(JSON.stringify({ pid, epoch, version, host, port, uptimeMs: 0 }));
+    return;
+  }
+  let body = '';
+  for await (const chunk of request) body += chunk;
+  if (request.url !== '/internal/shutdown' || request.headers['x-saturn-control-token'] !== state.controlToken ||
+    JSON.parse(body).expectedEpoch !== state.epoch) {
+    response.writeHead(403).end();
+    return;
+  }
+  response.end(JSON.stringify({ stopping: true }));
+});
+server.listen(0, state.host);
+await once(server, 'listening');
+state.port = server.address().port;
+await publishGatewayState(home, state);
+console.log('ready');
+`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+    env,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  const exited = once(child, 'exit');
+  try {
+    await Promise.race([
+      once(child.stdout, 'data'),
+      exited.then(() => {
+        throw new Error('Fixture exited before readiness');
+      }),
+    ]);
+    const started = performance.now();
+    expect((await cli('shutdown', 'web')).webShutdown).toEqual({ stopped: true, alreadyStopped: false });
+    expect(performance.now() - started).toBeGreaterThanOrEqual(4900);
+    await exited;
+    await expect(stat(state)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await cli('shutdown', 'web')).webShutdown.alreadyStopped).toBe(true);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited.catch(() => undefined);
+    await remove();
+  }
+}, 20_000);
 
 it.runIf(process.platform !== 'win32')(
   'handles a SIGTERM with the same graceful cleanup as an HTTP shutdown',

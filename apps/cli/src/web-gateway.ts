@@ -284,12 +284,15 @@ export async function shutdownWebGateway(): Promise<{ stopped: boolean; alreadyS
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
       }
-      const killDeadline = performance.now() + 1500;
-      while (performance.now() < killDeadline && (await processAlive(pid))) await delay(pollMs);
     }
-    const left = await readGatewayState(home);
-    if (left?.epoch !== epoch || (await cleanupStopped(home)))
-      return { stopped: true, alreadyStopped: false };
+    const cleanupDeadline = performance.now() + 1500;
+    do {
+      const left = await readGatewayState(home);
+      if (left?.epoch !== epoch || (await cleanupStopped(home)))
+        return { stopped: true, alreadyStopped: false };
+      // Windows can report a terminated process before its file handles have been closed.
+      await delay(pollMs);
+    } while (performance.now() < cleanupDeadline);
   } else if (await cleanupStopped(home)) {
     return { stopped: true, alreadyStopped: true };
   }
