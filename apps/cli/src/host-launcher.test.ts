@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { workspaceHashKey } from '@saturn-universe/protocol';
 import { hostStatusFixture } from '../test-fixtures/host-status.js';
@@ -23,6 +23,47 @@ vi.mock('./client.js', async (importOriginal) => {
     ...actual,
     request: vi.fn(actual.request),
   };
+});
+
+it.each([false, true])('bounds launcher cancellation and preserves a permitted Host (%s)', async (permit) => {
+  const root = await mkdtemp(path.resolve('.tmp/host-startup-handoff-'));
+  const script = path.join(root, 'host.mjs');
+  const marker = path.join(root, 'started');
+  const stop = path.join(root, 'stop');
+  await writeFile(
+    script,
+    `import { existsSync, writeFileSync } from 'node:fs';
+const markStarted = () => writeFileSync(${JSON.stringify(marker)}, String(process.pid));
+const timer = setInterval(() => { if (existsSync(${JSON.stringify(stop)})) clearInterval(timer); }, 20);
+setTimeout(() => clearInterval(timer), 4000).unref();
+process.on('SIGTERM', () => {});
+if (${permit}) {
+  process.once('message', (message) => { if (message === 'saturn:host-start') markStarted(); });
+  process.send('saturn:host-prepared');
+} else markStarted();`,
+  );
+  vi.stubEnv('SATURN_HOST_ENTRY', script);
+  const request = vi.mocked(client.request).mockRejectedValue(new CliError('HOST_UNAVAILABLE'));
+  const controller = new AbortController();
+  const startup = ensureHost(root, { detach: true }, controller.signal);
+  const outcome = startup.catch((error: unknown) => error);
+  try {
+    const pid = await vi.waitFor(async () => Number(await readFile(marker, 'utf8')), { timeout: 2000 });
+    const reason = new Error('Stop waiting for startup');
+    controller.abort(reason);
+    await expect(outcome).resolves.toBe(reason);
+    if (permit) expect(process.kill(pid, 0)).toBe(true);
+    else await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/), { timeout: 2000 });
+    expect(request.mock.calls.map(([, command]) => command)).toEqual([{ type: 'host.status' }]);
+    await writeFile(stop, '');
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/), { timeout: 2000 });
+  } finally {
+    controller.abort();
+    await outcome;
+    await writeFile(stop, '');
+    request.mockReset();
+    vi.unstubAllEnvs();
+  }
 });
 
 describe('buildHostSpawnEnv', () => {

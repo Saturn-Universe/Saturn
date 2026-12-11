@@ -62,7 +62,8 @@ export function createReplHostConnection(state: ReplHostState, initialOptions: H
   }
 
   return {
-    launch: () => ensureHost(state.workdir, launchOptions),
+    launch: (signal?: AbortSignal) =>
+      signal ? ensureHost(state.workdir, launchOptions, signal) : ensureHost(state.workdir, launchOptions),
     accept,
     async recover(code: string, signal: AbortSignal): Promise<void> {
       signal.throwIfAborted();
@@ -78,8 +79,8 @@ export function createReplHostConnection(state: ReplHostState, initialOptions: H
       }
     },
     refreshStatus,
-    async refreshSnapshot(): Promise<HostStatusSnapshot | undefined> {
-      await refreshStatus({ merge: true });
+    async refreshSnapshot(signal?: AbortSignal): Promise<HostStatusSnapshot | undefined> {
+      await refreshStatus({ merge: true, ...(signal ? { signal } : {}) });
       return state.host?.status;
     },
     async restart(targetMode?: string): Promise<ManagedHost> {

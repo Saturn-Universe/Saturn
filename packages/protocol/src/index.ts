@@ -358,6 +358,7 @@ const commandSchema = z.discriminatedUnion('type', [
     offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
   }),
   z.strictObject({ type: z.literal('run.model'), runId: brandedId<'run'>() }),
+  z.strictObject({ type: z.literal('run.summary'), runId: brandedId<'run'>() }),
   z.strictObject({ type: z.literal('run.timeline'), runId: brandedId<'run'>(), after: position }),
   z.strictObject({ type: z.literal('run.query'), runId: brandedId<'run'>() }),
   z.strictObject({ type: z.literal('team.query'), runId: brandedId<'run'>() }),

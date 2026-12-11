@@ -23,11 +23,15 @@ export interface McpServerMeta {
 
 export { parseHostArguments } from './host-arguments.js';
 
-async function readOptionalUserCatalog(env: NodeJS.ProcessEnv): Promise<ProviderCatalog | undefined> {
+async function readOptionalUserCatalog(
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+): Promise<ProviderCatalog | undefined> {
   try {
-    const text = await readFile(userConfigPath(env), 'utf8');
+    const text = await readFile(userConfigPath(env), { encoding: 'utf8', ...(signal ? { signal } : {}) });
     return parseProviderToml(text);
   } catch {
+    signal?.throwIfAborted();
     return undefined;
   }
 }
@@ -54,6 +58,7 @@ export async function loadProviderConfiguration(
   root: string,
   explicitFile?: string,
   env: NodeJS.ProcessEnv = process.env,
+  signal?: AbortSignal,
 ) {
   if (explicitFile && path.extname(explicitFile).toLowerCase() !== '.toml') throw invalid();
   const userFilename = userConfigPath(env);
@@ -84,8 +89,9 @@ export async function loadProviderConfiguration(
     const filename = path.resolve(candidate.filename);
     let text: string;
     try {
-      text = await readFile(filename, 'utf8');
+      text = await readFile(filename, { encoding: 'utf8', ...(signal ? { signal } : {}) });
     } catch (error) {
+      signal?.throwIfAborted();
       if (optional && (error as NodeJS.ErrnoException).code === 'ENOENT') continue;
       throw invalid();
     }
@@ -98,7 +104,7 @@ export async function loadProviderConfiguration(
   const usesUserFile =
     configPath !== undefined &&
     normalizeWorkspaceTrustPath(configPath) === normalizeWorkspaceTrustPath(userFilename);
-  const userCatalog = usesUserFile ? resolvedCatalog : await readOptionalUserCatalog(env);
+  const userCatalog = usesUserFile ? resolvedCatalog : await readOptionalUserCatalog(env, signal);
   const workspace = configSource === 'workspace' ? resolvedCatalog : undefined;
   let catalog = resolvedCatalog;
   const userProfileNames = new Set<string>();

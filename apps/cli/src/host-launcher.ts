@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { access, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { Socket } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -30,6 +31,7 @@ export interface ManagedHost {
 export const DEFAULT_HOST_READY_TIMEOUT_MS = 60_000;
 const HOST_SHUTDOWN_TIMEOUT_MS = 24_000;
 const HOST_SHUTDOWN_REQUEST_TIMEOUT_MS = 2000;
+const HOST_STARTUP_CANCEL_GRACE_MS = 200;
 
 export function resolveHostReadyTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env.SATURN_HOST_READY_TIMEOUT_MS?.trim();
@@ -176,6 +178,23 @@ function waitForChildExit(child: ChildProcess): Promise<void> {
   });
 }
 
+function stopUnreadyChild(child: ChildProcess): Promise<void> {
+  if (!child.pid || !childIsRunning(child)) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      child.off('exit', finish);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      if (childIsRunning(child)) child.kill('SIGKILL');
+      finish();
+    }, HOST_STARTUP_CANCEL_GRACE_MS);
+    child.once('exit', finish);
+    child.kill();
+  });
+}
+
 async function probeHost(
   root: string,
   options: HostLaunchOptions | undefined,
@@ -223,6 +242,7 @@ async function connectOrLaunchHost(
   const timeoutMs = resolveHostReadyTimeoutMs();
   const timeout = AbortSignal.timeout(timeoutMs);
   const startup = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const gatedStartup = Boolean(options.detach && signal);
   const deadline = performance.now() + timeoutMs;
   try {
     startup.throwIfAborted();
@@ -241,7 +261,7 @@ async function connectOrLaunchHost(
 
     const hostEntry = await resolveHostEntry();
     try {
-      return await launchHost(workspace, hostEntry, options, startup);
+      return await launchHost(workspace, hostEntry, options, startup, gatedStartup);
     } catch (error) {
       startup.throwIfAborted();
       if (!waitForContender || !(error instanceof CliError) || error.code !== 'WORKSPACE_OWNED') throw error;
@@ -262,7 +282,7 @@ async function connectOrLaunchHost(
       }
       if (performance.now() >= nextTakeoverAt) {
         try {
-          return await launchHost(workspace, hostEntry, options, startup);
+          return await launchHost(workspace, hostEntry, options, startup, gatedStartup);
         } catch (error) {
           startup.throwIfAborted();
           if (!(error instanceof CliError) || error.code !== 'WORKSPACE_OWNED') throw error;
@@ -285,6 +305,7 @@ async function launchHost(
   hostEntry: string,
   options: HostLaunchOptions,
   signal: AbortSignal,
+  gatedStartup: boolean,
 ): Promise<ManagedHost> {
   signal.throwIfAborted();
   const flags: string[] = [];
@@ -295,16 +316,44 @@ async function launchHost(
   if (options.allowUnsafeSandboxFallback) flags.push('--allow-unsafe-sandbox-fallback');
 
   const child = spawn(process.execPath, [hostEntry, root, ...flags], {
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: gatedStartup ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
     detached: Boolean(options.detach),
-    env: buildHostSpawnEnv(process.env),
+    env: buildHostSpawnEnv(gatedStartup ? { ...process.env, SATURN_HOST_STARTUP_HANDOFF: '1' } : process.env),
   });
+  const stdout = child.stdout!;
+  const stderr = child.stderr!;
+
+  function releaseChild() {
+    if (child.connected) child.disconnect();
+    stdout.destroy();
+    stderr.destroy();
+    child.unref();
+  }
 
   let stdoutBuffer = '';
   let stderrBuffer = '';
   const status = await new Promise<HostStatusSnapshot | undefined>((resolve, reject) => {
     let settled = false;
+    let permitted = false;
+
+    function ready(value: unknown) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(parseHostStatusResult(value));
+    }
+
+    function onMessage(message: unknown) {
+      if (settled || !child.connected) return;
+      if (message === 'saturn:host-prepared' && !permitted) {
+        // The child cannot accept commands before this message. Once sent, it may serve other clients.
+        permitted = true;
+        child.send('saturn:host-start', () => {});
+      } else if (permitted && message && typeof message === 'object' && 'saturnHostReady' in message) {
+        ready(message.saturnHostReady);
+      }
+    }
 
     const onStdout = (chunk: Buffer | string) => {
       stdoutBuffer += String(chunk);
@@ -321,11 +370,7 @@ async function launchHost(
             !Array.isArray(parsed) &&
             (parsed as Record<string, unknown>).ready === true
           ) {
-            if (!settled) {
-              settled = true;
-              cleanup();
-              resolve(parseHostStatusResult((parsed as Record<string, unknown>).status));
-            }
+            ready((parsed as Record<string, unknown>).status);
             return;
           }
         } catch {
@@ -355,23 +400,40 @@ async function launchHost(
       if (settled) return;
       settled = true;
       cleanup();
-      child.stdout.resume();
-      child.stderr.resume();
+      // A spawn or kill error can still arrive as the abort path releases the child.
+      child.once('error', () => {});
+      stdout.resume();
+      stderr.resume();
+      if (gatedStartup) {
+        if (permitted) {
+          // Allow the committed Host to finish starting even if it has not sent its status yet.
+          if (stdout instanceof Socket) stdout.unref();
+          if (stderr instanceof Socket) stderr.unref();
+          child.channel?.unref();
+          child.unref();
+        } else {
+          void stopUnreadyChild(child).then(releaseChild);
+        }
+        reject(signal.reason);
+        return;
+      }
       const exited = waitForChildExit(child);
       if (childIsRunning(child)) child.kill();
       void exited.then(() => reject(signal.reason), reject);
     };
 
     const cleanup = () => {
-      child.stdout.off('data', onStdout);
-      child.stderr.off('data', onStderr);
+      stdout.off('data', onStdout);
+      stderr.off('data', onStderr);
+      child.off('message', onMessage);
       child.off('error', onError);
       child.off('close', onClose);
       signal.removeEventListener('abort', onAbort);
     };
 
-    child.stdout.on('data', onStdout);
-    child.stderr.on('data', onStderr);
+    stdout.on('data', onStdout);
+    stderr.on('data', onStderr);
+    if (gatedStartup) child.on('message', onMessage);
     child.once('error', onError);
     child.once('close', onClose);
     signal.addEventListener('abort', onAbort, { once: true });
@@ -379,8 +441,8 @@ async function launchHost(
   });
 
   // Drain remaining stdio streams so child buffers never block.
-  child.stdout.resume();
-  child.stderr.resume();
+  stdout.resume();
+  stderr.resume();
   if (!status) {
     const exited = waitForChildExit(child);
     if (childIsRunning(child)) child.kill();
@@ -409,17 +471,13 @@ async function launchHost(
         }
         await exited;
       }
-      child.stdout.destroy();
-      child.stderr.destroy();
+      stdout.destroy();
+      stderr.destroy();
     })();
     return stopPromise;
   };
 
-  if (options.detach) {
-    child.stdout.destroy();
-    child.stderr.destroy();
-    child.unref();
-  }
+  if (options.detach) releaseChild();
   return { owned: true, status, stop };
 }
 

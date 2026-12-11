@@ -2412,6 +2412,7 @@ export type HostCommand =
       readonly offset: number;
     }
   | { readonly type: 'run.model'; readonly runId: RunId }
+  | { readonly type: 'run.summary'; readonly runId: RunId }
   | { readonly type: 'run.timeline'; readonly runId: RunId; readonly after: EventPosition }
   | {
       readonly type: 'board.action';

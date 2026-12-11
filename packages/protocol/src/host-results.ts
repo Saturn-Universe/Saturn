@@ -1,4 +1,8 @@
-import { DEFAULT_SESSION_LIST_LIMIT } from '@saturn-universe/core';
+import {
+  DEFAULT_SESSION_LIST_LIMIT,
+  nonTerminalRunStatuses,
+  terminalRunStatuses,
+} from '@saturn-universe/core';
 import type {
   ApprovalId,
   EventPosition,
@@ -44,6 +48,7 @@ export interface HostCommandResults {
   readonly 'host.status': HostStatusSnapshot;
   readonly 'host.shutdown': Readonly<z.output<typeof hostShutdown>>;
   readonly 'run.model': ModelDisplay;
+  readonly 'run.summary': Readonly<z.output<typeof runSummary>>;
   readonly 'run.submit': Readonly<Wire<z.output<typeof runSubmission>>>;
   readonly 'run.resume': Readonly<z.output<typeof runResume>>;
   readonly 'run.cancel': Readonly<Wire<z.output<typeof runCancellation>>>;
@@ -84,6 +89,10 @@ const workspaceCreation = z.object({ workspaceId, cursor });
 const sessionCreation = z.object({ sessionId: z.custom<Session['id']>(hasIdentifier), cursor });
 const sessionModeSelection = sessionCreation.extend({ mode: modeSummary, cursor: eventPosition });
 const runId = z.custom<RunId>(hasIdentifier);
+const runSummary = z.strictObject({
+  runId,
+  status: z.enum([...nonTerminalRunStatuses, ...terminalRunStatuses]),
+});
 const runSubmission = z.object({ runId, turnId: z.custom<TurnId>(hasIdentifier), cursor });
 const runResume = z.object({ runId, cursor: eventPosition });
 const operatorResponseReceipt = runResume.extend({
@@ -130,6 +139,10 @@ export function validHostCommandResult(command: HostCommand, result: unknown): b
       return hostShutdown.safeParse(result).success;
     case 'run.model':
       return modelDisplaySchema.safeParse(result).success;
+    case 'run.summary': {
+      const summary = runSummary.safeParse(result);
+      return summary.success && summary.data.runId === command.runId;
+    }
     case 'agent.message': {
       const receipt = deliveryReceipt.safeParse(result);
       return (

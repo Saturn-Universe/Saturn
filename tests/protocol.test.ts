@@ -1,5 +1,11 @@
 import { it, expect, describe } from 'vitest';
-import { decodeCommand, decodeReply, encodeReply, maxFrameBytes } from '@saturn-universe/protocol';
+import {
+  decodeCommand,
+  decodeReply,
+  encodeReply,
+  maxFrameBytes,
+  validHostCommandResult,
+} from '@saturn-universe/protocol';
 import { config } from './fixtures/event-fixtures.js';
 import { RuntimeError, validateArtifactRef } from '@saturn-universe/core';
 import { readFile } from 'node:fs/promises';
@@ -85,6 +91,7 @@ describe('protocol entry contracts', () => {
     { type: 'workspace.query' },
     { type: 'session.query', sessionId: 's' },
     { type: 'run.query', runId: 'r' },
+    { type: 'run.summary', runId: 'r' },
     { type: 'surface.query', agentSessionId: 'a' },
     { type: 'context.query', runId: 'r' },
     { type: 'host.status' },
@@ -128,6 +135,19 @@ describe('protocol entry contracts', () => {
     rejects(() => decode({ ...command, extra: true }), 'INVALID_COMMAND');
     // Every branch has a discriminator; required fields are checked separately below.
     rejects(() => decode({ ...command, type: 'unsupported' }), 'INVALID_COMMAND');
+  });
+
+  it('validates the run summary status, run identity and compact result shape', () => {
+    const { command } = decode({ type: 'run.summary', runId: 'r' });
+    expect(validHostCommandResult(command, { runId: 'r', status: 'completed' })).toBe(true);
+    for (const invalid of [
+      { runId: 'different', status: 'completed' },
+      { runId: 'r', status: 'unknown' },
+      { runId: 'r', status: 'completed', tools: [] },
+    ]) {
+      expect(validHostCommandResult(command, invalid)).toBe(false);
+    }
+    rejects(() => decode({ type: 'run.summary', runId: '' }), 'INVALID_COMMAND');
   });
 
   it('rejects missing, invalid and oversized command data', () => {

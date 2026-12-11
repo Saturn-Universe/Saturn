@@ -58,8 +58,12 @@ export interface ProviderPresetStatus {
 export async function inspectProviderPresets(
   root: string,
   env: NodeJS.ProcessEnv = process.env,
+  signal?: AbortSignal,
 ): Promise<readonly ProviderPresetStatus[]> {
-  const [used, credentials] = await Promise.all([layeredProviderNames(env), resolveCredentialMap(root, env)]);
+  const [used, credentials] = await Promise.all([
+    layeredProviderNames(env, signal),
+    resolveCredentialMap(root, env, signal),
+  ]);
   return addPresets.map((preset) => {
     const envKey = providerPresetCredentialKeys(preset).find((key) => credentials.values.get(key)?.trim());
     const envValue = envKey ? credentials.values.get(envKey) : undefined;
@@ -74,8 +78,9 @@ export async function inspectProviderPresets(
 export async function suggestCustomProviderName(
   baseUrl: string,
   env: NodeJS.ProcessEnv = process.env,
+  signal?: AbortSignal,
 ): Promise<{ readonly suggestion: string; readonly used: ReadonlySet<string> }> {
-  const used = await layeredProviderNames(env);
+  const used = await layeredProviderNames(env, signal);
   const host = new URL(baseUrl).hostname.replace(/^\[|\]$/g, '');
   let n = 1;
   while (used.has(`custom-${n}`)) n++;
@@ -598,17 +603,19 @@ async function requestModelTest(
   model: string,
   protocol: ProviderProtocol,
   vision?: ReturnType<typeof createVisionProbe>,
+  signal?: AbortSignal,
 ) {
   const endpoint = normalizeProviderBaseUrl(baseUrl);
   if (!endpoint) throw new AuthError('EndPoint 需要完整的 HTTP 或 HTTPS URL。', 'USAGE');
   if (!key && !isLoopbackProviderEndpoint(endpoint)) throw new AuthError('远程服务需要 API Key。', 'USAGE');
   const url = new URL(endpoint);
   const { path, headers, body } = modelTestRequest(protocol, key, model, vision);
+  const timeout = AbortSignal.timeout(15000);
   try {
     return await fetch(endpoint + path, {
       method: 'POST',
       redirect: 'error',
-      signal: AbortSignal.timeout(15000),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       headers: {
         'Content-Type': 'application/json',
         'User-Agent': saturnUserAgent,
@@ -619,6 +626,7 @@ async function requestModelTest(
       body: JSON.stringify(body),
     });
   } catch {
+    signal?.throwIfAborted();
     throw new AuthError('服务连接超时或地址不可达，请检查地址后重试。');
   }
 }
@@ -628,8 +636,9 @@ export async function testModel(
   key: string,
   model: string,
   protocol: ProviderProtocol = 'openai-responses',
+  signal?: AbortSignal,
 ) {
-  const response = await requestModelTest(baseUrl, key, model, protocol);
+  const response = await requestModelTest(baseUrl, key, model, protocol, undefined, signal);
   if (!response.ok) {
     await response.body?.cancel();
     if ([401, 403].includes(response.status)) throw new AuthError('密钥无效或没有使用此模型的权限。');

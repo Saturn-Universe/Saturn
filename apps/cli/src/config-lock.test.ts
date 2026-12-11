@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { withProjectProviderTransitionLock } from './config-lock.js';
 import { updateUserConfigToml } from './user-config.js';
 
 let home: string;
@@ -67,6 +68,40 @@ await withUserConfigLock({ env: process.env }, async () => {
     if (holder.exitCode === null && holder.signalCode === null) holder.kill('SIGKILL');
     await exited;
     await editing?.catch(() => {});
+  }
+});
+
+it('allows only one provider save and reload per workspace across processes', async () => {
+  const module = new URL('../dist/config-lock.js', import.meta.url).href;
+  const holder = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import { withProjectProviderTransitionLock } from ${JSON.stringify(module)};
+await withProjectProviderTransitionLock(process.cwd(), async () => {
+  const released = new Promise(resolve => process.stdin.once('data', resolve));
+  process.stdout.write('reloading');
+  await released;
+  process.stdin.pause();
+});`,
+    ],
+    { cwd: home, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+  );
+  const exited = once(holder, 'close');
+  let next: Promise<string> | undefined;
+  try {
+    const ready = await Promise.race([once(holder.stdout, 'data'), exited.then(() => [])]);
+    expect(String(ready[0])).toBe('reloading');
+    next = withProjectProviderTransitionLock(home, async () => 'switched');
+    expect(await Promise.race([next, delay(100, 'waiting')])).toBe('waiting');
+    holder.stdin.end('release');
+    await expect(next).resolves.toBe('switched');
+    expect(await exited).toEqual([0, null]);
+  } finally {
+    if (holder.exitCode === null && holder.signalCode === null) holder.kill('SIGKILL');
+    await exited;
+    await next?.catch(() => {});
   }
 });
 

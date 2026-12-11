@@ -49,6 +49,8 @@ saturn
 
 > 看看这个项目怎么启动，给第一次接手它的同事写一段本地运行说明。
 
+想暂时关闭界面，可输入 `/exit`。已经提交的任务会由工作区 Host 继续执行。再次运行 `saturn` 后，用 `/resume` 打开原来的会话。详见 [TUI 使用指南](https://saturn-universe.github.io/Saturn-docs/guide/tui-and-workflow)。
+
 脚本也可以用 `saturn exec --text-file task.md --permission-mode strict` 执行 UTF-8 任务文件。文件输入与管道输入可通过 npm 的 `dev` 通道试用。详见 [CLI 命令参考](https://saturn-universe.github.io/Saturn-docs/reference/cli-and-slash)。
 
 <details>

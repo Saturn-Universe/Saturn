@@ -29,6 +29,7 @@ export function createTerminalInput(
   wheel: (event: TerminalWheelEvent) => void,
   select?: (event: TerminalSelectionEvent) => void,
   rightClick?: (event: TerminalRightClickEvent) => void,
+  escape?: () => void,
 ) {
   let decoder = new StringDecoder('utf8');
   let pending = '';
@@ -38,7 +39,8 @@ export function createTerminalInput(
     const partial = pending;
     pending = '';
     // A truncated mouse report has no keyboard meaning. A bare Escape still does.
-    if (partial && !partial.startsWith(mousePrefix)) keyboard(partial);
+    if (partial === '\x1b' && escape) escape();
+    else if (partial && !partial.startsWith(mousePrefix)) keyboard(partial);
   }
 
   return {
