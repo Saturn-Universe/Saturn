@@ -238,29 +238,6 @@ describe('createContinuationCompletionPolicy', () => {
     });
   });
 
-  it('branches on repeated failed verification despite successful inspection between failures', async () => {
-    const surface = makeSurface([
-      userItem(turn1, 1, 'Fix failing tests'),
-      ...toolExchange(turn1, 2, 'read_process', { process_id: 'one' }, 'success', '', {
-        status: 'exited',
-        exit_code: 1,
-      }),
-      ...toolExchange(turn1, 3, 'read_file', { path: 'src/app.ts' }),
-      ...toolExchange(turn1, 4, 'read_process', { process_id: 'two' }, 'success', '', {
-        status: 'exited',
-        exit_code: 2,
-      }),
-    ]);
-    await expect(
-      policy.decide(
-        makeState(),
-        makeResult(turn1),
-        baseContext(turn1, surface, {
-          config: makeConfig({ search: { mode: 'selective', triggers: ['consecutive_failures'] } }),
-        }),
-      ),
-    ).resolves.toMatchObject({ kind: 'branch', trigger: 'consecutive_failures', goal: 'Fix failing tests' });
-  });
   const policy = createContinuationCompletionPolicy({ now: () => 100_000 });
 
   const baseContext = (
@@ -299,10 +276,9 @@ describe('createContinuationCompletionPolicy', () => {
       judged: true,
     },
   ])(
-    'branches on $name after a continuation with successful, distinct tool calls',
+    'continues on $name despite successful, distinct tool calls',
     async ({ todoStatus, reason, text, judged }) => {
       const goal = 'Verify the parser handles escaped delimiters';
-      const search = { mode: 'selective', triggers: ['stagnation'] } as const;
       const probe = (turn: TurnId, seq: number, filename: string) =>
         toolExchange(turn, seq, 'run_process', { program: 'node', args: [filename] }, 'success', '', {
           exitCode: 0,
@@ -336,22 +312,21 @@ describe('createContinuationCompletionPolicy', () => {
             }),
           })
         : policy;
-      const config = makeConfig({ search });
       await expect(
-        completion.decide(makeState(), makeResult(turn1), baseContext(turn1, makeSurface(first), { config })),
+        completion.decide(makeState(), makeResult(turn1), baseContext(turn1, makeSurface(first))),
       ).resolves.toMatchObject({ kind: 'continue', reason });
 
-      const context = baseContext(turn2, surface, { config, continuationTurnsUsed: 1 });
-      const decide = (overrides: Partial<RunCompletionContext> = {}) =>
-        completion.decide(makeState(), makeResult(turn2), { ...context, ...overrides });
-      const linear = await decide({ config: makeConfig({ search: { mode: 'off' } }) });
-      if (typeof linear !== 'object' || linear.kind !== 'continue') throw new Error('Expected continuation');
-      expect(linear).toMatchObject({ reason, input: expect.stringContaining('Pivot protocol') });
-      await expect(decide()).resolves.toEqual({ ...linear, kind: 'branch', trigger: 'stagnation', goal });
-      await expect(decide({ searchesUsed: 1 })).resolves.toEqual(linear);
       await expect(
-        decide({ config: makeConfig({ search: { mode: 'selective', triggers: ['consecutive_failures'] } }) }),
-      ).resolves.toEqual(linear);
+        completion.decide(
+          makeState(),
+          makeResult(turn2),
+          baseContext(turn2, surface, { continuationTurnsUsed: 1 }),
+        ),
+      ).resolves.toMatchObject({
+        kind: 'continue',
+        reason,
+        input: expect.stringContaining('Pivot protocol'),
+      });
     },
   );
 
@@ -629,10 +604,7 @@ describe('createContinuationCompletionPolicy', () => {
       policy.decide(
         makeState(),
         makeResult(turn1),
-        baseContext(turn1, unverifiedSurface, {
-          continuationTurnsUsed: 1,
-          config: makeConfig({ search: { mode: 'selective', triggers: ['stagnation'] } }),
-        }),
+        baseContext(turn1, unverifiedSurface, { continuationTurnsUsed: 1 }),
       ),
     ).resolves.toEqual(decision);
 
@@ -787,26 +759,6 @@ describe('createContinuationCompletionPolicy', () => {
         baseContext(turn3, secondQuietTurn, { continuationTurnsUsed: 2, completionContinuation: true }),
       ),
     ).resolves.toMatchObject({ kind: 'fail', code: 'COMPLETION_UNVERIFIED', reason: 'unverified_edits' });
-  });
-
-  it('does not branch again after the Run has used its execution search', async () => {
-    const failSurface = makeSurface([
-      userItem(turn1, 1, 'Fix build failure'),
-      ...toolExchange(turn1, 2, 'run_process', { program: 'pnpm', args: ['test'], cwd: '.' }, 'error'),
-      ...toolExchange(turn1, 3, 'run_process', { program: 'pnpm', args: ['test'], cwd: '.' }, 'error'),
-      finalTextItem(turn1, 4, 'Both attempts failed.'),
-    ]);
-    const selectiveConfig = makeConfig({
-      search: { mode: 'selective', triggers: ['consecutive_failures', 'stagnation', 'model_fork'] },
-    });
-
-    await expect(
-      policy.decide(
-        makeState(),
-        makeResult(turn1),
-        baseContext(turn1, failSurface, { config: selectiveConfig, searchesUsed: 1 }),
-      ),
-    ).resolves.toMatchObject({ kind: 'continue', reason: 'verification_failed' });
   });
 
   it('intercepts self-cancelled core todos when no verified external blocker exists', async () => {
