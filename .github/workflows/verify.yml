@@ -1,4 +1,9 @@
 name: verify
+# The runs API can drop pull_requests[] after merge. Keep the tested base in immutable run metadata.
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+      && format('Verify PR #{0} against {1} @ {2}', github.event.pull_request.number, github.base_ref, github.event.pull_request.base.sha)
+      || format('Verify {0}', github.ref_name) }}
 
 on:
   push:

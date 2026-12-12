@@ -41,10 +41,9 @@ def verified_merge(base):
     endpoint = (f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/workflows/verify.yml/runs"
                 f"?event=pull_request&status=success&head_sha={head}&per_page=10")
     for run in json.loads(output('gh', 'api', endpoint))['workflow_runs']:
-        for pr in run['pull_requests']:
-            if pr['base']['ref'] == 'main' and pr['base']['sha'] == base and pr['head']['sha'] == head:
-                print(f"Already verified by {run['html_url']}")
-                return True
+        if run['head_sha'] == head and re.fullmatch(r'Verify PR #[0-9]+ against main @ ' + base, run['display_title']):
+            print(f"Already verified by {run['html_url']}")
+            return True
     return False
 
 

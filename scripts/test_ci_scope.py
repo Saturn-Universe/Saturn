@@ -22,11 +22,14 @@ class VerificationScope(unittest.TestCase):
     @patch.dict(os.environ, GITHUB_REPOSITORY='example/repo')
     @patch('ci_scope.output')
     def test_reuse_only_an_identical_verified_merge(self, output):
-        pr = {'base': {'ref': 'main', 'sha': 'base'}, 'head': {'sha': 'head'}}
-        runs = json.dumps({'workflow_runs': [{'pull_requests': [pr], 'html_url': 'run'}]})
+        run = {'display_title': 'Verify PR #42 against main @ base', 'head_sha': 'head',
+               'pull_requests': [], 'html_url': 'run'}
+        runs = json.dumps({'workflow_runs': [run]})
         output.side_effect = ['base head', 'tree', 'tree', runs]
         self.assertTrue(ci_scope.verified_merge('base'))
-        output.side_effect = ['base head', 'tree', 'tree', runs.replace('"sha": "base"', '"sha": "older"')]
+        output.side_effect = ['base head', 'tree', 'tree', runs.replace('@ base', '@ older')]
+        self.assertFalse(ci_scope.verified_merge('base'))
+        output.side_effect = ['base head', 'tree', 'tree', runs.replace('"head"', '"other"')]
         self.assertFalse(ci_scope.verified_merge('base'))
         output.side_effect = ['base head', 'tree', 'other']
         self.assertFalse(ci_scope.verified_merge('base'))
