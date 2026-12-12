@@ -1,11 +1,42 @@
 name: verify
+# The runs API can drop pull_requests[] after merge. Keep the tested base in immutable run metadata.
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+      && format('Verify PR #{0} against {1} @ {2}', github.event.pull_request.number, github.base_ref, github.event.pull_request.base.sha)
+      || format('Verify {0}', github.ref_name) }}
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: verify-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      scope: ${{ steps.plan.outputs.scope }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s scripts -p test_ci_scope.py
+      - id: plan
+        name: Select verification scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+        run: python3 -B scripts/ci_scope.py
+
   secret-scan:
     runs-on: ubuntu-latest
     permissions:
@@ -34,8 +65,18 @@ jobs:
             gitleaks detect --no-banner --redact
           fi
 
-  workspace-checks:
-    runs-on: ubuntu-24.04
+  source:
+    needs: changes
+    if: needs.changes.outputs.scope == 'full' || needs.changes.outputs.scope == 'tui'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        suite: ${{ fromJSON(needs.changes.outputs.scope == 'full' && '["1/2","2/2"]' || '["tui"]') }}
+    runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -45,13 +86,21 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: python3 -B scripts/verify-generated.py --node node
-        env:
-          PYTHONUTF8: '1'
+        if: runner.os == 'Linux' && matrix.suite == '1/2'
       - run: pnpm verify --workspace
-      - name: Run the full test suite
-        run: pnpm test
+        if: runner.os == 'Linux' && matrix.suite != '2/2'
+      - run: pnpm build
+        if: runner.os == 'Windows' || matrix.suite == '2/2'
+      - name: CLI, TUI and REPL tests
+        if: matrix.suite == 'tui'
+        run: pnpm test apps/cli/src tests/cli-repl.test.ts tests/cli-settings-routing.test.ts tests/user-config.test.ts
+      - name: Run source test shard
+        if: matrix.suite != 'tui'
+        run: pnpm test --shard=${{ matrix.suite }}
 
-  core-runtime:
+  release-archive:
+    needs: changes
+    if: needs.changes.outputs.scope == 'full'
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +124,3 @@ jobs:
       - name: Verify the platform archive
         shell: bash
         run: python -B scripts/verify-release.py dist/release/*.zip --scenarios
-      - name: Run the full Windows test suite
-        if: runner.os == 'Windows'
-        run: pnpm test

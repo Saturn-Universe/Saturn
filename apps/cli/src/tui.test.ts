@@ -3559,6 +3559,7 @@ it('inserts a newline on Shift+Enter and displays composer scroll indicators for
 });
 
 it('supports wheel scrolling, Space pagination, and copying inside /btw and choice picker overlays', async () => {
+  vi.mocked(copySelection).mockResolvedValue('copied');
   const rowsDesc = Object.getOwnPropertyDescriptor(process.stdout, 'rows');
   const colsDesc = Object.getOwnPropertyDescriptor(process.stdout, 'columns');
   const { output, screen } = captureScreen();
@@ -3580,7 +3581,8 @@ it('supports wheel scrolling, Space pagination, and copying inside /btw and choi
 
     // 'c' copies the answer and shows confirmation
     process.stdin.emit('data', 'c');
-    await vi.waitFor(() => expect(screen()).toMatch(/已复制|已发送到终端/));
+    expect(copySelection).toHaveBeenCalledWith(longAnswer, expect.any(Function));
+    await vi.waitFor(() => expect(screen()).toContain('已复制'));
 
     // Space pages down without closing until reaching the bottom
     process.stdin.emit('data', ' ');
@@ -3607,6 +3609,7 @@ it('supports wheel scrolling, Space pagination, and copying inside /btw and choi
     process.stdin.emit('data', '\r');
     await expect(choicePromise).resolves.toBe('b');
   } finally {
+    vi.mocked(copySelection).mockRestore();
     tui.leave();
     output.mockRestore();
     resume.mockRestore();

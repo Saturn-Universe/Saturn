@@ -14,7 +14,11 @@ pnpm build
 pnpm verify
 ```
 
-Run `pnpm verify --workspace` for dependency boundaries, build, type checking and lint. CI runs this same sequence in its workspace job.
+Run `pnpm verify --workspace` for dependency boundaries, build, type checking and lint.
+
+CI always checks the change scope and scans for secrets. Markdown-only changes in the documented paths skip runtime jobs. Changes limited to known terminal UI files run the workspace checks and focused CLI and REPL tests on Linux and Windows. Other changes run the full source suite in two shards per platform, alongside independent release archive checks. Use the **verify** workflow's manual trigger to request full coverage on any branch.
+
+On a push to `main`, CI can reuse a successful PR run with the same base, head and clean merge tree. Release tags still run a fresh `pnpm verify` before npm publication.
 
 The opt-in Provider smoke test sends one request to the selected `openai-responses` profile in TOML. Set `SATURN_ENABLE_REAL_PROVIDER_SMOKE=1` and run `pnpm test tests/real-provider-smoke.test.ts` to exercise that profile. `SATURN_PROVIDER_PROFILE` can select a named profile.
 
