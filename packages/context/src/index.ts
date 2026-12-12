@@ -87,9 +87,12 @@ export function planContextWindow(
   safetyMargin = defaultSafetyMargin,
 ): { readonly outputTokens: number; readonly windowInputTokens: number } {
   const { contextWindow, maxOutputTokens } = capabilities;
-  const limit =
-    maxOutputTokens >= contextWindow ? Math.floor((contextWindow - safetyMargin) / 2) : maxOutputTokens;
-  const outputTokens = Math.min(desiredOutputTokens, limit, maxSharedWindowOutput);
+  // A near-window output ceiling can leave no space even for the first prompt.
+  // Reserve up to 4096 input tokens, without reducing an explicit small output request.
+  const available = contextWindow - safetyMargin;
+  const inputReserve = Math.min(4096, Math.ceil(available / 2));
+  const limit = maxOutputTokens >= contextWindow ? Math.floor(available / 2) : available - inputReserve;
+  const outputTokens = Math.min(desiredOutputTokens, maxOutputTokens, limit, maxSharedWindowOutput);
   return { outputTokens, windowInputTokens: contextWindow - outputTokens - safetyMargin };
 }
 

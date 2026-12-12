@@ -108,6 +108,11 @@ it.each([
   [1_000_000, 128_000, 128_000, 128_000, 871_936],
   [1_000_000, 384_000, 512, 512, 999_424],
   [4_096, 4_096, 4_096, 2_016, 2_016],
+  [8192, 8127, 8127, 4064, 4064],
+  [8192, 8128, 8128, 4064, 4064],
+  [8192, 8191, 8191, 4064, 4064],
+  [8192, 8192, 8192, 4064, 4064],
+  [8192, 8191, 512, 512, 7616],
 ])(
   'plans shared-window output for context %i, model maximum %i, and requested output %i',
   (contextWindow, maxOutputTokens, desiredOutputTokens, outputTokens, maxInputTokens) => {

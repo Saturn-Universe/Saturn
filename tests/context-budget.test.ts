@@ -184,6 +184,18 @@ it('caps the output reserve at the model limit and leaves positive input space',
   expect(plan).toMatchObject({ outputTokens: 100, history: { maxInputTokens: 50, outputReserve: 100 } });
 });
 
+it.each([8127, 8128, 8191, 8192])(
+  'keeps room for a first request with an output ceiling of %i',
+  async (maxOutputTokens) => {
+    const result = await composer(snapshot(), {
+      ...capabilities,
+      contextWindow: 8192,
+      maxOutputTokens,
+    }).assemble(request);
+    expect(freeze(result).maxOutputTokens).toBe(4064);
+  },
+);
+
 it('assembles a request for a 1M shared window with room for input and a bounded output reserve', async () => {
   const contextWindow = 1_048_576;
   const model = { ...capabilities, contextWindow, maxOutputTokens: contextWindow };
@@ -228,7 +240,7 @@ it('accepts exact input plus output budget after charged usage and existing rese
   expect(result.selectedMessageIds).toEqual(['input']);
 });
 
-it.each([1088, 1167])(
+it.each([192, 222])(
   'preserves context errors when a %i-token window cannot fit required context',
   async (contextWindow) => {
     await expect(
@@ -239,7 +251,7 @@ it.each([1088, 1167])(
 
 it('preserves the window error when both the Run and the window are too small', async () => {
   await expect(
-    composer(snapshot(1103), { ...capabilities, contextWindow: 1167 }).assemble(request),
+    composer(snapshot(100), { ...capabilities, contextWindow: 222 }).assemble(request),
   ).rejects.toMatchObject({ code: 'CONTEXT_BUDGET_EXCEEDED' });
 });
 
@@ -294,7 +306,7 @@ it('does not restore provider background that was entirely trimmed from a frozen
 
 it.each([
   { remaining: 1103, contextWindow: capabilities.contextWindow, error: 'RUN_BUDGET_EXCEEDED' },
-  { remaining: 1103, contextWindow: 1167, error: 'CONTINUATION_BUDGET_EXCEEDED' },
+  { remaining: 1103, contextWindow: 222, error: 'CONTINUATION_BUDGET_EXCEEDED' },
   { remaining: 1104, contextWindow: capabilities.contextWindow, error: undefined },
 ])(
   'distinguishes Run and window limits for an active frozen native chain: $error',
