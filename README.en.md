@@ -36,6 +36,8 @@
 
 </div>
 
+https://github.com/user-attachments/assets/7eeb9390-b347-44ed-904d-9f28f8dfb4a7
+
 ## Quickstart
 
 With Node.js 26 or later installed, run these two commands in your project directory.

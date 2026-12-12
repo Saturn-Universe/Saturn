@@ -36,6 +36,8 @@
 
 </div>
 
+https://github.com/user-attachments/assets/7eeb9390-b347-44ed-904d-9f28f8dfb4a7
+
 ## 快速开始
 
 在项目目录里运行以下两条命令。需要 Node.js 26 或更高版本。
