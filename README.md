@@ -36,7 +36,7 @@
 
 </div>
 
-https://github.com/user-attachments/assets/7eeb9390-b347-44ed-904d-9f28f8dfb4a7
+https://github.com/user-attachments/assets/33dd19a6-4703-4383-af57-bba2f77fc852
 
 ## 快速开始
 
