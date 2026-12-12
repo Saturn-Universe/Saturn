@@ -31,6 +31,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Verify the tagged workspace
         run: pnpm verify
+      - name: Check the npm CLI tarball
+        run: python3 -B scripts/verify-cli-pack.py
       - name: Publish packages on the matching npm channel
         run: node scripts/publish-npm.mjs
         env:

@@ -23,7 +23,7 @@ def create_package(output: Path, version: str | None, force: bool) -> None:
     cli_manifest = load_manifest(CLI)
     output.mkdir(parents=True, exist_ok=True)
     shutil.copytree(CLI / "dist", output / "dist")
-    shutil.copy2(ROOT / "README.md", output / "README.md")
+    shutil.copy2(CLI / "README.md", output / "README.md")
     shutil.copy2(ROOT / "LICENSE", output / "LICENSE")
 
     package_version = version or cli_manifest["version"]
