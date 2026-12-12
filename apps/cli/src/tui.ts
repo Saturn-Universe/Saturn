@@ -4120,6 +4120,8 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       if (cursor === buffer.length && buffer.endsWith('\\')) {
         buffer = composerLayout.edit(buffer, buffer.length - 1, buffer.length, '\n');
         cursor = buffer.length;
+        syncComposerScrollToCursor();
+        resetPalette();
         renderNow();
         return;
       }

@@ -760,10 +760,20 @@ it.skipIf(!process.env.SATURN_TEAM_SWITCH_BENCH)(
       setProp(process.stdout, 'isTTY', true);
       setProp(process.stdout, 'columns', 150);
       setProp(process.stdout, 'rows', 40);
+      // The renderer sends only changed rows. Preserve their absolute screen positions.
+      const rows = Array<string>(40).fill('');
       vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
-        const s = String(chunk);
-        if (!s.includes('\x1b[1;1H')) return true;
-        frame = s;
+        const raw = String(chunk);
+        if (raw.includes('\x1b[?1049h') || raw.includes('\x1b[2J')) rows.fill('');
+        const changed: string[] = [];
+        for (const [, y, x, body] of raw.matchAll(/\x1b\[(\d+);(\d+)H(.*?)(?=\x1b\[\d+;\d+H|$)/gs)) {
+          const line = body!.replaceAll(/\x1b\[\?(?:7|25)[hl]/g, '');
+          if (x !== '1' || !line) continue;
+          rows[Number(y) - 1] = line;
+          changed.push(line);
+        }
+        frame = rows.join('\n');
+        const s = changed.join('\n');
         if (current && s.includes('PAGE_' + current.id + '_')) {
           current.first ||= performance.now();
           if (s.includes(current.expected)) current.fresh ||= performance.now();
@@ -776,15 +786,12 @@ it.skipIf(!process.env.SATURN_TEAM_SWITCH_BENCH)(
         gates[pass]!.release();
         for (const id of ids) {
           const row =
-            frame
-              .split(/\x1b\[\d+;1H/)
-              .slice(1)
-              .findIndex((line) =>
-                line
-                  .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
-                  .slice(-42)
-                  .includes(id),
-              ) + 1;
+            frame.split('\n').findIndex((line) =>
+              line
+                .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
+                .slice(-42)
+                .includes(id),
+            ) + 1;
           expect(row, 'sidebar row ' + id).toBeGreaterThan(0);
           const s = {
             id,

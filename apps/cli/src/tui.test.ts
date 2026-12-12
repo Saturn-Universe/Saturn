@@ -1387,6 +1387,30 @@ it('renders assistant Markdown and folds 50 ordinary tool results while keeping 
   expect(frame.lines.join('\n')).toContain('\x1b[1;36m中文标题\x1b[0m');
 });
 
+it('keeps the cursor visible when a trailing backslash continues a tall draft', async () => {
+  const { output } = captureScreen();
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model() });
+  try {
+    tui.enter();
+    const submission = tui.waitForSubmission();
+    const draft = 'abc\n'.repeat(30) + 'tail';
+    process.stdin.emit('data', '\x1b[200~' + draft + '\x1b[201~');
+    process.stdin.emit('data', '\\');
+    output.mockClear();
+    process.stdin.emit('data', '\r');
+    expect(String(output.mock.calls.at(-1)?.[0])).toMatch(/\x1b\[\?25h$/);
+    process.stdin.emit('data', 'done\r');
+    expect(await submission).toBe(draft + '\ndone');
+  } finally {
+    tui.leave();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
 it('uses LF for Ctrl+J, keeps pasted newlines in the draft, and submits on CR', async () => {
   const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);

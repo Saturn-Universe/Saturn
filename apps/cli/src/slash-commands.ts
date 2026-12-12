@@ -134,6 +134,7 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
   },
   {
     command: '/mode',
+    submitWithoutArgs: true,
     summary: '切换当前会话或 Host Mode',
     takesArgs: true,
     currentValue: (ctx) =>

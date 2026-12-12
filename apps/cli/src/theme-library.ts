@@ -243,6 +243,8 @@ export class ThemeLibrary {
       target.theme = id;
       target.appearance = mode;
       await atomicWriteText(this.file, stringify(data), 0o600);
+      this.config.theme = id;
+      this.config.appearance = mode;
     });
   }
   async export(id: string, name: string) {

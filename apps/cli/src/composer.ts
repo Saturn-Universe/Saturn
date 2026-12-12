@@ -271,6 +271,12 @@ export function resolvePaletteAction(
 ): { readonly kind: 'edit' | 'submit'; readonly text: string } | undefined {
   const selectedIndex = paletteSelection(state, index).index;
   if (state.kind === 'commands') {
+    if (key === 'enter' && !navigated && !state.hasSpace) {
+      const exact = state.items.find(
+        (item) => item.submitWithoutArgs && item.command === state.token.toLowerCase(),
+      );
+      if (exact) return { kind: 'submit', text: exact.command };
+    }
     const selected = state.hasSpace ? undefined : state.items[selectedIndex];
     if (!selected) return undefined;
     if (key === 'enter' && selected.submitWithoutArgs && selected.command === state.token.toLowerCase())

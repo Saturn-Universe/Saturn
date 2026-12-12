@@ -9,6 +9,13 @@ import {
 } from './composer.js';
 import { SLASH_COMMAND_HINTS } from './slash-commands.js';
 
+it('prefers the exact command on Enter until the user explicitly navigates', () => {
+  const palette = resolvePaletteState('/mode', SLASH_COMMAND_HINTS, { skillRefs: [] })!;
+  expect(resolvePaletteAction(palette, 0, 'enter', false)).toEqual({ kind: 'submit', text: '/mode' });
+  expect(resolvePaletteAction(palette, 0, 'enter', true)).toEqual({ kind: 'submit', text: '/model' });
+  expect(resolvePaletteAction(palette, 0, 'tab', false)).toEqual({ kind: 'edit', text: '/model' });
+});
+
 it('submits an exact /resume with Enter and keeps Tab available for an explicit ID', () => {
   const state = resolvePaletteState('/resume', SLASH_COMMAND_HINTS, { skillRefs: [] })!;
   expect(resolvePaletteAction(state, 0, 'enter', false)).toEqual({ kind: 'submit', text: '/resume' });
