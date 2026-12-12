@@ -32,6 +32,7 @@ import {
 import { CliError, UsageError } from './cli-diagnostics.js';
 import { unknownCommand } from './cli-help.js';
 import { withSqliteWriteLock } from './config-lock.js';
+import { checkModeTheme, themeError } from './theme-library.js';
 
 interface ModeBundleSummary {
   readonly directory: string;
@@ -112,6 +113,13 @@ async function checkModeBundle(directory: string, legacy = false) {
   const capabilities: string[] = [];
   for (const ref of summary.modeRefs) {
     const mode = bundle.modes[ref]!;
+    if (mode.tui?.theme) {
+      try {
+        checkModeTheme(bundle.directory, mode.tui.theme);
+      } catch (error) {
+        warnings.push(ref + '.tui.theme · ' + themeError(error));
+      }
+    }
     const entries: string[] = [];
     if (mode.plugins && !Array.isArray(mode.plugins)) {
       for (const [id, plugin] of Object.entries(mode.plugins)) {

@@ -24,6 +24,8 @@ modes/
 
 将下面的表保存到 `modes/notes/mode.toml`。入口路径相对于这份 Mode 配置文件。
 
+Mode 也可以在 `themes/` 中附带可选的终端主题。配置示例见[随 Mode 分发主题](themes.zh-CN.md#随-mode-分发主题)。
+
 ```toml
 [modes."notes@1"]
 display_name = "Notes"

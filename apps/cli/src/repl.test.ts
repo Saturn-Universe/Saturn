@@ -3678,6 +3678,7 @@ it.skipIf(!process.env.SATURN_NAV_BENCH)(
     let first = 0;
     let history = 0;
     let lastFrame = '';
+    const screenRows = new Map<number, string>();
     let workerHistoryReads = 0;
     const descriptors = ['columns', 'rows'].map((key) =>
       Object.getOwnPropertyDescriptor(process.stdout, key),
@@ -3688,6 +3689,10 @@ it.skipIf(!process.env.SATURN_NAV_BENCH)(
     Object.defineProperty(process.stdout, 'rows', { configurable: true, value: 40 });
     const stdout = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
       lastFrame = String(chunk);
+      // A write may update only a few rows. Their cursor addresses are absolute.
+      for (const [, row, content] of lastFrame.matchAll(/\x1b\[(\d+);1H(.*?)(?=\x1b\[\d+;\d+H|$)/gs)) {
+        if (content) screenRows.set(Number(row), content);
+      }
       if (target && (lastFrame.includes('LIVE-' + target) || lastFrame.includes('HISTORY-' + target))) {
         first ||= performance.now() - started;
         if (stamp && lastFrame.includes(stamp)) history ||= performance.now() - started;
@@ -3783,11 +3788,7 @@ it.skipIf(!process.env.SATURN_NAV_BENCH)(
             target = id;
             stamp = 'HISTORY-' + id + '.';
             first = history = 0;
-            const row =
-              lastFrame
-                .split(/\x1b\[\d+;1H/)
-                .slice(1)
-                .findIndex((line) => line.includes(id)) + 1;
+            const row = [...screenRows].find(([, line]) => /[├└]─/.test(line) && line.includes(id))?.[0] ?? 0;
             expect(row, 'visible satellite ' + id).toBeGreaterThan(0);
             started = performance.now();
             process.stdin.emit('data', `\x1b[<0;120;${row}M\x1b[<0;120;${row}m`);

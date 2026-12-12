@@ -72,6 +72,7 @@ import { exportSessionToJsonl, formatByteSize } from './export.js';
 import type { ProviderWizardResult } from './tui-provider-wizard.js';
 import { formatTokenCompact } from './usage.js';
 import { operatorCommand } from './operator-command.js';
+import { themeHint } from './tui-theme.js';
 
 export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesArgs?: boolean })[] = [
   {
@@ -347,6 +348,7 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
   { command: '/export', summary: '导出完整会话为 JSONL', takesArgs: true },
   { command: '/cancel', summary: '取消当前 Run', takesArgs: true },
   { command: '/clear', summary: '清屏', takesArgs: false },
+  themeHint,
   { command: '/update', summary: '检查并安装 Saturn 更新', takesArgs: false },
   { command: '/help', summary: '命令与快捷键速查', takesArgs: false },
   { command: '/shutdown', summary: '关闭当前工作区 Host', takesArgs: false },
@@ -940,6 +942,10 @@ export async function handleSlashCommand(
 
     case '/shortcuts':
       return presentReadOnly(hooks, '快捷键', async () => renderShortcutHelp());
+
+    case '/theme':
+      hooks.writeLine('/theme 仅在全屏终端中可用');
+      return 'continue';
 
     case '/clear':
       if (hooks.clearScreen) {

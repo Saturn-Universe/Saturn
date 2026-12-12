@@ -51,6 +51,8 @@ On first launch, follow the prompt to connect a model. Then give Saturn a task i
 
 Use `/exit` to leave the interface. The workspace Host keeps running tasks already submitted. When you launch `saturn` again, use `/resume` to reopen the session. See the [TUI guide](https://saturn-universe.github.io/Saturn-docs/en/guide/tui-and-workflow).
 
+On the npm `dev` channel, use `/theme` to switch between light and dark or `/theme list` to preview themes with the arrow keys. Press Enter to apply a theme and run `/theme --save` to keep it. To customize the colors, start with the [Harbor example](theme.example.toml) and the [theme guide](https://saturn-universe.github.io/Saturn-docs/en/guide/themes).
+
 In scripts, run a UTF-8 task file with `saturn exec --text-file task.md --permission-mode strict`. File and piped input are available on the npm `dev` channel. See the [CLI reference](https://saturn-universe.github.io/Saturn-docs/en/reference/cli-and-slash).
 
 <details>

@@ -37,6 +37,7 @@ export interface MarkdownRowPosition {
   readonly cells?: readonly TableCellRange[];
 }
 type RenderContext = {
+  codeStyle?: string | undefined;
   hyperlinkNamespace?: string | undefined;
   definitions: ReadonlyMap<string, string>;
 };
@@ -82,7 +83,7 @@ function inline(node: Node, context: RenderContext, style = ''): Line {
         : linked;
     }
     case 'inlineCode':
-      return [span(node.value ?? '', '33')];
+      return [span(node.value ?? '', context.codeStyle ?? '33')];
     case 'break':
       return [span('\n', style)];
     case 'image':
@@ -169,7 +170,9 @@ function blocks(node: Node, width: number, context: RenderContext): Line[] {
     case 'paragraph':
       return [inline(node, context)];
     case 'code': {
-      const contentLines = (node.value ?? '').split('\n').map((line) => [span(line, '36')]);
+      const contentLines = (node.value ?? '')
+        .split('\n')
+        .map((line) => [span(line, context.codeStyle ?? '36')]);
       return [codeFenceLine(width, node.lang), ...contentLines, codeFenceLine(width)];
     }
     case 'blockquote':
@@ -301,8 +304,9 @@ export function renderParsedMarkdown(
   softWraps?: Set<number>,
   hyperlinkNamespace?: string,
   positions?: MarkdownRowPosition[],
+  codeStyle?: string,
 ): string[] {
-  const context: RenderContext = { hyperlinkNamespace, definitions };
+  const context: RenderContext = { hyperlinkNamespace, definitions, codeStyle };
   const result: string[] = [];
   let logicalLine = 0;
   let table: TableLine['table'] | undefined;

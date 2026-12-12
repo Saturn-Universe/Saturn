@@ -111,7 +111,7 @@ it('reflows the viewport first, accepts input during reflow, and only lays out t
     expect(lines.join('\n')).toContain(`History ${count - 1}`);
     process.stdin.emit('data', 'k');
     const inputMs = performance.now() - started;
-    expect(lines.join('\n')).toContain('◎ > k');
+    expect(lines.join('\n')).toContain('❯ k');
     expect(vi.mocked(renderParsedMarkdown).mock.calls.length).toBeLessThan(count);
     // Supersede a width whose background work has already begun.
     resize(38);

@@ -96,7 +96,8 @@ afterEach(async () => {
     const relative = path.relative(path.resolve('.tmp'), path.resolve(directory));
     if (!relative || relative.startsWith('..') || path.isAbsolute(relative))
       throw new Error('Unsafe fixture cleanup');
-    await rm(directory, { recursive: true, force: true });
+    // A detached supervisor can finish its final journal rename after close() observes exit.
+    await rm(directory, { recursive: true, force: true, maxRetries: 3 });
   }
 });
 

@@ -31,6 +31,9 @@ export interface ChoicePrompt {
 }
 
 export interface SlashCommandContext {
+  readonly theme?: 'light' | 'dark';
+  readonly themeId?: string;
+  readonly themeIds?: readonly string[];
   readonly permissionMode?: string | undefined;
   readonly reasoningEffort?: string | undefined;
   readonly workerReasoningEffort?: string | undefined;
