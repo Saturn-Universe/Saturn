@@ -92,6 +92,24 @@ async function bundle(directory: string, modeToml = manifest) {
   );
 }
 
+it('detects a second Cordis above SATURN_HOME without running the plugin', async () => {
+  await bundle('home/modes/review');
+  expect((await run('check')).code).toBe(0);
+  const dir = 'node_modules/@deepseek-ai/cordis';
+  await write(
+    dir + '/package.json',
+    JSON.stringify({ name: '@deepseek-ai/cordis', version: '4.1.0', exports: './index.js' }),
+  );
+  await write(dir + '/index.js', 'throw new Error("must not import")');
+  const result = await run('check', '--json');
+  expect(result.code).toBe(1);
+  const diagnostic = JSON.parse(result.stdout).results[0].error;
+  expect(diagnostic).toContain('PLUGIN_CORDIS_INSTANCE_MISMATCH');
+  expect(diagnostic).toContain('SATURN_HOME');
+  expect(diagnostic).toContain(path.join('node_modules', '@deepseek-ai', 'cordis', 'index.js'));
+  expect((await run('check')).stderr).toContain('PLUGIN_CORDIS_INSTANCE_MISMATCH');
+});
+
 it('lists built-ins and installed bundles through the CLI with version, Mode refs, and Skills', async () => {
   await bundle('home/modes/installed-name');
   await mkdir(path.join(home, 'modes', 'no-manifest'));
@@ -168,6 +186,10 @@ it('discovers local Mode themes by ref, follows only by opt-in, and removes them
   expect(follow.current.id).toBe('review@1/amber');
   follow.follow('default@1');
   expect(follow.current.id).toBe('saturn');
+  follow.follow('review@1');
+  await follow.command('--save', true);
+  follow.follow('default@1');
+  expect(follow.current.id).toBe('review@1/amber');
   follow.command('reset', true);
   follow.follow('review@1');
   expect(follow.current.id).toBe('saturn');
@@ -390,6 +412,36 @@ it('removes a bundle safely and rejects traversal and linked destinations', asyn
   expect(await readdir(path.join(home, 'modes'))).toEqual(['linked']);
   expect(await readFile(path.join(workdir, 'outside', 'mode.toml'), 'utf8')).toBe(manifest);
   expect(await readFile(path.join(home, 'config.toml'), 'utf8')).toBe(originalConfig);
+});
+
+it.each(['source', 'cli'])('keeps the %s scaffold aligned with the notes quickstart', async (kind) => {
+  const [plugin, tool, reply] =
+    kind === 'cli'
+      ? ['notes_helper', 'notes_helper_status', 'notes ready.']
+      : ['notes', 'notes_status', 'notes Mode is ready.'];
+  if (kind === 'cli') expect((await run('create', 'notes')).code).toBe(0);
+  else
+    await execFileAsync(
+      process.execPath,
+      [
+        fileURLToPath(new URL('../../../scripts/create-mode.mjs', import.meta.url)),
+        'notes',
+        '--output',
+        'notes',
+      ],
+      { cwd: workdir, windowsHide: true },
+    );
+  const dir = path.join(workdir, 'notes');
+  expect((await run('check', 'notes')).code).toBe(0);
+  const entry = await readFile(path.join(dir, 'plugin/index.mjs'), 'utf8');
+  const descriptor = (await import(/* @vite-ignore */ 'data:text/javascript,' + encodeURIComponent(entry)))
+    .default;
+  expect(descriptor.id).toBe(plugin);
+  const registerTool = vi.fn();
+  await descriptor.setup({ registerTool });
+  expect(registerTool.mock.calls[0]![0].name).toBe(tool);
+  const handler = registerTool.mock.calls[0]![1];
+  expect(await handler.invoke()).toMatchObject({ outcome: { content: [{ text: reply }] } });
 });
 
 it('creates, checks, shows, and removes Mode bundles via create/show/rm and --json flags', async () => {

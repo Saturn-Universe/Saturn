@@ -1,24 +1,19 @@
 # 第一个 Mode：让 notes 返回一条只读状态
 
-本例创建 `notes@1`。Mode 配置决定何时加载 Plugin、允许使用哪些工具。Plugin 的 JavaScript 入口实现一个工具 `notes_status`，每次调用都返回同一段文字。启动检查不需要 Docker、模型密钥或模型请求。
+本例创建 `notes@1`。Mode 配置决定何时加载 Plugin、允许使用哪些工具。Plugin 的 JavaScript 入口实现一个工具（手写示例中为 `notes_status`），每次调用都返回同一段文字。启动检查不需要 Docker、模型密钥或模型请求。
 
 ## 1. 准备配置目录
 
-先从仓库根目录构建并链接 CLI，参见 [README](../README.md#3-分钟快速开始)。在一个空目录中运行 `saturn config init`。这会补齐用户配置，已有文件会保留。默认配置目录为 `~/.saturn`，设置过 `SATURN_HOME` 时使用该目录。
+先从仓库根目录构建并链接 CLI，参见 [README](../README.md#快速开始)。在一个空目录中运行 `saturn config init`。这会补齐用户配置，已有文件会保留。默认配置目录为 `~/.saturn`，设置过 `SATURN_HOME` 时使用该目录。
 
-在**配置目录**中创建以下结构。工作区可以在另一个位置。
+以下三种方式任选一种。使用 CLI 脚手架时，在空工作区运行以下命令，然后跳到第 4 步。
 
-```text
-config.toml
-modes/
-  notes/
-    mode.toml
-    plugin/
-      index.mjs
-    skills/    # 可选
+```sh
+saturn mode create notes
+saturn mode install ./notes
 ```
 
-在仓库根目录运行 `pnpm mode:create notes --output "<配置目录>/modes/notes"`，将 `<配置目录>` 替换为 `saturn config init` 输出的配置目录。生成后即可前往第 4 步验证。手动创建时按第 2 和第 3 步填写配置和入口。
+使用源码脚手架时，在仓库根目录运行 `pnpm mode:create notes --output "<配置目录>/modes/notes"`，将 `<配置目录>` 换成 `saturn config init` 输出的目录，然后跳到第 4 步。手动创建时，在配置目录下创建 `modes/notes/plugin/`，按第 2 和第 3 步编写文件。
 
 ## 2. 在 Mode 中绑定 Plugin
 
@@ -84,6 +79,7 @@ export default {
 
 ```sh
 saturn config check
+saturn mode check
 saturn host --mode notes@1
 ```
 
@@ -94,6 +90,14 @@ saturn status --json
 saturn shutdown --json
 ```
 
-在第一条命令的输出中检查 `result.activeMode.ref` 为 `notes@1`，且 `result.plugins` 中的 `notes` 状态为 `active`。这两项分别验证 Mode 选择和 Plugin 初始化。配置了模型之后，可用 `saturn --mode notes@1` 进入交互会话，请它调用 `notes_status`，预期工具输出为 `Notes is ready.`。
+在状态输出中确认 `result.activeMode.ref` 为 `notes@1`，并检查 `result.plugins` 中对应插件的状态为 `active`。配置模型后，打开 `saturn --mode notes@1`，请它调用下表中对应的工具。
+
+| 创建方式 | 插件 ID | 工具名 | 工具返回值 |
+| --- | --- | --- | --- |
+| 手动编写 | `notes` | `notes_status` | `Notes is ready.` |
+| `pnpm mode:create notes` | `notes` | `notes_status` | `notes Mode is ready.` |
+| `saturn mode create notes` | `notes_helper` | `notes_helper_status` | `notes ready.` |
+
+如果 `saturn mode check` 报告 `PLUGIN_CORDIS_INSTANCE_MISMATCH`，对照提示中的两处依赖路径。在另一份安装目录之外设置独立的 `SATURN_HOME`，重新初始化并安装 Mode。两个终端应使用同一配置目录。
 
 若出现 `INVALID_PLUGIN_TOOL_SOURCE`，检查入口是否保存了第 3 步的完整定义。若出现 `PLUGIN_TRUST_REQUIRED`，检查入口绑定是否写在用户级配置或显式选择的受信配置中。Plugin 在 Host 进程内执行，请先审阅其代码。[Mode 开发指南](mode-development.md)

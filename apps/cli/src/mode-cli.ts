@@ -24,6 +24,7 @@ import {
 import {
   BUILTIN_MODES,
   checkPluginPackageDependencies,
+  checkPluginCordisPath,
   modeBundleNamePattern,
   readModeBundle,
   resolvePluginEntry,
@@ -104,7 +105,7 @@ async function summarize(bundle: ModeBundle, strict: boolean): Promise<ModeBundl
   };
 }
 
-async function checkModeBundle(directory: string, legacy = false) {
+async function checkModeBundle(directory: string, legacy = false, checkLocation = false) {
   const bundle = await readModeBundle(directory);
   if (!bundle) throw new Error('Missing mode.toml.');
   const summary = await summarize(bundle, true);
@@ -136,6 +137,8 @@ async function checkModeBundle(directory: string, legacy = false) {
           throw new Error(`${ref}.plugins.${id}.entry (${plugin.entry}): ${message(error)}`);
         }
         try {
+          // A staging or source directory can have different ancestors from the installed bundle.
+          if (checkLocation) await checkPluginCordisPath(id, resolvedEntry.filename);
           const manifestRoot =
             path.relative(bundle.directory, resolvedEntry.filename) === '' ||
             isInsideSkillDir(bundle.directory, resolvedEntry.filename)
@@ -197,7 +200,7 @@ export async function* checkModePackages(env: NodeJS.ProcessEnv, explicitDirecto
       if (!explicitDirectory && !(await lstatIfPresent(path.join(canonical, 'mode.toml')))) continue;
       const installed =
         !explicitDirectory || directories.some((entry) => path.relative(entry, canonical) === '');
-      yield { ok: true as const, directory, check: await checkModeBundle(canonical, installed) };
+      yield { ok: true as const, directory, check: await checkModeBundle(canonical, installed, true) };
     } catch (error) {
       yield { ok: false as const, directory, error };
     }

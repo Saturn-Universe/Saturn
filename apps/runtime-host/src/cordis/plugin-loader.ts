@@ -293,11 +293,18 @@ function cordisInstanceMismatch(id: string) {
   );
 }
 
-async function verifyCordisImport(id: string, entryUrl: string) {
+export async function checkPluginCordisPath(id: string, filename: string) {
+  await verifyCordisImport(id, pathToFileURL(filename).href, true);
+}
+
+async function verifyCordisImport(id: string, entryUrl: string, localDiagnostic = false) {
   let pluginCordis: string;
   try {
     pluginCordis = resolve(cordisPackage, entryUrl);
   } catch (error) {
+    // Offline checks diagnose a proven second instance, not malformed ancestor
+    // manifests outside a bundle. Host loading still enforces strict resolution.
+    if (localDiagnostic && (error as NodeJS.ErrnoException).code === 'ERR_INVALID_PACKAGE_CONFIG') return;
     // Registrars can run without Cordis in their module search path.
     if ((error as NodeJS.ErrnoException).code === 'ERR_MODULE_NOT_FOUND') return;
     throw cordisInstanceMismatch(id);
@@ -308,7 +315,19 @@ async function verifyCordisImport(id: string, entryUrl: string) {
   ]).catch(() => {
     throw cordisInstanceMismatch(id);
   });
-  if (pluginPath !== hostPath) throw cordisInstanceMismatch(id);
+  if (pluginPath !== hostPath) {
+    if (localDiagnostic)
+      throw new Error(
+        'PLUGIN_CORDIS_INSTANCE_MISMATCH: ' +
+          id +
+          ' resolves Cordis at ' +
+          pluginPath +
+          ', but the Host uses ' +
+          hostPath +
+          '. Use an independent SATURN_HOME outside the other installation and reinstall the Mode.',
+      );
+    throw cordisInstanceMismatch(id);
+  }
 }
 
 async function verifyCordisInstance(id: string, filename: string) {
