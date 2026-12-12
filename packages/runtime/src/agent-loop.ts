@@ -337,8 +337,8 @@ export function createAgentLoop(d: AgentLoopDependencies) {
   ): Promise<AgentResult> {
     const env = await d.environment.load(input.runId, input.agentSessionId);
     const { route, config } = env;
-    const asyncMemberId =
-      config.teamAsyncWorkers && env.membership?.role === 'worker' ? env.membership.teamMemberId : undefined;
+    const workerId = env.membership?.role === 'worker' ? env.membership.teamMemberId : undefined;
+    const asyncMemberId = config.teamAsyncWorkers ? workerId : undefined;
     const previous = await d.state.turnResult(input.turnId);
     if (previous && previous.status !== 'paused') return previous;
     const entry = await d.state.run(input.runId);
@@ -413,6 +413,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           attempts,
           route,
           steering,
+          workerId,
           asyncMemberId,
         );
         if (result) return result;
@@ -570,6 +571,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     attempts: readonly ModelAttemptState[],
     route: AgentExecutionScope,
     steering: TurnSteering,
+    workerId?: string,
     asyncMemberId?: string,
   ): Promise<AgentResult | undefined> {
     const reason = last.response.finishReason;
@@ -772,13 +774,14 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         if (surface.items.at(-1)?.message.role === 'user') return;
       }
       steering.accepting = false;
-      const team = asyncMemberId ? await d.state.team?.(input.runId) : undefined;
+      // Direct input can wake a synchronous parent before its children finish.
+      // End this turn without publishing a final report until their evidence is delivered.
+      const team = workerId ? await d.state.team?.(input.runId) : undefined;
       const pendingChildren =
-        team && asyncMemberId
+        team && workerId
           ? team.members
               .filter(
-                ({ id, parent }) =>
-                  parent === asyncMemberId && !teamChildReport(team.inbox, id, asyncMemberId)?.readAt,
+                ({ id, parent }) => parent === workerId && !teamChildReport(team.inbox, id, workerId)?.readAt,
               )
               .map(({ id }) => id)
           : [];

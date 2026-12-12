@@ -215,7 +215,7 @@ it.each([
   { coordinator: 'async', approval: false },
   { coordinator: 'sync', approval: true },
 ] as const)(
-  'keeps the grandchild open after the $coordinator main finishes (approval: $approval)',
+  'keeps the grandchild open after early input to the parent and $coordinator main (approval: $approval)',
   async ({ coordinator, approval }) => {
     const grandchildStarted = gate();
     const finishGrandchild = gate();
@@ -303,10 +303,27 @@ it.each([
       await expect
         .poll(
           async () =>
-            (await f.store.stateReader.team!(runId))?.members.find(({ id }) => id === 'reviewer')?.status,
+            (await f.store.stateReader.team!(runId))?.members.find(({ id }) => id === 'reviewer')?.childWait,
         )
-        .toBe('completed');
+        .toEqual({ memberIds: ['copy'], mode: 'all' });
+      const root = initial.members.find(({ id }) => id === 'main')!;
+      const rootCommand = randomUUID() as CommandId;
+      await journal.append(rootCommand, [
+        journal.event(
+          'run.delivery.accepted',
+          { kind: 'run', workspaceId, sessionId, runId },
+          {
+            key: rootCommand,
+            commandId: rootCommand,
+            agentSessionId: root.agentSessionId,
+            memberId: 'main',
+            kind: 'message',
+            content: 'Acknowledge this while the review is pending.',
+          },
+        ),
+      ]);
       finishMain.release();
+      await advance();
       await expect
         .poll(
           async () =>
@@ -351,6 +368,9 @@ it.each([
       }
       await f.reopen();
       expect(await f.store.recoverableRuns()).toEqual([]);
+      const finished = (await f.store.stateReader.team!(runId))!;
+      expect(finished.inbox.filter((m) => !m.readAt)).toHaveLength(0);
+      expect(finished.inbox.filter((m) => m.from === 'reviewer')).toHaveLength(1);
       expect(await f.store.stateReader.run(runId)).toMatchObject({
         status: 'completed',
         activeTurnIds: [],

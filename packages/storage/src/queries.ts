@@ -591,18 +591,19 @@ export function createProjectionReaders(
         const session = found(state.sessions[run.sessionId]);
         const runState = found(state.runStates[run.id]);
         const memberTurn = member.turnId ? state.turns[member.turnId] : undefined;
+        const counts = db
+          .prepare(
+            `SELECT COUNT(DISTINCT t.turn_id) AS turns, COUNT(s.step_id) AS steps
+          FROM turns t LEFT JOIN steps s USING (generation, turn_id)
+          WHERE t.generation=? AND t.run_id=? AND t.agent_session_id=?`,
+          )
+          .get(generation, run.id, id)!;
         return {
           ...session,
           member: { id: member.id, agentSessionId: id, parentSessionId: session.id },
           runCount: 1,
-          turnCount: memberTurn ? 1 : 0,
-          stepCount: memberTurn
-            ? Number(
-                db
-                  .prepare('SELECT COUNT(*) AS value FROM steps WHERE generation=? AND turn_id=?')
-                  .get(generation, memberTurn.id)!.value,
-              )
-            : 0,
+          turnCount: Number(counts.turns),
+          stepCount: Number(counts.steps),
           cursor: state.through,
           todos: extractLatestTodos(state.surfaces[id]),
           ...(memberTurn ? { mainTurn: { ordinal: memberTurn.ordinal, status: memberTurn.status } } : {}),
@@ -1117,6 +1118,8 @@ export function readSessionHistory(
   return { through, messages: messages.reverse(), ...(nextBefore ? { nextBefore } : {}) };
 }
 
+const previewSegments = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
 function extractFirstMessageText(payloadJson: string): string | undefined {
   try {
     const parsed = JSON.parse(payloadJson) as {
@@ -1129,7 +1132,9 @@ function extractFirstMessageText(payloadJson: string): string | undefined {
       .replace(/\s+/g, ' ')
       .trim();
     if (!text) return undefined;
-    return text.length > 120 ? `${text.slice(0, 119)}…` : text;
+    if (text.length <= 120) return text;
+    const end = previewSegments.segment(text).containing(119)!.index;
+    return text.slice(0, end) + '…';
   } catch {
     return undefined;
   }
@@ -1266,22 +1271,25 @@ export function readSessionExport(
       roleByAgentSession.set(row.agent_session_id, { agentRole: 'main', memberId: 'main' });
     }
   }
+  const rolesByRun = new Map<string, typeof roleByAgentSession>();
   const runIds = state.indexes.runIdsBySession[targetSessionId] ?? [];
   for (const runId of runIds) {
+    const roles: typeof roleByAgentSession = new Map();
+    rolesByRun.set(runId, roles);
     const mainAgentSessionId = state.indexes.mainMembershipByRun[runId];
     if (mainAgentSessionId) {
-      roleByAgentSession.set(mainAgentSessionId, { agentRole: 'main', memberId: 'main' });
+      roles.set(mainAgentSessionId, { agentRole: 'main', memberId: 'main' });
     }
     const team = state.teams[runId];
     if (team) {
       for (const member of team.members) {
-        roleByAgentSession.set(member.agentSessionId, {
+        roles.set(member.agentSessionId, {
           agentRole: member.id === 'main' ? 'main' : 'worker',
           memberId: member.id,
         });
       }
-      if (team.plan?.plannerAgentSessionId) {
-        roleByAgentSession.set(team.plan.plannerAgentSessionId, {
+      if (team.plan?.plannerAgentSessionId && !roles.has(team.plan.plannerAgentSessionId)) {
+        roles.set(team.plan.plannerAgentSessionId, {
           agentRole: 'worker',
           memberId: 'planner',
         });
@@ -1289,7 +1297,7 @@ export function readSessionExport(
     }
     for (const search of state.searches[runId] ?? []) {
       for (const branch of search.branches) {
-        roleByAgentSession.set(branch.agentSessionId, {
+        roles.set(branch.agentSessionId, {
           agentRole: 'worker',
           memberId: branch.branchId,
         });
@@ -1298,7 +1306,7 @@ export function readSessionExport(
   }
   const runAgentRows = db
     .prepare(
-      `SELECT ra.agent_session_id, ra.role, json_extract(ra.config_json, '$.modeRef') AS mode_ref
+      `SELECT ra.run_id, ra.agent_session_id, ra.role, json_extract(ra.config_json, '$.modeRef') AS mode_ref
        FROM run_agents ra
        JOIN runs r ON r.generation = ra.generation AND r.run_id = ra.run_id
        WHERE ra.generation = ? AND r.session_id = ?`,
@@ -1306,9 +1314,12 @@ export function readSessionExport(
     .all(generation, targetSessionId);
   for (const row of runAgentRows) {
     const asId = typeof row.agent_session_id === 'string' ? row.agent_session_id : undefined;
-    if (!asId || roleByAgentSession.has(asId)) continue;
+    const runId = String(row.run_id);
+    const roles = rolesByRun.get(runId) ?? new Map();
+    if (!asId || roles.has(asId)) continue;
+    rolesByRun.set(runId, roles);
     const isMain = row.role === 'main';
-    roleByAgentSession.set(asId, {
+    roles.set(asId, {
       agentRole: isMain ? 'main' : 'worker',
       ...(isMain ? { memberId: 'main' } : row.mode_ref === 'planner@1' ? { memberId: 'planner' } : {}),
     });
@@ -1342,7 +1353,9 @@ export function readSessionExport(
     limit,
     (row): SessionExportRecord => {
       const agentSessionId = typeof row.agent_session_id === 'string' ? row.agent_session_id : undefined;
-      const roleInfo = agentSessionId ? roleByAgentSession.get(agentSessionId) : undefined;
+      const roleInfo = agentSessionId
+        ? (rolesByRun.get(String(row.run_id))?.get(agentSessionId) ?? roleByAgentSession.get(agentSessionId))
+        : undefined;
       return {
         position: eventPositionCodec.fromDatabase(row.position as bigint),
         ts: String(row.occurred_at),

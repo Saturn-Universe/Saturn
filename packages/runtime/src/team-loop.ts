@@ -682,9 +682,26 @@ export async function driveTeam(
           !mainHasPendingInput &&
           activeWorkers.length === 0 &&
           inFlight.size === 0 &&
-          (!asyncCoordinator || (unreportedFinished.length === 0 && unreadForMain.length === 0))
+          unreportedFinished.length === 0 &&
+          unreadForMain.length === 0
         ) {
-          // An early delivery can finish a parent and then the main Turn while a deeper Worker is still active.
+          // An older Host could already have committed an incomplete parent report.
+          // Never silently certify such a run or overwrite its durable report on recovery.
+          if (
+            latestTeam.members.some(
+              (child) =>
+                child.parent &&
+                !teamChildReport(inbox, child.id, child.parent)?.readAt &&
+                latestTeam.members.some(
+                  (parent) => parent.id === child.parent && parent.status === 'completed',
+                ),
+            )
+          ) {
+            throw new RuntimeError(
+              'INVALID_RUN_STATE',
+              'A completed parent has an unread child report. Retry the team task.',
+            );
+          }
           const result = await d.state.turnResult(latestMain.turnId!);
           if (!result) throw new RuntimeError('INVALID_RUN_STATE', 'Root Turn result missing');
           const workers = new Set(
@@ -743,7 +760,9 @@ export async function driveTeam(
             !latestTeam.pendingAdmission?.team.members.some(({ id }) => id === member.id) &&
             !inFlight.has(member.id) &&
             (['queued', 'waiting'].includes(member.status) ||
-              (member.status === 'completed' && spawnRejectionFor(inbox, member))) &&
+              (member.status === 'completed' &&
+                (spawnRejectionFor(inbox, member) ||
+                  (member.id === teamRootId && (unreadForMain.length > 0 || mainHasPendingInput))))) &&
             (member.childWait
               ? childWaitSatisfied(inbox, member)
               : waitingForInput.has(member.agentSessionId) ||
@@ -809,10 +828,7 @@ export async function driveTeam(
             (member.status === 'completed' && (member.id === teamRootId || rejectedSpawn !== undefined));
           // Reports arriving while the coordinator was blocked belong to a later input.
           // Resuming this Turn must keep both its existing input and its original prepare receipt.
-          const resumingTurn =
-            member.status === 'running' &&
-            ((asyncCoordinator && member.id === teamRootId) ||
-              (member.parent !== null && mainEnv.config.teamAsyncWorkers));
+          const resumingTurn = member.status === 'running';
           const unreadReports = resumingTurn
             ? []
             : inbox.filter((message) => message.to === member.id && !message.readAt);

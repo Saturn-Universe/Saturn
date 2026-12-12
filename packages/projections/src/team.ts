@@ -368,7 +368,8 @@ export function projectTeamTurn(s: ProjectionState, turn: Turn, e: TurnEvent): v
   if (!member) invalid('turn requires team membership');
   const previousTurnId = member.turnId;
   const asyncWorker = member.parent !== null && membership?.config.teamAsyncWorkers === true;
-  const resumingChildWait = e.type === 'turn.queued' && asyncWorker && member.childWait !== undefined;
+  const resumingChildWait =
+    e.type === 'turn.queued' && member.parent !== null && member.childWait !== undefined;
   if (resumingChildWait && member.childWait) {
     const { mode, memberIds } = member.childWait;
     const delivered = (id: string) => teamChildReport(team.inbox, id, member.id)?.readAt !== undefined;
@@ -454,7 +455,14 @@ export function projectTeamTurn(s: ProjectionState, turn: Turn, e: TurnEvent): v
   if (childWait) {
     const direct = new Set(team.members.filter(({ parent }) => parent === member.id).map(({ id }) => id));
     if (
-      !asyncWorker ||
+      !member.parent ||
+      (!asyncWorker &&
+        (e.metadata.actor.kind !== 'runtime' ||
+          childWait.mode !== 'all' ||
+          childWait.memberIds.some((id) => teamChildReport(team.inbox, id, member.id)?.readAt) ||
+          [...direct].some(
+            (id) => !teamChildReport(team.inbox, id, member.id)?.readAt && !childWait.memberIds.includes(id),
+          ))) ||
       !childWait.memberIds.length ||
       new Set(childWait.memberIds).size !== childWait.memberIds.length ||
       childWait.memberIds.some((id) => !direct.has(id))

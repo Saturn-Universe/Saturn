@@ -16,6 +16,7 @@ import type {
   RunProgressPage,
   RuntimeEvent,
   SessionHistoryPage,
+  SessionExportPage,
   SessionId,
   TeamState,
   TodoItem,
@@ -88,6 +89,9 @@ async function setupTeamHost(
       ...(options.workerRouting ? { mode_ref: 'planner@1', max_total_tokens: 50000 } : {}),
     },
     modes: {
+      ...(!options.asyncCoordinator && options.asyncWorkers !== undefined
+        ? { 'default@1': { team: { async_workers: options.asyncWorkers } } }
+        : {}),
       ...(options.todoTools
         ? { 'default@1': { tools: { allowed_tools: ['read_file', 'todo_write'] } } }
         : {}),
@@ -219,6 +223,151 @@ async function setupTeamHost(
     },
   };
 }
+
+it('preserves main roles across dynamic planning and previews only complete graphemes', async () => {
+  const first = 'x'.repeat(118) + '👩🏽‍💻abc';
+  const f = await setupTeamHost(
+    async (body, index) => {
+      if (!index) return final('BEFORE_TEAM', 'old');
+      if (index === 1)
+        return call(
+          'spawn_team',
+          { reason: 'Delegate', members: [{ id: 'helper', task: 'WORK_ITEM' }] },
+          'spawn_a',
+        );
+      if (JSON.stringify((body.input as unknown[])[0]).includes('WORK_ITEM'))
+        return final('HELPER_DONE', 'worker');
+      return final('AFTER_TEAM', 'main_' + index);
+    },
+    { workspaceTools: true },
+  );
+  try {
+    for (const text of [first, 'Organize one review.']) {
+      const { runId } = (await f.send({
+        type: 'run.submit',
+        input: { workspaceId: f.workspaceId, sessionId: f.sessionId, content: [{ type: 'text', text }] },
+      })) as { runId: RunId };
+      await expect
+        .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 7500 })
+        .toBe('completed');
+    }
+    const preview = await f.send({ type: 'session.list' });
+    expect(preview).toMatchObject([{ firstUserMessage: 'x'.repeat(118) + '…' }]);
+    const page = (await f.send({
+      type: 'session.export',
+      sessionId: f.sessionId,
+    })) as unknown as SessionExportPage;
+    expect(JSON.stringify(page.records)).toContain(first);
+    for (const label of ['BEFORE_TEAM', 'AFTER_TEAM', 'HELPER_DONE']) {
+      const row = page.records.find(
+        (r) => r.kind === 'message.assistant.added' && JSON.stringify(r.payload).includes(label),
+      );
+      expect(row).toMatchObject(
+        label === 'HELPER_DONE'
+          ? { memberId: 'helper', agentRole: 'worker' }
+          : { memberId: 'main', agentRole: 'main' },
+      );
+    }
+  } finally {
+    await f.close();
+  }
+}, 15000);
+
+it.each([
+  { steer: false, asyncWorkers: undefined, restart: false, concurrency: 2 },
+  { steer: true, asyncWorkers: undefined, restart: false, concurrency: 2 },
+  { steer: true, asyncWorkers: undefined, restart: true, concurrency: 2 },
+  { steer: true, asyncWorkers: true, restart: false, concurrency: 2 },
+  { steer: true, asyncWorkers: undefined, restart: false, concurrency: 1 },
+])(
+  'integrates late nested reports once ($steer, $asyncWorkers, $restart, $concurrency)',
+  async ({ steer, asyncWorkers, restart, concurrency }) => {
+    const leaf = deferred();
+    let started = 0;
+    let integrated = 0;
+    let delivered = 0;
+    const f = await setupTeamHost(
+      async (body, index) => {
+        const input = JSON.stringify(body.input);
+        if (input.includes('LEAF_TASK')) {
+          started++;
+          await leaf.promise;
+          return final('EVIDENCE_902', 'leaf_' + index);
+        }
+        if (input.includes('PARENT_TASK')) {
+          if (input.includes('EVIDENCE_902')) {
+            integrated++;
+            return final('SYNTHESIS_902', 'parent_' + index);
+          }
+          return final('Acknowledged', 'early_' + index);
+        }
+        if (input.includes('SYNTHESIS_902')) delivered++;
+        return final(input.includes('SYNTHESIS_902') ? 'VERIFIED_902' : 'Missing evidence', 'root_' + index);
+      },
+      asyncWorkers === undefined ? {} : { asyncWorkers },
+    );
+    try {
+      const { runId } = (await f.send({
+        type: 'run.submit',
+        input: {
+          workspaceId: f.workspaceId,
+          sessionId: f.sessionId,
+          content: [{ type: 'text', text: 'ROOT_TASK' }],
+          config: {
+            team: {
+              concurrency,
+              members: [
+                { id: 'lead', parent: 'main', task: 'PARENT_TASK' },
+                { id: 'leaf', parent: 'lead', task: 'LEAF_TASK' },
+              ],
+            },
+          },
+        },
+      })) as { runId: RunId };
+      const team = async () => (await f.store.stateReader.team!(runId))!;
+      await expect.poll(() => started, { timeout: 7500 }).toBe(1);
+      if (steer) {
+        expect(
+          await f.send({ type: 'run.steer', runId, memberId: 'lead', content: 'Check the heading.' }),
+        ).toMatchObject({ accepted: true });
+        if (concurrency > 1) {
+          await expect
+            .poll(async () => (await team()).members.find((m) => m.id === 'lead')?.childWait, {
+              timeout: 5000,
+            })
+            .toEqual({ memberIds: ['leaf'], mode: 'all' });
+          expect((await team()).inbox).toHaveLength(0);
+          if (restart) {
+            await f.reopen();
+            await expect.poll(() => started, { timeout: 7500 }).toBeGreaterThan(1);
+          }
+        }
+      }
+      leaf.resolve();
+      await expect
+        .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 7500 })
+        .toBe('completed');
+      const result = await team();
+      expect([integrated, delivered]).toEqual([1, 1]);
+      expect(result.inbox).toMatchObject([
+        { from: 'leaf', to: 'lead', readAt: expect.anything() },
+        { from: 'lead', to: 'main', readAt: expect.anything() },
+      ]);
+      const output = await f.send({ type: 'session.export', sessionId: f.sessionId });
+      expect(JSON.stringify(output)).toContain('VERIFIED_902');
+      const lead = result.members.find((m) => m.id === 'lead')!;
+      const turns = steer && concurrency > 1 ? 2 : 1;
+      expect(await f.store.sessionDetails(lead.agentSessionId as unknown as SessionId)).toMatchObject({
+        turnCount: turns,
+        stepCount: turns,
+      });
+    } finally {
+      leaf.resolve();
+      await f.close();
+    }
+  },
+  30000,
+);
 
 it.each([
   [1, false, false],
