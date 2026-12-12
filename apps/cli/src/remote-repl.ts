@@ -12,6 +12,7 @@ import type { GatewayInfo, RemoteHostTransport } from './remote-http.js';
 import {
   renderAssistantText,
   renderConversationEvent,
+  groupToolEntry,
   renderProgressEvent,
   renderUnifiedToolBlock,
   renderUsageCard,
@@ -21,6 +22,7 @@ import {
 } from './renderer.js';
 import { tokenizeCommandLine } from './slash-commands.js';
 import { createOrbitalTui } from './tui.js';
+import { themeHint } from './tui-theme.js';
 import type { OrbitalEntry, OrbitalSatellite } from './tui.js';
 import { stripAnsi } from './terminal-text.js';
 import { watchUpdateNotice } from './update-notifier.js';
@@ -197,6 +199,7 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
     { command: '/follow', takesArgs: true, summary: '从上次游标继续观察运行' },
     { command: '/usage', summary: '查看当前会话的用量' },
     { command: '/clear', summary: '清除终端中已显示的会话内容' },
+    ...(process.stdin.isTTY && process.stdout.isTTY ? [themeHint] : []),
     ...(boardUrl ? [{ command: '/board', summary: '显示远程看板地址' }] : []),
     { command: '/exit', summary: '断开连接' },
     { command: '/update', summary: '检查并安装本机 Saturn 更新' },
@@ -416,12 +419,10 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
     if (!entry) return;
     if (event.toolCallId && event.type.startsWith('tool.call.')) {
       const key = `tool:${id}:${event.toolCallId}`;
-      const previous = toolEntries.get(key);
-      const detail = Array.from(new Set([previous?.detail, entry.detail].filter(Boolean))).join('\n');
-      const grouped = { ...entry, text: entry.text || previous?.text || '', detail };
-      toolEntries.set(key, grouped);
-      tui.setEntry(grouped, key);
+      const grouped = groupToolEntry(event, toolEntries.get(key), entry);
       if (event.type === 'tool.call.settled') toolEntries.delete(key);
+      else toolEntries.set(key, grouped);
+      tui.setEntry(grouped, key);
       return;
     }
     const key = event.messageId

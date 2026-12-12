@@ -1,5 +1,6 @@
 import readline from 'node:readline';
 import { PassThrough } from 'node:stream';
+import { DEFAULT_MODE_REF } from '@saturn-universe/protocol';
 import type {
   AgentContextMetrics,
   HostSandboxStatus,
@@ -62,6 +63,18 @@ import { copySelection, selectRows } from './terminal-selection.js';
 import type { SelectionRow } from './terminal-selection.js';
 import { formatTokenCompact } from './usage.js';
 import { openBoardUrl } from './board-url.js';
+import {
+  basicTheme,
+  compileTheme,
+  roleCode,
+  roleText,
+  tintRow,
+  usesTermiusWinpty,
+  resetWindowColors,
+  type CompiledTheme,
+} from './tui-theme.js';
+import { themeError } from './theme-library.js';
+import { ThemeSession } from './theme-session.js';
 import {
   createProviderWizardSession,
   renderProviderWizardOverlay,
@@ -129,6 +142,27 @@ function isTerminalSatelliteStatus(status: string): boolean {
   return TERMINAL_SATELLITE_STATUSES.has(status);
 }
 
+function sectionTitle(name: string, value: string, width: number, p: Painter, focused = false) {
+  const rule = '─'.repeat(Math.max(0, width - stringDisplayWidth(name + value) - (value ? 2 : 1)));
+  return ` ${focused ? p.brightCyan(name) : p.whiteBold(name)} ${p.dim(rule)}${value ? ' ' + p.dim(value) : ''}`;
+}
+
+const satelliteLabels: Record<string, string> = {
+  completed: '已完成',
+  failed: '失败',
+  interrupted: '已中断',
+  cancelled: '已取消',
+  waiting_children: '等待子任务',
+  thinking: '思考中',
+  tool: '调用中',
+  approval: '待审批',
+  idle: '空闲',
+  active: '执行中',
+  queued: '排队中',
+  watching: '观察中',
+  delegating: '分派中',
+};
+
 function satelliteHeaderLines(visibleCount: number, satellites: readonly OrbitalSatellite[], width: number) {
   const counts = new Map<string, number>();
   for (const sat of satellites) {
@@ -137,11 +171,11 @@ function satelliteHeaderLines(visibleCount: number, satellites: readonly Orbital
   }
   const groups = [...TERMINAL_SATELLITE_STATUSES]
     .filter((status) => counts.has(status))
-    .map((status) => `${counts.get(status)} ${status === 'completed' ? 'done' : status}`);
+    .map((status) => `${counts.get(status)} ${satelliteLabels[status]}`);
   const summary = groups.join(' · ');
-  const heading = `SATELLITES (${visibleCount}${summary ? ' · ' + summary : ''})`;
-  if (stringDisplayWidth(heading) <= width) return [heading];
-  const rows = [`SATELLITES (${visibleCount})`];
+  const heading = `${visibleCount}${summary ? ' · ' + summary : ''}`;
+  if (stringDisplayWidth(heading) + 10 <= width) return [heading];
+  const rows = [String(visibleCount)];
   let row = '';
   for (const group of groups) {
     if (row && stringDisplayWidth(row + ' · ' + group) > width) {
@@ -211,11 +245,13 @@ function satelliteTree(satellites: readonly OrbitalSatellite[]) {
 
 export interface OrbitalViewModel extends SlashCommandContext {
   readonly workdir: string;
+  readonly winpty?: boolean;
   readonly hyperlinks?: boolean | undefined;
   readonly hostPhase: HostPhase;
   readonly hostError?: string | undefined;
   readonly spinnerFrame?: number | undefined;
   readonly welcomeFrame?: number | undefined;
+  readonly logoDotAspect?: number | undefined;
   readonly profileLabel: string;
   readonly contextWindow?: number | undefined;
   readonly usage?: AgentContextMetrics | undefined;
@@ -345,6 +381,7 @@ export type OrbitalTelemetryPatch = Omit<
 >;
 
 export interface OrbitalTuiOptions {
+  readonly themeEnv?: NodeJS.ProcessEnv;
   readonly hints: readonly SlashCommandHint[];
   readonly initialModel: Omit<
     OrbitalViewModel,
@@ -401,7 +438,8 @@ export interface OrbitalTui extends OrbitalTimeline {
 const SPINNER_FRAMES = ['◐', '◓', '◑', '◒'] as const;
 const THINKING_SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
 const welcomeFrameMs = 250;
-const welcomeFrameCount = 8;
+// The 30-cell Braille block is the only moving part of a welcome row.
+const planetRow = /^( *)(\u2800(?:[\u2800-\u28ff]|\x1b\[[0-9;]+m)*)(.*)$/;
 const mouseHandoffMs = 25;
 
 function fitCell(text: string, width: number): string {
@@ -415,6 +453,18 @@ function paintTerminalRow(line: string): string {
   const lastCsi = content.lastIndexOf('\x1b[');
   // Erase only unstyled padding. Spaces painted under a background or reverse video are significant.
   return lastCsi < 0 || content.startsWith('\x1b[0m', lastCsi) ? content + '\x1b[K' : line;
+}
+
+// In a CJK WinPTY console these decorations consume two cells before
+// reaching the terminal. Only substitute UI labels, never conversation or input.
+function winptyLabel(text: string): string {
+  return text
+    .replaceAll('◎', '◉')
+    .replaceAll('·', '∙')
+    .replaceAll('○', '◦')
+    .replaceAll('…', '~')
+    .replaceAll('▲', '^')
+    .replaceAll('▼', 'v');
 }
 
 function renderDockMetadata(model: OrbitalViewModel, cols: number, p: Painter): string[] {
@@ -478,23 +528,37 @@ function renderDockMetadata(model: OrbitalViewModel, cols: number, p: Painter): 
     : !model.credReady
       ? '⚠ 未配置 Provider · /provider'
       : '';
-  const styleLeft = (text: string) => (!text ? '' : model.credReady ? p.whiteBold(text) : p.yellow(text));
+  const styleLeft = (text: string) => (!text ? '' : model.credReady ? p.cyan(text) : p.yellow(text));
+
+  const full = telemetryString(8, true);
+  if (leftLabel) {
+    const room = cols - stringDisplayWidth(leftLabel) - stringDisplayWidth(full) - 2;
+    if (room >= 0) {
+      const keys = [
+        ...(model.entries.length ? [`Ctrl+T / Ctrl+O ${model.showDetails ? '摘要' : '详情'}`] : []),
+        ...(cols >= 100 ? ['Ctrl+B 侧栏'] : []),
+        '/ 命令',
+      ];
+      while (keys.length && stringDisplayWidth(keys.join('  ')) + 2 > room) keys.pop();
+      const hint = keys.join('  ');
+      const gap = ' '.repeat(room - stringDisplayWidth(hint));
+      return [`${styleLeft(leftLabel)}  ${full}${gap}${hint ? p.dim(hint) : ''}`];
+    }
+  }
 
   const candidates = [
-    telemetryString(8, true, true),
-    telemetryString(8, false, true),
-    telemetryString(5, false, true),
-    telemetryString(0, false, true),
+    full,
+    telemetryString(8, false),
+    telemetryString(5, false),
+    telemetryString(0, false),
     telemetryString(0, false, false),
   ];
-
   if (leftLabel) {
     const leftW = stringDisplayWidth(leftLabel);
     for (const right of candidates) {
       const rightW = stringDisplayWidth(right);
       if (leftW + 2 + rightW <= cols) {
-        const gap = cols - leftW - rightW;
-        return [fitCell(`${styleLeft(leftLabel)}${' '.repeat(gap)}${right}`, cols)];
+        return [fitCell(`${styleLeft(leftLabel)}  ${right}`, cols)];
       }
     }
     const right = candidates[2]!;
@@ -584,18 +648,7 @@ function renderActivityLine(model: OrbitalViewModel, cols: number, p: Painter): 
     tone === 'planner' ? p.magenta : tone === 'tool' ? p.yellow : tone === 'team' ? p.cyan : p.brightCyan;
   const baseToneColor = tone === 'planner' ? p.magenta : tone === 'tool' ? p.yellow : p.cyan;
 
-  const chars = [...label];
-  const pos = Math.floor(frame / 2) % (chars.length + 6);
-  let shimmerLabel = '';
-  for (let i = 0; i < chars.length; i++) {
-    const ch = chars[i]!;
-    const dist = Math.abs(i - pos);
-    if (dist === 0) shimmerLabel += p.whiteBold(ch);
-    else if (dist === 1) shimmerLabel += p.brightCyan(ch);
-    else shimmerLabel += baseToneColor(ch);
-  }
-
-  const leftRaw = ` ${spinnerColor(spinner)} ${shimmerLabel}`;
+  const leftRaw = ` ${spinnerColor(spinner)} ${baseToneColor(label)}`;
   const leftW = stringDisplayWidth(leftRaw);
   const rightPlain = live && runElapsed ? runElapsed : undefined;
 
@@ -643,13 +696,13 @@ function renderDockStatus(model: OrbitalViewModel, cols: number, p: Painter, hid
     const narrowParts: string[] = [];
     if (model.todos.length > 0) {
       const done = model.todos.filter((item) => item.status === 'completed').length;
-      narrowParts.push(`TODO ${done}/${model.todos.length}`);
+      narrowParts.push(`任务进度 ${done}/${model.todos.length}`);
     }
     const activeWorkers = model.satellites.filter(
       (sat) => sat.role === 'worker' && !isTerminalSatelliteStatus(sat.status),
     ).length;
     if (activeWorkers > 0) {
-      narrowParts.push(`卫星 ${activeWorkers} 活跃`);
+      narrowParts.push(`智能体 ${activeWorkers} 活跃`);
     }
     if (model.collaboration) {
       narrowParts.push(
@@ -699,7 +752,7 @@ function formatTodoLine(item: TodoItem, width: number, p: Painter): string {
     case 'completed':
       return `  ${p.green('✓')} ${p.dim(text)}`;
     case 'in_progress':
-      return `  ${p.brightCyan('◐')} ${p.whiteBold(text)}`;
+      return `  ${p.gold('▸')} ${p.gold(text)}`;
     case 'pending':
       return `  ${p.dim('○')} ${text}`;
     case 'cancelled':
@@ -744,12 +797,12 @@ function satelliteStatus(
   const spinner = THINKING_SPINNER[frame % THINKING_SPINNER.length]!;
   switch (sat.status) {
     case 'completed':
-      return { glyph: p.green('✓'), label: 'done' };
+      return { glyph: p.green('✓'), label: sat.status };
     case 'failed':
     case 'interrupted':
-      return { glyph: p.red('✕'), label: 'failed' };
+      return { glyph: p.red('✕'), label: sat.status };
     case 'waiting_children':
-      return { glyph: p.dim('·'), label: 'waiting on children' };
+      return { glyph: p.dim('·'), label: sat.status };
   }
   const phase =
     sat.status === 'waiting_approval' || sat.status === 'awaiting approval'
@@ -811,10 +864,7 @@ function renderSidebarLines(
     ? renderBoardLine(model.boardUrl, width, '  ', Boolean(model.hyperlinks), p)
     : undefined;
 
-  lines.push(` ${p.brightCyan('ORBITAL TELEMETRY')}`);
-  lines.push(` ${p.dim('─'.repeat(inner))}`);
-
-  lines.push(` ${p.gold('SESSION')}`);
+  lines.push(sectionTitle('工作区', '', inner, p));
   const workdir = terminalText(model.workdir).replace(/\s+/g, ' ').trim();
   const ws = splitWorkspacePath(workdir);
   lines.push(`  ${p.cyan(truncateDisplay(ws.name, Math.max(4, width - 3)))}`);
@@ -861,7 +911,7 @@ function renderSidebarLines(
   const satReserve = Math.max(3, sats.length + satHeader.length);
   if (model.collaboration && lines.length < height - 2) {
     const collaboration = model.collaboration;
-    const rows = [` ${p.gold('COLLABORATION')}`];
+    const rows = [sectionTitle('协作', '', inner, p)];
     if (collaboration.kind === 'remote') {
       rows.push(`  ${p.cyan(terminalText(collaboration.member))} · ${collaboration.role}`);
       rows.push(`  ${p.dim('授权范围')} ${collaboration.scope}`);
@@ -881,7 +931,7 @@ function renderSidebarLines(
   const doneCount = todos.filter((item) => item.status === 'completed').length;
 
   if (todos.length > 0 && lines.length < height - satReserve) {
-    lines.push(` ${p.gold(`TODO (${doneCount}/${todos.length})`)}`);
+    lines.push(sectionTitle('任务进度', `${doneCount}/${todos.length}`, inner, p));
     const itemBudget = Math.max(0, height - satReserve - 1 - lines.length);
     if (itemBudget > 0) {
       if (todos.length <= itemBudget) {
@@ -912,8 +962,8 @@ function renderSidebarLines(
 
   if (lines.length < height) {
     const sidebarFocused = model.focusArea === 'sidebar' && sats.length > 0 && lines.length + 1 < height;
-    for (const line of satHeader.slice(0, Math.max(1, height - lines.length - 1)))
-      lines.push(` ${sidebarFocused ? p.brightCyan(line) : p.gold(line)}`);
+    lines.push(sectionTitle('智能体', satHeader[0]!, inner, p, sidebarFocused));
+    for (const line of satHeader.slice(1, Math.max(1, height - lines.length))) lines.push(`  ${p.dim(line)}`);
     const now = model.nowMs ?? Date.now();
     const frame = Math.max(0, Math.floor(model.spinnerFrame ?? 0));
     const states = sats.map((sat) => satelliteStatus(sat, model.liveAgents?.[sat.id], frame, p));
@@ -930,23 +980,32 @@ function renderSidebarLines(
       const isRoot = sat.role === 'main';
       const { glyph, label, running } = states[index]!;
       animated ||= !isRoot && (Boolean(running) || label === 'approval');
-      const baseStatus = isRoot
-        ? rootStatus
-        : truncateDisplay(terminalText(label).replace(/\s+/g, ' '), inner - 8);
+      const state = isRoot ? rootStatus : label;
+      const baseStatus = Object.hasOwn(satelliteLabels, state)
+        ? satelliteLabels[state]!
+        : terminalText(state).replace(/\s+/g, ' ');
       const steer =
         model.collaboration?.kind === 'host' && sat.lastSteered && now - sat.lastSteered.at < 300_000
           ? ' @' + truncateDisplay(terminalText(sat.lastSteered.by).replace(/\s+/g, ' '), 10)
           : '';
       const status = truncateDisplay(baseStatus + steer, inner - 8);
       const statusWidth = stringDisplayWidth(status);
-      const indent = sat.id === model.pendingSatellite || (isFocusedItem && !p.colored) ? '▸' : ' ';
+      const marked =
+        sat.id === model.pendingSatellite ||
+        (isFocusedItem && !p.colored) ||
+        (model.winpty && isActiveView && tree.length > 1);
+      const indent = marked ? '▸' : ' ';
       const prefix = `${indent}${branch ? p.dim(branch.trimEnd()) + ' ' : ''}${isRoot ? p.gold('◎') : glyph} `;
       const contentWidth = width - statusWidth - 2;
       const id = truncateDisplay(
         terminalText(sat.id).replace(/\s+/g, ' '),
         contentWidth - stringDisplayWidth(prefix),
       );
-      const styledId = isRoot ? p.white(id) : isFocusedItem || isActiveView ? p.whiteBold(id) : id;
+      const styledId = isActiveView
+        ? roleText('sidebar.active_foreground', id, p.colored)
+        : isFocusedItem
+          ? p.whiteBold(id)
+          : id;
       const left = `${prefix}${styledId}`;
       const live = model.liveAgents?.[sat.id];
       const liveActivity =
@@ -964,10 +1023,25 @@ function renderSidebarLines(
         activity && stringDisplayWidth(left) + 1 + stringDisplayWidth(activity) <= contentWidth
           ? `${left} ${p.dim(activity)}`
           : left;
-      const satLine = `${fitCell(withActivity, contentWidth)}  ${p.dim(status)}`;
+      const paintStatus =
+        state === 'completed'
+          ? p.green
+          : state === 'failed' || state === 'interrupted'
+            ? p.red
+            : state === 'active' || state === 'approval'
+              ? p.gold
+              : !isRoot && running
+                ? p.cyan
+                : p.dim;
+      const content = fitCell(withActivity, contentWidth);
+      const satLine = `${model.winpty ? winptyLabel(content) : content}  ${paintStatus(status)}`;
       targets.push({ row: lines.length + 1, colStart, colEnd, memberId: sat.id });
       lines.push(
-        isFocusedItem && p.colored ? `\x1b[7m${satLine.replaceAll('\x1b[0m', '\x1b[0;7m')}\x1b[0m` : satLine,
+        isFocusedItem && p.colored
+          ? `\x1b[7m${satLine.replaceAll('\x1b[0m', '\x1b[0;7m')}\x1b[0m`
+          : isActiveView && p.colored
+            ? tintRow(satLine, 'member')
+            : satLine,
       );
     }
   }
@@ -1257,33 +1331,34 @@ function entryLinkId(entry: OrbitalEntry): string {
   return id;
 }
 
-type ToolSummaryStyle = 'cyan' | 'light' | 'dim';
+type ToolSummaryStyle = 'cyan' | 'light' | 'dim' | 'green';
 
 function formatToolSummaryLines(plain: string, maxWidth: number, p: Painter, soft: Set<number>): string[] {
   const normalized = plain.replace(/\r\n?/g, '\n').replace(/\t/g, '  ');
   if (!p.colored) return wrapTextByWidth(normalized, maxWidth, soft);
 
-  const paintRun = (style: ToolSummaryStyle, text: string) =>
-    style === 'cyan' ? p.cyan(text) : style === 'light' ? p.light(text) : p.dim(text);
+  const paintRun = (style: ToolSummaryStyle, text: string) => p[style](text);
 
   const tokenizeParagraph = (paragraph: string): { text: string; style: ToolSummaryStyle }[] => {
     const runs: { text: string; style: ToolSummaryStyle }[] = [];
     let body = paragraph;
     const lead = body[0];
-    if (lead === '›' || lead === '⊕' || lead === '◎' || lead === '•') {
-      runs.push({ text: lead, style: lead === '•' ? 'dim' : 'cyan' });
+    if (lead === '✓' || lead === '›' || lead === '⊕' || lead === '◎' || lead === '•') {
+      runs.push({ text: lead, style: lead === '✓' ? 'green' : lead === '•' ? 'dim' : 'cyan' });
       body = body.slice(1);
     }
-
-    const hintMatch = body.match(/(?:\s*·\s*Ctrl\+T\s*(?:展开|收起))$/);
-    const trailingHint = hintMatch?.[0] ?? '';
-    const mainBody = trailingHint ? body.slice(0, body.length - trailingHint.length) : body;
+    const action = body.match(/^ (读取|更新|写入|运行) (?!\d+ (?:个文件|条命令))/);
+    if (action) {
+      runs.push({ text: action[0], style: 'light' });
+      runs.push({ text: body.slice(action[0].length), style: action[1] === '运行' ? 'dim' : 'cyan' });
+      return runs;
+    }
 
     const tokenRegex = /·|（[^）]*）|\([^)]*\)/g;
     let cursor = 0;
-    for (const match of mainBody.matchAll(tokenRegex)) {
+    for (const match of body.matchAll(tokenRegex)) {
       const idx = match.index ?? 0;
-      if (idx > cursor) runs.push({ text: mainBody.slice(cursor, idx), style: 'light' });
+      if (idx > cursor) runs.push({ text: body.slice(cursor, idx), style: 'light' });
       const token = match[0];
       if (token === '·') {
         runs.push({ text: token, style: 'dim' });
@@ -1303,8 +1378,7 @@ function formatToolSummaryLines(plain: string, maxWidth: number, p: Painter, sof
       }
       cursor = idx + token.length;
     }
-    if (cursor < mainBody.length) runs.push({ text: mainBody.slice(cursor), style: 'light' });
-    if (trailingHint) runs.push({ text: trailingHint, style: 'dim' });
+    if (cursor < body.length) runs.push({ text: body.slice(cursor), style: 'light' });
     return runs;
   };
 
@@ -1390,6 +1464,30 @@ function thinkingLayout(entry: OrbitalEntry, width: number, expanded: boolean) {
   return layout;
 }
 
+const userPrefix = '┃ 你 ';
+const userIndent = stringDisplayWidth(userPrefix);
+const userContinuation = '┃' + ' '.repeat(userIndent - 1);
+
+function toolRow(text: string, entry: OrbitalEntry, width: number, p: Painter) {
+  const { durationMs, patchStats } = entry;
+  const timing =
+    durationMs === undefined
+      ? ''
+      : p.dim(
+          durationMs < 1000
+            ? durationMs + 'ms'
+            : durationMs < 60_000
+              ? (durationMs / 1000).toFixed(1) + 's'
+              : formatDuration(durationMs),
+        );
+  const counts = patchStats ? p.green('+' + patchStats.added) + ' ' + p.red('−' + patchStats.removed) : '';
+  const room = width - stringDisplayWidth(text) - 1;
+  const both = counts && timing ? counts + '  ' + timing : counts || timing;
+  const meta = stringDisplayWidth(both) + 2 <= room ? both : counts;
+  const gap = room - stringDisplayWidth(meta);
+  return meta && gap >= 2 ? text + ' '.repeat(gap) + meta : text;
+}
+
 function formatEntryLines(
   entry: OrbitalEntry,
   leftWidth: number,
@@ -1420,16 +1518,16 @@ function formatEntryLines(
   switch (entry.kind) {
     case 'user': {
       const text = namespace ? linkifyTerminalUrls(plain, namespace) : plain;
-      const wrapped = wrapTextByWidth(text, Math.max(4, leftWidth - 2), soft);
-      for (const line of wrapped) {
-        out.push(`${p.gold('┃ ')}${p.whiteBold(line)}`);
-      }
-      return out;
+      const wrapped = wrapTextByWidth(text, Math.max(4, leftWidth - userIndent), soft);
+      return wrapped.map(
+        (line, index) =>
+          roleText('timeline.user_accent', index ? userContinuation : userPrefix, p.colored) + line,
+      );
     }
     case 'assistant': {
       const markdownWraps = new Set<number>();
       const lines = [
-        p.green('◎ Saturn'),
+        roleText('timeline.assistant', '✦ Saturn', p.colored),
         ...renderParsedMarkdown(
           parseEntryMarkdown(entry, plain),
           Math.max(4, leftWidth - 2),
@@ -1437,6 +1535,7 @@ function formatEntryLines(
           markdownWraps,
           namespace,
           positions,
+          roleCode('timeline.code'),
         ).map((line) => `  ${line}`),
       ];
       for (const index of markdownWraps) soft.add(index + 1);
@@ -1508,7 +1607,7 @@ function formatEntryLines(
       return [paint('│ ' + line)];
     }
     case 'tool': {
-      if (!entry.tone && /^[›•⊕◎]/.test(plain)) {
+      if (!entry.tone && /^[✓›•⊕◎]/.test(plain)) {
         return formatToolSummaryLines(plain, Math.max(4, leftWidth - 2), p, soft);
       }
       const wrapped = wrapTextByWidth(plain, Math.max(4, leftWidth - 2), soft);
@@ -1563,27 +1662,32 @@ function renderLandingPane(model: OrbitalViewModel, leftWidth: number, height: n
   if (height <= 0) return [];
   const logo =
     leftWidth < 70
-      ? renderCompactSaturnLogo(p.colored)
-      : renderSaturnLogo(model.welcomeFrame ?? model.spinnerFrame ?? 0, p.colored);
-  const logoWidth = Math.max(0, ...logo.map(stringDisplayWidth));
-  const logoLeftPad = Math.max(0, Math.floor((leftWidth - Math.min(leftWidth, logoWidth)) / 2));
-  const centeredBlock: string[] = logo.map((line) => {
-    const truncated = truncateDisplay(line, Math.max(0, leftWidth - logoLeftPad));
-    return `${' '.repeat(logoLeftPad)}${truncated}`;
-  });
+      ? renderCompactSaturnLogo(p.colored, Boolean(model.theme))
+      : renderSaturnLogo(
+          model.welcomeFrame ?? model.spinnerFrame ?? 0,
+          p.colored,
+          model.theme,
+          model.winpty,
+          model.logoDotAspect,
+          Boolean(model.theme),
+        );
+  // Both logo variants already pad every row to the same width.
+  const logoWidth = stringDisplayWidth(logo[0]!);
+  const space = Math.max(0, leftWidth - logoWidth);
+  const left = ' '.repeat(Math.floor(space / 2));
+  const right = ' '.repeat(Math.ceil(space / 2));
+  const centeredBlock = logo.map((line) =>
+    logoWidth > leftWidth ? truncateDisplay(line, leftWidth) : left + line + right,
+  );
   if (model.warning) {
     const warning = truncateDisplay(p.yellow(`⚠ ${model.warning}`), leftWidth);
     const warnPad = Math.max(0, Math.floor((leftWidth - stringDisplayWidth(warning)) / 2));
-    centeredBlock.push(`${' '.repeat(warnPad)}${warning}`);
+    centeredBlock.push(fitCell(`${' '.repeat(warnPad)}${warning}`, leftWidth));
   }
 
   const topPad = Math.max(0, Math.floor((height - centeredBlock.length) / 2));
-  const out: string[] = [];
-  for (let i = 0; i < height; i++) {
-    const srcIndex = i - topPad;
-    const raw = srcIndex >= 0 && srcIndex < centeredBlock.length ? centeredBlock[srcIndex]! : '';
-    out.push(fitCell(raw, leftWidth));
-  }
+  const out = Array<string>(height).fill(' '.repeat(leftWidth));
+  for (let i = 0; i < centeredBlock.length && topPad + i < height; i++) out[topPad + i] = centeredBlock[i]!;
   return out;
 }
 
@@ -1711,7 +1815,7 @@ class FeedLayout {
     const rows: FeedRow[] = [];
     const columns = this.width;
     for (const { entry, index, part } of block.entries) {
-      if (block.separated || rows.length)
+      if (part === 0 && (block.separated || rows.length))
         rows.push({
           entry: index,
           part,
@@ -1729,11 +1833,13 @@ class FeedLayout {
           offset = 0;
         }
         const indent =
-          entry.kind === 'user' ||
-          ((entry.kind === 'assistant' || entry.kind === 'team' || entry.kind === 'thinking') && line > 0)
-            ? 2
-            : 0;
-        const plain = stripAnsi(text).slice(indent);
+          entry.kind === 'user'
+            ? userIndent
+            : (entry.kind === 'assistant' || entry.kind === 'team' || entry.kind === 'thinking') && line > 0
+              ? 2
+              : 0;
+        // The user label contains a double-cell CJK character.
+        const plain = stripAnsi(text).slice(entry.kind === 'user' && !line ? userPrefix.length : indent);
         const position = positions?.[line - 1];
         rows.push({
           entry: index,
@@ -1742,7 +1848,14 @@ class FeedLayout {
           logicalLine: position ? position.line + 1 : logicalLine,
           offset: position?.offset ?? offset,
           ...(position?.cells ? { cells: position.cells } : {}),
-          text,
+          // Timing and patch counts belong to the display, not the copyable payload.
+          text:
+            !this.details &&
+            !line &&
+            lines.length === 1 &&
+            (entry.patchStats || entry.durationMs !== undefined)
+              ? toolRow(text, entry, columns, this.painter)
+              : text,
           selection: { text: plain, indent, soft: isContinuation, columns },
         });
         offset += plain.length;
@@ -1835,6 +1948,9 @@ function updateFeedEntries(model: OrbitalViewModel, layout: FeedLayout) {
   const teamReporters: string[] = [];
   let activityStart = 0;
   let hasActivity = false;
+  let readMs: number | undefined = 0;
+  let write: OrbitalEntry | undefined;
+  let command: OrbitalEntry | undefined;
   const append = (entry: OrbitalEntry, index: number) => layout.append(entry, index);
   function flushActivities() {
     if (!hasActivity) return;
@@ -1858,12 +1974,19 @@ function updateFeedEntries(model: OrbitalViewModel, layout: FeedLayout) {
     if (listCount === 0 && searchCount === 0 && readFiles.size > 0 && readFiles.size <= 2 && readCount <= 2) {
       exploreParts.push(`读取 ${[...readFiles].join(', ')}`);
     } else {
-      if (listCount > 0) exploreParts.push(`列 ${listCount} 目录`);
-      if (readCount > 0) exploreParts.push(`读 ${readCount} 文件`);
-      if (searchCount > 0) exploreParts.push(`搜 ${searchCount} 次`);
+      if (listCount > 0) exploreParts.push(`查看了 ${listCount} 个目录`);
+      if (readCount > 0) exploreParts.push(`读取了 ${readCount} 个文件`);
+      if (searchCount > 0) exploreParts.push(`搜索了 ${searchCount} 次`);
     }
     if (exploreParts.length > 0) {
-      append({ kind: 'tool', text: `• 探索 · ${exploreParts.join(' · ')}` }, activityStart);
+      append(
+        {
+          kind: 'tool',
+          text: `✓ ${exploreParts.join(' · ')}`,
+          ...(readMs !== undefined ? { durationMs: readMs } : {}),
+        },
+        activityStart,
+      );
       emitted = true;
     }
 
@@ -1878,17 +2001,24 @@ function updateFeedEntries(model: OrbitalViewModel, layout: FeedLayout) {
     }
 
     if (writeCount > 0) {
+      const metrics =
+        writeCount === 1
+          ? {
+              ...(write?.patchStats ? { patchStats: write.patchStats } : {}),
+              ...(write?.durationMs !== undefined ? { durationMs: write.durationMs } : {}),
+            }
+          : {};
       if (modifiedFiles.size === 1 && editCount === 0 && writeOnlyCount > 0) {
-        append({ kind: 'tool', text: `› 写入 ${[...modifiedFiles][0]}` }, activityStart);
+        append({ kind: 'tool', text: `✓ 写入 ${[...modifiedFiles][0]}`, ...metrics }, activityStart);
       } else if (modifiedFiles.size > 0) {
         const names = [...modifiedFiles];
         const text =
           names.length <= 3
-            ? `› 修改 ${names.join(', ')}`
-            : `› 修改 ${names.length} 个文件（${names.slice(0, 3).join(', ')} 等）`;
-        append({ kind: 'tool', text }, activityStart);
+            ? `✓ 更新 ${names.join(', ')}`
+            : `✓ 更新 ${names.length} 个文件（${names.slice(0, 3).join(', ')} 等）`;
+        append({ kind: 'tool', text, ...metrics }, activityStart);
       } else {
-        append({ kind: 'tool', text: `› 修改 ${writeCount} 个文件` }, activityStart);
+        append({ kind: 'tool', text: `✓ 更新 ${writeCount} 个文件`, ...metrics }, activityStart);
       }
       emitted = true;
     }
@@ -1897,14 +2027,22 @@ function updateFeedEntries(model: OrbitalViewModel, layout: FeedLayout) {
       const uniqueCmds = [...new Set(commandLabels)];
       let text: string;
       if (uniqueCmds.length > 0 && uniqueCmds.length <= 2 && cmdTotal <= 2) {
-        text = `› 运行 ${uniqueCmds.join(', ')}${cmdFailed > 0 ? ` · ${cmdFailed} 非零` : ' · ✓'}`;
+        text = `运行 ${uniqueCmds.join(', ')}${cmdFailed > 0 ? ` · ${cmdFailed} 非零` : ''}`;
       } else if (uniqueCmds.length > 0) {
         const preview = uniqueCmds.slice(0, 2).join(', ');
-        text = `› 运行 ${cmdTotal} 条命令（${preview} 等）${cmdFailed > 0 ? ` · ${cmdFailed} 非零` : ''}`;
+        text = `运行 ${cmdTotal} 条命令（${preview} 等）${cmdFailed > 0 ? ` · ${cmdFailed} 非零` : ''}`;
       } else {
-        text = cmdFailed > 0 ? `› 运行 ${cmdTotal} 条命令（${cmdFailed} 非零）` : `› 运行 ${cmdTotal} 条命令`;
+        text = cmdFailed > 0 ? `运行 ${cmdTotal} 条命令（${cmdFailed} 非零）` : `运行 ${cmdTotal} 条命令`;
       }
-      append({ kind: 'tool', text }, activityStart);
+      append(
+        {
+          kind: 'tool',
+          text: (cmdFailed ? '› ' : '✓ ') + text,
+          ...(cmdFailed ? { tone: 'warn' as const } : {}),
+          ...(cmdTotal === 1 && command?.durationMs !== undefined ? { durationMs: command.durationMs } : {}),
+        },
+        activityStart,
+      );
       emitted = true;
     }
 
@@ -1956,6 +2094,8 @@ function updateFeedEntries(model: OrbitalViewModel, layout: FeedLayout) {
     }
 
     counts.clear();
+    readMs = 0;
+    write = command = undefined;
     readFiles.clear();
     modifiedFiles.clear();
     commandLabels.length = 0;
@@ -1972,6 +2112,24 @@ function updateFeedEntries(model: OrbitalViewModel, layout: FeedLayout) {
       if (!hasActivity) activityStart = index;
       hasActivity = true;
       counts.set(entry.activity, (counts.get(entry.activity) ?? 0) + 1);
+      switch (entry.activity) {
+        case 'read_file':
+        case 'list_dir':
+        case 'search_files':
+        case 'glob':
+        case 'grep':
+          readMs =
+            readMs !== undefined && entry.durationMs !== undefined ? readMs + entry.durationMs : undefined;
+          break;
+        case 'write_file':
+        case 'edit_file':
+          write = entry;
+          break;
+        case 'command':
+        case 'command_failed':
+          command = entry;
+          break;
+      }
       if (entry.activity === 'read_file' && entry.activityLabel) {
         readFiles.add(entry.activityLabel);
       } else if ((entry.activity === 'write_file' || entry.activity === 'edit_file') && entry.activityLabel) {
@@ -2234,7 +2392,18 @@ function renderFeedPane(
   const out: string[] = [];
   for (let i = 0; i < height; i++) {
     const row = visible[i];
-    out.push(row ? (row.fitted ??= fitCell(row.text, leftWidth)) : ' '.repeat(leftWidth));
+    if (!row) {
+      out.push(' '.repeat(leftWidth));
+      continue;
+    }
+    if (row.fitted === undefined) {
+      const fitted = fitCell(row.text, leftWidth);
+      row.fitted =
+        p.colored && row.line >= 0 && model.entries[row.entry]?.kind === 'user'
+          ? tintRow(fitted, 'user')
+          : fitted;
+    }
+    out.push(row.fitted);
   }
   let latestTarget: OrbitalFrame['latestTarget'];
   if (clampedScroll > 0 && out.length > 0) {
@@ -2309,9 +2478,7 @@ function renderInputDock(
   animatedActivity: boolean;
   animatedConnection: boolean;
 } {
-  const modeBadge = model.activeMode
-    ? `${model.activeMode.displayName} (${model.activeMode.ref})`
-    : model.modeRef;
+  const modeRef = model.activeMode?.ref ?? model.modeRef;
   const sandboxBadge =
     model.sandbox && model.sandbox.backend !== 'host'
       ? model.sandbox.fallbackActive
@@ -2319,7 +2486,8 @@ function renderInputDock(
         : `sandbox:${model.sandbox.backend}${model.sandbox.activeContainers > 0 ? `(${model.sandbox.activeContainers})` : ''}`
       : undefined;
   const suffixBadges = [sandboxBadge, model.permissionMode].filter(Boolean).join(' · ');
-  const borderColor = model.activeRun ? p.cyan : p.gold;
+  const borderColor = (text: string) => roleText('composer.border', text, p.colored);
+  const promptColor = (text: string) => roleText('composer.prompt', text, p.colored);
   const botBorder = borderColor(`╰${'─'.repeat(Math.max(0, cols - 2))}╯`);
 
   const innerWidth = Math.max(4, cols - 8);
@@ -2341,14 +2509,18 @@ function renderInputDock(
     const line = budget
       ? prefix + summary + suffix
       : `↳ Queued (${count})${count > 1 ? ` (+${count - 1})` : ''}: ${plain}`;
-    headerLines.push(p.dim(truncateDisplay(line, cols)));
+    headerLines.push(p.dim(fitCell(line, cols)));
   }
   const framed = maxDockLines >= 3;
   const borderRows = framed ? 2 : 0;
   const inputTop = headerLines.length + (framed ? 1 : 0);
   // On a short terminal keep a real input row before reserving space for badges and status.
   const optionalRows = Math.max(0, maxDockLines - headerLines.length - borderRows - 1);
-  const metadata = renderDockMetadata(model, cols, p).slice(0, optionalRows);
+  const metadata = optionalRows ? renderDockMetadata(model, cols, p) : [];
+  if (metadata[0]) {
+    if (model.winpty) metadata[0] = winptyLabel(metadata[0]);
+    if (p.colored) metadata[0] = tintRow(metadata[0], 'footer');
+  }
   const dockStatus = renderDockStatus(model, cols, p, hideBoard);
   const status = dockStatus.lines.slice(0, optionalRows - metadata.length);
   const maxInputLines = Math.max(
@@ -2367,12 +2539,22 @@ function renderInputDock(
   let composerMaxScroll = 0;
   let composerRows = (): SelectionRow[] => [];
   let visibleInputCount = 1;
+  // Keep the border fixed even if WinPTY gives a typed symbol an extra cell.
+  const rightEdge = (model.winpty ? `\x1b[${cols}G` : '') + borderColor('│');
 
   if (!model.buffer.length) {
-    const placeholder = truncateDisplay('输入任务或 / 命令...', innerWidth);
-    const pad = ' '.repeat(Math.max(0, innerWidth - stringDisplayWidth(placeholder)));
+    const action = model.activeRun || model.thinking ? '补充要求' : '输入任务';
+    let placeholder = action + '，或输入 / 查看命令';
+    let available = innerWidth - stringDisplayWidth(placeholder);
+    if (available < 0) {
+      placeholder = action + ' · / 命令';
+      if (stringDisplayWidth(placeholder) > innerWidth) placeholder = '任务 / 命令';
+      available = innerWidth - stringDisplayWidth(placeholder);
+    }
+    const enter = available >= 9 && !model.approvalPrompt && !model.queuedPrompt ? 'Enter ↵' : '';
+    const pad = ' '.repeat(Math.max(0, available - stringDisplayWidth(enter)));
     inputLines.push(
-      `${borderColor('│')} ${p.brightCyan('◎ >')} ${p.dim(placeholder)}${pad} ${borderColor('│')}`,
+      `${borderColor('│')}   ${promptColor('❯')} ${roleText('composer.placeholder', placeholder + pad + enter, p.colored)} ${rightEdge}`,
     );
   } else {
     const visualLines = layout.rows(model.buffer, innerWidth);
@@ -2391,9 +2573,9 @@ function renderInputDock(
     visibleInputCount = Math.max(1, windowEnd - composerScrollOffset);
     for (let i = composerScrollOffset; i < windowEnd; i++) {
       const vline = visualLines[i]!;
-      const lead = i === 0 ? p.brightCyan('◎ >') : '   ';
+      const lead = i === 0 ? promptColor('  ❯') : '   ';
       const content = padEndDisplay(truncateDisplay(composerDisplayText(vline.text), innerWidth), innerWidth);
-      inputLines.push(`${borderColor('│')} ${lead} ${content} ${borderColor('│')}`);
+      inputLines.push(`${borderColor('│')} ${lead} ${content} ${rightEdge}`);
     }
     // Selection is rare; ordinary typing and animated frames only need the visible rows.
     let selectedRows: SelectionRow[] | undefined;
@@ -2416,17 +2598,21 @@ function renderInputDock(
       ? ` ${composerScrollOffset > 0 ? '▲' : ''}${composerScrollOffset < composerMaxScroll ? '▼' : ''} `
       : '';
   const titleBudget = Math.max(0, cols - 2 - stringDisplayWidth(scrollTag));
-  let rawTitle = `─ Saturn${modeBadge ? ` · ${modeBadge}` : ''}${suffixBadges ? ` · ${suffixBadges}` : ''} `;
-  if (modeBadge && suffixBadges && stringDisplayWidth(rawTitle) > titleBudget) {
-    const fixedWidth = stringDisplayWidth(`─ Saturn ·  · ${suffixBadges} `);
-    const modeBudget = titleBudget - fixedWidth;
-    if (modeBudget >= 6) {
-      rawTitle = `─ Saturn · ${truncateDisplay(modeBadge, modeBudget)} · ${suffixBadges} `;
-    }
-  }
-  const titleText = truncateDisplay(rawTitle, titleBudget);
+  const member = terminalText(model.teamMember || 'main').replace(/\s+/g, ' ');
+  const suffix = suffixBadges ? ` · ${suffixBadges}` : '';
+  const budget = Math.max(1, titleBudget - stringDisplayWidth('─ ◎  ' + suffix));
+  const name = truncateMiddle(member, budget);
+  const remaining = budget - stringDisplayWidth(name) - 3;
+  const fullMode =
+    model.activeMode && modeRef !== DEFAULT_MODE_REF
+      ? terminalText(`${model.activeMode.displayName} (${modeRef})`).replace(/\s+/g, ' ')
+      : '';
+  const modeBadge = fullMode && stringDisplayWidth(fullMode) <= remaining ? fullMode : modeRef;
+  const mode = modeBadge && remaining >= 4 ? ' · ' + truncateMiddle(terminalText(modeBadge), remaining) : '';
+  const titleText = truncateDisplay(`─ ◎ ${name}${mode}${suffix} `, titleBudget);
   const topFill = Math.max(0, cols - 2 - stringDisplayWidth(titleText) - stringDisplayWidth(scrollTag));
-  const topBorder = borderColor(`╭${titleText}${'─'.repeat(topFill)}${scrollTag}╮`);
+  const title = `╭${titleText}${'─'.repeat(topFill)}${scrollTag}╮`;
+  const topBorder = borderColor(model.winpty ? winptyLabel(title) : title);
   const lines: string[] = [...headerLines, ...(framed ? [topBorder] : []), ...inputLines];
   if (framed) lines.push(botBorder);
 
@@ -2470,7 +2656,11 @@ export function renderOrbitalFrame(
     resolveFeedPoint: _resolveFeedPoint,
     ...frame
   } = renderFrame(model, cols, rows, new FeedLayout(), anchor);
-  return { ...frame, allSelectionRows: readSelectionRows(0, feedRows.length) };
+  const painter = model.theme
+    ? compileTheme(model.theme, model.winpty ? 'ansi16' : 'truecolor').paint
+    : basicTheme;
+  const lines = terminalColorEnabled(model.color) ? frame.lines.map(painter) : frame.lines;
+  return { ...frame, lines, allSelectionRows: readSelectionRows(0, feedRows.length) };
 }
 
 interface FrameAnimation {
@@ -2557,17 +2747,22 @@ function renderFrame(
   const sidebarTargets = sidebar?.targets ?? [];
   if (dock.board) sidebarTargets.push({ ...dock.board, row: bodyHeight + dock.board.row });
   const bodyRows: string[] = [];
+  // A wide ambiguous character in the feed must not push the sidebar off screen.
+  const divider = wide
+    ? (model.winpty ? `\x1b[${leftWidth + 1}G` : '') + roleText('sidebar.divider', '│', p.colored)
+    : '';
   for (let i = 0; i < bodyHeight; i++) {
     const leftCell = leftRows[i]!;
     if (wide) {
-      const rightCell = fitCell(rightRows[i] ?? '', rightWidth);
-      bodyRows.push(`${leftCell}${p.dim('│')}${rightCell}`);
+      const rightCell = rightRows[i]!;
+      bodyRows.push(`${leftCell}${divider}${rightCell}`);
     } else {
       bodyRows.push(leftCell);
     }
   }
 
-  const allLines = [...bodyRows, ...dock.lines.map((line) => fitCell(line, safeCols))];
+  // Both renderers already fit their rows. Avoid re-segmenting the completed frame.
+  const allLines = [...bodyRows, ...dock.lines];
   const cursorRow = Math.max(0, Math.min(safeRows - 1, bodyHeight + dock.cursorInputRowOffset));
   const cursorCol = Math.max(0, Math.min(safeCols - 1, dock.cursorCol));
 
@@ -2629,6 +2824,26 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   const stdout = process.stdout;
   const hints = options.hints;
   const reducedMotion = process.env.SATURN_REDUCED_MOTION === '1';
+  const winpty = options.initialModel.winpty ?? usesTermiusWinpty();
+  const initial = options.initialModel;
+  const themes = new ThemeSession(
+    options.themeEnv ?? process.env,
+    winpty,
+    initial.modeRef ?? initial.activeMode?.ref,
+    initial.theme,
+  );
+  // WinPTY erases the last column before writing the final glyph. Keep
+  // borders and wide characters off that edge, including after a resize.
+  const terminalColumns = () => Math.max(20, (stdout.columns ?? 100) - (winpty ? 1 : 0));
+  const syncWindowColors = Boolean(
+    stdin.isTTY &&
+      stdout.isTTY &&
+      process.env.WT_SESSION &&
+      process.env.TERM !== 'dumb' &&
+      !process.env.TMUX &&
+      process.env.TERM_PROGRAM !== 'vscode',
+  );
+  let windowTheme: string | undefined;
 
   let telemetry: OrbitalTuiOptions['initialModel'] = {
     ...options.initialModel,
@@ -2658,6 +2873,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   let lastFrame: ReturnType<typeof renderFrame> | undefined;
   let painted:
     | {
+        readonly theme: CompiledTheme | undefined;
         readonly cols: number;
         readonly rows: number;
         readonly lines: readonly string[];
@@ -2695,7 +2911,8 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   let providerWizard: ProviderWizardController | undefined;
   let sideQuestion: SideQuestion | undefined;
   let sideRequest: AbortController | undefined;
-  let statusHint: string | undefined;
+  let statusHint: string | undefined = themes.warning;
+  let previewingTheme = false;
 
   const history: string[] = [];
   let historyIndex = 0;
@@ -2747,7 +2964,15 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   const isPaletteVisible = (): boolean => !paletteDismissed && isSlashDraft(buffer);
 
   const getPaletteState = (): PaletteState | undefined =>
-    paletteDismissed ? undefined : resolvePaletteState(buffer, hints, telemetry);
+    paletteDismissed
+      ? undefined
+      : resolvePaletteState(
+          buffer,
+          hints,
+          /^\/theme\b/i.test(buffer)
+            ? { ...telemetry, theme: themes.current.mode, themeId: themes.current.id, themeIds: themes.ids }
+            : telemetry,
+        );
 
   const buildViewModel = (): OrbitalViewModel => {
     const prompts = submissionQueue.filter(isPrompt);
@@ -2755,11 +2980,11 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       feed.historyPreview.length > 0 && feed.entries.every((entry) => entry.kind === 'system');
     return {
       ...telemetry,
+      theme: themes.current.mode,
+      winpty,
       spinnerFrame,
       welcomeFrame:
-        welcome?.feed === feed
-          ? Math.min(welcomeFrameCount, Math.floor((Date.now() - welcome.startedAt) / welcomeFrameMs))
-          : 0,
+        welcome?.feed === feed ? Math.floor((Date.now() - welcome.startedAt) / welcomeFrameMs) : 0,
       entries: showPreview ? [...feed.historyPreview, ...feed.entries] : feed.entries,
       ...(showPreview && !telemetry.statusHint ? { statusHint: '正在加载最新历史…' } : {}),
       scrollOffset: feed.scrollOffset,
@@ -2801,7 +3026,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       renderAfterDrain = true;
       return;
     }
-    const cols = Math.max(20, stdout.columns ?? 100);
+    const cols = terminalColumns();
     const rows = Math.max(1, stdout.rows ?? 30);
     const frame = renderFrame(
       buildViewModel(),
@@ -2868,18 +3093,36 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         ? '\x1b[?25l'
         : `\x1b[${frame.cursorRow + 1};${frame.cursorCol + 1}H\x1b[?25h`;
     syncSpinner(frame.animation);
-    const previous = painted?.cols === cols && painted.rows === rows ? painted : undefined;
+    const theme = terminalColorEnabled(telemetry.color) ? themes.current.palette : undefined;
+    const previous =
+      painted?.cols === cols && painted.rows === rows && painted.theme === theme ? painted : undefined;
     const body = frame.lines
       .map((line, index) => {
         const highlight = highlights[index];
         // Repaint the base whenever a highlight changes, including when a previously selected row is cleared.
         if (line === previous?.lines[index] && highlight === previous.highlights[index]) return '';
-        return `\x1b[${index + 1};1H${paintTerminalRow(line)}${highlight ?? ''}`;
+        if (previous && frame.animation.welcome && !highlight && !previous.highlights[index]) {
+          const before = planetRow.exec(previous.lines[index] ?? '');
+          const after = before && planetRow.exec(line);
+          if (before && after && after[1] === before[1] && after[3] === before[3]) {
+            return `\x1b[${index + 1};${after[1]!.length + 1}H${after[2]}`;
+          }
+        }
+        const row = paintTerminalRow(line);
+        const margin = winpty && !row.endsWith('\x1b[K') ? '\x1b[K' : '';
+        return `\x1b[${index + 1};1H${row}${margin}${highlight ?? ''}`;
       })
       .join('');
-    if (body) writeFrameOutput(`\x1b[?25l\x1b[?7l${body}\x1b[?7h${showCursorSeq}`);
-    else if (showCursorSeq !== previous?.cursor) writeFrameOutput(showCursorSeq);
-    painted = { cols, rows, lines: frame.lines, highlights, cursor: showCursorSeq };
+    if (body) {
+      let windowUpdate = '';
+      if (syncWindowColors && windowTheme !== theme?.windowColors) {
+        windowUpdate = theme?.windowColors ?? resetWindowColors;
+        windowTheme = theme?.windowColors;
+      }
+      const output = theme ? theme.paint(body) : body;
+      writeFrameOutput(`\x1b[?25l\x1b[?7l${windowUpdate}${output}\x1b[?7h${showCursorSeq}`);
+    } else if (showCursorSeq !== previous?.cursor) writeFrameOutput(showCursorSeq);
+    painted = { theme, cols, rows, lines: frame.lines, highlights, cursor: showCursorSeq };
     lastFrame = frame;
   };
 
@@ -3148,6 +3391,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         );
         if (next !== choicePicker.selectedIndex) {
           choicePicker = { ...choicePicker, selectedIndex: next };
+          previewChoice();
           renderNow();
         }
         return;
@@ -3356,7 +3600,9 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         if (stdin.isTTY) stdin.setRawMode(wasRaw);
       } finally {
         // Control sequences must be submitted in order even when drawing is paused.
-        stdout.write(`${keyboard}\x1b[?7h\x1b[?2004l\x1b[?25h\x1b]8;;\x1b\\\x1b[0m\x1b[?1049l`);
+        const resetColors = windowTheme ? resetWindowColors : '';
+        windowTheme = undefined;
+        stdout.write(`${keyboard}\x1b[?7h\x1b[?2004l\x1b[?25h\x1b]8;;\x1b\\\x1b[0m\x1b[?1049l${resetColors}`);
       }
     }
   }
@@ -3378,10 +3624,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   }
 
   function syncSpinner(animation: FrameAnimation) {
-    const welcomeMoving =
-      animation.welcome &&
-      welcome?.feed === feed &&
-      Date.now() < welcome.startedAt + welcomeFrameMs * welcomeFrameCount;
+    const welcomeMoving = animation.welcome && !animation.overlay && welcome?.feed === feed;
     const overlayMoving =
       animation.overlay &&
       (providerWizard?.isAnimating() || (sideQuestion && sideQuestion.result === undefined));
@@ -3537,7 +3780,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       });
   }
 
-  const composerInnerWidth = () => Math.max(4, Math.max(20, stdout.columns ?? 100) - 8);
+  const composerInnerWidth = () => Math.max(4, terminalColumns() - 8);
   const syncComposerScrollToCursor = () => {
     cursor = normalizeCursorOffset(buffer, cursor);
     followComposerCursor = true;
@@ -3590,11 +3833,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     if (selection?.target === 'composer') selection = undefined;
     followComposerCursor = true;
     // The terminal can ask for a redraw with no geometry change. Genuine resize bursts use the latest dimensions.
-    if (
-      previous?.cols === Math.max(20, stdout.columns ?? 100) &&
-      previous.rows === Math.max(1, stdout.rows ?? 30)
-    )
-      renderNow();
+    if (previous?.cols === terminalColumns() && previous.rows === Math.max(1, stdout.rows ?? 30)) renderNow();
     else {
       feedLayout.cancelReflow();
       queueRender();
@@ -3663,6 +3902,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
           ...choicePicker,
           selectedIndex: (selectedIndex + direction + options.length) % options.length,
         };
+        previewChoice();
         renderNow();
       } else if (key.name === 'escape' || (key.ctrl && key.name === 'c')) {
         settleChoice(null);
@@ -3733,7 +3973,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     }
 
     if (key.ctrl && key.name === 'b') {
-      const cols = Math.max(20, stdout.columns ?? 100);
+      const cols = terminalColumns();
       if (cols < 100) {
         statusHint = `当前终端宽度 ${cols} 列，需至少 100 列才可显示侧栏`;
         renderNow();
@@ -3891,12 +4131,18 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         applyPaletteEdit(action.text);
         return;
       }
-      const submitted = action?.text ?? buffer;
+      const submitted =
+        !paletteNavigated && /^\/theme(?:\s|$)/i.test(buffer) ? buffer : (action?.text ?? buffer);
       if (!submitted) {
         if (!approvalWaiter && (telemetry.activeRun || telemetry.thinking)) steerSubmission();
         return;
       }
       resetBuffer();
+      if (/^\/theme(?:\s|$)/i.test(submitted)) {
+        runThemeCommand(submitted.slice('/theme'.length).trim());
+        renderNow();
+        return;
+      }
       renderNow();
       emitSubmission(submitted);
       return;
@@ -4057,7 +4303,64 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     renderNow();
   }
 
+  function runThemeCommand(arg: string) {
+    const colors = terminalColorEnabled(telemetry.color);
+    if (arg.toLowerCase() === 'list' && colors) {
+      const prompt = themes.choices();
+      selection = undefined;
+      clearDragScroll();
+      previewingTheme = true;
+      choicePicker = {
+        ...prompt,
+        selectedIndex: Math.max(
+          0,
+          prompt.options.findIndex((option) => option.current),
+        ),
+      };
+      return;
+    }
+    try {
+      const result = themes.command(arg, colors);
+      if (result instanceof Promise) {
+        void result
+          .then(
+            (message) => {
+              statusHint = message;
+            },
+            (error) => {
+              statusHint = themeError(error);
+            },
+          )
+          .then(queueRender);
+      } else statusHint = result;
+    } catch (error) {
+      statusHint = themeError(error);
+    }
+  }
+
+  function previewChoice() {
+    if (!previewingTheme || !choicePicker) return;
+    try {
+      themes.previewTheme(choicePicker.options[choicePicker.selectedIndex]!.id);
+      statusHint = undefined;
+    } catch (error) {
+      statusHint = themeError(error);
+    }
+  }
+
   function settleChoice(selected: string | null): void {
+    if (previewingTheme) {
+      previewingTheme = false;
+      choicePicker = undefined;
+      statusHint = undefined;
+      try {
+        themes.finishPreview(selected);
+      } catch (error) {
+        statusHint = themeError(error);
+      }
+      if (!left) renderNow();
+      return;
+    }
     if (resumePicker) {
       closeResumePicker()?.resolve(selected === null ? null : { kind: 'selected', id: selected });
       return;
@@ -4338,6 +4641,13 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         if (feed.scrollOffset > 0 && patch.operatorRequests?.length) feed.newFeedOutput = true;
       }
       telemetry = { ...telemetry, ...patch };
+      if ('modeRef' in patch || 'activeMode' in patch) {
+        try {
+          themes.follow(telemetry.modeRef ?? telemetry.activeMode?.ref);
+        } catch (error) {
+          statusHint = themeError(error);
+        }
+      }
       queueRender();
     },
 

@@ -11,13 +11,13 @@ import type { CliDiagnostic } from './cli-diagnostics.js';
 import { compactionOptionUsage } from './compaction-command.js';
 import {
   createTerminalPainter,
-  padEndDisplay,
   paintSgr,
   stringDisplayWidth,
   stripAnsi,
   terminalColorEnabled,
 } from './terminal-text.js';
 import { formatDuration } from './duration.js';
+import { roleCode, type TuiTheme } from './tui-theme.js';
 import {
   estimateUsageCostUsd,
   formatCacheRate,
@@ -175,6 +175,9 @@ export interface ConversationEntry {
   readonly detail?: string;
   readonly activity?: ToolActivity;
   readonly activityLabel?: string;
+  readonly startedAtMs?: number;
+  readonly durationMs?: number;
+  readonly patchStats?: { readonly path: string; readonly added: number; readonly removed: number };
   readonly header?: string;
   readonly block?: 'ledger' | 'skill' | 'web';
   readonly tone?: 'muted' | 'warn' | 'error';
@@ -218,6 +221,26 @@ const SATURN_COLORS = {
   brightCyan: '96',
   white: '97',
 } as const;
+const SATURN_LIGHT_COLORS = {
+  ...SATURN_COLORS,
+  goldBright: '38;2;180;99;8',
+  gold: '38;2;146;72;9',
+  goldDark: '38;2;103;46;12',
+} as const;
+const ANSI_LOGO = {
+  ...SATURN_COLORS,
+  goldBright: '93',
+  gold: '33',
+  goldDark: '33',
+} as const;
+const THEMED_LOGO = {
+  ...SATURN_COLORS,
+  goldBright: roleCode('logo.planet_highlight'),
+  gold: roleCode('logo.planet'),
+  goldDark: roleCode('logo.planet_shadow'),
+  cyan: roleCode('logo.ring'),
+  brightCyan: roleCode('logo.ring_highlight'),
+};
 const BRAILLE_DOT_BIT = [
   [0x01, 0x08],
   [0x02, 0x10],
@@ -225,11 +248,28 @@ const BRAILLE_DOT_BIT = [
   [0x40, 0x80],
 ] as const;
 
-export function renderSaturnLogo(frame = 0, colored = true): string[] {
+export function renderSaturnLogo(
+  frame = 0,
+  colored = true,
+  theme: TuiTheme = 'dark',
+  winpty = false,
+  // A Braille cell has 2 x 4 dots. The common 8 x 15 Windows console
+  // font makes each dot slightly wider than it is tall.
+  dotAspect = process.platform === 'win32' && !winpty ? 16 / 15 : 1,
+  themed = false,
+): string[] {
+  const palette = themed
+    ? THEMED_LOGO
+    : winpty
+      ? ANSI_LOGO
+      : theme === 'light'
+        ? SATURN_LIGHT_COLORS
+        : SATURN_COLORS;
   const cols = 30;
   const rows = 10;
-  const cx = 30;
-  const cy = 20;
+  // Center an even-diameter disc between dots on non-square grids.
+  const cx = dotAspect === 1 ? cols : cols - 0.5;
+  const cy = dotAspect === 1 ? rows * 2 : rows * 2 - 0.5;
   const radius = 12.2;
   const spin = frame * 0.08;
   const sinP = Math.sin(0.25);
@@ -268,11 +308,12 @@ export function renderSaturnLogo(frame = 0, colored = true): string[] {
   }
 
   const radiusSquared = radius * radius;
-  const bandPhase = Math.sin(spin) * 0.4;
-  for (let py = Math.ceil(cy - radius); py <= cy + radius; py++) {
+  const sinSpin = Math.sin(spin);
+  const cosSpin = Math.cos(spin);
+  for (let py = Math.ceil(cy - radius * dotAspect); py <= cy + radius * dotAspect; py++) {
     for (let px = Math.ceil(cx - radius); px <= cx + radius; px++) {
       const dx = px - cx;
-      const dy = py - cy;
+      const dy = (py - cy) / dotAspect;
       const d2 = dx * dx + dy * dy;
       if (d2 > radiusSquared) continue;
       const dz = Math.sqrt(radiusSquared - d2);
@@ -282,8 +323,11 @@ export function renderSaturnLogo(frame = 0, colored = true): string[] {
       const diffuse = nx * -0.52 + ny * -0.45 + nz * 0.72;
       if (diffuse < -0.35 && ((px + py) & 1) !== 0) continue;
       const lat = ny * cosR - nx * sinR;
-      const band = Math.sin(lat * 9 + bandPhase);
-      const token = diffuse > 0.42 ? 'goldBright' : diffuse < 0.0 || band < -0.6 ? 'goldDark' : 'gold';
+      // Rotate the cloud pattern around the tilted axis while the light stays fixed.
+      const longitude = (nx * cosR + ny * sinR) * cosSpin - nz * sinSpin;
+      const band = Math.sin(lat * 9 + longitude * 1.2);
+      const token =
+        diffuse + band * 0.12 > 0.42 ? 'goldBright' : diffuse < 0.0 || band < -0.6 ? 'goldDark' : 'gold';
       plot(px, py, dz, token);
     }
   }
@@ -297,14 +341,14 @@ export function renderSaturnLogo(frame = 0, colored = true): string[] {
     const x = x0 * cosR - y1 * sinR;
     const y = x0 * sinR + y1 * cosR;
     if (z < 0 && x * x + y * y < occlusionRadius) return undefined;
-    return { x: cx + x * 1.18, y: cy + y * 0.92, z };
+    return { x: cx + x * 1.18, y: cy + y * 0.92 * dotAspect, z };
   }
 
   function ring(inner: number, outer: number, step: number, back: Color, front: Color) {
     for (let r = inner; r <= outer; r += step) {
       const steps = Math.round(r * 6.5);
       for (let i = 0; i < steps; i++) {
-        const a = (i / steps) * 2 * Math.PI + spin * 0.9;
+        const a = (i / steps) * 2 * Math.PI;
         const point = orbitPoint(r, a);
         if (!point) continue;
         const { x, y, z } = point;
@@ -324,31 +368,38 @@ export function renderSaturnLogo(frame = 0, colored = true): string[] {
 
   const titleTop = 3;
   const titleGap = 4;
-  const wordmarkWidth = Math.max(...SATURN_WORDMARK.map(stringDisplayWidth));
-  const width = cols + titleGap + wordmarkWidth;
+  const wordmarkWidth = Math.max(...SATURN_WORDMARK.map((line) => line.length));
   const subtitle = 'o  Orbiting Multi-Agent Kernel  *';
-  const subtitleGap = titleGap + Math.floor((wordmarkWidth - stringDisplayWidth(subtitle)) / 2);
+  const subtitleGap = Math.floor((wordmarkWidth - subtitle.length) / 2);
   return bits.map((row, y) => {
-    const planet = row
-      .map((cell, x) => {
-        const glyph = String.fromCharCode(0x2800 + cell);
-        const token = colors[y]![x];
-        return token ? style(SATURN_COLORS[token], glyph) : glyph;
-      })
-      .join('');
-    if (y === 9) {
-      return padEndDisplay(
-        `${planet}${' '.repeat(subtitleGap)}${style(SATURN_COLORS.brightCyan, subtitle)}`,
-        width,
-      );
+    // One escape pair per color run instead of one per Braille cell.
+    let planet = '';
+    let run = '';
+    let code: string | undefined;
+    for (let x = 0; x < row.length; x++) {
+      const token = colors[y]![x];
+      const next = colored && token ? palette[token] : undefined;
+      if (next !== code) {
+        planet += code ? style(code, run) : run;
+        run = '';
+        code = next;
+      }
+      run += String.fromCharCode(0x2800 + row[x]!);
     }
-    const title = SATURN_WORDMARK[y - titleTop];
-    return padEndDisplay(title ? `${planet}${' '.repeat(titleGap)}${style('1;33', title)}` : planet, width);
+    planet += code ? style(code, run) : run;
+    // The planet always spans exactly 30 cells and the wordmark is ASCII.
+    const title = y === 9 ? ' '.repeat(subtitleGap) + subtitle : (SATURN_WORDMARK[y - titleTop] ?? '');
+    const label = title
+      ? style(y === 9 ? palette.brightCyan : themed ? roleCode('logo.wordmark') : '1;33', title)
+      : '';
+    return planet + ' '.repeat(titleGap) + label + ' '.repeat(wordmarkWidth - title.length);
   });
 }
 
-export function renderCompactSaturnLogo(colored = terminalColorEnabled()): readonly string[] {
-  const { brightCyan: moon, yellow: planet, gold: ring } = createTerminalPainter(colored);
+export function renderCompactSaturnLogo(colored = terminalColorEnabled(), themed = false): readonly string[] {
+  const { brightCyan: moon, yellow, cyan } = createTerminalPainter(colored);
+  const planet = themed ? (text: string) => paintSgr(roleCode('logo.planet'), text, colored) : yellow;
+  const ring = themed ? (text: string) => paintSgr(roleCode('logo.ring'), text, colored) : cyan;
   return padLogoLines([
     `      ${moon('.')}     ${moon('*')}      `,
     `        ${planet('.---.')}     ${moon('o')}`,
@@ -772,13 +823,66 @@ function parseJsonSafe(raw: string | undefined): unknown {
   }
 }
 
+function toolArgs(raw: string | undefined) {
+  const parsed = asRecord(parseJsonSafe(raw));
+  return parsed.kind === 'json' ? asRecord(parsed.value) : parsed;
+}
+
+// Only a complete single-file patch carries both the target and exact hunk counts.
+function patchStats(raw: string | undefined): ConversationEntry['patchStats'] {
+  const patch = toolArgs(raw).input;
+  if (typeof patch !== 'string' || !patch.trimEnd().endsWith('*** End Patch')) return;
+  let path: string | undefined;
+  let added = 0;
+  let removed = 0;
+  for (const line of patch.split(/\r?\n/)) {
+    if (line.startsWith('+')) added++;
+    else if (line.startsWith('-')) removed++;
+    else if (line.startsWith('*** ')) {
+      const header = /^\*\*\* (?:Add|Update) File: (.+)$/.exec(line);
+      if (!header) continue;
+      if (path) return;
+      path = header[1];
+    }
+  }
+  if (path) return { path, added, removed };
+}
+
+export function groupToolEntry<T extends ConversationEntry>(
+  event: RenderProgressEvent,
+  previous: ConversationEntry | undefined,
+  next: T,
+): T {
+  const settled = event.type === 'tool.call.settled';
+  const at = event.occurredAt ? Date.parse(event.occurredAt) : NaN;
+  const start = event.type === 'tool.call.started' ? at : previous?.startedAtMs;
+  const stats =
+    event.type === 'tool.call.requested' && event.toolName === 'apply_patch'
+      ? patchStats(event.toolArguments)
+      : previous?.patchStats;
+  const applied = settled && event.toolStatus === 'success' && event.effect === 'applied';
+  const detail = [...new Set([previous?.detail, next.detail].filter(Boolean))].join('\n');
+  return {
+    ...next,
+    text: settled ? next.text : next.text || previous?.text || '',
+    ...(detail ? { detail } : {}),
+    ...(start !== undefined && Number.isFinite(start)
+      ? !settled
+        ? { startedAtMs: start }
+        : at >= start
+          ? { durationMs: at - start }
+          : {}
+      : {}),
+    ...(stats && (!settled || applied) ? { patchStats: stats } : {}),
+    ...(stats && applied ? { activityLabel: stats.path } : {}),
+  };
+}
+
 function resolveToolBlock(input: UnifiedToolBlockInput): ToolBlock | undefined {
   if (input.toolBlock) return input.toolBlock;
   const name = input.toolName;
   if (!name) return undefined;
-  const parsedArgs = asRecord(parseJsonSafe(input.toolArguments));
-  // toolArguments on tool.call.requested may be wrapped in { kind: 'json', value: ... }
-  const args = parsedArgs.kind === 'json' ? asRecord(parsedArgs.value) : parsedArgs;
+  const args = toolArgs(input.toolArguments);
   const data = input.toolData !== undefined ? input.toolData : parseJsonSafe(input.toolOutput);
   const dataObj = asRecord(data);
   const str = (value: unknown, limit: number) =>
@@ -1057,16 +1161,16 @@ export function renderConversationEvent(event: RenderProgressEvent): Conversatio
           detail,
         };
       if (name === 'read_tool_result') return { text: '', activity: 'read_file', detail };
-      if (name === 'edit_file' || name === 'apply_patch')
+      if (name === 'edit_file' || name === 'apply_patch') {
+        if (event.effect === 'none')
+          return { text: `✓ 文件已符合要求 · ${event.toolTarget ?? name}`, detail };
         return {
-          text:
-            event.effect === 'none'
-              ? `› 文件已符合要求 · ${event.toolTarget ?? name}`
-              : `› 已修改 ${event.toolTarget ?? '文件'}`,
+          text: `› 已修改 ${event.toolTarget ?? '文件'}`,
           activity: 'edit_file',
           ...(event.toolTarget ? { activityLabel: event.toolTarget } : {}),
           detail,
         };
+      }
       if (name === 'write_file')
         return {
           text: `› 已写入 ${event.toolTarget ?? '文件'}`,
@@ -1490,6 +1594,8 @@ export function renderReplHelp(): string {
     '  /export [path]                         导出完整会话为 JSONL',
     '  /cancel [runId] [reason]               取消当前 Run（运行中可立即执行）',
     '  /clear                                 清屏',
+    '  /theme [light|dark|名称] [--save]      切换主题或明暗，--save 保存偏好',
+    '  /theme list|reload|reset|export <名称>  预览、重载、重置或导出主题',
     '  /update                                检查并安装 Saturn 更新',
     '  /help                                  命令与快捷键速查',
     '  /shutdown                              关闭当前工作区 Host',

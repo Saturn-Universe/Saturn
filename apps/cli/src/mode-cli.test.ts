@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { runModeCommand } from './mode-cli.js';
+import { ThemeSession } from './theme-session.js';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
@@ -149,6 +150,38 @@ it('rejects an invalid Skill manifest', async () => {
     code: 1,
     stderr: expect.stringContaining('skills/review/SKILL.md'),
   });
+});
+
+it('discovers local Mode themes by ref, follows only by opt-in, and removes them with the bundle', async () => {
+  await bundle('source', manifest + '\n[modes."review@1".tui]\ntheme = "amber"\n');
+  await write('source/themes/amber.toml', 'version = 1\n[dark]\naccent = "#da9211"\n');
+  expect(await run('install', 'source')).toMatchObject({ code: 0 });
+  const env = { SATURN_HOME: home };
+  const local = new ThemeSession(env, false, 'review@1', 'dark');
+  expect(local.ids).toContain('review@1/amber');
+  expect(local.current.id).toBe('saturn');
+  local.command('review@1/amber', true);
+  expect(local.current.palette.paint('\x1b[1;33m')).toContain('38;2;218;146;17');
+  await write('home/tui.toml', 'follow_mode_theme = true\n');
+  const follow = new ThemeSession(env, false, 'default@1');
+  follow.follow('review@1');
+  expect(follow.current.id).toBe('review@1/amber');
+  follow.follow('default@1');
+  expect(follow.current.id).toBe('saturn');
+  follow.command('reset', true);
+  follow.follow('review@1');
+  expect(follow.current.id).toBe('saturn');
+  expect(await run('remove', 'review-bundle')).toMatchObject({ code: 0 });
+  expect(new ThemeSession(env, false).ids).toEqual(['saturn']);
+});
+
+it('reports broken bundled colors without blocking a valid Mode', async () => {
+  await bundle('source', manifest + '\n[modes."review@1".tui]\ntheme = "bad"\n');
+  await write('source/themes/bad.toml', 'version = 1\n[dark]\nbackground = "wrong"\n');
+  const result = await run('check', 'source');
+  expect(result.code).toBe(0);
+  expect(result.stderr).toContain('review@1.tui.theme');
+  expect(result.stderr).toContain('dark.background');
 });
 
 it('checks, installs, replaces, and recognizes an in-place installation', async () => {

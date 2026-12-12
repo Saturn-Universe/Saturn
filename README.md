@@ -51,6 +51,8 @@ saturn
 
 想暂时关闭界面，可输入 `/exit`。已经提交的任务会由工作区 Host 继续执行。再次运行 `saturn` 后，用 `/resume` 打开原来的会话。详见 [TUI 使用指南](https://saturn-universe.github.io/Saturn-docs/guide/tui-and-workflow)。
 
+使用 npm 的 `dev` 通道时，输入 `/theme` 切换明暗，或用 `/theme list` 和方向键预览主题。按 Enter 应用，输入 `/theme --save` 保存偏好。想自己配色，可以从 [Harbor 示例](theme.example.toml) 和 [自定义主题指南](https://saturn-universe.github.io/Saturn-docs/guide/themes) 开始。
+
 脚本也可以用 `saturn exec --text-file task.md --permission-mode strict` 执行 UTF-8 任务文件。文件输入与管道输入可通过 npm 的 `dev` 通道试用。详见 [CLI 命令参考](https://saturn-universe.github.io/Saturn-docs/reference/cli-and-slash)。
 
 <details>

@@ -5,11 +5,18 @@ import { openBoardUrl } from './board-url.js';
 import { addPresets } from './provider.js';
 import { stringDisplayWidth, stripAnsi } from './terminal-text.js';
 import * as terminalText from './terminal-text.js';
-import { renderConversationEvent, renderReplHelp, renderSaturnLogo, renderShortcutHelp } from './renderer.js';
+import {
+  groupToolEntry,
+  renderConversationEvent,
+  renderReplHelp,
+  renderSaturnLogo,
+  renderShortcutHelp,
+} from './renderer.js';
 import { handleSlashCommand, SLASH_COMMAND_HINTS } from './slash-commands.js';
 import { toolReconciliationPrompt } from './reconcile-command.js';
 import type { LoadResumeSessions, ReplHooks, ReplState, ResumeSessionList } from './slash-commands.js';
 import { createOrbitalTui, renderOrbitalFrame } from './tui.js';
+import { usesTermiusWinpty } from './tui-theme.js';
 import type { OrbitalEntry, OrbitalViewModel } from './tui.js';
 import { formatDuration, spinnerFrameMs } from './duration.js';
 import { createTerminalInput } from './terminal-input.js';
@@ -296,10 +303,10 @@ it('copies a completed drag once and pauses the hidden activity spinner during a
     tui.enter();
     tui.setEntry({ kind: 'user', text: '中文 hello' });
     tui.renderNow();
-    process.stdin.emit('data', '\x1b[<0;3;1M\x1b[<32;12;1M');
+    process.stdin.emit('data', '\x1b[<0;6;1M\x1b[<32;15;1M');
     expect(copySelection).not.toHaveBeenCalled();
     expect(String(output.mock.calls.at(-1)?.[0])).toContain('\x1b[7m中文 hello');
-    process.stdin.emit('data', '\x1b[<0;12;1m\x1b[<0;12;1m');
+    process.stdin.emit('data', '\x1b[<0;15;1m\x1b[<0;15;1m');
     expect(copySelection).toHaveBeenCalledExactlyOnceWith('中文 hello', expect.any(Function));
     await vi.advanceTimersByTimeAsync(1);
     output.mockClear();
@@ -418,7 +425,9 @@ it('reuses unchanged transcript rows and matches a fresh layout across edits and
       process.stdout.columns ?? 100,
       process.stdout.rows ?? 30,
     );
-    expect(readLines().map((line) => line.trimEnd())).toEqual(expected.lines.map((line) => line.trimEnd()));
+    expect(readLines().map((line) => stripAnsi(line).trimEnd())).toEqual(
+      expected.lines.map((line) => stripAnsi(line).trimEnd()),
+    );
   };
   const first: OrbitalEntry = { kind: 'user', text: '固定历史📅' };
   const activity: OrbitalEntry = { kind: 'tool', text: 'Read', activity: 'read_file' };
@@ -522,7 +531,20 @@ it('animates deterministic Braille frames and switches to the compact logo below
   expect(atWidth(69)).toContain('(=================)');
 });
 
-it('plays a short welcome animation on entry and on request, then idles without repainting', async () => {
+it('compensates for 8x15 Windows cells without changing the gold disc and cyan ring palette', () => {
+  const logo = renderSaturnLogo(0, true, 'dark', false, 16 / 15);
+  const rows = logo.map(stripAnsi);
+  expect(rows.every((row) => stringDisplayWidth(row) === 70)).toBe(true);
+  // At the center the top and bottom dots span 26 rows, about 97.5 px.
+  expect(rows[1]![14]!.charCodeAt(0) & 0x40).toBeTruthy();
+  expect(rows[8]![14]!.charCodeAt(0) & 0x01).toBeTruthy();
+  const art = logo.join('');
+  for (const color of ['38;2;255;230;163', '38;2;240;198;116', '38;2;184;138;59', '36', '96']) {
+    expect(art).toContain('\x1b[' + color + 'm');
+  }
+});
+
+it('keeps the welcome rotating until a conversation starts and stops after leaving', async () => {
   const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
@@ -535,8 +557,10 @@ it('plays a short welcome animation on entry and on request, then idles without 
     expect(output.mock.calls.at(-1)?.[0]).not.toBe(landing);
     vi.advanceTimersByTime(1_750);
     output.mockClear();
-    vi.advanceTimersByTime(500);
-    expect(output).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(4_000);
+    expect(output.mock.calls.length).toBeGreaterThan(4);
+    expect(output.mock.calls.length).toBeLessThanOrEqual(16);
+    expect(output.mock.calls.flat().join('')).not.toMatch(/Enter|CACHE|default@1|Orbiting|____/);
 
     tui.setEntry({ kind: 'user', text: 'hello' }, 'one');
     await vi.advanceTimersByTimeAsync(1);
@@ -708,18 +732,18 @@ it('repaints rows that lose reverse video when a drag shrinks or is cancelled', 
   try {
     tui.setEntry({ kind: 'user', text: 'first\nsecond\nthird' }, 'message');
     tui.enter();
-    process.stdin.emit('data', '\x1b[<0;3;1M\x1b[<32;8;3M');
+    process.stdin.emit('data', '\x1b[<0;6;1M\x1b[<32;11;3M');
     expect(highlight(1)).toContain('\x1b[7mfirst');
     expect(highlight(2)).toContain('second');
     expect(highlight(3)).toContain('third');
 
-    process.stdin.emit('data', '\x1b[<32;5;2M');
-    expect(String(output.mock.calls.at(-1)?.[0])).toContain('\x1b[3;1H┃ third\x1b[K');
+    process.stdin.emit('data', '\x1b[<32;8;2M');
+    expect(String(output.mock.calls.at(-1)?.[0])).toContain('\x1b[3;1H┃    third\x1b[K');
     expect(highlight(1)).toContain('first');
     expect(highlight(2)).not.toContain('second');
     expect(highlight(3)).toBeUndefined();
 
-    process.stdin.emit('data', '\x1b[<32;3;1M\x1b[<0;3;1m');
+    process.stdin.emit('data', '\x1b[<32;6;1M\x1b[<0;6;1m');
     expect(highlight(1)).toBeUndefined();
     expect(highlight(2)).toBeUndefined();
     expect(highlight(3)).toBeUndefined();
@@ -755,7 +779,7 @@ function model(overrides: Partial<OrbitalViewModel> = {}): OrbitalViewModel {
   };
 }
 
-it.each([120, 78, 40, 20])(
+it.each([120, 78, 40, 34, 20])(
   'places model and telemetry metadata together on the bottom bar at width %i',
   (cols) => {
     const frame = renderOrbitalFrame(
@@ -777,9 +801,9 @@ it.each([120, 78, 40, 20])(
       expect(frame.lines.slice(0, bottom).join('\n')).not.toContain('当前模型');
     }
     expect(frame.cursorRow).toBe(bottom - 1);
-    expect(frame.lines[frame.cursorRow]).toContain('◎ >');
+    expect(frame.lines[frame.cursorRow]).toContain('❯');
     const text = frame.lines.join('\n');
-    for (const removed of ['MISSION CONSOLE', 'Host Ready', 'Ctrl+T', 'Ctrl+B', '输入任务开始对话']) {
+    for (const removed of ['MISSION CONSOLE', 'Host Ready', 'Ctrl+T', '输入任务开始对话']) {
       expect(text).not.toContain(removed);
     }
     expect(frame.viewport.rows).toBe(16 - 4);
@@ -809,7 +833,7 @@ it('keeps narrow paused actions, active thinking and connection errors visible',
     10,
   );
   const active = activeFrame.lines.join('\n');
-  const activeTop = activeFrame.lines.findIndex((line) => line.startsWith('╭─ Saturn'));
+  const activeTop = activeFrame.lines.findIndex((line) => line.startsWith('╭─ ◎ '));
   expect(activeFrame.lines[activeTop - 1]).toContain('正在执行 · 1s');
   expect(active).not.toContain('已暂停');
   const error = renderOrbitalFrame(
@@ -878,7 +902,7 @@ it('truncates long metadata and marks missing credentials with amber without bre
       12,
     );
     for (const line of frame.lines) expect(stringDisplayWidth(line)).toBeLessThanOrEqual(cols);
-    expect(frame.lines.at(-1)).toMatch(/^\x1b\[33m/);
+    expect(frame.lines.at(-1)).toMatch(/^\x1b\[44m\x1b\[33m/);
   }
 });
 
@@ -930,12 +954,327 @@ it('shows complete local shortcut help via /shortcuts', async () => {
   expect(renderReplHelp()).not.toMatch(/\/shortcut\s/);
 });
 
+it('keeps all three planet shades legible on the light landing page without changing its geometry', () => {
+  const landing = (theme: 'light' | 'dark') =>
+    renderOrbitalFrame(model({ color: true, theme, showSidebar: true }), 132, 34).lines;
+  const light = landing('light');
+  const dark = landing('dark');
+  expect(light.map(stripAnsi)).toEqual(dark.map(stripAnsi));
+  for (const rgb of ['180;99;8', '146;72;9', '103;46;12']) {
+    expect(light.join('')).toContain('38;2;' + rgb);
+  }
+  for (const rgb of ['255;230;163', '240;198;116', '184;138;59']) {
+    expect(dark.join('')).toContain('38;2;' + rgb);
+    expect(light.join('')).not.toContain('38;2;' + rgb);
+  }
+});
+
+it.each([
+  { terminal: 'windows', color: true, sync: true },
+  { terminal: 'windows', color: false, sync: false },
+  { terminal: 'other', color: true, sync: false },
+])(
+  'syncs and restores the Windows Terminal background and cursor only when applicable ($terminal, color=$color)',
+  async ({ terminal, color, sync }) => {
+    const input = process.stdin;
+    const output = process.stdout;
+    const descriptors = [
+      [input, 'isTTY'],
+      [output, 'isTTY'],
+      [input, 'setRawMode'],
+    ] as const;
+    const previous = descriptors.map(([stream, key]) => Object.getOwnPropertyDescriptor(stream, key));
+    const write = vi.spyOn(output, 'write').mockReturnValue(true);
+    const resume = vi.spyOn(input, 'resume').mockReturnValue(input);
+    const pause = vi.spyOn(input, 'pause').mockReturnValue(input);
+    vi.stubEnv('WT_SESSION', terminal === 'windows' ? 'test' : undefined);
+    vi.stubEnv('TERM', 'xterm-256color');
+    vi.stubEnv('TERM_PROGRAM', undefined);
+    vi.stubEnv('TMUX', undefined);
+    Object.defineProperty(input, 'isTTY', { value: true, configurable: true });
+    Object.defineProperty(output, 'isTTY', { value: true, configurable: true });
+    Object.defineProperty(input, 'setRawMode', { value: vi.fn(), configurable: true });
+    const tui = createOrbitalTui({
+      hints: SLASH_COMMAND_HINTS,
+      initialModel: model({ color, theme: 'dark' }),
+    });
+    try {
+      tui.enter();
+      tui.setEntry({ kind: 'user', text: '测试' });
+      tui.renderNow();
+      input.emit('data', '/theme light\r');
+      tui.updateTelemetry({ stepCount: 2 });
+      tui.renderNow();
+      await tui.leave();
+      const text = write.mock.calls.map(([chunk]) => String(chunk)).join('');
+      const changes = text.match(/\x1b\](?:11|12|111|112);[^\x1b]*\x1b\\/g) ?? [];
+      expect(changes).toEqual(
+        sync
+          ? [
+              '\x1b]11;#10141e\x1b\\',
+              '\x1b]12;#e1e6f1\x1b\\',
+              '\x1b]11;#deddd5\x1b\\',
+              '\x1b]12;#242b37\x1b\\',
+              '\x1b]111;\x1b\\',
+              '\x1b]112;\x1b\\',
+            ]
+          : [],
+      );
+    } finally {
+      await tui.leave();
+      descriptors.forEach(([stream, key], i) => {
+        const descriptor = previous[i];
+        if (descriptor) Object.defineProperty(stream, key, descriptor);
+        else Reflect.deleteProperty(stream, key);
+      });
+      vi.unstubAllEnvs();
+      write.mockRestore();
+      resume.mockRestore();
+      pause.mockRestore();
+    }
+  },
+);
+
+it('limits WinPTY compatibility to Termius on Windows without true color', () => {
+  const env = { TERM_PROGRAM: 'Termius' };
+  expect(usesTermiusWinpty('win32', env)).toBe(true);
+  expect(usesTermiusWinpty('linux', env)).toBe(false);
+  expect(usesTermiusWinpty('win32', { ...env, WT_SESSION: 'test' })).toBe(false);
+  expect(usesTermiusWinpty('win32', { ...env, COLORTERM: 'truecolor' })).toBe(false);
+  expect(usesTermiusWinpty('win32', {})).toBe(false);
+});
+
+it.each(['light', 'dark'] as const)('uses a single Termius canvas and a gold disc in %s mode', (theme) => {
+  const options = model({
+    theme,
+    winpty: true,
+    color: true,
+    showSidebar: true,
+    satellites: [{ id: 'main', role: 'main', status: 'idle' }],
+  });
+  const landing = renderOrbitalFrame(options, 132, 34).lines.join('');
+  const compact = renderOrbitalFrame(options, 69, 24).lines.join('');
+  expect(stripAnsi(compact)).toContain('(=================)');
+  const chat = renderOrbitalFrame(
+    { ...options, entries: [{ kind: 'user', text: '检查一下配色' }] },
+    132,
+    34,
+  ).lines.join('');
+  const backgrounds = new Set(
+    [...(landing + chat).matchAll(/\x1b\[([\d;]+)m/g)]
+      .flatMap((match) => match[1]!.split(';'))
+      .filter((code) => /^(4[0-7]|10[0-7])$/.test(code)),
+  );
+  expect([...backgrounds]).toEqual([theme === 'light' ? '47' : '40']);
+  for (const frame of [0, 4, 8]) {
+    const logo = renderSaturnLogo(frame, true, theme, true);
+    const disc = logo.slice(2, 9).join('');
+    expect(disc).toContain('\x1b[33m');
+    expect(disc).toContain('\x1b[96m');
+    expect(logo.map(stripAnsi)).toEqual(renderSaturnLogo(frame, false, theme, true));
+  }
+});
+
+it('keeps Termius borders, member state and shortcuts clear of the WinPTY right edge', async () => {
+  const { output, screen } = captureScreen();
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const columns = process.stdout.columns;
+  process.stdout.columns = 192;
+  const tui = createOrbitalTui({
+    hints: SLASH_COMMAND_HINTS,
+    initialModel: model({
+      color: true,
+      winpty: true,
+      theme: 'light',
+      showSidebar: true,
+      satellites: [{ id: 'main', role: 'main', status: 'idle' }],
+      modeRef: 'default@1',
+      permissionMode: 'full',
+      modelId: 'deepseek-flash',
+      reasoningEffort: 'high',
+    }),
+  });
+  try {
+    tui.enter();
+    const light = screen();
+    expect(light).toMatch(/◉ main +空闲/);
+    expect(light).toContain('╭─ ◉ main ∙ default@1 ∙ full');
+    expect(light).toContain('Enter ↵ │');
+    expect(light).toContain('Ctrl+B 侧栏  / 命令');
+    for (const row of light.split('\n').filter((line) => /main|Enter|╰|CACHE/.test(line))) {
+      expect(row).not.toMatch(/[◎·]/);
+      expect(stringDisplayWidth(row)).toBe(191);
+    }
+    const last = () => String(output.mock.calls.at(-1)?.[0]);
+    expect(last()).toContain('\x1b[0;30;47m');
+    expect(last()).not.toContain('\u00a0');
+    expect(last()).toContain('\x1b[138G');
+    expect(last()).toContain('\x1b[191G');
+    expect(last()).not.toMatch(/(?:38|48);2;|\x1b\[31m/);
+    process.stdin.emit('data', '/theme dark\r');
+    expect(last()).toContain('\x1b[0;37;40m');
+    expect(last()).not.toContain('\u00a0');
+    expect(last()).not.toMatch(/(?:38|48);2;/);
+    expect(screen()).toBe(light);
+    process.stdout.columns = 112;
+    tui.setEntry({ kind: 'user', text: '保留 ◎ · …' });
+    tui.renderNow();
+    expect(screen()).toContain('保留 ◎ · …');
+    expect(screen()).toContain('╰' + '─'.repeat(109) + '╯');
+    expect(last()).toContain('\x1b[80G');
+    expect(last()).toContain('\x1b[111G');
+  } finally {
+    await tui.leave();
+    process.stdout.columns = columns;
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
+it('changes the live terminal palette locally while retaining the timeline and both detail shortcuts', async () => {
+  const { output, screen } = captureScreen();
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const immediate = vi.fn();
+  const tui = createOrbitalTui({
+    hints: SLASH_COMMAND_HINTS,
+    initialModel: model({ theme: 'dark', color: true, activeRun: true, modeRef: 'default@1' }),
+  });
+  const send = (keys: string) => process.stdin.emit('data', keys);
+  const last = () => String(output.mock.calls.at(-1)?.[0]);
+  try {
+    tui.onImmediateSubmission(immediate);
+    tui.setEntry({ kind: 'user', text: '检查中文🌙' });
+    tui.setEntry({ kind: 'assistant', text: '结果如下' });
+    tui.setEntry({ kind: 'tool', activity: 'read_file', text: '', detail: 'file contents' });
+    tui.enter();
+    expect(last()).toContain('48;2;16;20;30');
+    expect(last()).toContain('48;2;31;32;48');
+    expect(screen()).toContain('✦ Saturn');
+    expect(screen()).toContain('◎ main · default@1');
+    const original = screen();
+    send('/theme');
+    expect(screen()).toContain('当前: dark');
+    send('\r');
+    expect(last()).toContain('48;2;222;221;213');
+    expect(last()).toContain('48;2;209;205;220');
+    expect(last()).toContain('48;2;203;205;199');
+    expect(screen()).toBe(original);
+    send('\x14');
+    expect(screen()).toContain('file contents');
+    send('/theme dark\r');
+    expect(last()).toContain('48;2;16;20;30');
+    expect(screen()).toContain('file contents');
+    send('\x0f');
+    expect(screen()).toBe(original);
+    send('/theme invalid\r');
+    expect(screen()).toContain('用法：/theme');
+    send('/theme light\r');
+    expect(last()).toContain('48;2;222;221;213');
+    send('继续\r');
+    expect(immediate).not.toHaveBeenCalled();
+    await expect(tui.waitForSubmission()).resolves.toBe('继续');
+  } finally {
+    tui.leave();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
+it('respects a colorless terminal when switching themes', () => {
+  const { output, screen } = captureScreen();
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model({ color: false }) });
+  try {
+    tui.enter();
+    process.stdin.emit('data', '/theme\r');
+    expect(screen()).toContain('终端已禁用颜色');
+    expect(output.mock.calls.map(([chunk]) => String(chunk)).join('')).not.toContain('48;2;');
+  } finally {
+    tui.leave();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
+it('uses measured timing and full patch hunks only, keeping decorations out of copied text', () => {
+  const input = [
+    '*** Begin Patch',
+    '*** Update File: src/布局.ts',
+    '@@',
+    '-old',
+    '+new',
+    '+more',
+    '*** End Patch',
+  ].join('\n');
+  const args = JSON.stringify({ kind: 'json', value: { input } });
+  const request = {
+    type: 'tool.call.requested',
+    position: '1',
+    toolName: 'apply_patch',
+    toolArguments: args,
+  };
+  const start = { type: 'tool.call.started', position: '2', occurredAt: '2026-01-01T00:00:00.000Z' };
+  const done = {
+    type: 'tool.call.settled',
+    position: '3',
+    toolName: 'apply_patch',
+    toolStatus: 'success' as const,
+    effect: 'applied',
+    occurredAt: '2026-01-01T00:00:01.200Z',
+  };
+  const first = groupToolEntry(request, undefined, { text: '', detail: 'args' });
+  const second = groupToolEntry(start, first, { text: '', detail: 'start' });
+  const entry = groupToolEntry(done, second, { kind: 'tool' as const, ...renderConversationEvent(done)! });
+  const frame = renderOrbitalFrame(model({ entries: [entry], color: true }), 64, 12);
+  expect(stripAnsi(frame.lines[0]!)).toMatch(/^✓ 更新 src\/布局.ts +\+2 −1  1.2s $/);
+  expect(frame.allSelectionRows[0]?.text).toBe('✓ 更新 src/布局.ts');
+  expect(renderOrbitalFrame(model({ entries: [entry] }), 20, 12).lines.join('')).not.toContain('+2');
+  expect(
+    groupToolEntry({ ...request, toolArguments: args.slice(0, -1) }, undefined, { text: '' }),
+  ).not.toHaveProperty('patchStats');
+  expect(groupToolEntry({ ...done, effect: 'none' }, second, { text: '' })).not.toHaveProperty('patchStats');
+  const unchanged = renderConversationEvent({ ...done, effect: 'none' })!;
+  expect(unchanged.text).toContain('文件已符合要求');
+  expect(unchanged.activity).toBeUndefined();
+  expect(groupToolEntry(done, undefined, { text: '' })).not.toHaveProperty('durationMs');
+});
+
+it('keeps wrapped selections, links and column counts identical in both themes', () => {
+  const text = '🌙 终端测试'.repeat(5) + '\n第二行';
+  const entries: OrbitalEntry[] = [
+    { kind: 'user', text },
+    { kind: 'assistant', text: '[文档](https://example.com/docs)' },
+  ];
+  for (const cols of [20, 34, 72, 120]) {
+    const view = model({ color: true, entries, hyperlinks: true, showSidebar: true });
+    const frames = (['light', 'dark'] as const).map((theme) =>
+      renderOrbitalFrame({ ...view, theme }, cols, 24),
+    );
+    const [light, dark] = frames;
+    expect(light!.lines.map(stripAnsi)).toEqual(dark!.lines.map(stripAnsi));
+    expect(light!.lines[0]).not.toBe(dark!.lines[0]);
+    for (const frame of frames) {
+      expect(frame.lines.join('')).toContain('https://example.com/docs');
+      expect(frame.lines.every((line) => stringDisplayWidth(line) === cols)).toBe(true);
+      const rows = frame.allSelectionRows;
+      const end = rows.findIndex((row) => row.text === '');
+      expect(selectRows(rows, { x: 1, y: 1 }, { x: cols, y: end }).text).toBe(text);
+    }
+  }
+});
+
 it('renders reviewed wide and narrow text snapshots', () => {
   for (const [cols, rows, state] of [
     [120, 22, model({ showSidebar: true, satellites: [{ id: 'main', role: 'main', status: 'idle' }] })],
     [40, 12, model({ pauseReason: 'tool_outcome_unknown' })],
   ] as const) {
-    const frame = renderOrbitalFrame(state, cols, rows);
+    const frame = renderOrbitalFrame({ ...state, logoDotAspect: 1 }, cols, rows);
     expect(frame.lines.map((line) => line.trimEnd()).join('\n')).toMatchSnapshot(`${cols}x${rows}`);
   }
 });
@@ -1018,10 +1357,8 @@ it('places remote collaboration ahead of TODO without replacing the current mode
   expect(screen).toContain('fixture-model');
   expect(screen).toContain('Bob · lead');
   expect(screen).toMatch(/待审批.*3/);
-  expect(screen.indexOf('COLLABORATION')).toBeLessThan(screen.indexOf('TODO'));
-  expect(renderOrbitalFrame(model({ showSidebar: true }), 120, 26).lines.join('\n')).not.toContain(
-    'COLLABORATION',
-  );
+  expect(screen.indexOf('协作')).toBeLessThan(screen.indexOf('任务进度'));
+  expect(renderOrbitalFrame(model({ showSidebar: true }), 120, 26).lines.join('\n')).not.toContain('协作');
 });
 
 it('renders assistant Markdown and folds 50 ordinary tool results while keeping user input literal', () => {
@@ -1348,21 +1685,21 @@ it('renders streamlined sidebar with SESSION, TODO prioritization/truncation, an
     24,
   );
   const emptyText = emptyFrame.lines.join('\n');
-  expect(emptyText).toContain('ORBITAL TELEMETRY');
-  expect(emptyText).toContain('SESSION');
+  expect(emptyText).not.toContain('ORBITAL TELEMETRY');
+  expect(emptyText).toContain('工作区');
   expect(emptyText).toContain('workspace');
   expect(emptyText).toContain('D:');
   expect(emptyText).toContain('轮次 5（待审批）  步数 116');
   expect(emptyText).not.toContain('当前模型');
-  expect(emptyText).not.toContain('TODO');
+  expect(emptyText).not.toContain('任务进度');
   expect(emptyText).not.toContain('(暂无待办)');
-  expect(emptyText).toContain('SATELLITES (1)');
+  expect(emptyText).toMatch(/智能体 ─+ 1/);
   expect(emptyText).not.toContain('CORE');
   expect(emptyText).not.toContain('EXTENSIONS');
   expect(emptyText).not.toContain('ID:');
   expect(emptyText).not.toContain('sess-should-not-display');
   const emptyStepIdx = emptyFrame.lines.findIndex((line) => line.includes('步数 116'));
-  const emptySatIdx = emptyFrame.lines.findIndex((line) => line.includes('SATELLITES (1)'));
+  const emptySatIdx = emptyFrame.lines.findIndex((line) => line.includes('智能体'));
   expect(emptySatIdx - emptyStepIdx).toBe(2);
 
   const todoFrame = renderOrbitalFrame(
@@ -1382,14 +1719,14 @@ it('renders streamlined sidebar with SESSION, TODO prioritization/truncation, an
       ],
     }),
     120,
-    19,
+    17,
   );
   const todoText = todoFrame.lines.join('\n');
-  expect(todoText).toContain('TODO (1/4)');
-  expect(todoText).toContain('◐ active item');
+  expect(todoText).toMatch(/任务进度 ─+ 1\/4/);
+  expect(todoText).toContain('▸ active item');
   expect(todoText).toContain('○ queued item');
   expect(todoText).toContain('+2 项...');
-  expect(todoText).toContain('SATELLITES (2)');
+  expect(todoText).toMatch(/智能体 ─+ 2/);
   expect(todoText).toContain('worker-1');
 });
 
@@ -1423,9 +1760,9 @@ it('shows concurrent member activity and a single-line reasoning summary in the 
   };
   const options = { showSidebar: true, activeRun: true, nowMs, satellites, liveAgents };
   const frame = renderOrbitalFrame(model(options), 100, 26).lines.join('\n');
-  expect(frame).toMatch(/├─ ⠋ static +thinking/);
-  expect(frame).toMatch(/├─ ⠋ dynamic run_process +tool/);
-  expect(frame).toMatch(/└─ ◉ rop +approval/);
+  expect(frame).toMatch(/├─ ⠋ static 42s · retry 2\/3 +思考中/);
+  expect(frame).toMatch(/├─ ⠋ dynamic run_process +调用中/);
+  expect(frame).toMatch(/└─ ◉ rop +待审批/);
   expect(frame).toContain('dynamic · run_process · step 12');
   expect(frame).not.toContain('Checking evidence');
   expect(frame).not.toContain('\x1b[31m');
@@ -1440,7 +1777,7 @@ it('shows concurrent member activity and a single-line reasoning summary in the 
     26,
   );
   expect(thinking.lines.join('\n')).toContain('static · thinking 42s · retry 2/3');
-  expect(thinking.lines.join('\n')).toMatch(/├─ ⠋ static 42s · retry 2\/3 +thinking/);
+  expect(thinking.lines.join('\n')).toMatch(/├─ ⠋ static 42s · retry 2\/3 +思考中/);
   expect(thinking.lines.join('\n')).not.toContain('Checking evidence');
   const toolFrame = renderOrbitalFrame(
     model({ ...options, liveAgents: { dynamic: liveAgents.dynamic } }),
@@ -1454,12 +1791,12 @@ it('shows concurrent member activity and a single-line reasoning summary in the 
 
 it('renders one orbit-tree row and click target per active satellite and hides finished workers', () => {
   const activeWorkers = [
-    ['launching', 'thinking', '⠹'],
-    ['thinking', 'thinking', '⠹'],
-    ['tool', 'tool', '⠹'],
-    ['waiting_approval', 'approval', '◉'],
-    ['idle', 'idle', '·'],
-    ['queued', 'queued', '·'],
+    ['launching', '思考中', '⠹'],
+    ['thinking', '思考中', '⠹'],
+    ['tool', '调用中', '⠹'],
+    ['waiting_approval', '待审批', '◉'],
+    ['idle', '空闲', '·'],
+    ['queued', '排队中', '·'],
   ] as const;
   const finishedWorkers = ['completed', 'failed', 'interrupted', 'cancelled'] as const;
   const main = { id: 'main', role: 'main' as const, status: 'idle' };
@@ -1481,14 +1818,14 @@ it('renders one orbit-tree row and click target per active satellite and hides f
   const view = model({ color: true, showSidebar: true, satellites, spinnerFrame: 2 });
   const frame = renderOrbitalFrame(view, 120, 30);
   const plain = stripAnsi(frame.lines.join('\n'));
-  expect(plain).toContain(`SATELLITES (${1 + activeWorkers.length})`);
-  for (const status of ['done', 'failed', 'interrupted', 'cancelled']) expect(plain).toContain('1 ' + status);
+  expect(plain).toMatch(new RegExp(`智能体 ─+ ${1 + activeWorkers.length}`));
+  for (const status of ['已完成', '失败', '已中断', '已取消']) expect(plain).toContain('1 ' + status);
   expect(frame.sidebarTargets.map((target) => target.memberId)).toEqual([
     main.id,
     ...activeWorkers.map((_, index) => `worker${index}`),
   ]);
   const [root, ...children] = frame.sidebarTargets.map(({ row }) => frame.lines[row - 1]!);
-  expect(stripAnsi(root!)).toMatch(/◎ main +active$/);
+  expect(stripAnsi(root!)).toMatch(/◎ main +执行中$/);
   for (const [index, [, label, glyph]] of activeWorkers.entries()) {
     const line = children[index]!;
     const branch = index === activeWorkers.length - 1 ? '└─' : '├─';
@@ -1505,7 +1842,7 @@ it('renders one orbit-tree row and click target per active satellite and hides f
   expect(nextPlain).toContain('○ worker3');
   expect(nextPlain).toContain('⠼ worker0');
   const idle = renderOrbitalFrame({ ...view, satellites: [main] }, 120, 30);
-  expect(stripAnsi(idle.lines[idle.sidebarTargets[0]!.row - 1]!)).toMatch(/◎ main +idle$/);
+  expect(stripAnsi(idle.lines[idle.sidebarTargets[0]!.row - 1]!)).toMatch(/◎ main +空闲$/);
 
   // Even with many completed solvers ahead, active/queued solvers remain visible within a compact terminal height
   const manyCompleted = [
@@ -1527,7 +1864,7 @@ it('renders one orbit-tree row and click target per active satellite and hides f
     24,
   );
   const compactPlain = stripAnsi(compact.lines.join('\n'));
-  expect(compactPlain).toContain('SATELLITES (6 · 10 done)');
+  expect(compactPlain).toMatch(/智能体 ─+ 6 · 10 已完成/);
   expect(compact.sidebarTargets.map((t) => t.memberId)).toEqual([
     'main',
     'live-solver-0',
@@ -1669,8 +2006,8 @@ it('renders team messages with Markdown and folds tools, file edits, failed comm
 
   const collapsed = renderOrbitalFrame(model({ color: true, entries, showDetails: false }), 120, 20);
   const collapsedPlain = stripAnsi(collapsed.lines.join('\n'));
-  expect(collapsedPlain).toContain('• 探索 · 列 1 目录 · 读 1 文件');
-  expect(collapsedPlain).toContain('› 修改 solve.py, gdbinput');
+  expect(collapsedPlain).toContain('✓ 查看了 1 个目录 · 读取了 1 个文件');
+  expect(collapsedPlain).toContain('✓ 更新 solve.py, gdbinput');
   expect(collapsedPlain).toContain('› 运行 2 条命令（1 非零）');
   expect(collapsedPlain).toContain('◎ 团队 · 已收到 1 份卫星汇报（static）');
   expect(collapsedPlain).toContain('主代理最终回复。');
@@ -1700,7 +2037,7 @@ it('summarizes discovery tools in the feed and expands their actual results', ()
     })!,
   }));
   const collapsed = renderOrbitalFrame(model({ entries, showDetails: false }), 100, 20).lines.join('\n');
-  expect(collapsed).toContain('• 探索 · 搜 2 次');
+  expect(collapsed).toContain('✓ 搜索了 2 次');
   expect(collapsed).not.toContain(toolOutput[0]);
   const expanded = renderOrbitalFrame(model({ entries, showDetails: true }), 100, 20).lines.join('\n');
   for (const output of toolOutput) expect(expanded).toContain(output);
@@ -1772,7 +2109,7 @@ it('renders one status row per Ledger and Skill block and keeps full output in d
     '│ ◈ SKILL · 已读取 docs / references/spec.md',
     '│ ◈ SKILL · 已列出技能 (2)',
   ]);
-  expect(plain).toContain('• 探索 · 读 1 文件');
+  expect(plain).toContain('✓ 读取了 1 个文件');
   expect(plain).not.toContain('Ctrl+T 展开');
   expect(plain).not.toContain('其他工具');
   expect(plain).not.toContain('观察结果');
@@ -1833,14 +2170,14 @@ it('fits Scheme B telemetry through each width tier and shows permission only in
   for (const [cols, expectedFooter] of [
     [
       120,
-      'gpt-5 · high                                                             CTX ▓▓▓▓░░░░ 45% 123k/275k · 72 t/s · CACHE 90%',
+      'gpt-5 · high  CTX ▓▓▓▓░░░░ 45% 123k/275k · 72 t/s · CACHE 90%                                        Ctrl+B 侧栏  / 命令',
     ],
-    [56, 'gpt-5 · high       CTX ▓▓▓▓░░░░ 45% · 72 t/s · CACHE 90%'],
-    [37, 'gpt-5 · high         CTX 45% · 72 t/s'],
+    [56, 'gpt-5 · high  CTX ▓▓▓▓░░░░ 45% · 72 t/s · CACHE 90%'],
+    [37, 'gpt-5 · high  CTX 45% · 72 t/s'],
   ] as const) {
     const frame = renderOrbitalFrame(view, cols, 14);
     expect(footer(frame)).toBe(expectedFooter);
-    expect(frame.lines.find((line) => line.startsWith('╭─ Saturn'))).toContain(' · strict');
+    expect(frame.lines.find((line) => line.startsWith('╭─ ◎ '))).toContain(' · strict');
   }
   const withSidebar = renderOrbitalFrame(
     { ...view, showSidebar: true, satellites: [{ id: 'main', role: 'main', status: 'idle' }] },
@@ -1895,7 +2232,7 @@ it.each([
   const footer = frame.lines.at(-1)!;
   expect(footer).toContain(`CTX \x1b[${ctxCode}m▓`);
   expect(footer).toContain(`CACHE \x1b[${cacheCode}m${cache}%`);
-  expect(footer).toContain('\x1b[1;33m72\x1b[0m \x1b[2mt/s');
+  expect(footer).toContain('\x1b[1;33m72\x1b[0;44m \x1b[2mt/s');
   expect(stringDisplayWidth(footer)).toBe(110);
 });
 
@@ -1970,7 +2307,7 @@ it('keeps the focused satellite visible and selected by identity as the team cha
     Object.defineProperty(process.stdout, 'rows', { configurable: true, value: 10 });
     tui.renderNow();
     process.stdin.emit('data', '\x1b[Ctest');
-    expect(screen()).toContain('> test');
+    expect(screen()).toContain('❯ test');
   } finally {
     tui.leave();
     if (columns) Object.defineProperty(process.stdout, 'columns', columns);
@@ -2000,6 +2337,7 @@ it('supports keyboard focus navigation and SGR mouse click switching on SATELLIT
   // Verify renderOrbitalFrame reports accurate clickable sidebarTargets
   const frame = renderOrbitalFrame(
     model({
+      logoDotAspect: 1,
       showSidebar: true,
       satellites,
       focusArea: 'sidebar',
@@ -2260,10 +2598,10 @@ it('colors tiered tool summaries separately for edits, commands, MCP, and named 
   ];
   const frame = renderOrbitalFrame(model({ color: true, entries, showDetails: false }), 120, 20);
   const allPlain = stripAnsi(frame.lines.join('\n'));
-  expect(allPlain).toContain('• 探索 · 读取 provider.ts');
+  expect(allPlain).toContain('✓ 读取 provider.ts');
   expect(allPlain).toContain('⊕ MCP · github: get_issue');
-  expect(allPlain).toContain('› 修改 /workspace/gdb_leak.py, /workspace/in1.txt');
-  expect(allPlain).toContain('› 运行 pnpm test · ✓');
+  expect(allPlain).toContain('✓ 更新 /workspace/gdb_leak.py, /workspace/in1.txt');
+  expect(allPlain).toContain('✓ 运行 pnpm test');
   expect(allPlain).toContain('› security_scan');
   expect(allPlain).not.toContain('其他工具');
   expect(allPlain).not.toContain('Ctrl+T 展开');
@@ -2310,7 +2648,7 @@ it('renders standalone single-line web blocks without folding into tool aggregat
   ];
   const narrow = renderOrbitalFrame(model({ color: true, entries, showDetails: false }), 40, 14);
   const plain = stripAnsi(narrow.lines.join('\n'));
-  expect(plain).toContain('› 运行 1 条命令');
+  expect(plain).toContain('✓ 运行 1 条命令');
   expect(plain).toContain('│ ⊕ SEARCH · undici proxy');
   expect(plain).toContain('…');
   expect(plain).toContain('│ ✕ FETCH · docs.example.com · HTTP 403');
@@ -2342,7 +2680,7 @@ it('decodes SGR right-click events and supports right-click copy of retained sel
     tui.enter();
     tui.setEntry({ kind: 'user', text: 'copy target' });
     tui.renderNow();
-    process.stdin.emit('data', '\x1b[<0;3;1M\x1b[<32;13;1M\x1b[<0;13;1m');
+    process.stdin.emit('data', '\x1b[<0;6;1M\x1b[<32;16;1M\x1b[<0;16;1m');
     await vi.waitFor(() => {
       expect(copySelection).toHaveBeenCalledTimes(1);
       expect(screen()).toContain('已复制');
@@ -2435,11 +2773,11 @@ it('supports composer multiline scrolling, drag copy, Ctrl+Y, multiline history,
       70,
       14,
     );
-    const borderTop = runningFrame.lines.findIndex((l) => l.startsWith('╭─ Saturn'));
+    const borderTop = runningFrame.lines.findIndex((l) => l.startsWith('╭─ ◎ '));
     expect(runningFrame.lines[borderTop - 1]).toContain('Saturn Transmitting · 42s · 排队 2');
     expect(runningFrame.lines.join('\n')).not.toContain('3.4k tok');
     const idleFrame = renderOrbitalFrame(model({ activeRun: false }), 70, 14);
-    const idleBorderTop = idleFrame.lines.findIndex((l) => l.startsWith('╭─ Saturn'));
+    const idleBorderTop = idleFrame.lines.findIndex((l) => l.startsWith('╭─ ◎ '));
     expect(idleFrame.lines[idleBorderTop - 1]).not.toContain('Saturn Transmitting');
 
     // Submit first prompt (queued while activeRun), then verify history recall & draft preservation.
@@ -2735,7 +3073,7 @@ it('renders a dim one-line preview directly above the active composer', () => {
       70,
       14,
     );
-    const border = frame.lines.findIndex((line) => stripAnsi(line).startsWith('╭─ Saturn'));
+    const border = frame.lines.findIndex((line) => stripAnsi(line).startsWith('╭─ ◎ '));
     const line = frame.lines[border - 1]!;
     expect(line).toContain('\x1b[2m');
     expect(stripAnsi(line)).toContain(`↳ Queued (${count}): "First line `);
@@ -3061,7 +3399,7 @@ it('displays Coordinator Idle status when main is waiting on active workers', ()
     90,
     16,
   );
-  const twoBorder = twoWorkersFrame.lines.findIndex((l) => l.startsWith('╭─ Saturn'));
+  const twoBorder = twoWorkersFrame.lines.findIndex((l) => l.startsWith('╭─ ◎ '));
   const twoLine = stripAnsi(twoWorkersFrame.lines[twoBorder - 1]!);
   expect(twoLine).toContain('Coordinator Idle · 2 Workers Active · 15s');
   expect(twoLine).not.toContain('Saturn Transmitting');
@@ -3077,7 +3415,7 @@ it('displays Coordinator Idle status when main is waiting on active workers', ()
     90,
     16,
   );
-  const oneBorder = oneWorkerFrame.lines.findIndex((l) => l.startsWith('╭─ Saturn'));
+  const oneBorder = oneWorkerFrame.lines.findIndex((l) => l.startsWith('╭─ ◎ '));
   expect(stripAnsi(oneWorkerFrame.lines[oneBorder - 1]!)).toContain('Coordinator Idle · 1 Worker Active');
 
   const zoomedWorkerFrame = renderOrbitalFrame(
@@ -3102,7 +3440,7 @@ it('displays Coordinator Idle status when main is waiting on active workers', ()
     90,
     16,
   );
-  const zoomedBorder = zoomedWorkerFrame.lines.findIndex((l) => l.startsWith('╭─ Saturn'));
+  const zoomedBorder = zoomedWorkerFrame.lines.findIndex((l) => l.startsWith('╭─ ◎ '));
   expect(stripAnsi(zoomedWorkerFrame.lines[zoomedBorder - 1]!)).toContain('w1 · shell · step 4');
 });
 
@@ -3136,7 +3474,7 @@ it('renders partial live entries using the progress member key and available act
   } satisfies Partial<OrbitalViewModel>;
   const activity = (liveAgents: OrbitalViewModel['liveAgents']) => {
     const { lines } = renderOrbitalFrame(model({ ...view, liveAgents }), 90, 16);
-    const border = lines.findIndex((line) => line.startsWith('╭─ Saturn'));
+    const border = lines.findIndex((line) => line.startsWith('╭─ ◎ '));
     return stripAnsi(lines[border - 1]!);
   };
 
@@ -3163,8 +3501,8 @@ it('shows compact TODO/Worker summary on narrow screens and reports width feedba
     20,
   );
   const plain = stripAnsi(frame.lines.join('\n'));
-  expect(plain).toContain('TODO 1/2');
-  expect(plain).toContain('卫星 1 活跃');
+  expect(plain).toContain('任务进度 1/2');
+  expect(plain).toContain('智能体 1 活跃');
 
   const colsDesc = Object.getOwnPropertyDescriptor(process.stdout, 'columns');
   const rowsDesc = Object.getOwnPropertyDescriptor(process.stdout, 'rows');
@@ -3210,7 +3548,7 @@ it('inserts a newline on Shift+Enter and displays composer scroll indicators for
       90,
       20,
     );
-    const topBorder = tallFrame.lines.find((line) => stripAnsi(line).startsWith('╭─ Saturn')) ?? '';
+    const topBorder = tallFrame.lines.find((line) => stripAnsi(line).startsWith('╭─ ◎ ')) ?? '';
     expect(stripAnsi(topBorder)).toContain('▼');
   } finally {
     tui.leave();

@@ -46,6 +46,7 @@ import {
   renderUserText,
   renderBanner,
   renderConversationEvent,
+  groupToolEntry,
   renderProgressEvent,
   renderUnifiedToolBlock,
 } from './renderer.js';
@@ -1601,16 +1602,9 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         };
         if (event.toolCallId && event.type.startsWith('tool.call.')) {
           const groupedKey = viewKey + ':' + event.toolCallId;
-          const previous = toolEntries.get(groupedKey);
-          const detailParts = [previous?.detail, next.detail].filter(
-            (part, idx, arr): part is string => Boolean(part) && arr.indexOf(part) === idx,
-          );
-          const grouped: OrbitalEntry = {
-            ...next,
-            text: event.type === 'tool.call.settled' ? next.text : next.text || previous?.text || '',
-            ...(detailParts.length ? { detail: detailParts.join('\n') } : {}),
-          };
-          toolEntries.set(groupedKey, grouped);
+          const grouped = groupToolEntry(event, toolEntries.get(groupedKey), next);
+          if (event.type === 'tool.call.settled') toolEntries.delete(groupedKey);
+          else toolEntries.set(groupedKey, grouped);
           timeline.setEntry(grouped, `tool:${runId}:${event.toolCallId}`);
         } else {
           timeline.setEntry(next, messageKey ?? `event:${runId}:${event.position}`);

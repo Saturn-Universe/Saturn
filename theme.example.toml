@@ -1,0 +1,178 @@
+# Copy to $SATURN_HOME/themes/harbor.toml, then run /theme reload and /theme harbor.
+# Remove a color to inherit its default. ANSI 16 colors are independent of RGB.
+version = 1
+name = "Harbor"
+author = "Saturn"
+description = "Teal and amber on deep blue or warm ivory."
+
+[dark]
+background = "#112129"
+foreground = "#e8f0ee"
+muted = "#9eb8bb"
+accent = "#efc287"
+secondary = "#7cd9ce"
+highlight = "#a1ebe0"
+
+[dark.status]
+success = "#7cdbb3"
+error = "#ff9299"
+thinking = "#c8b7ef"
+warning = "#efc287"
+
+[dark.timeline]
+user_background = "#1c303b"
+user_accent = "#c8b7ef"
+assistant = "#efc287"
+code = "#7cd9ce"
+
+[dark.composer]
+border = "#efc287"
+prompt = "#efc287"
+placeholder = "#9eb8bb"
+
+[dark.sidebar]
+divider = "#638289"
+active_background = "#25373a"
+active_foreground = "#efc287"
+
+[dark.footer]
+background = "#182d35"
+foreground = "#e8f0ee"
+
+[dark.logo]
+planet_highlight = "#ffe6a3"
+planet = "#f0c674"
+planet_shadow = "#b88a3b"
+ring = "#7cd9ce"
+ring_highlight = "#a1ebe0"
+glint = "#fcf8f1"
+wordmark = "#efc287"
+
+[dark.ansi16]
+background = "black"
+foreground = "white"
+muted = "white"
+accent = "brightYellow"
+secondary = "cyan"
+highlight = "brightCyan"
+
+[dark.ansi16.status]
+success = "brightGreen"
+error = "brightRed"
+thinking = "brightMagenta"
+warning = "brightYellow"
+
+[dark.ansi16.timeline]
+user_background = "transparent"
+user_accent = "brightMagenta"
+assistant = "brightYellow"
+code = "cyan"
+
+[dark.ansi16.composer]
+border = "brightYellow"
+prompt = "brightYellow"
+placeholder = "white"
+
+[dark.ansi16.sidebar]
+divider = "white"
+active_background = "transparent"
+active_foreground = "brightYellow"
+
+[dark.ansi16.footer]
+background = "transparent"
+foreground = "white"
+
+[dark.ansi16.logo]
+planet_highlight = "brightYellow"
+planet = "yellow"
+planet_shadow = "yellow"
+ring = "cyan"
+ring_highlight = "brightCyan"
+glint = "brightWhite"
+wordmark = "brightYellow"
+
+[light]
+background = "#f0eee5"
+foreground = "#263b40"
+muted = "#4c6267"
+accent = "#854410"
+secondary = "#006561"
+highlight = "#005552"
+
+[light.status]
+success = "#0c5d45"
+error = "#9c2f38"
+thinking = "#564390"
+warning = "#854410"
+
+[light.timeline]
+user_background = "#e5e0ec"
+user_accent = "#564390"
+assistant = "#854410"
+code = "#006561"
+
+[light.composer]
+border = "#854410"
+prompt = "#854410"
+placeholder = "#4c6267"
+
+[light.sidebar]
+divider = "#83928f"
+active_background = "#e7d5b9"
+active_foreground = "#854410"
+
+[light.footer]
+background = "#dfe5df"
+foreground = "#263b40"
+
+[light.logo]
+planet_highlight = "#b46308"
+planet = "#924809"
+planet_shadow = "#672e0c"
+ring = "#006561"
+ring_highlight = "#005552"
+glint = "#5c4d82"
+wordmark = "#854410"
+
+[light.ansi16]
+background = "white"
+foreground = "black"
+muted = "brightBlack"
+accent = "black"
+secondary = "black"
+highlight = "cyan"
+
+[light.ansi16.status]
+success = "green"
+error = "red"
+thinking = "magenta"
+warning = "black"
+
+[light.ansi16.timeline]
+user_background = "transparent"
+user_accent = "magenta"
+assistant = "black"
+code = "black"
+
+[light.ansi16.composer]
+border = "black"
+prompt = "black"
+placeholder = "brightBlack"
+
+[light.ansi16.sidebar]
+divider = "brightBlack"
+active_background = "transparent"
+active_foreground = "black"
+
+[light.ansi16.footer]
+background = "transparent"
+foreground = "black"
+
+[light.ansi16.logo]
+planet_highlight = "yellow"
+planet = "yellow"
+planet_shadow = "yellow"
+ring = "black"
+ring_highlight = "cyan"
+glint = "black"
+wordmark = "black"
