@@ -3,6 +3,13 @@ import { updatePackedPreview } from './archive-preview.js';
 import { fork, spawn, type ChildProcess } from 'node:child_process';
 import {
   isPackedFile,
+  usedQueryImage,
+  hasQueryBase,
+  verifiedQueryImage,
+  markQueryImageVerified,
+  verifyPreparedBase,
+  pendingQueryImage,
+  queryCacheMinBytes,
   attachArchiveWriter,
   backupHistory,
   connectHistory,
@@ -48,6 +55,7 @@ import {
   coreProjectionVersion,
   initialProjection,
   projectBatchWithChanges,
+  transferableProjection,
   sessionHasActiveRun,
   type ProjectionState,
 } from '@saturn-universe/projections';
@@ -66,7 +74,8 @@ import {
 } from './projection-checkpoint.js';
 import { decodeCommit } from './validation.js';
 import { databaseHead, eventFromRow, safeCount, readCompleteEventLog, replayTail } from './event-log.js';
-import type { CheckpointReply } from './checkpoint-worker.js';
+import type { CheckpointReply, CheckpointRequest } from './checkpoint-worker.js';
+import { collectDelta } from './checkpoint-frames.js';
 import { CausalIndex } from './journal-causality.js';
 import {
   LocalArtifactStore,
@@ -94,6 +103,7 @@ import {
 } from './backup-manifest.js';
 const port = parentPort!;
 export interface SqliteWorkerOptions {
+  previewRoot?: string;
   filename: string;
   instanceId: string;
   resumeEpoch?: number;
@@ -109,7 +119,16 @@ const DATABASE_BUSY_TIMEOUT_MS = 5000;
 const REQUEST_BUSY_TIMEOUT_MS = 100;
 const WAL_CHECKPOINT_BYTES = 2 * 1024 * 1024;
 mkdirSync(path.dirname(options.filename), { recursive: true });
-let db = connectHistory(options.filename);
+const connectingAt = performance.now();
+let db = connectHistory(
+  options.filename,
+  false,
+  options.autoCompact ? queryCacheMinBytes : undefined,
+  options.previewRoot
+    ? { rootUri: options.previewRoot, send: (preview) => port.postMessage({ startupPreview: preview }) }
+    : undefined,
+);
+const archiveConnectMs = isArchiveConnection(db) ? performance.now() - connectingAt : 0;
 const artifactStore = new LocalArtifactStore(options.artifactRoot);
 let epoch = 0;
 let generation = 1;
@@ -148,7 +167,7 @@ function scheduleArchive() {
   const size =
     (statSync(options.filename, { throwIfNoEntry: false })?.size ?? 0) +
     (statSync(options.filename + '-wal', { throwIfNoEntry: false })?.size ?? 0);
-  if (size < 8 * 1024 * 1024 || state.through === '0') return;
+  if (size < queryCacheMinBytes || state.through === '0') return;
   lastArchiveAttempt = state.through;
   const child = fork(
     new URL('./compact-process.js', import.meta.url),
@@ -263,7 +282,11 @@ async function publishArchive(image: PreparedArchive) {
         generation,
       );
     }).immediate();
-    archiveContexts.set(db, { base: state, stateHash: image.stateHash });
+    archiveContexts.set(db, {
+      base: state,
+      stateHash: image.stateHash,
+      indexedAfter: archiveContexts.get(db)?.indexedAfter,
+    });
     checkpoint = checkpointMark(state.through, LARGE_CHECKPOINT_BYTES);
   } catch (error) {
     if (!installed && db !== original) {
@@ -319,6 +342,12 @@ async function encodeCheckpoint(target: CheckpointTarget): Promise<CheckpointDat
   // During close all prior writes have drained. This worker already owns the exact final state.
   if (closingCheckpoints)
     return encodeProjectionCheckpoint(state, target.generation, archiveContexts.get(db));
+  // Capture exactly this immutable state before the next journal append.
+  // Reopening a packed DB in the checkpoint worker would rebuild all its tables.
+  const archive = archiveContexts.get(db);
+  const request: CheckpointRequest = archive
+    ? { ...target, delta: { changes: collectDelta(state, archive.base), hash: archive.stateHash } }
+    : target;
   const worker = (checkpointWorker ??= new Worker(new URL('./checkpoint-worker.js', import.meta.url), {
     workerData: options.filename,
   }));
@@ -339,7 +368,12 @@ async function encodeCheckpoint(target: CheckpointTarget): Promise<CheckpointDat
       worker.off('message', onMessage).off('error', onError).off('exit', onExit);
     }
     worker.once('message', onMessage).once('error', onError).once('exit', onExit);
-    worker.postMessage(target);
+    try {
+      worker.postMessage(request);
+    } catch (error) {
+      cleanup();
+      reject(error);
+    }
   });
 }
 
@@ -490,7 +524,7 @@ const commands = {
       .all(runId, BigInt(after), BigInt(through), limit)
       .map(eventFromRow);
   },
-  snapshot: () => ({ generation, state }),
+  snapshot: () => ({ generation, state: transferableProjection(state) }),
   sessionHistory: (command: Parameters<typeof readSessionHistory>[3]) =>
     readSessionHistory(db, state, generation, command),
   sessionList: (command: Parameters<typeof readSessionList>[3], sessionIds?: readonly string[]) =>
@@ -665,10 +699,14 @@ const commands = {
     if (
       checkpointRequested ||
       shouldCheckpoint() ||
+      // The packed delta contains only writes since compaction. Saving a
+      // short tail on clean shutdown avoids replaying it on every restart.
+      (archiveContexts.has(db) && state.through !== checkpoint.position) ||
       BigInt(state.through) - BigInt(checkpoint.position) >= 256n
     )
       await startCheckpoint();
     await checkpointWorker?.terminate();
+    await pendingQueryImage(db);
     db.pragma(isArchiveConnection(db) ? 'durable.wal_checkpoint(TRUNCATE)' : 'wal_checkpoint(TRUNCATE)');
     db.close();
     if (archiveProcess?.connected) {
@@ -711,7 +749,8 @@ async function open() {
     return await openDatabase();
   } catch (error) {
     // An offline compactor may have published after this connection was opened.
-    if (isArchiveConnection(db) || !isPackedFile(db)) throw error;
+    // Retry a rejected cache exactly once using the authoritative archive.
+    if (!hasQueryBase(db) && (isArchiveConnection(db) || !isPackedFile(db))) throw error;
     db.close();
     db = connectHistory(options.filename);
     resetReaders();
@@ -720,21 +759,25 @@ async function open() {
 }
 async function openDatabase() {
   db.pragma(`busy_timeout=${DATABASE_BUSY_TIMEOUT_MS}`);
-  db.pragma(isArchiveConnection(db) ? 'foreign_keys=OFF' : 'foreign_keys=ON');
+  db.pragma(isArchiveConnection(db) && !hasQueryBase(db) ? 'foreign_keys=OFF' : 'foreign_keys=ON');
+  verifyPreparedBase(db, verify);
   db.pragma('page_size=4096');
-  db.pragma('auto_vacuum=INCREMENTAL');
+  if (!hasQueryBase(db)) db.pragma('auto_vacuum=INCREMENTAL');
   await enableWriteAheadLog();
   // Reuse OS-backed pages for integrity scans and recovery reads. SQLite caps
   // the mapping at the database size and falls back to ordinary reads.
-  db.pragma('mmap_size=268435456');
+  if (!isArchiveConnection(db)) db.pragma('mmap_size=268435456');
   db.pragma('synchronous=FULL');
   const pageBytes = Number(db.prepare('PRAGMA page_size').get()!.page_size);
   db.pragma('wal_autocheckpoint=' + Math.max(1, Math.floor(WAL_CHECKPOINT_BYTES / pageBytes)));
   let rebuiltOnOpen = false;
+  let archiveHydrationMs = 0;
   const integrity = db
     .transaction(() => {
       if (isArchiveConnection(db)) {
+        const started = performance.now();
         hydrateArchive(db);
+        archiveHydrationMs = Math.round(archiveConnectMs + performance.now() - started);
       }
       if (
         initializeDatabaseSchema(db, () => {
@@ -747,7 +790,8 @@ async function openDatabase() {
         persistProjection(db, state, 1);
         seedCheckpoint(db, 1, state.through);
       }
-      const verified = verify(db);
+      const verified = verify(db, verifiedQueryImage(db));
+      markQueryImageVerified(db);
 
       const currentEpoch = persistedLeaseEpoch();
       if (options.resumeEpoch !== undefined) {
@@ -795,7 +839,12 @@ async function openDatabase() {
   if (rebuiltOnOpen) scheduleCheckpoint(true);
   scheduleArchive();
   db.pragma(`busy_timeout=${REQUEST_BUSY_TIMEOUT_MS}`);
-  return { epoch, generation, startupTimings, ...integrity };
+  return {
+    epoch,
+    generation,
+    startupTimings: { ...startupTimings, archiveHydrationMs, queryImageHit: usedQueryImage(db) },
+    ...integrity,
+  };
 }
 
 function reclaimFreePages(): void {
@@ -828,7 +877,7 @@ function journalStatement(sql: string): Statement {
   return statement;
 }
 
-const causalIndex = new CausalIndex(journalStatement);
+const causalIndex = new CausalIndex(journalStatement, () => archiveContexts.get(db)?.indexedAfter);
 
 function commitBatch(batch: readonly WriteRequest[]): void {
   let next = state;
@@ -1175,13 +1224,24 @@ function rebuildProjection(through?: EventPosition) {
   causalIndex.clearCache();
   reclaimFreePages();
 }
-function verify(database: Database) {
+function verify(database: Database, reuseCheckedImage = false) {
   const sqliteVersion = String(database.prepare('SELECT sqlite_version() value').get()!.value);
   const [major, minor, patch] = sqliteVersion.split('.').map(Number);
   if (major! < 3 || (major === 3 && (minor! < 51 || (minor === 51 && patch! < 3))))
     throw new RuntimeError('UNSUPPORTED_SQLITE', 'SQLite 3.51.3 or newer required');
-  const quickCheck = String(database.prepare('PRAGMA quick_check').get()!.quick_check);
-  if (quickCheck !== 'ok' || database.prepare('PRAGMA foreign_key_check').all().length)
+  // Explicit verification and backups always scan all tables. At startup a
+  // verified base with SQL-enforced changes only needs the durable store and
+  // fresh lease checked. Deferred FK failures roll back the opening transaction.
+  const quickCheck = String(
+    database.prepare(reuseCheckedImage ? 'PRAGMA main.quick_check(host_leases)' : 'PRAGMA quick_check').get()!
+      .quick_check,
+  );
+  if (
+    quickCheck !== 'ok' ||
+    (reuseCheckedImage
+      ? database.prepare('PRAGMA durable.quick_check').get()?.quick_check !== 'ok'
+      : database.prepare('PRAGMA foreign_key_check').all().length)
+  )
     throw new RuntimeError('CORRUPT_DATABASE', 'database integrity failed');
   return {
     sqliteVersion,

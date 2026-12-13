@@ -64,6 +64,16 @@ it('chooses the latest eligible position within each type priority, including pr
         { causationId: 'attempt-completed' },
       ],
     });
+    // A cold run must still see older candidates. A new run uses only the
+    // writable tail, even with an empty in-process causality cache.
+    for (const cutoff of [0n, 3n]) {
+      const replay = new CausalIndex(
+        (sql) => db.prepare(sql),
+        () => cutoff,
+      );
+      expect(replay.resolve([starting], 'command', 3n).events[0]?.causationId).toBe('latest-failure');
+      expect(replay.byId('old-failure' as import('@saturn-universe/core').EventId)?.position).toBe(1n);
+    }
     const next = record(4, failed('committed-retry'))!;
     index.publish([next]);
     expect(index.resolve([starting], 'command', 4n).events[0]?.causationId).toBe('committed-retry');

@@ -33,7 +33,16 @@ import {
 } from '../dist/index.js';
 import { writeFixtureBackupManifest } from '../test/backup-fixtures.js';
 import { Sqlite } from './driver.js';
-import { openHistoryReader } from './archive-database.js';
+import { buildQueryTables, captureHistory } from './history-archive.js';
+import {
+  connectHistory,
+  hydrateArchive,
+  openHistoryReader,
+  pendingQueryImage,
+  markQueryImageVerified,
+  verifiedQueryImage,
+  usedQueryImage,
+} from './archive-database.js';
 import { readOfflineWorkspaceSessions, readWorkspaceSessionPreview } from './session-preview.js';
 import { workspaceDataDir } from './workspace-paths.js';
 import { storeEventPayload } from './event-payload.js';
@@ -2005,6 +2014,8 @@ it.each(['todo_write', 'skill'] as const)('reads session pages with %s', async (
 
     const sessions = await store.sessionList({ type: 'session.list', workspaceId, limit: 10 });
     expect(readWorkspaceSessionPreview(dir)).toEqual(sessions);
+    expect(readWorkspaceSessionPreview(dir, 1)).toEqual([]);
+    expect(readWorkspaceSessionPreview(dir, -1)).toBeUndefined();
     expect(sessions).toMatchObject([
       {
         id: sessionId,
@@ -2071,6 +2082,27 @@ it.each(['todo_write', 'skill'] as const)('reads session pages with %s', async (
     ).rejects.toMatchObject({ code: 'INVALID_CURSOR' });
   } finally {
     await store.close();
+  }
+  const source = new Sqlite(filename, { readonly: true });
+  const send = vi.fn();
+  const rootUri = toolName === 'skill' ? 'file:///other' : pathToFileURL(dir).href;
+  const db = new Sqlite(':memory:');
+  try {
+    db.pragma('foreign_keys=OFF');
+    const bytes = source.transaction(() => captureHistory(source).encode())();
+    db.transaction(() => buildQueryTables(db, bytes, { rootUri, send }))();
+    if (toolName === 'skill') expect(send).not.toHaveBeenCalled();
+    else {
+      expect(send).toHaveBeenCalledOnce();
+      const pages = send.mock.calls[0]![0];
+      expect(pages).toMatchObject([{ sessionId: 's-det' }]);
+      expect(pages[0].messages).toContainEqual({ role: 'user', text: 'hi' });
+      expect(JSON.stringify(pages)).not.toContain('worker finding');
+      expect(JSON.stringify(pages)).not.toContain('Check the requested tool');
+    }
+  } finally {
+    db.close();
+    source.close();
   }
 });
 
@@ -2219,6 +2251,117 @@ it('flushes an up-to-date checkpoint on clean close when deferred by larger chec
   }
 });
 
+it('reuses the immutable query image, reapplies live rows and ignores damaged or stale images', async () => {
+  const dir = await mkdtemp(path.resolve('.tmp/archive-image-'));
+  const filename = path.join(dir, 'runtime.sqlite');
+  const cache = filename + '.query-cache';
+  const original = await openSqliteStore({ filename, instanceId: 'plain' });
+  await original.commit(request(original.epoch, [workspace('file:///cached')]));
+  await original.close();
+  await compactSqliteHistory(filename);
+  const check = async (hit: boolean, owner?: string, expectedEvents = 1, verified = hit) => {
+    const db = connectHistory(filename, false, 0);
+    try {
+      expect(usedQueryImage(db)).toBe(hit);
+      db.pragma('foreign_keys=OFF');
+      db.transaction(() => hydrateArchive(db)).immediate();
+      expect(verifiedQueryImage(db)).toBe(verified);
+      expect(db.pragma('quick_check')).toEqual([{ quick_check: 'ok' }]);
+      expect(db.pragma('foreign_key_check')).toEqual([]);
+      markQueryImageVerified(db);
+      await pendingQueryImage(db);
+      expect(db.prepare('SELECT event_type FROM events_decoded WHERE position=1').get()?.event_type).toBe(
+        'workspace.created',
+      );
+      expect(db.prepare('SELECT count(*) AS n FROM events_decoded').get()?.n).toBe(expectedEvents);
+      if (owner) {
+        expect(db.prepare('SELECT owner_instance_id FROM host_leases').get()?.owner_instance_id).toBe(owner);
+      }
+      db.prepare('UPDATE host_leases SET owner_instance_id=?').run('changed');
+    } finally {
+      db.close();
+    }
+  };
+  await check(false);
+  const bytes = await readFile(cache);
+  await check(true, 'changed');
+  expect(await readFile(cache)).toEqual(bytes);
+  const update = await openSqliteStore({ filename, instanceId: 'updated', checkpointInterval: 1 });
+  try {
+    await update.commit(
+      request(
+        update.epoch,
+        [
+          {
+            id: randomUUID() as EventId,
+            type: 'agent.created',
+            eventVersion: 1,
+            occurredAt: time,
+            causationId: null,
+            scope: { kind: 'workspace', workspaceId },
+            payload: {
+              agent: {
+                id: 'cache-agent' as AgentId,
+                workspaceId,
+                role: 'main',
+                defaultScope: 'session',
+                modeRef: 'm1',
+                createdAt: time,
+              },
+            },
+          },
+        ],
+        1,
+      ),
+    );
+  } finally {
+    await update.close();
+  }
+  // The original image is a verified base. A new agent can be restored with
+  // SQLite enforcing constraints, without a second scan of the full archive.
+  for (const orphan of [false, true]) {
+    const db = connectHistory(filename, false, 0);
+    try {
+      db.pragma('foreign_keys=ON');
+      const hydrate = db.transaction(() => {
+        if (orphan)
+          db.exec("INSERT INTO durable.saturn_overlay SELECT 'workspaces',rowid,NULL FROM workspaces");
+        hydrateArchive(db);
+        expect(verifiedQueryImage(db)).toBe(true);
+        expect(db.prepare('SELECT 1 FROM agents').get()).toBeDefined();
+      });
+      if (orphan) expect(() => hydrate.immediate()).toThrow(/FOREIGN KEY/);
+      else hydrate.immediate();
+      expect(db.inTransaction).toBe(false);
+    } finally {
+      db.close();
+    }
+  }
+  await check(true, 'updated', 2, false);
+  const invalidDigest = Buffer.from(bytes);
+  invalidDigest[0] = invalidDigest[0]! ^ 1;
+  await writeFile(cache, invalidDigest);
+  await check(false, 'changed', 2);
+  await writeFile(cache, bytes.subarray(0, 32));
+  await check(false, 'changed', 2);
+  // A compactor can replace the archive while the next Host prepares its private tables.
+  if (process.platform !== 'win32') await rm(cache);
+  const stale = connectHistory(filename, false, 0);
+  try {
+    await compactSqliteHistory(filename);
+    expect(() => stale.transaction(() => hydrateArchive(stale)).immediate()).toThrow('Stale query image');
+    expect(pendingQueryImage(stale)).toBeUndefined();
+  } finally {
+    stale.close();
+  }
+  expect(
+    (await readdir(dir)).filter((name) => name.includes('.query-') && !name.endsWith('.query-cache')),
+  ).toEqual([]);
+  await check(false, 'changed', 2);
+  await check(true, 'changed', 2);
+  await rm(dir, { recursive: true, force: true });
+});
+
 it('writes through a packed history, fences stale writers and restores its backup and plain SQLite export', async () => {
   const dir = await mkdtemp(path.resolve('.tmp/archive-roundtrip-'));
   const filename = path.join(dir, 'runtime.sqlite');
@@ -2279,6 +2422,11 @@ it('writes through a packed history, fences stale writers and restores its backu
   const { DatabaseSync } = await import('node:sqlite');
   const native = new DatabaseSync(exported, { readOnly: true });
   try {
+    const indexes = native.prepare("SELECT name,sql FROM sqlite_schema WHERE type='index'").all();
+    expect(indexes.map((row) => row.name)).toEqual(
+      expect.arrayContaining(['causal_run', 'events_causation', 'events_correlation_position']),
+    );
+    expect(indexes.find((row) => row.name === 'causal_run')?.sql).not.toContain('AND position>');
     expect(
       native
         .prepare(

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { link, mkdir, open, readFile, readdir, unlink } from 'node:fs/promises';
+import { link, mkdir, open, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
 import { RuntimeError } from '@saturn-universe/core';
@@ -243,15 +243,28 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
     }
     return record;
   };
+  // Terminal supervisor records are immutable. Bind a successful external cleanup
+  // to that exact record, including its reservation token and stop command.
+  const confirmation = (record: ProcessRecord) =>
+    filename(record.processId) +
+    '.cleaned-' +
+    createHash('sha256').update(JSON.stringify(record)).digest('hex');
+  const terminal = async (record: ProcessRecord) => {
+    if (record.status === 'exited' && !record.terminationConfirmed && record.stopCommand) {
+      const saved = await readFile(confirmation(record), 'utf8').catch(() => undefined);
+      if (saved === 'ok') return report({ ...record, terminationConfirmed: true });
+    }
+    return report(record);
+  };
   const load = async (id: string): Promise<ProcessRecord | undefined> => {
     const record = await readRecord(id);
     if (!record) return;
-    if (record.status === 'exited' || record.status === 'unknown') return report(record);
+    if (record.status === 'exited' || record.status === 'unknown') return terminal(record);
     const result = await readRecord(id, '.result');
     if (!result) return report(record);
     if (!sameReservation(record, result) || (result.status !== 'exited' && result.status !== 'unknown'))
       throw new RuntimeError('PROCESS_RECORD_INVALID', 'Process result does not match its reservation');
-    return report(result);
+    return terminal(result);
   };
   const scoped = async (id: string, scope: ProcessScope) => {
     validateScope(scope, 'handle');
@@ -310,7 +323,15 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
     if (record.status === 'exited') {
       if (!record.terminationConfirmed && record.stopCommand) {
         const cleaned = await runStopCommand(record.stopCommand, record.env);
-        if (cleaned) return snapshot({ ...record, terminationConfirmed: true });
+        if (cleaned) {
+          await writeFile(confirmation(record), 'ok', { flag: 'wx', mode: 0o600 }).catch(
+            (error: NodeJS.ErrnoException) => {
+              if (error.code !== 'EEXIST')
+                options.onRecordError?.(record.processId, 'Could not persist cleanup confirmation');
+            },
+          );
+          return snapshot({ ...record, terminationConfirmed: true });
+        }
       }
       return snapshot(record);
     }

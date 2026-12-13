@@ -28,9 +28,13 @@ export class SessionPreviewError extends Error {
   }
 }
 
-export function readWorkspaceSessionPreview(root: string): readonly SessionListItem[] | undefined {
+export function readWorkspaceSessionPreview(
+  root: string,
+  offset = 0,
+): readonly SessionListItem[] | undefined {
   try {
-    return readSnapshot(root, DEFAULT_SESSION_LIST_LIMIT);
+    if (!Number.isSafeInteger(offset) || offset < 0) return undefined;
+    return readSnapshot(root, DEFAULT_SESSION_LIST_LIMIT, offset);
   } catch {
     // The interactive preview can defer to normal Host startup and recovery.
     return undefined;
@@ -55,7 +59,7 @@ export async function readOfflineWorkspaceSessions(
   }
 }
 
-function readSnapshot(root: string, limit: number): readonly SessionListItem[] {
+function readSnapshot(root: string, limit: number, offset = 0): readonly SessionListItem[] {
   const workspace = realpathSync.native(root);
   const dataDir = workspaceDataDir(workspace);
   const filename = path.join(dataDir, 'runtime.sqlite');
@@ -76,13 +80,18 @@ function readSnapshot(root: string, limit: number): readonly SessionListItem[] {
       return [];
     }
     if (!file.isFile()) throw new SessionPreviewError('SESSION_PREVIEW_UNREADABLE', undefined, dataDir);
-    return readDatabase(filename, pathToFileURL(workspace).href, limit);
+    return readDatabase(filename, pathToFileURL(workspace).href, limit, offset);
   } catch (cause) {
     throw classifyPreviewError(cause, dataDir);
   }
 }
 
-function readDatabase(filename: string, rootUri: string, limit: number): readonly SessionListItem[] {
+function readDatabase(
+  filename: string,
+  rootUri: string,
+  limit: number,
+  offset: number,
+): readonly SessionListItem[] {
   // Include committed WAL frames in the snapshot. SQLite may need to create sidecars for the read.
   const db = new DatabaseSync(filename, { readOnly: true, timeout: 0 });
   try {
@@ -101,9 +110,9 @@ function readDatabase(filename: string, rootUri: string, limit: number): readonl
         throw new SessionPreviewError('SESSION_PREVIEW_WORKSPACE_MISMATCH');
       return db
         .prepare(
-          'SELECT updated_at,item FROM saturn_session_preview ORDER BY updated_at DESC,ordinal DESC LIMIT ?',
+          'SELECT updated_at,item FROM saturn_session_preview ORDER BY updated_at DESC,ordinal DESC LIMIT ? OFFSET ?',
         )
-        .all(limit)
+        .all(limit, offset)
         .map((row) => ({
           ...(JSON.parse(String(row.item)) as SessionListItem),
           updatedAt: String(row.updated_at),
@@ -136,6 +145,7 @@ function readDatabase(filename: string, rootUri: string, limit: number): readonl
       type: 'session.list',
       workspaceId: row.workspace_id as WorkspaceId,
       limit,
+      offset,
     });
   } finally {
     db.close();

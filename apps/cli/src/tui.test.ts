@@ -845,6 +845,21 @@ it('keeps narrow paused actions, active thinking and connection errors visible',
   const connecting = renderOrbitalFrame(model({ hostPhase: 'connecting' }), 40, 10).lines.join('\n');
   expect(connecting).toContain('Linking Orbit');
   expect(connecting).not.toContain('Linking Orbit.');
+  const waiting = model({
+    hostPhase: 'connecting',
+    connectingSince: 1000,
+    nowMs: 5600,
+    modelId: '—',
+    credReady: false,
+  });
+  const slow = renderOrbitalFrame(waiting, 100, 20).lines.join('\n');
+  expect(slow).toContain('Linking Orbit · 4s');
+  expect(slow).toContain('/resume');
+  expect(slow).not.toContain('未配置 Provider');
+  expect(renderOrbitalFrame(waiting, 32, 10).lines.join('\n')).not.toContain('/resume');
+  const ready = renderOrbitalFrame({ ...waiting, hostPhase: 'ready' }, 100, 20).lines.join('\n');
+  expect(ready).toContain('未配置 Provider');
+  expect(ready).not.toContain('Linking Orbit');
   const defaultThinking = renderOrbitalFrame(model({ activeRun: true }), 40, 10).lines.join('\n');
   expect(defaultThinking).toContain('Saturn Orbiting');
   expect(defaultThinking).not.toContain('Saturn Orbiting.');
@@ -3105,6 +3120,39 @@ it('renders a dim one-line preview directly above the active composer', () => {
     expect(stringDisplayWidth(line)).toBeLessThanOrEqual(70);
   }
 });
+
+it.each([true, false])(
+  'only releases cold preview submissions for the selected session (matched %s)',
+  async (matched) => {
+    const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+    const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+    const tui = createOrbitalTui({
+      hints: SLASH_COMMAND_HINTS,
+      initialModel: model({ hostPhase: 'connecting' }),
+    });
+    try {
+      tui.enter();
+      tui.updateTelemetry({ startupSelection: 'target' });
+      process.stdin.emit('data', 'pending message\r');
+      tui.updateTelemetry({
+        hostPhase: 'ready',
+        sessionId: matched ? 'target' : 'old',
+        startupSelection: undefined,
+      });
+      if (!matched) {
+        expect(tui.restoreInput('replacement')).toBe(false);
+        process.stdin.emit('data', '!\r');
+      }
+      expect(await tui.waitForSubmission()).toBe(matched ? 'pending message' : 'pending message!');
+    } finally {
+      tui.leave();
+      output.mockRestore();
+      resume.mockRestore();
+      pause.mockRestore();
+    }
+  },
+);
 
 it('steers drafts with Ctrl+Enter and ignores Alt+Enter', async () => {
   const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);

@@ -1,5 +1,9 @@
 import { compressStoredJson, decompressStoredJson } from './stored-json.js';
-import type { ProjectionState } from '@saturn-universe/projections';
+import {
+  deferredChanges,
+  copyProjectionCollection,
+  type ProjectionState,
+} from '@saturn-universe/projections';
 
 // Each frame contains complete JSON records. Large histories never need a single
 // JavaScript string for the entire projection. The string dictionary spans frames.
@@ -110,11 +114,21 @@ export function isCheckpointDelta(bytes: Buffer) {
 }
 
 export function checkpointDelta(state: ProjectionState, base: ProjectionState, hash: string) {
+  return encodeDelta(collectDelta(state, base), hash);
+}
+
+// Keep shared archive getters cold. Only changed rows cross the worker boundary.
+export function collectDelta(state: ProjectionState, base: ProjectionState) {
   const changes: Record<string, unknown> = { through: state.through };
   for (const name of Object.keys(state) as (keyof ProjectionState)[]) {
     if (name === 'through' || state[name] === base[name]) continue;
     const previous = base[name] as Record<string, unknown>;
     const current = state[name] as Record<string, unknown>;
+    const patch = deferredChanges(previous, current);
+    if (patch) {
+      changes[name] = patch;
+      continue;
+    }
     const group: Record<string, unknown[]> = Object.create(null);
     for (const key of Object.keys(current)) {
       if (!Object.hasOwn(previous, key) || current[key] !== previous[key]) group[key] = [current[key]];
@@ -122,6 +136,10 @@ export function checkpointDelta(state: ProjectionState, base: ProjectionState, h
     for (const key of Object.keys(previous)) if (!Object.hasOwn(current, key)) group[key] = [];
     changes[name] = group;
   }
+  return changes;
+}
+
+export function encodeDelta(changes: Record<string, unknown>, hash: string) {
   const encoded = encodeCheckpointFrames(changes as unknown as ProjectionState);
   return {
     compressed: Buffer.concat([deltaMagic, Buffer.from(hash, 'hex'), encoded.compressed]),
@@ -139,11 +157,17 @@ export function applyCheckpointDelta(bytes: Buffer, base: ProjectionState, hash:
     if (name === 'through') continue;
     if (!Object.hasOwn(base, name) || !group || typeof group !== 'object')
       throw new Error('Invalid checkpoint delta');
-    const entries = Object.assign(Object.create(null), result[name]) as Record<string, unknown>;
+    const entries = copyProjectionCollection(result[name] as Record<string, unknown>);
     for (const [key, replacement] of Object.entries(group)) {
       if (!Array.isArray(replacement) || replacement.length > 1)
         throw new Error('Invalid checkpoint replacement');
-      if (replacement.length) entries[key] = replacement[0];
+      if (replacement.length)
+        Object.defineProperty(entries, key, {
+          value: replacement[0],
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
       else delete entries[key];
     }
     result[name] = entries;

@@ -52,39 +52,48 @@ export function packStrings(values: ReadonlyMap<string, number>) {
   };
 }
 
-export function unpackStrings(ids: Buffer, idSizes: number[], text: Buffer, textSizes: number[]) {
-  const values: string[] = [];
-  let offset = 0;
-  for (const size of idSizes) {
-    if (size !== 16 && size !== 32) throw new Error('Invalid identifier width');
-    const s = ids.toString('hex', offset, offset + size);
-    offset += size;
-    values.push(
-      size === 32
-        ? s
-        : [s.slice(0, 8), s.slice(8, 12), s.slice(12, 16), s.slice(16, 20), s.slice(20)].join('-'),
-    );
-  }
-  if (offset !== ids.length) throw new Error('Invalid identifier block');
-  offset = 0;
-  for (const size of textSizes) {
-    const bytes = text.subarray(offset, offset + size);
-    offset += size;
-    if (bytes[0] === 254) {
-      values.push(bytes.toString('utf16le', 1));
-      continue;
+export function unpackStrings(ids: Buffer, idSizes: Uint32Array, text: Buffer, textSizes: Uint32Array) {
+  // Keep text as UTF-8 slices. Most historical strings are never requested by
+  // a session page, so materialize them only when their token is visited.
+  function offsets(sizes: Uint32Array, total: number) {
+    let next = 0;
+    for (let i = 0; i < sizes.length; i++) {
+      const length = sizes[i]!;
+      if (sizes === idSizes && length !== 16 && length !== 32) throw new Error('Invalid identifier width');
+      sizes[i] = next;
+      next += length;
     }
+    if (next !== total) throw new Error('Invalid string block');
+  }
+  offsets(idSizes, ids.length);
+  offsets(textSizes, text.length);
+  const values = new Array<string>(idSizes.length + textSizes.length);
+  function id(index: number) {
+    if (index >= idSizes.length) throw new Error('Invalid embedded identifier');
+    const start = idSizes[index]!;
+    const s = ids.toString('hex', start, idSizes[index + 1] ?? ids.length);
+    return s.length === 64
+      ? s
+      : [s.slice(0, 8), s.slice(8, 12), s.slice(12, 16), s.slice(16, 20), s.slice(20)].join('-');
+  }
+  return (token: number): string => {
+    if (values[token] !== undefined) return values[token]!;
+    if (token < idSizes.length) return (values[token] = id(token));
+    const i = token - idSizes.length;
+    if (i >= textSizes.length) throw new Error('Invalid string index');
+    const bytes = text.subarray(textSizes[i]!, textSizes[i + 1] ?? text.length);
+    if (bytes[0] === 254) return (values[token] = bytes.toString('utf16le', 1));
     let start = 0;
     let result = '';
     for (let next = bytes.indexOf(255); next !== -1; next = bytes.indexOf(255, start)) {
       const cursor = { at: next + 1 };
       const index = readUnsigned(bytes, cursor);
       if (index >= idSizes.length) throw new Error('Invalid embedded identifier');
-      result += bytes.toString('utf8', start, next) + values[index];
+      result += bytes.toString('utf8', start, next) + (values[index] ??= id(index));
       start = cursor.at;
     }
-    values.push(result + bytes.toString('utf8', start));
-  }
-  if (offset !== text.length) throw new Error('Invalid string block');
-  return values;
+    const value = result + bytes.toString('utf8', start);
+    if (bytes.length < 256) values[token] = value;
+    return value;
+  };
 }

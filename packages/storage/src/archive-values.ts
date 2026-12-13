@@ -15,7 +15,9 @@ interface Directory {
   roots: number;
   sizes: number[];
 }
-type DecodedGroup = { keys: string[]; columns: number[][] } | { offsets: number[]; children: number[] };
+type DecodedGroup =
+  | { keys: string[]; columns: Uint32Array[]; nullPrototype: boolean }
+  | { offsets: Uint32Array; children: Uint32Array };
 const magic = Buffer.from('SATPACK1');
 const checksum = (bytes: Buffer) => createHash('sha256').update(bytes).digest();
 
@@ -137,21 +139,25 @@ export class ArchiveWriter {
   }
 }
 
+export function verifyArchive(data: Buffer) {
+  if (
+    !data.subarray(0, 8).equals(magic) ||
+    data.length < 48 ||
+    !checksum(data.subarray(0, -32)).equals(data.subarray(-32))
+  )
+    throw new Error('Invalid Saturn archive digest');
+}
+
 export class ArchiveReader {
-  private readonly strings: string[];
+  private readonly strings: (token: number) => string;
   private readonly primitives: Primitive[];
-  private readonly shapes: number[];
-  private readonly rows: number[];
+  private readonly shapes: Uint32Array;
+  private readonly rows: Uint32Array;
   private readonly groups: DecodedGroup[];
-  readonly roots: number[];
+  readonly roots: Uint32Array;
 
   constructor(data: Buffer) {
-    if (
-      !data.subarray(0, 8).equals(magic) ||
-      data.length < 48 ||
-      !checksum(data.subarray(0, -32)).equals(data.subarray(-32))
-    )
-      throw new Error('Invalid Saturn archive digest');
+    verifyArchive(data);
     const structureSize = data.readUInt32LE(8);
     if (16 + structureSize + data.readUInt32LE(12) + 32 !== data.length)
       throw new Error('Invalid archive lengths');
@@ -176,13 +182,18 @@ export class ArchiveReader {
     this.shapes = vector(directory.shapes);
     this.roots = vector(directory.roots, true);
     this.groups = directory.groups.map((group) => {
-      if ('keys' in group)
+      if ('keys' in group) {
+        const keys = group.keys.map((key) => this.strings(key / 3));
         return {
-          keys: group.keys.map((key) => this.strings[key / 3]!),
+          keys,
+          // Use V8 shared shapes for repeated records, but never invoke the legacy prototype setter.
+          nullPrototype: keys.includes('__proto__'),
           columns: group.cols.map((col) => vector(col, true)),
         };
-      const offsets = [0];
-      for (const length of vector(group.lengths)) offsets.push(offsets[offsets.length - 1]! + length);
+      }
+      const lengths = vector(group.lengths);
+      const offsets = new Uint32Array(lengths.length + 1);
+      for (let i = 0; i < lengths.length; i++) offsets[i + 1] = offsets[i]! + lengths[i]!;
       return { offsets, children: vector(group.data, true) };
     });
     const counts = this.groups.map(() => 0);
@@ -191,6 +202,20 @@ export class ArchiveReader {
       counts[id] = next + 1;
       return next;
     });
+  }
+
+  // Inspect dictionary keys without expanding the referenced subtrees.
+  entries(token: number): [string, number][] {
+    const node = Math.floor(token / 3);
+    const shape = this.shapes[node]!;
+    if (token % 3 !== 2 || !shape) throw new Error('Expected archive dictionary');
+    const group = this.groups[shape]!;
+    const row = this.rows[node]!;
+    if ('columns' in group) return group.keys.map((key, i) => [key, group.columns[i]![row]!]);
+    const result: [string, number][] = [];
+    for (let i = group.offsets[row]!; i < group.offsets[row + 1]!; i += 2)
+      result.push([String(this.get(group.children[i]!)), group.children[i + 1]!]);
+    return result;
   }
 
   // Row columns can be indexed without decoding an event body.
@@ -203,16 +228,14 @@ export class ArchiveReader {
 
   get(token: number): unknown {
     const index = Math.floor(token / 3);
-    if (token % 3 === 0) return this.strings[index];
+    if (token % 3 === 0) return this.strings(index);
     if (token % 3 === 1) return this.primitives[index];
     const shape = this.shapes[index]!;
     const group = this.groups[shape]!;
     const row = this.rows[index]!;
     if ('columns' in group) {
-      const result: Record<string, unknown> = Object.create(null);
-      group.keys.forEach((key, i) => {
-        result[key] = this.get(group.columns[i]![row]!);
-      });
+      const result: Record<string, unknown> = group.nullPrototype ? Object.create(null) : {};
+      for (let i = 0; i < group.keys.length; i++) result[group.keys[i]!] = this.get(group.columns[i]![row]!);
       return result;
     }
     const start = group.offsets[row]!;

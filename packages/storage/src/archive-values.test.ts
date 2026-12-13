@@ -1,5 +1,13 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import {
+  copyProjectionCollection,
+  deferredCollection,
+  transferableProjection,
+  initialProjection,
+} from '@saturn-universe/projections';
+import { applyCheckpointDelta, checkpointDelta } from './checkpoint-frames.js';
 import { ArchiveReader, ArchiveWriter } from './archive-values.js';
+import { validateCheckpoint } from './projection-checkpoint.js';
 import { stateDigest } from './state-digest.js';
 import { canonicalDigest } from './integrity.js';
 
@@ -16,7 +24,64 @@ it('round trips identical subtrees, typed identifiers, arbitrary keys and UTF-16
   const reader = new ArchiveReader(encoded);
   expect(reader.roots[0]).toBe(reader.roots[1]);
   expect(JSON.stringify(reader.get(reader.roots[0]!))).toBe(JSON.stringify(input));
+  const decoded = reader.get(reader.roots[0]!) as Record<string, unknown>;
+  expect(Object.hasOwn(decoded, '__proto__')).toBe(true);
+  expect(decoded.__proto__).toBe('data');
   expect(stateDigest(input)).toBe(canonicalDigest(input));
   encoded[32] = encoded[32]! ^ 1;
   expect(() => new ArchiveReader(encoded)).toThrow('digest');
+});
+
+it('keeps historical records cold when copying, checkpointing and replaying one changed key', () => {
+  const decode = vi.fn((token: number) => ({ token }));
+  const base = initialProjection();
+  base.terminal = deferredCollection(
+    [
+      ['old', 1],
+      ['edited', 2],
+      ['removed', 3],
+      ['__proto__', 4],
+    ],
+    decode,
+  );
+  const terminal = copyProjectionCollection(base.terminal);
+  terminal.edited = { token: 5 };
+  delete terminal.removed;
+  terminal.added = { token: 6 };
+  const hash = 'a'.repeat(64);
+  const delta = checkpointDelta({ ...base, terminal }, base, hash);
+  const restored = validateCheckpoint(applyCheckpointDelta(delta.compressed, base, hash).state);
+  expect(decode).not.toHaveBeenCalledWith(1);
+  expect(restored.terminal.edited).toEqual({ token: 5 });
+  expect(restored.terminal.added).toEqual({ token: 6 });
+  expect(Object.hasOwn(restored.terminal, 'removed')).toBe(false);
+  expect(restored.terminal.old).toBe(base.terminal.old);
+  expect(restored.terminal.__proto__).toEqual({ token: 4 });
+  expect(base.terminal.edited).toEqual({ token: 2 });
+  expect(base.terminal.removed).toEqual({ token: 3 });
+
+  const next = copyProjectionCollection(restored.terminal);
+  next.__proto__ = { token: 7 };
+  delete next.added;
+  next.removed = { token: 8 };
+  const delta2 = checkpointDelta({ ...restored, terminal: next }, restored, hash);
+  const rebuilt = validateCheckpoint(applyCheckpointDelta(delta2.compressed, restored, hash).state);
+  expect(Object.keys(rebuilt.terminal).sort()).toEqual(['__proto__', 'edited', 'old', 'removed']);
+  expect(rebuilt.terminal.__proto__).toEqual({ token: 7 });
+  expect(rebuilt.terminal.removed).toEqual({ token: 8 });
+  expect(restored.terminal.added).toEqual({ token: 6 });
+  const transferred = structuredClone(transferableProjection(rebuilt));
+  expect(transferred.terminal.__proto__).toEqual({ token: 7 });
+  expect(stateDigest(transferred)).toBe(stateDigest(rebuilt));
+});
+
+it('reads directory tokens from both small and wide records without expanding child objects', () => {
+  for (const count of [2, 70]) {
+    const record = Object.fromEntries(Array.from({ length: count }, (_, i) => [String(i), { i }]));
+    const writer = new ArchiveWriter();
+    writer.roots.push(writer.add(record));
+    const reader = new ArchiveReader(writer.finish());
+    const entries = reader.entries(reader.roots[0]!);
+    expect(Object.fromEntries(entries.map(([key, token]) => [key, reader.get(token)]))).toEqual(record);
+  }
 });

@@ -1327,7 +1327,12 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     tui.renderNow();
     runObserver.detach();
   });
+  let withdrawStartupDraft: (() => void) | undefined;
   tui.onInterrupt?.(() => {
+    if (withdrawStartupDraft) {
+      withdrawStartupDraft();
+      return;
+    }
     const runId = followingRun;
     if (!runId || interruptingRun === runId) return;
     interruptingRun = runId;
@@ -1355,15 +1360,53 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     return showConnectedHost(host);
   }
 
+  let previewTarget = state.member ? undefined : state.sessionId;
+  let excerpts: import('@saturn-universe/storage').StartupPreview[] = [];
+  let previewVisible = false;
+  let pendingSelection: string | undefined;
+  function previewSession(id: string) {
+    if (exiting || state.host || state.member) return;
+    if (id !== state.sessionId && !pendingSelection && hostBootPromise) {
+      pendingSelection = id;
+      tui.updateTelemetry({ startupSelection: id });
+    }
+    previewTarget = id;
+    const page = excerpts.find((s) => s.sessionId === id);
+    if (!page) {
+      if (previewVisible) tui.showHistoryPreview([]);
+      previewVisible = false;
+      return;
+    }
+    const entries: OrbitalEntry[] = page.messages.map((m) =>
+      m.role === 'user'
+        ? { kind: 'user', text: renderUserText(m.text, m.steering) }
+        : { kind: 'assistant', text: renderAssistantText(m.text) },
+    );
+    tui.showHistoryPreview([{ kind: 'system', text: '归档对话节选 · 正在后台恢复完整历史' }, ...entries]);
+    previewVisible = true;
+  }
+  function finishPreview() {
+    if (!exiting && previewVisible) tui.showHistoryPreview([]);
+    if (!exiting && excerpts.length) tui.updateTelemetry({ archivePreviewReady: false });
+    excerpts = [];
+    previewVisible = false;
+  }
   let hostBootPromise: Promise<ManagedHost | undefined> | undefined = connection
-    .launch(exitController.signal)
+    .launch(exitController.signal, (pages) => {
+      if (exiting || state.host) return;
+      excerpts = pages;
+      tui.updateTelemetry({ archivePreviewReady: true });
+      if (previewTarget) previewSession(previewTarget);
+    })
     .then(
       (host) => {
         hostBootPromise = undefined;
+        finishPreview();
         return exiting ? host : adoptLaunchedHost(host);
       },
       (error) => {
         hostBootPromise = undefined;
+        finishPreview();
         if (exiting) return undefined;
         const message = formatCliError(error);
         tui.updateTelemetry({ hostPhase: 'error', hostError: message, warning: message });
@@ -2293,6 +2336,39 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         throw new Error(`模型配置未能切换，任务未提交。${restored ? '输入已放回输入框。' : ''}`);
       }
     }
+    if (draft !== undefined && hostBootPromise) {
+      // Only race the startup gate, never an in-flight command. Withdrawing a
+      // draft cannot cancel the shared Host launch or submit a second copy.
+      const pending = hostBootPromise;
+      const withdrawn = new Promise<false>((resolve) => {
+        withdrawStartupDraft = () => resolve(false);
+      });
+      tui.updateTelemetry({ startupDraft: draft });
+      let result: ManagedHost | false | undefined;
+      try {
+        result = await Promise.race([pending, withdrawn]);
+        // Keep the existing single reconnect attempt when the first launch fails.
+        if (result === undefined && !exiting) {
+          result = await Promise.race([ensureConnected(), withdrawn]);
+        }
+      } catch (error) {
+        if (!exiting) tui.restoreInput(draft);
+        throw error;
+      } finally {
+        withdrawStartupDraft = undefined;
+        if (!exiting) tui.updateTelemetry({ startupDraft: undefined });
+      }
+      if (exiting) return;
+      if (!result) {
+        const restored = tui.restoreInput(draft);
+        tui.appendEntry(
+          'system',
+          (result === false ? '已撤回，任务未提交。' : '启动失败，任务未提交。') +
+            (restored ? '输入已放回输入框。' : '可从输入历史找回。'),
+        );
+        return;
+      }
+    }
     await ensureConnected();
     const signal = exitController.signal;
     signal.throwIfAborted();
@@ -2469,7 +2545,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       await submitAndFollow({ text: attempt.text }, undefined, true);
       return true;
     },
-    async prepareResume(previewList, signal) {
+    previewSession,
+    async prepareResume(previewList, signal, offset = 0) {
       const pending = hostBootPromise;
       if (!pending) {
         if (state.sessionId && !sessionSummary) await restoringSummary;
@@ -2479,9 +2556,9 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       if (!signal) tui.updateTelemetry({ statusHint: '正在启动 Saturn，随后恢复会话' });
       try {
         if (previewList) {
-          const snapshot = readWorkspaceSessionPreview(state.workdir);
+          const snapshot = readWorkspaceSessionPreview(state.workdir, offset);
           const preview = snapshot && parseSessionListResult(snapshot, undefined, DEFAULT_SESSION_LIST_LIMIT);
-          if (preview?.length) return preview;
+          if (preview && (preview.length || offset)) return preview;
         }
         if (!(await pending)) return 'startup-failed';
         signal?.throwIfAborted();
@@ -2710,6 +2787,10 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         if (exiting) break;
         if (!command) tui.appendEntry('user', rawLine);
         tui.appendEntry('error', formatCliError(error));
+      }
+      if (pendingSelection) {
+        tui.updateTelemetry({ startupSelection: undefined, sessionId: state.sessionId });
+        pendingSelection = undefined;
       }
       if (scheduledUpdate && !unfinishedRun) readyUpdate = scheduledUpdate;
     }

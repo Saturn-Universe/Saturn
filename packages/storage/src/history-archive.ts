@@ -1,6 +1,7 @@
+import { sameWorkspaceRootUri } from '@saturn-universe/core';
 import type { ProjectionState } from '@saturn-universe/projections';
-import { coreProjectionName, coreProjectionVersion } from '@saturn-universe/projections';
-import { ArchiveReader, ArchiveWriter } from './archive-values.js';
+import { coreProjectionName, coreProjectionVersion, deferredCollection } from '@saturn-universe/projections';
+import { ArchiveReader, ArchiveWriter, verifyArchive } from './archive-values.js';
 import { archiveContexts, archivedCheckpoint } from './archive-context.js';
 import { databaseHead, replayTail } from './event-log.js';
 import { initializeDatabaseSchema, supportsSessionPreview } from './database-schema.js';
@@ -124,16 +125,231 @@ export interface OverlayRow {
 export type ChangesByTable = Map<string, Map<string | bigint, OverlayRow>>;
 const packedPayloadPrefix = '"saturn-packed:';
 
-export function restoreHistory(db: Database, bytes: Buffer, changes: ChangesByTable) {
+// Retain only the directories of expensive per-run records. Historical values
+// are immutable and are decoded once, on the first read of that specific key.
+const deferred = new Set([
+  'memberships',
+  'surfaces',
+  'models',
+  'calls',
+  'attempts',
+  'steps',
+  'terminal',
+  'teams',
+]);
+export interface StartupState {
+  verified?: string;
+  stateHash: string;
+  hot: Record<string, unknown>;
+  records: Record<string, [string, number][]>;
+}
+
+function planStartup(reader: ArchiveReader, directory: ArchiveDirectory): StartupState {
+  const hot: StartupState['hot'] = Object.create(null);
+  const records: StartupState['records'] = Object.create(null);
+  for (const [key, token] of reader.entries(reader.roots[directory.stateRoot]!)) {
+    if (deferred.has(key)) records[key] = reader.entries(token);
+    else hot[key] = reader.get(token);
+  }
+  return { stateHash: directory.stateHash, hot, records };
+}
+
+function startupProjection(plan: StartupState, decode: (token: number) => unknown) {
+  const state = { ...plan.hot };
+  for (const [name, entries] of Object.entries(plan.records)) {
+    state[name] = deferredCollection(entries, decode);
+  }
+  return state as unknown as ProjectionState;
+}
+
+export interface StartupPreview {
+  sessionId: string;
+  messages: { role: 'user' | 'assistant'; text: string; steering?: true }[];
+}
+
+export interface PreviewSink {
+  rootUri: string;
+  send: (preview: StartupPreview[]) => void;
+}
+
+// A read-only excerpt of the last compacted snapshot, never a replay cursor.
+// Reuse the worker's verified archive reader before building any SQL indexes.
+// Do not emit tool results, reasoning, worker messages or internal user prompts.
+function previewArchive(
+  reader: ArchiveReader,
+  directory: ArchiveDirectory,
+  state: ProjectionState,
+  sink: PreviewSink,
+) {
+  try {
+    const roots = Object.values(state.workspaces);
+    if (roots.length !== 1 || !sameWorkspaceRootUri(roots[0]!.rootUri, sink.rootUri)) return;
+    const range = directory.tables.events!;
+    const [type, session, agent, run, payload] = [
+      'event_type',
+      'session_id',
+      'agent_session_id',
+      'run_id',
+      'payload_json',
+    ].map((name) => range.columns.indexOf(name));
+    const pages = new Map<string, StartupPreview>();
+    let remaining = 65536;
+    const end = range.start + range.count;
+    for (let i = end - 1; i >= Math.max(range.start, end - 262144) && remaining > 0; i--) {
+      const token = reader.roots[i]!;
+      const column = (index: number) => reader.get(reader.column(token, index));
+      const event = column(type!);
+      if (event !== 'message.user.added' && event !== 'message.assistant.added') continue;
+      const sessionId = column(session!);
+      if (
+        typeof sessionId !== 'string' ||
+        sessionId.length > 256 ||
+        !Object.hasOwn(state.sessions, sessionId)
+      )
+        continue;
+      const page = pages.get(sessionId);
+      if (
+        page
+          ? page.messages.length >= 6 &&
+            (event !== 'message.user.added' || page.messages.some((m) => m.role === 'user'))
+          : pages.size >= 24
+      )
+        continue;
+      const main = state.indexes.mainBindingBySession[sessionId];
+      if (!main || column(agent!) !== main) continue;
+      const current = state.runs[String(column(run!))];
+      if (current?.sessionId !== sessionId) continue;
+      const { message, steering } = column(payload!) as {
+        message: { id: string; content?: { type: string; text?: string }[] };
+        steering?: boolean;
+      };
+      const user = event === 'message.user.added';
+      if (user && steering !== true && message.id !== current.inputMessageId) continue;
+      const text = message.content
+        ?.filter((p) => p.type === 'text' && typeof p.text === 'string')
+        .map((p) => p.text)
+        .join('\n')
+        .trim();
+      if (!text) continue;
+      const size = Math.min(remaining, 2048);
+      const entry = page ?? { sessionId, messages: [] };
+      if (entry.messages.length === 6) entry.messages.shift();
+      entry.messages.unshift({
+        role: user ? 'user' : 'assistant',
+        text: text.length > size ? text.slice(0, size) + '…' : text,
+        ...(user && steering === true ? { steering: true as const } : {}),
+      });
+      pages.set(sessionId, entry);
+      remaining -= Math.min(text.length, size);
+    }
+    if (pages.size) sink.send([...pages.values()]);
+  } catch {
+    // An unavailable excerpt must never prevent the normal restore.
+  }
+}
+
+export function buildQueryTables(db: Database, bytes: Buffer, preview?: PreviewSink) {
   const reader = new ArchiveReader(bytes);
   const directory = reader.get(reader.roots.at(-1)!) as ArchiveDirectory;
-  const base = reader.get(reader.roots[directory.stateRoot]!) as ProjectionState;
-  archiveContexts.set(db, { base, stateHash: directory.stateHash });
+  const plan = planStartup(reader, directory);
+  const base = startupProjection(plan, (token) => reader.get(token));
+  if (preview) previewArchive(reader, directory, base, preview);
+  restoreTables(db, reader, directory, base, new Map(), 'startup');
+  return plan;
+}
+
+// The overlay isn't stored in dependency order. In SQLite, once a child
+// references a missing parent, each parent insertion can scan unindexed
+// children to resolve deferred constraints. Install parents first, especially
+// events before receipts and causal facts. Cycles still resolve at COMMIT.
+function overlayOrder(db: Database, layout: ReturnType<typeof tableLayout>, changes: ChangesByTable) {
+  const pending = new Map(layout.filter((t) => changes.has(t.name)).map((t) => [t.name, t]));
+  const ordered: typeof layout = [];
+  function visit(name: string) {
+    const table = pending.get(name);
+    if (!table) return;
+    pending.delete(name);
+    for (const parent of db.prepare('PRAGMA foreign_key_list(' + quoteIdentifier(name) + ')').all())
+      visit(String(parent.table));
+    ordered.push(table);
+  }
+  visit('events');
+  for (const name of pending.keys()) visit(name);
+  return ordered;
+}
+
+export function restoreHistory(
+  db: Database,
+  bytes: Buffer,
+  changes: ChangesByTable,
+  image?: StartupState | ((plan: StartupState) => void),
+  preview?: PreviewSink,
+) {
+  let reader: ArchiveReader | undefined;
+  const decode = (token: number) => (reader ??= new ArchiveReader(bytes)).get(token);
+  let directory: ArchiveDirectory | undefined;
+  let plan: StartupState | undefined;
+  if (typeof image === 'object') {
+    verifyArchive(bytes);
+    plan = image;
+  } else {
+    reader = new ArchiveReader(bytes);
+    directory = reader.get(reader.roots.at(-1)!) as ArchiveDirectory;
+    if (image) plan = planStartup(reader, directory);
+  }
+  const base = plan
+    ? startupProjection(plan, decode)
+    : (reader!.get(reader!.roots[directory!.stateRoot]!) as ProjectionState);
+  if (preview && reader && directory) previewArchive(reader, directory, base, preview);
+  archiveContexts.set(db, {
+    base,
+    stateHash: plan?.stateHash ?? directory!.stateHash,
+    indexedAfter: image ? BigInt(base.through) : undefined,
+  });
   db.function('saturn_decode_event', { deterministic: true }, (text: string, blob: Buffer | null) =>
     text.startsWith(packedPayloadPrefix)
-      ? JSON.stringify(reader.get(Number(text.slice(packedPayloadPrefix.length, -1))))
+      ? JSON.stringify(decode(Number(text.slice(packedPayloadPrefix.length, -1))))
       : decodeEventPayload(text, blob),
   );
+  if (!image) return restoreTables(db, reader!, directory!, base, changes, 'complete');
+  const layout =
+    typeof image === 'object'
+      ? tableLayout(db)
+      : restoreTables(db, reader!, directory!, base, new Map(), 'startup');
+  if (typeof image === 'function') image(plan!);
+  // Overlay values are full replacements. Remove old rows first so swaps of
+  // unique keys never collide with a base row waiting to be replaced.
+  for (const { name, columns, rowKey } of overlayOrder(db, layout, changes)) {
+    const rows = changes.get(name);
+    if (!rows?.size || name === 'schema_migrations') continue;
+    const table = quoteIdentifier(name);
+    if (name !== 'events') {
+      const drop = db.prepare('DELETE FROM ' + table + ' WHERE ' + quoteIdentifier(rowKey) + '=?');
+      for (const key of rows.keys()) drop.run(typeof key === 'string' ? Buffer.from(key, 'hex') : key);
+    }
+    const fields = rowKey === 'rowid' ? ['rowid', ...columns] : columns;
+    const insert = db.prepare(
+      'INSERT INTO ' +
+        table +
+        '(' +
+        fields.map(quoteIdentifier).join(',') +
+        ') VALUES (' +
+        fields.map(() => '?').join(',') +
+        ')',
+    );
+    for (const row of rows.values()) if (row.values) insert.run(...row.values);
+  }
+  return layout;
+}
+
+function restoreTables(
+  db: Database,
+  reader: ArchiveReader,
+  directory: ArchiveDirectory,
+  base: ProjectionState,
+  changes: ChangesByTable,
+  indexesFor: 'startup' | 'complete',
+) {
   initializeDatabaseSchema(db, () => {
     throw new Error('Expected an empty archive query database');
   });
@@ -150,35 +366,47 @@ export function restoreHistory(db: Database, bytes: Buffer, changes: ChangesByTa
     if (name === 'schema_migrations' || name === 'checkpoints') continue;
     const range = directory.tables[name];
     const sqlColumns = rowKey === 'rowid' ? ['rowid', ...columns] : columns;
-    const insert = db.prepare(
-      'INSERT INTO ' +
-        quoteIdentifier(name) +
-        '(' +
-        sqlColumns.map(quoteIdentifier).join(',') +
-        ') VALUES (' +
-        sqlColumns.map(() => '?').join(',') +
-        ')',
-    );
+    const prefix =
+      'INSERT INTO ' + quoteIdentifier(name) + '(' + sqlColumns.map(quoteIdentifier).join(',') + ') VALUES ';
+    const tuple = '(' + sqlColumns.map(() => '?').join(',') + ')';
+    const insert = db.prepare(prefix + tuple);
     const overlay = changes.get(name);
     if (range) {
       const fields = rowKey === 'rowid' ? ['archive_rowid', ...columns] : columns;
       if (JSON.stringify(range.columns) !== JSON.stringify(fields) || range.rowKey !== rowKey)
         throw new Error('Invalid archived table layout');
       const keyIndex = rowKey === 'rowid' ? 0 : fields.indexOf(rowKey);
+      const typeIndex = fields.indexOf('event_type');
+      // Amortize JS/native transitions while bounding the number of bound parameters.
+      const batchSize = Math.min(32, Math.floor(999 / fields.length));
+      const batch =
+        batchSize > 1 && range.count >= batchSize
+          ? db.prepare(prefix + Array(batchSize).fill(tuple).join(','))
+          : undefined;
+      const values: SqlValue[] = [];
       for (let i = range.start; i < range.start + range.count; i++) {
         const token = reader.roots[i]!;
         if (overlay?.size) {
           const key = unpackCell(reader.get(reader.column(token, keyIndex)));
           if (overlay.has(Buffer.isBuffer(key) ? key.toString('hex') : BigInt(String(key)))) continue;
         }
-        const values = fields.map((field, j) => {
+        const offset = values.length;
+        for (let j = 0; j < fields.length; j++) {
           const cell = reader.column(token, j);
-          return name === 'events' && field === 'payload_json'
-            ? packedPayloadPrefix + cell + '"'
-            : unpackCell(reader.get(cell));
-        });
-        insert.run(...values);
+          values[offset + j] =
+            name === 'events' && fields[j] === 'payload_json'
+              ? values[offset + typeIndex] === 'message.user.added'
+                ? JSON.stringify(reader.get(cell))
+                : packedPayloadPrefix + cell + '"'
+              : unpackCell(reader.get(cell));
+        }
+        if (!batch || values.length === batchSize * fields.length) {
+          (batch ?? insert).run(...values);
+          values.length = 0;
+        }
       }
+      for (let i = 0; i < values.length; i += fields.length)
+        insert.run(...values.slice(i, i + fields.length));
     } else if (name !== 'blobs') throw new Error('Missing archived table: ' + name);
     for (const row of overlay?.values() ?? []) if (row.values) insert.run(...row.values);
   }
@@ -208,6 +436,19 @@ export function restoreHistory(db: Database, bytes: Buffer, changes: ChangesByTa
       directory.stateHash,
       directory.generation,
     );
-  for (const index of indexes) db.exec(String(index.sql));
+  // SQLite exports copy their indexes directly from the restored schema.
+  if (indexesFor === 'complete') {
+    for (const index of indexes) db.exec(String(index.sql));
+    return layout;
+  }
+  // These are disposable query tables. Explicit causal references use the
+  // position PK, so only index the writable tail for new runs. Keep every
+  // historical row available to export, rebuild and historical lookups.
+  for (const index of indexes) {
+    if (index.name === 'events_correlation_position' || index.name === 'events_causation') continue;
+    const sql = String(index.sql);
+    db.exec(String(index.name).startsWith('causal_') ? sql + ' AND position>' + BigInt(base.through) : sql);
+  }
+  db.exec('CREATE INDEX archive_session_time ON events(session_id,occurred_at)');
   return layout;
 }

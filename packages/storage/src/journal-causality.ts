@@ -138,7 +138,10 @@ function factFromRow(row: Row | undefined): CausalFact | undefined {
 export class CausalIndex {
   private readonly recent = new Map<string, CausalFact>();
 
-  constructor(private readonly statement: (sql: string) => Statement) {}
+  constructor(
+    private readonly statement: (sql: string) => Statement,
+    private readonly archivedThrough?: () => bigint | undefined,
+  ) {}
 
   private remember(key: string, fact: CausalFact) {
     this.recent.delete(key);
@@ -176,10 +179,19 @@ export class CausalIndex {
         ? ' AND turn_id IS NOT NULL'
         : ` AND event_kind=? AND ${field === 'runId' ? runKindFilter : 'event_kind>0'}`;
     const args = [runId, ...(entity ? [id] : []), ...(type === undefined ? [] : [codeByType.get(type)!])];
+    // Compacted runs are terminal. New runs only need the tail indexes. Check
+    // presence using events_run_position so even a historical run referenced
+    // by a later command still searches its full causal history.
+    const cutoff = this.archivedThrough?.();
+    const tail =
+      cutoff !== undefined &&
+      !this.statement('SELECT 1 FROM events WHERE run_id=? AND position<=? LIMIT 1').get(runId, cutoff)
+        ? ' AND position>' + cutoff
+        : '';
     const durable = factFromRow(
       this.statement(
         `SELECT c.*,e.event_type,e.event_id,e.correlation_id FROM (
-        SELECT * FROM causal_facts WHERE run_id=?${entity}${match} ORDER BY position DESC LIMIT 1
+        SELECT * FROM causal_facts WHERE run_id=?${entity}${match}${tail} ORDER BY position DESC LIMIT 1
       ) c JOIN events e USING(position)`,
       )
         .safeIntegers()

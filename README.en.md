@@ -53,6 +53,10 @@ On first launch, follow the prompt to connect a model. Then give Saturn a task i
 
 Use `/exit` to leave the interface. By default, the workspace Host keeps running submitted tasks (`keep_alive`). Set `exit_policy = "if_idle"` under `[host]` in `config.toml` to stop the Host after the last local TUI exits and all runs finish. Selecting `"shutdown"` requests immediate shutdown and may interrupt unfinished work. When you launch `saturn` again, use `/resume` to reopen the session. See the [TUI guide](https://saturn-universe.github.io/Saturn-docs/en/guide/tui-and-workflow).
 
+While Saturn restores a large archive in the background, use `/resume` to browse sessions or start with `saturn --session <id>`. Some sessions show a short excerpt from the last compaction, which may omit newer messages. The Host loads the current history once ready. You can type a task during startup and press Esc to withdraw it while the prompt offers that option.
+
+Automatic history compaction prepares `runtime.sqlite.query-cache` for large workspaces. Opening an existing archive without a valid cache requires a rebuild. The cache contains session data and needs the same protection as the database. It uses up to about 192 MiB and can be omitted from backups. You can delete it after stopping the Host. On Linux a cache hit also uses up to about 768 MiB of temporary disk space for the expanded query tables, released when the connection closes.
+
 In the full-screen terminal, use `/theme` to switch between light and dark or `/theme list` to preview themes with the arrow keys. Press Enter to apply a theme and run `/theme --save` to keep it. To customize the colors, start with the [Harbor example](theme.example.toml) and the [theme guide](https://saturn-universe.github.io/Saturn-docs/en/guide/themes).
 
 In scripts, run a UTF-8 task file with `saturn exec --text-file task.md --permission-mode strict`. For piped or redirected input, replace `--text-file task.md` with `--stdin`. See the [CLI reference](https://saturn-universe.github.io/Saturn-docs/en/reference/cli-and-slash).
