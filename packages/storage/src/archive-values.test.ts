@@ -7,6 +7,7 @@ import {
 } from '@saturn-universe/projections';
 import { applyCheckpointDelta, checkpointDelta } from './checkpoint-frames.js';
 import { ArchiveReader, ArchiveWriter } from './archive-values.js';
+import { unpackStrings } from './archive-strings.js';
 import { validateCheckpoint } from './projection-checkpoint.js';
 import { stateDigest } from './state-digest.js';
 import { canonicalDigest } from './integrity.js';
@@ -30,6 +31,22 @@ it('round trips identical subtrees, typed identifiers, arbitrary keys and UTF-16
   expect(stateDigest(input)).toBe(canonicalDigest(input));
   encoded[32] = encoded[32]! ^ 1;
   expect(() => new ArchiveReader(encoded)).toThrow('digest');
+});
+
+it('can evict and decode colliding string and embedded UUID tokens repeatedly', () => {
+  const sizes = new Uint32Array(131072);
+  sizes[32767] = 1;
+  sizes[65535] = 2;
+  sizes[131071] = 2;
+  const lookup = unpackStrings(
+    Buffer.alloc(16),
+    new Uint32Array([16]),
+    Buffer.from([65, 255, 0, 66, 67]),
+    sizes,
+  );
+  const uuid = '00000000-0000-0000-0000-000000000000';
+  for (let i = 0; i < 3; i++)
+    expect([lookup(0), lookup(32768), lookup(65536), lookup(131072)]).toEqual([uuid, 'A', uuid, 'BC']);
 });
 
 it('keeps historical records cold when copying, checkpointing and replaying one changed key', () => {

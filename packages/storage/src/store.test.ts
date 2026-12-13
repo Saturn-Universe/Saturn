@@ -33,6 +33,7 @@ import {
 } from '../dist/index.js';
 import { writeFixtureBackupManifest } from '../test/backup-fixtures.js';
 import { Sqlite } from './driver.js';
+import { readSessionList } from './queries.js';
 import { buildQueryTables, captureHistory } from './history-archive.js';
 import {
   connectHistory,
@@ -76,6 +77,79 @@ function request(epoch: number, events: readonly EventIntent[], seq = 0): Commit
   };
 }
 
+function seedAgent(epoch: number, uri: string, agentId: AgentId): CommitRequest {
+  const createWorkspace = workspace(uri);
+  return request(epoch, [
+    createWorkspace,
+    {
+      ...createWorkspace,
+      id: randomUUID() as EventId,
+      type: 'agent.created',
+      scope: { kind: 'workspace', workspaceId },
+      payload: {
+        agent: {
+          id: agentId,
+          workspaceId,
+          role: 'main',
+          defaultScope: 'session',
+          modeRef: 'm1',
+          createdAt: time,
+        },
+      },
+    },
+  ]);
+}
+function seedSession(
+  epoch: number,
+  sessionId: SessionId,
+  agentId: AgentId,
+  agentSessionId: AgentSessionId,
+  title: string,
+): CommitRequest {
+  const event: EventIntent = {
+    id: randomUUID() as EventId,
+    type: 'session.created',
+    eventVersion: 1,
+    scope: { kind: 'session', workspaceId, sessionId },
+    occurredAt: time,
+    causationId: null,
+    payload: {
+      session: { id: sessionId, workspaceId, title, status: 'open', createdAt: time },
+    },
+  };
+  const events: EventIntent[] = [
+    event,
+    {
+      ...event,
+      id: randomUUID() as EventId,
+      type: 'agent_session.created',
+      scope: { kind: 'agent_session', workspaceId, sessionId, agentId, agentSessionId },
+      payload: {
+        agentSession: {
+          id: agentSessionId,
+          workspaceId,
+          agentId,
+          owner: { scope: 'session', sessionId },
+          status: 'open',
+          createdAt: time,
+        },
+      },
+    },
+    {
+      ...event,
+      id: randomUUID() as EventId,
+      type: 'session.agent.bound',
+      payload: { binding: { sessionId, agentId, agentSessionId, role: 'main' } },
+    },
+  ];
+  return {
+    ...request(epoch, events),
+    expected: [
+      { stream: { kind: 'session', id: sessionId }, lastSeq: 0 },
+      { stream: { kind: 'agent_session', id: agentSessionId }, lastSeq: 0 },
+    ],
+  };
+}
 describe('real worker SQLite commits', () => {
   it('defers a foreign, stale, or unsupported session index to Host recovery', async () => {
     const root = await mkdtemp(path.resolve('.tmp/session-preview-'));
@@ -128,28 +202,7 @@ describe('real worker SQLite commits', () => {
     const sessionId = 'wal-only' as SessionId;
     const seed = await openSqliteStore({ filename: source, instanceId: 'seed' });
     try {
-      const createWorkspace = workspace(pathToFileURL(root).href);
-      await seed.commit(
-        request(seed.epoch, [
-          createWorkspace,
-          {
-            ...createWorkspace,
-            id: randomUUID() as EventId,
-            type: 'agent.created',
-            scope: { kind: 'workspace', workspaceId },
-            payload: {
-              agent: {
-                id: agentId,
-                workspaceId,
-                role: 'main',
-                defaultScope: 'session',
-                modeRef: 'm1',
-                createdAt: time,
-              },
-            },
-          },
-        ]),
-      );
+      await seed.commit(seedAgent(seed.epoch, pathToFileURL(root).href, agentId));
     } finally {
       await seed.close();
     }
@@ -159,49 +212,7 @@ describe('real worker SQLite commits', () => {
 
     const writer = await openSqliteStore({ filename: source, instanceId: 'writer' });
     try {
-      const event: EventIntent = {
-        id: randomUUID() as EventId,
-        type: 'session.created',
-        eventVersion: 1,
-        scope: { kind: 'session', workspaceId, sessionId },
-        occurredAt: time,
-        causationId: null,
-        payload: {
-          session: { id: sessionId, workspaceId, title: 'From WAL', status: 'open', createdAt: time },
-        },
-      };
-      const events: EventIntent[] = [
-        event,
-        {
-          ...event,
-          id: randomUUID() as EventId,
-          type: 'agent_session.created',
-          scope: { kind: 'agent_session', workspaceId, sessionId, agentId, agentSessionId },
-          payload: {
-            agentSession: {
-              id: agentSessionId,
-              workspaceId,
-              agentId,
-              owner: { scope: 'session', sessionId },
-              status: 'open',
-              createdAt: time,
-            },
-          },
-        },
-        {
-          ...event,
-          id: randomUUID() as EventId,
-          type: 'session.agent.bound',
-          payload: { binding: { sessionId, agentId, agentSessionId, role: 'main' } },
-        },
-      ];
-      await writer.commit({
-        ...request(writer.epoch, events),
-        expected: [
-          { stream: { kind: 'session', id: sessionId }, lastSeq: 0 },
-          { stream: { kind: 'agent_session', id: agentSessionId }, lastSeq: 0 },
-        ],
-      });
+      await writer.commit(seedSession(writer.epoch, sessionId, agentId, agentSessionId, 'From WAL'));
       await copyFile(source + '-wal', filename + '-wal');
     } finally {
       await writer.close();
@@ -2251,6 +2262,70 @@ it('flushes an up-to-date checkpoint on clean close when deferred by larger chec
   }
 });
 
+it('keeps the latest session time across image reuse, replay, out-of-order appends and rollback', async () => {
+  const dir = await mkdtemp(path.resolve('.tmp/archive-clock-'));
+  const filename = path.join(dir, 'runtime.sqlite');
+  const original = await openSqliteStore({ filename, instanceId: 'clock' });
+  const sessionId = 'clock' as SessionId;
+  try {
+    const agentId = 'clock-agent' as AgentId;
+    await original.commit(seedAgent(original.epoch, 'file:///clock', agentId));
+    await original.commit(
+      seedSession(original.epoch, sessionId, agentId, 'as-clock' as AgentSessionId, 'Clock'),
+    );
+  } finally {
+    await original.close();
+  }
+  await compactSqliteHistory(filename);
+  const later = '2026-11-11T00:00:00.000Z';
+  for (const hit of [false, true]) {
+    const db = connectHistory(filename, false, 0);
+    try {
+      expect(usedQueryImage(db)).toBe(hit);
+      db.pragma('foreign_keys=OFF');
+      db.transaction(() => hydrateArchive(db)).immediate();
+      await pendingQueryImage(db);
+      const updated = () =>
+        readSessionList(db, undefined, 1, { type: 'session.list', workspaceId })[0]?.updatedAt;
+      expect(updated()).toBe(hit ? later : time);
+      expect(
+        db.prepare("SELECT name FROM sqlite_schema WHERE name='archive_session_time'").get(),
+      ).toBeUndefined();
+      const fields = db
+        .prepare('PRAGMA table_info(events)')
+        .all()
+        .map((row) => String(row.name));
+      const source = db
+        .prepare('SELECT * FROM events WHERE session_id=? ORDER BY position LIMIT 1')
+        .get(sessionId)!;
+      const insert = db.prepare('INSERT INTO events VALUES(' + fields.map(() => '?').join(',') + ')');
+      function append(seq: number, at: string) {
+        const values: typeof source = {
+          ...source,
+          position: null,
+          stream_seq: seq,
+          event_id: randomUUID(),
+          command_id: randomUUID(),
+          occurred_at: at,
+        };
+        insert.run(...fields.map((key) => values[key]!));
+      }
+      if (!hit) {
+        append(3, later);
+        append(4, time);
+        expect(updated()).toBe(later);
+        db.exec('BEGIN');
+        append(5, '2026-11-14T00:00:00.000Z');
+        expect(updated()).toBe('2026-11-14T00:00:00.000Z');
+        db.exec('ROLLBACK');
+        expect(updated()).toBe(later);
+      }
+    } finally {
+      db.close();
+    }
+  }
+});
+
 it('reuses the immutable query image, reapplies live rows and ignores damaged or stale images', async () => {
   const dir = await mkdtemp(path.resolve('.tmp/archive-image-'));
   const filename = path.join(dir, 'runtime.sqlite');
@@ -2266,6 +2341,21 @@ it('reuses the immutable query image, reapplies live rows and ignores damaged or
       db.pragma('foreign_keys=OFF');
       db.transaction(() => hydrateArchive(db)).immediate();
       expect(verifiedQueryImage(db)).toBe(verified);
+      const uniqueKeys = db
+        .prepare("SELECT name FROM pragma_index_list('events') WHERE [unique]=1")
+        .all()
+        .map(({ name }) =>
+          db
+            .prepare('SELECT name FROM pragma_index_info(?) ORDER BY seqno')
+            .all(name!)
+            .map((c) => c.name)
+            .join(','),
+        );
+      expect(uniqueKeys.sort()).toEqual([
+        'command_id,command_event_index',
+        'event_id',
+        'scope_kind,stream_id,stream_seq',
+      ]);
       expect(db.pragma('quick_check')).toEqual([{ quick_check: 'ok' }]);
       expect(db.pragma('foreign_key_check')).toEqual([]);
       markQueryImageVerified(db);

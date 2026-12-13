@@ -153,7 +153,8 @@ export class ArchiveReader {
   private readonly primitives: Primitive[];
   private readonly shapes: Uint32Array;
   private readonly rows: Uint32Array;
-  private readonly groups: DecodedGroup[];
+  private readonly groups: (DecodedGroup | undefined)[];
+  private readonly decodeGroup: (shape: number) => DecodedGroup;
   readonly roots: Uint32Array;
 
   constructor(data: Buffer) {
@@ -181,7 +182,11 @@ export class ArchiveReader {
     this.primitives = JSON.parse(parts[directory.primitives]!.toString());
     this.shapes = vector(directory.shapes);
     this.roots = vector(directory.roots, true);
-    this.groups = directory.groups.map((group) => {
+    // Most nested event and projection shapes are never read during startup.
+    // Keep their original vectors packed until a query needs that shape.
+    this.groups = new Array(directory.groups.length);
+    this.decodeGroup = (shape) => {
+      const group = directory.groups[shape]!;
       if ('keys' in group) {
         const keys = group.keys.map((key) => this.strings(key / 3));
         return {
@@ -195,8 +200,8 @@ export class ArchiveReader {
       const offsets = new Uint32Array(lengths.length + 1);
       for (let i = 0; i < lengths.length; i++) offsets[i + 1] = offsets[i]! + lengths[i]!;
       return { offsets, children: vector(group.data, true) };
-    });
-    const counts = this.groups.map(() => 0);
+    };
+    const counts = new Uint32Array(directory.groups.length);
     this.rows = this.shapes.map((id) => {
       const next = counts[id]!;
       counts[id] = next + 1;
@@ -204,12 +209,16 @@ export class ArchiveReader {
     });
   }
 
+  private group(shape: number) {
+    return (this.groups[shape] ??= this.decodeGroup(shape));
+  }
+
   // Inspect dictionary keys without expanding the referenced subtrees.
   entries(token: number): [string, number][] {
     const node = Math.floor(token / 3);
     const shape = this.shapes[node]!;
     if (token % 3 !== 2 || !shape) throw new Error('Expected archive dictionary');
-    const group = this.groups[shape]!;
+    const group = this.group(shape);
     const row = this.rows[node]!;
     if ('columns' in group) return group.keys.map((key, i) => [key, group.columns[i]![row]!]);
     const result: [string, number][] = [];
@@ -221,7 +230,7 @@ export class ArchiveReader {
   // Row columns can be indexed without decoding an event body.
   column(token: number, index: number): number {
     const node = Math.floor(token / 3);
-    const group = this.groups[this.shapes[node]!]!;
+    const group = this.group(this.shapes[node]!);
     if (!('columns' in group)) throw new Error('Expected an archive row');
     return group.columns[index]![this.rows[node]!]!;
   }
@@ -231,7 +240,7 @@ export class ArchiveReader {
     if (token % 3 === 0) return this.strings(index);
     if (token % 3 === 1) return this.primitives[index];
     const shape = this.shapes[index]!;
-    const group = this.groups[shape]!;
+    const group = this.group(shape);
     const row = this.rows[index]!;
     if ('columns' in group) {
       const result: Record<string, unknown> = group.nullPrototype ? Object.create(null) : {};

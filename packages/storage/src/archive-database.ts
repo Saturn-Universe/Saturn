@@ -1,6 +1,7 @@
 import { buildQueryImage, readQueryImage, writeQueryImage } from './archive-image-cache.js';
 import { createHash } from 'node:crypto';
 import { previewSchema } from './archive-preview.js';
+import { sessionClocks } from './archive-context.js';
 import { existsSync } from 'node:fs';
 import { deserialize, serialize } from 'node:v8';
 import { Sqlite, type Database, type SqlValue } from './driver.js';
@@ -263,7 +264,8 @@ export function hydrateArchive(db: Database, source = db): void {
 }
 
 function trackArchiveWrites(db: Database, layout: ReturnType<typeof restoreHistory>) {
-  db.exec('CREATE INDEX IF NOT EXISTS archive_session_time ON events(session_id,occurred_at)');
+  if (!sessionClocks.has(db))
+    db.exec('CREATE INDEX IF NOT EXISTS archive_session_time ON events(session_id,occurred_at)');
   db.function(
     'saturn_encode_row',
     { deterministic: true, varargs: true, safeIntegers: true },

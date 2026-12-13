@@ -16,7 +16,16 @@ const imageHash = (key: Buffer) => createHash('sha256').update(format).update(ke
 
 const blockSize = 8 * 1024 * 1024;
 const maxPlan = 48 * 1024 * 1024;
-const options = { params: { [constants.ZSTD_c_compressionLevel]: 1 }, chunkSize: 1024 * 1024 };
+// Match repeated SQLite page prefixes across an entire block. The frame
+// stays compatible with existing readers and the same decompression limit.
+const options = {
+  params: {
+    [constants.ZSTD_c_compressionLevel]: 1,
+    [constants.ZSTD_c_windowLog]: 23,
+    [constants.ZSTD_c_hashLog]: 19,
+  },
+  chunkSize: 1024 * 1024,
+};
 
 function block(data: Buffer) {
   const header = Buffer.alloc(4);
@@ -119,10 +128,10 @@ export function buildQueryImage(filename: string, restore: (db: Database) => Sta
   try {
     db = new Sqlite(scratch, { fileMustExist: true });
 
-    db.pragma('page_size=4096');
+    db.pragma('page_size=8192');
     db.pragma('auto_vacuum=INCREMENTAL');
     db.pragma('foreign_keys=OFF');
-    db.pragma('main.cache_size=-32768');
+    db.pragma('main.cache_size=-16384');
     db.pragma('main.journal_mode=MEMORY');
     // Give SQLite a valid header before unlinking. An empty file can cause
     // SQLite to reopen the pathname to inspect its filesystem on first write.

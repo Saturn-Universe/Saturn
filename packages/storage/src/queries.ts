@@ -57,6 +57,7 @@ import type {
 } from '@saturn-universe/core';
 import type { ProjectionState } from '@saturn-universe/projections';
 import type { Database, ReadDatabase, Row } from './driver.js';
+import { sessionClocks } from './archive-context.js';
 
 export function readRecoverableRuns(db: Database, generation: number): readonly RunId[] {
   const statuses = terminalRunStatuses.map(() => '?').join(', ');
@@ -1158,10 +1159,13 @@ export function readSessionList(
     limit,
     command.offset ?? 0,
   ];
+  const updated = sessionClocks.has(db)
+    ? 'SELECT occurred_at FROM temp.archive_session_clock WHERE session_id=s.session_id'
+    : 'SELECT MAX(e.occurred_at) FROM events e WHERE e.session_id = s.session_id';
   const sessionRows = db
     .prepare(
       `SELECT s.session_id, s.workspace_id, s.title, s.status, s.created_at,
-         COALESCE((SELECT MAX(e.occurred_at) FROM events e WHERE e.session_id = s.session_id), s.created_at) AS updated_at
+         COALESCE((${updated}), s.created_at) AS updated_at
        FROM sessions s
        WHERE s.generation = ?${workspaceFilter}${sessionFilter}
        ORDER BY updated_at DESC, s.rowid DESC

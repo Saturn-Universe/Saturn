@@ -115,7 +115,11 @@ export function supportsSessionPreview(database: ReadDatabase): boolean {
 }
 
 // The caller holds a write transaction through schema initialization and lease acquisition.
-export function initializeDatabaseSchema(database: Database, populateCausalIndex: () => void) {
+export function initializeDatabaseSchema(
+  database: Database,
+  populateCausalIndex: () => void,
+  scratchMigration?: (sql: string) => string,
+) {
   let appliedCount = 0;
   const initialized = Boolean(
     database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_migrations'").get(),
@@ -131,7 +135,7 @@ export function initializeDatabaseSchema(database: Database, populateCausalIndex
 
   const pending = schemaLedger.slice(appliedCount);
   for (const { version, sql } of pending) {
-    database.exec(sql);
+    database.exec(!initialized && version === 1 && scratchMigration ? scratchMigration(sql) : sql);
     if (version === 4) migrateEventPayloads(database);
     if (version === 5) migrateProjectionPayloads(database);
     if (version === 7 && initialized) populateCausalIndex();
