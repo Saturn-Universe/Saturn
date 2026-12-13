@@ -488,11 +488,15 @@ export async function createSessionModeRuntime({
     pluginGenerations: () => mounts.get(defaultRef)?.runtime.pluginGenerations() ?? [],
     drainPlugins: () =>
       serialize(async () => (await serializeMount(() => open(defaultRef))).runtime.drainPlugins()),
-    prepareIdleShutdown: () =>
+    prepareIdleShutdown: (stillIdle?: () => boolean) =>
       serialize(() =>
         serializeMount(async () => {
           const runtimes = [...mounts.values()].map(({ runtime }) => runtime);
-          if (runtimes.some(({ hasActiveWork }) => hasActiveWork))
+          // Automatic exit must also leave paused runs and pending approvals available.
+          if (
+            runtimes.some(({ hasActiveWork }) => hasActiveWork) ||
+            (stillIdle && ((await store.recoverableRuns()).length > 0 || !stillIdle()))
+          )
             throw new RuntimeError('HOST_ACTIVE_RUNS', 'The Host still has active Runs');
           closing = true;
           for (const runtime of runtimes) runtime.stopAdmission();

@@ -51,7 +51,7 @@ saturn
 
 > 看看这个项目怎么启动，给第一次接手它的同事写一段本地运行说明。
 
-想暂时关闭界面，可输入 `/exit`。已经提交的任务会由工作区 Host 继续执行。再次运行 `saturn` 后，用 `/resume` 打开原来的会话。详见 [TUI 使用指南](https://saturn-universe.github.io/Saturn-docs/guide/tui-and-workflow)。
+想暂时关闭界面，可输入 `/exit`。默认情况下，工作区 Host 会继续执行已提交的任务。若希望最后一个本地 TUI 退出后在任务结束时自动关停 Host，可在 `config.toml` 的 `[host]` 下设置 `exit_policy = "if_idle"`。`"keep_alive"` 为默认值，`"shutdown"` 会请求立即关停，可能中断未完成的任务。再次运行 `saturn` 后，用 `/resume` 打开原来的会话。详见 [TUI 使用指南](https://saturn-universe.github.io/Saturn-docs/guide/tui-and-workflow)。
 
 在全屏终端中输入 `/theme` 切换明暗，或用 `/theme list` 和方向键预览主题。按 Enter 应用，输入 `/theme --save` 保存偏好。想自己配色，可以从 [Harbor 示例](theme.example.toml) 和 [自定义主题指南](https://saturn-universe.github.io/Saturn-docs/guide/themes) 开始。
 

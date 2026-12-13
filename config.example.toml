@@ -7,6 +7,11 @@ default_profile = "example/example-model"
 workspace_tools = true
 # check_updates = true             # Set to false to disable quiet startup update checks
 
+# [host]
+# exit_policy = "keep_alive"       # Default. The local Host survives TUI exit.
+# "if_idle" waits for all runs to finish after the last local TUI exits.
+# "shutdown" stops the Host even with unfinished work and may interrupt tasks.
+
 [run_defaults]
 mode_ref = "default@1"             # Built-in default or an installed Mode ref
 permission_mode = "default"        # "strict" | "default" | "full"

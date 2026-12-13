@@ -160,6 +160,7 @@ const catalogSchema = z.strictObject({
   profiles: z.record(id, profile).optional(),
   providers: configurationTable(providerIdSchema, provider).optional(),
   task_profiles: z.record(id, id).optional(),
+  host: z.strictObject({ exit_policy: z.enum(['keep_alive', 'if_idle', 'shutdown']).optional() }).optional(),
   run_defaults: runDefaults.optional(),
   workspace_tools: z.boolean().optional(),
   sandbox: z.strictObject({ snapshot_exclude: sandboxSnapshotExcludeSchema.optional() }).optional(),
@@ -199,6 +200,7 @@ export interface ProviderCatalog {
   readonly providers?: Readonly<Record<string, z.output<typeof provider>>>;
   readonly taskProfiles: Readonly<Record<string, string>>;
   readonly checkUpdates?: boolean;
+  readonly exitPolicy?: 'keep_alive' | 'if_idle' | 'shutdown';
   readonly runDefaults?: z.output<typeof runDefaults>;
   readonly workspaceTools?: boolean;
   readonly sandboxSnapshotExclude?: readonly string[];
@@ -337,7 +339,8 @@ export function parseProviderCatalog(value: unknown): ProviderCatalog {
       throw invalid();
     for (const modelId of models) profiles.push(expandProfile(providerId, modelId, value));
   }
-  if (!data.providers && !data.profiles && !data.modes && !data.sandbox) throw invalid();
+  if (!data.providers && !data.profiles && !data.modes && !data.sandbox && !data.host?.exit_policy)
+    throw invalid();
   const names = new Set<string>();
   const identities = new Set<string>();
   const revisions = new Map<string, string>();
@@ -369,6 +372,7 @@ export function parseProviderCatalog(value: unknown): ProviderCatalog {
     ...(data.providers ? { providers: data.providers } : {}),
     taskProfiles: data.task_profiles ?? {},
     ...(data.check_updates === undefined ? {} : { checkUpdates: data.check_updates }),
+    ...(data.host?.exit_policy ? { exitPolicy: data.host.exit_policy } : {}),
     ...(data.run_defaults ? { runDefaults: data.run_defaults } : {}),
     ...(data.workspace_tools === undefined ? {} : { workspaceTools: data.workspace_tools }),
     ...(data.sandbox?.snapshot_exclude === undefined
@@ -520,6 +524,7 @@ export function formatProviderCatalog(catalog: ProviderCatalog): string {
     ...(!catalog.providers || Object.keys(profiles).length ? { profiles } : {}),
     task_profiles: catalog.taskProfiles,
     ...(catalog.checkUpdates === undefined ? {} : { check_updates: catalog.checkUpdates }),
+    ...(catalog.exitPolicy ? { host: { exit_policy: catalog.exitPolicy } } : {}),
     ...(catalog.runDefaults ? { run_defaults: catalog.runDefaults } : {}),
     ...(catalog.workspaceTools === undefined ? {} : { workspace_tools: catalog.workspaceTools }),
     ...(catalog.sandboxSnapshotExclude === undefined

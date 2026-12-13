@@ -1513,6 +1513,9 @@ async function assembleRuntime(
       return {
         ...saturnModel.statusSummary(),
         configSource,
+        ...(catalog?.exitPolicy && catalog.exitPolicy !== 'keep_alive'
+          ? { exitPolicy: catalog.exitPolicy }
+          : {}),
         plugins: lifecycle.status(),
         workspaceTools: toolLayers.workspaceTools,
         ...(saturnSandbox ? { sandbox: saturnSandbox.status() } : {}),

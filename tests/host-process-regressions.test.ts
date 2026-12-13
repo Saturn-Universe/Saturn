@@ -17,7 +17,7 @@ import { config } from './fixtures/event-fixtures.js';
 import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
 import { openSqliteStore } from '@saturn-universe/storage';
 import { resolveHostEndpoint, workspaceConfigPath } from '@saturn-universe/protocol';
-import { request } from '../apps/cli/dist/client.js';
+import { request, terminalLease } from '../apps/cli/dist/client.js';
 import type { CliOutput } from '../apps/cli/src/results.js';
 import { parseProviderCatalog, formatProviderCatalog } from '../apps/runtime-host/src/provider-catalog.js';
 
@@ -264,6 +264,32 @@ describe('Host restart and recovery', () => {
       },
     };
   }
+
+  it('keeps a shared Host until the last local terminal explicitly exits', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/exit-policy-'));
+    const configPath = path.join(root, 'host.toml');
+    await writeFile(configPath, 'version = 1\n[host]\nexit_policy = "if_idle"\n');
+    const owner = startHost(root, configPath);
+    const first = terminalLease(root),
+      second = terminalLease(root);
+    try {
+      await owner.ready;
+      const snapshot = (await ipc(root, { type: 'host.status' })).result;
+      expect(snapshot.exitPolicy).toBe('if_idle');
+      const status = snapshot as unknown as import('@saturn-universe/protocol').HostStatusSnapshot;
+      await first.attach(status);
+      await second.attach(status);
+      first.close(true);
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      expect((await ipc(root, { type: 'host.status' })).result.epoch).toBe(status.epoch);
+      second.close(true);
+      expect(await owner.exited).toBe(0);
+    } finally {
+      first.close(false);
+      second.close(false);
+      if (owner.child.exitCode === null) owner.child.kill();
+    }
+  }, 20000);
 
   it('executes final model output in the built Host and exposes run/surface/context queries', async () => {
     const f = await harness();

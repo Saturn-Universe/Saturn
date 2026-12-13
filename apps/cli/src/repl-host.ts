@@ -29,13 +29,18 @@ export function applyReplSessionMode(state: ReplHostState, modeRef: string | und
   else applyReplMode(state, status?.activeMode);
 }
 
-export function createReplHostConnection(state: ReplHostState, initialOptions: HostLaunchOptions) {
+export function createReplHostConnection(
+  state: ReplHostState,
+  initialOptions: HostLaunchOptions,
+  onConnected?: (status: HostStatusSnapshot) => void,
+) {
   let launchOptions = { ...initialOptions };
   let latestStatusRequest = 0;
   let recovering: { signal: AbortSignal; host: Promise<ManagedHost> } | undefined;
 
   function accept(host: ManagedHost): ManagedHost {
     state.host = host;
+    onConnected?.(host.status);
     applyReplSessionMode(state, state.sessionModeRef);
     return host;
   }

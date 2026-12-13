@@ -365,7 +365,7 @@ const commandSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('team.inbox'), runId: brandedId<'run'>(), memberId: id.optional() }),
   z.strictObject({ type: z.literal('surface.query'), agentSessionId: brandedId<'agent-session'>() }),
   z.strictObject({ type: z.literal('context.query'), runId: brandedId<'run'>() }),
-  z.strictObject({ type: z.literal('host.status') }),
+  z.strictObject({ type: z.literal('host.status'), tui: z.enum(['open', 'exit']).optional() }),
   z.strictObject({
     type: z.literal('host.shutdown'),
     expectedEpoch: z.number().int().positive().optional(),
@@ -575,6 +575,8 @@ export function hasApprovalIdentity(command: HostProtocolRequest['command']) {
 export function decodeGatewayCommand(text: string): HostProtocolRequest {
   const request = parseCommand(text, true);
   const type = request.command.type;
+  if (request.command.type === 'host.status' && request.command.tui)
+    throw new RuntimeError('REMOTE_FORBIDDEN', 'TUI lifecycle is local only');
   if (type === 'host.status' || type === 'workspace.query') return request;
   if (!request.actor) throw new RuntimeError('GATEWAY_IDENTITY_REQUIRED', 'Missing authenticated member');
   if (gatewayReads.has(type)) return request;

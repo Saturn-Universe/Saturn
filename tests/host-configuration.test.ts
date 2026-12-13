@@ -509,3 +509,12 @@ it.each([
     await store.close();
   }
 });
+
+it.each(['keep_alive', 'if_idle', 'shutdown'] as const)(
+  'round-trips the %s host exit policy',
+  (exitPolicy) => {
+    const parsed = parseProviderCatalog({ version: 1, host: { exit_policy: exitPolicy } });
+    expect(parsed.exitPolicy).toBe(exitPolicy);
+    expect(parseProviderToml(formatProviderCatalog(parsed)).exitPolicy).toBe(exitPolicy);
+  },
+);

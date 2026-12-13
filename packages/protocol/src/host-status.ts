@@ -46,6 +46,7 @@ export interface HostStatusFields extends HostModelDisplay {
   readonly epoch: number;
   readonly cursor: string;
   readonly configSource?: string;
+  readonly exitPolicy?: 'if_idle' | 'shutdown';
   readonly launch?: {
     readonly configPathKey?: string;
     readonly allowUnsafeSandboxFallback: boolean;
@@ -92,6 +93,7 @@ const hostStatus = z.object({
   epoch: z.number().int().positive(),
   cursor: z.custom<string>(isEventPosition),
   configSource: z.string().optional(),
+  exitPolicy: z.enum(['if_idle', 'shutdown']).optional(),
   launch: z
     .object({
       configPathKey: z

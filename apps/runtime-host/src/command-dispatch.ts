@@ -50,7 +50,7 @@ export function createCommandDispatch({
   execute(request: HostProtocolRequest, signal?: AbortSignal): Promise<JsonValue>;
   epoch: number;
   status(): HostStatusSnapshot;
-  prepareIdleShutdown(): Promise<void>;
+  prepareIdleShutdown(stillIdle?: () => boolean): Promise<void>;
   shutdown(): void;
 }) {
   const queues = {
@@ -61,6 +61,50 @@ export function createCommandDispatch({
   } satisfies Record<Lane, CommandQueue>;
   const stop = new AbortController();
   let shutdownScheduled = false;
+  const terminals = new Set<AbortSignal>();
+  let generation = 0;
+  let idleTimer: NodeJS.Timeout | undefined;
+
+  // Only an explicit exit on the registered connection can arm shutdown.
+  // Connection loss or switching Hosts just releases this terminal's lease.
+  function terminal(
+    action: 'open' | 'exit',
+    connection: AbortSignal,
+    policy: HostStatusSnapshot['exitPolicy'],
+  ) {
+    if (!policy || connection.aborted || shutdownScheduled) return;
+    if (action === 'open') {
+      if (terminals.has(connection)) return;
+      generation++;
+      clearTimeout(idleTimer);
+      terminals.add(connection);
+      connection.addEventListener('abort', () => terminals.delete(connection), { once: true });
+      return;
+    }
+    if (!terminals.delete(connection) || terminals.size) return;
+    const ticket = ++generation;
+    const eligible = () =>
+      !stop.signal.aborted && !shutdownScheduled && generation === ticket && !terminals.size;
+    function check() {
+      if (!eligible()) return;
+      void queues.mutations
+        .submit(async () => {
+          if (!eligible()) return;
+          if (policy === 'if_idle') await prepareIdleShutdown(eligible);
+          if (eligible()) scheduleShutdown();
+        })
+        .catch((error: unknown) => {
+          if (
+            eligible() &&
+            error instanceof RuntimeError &&
+            ['HOST_ACTIVE_RUNS', 'HOST_BUSY'].includes(error.code)
+          )
+            idleTimer = setTimeout(check, 1000);
+        });
+    }
+    idleTimer = setTimeout(check, 100);
+  }
+
   function scheduleShutdown() {
     if (shutdownScheduled) return;
     shutdownScheduled = true;
@@ -88,7 +132,12 @@ export function createCommandDispatch({
       }
       stop.signal.throwIfAborted();
       if (command.type === 'host.status') {
-        return { requestId, ok: true, result: status() as unknown as JsonValue };
+        const snapshot = status();
+        if (command.tui) {
+          if (shutdownScheduled) throw new RuntimeError('HOST_CLOSING', 'Host is shutting down');
+          terminal(command.tui, connection, snapshot.exitPolicy);
+        }
+        return { requestId, ok: true, result: snapshot as unknown as JsonValue };
       }
       const lane = commandLanes[command.type];
       const signal = lane === 'mutations' ? undefined : AbortSignal.any([connection, stop.signal]);
@@ -100,6 +149,7 @@ export function createCommandDispatch({
       });
     },
     async close(): Promise<void> {
+      clearTimeout(idleTimer);
       stop.abort(new RuntimeError('HOST_CLOSING', 'Host is shutting down'));
       await Promise.all(Object.values(queues).map((queue) => queue.close()));
     },

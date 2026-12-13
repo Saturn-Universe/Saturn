@@ -33,6 +33,7 @@ import {
 import { approvalCommand, retryRunSubmission, sendHostCommand } from './host-command.js';
 import { renderOperatorRequest } from './operator-command.js';
 import type { HostLaunchOptions, ManagedHost } from './host-launcher.js';
+import { terminalLease } from './client.js';
 import { applyReplSessionMode, createReplHostConnection } from './repl-host.js';
 import { formatBoardUrlForSession } from './board-url.js';
 import { createReplRunObserver } from './repl-run-observer.js';
@@ -869,8 +870,12 @@ async function runPipedRepl(options: ReplOptions, hostOptions: HostLaunchOptions
 async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions): Promise<void> {
   const state = initialReplState(options);
   const submissions = createReplSubmissions(state);
-  // A confirmed update leaves the Host running while the terminal switches to npm.
-  const connection = createReplHostConnection(state, { ...hostOptions, detach: true });
+  const lease = terminalLease(state.workdir);
+  const connection = createReplHostConnection(state, { ...hostOptions, detach: true }, (status) => {
+    void lease.attach(status).catch(() => {
+      /* A failed lease must not block the UI. */
+    });
+  });
 
   let sessionSummary: SessionSummary | undefined;
   let runningModel: ModelDisplay | undefined;
@@ -2713,6 +2718,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   try {
     await Promise.race([exitRequested, consumeSubmissions()]);
   } finally {
+    lease.close(!readyUpdate);
     exiting = true;
     exitController.abort();
     clearTimeout(operatorRefreshTimer);

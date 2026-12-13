@@ -41,6 +41,49 @@ export class LocalHostUnavailableError extends CliError {
   }
 }
 
+// Keep the terminal's lifetime separate from short-lived command sockets.
+// An exit frame can only affect the Host that owns this connection.
+export function terminalLease(root: string) {
+  let socket: ReturnType<typeof connect> | undefined;
+  let epoch: number | undefined;
+  let closed = false;
+  const frame = (tui: 'open' | 'exit') =>
+    encodeIpcFrame({
+      protocolVersion: 1,
+      requestId: randomUUID(),
+      commandId: randomUUID(),
+      command: { type: 'host.status', tui },
+    });
+  return {
+    async attach(status: import('@saturn-universe/protocol').HostStatusSnapshot) {
+      if (closed || !status.exitPolicy || (epoch === status.epoch && socket && !socket.destroyed)) return;
+      const { endpoint, privateFallback } = resolveHostEndpoint(root);
+      if (privateFallback && (await privateIpcDirectoryState(privateFallback.directory)) !== 'ready') return;
+      if (closed) return;
+      socket?.destroy();
+      epoch = status.epoch;
+      socket = connect(endpoint);
+      socket.on('error', () => {
+        /* Host restart. The next status refresh renews the lease. */
+      });
+      socket.resume();
+      socket.write(frame('open'));
+      socket.unref();
+    },
+    close(exit: boolean) {
+      closed = true;
+      if (!socket || socket.destroyed) return;
+      if (!exit) {
+        socket.destroy();
+        return;
+      }
+      socket.ref();
+      socket.setTimeout(300, () => socket?.destroy());
+      socket.end(frame('exit'));
+    },
+  };
+}
+
 export function localHostTransport(root: string, gateway = false): HostTransport {
   const { endpoint, privateFallback } = resolveHostEndpoint(root, { gateway });
   if (privateFallback) {
