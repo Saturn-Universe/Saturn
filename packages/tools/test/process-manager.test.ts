@@ -744,6 +744,44 @@ describe('durable process manager', () => {
     },
   );
 
+  it('remembers successful cleanup across restarts only for the same exited reservation', async () => {
+    const { root, directory, manager } = await fixture();
+    await mkdir(directory, { recursive: true });
+    const processId = 'a'.repeat(64);
+    const counter = path.join(root, 'count');
+    const record = {
+      version: 1,
+      processId,
+      scope,
+      status: 'exited',
+      token: 'first',
+      terminationConfirmed: false,
+      stdout: '',
+      stderr: '',
+      stdoutOffset: 0,
+      stderrOffset: 0,
+      cwd: root,
+      env: processEnvironment(),
+      stopCommand: {
+        program: process.execPath,
+        args: ['-e', `require('node:fs').appendFileSync(${JSON.stringify(counter)},'x')`],
+      },
+    };
+    const save = () => writeFile(path.join(directory, processId + '.json'), JSON.stringify(record));
+    await save();
+    await manager.stopRun(scope.runId);
+    await manager.close();
+    const next = createProcessManager({ directory });
+    expect((await next.recover())[0]?.terminationConfirmed).toBe(true);
+    await next.stopRun(scope.runId);
+    expect(await readFile(counter, 'utf8')).toBe('x');
+    record.token = 'new';
+    await save();
+    expect((await next.recover())[0]?.terminationConfirmed).toBe(false);
+    await next.close();
+    expect(await readFile(counter, 'utf8')).toBe('xx');
+  });
+
   it('executes stopCommand to terminate detached listener processes that survive wrapper exit', async () => {
     const { root, manager } = await fixture();
     const pidFile = path.join(root, 'detached-server.pid');
