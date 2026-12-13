@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { readWorkspaceSessionPreview } from '@saturn-universe/storage';
 import { createInterface } from 'node:readline/promises';
@@ -2478,6 +2479,26 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     }
   }
 
+  const keyboardSteerUndoMs = 500;
+  async function steer(content: string, withdraw?: AbortSignal) {
+    const agentSessionId = state.member?.agentSessionId;
+    const target = followingRun;
+    const starting = pendingRun;
+    // Keyboard steering has a short undo window. Capture the target before
+    // waiting so a quick session or member switch cannot redirect the message.
+    if (withdraw) await delay(keyboardSteerUndoMs, undefined, { signal: withdraw });
+    const runId = target ?? (await starting)?.runId;
+    withdraw?.throwIfAborted();
+    if (!runId || (withdraw && followingRun !== runId)) throw new Error('No active run to steer');
+    // Do not abort IPC after dispatch. Esc can only restore a rejected request.
+    await sendHostCommand(state.workdir, {
+      type: 'run.steer',
+      runId,
+      content,
+      ...(agentSessionId ? { agentSessionId } : {}),
+    });
+  }
+
   const hooks: ReplHooks = {
     promptMcpSecret: (label) => tui.promptSecret(label),
     signal: exitController.signal,
@@ -2500,17 +2521,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     ensureConnected,
     refreshHostStatus: () => connection.refreshSnapshot(exitController.signal),
     isRunActive: () => Boolean(followingRun),
-    async steer(content) {
-      const agentSessionId = state.member?.agentSessionId;
-      const runId = followingRun ?? (await pendingRun)?.runId;
-      if (!runId) throw new Error('No active run to steer');
-      await sendHostCommand(state.workdir, {
-        type: 'run.steer',
-        runId,
-        content,
-        ...(agentSessionId ? { agentSessionId } : {}),
-      });
-    },
+    steer,
     showSideQuestion: (question, ask) =>
       tui.showSideQuestion(question, async (signal) => {
         try {
@@ -2747,12 +2758,24 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       void submitted.then(() => activeOperatorResponses.delete(submitted));
     }
   });
-  tui.onSteer(async (text) => {
+  tui.onSteer(async (text, signal) => {
     try {
-      await hooks.steer!(text);
+      await steer(text, signal);
       return true;
     } catch (error) {
+      if (
+        signal.aborted &&
+        (error === signal.reason || (error instanceof Error && error.name === 'AbortError'))
+      )
+        return false;
       if (!exiting) tui.appendEntry('error', formatCliError(error));
+      if (
+        error instanceof CliError &&
+        (error.code === 'INVALID_REPLY' ||
+          error.code === 'HOST_DISCONNECTED' ||
+          error.code === 'HOST_TIMEOUT')
+      )
+        return 'unknown';
       return false;
     }
   });

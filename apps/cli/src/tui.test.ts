@@ -3146,6 +3146,7 @@ it('keeps the queued preview without advertising Enter while editing a draft', (
   const line = frame.lines[frame.cursorRow + 1]!;
   expect(line).toContain('待发  check progress');
   expect(line).not.toContain('Enter');
+  expect(line).toContain('Esc 撤回');
 });
 
 it.each([true, false])(
@@ -3186,7 +3187,7 @@ it('steers drafts with Ctrl+Enter and ignores Alt+Enter', async () => {
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
   const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model({ activeRun: true }) });
-  const steer = vi.fn(async () => true);
+  const steer = vi.fn(async (_text: string) => true);
   tui.onSteer(steer);
   const type = (value: string) => process.stdin.emit('data', value);
   try {
@@ -3197,17 +3198,22 @@ it('steers drafts with Ctrl+Enter and ignores Alt+Enter', async () => {
     type('xterm draft\x1b[27;5;');
     type('13~');
     type('third draft\x1b\r\x1b[13;3u');
-    expect(steer.mock.calls).toEqual([['kitty draft'], ['xterm draft']]);
+    expect(steer.mock.calls.map(([text]) => text)).toEqual(['kitty draft', 'xterm draft']);
     type('\x1b[13;5u');
     type('\x1b[13;5u');
-    expect(steer.mock.calls).toEqual([['kitty draft'], ['xterm draft'], ['third draft'], ['queued first']]);
+    expect(steer.mock.calls.map(([text]) => text)).toEqual([
+      'kitty draft',
+      'xterm draft',
+      'third draft',
+      'queued first',
+    ]);
     expect(await tui.waitForSubmission()).toBe('queued second');
 
     expect(tui.restoreInput('recovered draft')).toBe(true);
     expect(tui.restoreInput('would overwrite draft')).toBe(false);
     expect(steer).toHaveBeenCalledTimes(4);
     type('\x1b[13;5u');
-    expect(steer).toHaveBeenLastCalledWith('recovered draft');
+    expect(steer).toHaveBeenLastCalledWith('recovered draft', expect.any(AbortSignal));
   } finally {
     tui.leave();
     output.mockRestore();
@@ -3231,7 +3237,7 @@ it.each([true, false])('steers past deferred /effort on empty Enter (accepted %s
     process.stdin.emit('data', 'check progress\r');
     expect(screen()).toContain('待发  check progress');
     process.stdin.emit('data', '\r');
-    expect(steer).toHaveBeenCalledExactlyOnceWith('check progress');
+    expect(steer).toHaveBeenCalledExactlyOnceWith('check progress', expect.any(AbortSignal));
     expect(screen()).toContain('插队中');
     expect(screen()).not.toContain('待发');
     await vi.advanceTimersByTimeAsync(0);
@@ -3252,6 +3258,98 @@ it.each([true, false])('steers past deferred /effort on empty Enter (accepted %s
   }
 });
 
+it.each([false, true])(
+  'Esc withdraws the first ordinary prompt without losing a draft (%s)',
+  async (busy) => {
+    const { output, screen } = captureScreen();
+    const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+    const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+    const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model({ activeRun: true }) });
+    const interrupt = vi.fn();
+    tui.onInterrupt?.(interrupt);
+    tui.onImmediateSubmission(vi.fn());
+    const type = (value: string) => process.stdin.emit('data', value);
+    try {
+      vi.useFakeTimers();
+      tui.enter();
+      type('/effort\rfirst\nline\rsecond\r');
+      if (busy) type('keep draft');
+      type('\x1b');
+      await vi.advanceTimersByTimeAsync(55);
+      expect(interrupt).not.toHaveBeenCalled();
+      expect(screen()).toContain('待发  second');
+      expect(screen()).toContain('已撤回');
+      if (busy) {
+        expect(screen()).toContain('keep draft');
+        type('\x1b[A');
+        expect(screen()).toContain('first');
+        type('\x1b[B');
+      }
+      type('!\r');
+      await expect(tui.waitForSubmission()).resolves.toBe('/effort');
+      await expect(tui.waitForSubmission()).resolves.toBe('second');
+      await expect(tui.waitForSubmission()).resolves.toBe(busy ? 'keep draft!' : 'first\nline!');
+      type('\x1b');
+      await vi.advanceTimersByTimeAsync(55);
+      expect(interrupt).toHaveBeenCalledTimes(1);
+    } finally {
+      tui.leave();
+      vi.useRealTimers();
+      output.mockRestore();
+      resume.mockRestore();
+      pause.mockRestore();
+    }
+  },
+);
+
+it.each([
+  { direct: false, result: false },
+  { direct: false, result: true },
+  { direct: false, result: 'unknown' },
+  { direct: true, result: false },
+  { direct: true, result: true },
+] as const)(
+  'Esc waits for the steering receipt ($result, direct $direct) without replaying the message',
+  async ({ direct, result }) => {
+    const { output, screen } = captureScreen();
+    const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+    const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+    const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model({ activeRun: true }) });
+    const interrupt = vi.fn();
+    tui.onInterrupt?.(interrupt);
+    let complete!: (value: boolean | 'unknown') => void;
+    const reply = new Promise<boolean | 'unknown'>((resolve) => {
+      complete = resolve;
+    });
+    let withdrawal!: AbortSignal;
+    tui.onSteer((_text, signal) => {
+      withdrawal = signal;
+      return reply;
+    });
+    try {
+      vi.useFakeTimers();
+      tui.enter();
+      process.stdin.emit('data', direct ? 'second\rfirst\x1b[13;5u\x1b' : 'first\rsecond\r\r\x1b');
+      await vi.advanceTimersByTimeAsync(55);
+      expect(withdrawal.aborted).toBe(true);
+      expect(interrupt).not.toHaveBeenCalled();
+      expect(screen()).toContain('等待确认');
+      complete(result);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(screen()).toContain(result === 'unknown' ? '送达未确认' : result ? '已插队' : '已撤回');
+      process.stdin.emit('data', '!\r');
+      await expect(tui.waitForSubmission()).resolves.toBe('second');
+      await expect(tui.waitForSubmission()).resolves.toBe(result === false ? 'first!' : '!');
+    } finally {
+      tui.leave();
+      vi.useRealTimers();
+      output.mockRestore();
+      resume.mockRestore();
+      pause.mockRestore();
+    }
+  },
+);
+
 it('queues nonempty drafts and steers only the first ordinary prompt on an empty Enter', async () => {
   const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
@@ -3271,7 +3369,7 @@ it('queues nonempty drafts and steers only the first ordinary prompt on an empty
     await expect(choice).resolves.toBe('selected');
     expect(steer).not.toHaveBeenCalled();
     type('\r');
-    expect(steer).toHaveBeenCalledExactlyOnceWith('first prompt');
+    expect(steer).toHaveBeenCalledExactlyOnceWith('first prompt', expect.any(AbortSignal));
 
     tui.updateTelemetry({ activeRun: false });
     type('\r');
@@ -3305,7 +3403,7 @@ it.each([true, false])(
     try {
       tui.enter();
       process.stdin.emit('data', 'first\r/help\rlast\r\r\r');
-      expect(steer).toHaveBeenCalledExactlyOnceWith('first');
+      expect(steer).toHaveBeenCalledExactlyOnceWith('first', expect.any(AbortSignal));
 
       tui.updateTelemetry({ activeRun: false });
       const submitted = vi.fn();

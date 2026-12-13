@@ -140,6 +140,7 @@ let selectSatelliteHandler: ((memberId: string) => void | Promise<void>) | undef
 let detachHandler: (() => void) | undefined;
 let exitHandler: (() => void) | undefined;
 let interruptHandler: (() => void) | undefined;
+let steerHandler: Parameters<import('./tui.js').OrbitalTui['onSteer']>[0] | undefined;
 let immediateHandler: ((line: string) => void) | undefined;
 let olderHistoryHandler: (() => void) | undefined;
 const approval = vi.fn();
@@ -189,6 +190,7 @@ beforeEach(() => {
     detachHandler = undefined;
     exitHandler = undefined;
     interruptHandler = undefined;
+    steerHandler = undefined;
     immediateHandler = undefined;
     olderHistoryHandler = undefined;
     return {
@@ -221,7 +223,9 @@ beforeEach(() => {
       onImmediateSubmission(handler: (line: string) => void) {
         immediateHandler = handler;
       },
-      onSteer() {},
+      onSteer(handler: typeof steerHandler) {
+        steerHandler = handler;
+      },
       showSideQuestion() {},
       showInfoOverlay: vi.fn((_title: string, load: (signal: AbortSignal) => Promise<string>) => {
         void load(new AbortController().signal).then((text) => appendEntry('system', text));
@@ -2482,6 +2486,40 @@ it('replays ledger, skill, and web blocks uniformly in subagent history without 
     expect.objectContaining({ kind: 'web', tone: 'error', text: '✕ FETCH · api.example.test · HTTP 403' }),
   ]);
   expect(appendEntry).not.toHaveBeenCalledWith('system', expect.stringContaining('Switched to session'));
+});
+
+it('withdraws keyboard steering before dispatch and never cancels an in-flight Host command', async () => {
+  let finish!: () => void;
+  mocks.attach.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = () => resolve({ cursor: '1', status: 'completed' });
+      }),
+  );
+  const done = startRepl({ workdir: process.cwd() });
+  await vi.waitFor(() => expect(finish).toBeDefined());
+  try {
+    const before = new AbortController();
+    const cancelled = steerHandler!('withdraw', before.signal);
+    before.abort();
+    await expect(cancelled).resolves.toBe(false);
+    expect(mocks.send.mock.calls.map(([, command]) => command.type)).not.toContain('run.steer');
+    const after = new AbortController();
+    const send = mocks.send.getMockImplementation()!;
+    mocks.send.mockImplementation(async (root, command, ...rest) => {
+      if (command.type === 'run.steer') {
+        after.abort();
+        throw new CliError('HOST_DISCONNECTED');
+      }
+      return send(root, command, ...rest);
+    });
+    await expect(steerHandler!('sent', after.signal)).resolves.toBe('unknown');
+    expect(after.signal.aborted).toBe(true);
+    expect(mocks.send.mock.calls.map(([, command]) => command.type)).not.toContain('run.cancel');
+  } finally {
+    finish();
+    await done;
+  }
 });
 
 it('cancels the active run via single Esc soft interrupt and drains queued messages in order', async () => {

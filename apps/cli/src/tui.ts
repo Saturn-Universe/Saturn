@@ -309,7 +309,15 @@ export interface OrbitalViewModel extends SlashCommandContext {
   readonly composerScrollOffset?: number | undefined;
   readonly queuedCount?: number | undefined;
   readonly queuedPrompt?: { readonly text: string; readonly count: number } | undefined;
-  readonly queueFeedback?: 'pending' | 'accepted' | 'returned' | undefined;
+  readonly queueFeedback?:
+    | 'pending'
+    | 'checking'
+    | 'accepted'
+    | 'returned'
+    | 'withdrawn'
+    | 'history'
+    | 'unknown'
+    | undefined;
   readonly sideQuestion?: SideQuestion | undefined;
   readonly paletteDismissed?: boolean | undefined;
   readonly paletteState?: PaletteState | undefined;
@@ -407,6 +415,8 @@ export interface OrbitalTimeline {
   removeEntry(key: string): void;
 }
 
+type SteerHandler = (text: string, signal: AbortSignal) => Promise<boolean | 'unknown'>;
+
 export interface OrbitalTui extends OrbitalTimeline {
   enter(): void;
   leave(): void | Promise<void>;
@@ -431,7 +441,7 @@ export interface OrbitalTui extends OrbitalTimeline {
   onExit(fn: () => void): void;
   onInterrupt?(fn: () => void): void;
   onImmediateSubmission(fn: (value: string) => boolean | void): void;
-  onSteer(fn: (text: string) => Promise<boolean>): void;
+  onSteer(fn: SteerHandler): void;
   showSideQuestion(question: string, ask: (signal: AbortSignal) => Promise<string>): void;
   showInfoOverlay(title: string, load: (signal: AbortSignal) => Promise<string>, subtitle?: string): void;
   closeSideQuestion(): void;
@@ -2492,7 +2502,6 @@ function renderComposerFooter(
     return border('╰' + '─'.repeat(cols - 2) + '╯');
 
   const inputBusy =
-    model.buffer ||
     model.approvalPrompt ||
     model.startupSelection ||
     model.choicePicker ||
@@ -2501,9 +2510,15 @@ function renderComposerFooter(
     model.providerWizard;
   let action = '';
   if (feedback === 'pending') action = p.cyan(model.winpty ? '插队中...' : '插队中…');
+  else if (feedback === 'checking') action = p.cyan('等待确认');
+  else if (feedback === 'withdrawn') action = p.cyan('已撤回');
+  else if (feedback === 'history') action = p.cyan(cols >= 30 ? '已撤回 · ↑ 找回' : '↑ 找回');
+  else if (feedback === 'unknown') action = p.yellow('送达未确认');
   else if (feedback === 'accepted') action = p.green('✓ 已插队');
   else if (feedback === 'returned') action = p.yellow('已放回队列');
-  else if (!inputBusy) action = p.dim(cols < 25 ? '↵ 插队' : 'Enter 插队');
+  else if (!inputBusy && !model.buffer)
+    action = p.dim(cols >= 60 ? 'Enter 插队  Esc 撤回' : cols < 25 ? '↵ 插队' : 'Enter 插队');
+  else if (!inputBusy && !isSlashDraft(model.buffer)) action = p.dim('Esc 撤回');
 
   // Reserve both corners and at least one rule between the preview and the action.
   const space = cols - 2 - (action ? stringDisplayWidth(action) + 3 : 0);
@@ -2993,7 +3008,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   let exitHandler: (() => void) | undefined;
   let interruptHandler: (() => void) | undefined;
   let immediateHandler: ((value: string) => boolean | void) | undefined;
-  let steerHandler: ((text: string) => Promise<boolean>) | undefined;
+  let steerHandler: SteerHandler | undefined;
   let navigationHandler: ((value: string) => boolean) | undefined;
   let selectSatelliteHandler: ((memberId: string) => void) | undefined;
   let olderHistoryHandler: (() => void) | undefined;
@@ -3005,7 +3020,8 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     value !== null && value.trim().length > 0 && !value.trimStart().startsWith('/');
   let submissionWaiter: ((value: string | null) => void) | undefined;
   let steeringQueuedPrompt = false;
-  let steerResult: 'accepted' | 'returned' | undefined;
+  const pendingSteers: AbortController[] = [];
+  let steerResult: OrbitalViewModel['queueFeedback'];
   let steerTimer: ReturnType<typeof setTimeout> | undefined;
 
   function clearSteerResult() {
@@ -3013,6 +3029,17 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     steerTimer = undefined;
     steerResult = undefined;
   }
+
+  function showSteerResult(result: NonNullable<OrbitalViewModel['queueFeedback']>) {
+    clearSteerResult();
+    steerResult = result;
+    steerTimer = setTimeout(() => {
+      clearSteerResult();
+      queueRender();
+    }, 1800);
+    steerTimer.unref();
+  }
+
   let approvalWaiter: ((value: 'y' | 'n' | 'd' | null) => void) | undefined;
   let choiceWaiter: ((id: string | null) => void) | undefined;
   let resumePicker:
@@ -3071,7 +3098,11 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       composerScrollOffset,
       queuedCount: telemetry.queuedCount ?? prompts.length,
       queuedPrompt: prompts.length ? { text: prompts[0]!, count: prompts.length } : undefined,
-      queueFeedback: steeringQueuedPrompt ? 'pending' : steerResult,
+      queueFeedback: pendingSteers.length
+        ? pendingSteers.at(-1)!.signal.aborted
+          ? 'checking'
+          : 'pending'
+        : steerResult,
       paletteDismissed,
       paletteState: getPaletteState(),
       paletteIndex,
@@ -3753,12 +3784,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     )
       return;
     if (value !== null) {
-      if (value.trim() && history[history.length - 1] !== value) {
-        history.push(value);
-        if (history.length > 200) history.shift();
-      }
-      historyIndex = history.length;
-      draftBeforeHistory = '';
+      if (value.trim()) rememberPrompt(value);
     }
     if (value !== null && navigationHandler?.(value)) return;
     if (submissionWaiter && !steeringQueuedPrompt) {
@@ -3812,52 +3838,80 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     }
   }
 
+  function rememberPrompt(text: string) {
+    if (history.at(-1) !== text) {
+      history.push(text);
+      if (history.length > 200) history.shift();
+    }
+    historyIndex = history.length;
+    draftBeforeHistory = '';
+  }
+
+  function withdrawPrompt(text: string) {
+    if (!buffer) {
+      showSteerResult('withdrawn');
+      insertText(text);
+    } else {
+      rememberPrompt(text);
+      showSteerResult('history');
+      renderNow();
+    }
+  }
+
+  function withdrawSteering() {
+    const pending = pendingSteers.at(-1);
+    if (pending) {
+      // Once dispatched, keep waiting for the real receipt. An aborted
+      // client wait would not tell us whether the Host accepted this text.
+      pending.abort();
+      renderNow();
+      return true;
+    }
+    if ((!telemetry.activeRun && !telemetry.thinking) || telemetry.startupSelection) return false;
+    const index = submissionQueue.findIndex(isPrompt);
+    if (index < 0) return false;
+    withdrawPrompt(submissionQueue.splice(index, 1)[0]!);
+    return true;
+  }
+
   function steerSubmission() {
     if (!steerHandler || telemetry.startupSelection) return;
     const draft = buffer;
     const queueIndex = draft.trim() ? -1 : submissionQueue.findIndex(isPrompt);
     if (queueIndex >= 0 && steeringQueuedPrompt) return;
-    const queued = submissionQueue[queueIndex];
-    const text = draft.trim() ? draft : queued;
+    const text = draft.trim() ? draft : submissionQueue[queueIndex];
     if (!text) return;
     resetFeedScroll();
+    const controller = new AbortController();
+    pendingSteers.push(controller);
     if (queueIndex >= 0) {
       steeringQueuedPrompt = true;
       submissionQueue.splice(queueIndex, 1);
     } else resetBuffer();
     renderNow();
-    void steerHandler(text)
-      .catch(() => false)
+    void steerHandler(text, controller.signal)
+      .catch(() => 'unknown' as const)
       .then((accepted) => {
-        if (queueIndex >= 0) {
-          steeringQueuedPrompt = false;
-          if (left) return;
-          if (!accepted) submissionQueue.splice(queueIndex, 0, queued ?? text);
-          if (!submissionWaiter && (telemetry.activeRun || telemetry.thinking)) {
-            clearSteerResult();
-            steerResult = accepted ? 'accepted' : 'returned';
-            steerTimer = setTimeout(() => {
-              clearSteerResult();
-              if (!left) queueRender();
-            }, 1800);
-            steerTimer.unref();
-          }
-          // A finished Run may already be waiting for the next submission.
-          if (submissionWaiter && submissionQueue.length > 0) {
-            const resolve = submissionWaiter;
-            submissionWaiter = undefined;
-            resolve(submissionQueue.shift()!);
-          }
-          renderNow();
-          return;
-        }
-        if (accepted || left) return;
-        if (!buffer) {
-          insertText(draft);
+        pendingSteers.splice(pendingSteers.indexOf(controller), 1);
+        if (queueIndex >= 0) steeringQueuedPrompt = false;
+        if (left) return;
+        if (accepted === 'unknown') {
+          // A lost acknowledgement must never turn into an automatic retry.
+          rememberPrompt(text);
+          showSteerResult('unknown');
+        } else if (accepted) {
+          if (!submissionWaiter && (telemetry.activeRun || telemetry.thinking)) showSteerResult('accepted');
+        } else if (controller.signal.aborted || queueIndex < 0) {
+          withdrawPrompt(text);
         } else {
-          history.push(draft);
-          if (history.length > 200) history.shift();
-          historyIndex = history.length;
+          submissionQueue.splice(queueIndex, 0, text);
+          if (!submissionWaiter && (telemetry.activeRun || telemetry.thinking)) showSteerResult('returned');
+        }
+        // A finished Run may already be waiting for the next submission.
+        if (queueIndex >= 0 && submissionWaiter && submissionQueue.length > 0) {
+          const resolve = submissionWaiter;
+          submissionWaiter = undefined;
+          resolve(submissionQueue.shift()!);
         }
         renderNow();
       });
@@ -4178,6 +4232,8 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         if (!buffer.length) insertText(removed);
         else statusHint = '已撤回，可从输入历史找回。';
         renderNow();
+      } else if (withdrawSteering()) {
+        return;
       } else if (telemetry.activeRun || telemetry.startupDraft) {
         interruptHandler?.();
       } else if (buffer.length === 0 && telemetry.teamMember && telemetry.teamMember !== 'main') {
@@ -4617,6 +4673,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     leave() {
       if (!entered || left) return terminalHandoff;
       left = true;
+      for (const pending of pendingSteers) pending.abort();
       clearSteerResult();
       closeSideQuestion();
       disarmCtrlC();
