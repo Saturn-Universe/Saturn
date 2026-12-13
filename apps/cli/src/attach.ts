@@ -34,6 +34,7 @@ export async function attach(
   const finished = () => observation.aborted || performance.now() >= deadline;
   let cursor = String(args.values.after ?? '0');
   let last = '';
+  let lastStream = '';
   const recover = typeof root === 'string' ? args.recoverLocalHost : undefined;
   let connectionFailures = 0;
   let attemptedStorageRecovery = false;
@@ -67,6 +68,21 @@ export async function attach(
         page.pendingApprovals?.map(({ approvalId }) => approvalId),
         ...(args.interactiveProgress ? [page.liveAgents ?? {}, page.telemetry ?? {}] : []),
       ]);
+      // Only fresh text resets the backoff. Telemetry and stale drafts must not
+      // keep a quiet Host at the interactive refresh rate.
+      if (args.interactiveProgress && args.initialPollMs) {
+        const stream = JSON.stringify([
+          page.draft?.requestId,
+          page.draft?.revision,
+          ...Object.values(page.liveAgents ?? {}).flatMap((agent) =>
+            agent.phase === 'thinking' && agent.reasoningSummary
+              ? [agent.requestId, agent.reasoningSummary]
+              : [],
+          ),
+        ]);
+        if (stream !== lastStream) nextPollMs = Math.min(args.initialPollMs, pollMs);
+        lastStream = stream;
+      }
       if (page.events.length || marker !== last) output({ ok: true, type: 'progress', result: page });
       last = marker;
       if (!page.hasMore && !args.followPaused && page.pluginBlock)
