@@ -1,3 +1,4 @@
+import { frameLengthHint } from './archive-vectors.js';
 import { releaseBlock } from './archive-values.js';
 import { Worker } from 'node:worker_threads';
 import { createHash, randomUUID } from 'node:crypto';
@@ -114,9 +115,12 @@ export function readQueryImage(filename: string, key: Buffer) {
         const packed = read(n);
         hash.update(header).update(packed);
         legacy?.update(header).update(packed);
+        // A large startup plan can span several page slabs. Decode it
+        // in one bounded buffer to avoid a second metadata copy at concat.
+        const hint = header === first ? frameLengthHint(packed) : 0;
         const expanded = zstdDecompressSync(packed, {
           maxOutputLength: limit,
-          chunkSize: Math.min(limit + 1, blockSize + 1),
+          chunkSize: hint > blockSize && hint <= limit ? hint + 1 : Math.min(limit + 1, blockSize + 1),
         });
         releaseBlock(packed);
         return expanded;

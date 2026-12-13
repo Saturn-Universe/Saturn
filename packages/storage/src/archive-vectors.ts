@@ -11,16 +11,19 @@ export function compressArchive(input: Buffer, level: number): Buffer {
   });
 }
 
-export function expandArchive(input: Buffer): Buffer {
+export function frameLengthHint(input: Buffer): number {
   // A zstd frame with a four-byte content size and no dictionary can
   // expand into one slab. Leave room for the last byte so zlib won't
   // allocate another slab and concatenate them. Bound untrusted hints.
   const flags = input[4] ?? 0;
   const offset = flags & 32 ? 5 : 6;
-  const length =
-    input.length >= offset + 4 && input.readUInt32LE(0) === 0xfd2fb528 && (flags & 0xc3) === 0x80
-      ? input.readUInt32LE(offset)
-      : 0;
+  return input.length >= offset + 4 && input.readUInt32LE(0) === 0xfd2fb528 && (flags & 0xc3) === 0x80
+    ? input.readUInt32LE(offset)
+    : 0;
+}
+
+export function expandArchive(input: Buffer): Buffer {
+  const length = frameLengthHint(input);
   return zstdDecompressSync(input, {
     params: { [constants.ZSTD_d_windowLogMax]: 28 },
     chunkSize: length > 1024 * 1024 && length <= 192 * 1024 * 1024 ? length + 1 : 1024 * 1024,
