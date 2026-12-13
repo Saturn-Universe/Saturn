@@ -13,7 +13,10 @@ import { request, workspaceRoot } from './client.js';
 import { CliError, CommandError, isHostConnectionError, safeCode } from './cli-diagnostics.js';
 import { sendHostCommand } from './host-command.js';
 
+import type { StartupPreview } from '@saturn-universe/storage';
+
 export interface HostLaunchOptions {
+  readonly onStartupPreview?: (pages: StartupPreview[]) => void;
   readonly config?: string;
   readonly profile?: string;
   readonly taskProfile?: string;
@@ -319,7 +322,15 @@ async function launchHost(
     stdio: gatedStartup ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
     detached: Boolean(options.detach),
-    env: buildHostSpawnEnv(gatedStartup ? { ...process.env, SATURN_HOST_STARTUP_HANDOFF: '1' } : process.env),
+    env: buildHostSpawnEnv(
+      gatedStartup
+        ? {
+            ...process.env,
+            SATURN_HOST_STARTUP_HANDOFF: '1',
+            SATURN_HOST_PREVIEW: options.onStartupPreview ? '1' : '0',
+          }
+        : process.env,
+    ),
   });
   const stdout = child.stdout!;
   const stderr = child.stderr!;
@@ -346,6 +357,18 @@ async function launchHost(
 
     function onMessage(message: unknown) {
       if (settled || !child.connected) return;
+      if (!permitted && message && typeof message === 'object' && 'saturnStartupPreview' in message) {
+        // The private child channel carries display-only excerpts. It cannot
+        // grant the startup permit or serve as a Host command response.
+        if (!signal.aborted && Array.isArray(message.saturnStartupPreview)) {
+          try {
+            options.onStartupPreview?.(message.saturnStartupPreview);
+          } catch {
+            /* best effort */
+          }
+        }
+        return;
+      }
       if (message === 'saturn:host-prepared' && !permitted) {
         // The child cannot accept commands before this message. Once sent, it may serve other clients.
         permitted = true;

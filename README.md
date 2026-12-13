@@ -53,6 +53,8 @@ saturn
 
 想暂时关闭界面，可输入 `/exit`。默认情况下，工作区 Host 会继续执行已提交的任务。若希望最后一个本地 TUI 退出后在任务结束时自动关停 Host，可在 `config.toml` 的 `[host]` 下设置 `exit_policy = "if_idle"`。`"keep_alive"` 为默认值，`"shutdown"` 会请求立即关停，可能中断未完成的任务。再次运行 `saturn` 后，用 `/resume` 打开原来的会话。详见 [TUI 使用指南](https://saturn-universe.github.io/Saturn-docs/guide/tui-and-workflow)。
 
+当 Saturn 在后台恢复大型归档时，可用 `/resume` 翻页查找会话，或用 `saturn --session <id>` 直接打开。部分会话会先显示上次压缩时的对话节选，可能缺少最新消息。Host 就绪后会加载正式历史。等待启动时可以输入任务，看到「Esc 撤回」提示时可按 Esc 取回草稿。
+
 大型工作区在自动压缩历史时会预先生成 `runtime.sqlite.query-cache`，供下次启动复用。首次打开已有归档，或缓存缺失、损坏、过期时，需要重新生成。缓存包含会话数据，应与数据库同样保护，无需备份，可在关停 Host 后删除。持久缓存最大约 192 MiB。在 Linux 上，Host 还会使用私有临时文件存放展开的查询表，缓存命中时最多需要额外约 768 MiB 磁盘空间，关闭连接后释放。
 
 在全屏终端中输入 `/theme` 切换明暗，或用 `/theme list` 和方向键预览主题。按 Enter 应用，输入 `/theme --save` 保存偏好。想自己配色，可以从 [Harbor 示例](theme.example.toml) 和 [自定义主题指南](https://saturn-universe.github.io/Saturn-docs/guide/themes) 开始。

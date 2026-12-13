@@ -249,6 +249,9 @@ export interface OrbitalViewModel extends SlashCommandContext {
   readonly hyperlinks?: boolean | undefined;
   readonly hostPhase: HostPhase;
   readonly connectingSince?: number | undefined;
+  readonly archivePreviewReady?: boolean | undefined;
+  readonly startupDraft?: string | undefined;
+  readonly startupSelection?: string | undefined;
   readonly hostError?: string | undefined;
   readonly spinnerFrame?: number | undefined;
   readonly welcomeFrame?: number | undefined;
@@ -684,6 +687,10 @@ function renderDockStatus(model: OrbitalViewModel, cols: number, p: Painter, hid
   let board: BoardTarget | undefined;
   if (model.activeRun && model.reconciliationPending)
     lines.push(fitCell(p.yellow('/reconcile · 工具操作结果待核对'), cols));
+  if (model.startupDraft) {
+    const summary = terminalText(model.startupDraft.slice(0, 128)).replace(/\s+/g, ' ').trim();
+    lines.push(fitCell(p.cyan('Esc 撤回 · 启动后发送 · ' + summary), cols));
+  }
   if (!model.activeRun && !model.thinking && (model.queuedCount ?? 0) > 0) {
     lines.push(fitCell(p.dim(`排队 ${model.queuedCount} 条消息等待发送`), cols));
   }
@@ -728,10 +735,15 @@ function renderDockStatus(model: OrbitalViewModel, cols: number, p: Painter, hid
     const elapsed =
       model.connectingSince === undefined ? 0 : (model.nowMs ?? Date.now()) - model.connectingSince;
     const label = `${spinner} Linking Orbit${elapsed >= 1000 ? ' · ' + formatDuration(elapsed) : ''}`;
-    const hint = ' · 可输入 /resume 预览会话';
+    const hint = model.archivePreviewReady
+      ? ' · 后台恢复中 · /resume 预览会话'
+      : ' · 可输入 /resume 预览会话';
     lines.push(
       fitCell(
-        p.cyan(label) + (elapsed >= 3000 && stringDisplayWidth(label + hint) <= cols ? p.dim(hint) : ''),
+        p.cyan(label) +
+          ((model.archivePreviewReady || elapsed >= 3000) && stringDisplayWidth(label + hint) <= cols
+            ? p.dim(hint)
+            : ''),
         cols,
       ),
     );
@@ -2958,6 +2970,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   let paste: string | undefined;
 
   const submissionQueue: (string | null)[] = [];
+  let startupQueueStart = 0;
   const isPrompt = (value: string | null): value is string =>
     value !== null && value.trim().length > 0 && !value.trimStart().startsWith('/');
   let submissionWaiter: ((value: string | null) => void) | undefined;
@@ -2989,17 +3002,27 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   const buildViewModel = (): OrbitalViewModel => {
     const prompts = submissionQueue.filter(isPrompt);
     const showPreview =
-      feed.historyPreview.length > 0 && feed.entries.every((entry) => entry.kind === 'system');
+      feed.historyPreview.length > 0 &&
+      (telemetry.archivePreviewReady || feed.entries.every((entry) => entry.kind === 'system'));
     return {
       ...telemetry,
       theme: themes.current.mode,
       winpty,
       spinnerFrame,
+      startupDraft:
+        telemetry.startupDraft ??
+        (telemetry.startupSelection ? submissionQueue.slice(startupQueueStart).find(isPrompt) : undefined),
       connectingSince,
       welcomeFrame:
         welcome?.feed === feed ? Math.floor((Date.now() - welcome.startedAt) / welcomeFrameMs) : 0,
       entries: showPreview ? [...feed.historyPreview, ...feed.entries] : feed.entries,
-      ...(showPreview && !telemetry.statusHint ? { statusHint: '正在加载最新历史…' } : {}),
+      ...(showPreview && (telemetry.archivePreviewReady || !telemetry.statusHint)
+        ? {
+            statusHint: telemetry.archivePreviewReady
+              ? '归档对话节选 · 正在加载最新历史…'
+              : '正在加载最新历史…',
+          }
+        : {}),
       scrollOffset: feed.scrollOffset,
       newFeedOutput: feed.newFeedOutput,
       showDetails,
@@ -3705,6 +3728,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       resolve(value);
     } else {
       submissionQueue.push(value);
+      if (telemetry.startupSelection) queueRender();
       if (value?.trim() && (telemetry.activeRun || telemetry.thinking)) {
         statusHint = isPrompt(value)
           ? `已加入队列（${submissionQueue.filter(isPrompt).length}）`
@@ -3752,7 +3776,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   }
 
   function steerSubmission() {
-    if (!steerHandler) return;
+    if (!steerHandler || telemetry.startupSelection) return;
     const draft = buffer;
     const queueIndex = draft.trim() ? -1 : submissionQueue.findIndex(isPrompt);
     if (queueIndex >= 0 && steeringQueuedPrompt) return;
@@ -4101,7 +4125,13 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       } else if (buffer.length === 0 && feed.scrollOffset > 0) {
         resetFeedScroll();
         renderNow();
-      } else if (telemetry.activeRun) {
+      } else if (telemetry.startupSelection && submissionQueue.slice(startupQueueStart).some(isPrompt)) {
+        const index = submissionQueue.findIndex((value, i) => i >= startupQueueStart && isPrompt(value));
+        const removed = submissionQueue.splice(index, 1)[0]!;
+        if (!buffer.length) insertText(removed);
+        else statusHint = '已撤回，可从输入历史找回。';
+        renderNow();
+      } else if (telemetry.activeRun || telemetry.startupDraft) {
         interruptHandler?.();
       } else if (buffer.length === 0 && telemetry.teamMember && telemetry.teamMember !== 'main') {
         selectSatelliteHandler?.('main');
@@ -4608,6 +4638,12 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       queueRender();
     },
     showHistoryPreview(preview) {
+      if (!preview.length && feed.historyPreview.length && telemetry.archivePreviewReady) {
+        clearDragScroll();
+        selection = undefined;
+        feed.scrollAnchor = undefined;
+        feed.scrollOffset = 0;
+      }
       feedLayout.invalidate(0);
       feed.historyPreview = preview;
       queueRender();
@@ -4654,6 +4690,22 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       if ('operatorRequests' in patch && patch.operatorRequests !== telemetry.operatorRequests) {
         feedLayout.invalidate(feed.historyPreview.length ? 0 : feed.entries.length);
         if (feed.scrollOffset > 0 && patch.operatorRequests?.length) feed.newFeedOutput = true;
+      }
+      if (patch.startupSelection && !telemetry.startupSelection) startupQueueStart = submissionQueue.length;
+      if (
+        'startupSelection' in patch &&
+        !patch.startupSelection &&
+        telemetry.startupSelection &&
+        patch.sessionId !== telemetry.startupSelection
+      ) {
+        // A rejected preview selection must not redirect queued work to the
+        // previous session. These lines are already in the input history.
+        const held = submissionQueue.splice(startupQueueStart);
+        if (held.length) {
+          const first = held.find(isPrompt);
+          if (first && !buffer.length) insertText(first);
+          statusHint = '会话未恢复，排队内容未发送，可从输入历史找回。';
+        }
       }
       if (patch.hostPhase && patch.hostPhase !== telemetry.hostPhase)
         connectingSince = patch.hostPhase === 'connecting' ? Date.now() : undefined;

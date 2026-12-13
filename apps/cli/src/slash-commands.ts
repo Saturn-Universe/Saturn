@@ -427,9 +427,11 @@ export interface ReplHooks {
   showInfoOverlay?(title: string, load: (signal?: AbortSignal) => Promise<string>, subtitle?: string): void;
   isPausedOrCheckpointedRun?(): boolean;
   retrySubmission?(): Promise<boolean>;
+  previewSession?(sessionId: string): void;
   prepareResume?(
     previewList: boolean,
     signal?: AbortSignal,
+    offset?: number,
   ): Promise<readonly SessionListItem[] | 'startup-failed' | undefined>;
   browseResumeSessions?(load: LoadResumeSessions): Promise<ResumeSessionSelection>;
   pickSession?(sessions: readonly SessionListItem[], page?: ResumeSessionPage): Promise<string | null>;
@@ -556,11 +558,8 @@ async function browseResumeSessions(state: ReplState, hooks: ReplHooks): Promise
     if (firstPage || usingPreview) {
       const prepare = hooks.prepareResume;
       if (prepare) {
-        const previewList = firstPage && !state.sessionId && !state.lastRunId;
-        const prepared = await waitForResumeRead(
-          () => (signal ? prepare(previewList, signal) : prepare(previewList)),
-          signal,
-        );
+        const previewList = usingPreview || (firstPage && !state.sessionId && !state.lastRunId);
+        const prepared = await waitForResumeRead(() => prepare(previewList, signal, offset), signal);
         signal?.throwIfAborted();
         if (prepared === 'startup-failed') return { kind: 'unavailable' };
         preview = prepared;
@@ -581,6 +580,7 @@ async function browseResumeSessions(state: ReplState, hooks: ReplHooks): Promise
     ? await hooks.browseResumeSessions(load)
     : hooks.pickSession && (await chooseResumeSessionInLine(hooks.pickSession, load));
   if (picked?.kind === 'selected' && usingPreview) {
+    hooks.previewSession?.(picked.id);
     if ((await hooks.prepareResume?.(false)) === 'startup-failed') return null;
   }
   return picked ?? null;
@@ -1314,6 +1314,7 @@ export async function handleSlashCommand(
         return 'continue';
       }
       const navSignal = hooks.getNavigationSignal?.() ?? hooks.signal;
+      hooks.previewSession?.(targetId);
       await hooks.ensureConnected();
       await switchSession(state, hooks, targetId, navSignal);
       return 'continue';
@@ -1338,6 +1339,7 @@ export async function handleSlashCommand(
     case '/resume': {
       const target = args[0]?.trim();
       if (!target && (await hooks.retrySubmission?.())) return 'continue';
+      if (target) hooks.previewSession?.(target);
       if (
         !target &&
         (hooks.browseResumeSessions || hooks.pickSession) &&

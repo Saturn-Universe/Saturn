@@ -261,6 +261,51 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it('shows only the requested archived conversation before Host readiness and replaces it on startup', async () => {
+  const boot = deferred<ManagedHost>();
+  mocks.ensureHost.mockReturnValueOnce(boot.promise);
+  submissions = ['  pending task  ', null];
+  const repl = startRepl({ workdir: process.cwd(), sessionId: 'saved' });
+  try {
+    await vi.waitFor(() => expect(model.startupDraft).toBe('  pending task  '));
+    const preview = mocks.ensureHost.mock.calls[0]![1].onStartupPreview;
+    preview([
+      { sessionId: 'other', messages: [{ role: 'user', text: 'not selected' }] },
+      { sessionId: 'saved', messages: [{ role: 'assistant', text: 'saved reply' }] },
+    ]);
+    expect(showHistoryPreview).toHaveBeenCalledWith([
+      expect.objectContaining({ kind: 'system' }),
+      { kind: 'assistant', text: 'saved reply' },
+    ]);
+    expect(mocks.send).not.toHaveBeenCalled();
+    boot.resolve({ owned: false, status: hostStatusFixture({}) });
+    await repl;
+    expect(showHistoryPreview).toHaveBeenLastCalledWith([]);
+    expect(model.startupDraft).toBeUndefined();
+    expect(mocks.send.mock.calls.filter(([, command]) => command.type === 'run.submit')).toHaveLength(1);
+  } finally {
+    boot.resolve({ owned: false, status: hostStatusFixture({}) });
+    await repl;
+  }
+});
+
+it('withdraws a cold startup draft without sending it or waiting for Host', async () => {
+  const boot = deferred<ManagedHost>();
+  mocks.ensureHost.mockReturnValueOnce(boot.promise);
+  submissions = ['  preserve spaces  ', null];
+  const repl = startRepl({ workdir: process.cwd() });
+  try {
+    await vi.waitFor(() => expect(model.startupDraft).toBe('  preserve spaces  '));
+    interruptHandler!();
+    await vi.waitFor(() => expect(restoreInput).toHaveBeenCalledWith('  preserve spaces  '));
+    expect(model.startupDraft).toBeUndefined();
+  } finally {
+    boot.resolve({ owned: false, status: hostStatusFixture({}) });
+    await repl;
+  }
+  expect(mocks.send).not.toHaveBeenCalled();
+});
+
 it('returns on confirmed exit without waiting for cold Host startup', async () => {
   const boot = deferred<ManagedHost>();
   const started = deferred<AbortSignal>();
@@ -1809,7 +1854,7 @@ it('starts Host with the requested default and switches an existing session live
 
     expect(mocks.ensureHost).toHaveBeenCalledWith(
       process.cwd(),
-      { mode: 'default', detach: true },
+      { mode: 'default', detach: true, onStartupPreview: expect.any(Function) },
       expect.any(AbortSignal),
     );
     expect(mocks.restartHost).not.toHaveBeenCalled();

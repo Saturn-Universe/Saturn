@@ -119,6 +119,7 @@ async function main(): Promise<void> {
   let closeRuntime: (() => Promise<void>) | undefined;
   let storageFailureShutdown: (() => void) | undefined;
   try {
+    const rootUri = pathToFileURL(root).href;
     const opening = performance.now();
     const storage = openSqliteStore({
       filename: path.join(dataDir, 'runtime.sqlite'),
@@ -126,6 +127,17 @@ async function main(): Promise<void> {
       instanceId: randomUUID(),
       stallTimeoutMs: 30_000,
       autoCompact: true,
+      ...(usesStartupHandoff && process.env.SATURN_HOST_PREVIEW === '1'
+        ? {
+            startupPreview: {
+              rootUri,
+              send(pages) {
+                if (process.connected)
+                  process.send?.({ saturnStartupPreview: pages }, undefined, undefined, () => {});
+              },
+            },
+          }
+        : {}),
       onFailure: (error) => {
         startupLogger.error({ code: error.code, message: error.message }, 'Storage recovery failed');
         process.exitCode = 1;
@@ -138,7 +150,6 @@ async function main(): Promise<void> {
     store = opened.value.store;
     const { storageMs } = opened.value;
     if (composition.status === 'rejected') throw composition.reason;
-    const rootUri = pathToFileURL(root).href;
     if ((await store.workspaceRoots()).some((uri) => !sameWorkspaceRootUri(uri, rootUri)))
       throw new RuntimeError('WORKSPACE_MISMATCH', 'database belongs to another root');
     const runtime = await composition.value.composeRuntime(store, root, args, diagnostics.destination);

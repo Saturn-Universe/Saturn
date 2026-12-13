@@ -100,6 +100,7 @@ import {
 } from './backup-manifest.js';
 const port = parentPort!;
 export interface SqliteWorkerOptions {
+  previewRoot?: string;
   filename: string;
   instanceId: string;
   resumeEpoch?: number;
@@ -116,7 +117,14 @@ const REQUEST_BUSY_TIMEOUT_MS = 100;
 const WAL_CHECKPOINT_BYTES = 2 * 1024 * 1024;
 mkdirSync(path.dirname(options.filename), { recursive: true });
 const connectingAt = performance.now();
-let db = connectHistory(options.filename, false, options.autoCompact ? queryCacheMinBytes : undefined);
+let db = connectHistory(
+  options.filename,
+  false,
+  options.autoCompact ? queryCacheMinBytes : undefined,
+  options.previewRoot
+    ? { rootUri: options.previewRoot, send: (preview) => port.postMessage({ startupPreview: preview }) }
+    : undefined,
+);
 const archiveConnectMs = isArchiveConnection(db) ? performance.now() - connectingAt : 0;
 const artifactStore = new LocalArtifactStore(options.artifactRoot);
 let epoch = 0;

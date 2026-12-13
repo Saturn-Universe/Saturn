@@ -67,8 +67,14 @@ export function createReplHostConnection(
   }
 
   return {
-    launch: (signal?: AbortSignal) =>
-      signal ? ensureHost(state.workdir, launchOptions, signal) : ensureHost(state.workdir, launchOptions),
+    launch: (signal?: AbortSignal, onStartupPreview?: HostLaunchOptions['onStartupPreview']) =>
+      signal
+        ? ensureHost(
+            state.workdir,
+            onStartupPreview ? { ...launchOptions, onStartupPreview } : launchOptions,
+            signal,
+          )
+        : ensureHost(state.workdir, launchOptions),
     accept,
     async recover(code: string, signal: AbortSignal): Promise<void> {
       signal.throwIfAborted();

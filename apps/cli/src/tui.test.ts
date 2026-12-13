@@ -3121,6 +3121,39 @@ it('renders a dim one-line preview directly above the active composer', () => {
   }
 });
 
+it.each([true, false])(
+  'only releases cold preview submissions for the selected session (matched %s)',
+  async (matched) => {
+    const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+    const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+    const tui = createOrbitalTui({
+      hints: SLASH_COMMAND_HINTS,
+      initialModel: model({ hostPhase: 'connecting' }),
+    });
+    try {
+      tui.enter();
+      tui.updateTelemetry({ startupSelection: 'target' });
+      process.stdin.emit('data', 'pending message\r');
+      tui.updateTelemetry({
+        hostPhase: 'ready',
+        sessionId: matched ? 'target' : 'old',
+        startupSelection: undefined,
+      });
+      if (!matched) {
+        expect(tui.restoreInput('replacement')).toBe(false);
+        process.stdin.emit('data', '!\r');
+      }
+      expect(await tui.waitForSubmission()).toBe(matched ? 'pending message' : 'pending message!');
+    } finally {
+      tui.leave();
+      output.mockRestore();
+      resume.mockRestore();
+      pause.mockRestore();
+    }
+  },
+);
+
 it('steers drafts with Ctrl+Enter and ignores Alt+Enter', async () => {
   const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);

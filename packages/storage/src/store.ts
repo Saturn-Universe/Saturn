@@ -132,7 +132,9 @@ export interface SqliteStore extends RuntimeCommit, EventReader, JournalWriter {
   subscribe(listener: (cursor: EventPosition) => void): () => void;
   close(): Promise<void>;
 }
+type StartupPreview = import('./history-archive.js').StartupPreview;
 export interface SqliteStoreOptions {
+  startupPreview?: { rootUri: string; send: (pages: StartupPreview[]) => void };
   filename: string;
   instanceId: string;
   maxQueue?: number;
@@ -231,12 +233,24 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
         artifactRoot,
         checkpointInterval,
         autoCompact: options.autoCompact ?? false,
+        ...(options.startupPreview && resumeEpoch === undefined
+          ? { previewRoot: options.startupPreview.rootUri }
+          : {}),
         explicitCheckpointInterval: options.checkpointInterval !== undefined,
         ...(resumeEpoch !== undefined ? { resumeEpoch } : {}),
       } satisfies SqliteWorkerOptions,
     });
-    thread.on('message', ({ id, value, error }: SqliteWorkerReply) => {
+    thread.on('message', (message: SqliteWorkerReply | { startupPreview: StartupPreview[] }) => {
       if (thread !== worker) return;
+      if ('startupPreview' in message) {
+        try {
+          options.startupPreview?.send(message.startupPreview);
+        } catch {
+          /* optional display only */
+        }
+        return;
+      }
+      const { id, value, error } = message;
       if (id === probeId) {
         // The FIFO probe confirms the worker drained earlier requests. Replay only the missing replies.
         const interrupted = [...pending.values()].filter(({ request }) => request.id < id);

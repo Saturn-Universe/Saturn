@@ -1717,6 +1717,31 @@ describe('global config sync, /skill, and /mcp slash commands', () => {
 });
 
 describe('/export and interactive /resume slash commands', () => {
+  it('pages through cold session snapshots before the Host accepts commands', async () => {
+    const state = createState();
+    const { hooks } = createHooks();
+    const page = Array.from({ length: 10 }, (_, i) => ({
+      id: 'saved-' + i,
+      workspaceId: 'workspace',
+      title: 'test',
+      status: 'open',
+      runCount: 0,
+      createdAt: '2026-11-01T00:00:00Z',
+      updatedAt: '2026-11-01T00:00:00Z',
+    }));
+    hooks.prepareResume = vi.fn(async (preview, _signal, offset) =>
+      preview ? (offset ? [] : page) : undefined,
+    );
+    hooks.browseResumeSessions = async (load) => {
+      expect(await load()).toMatchObject({ kind: 'page', canLoadMore: true });
+      expect(await load()).toMatchObject({ kind: 'page', canLoadMore: false, sessions: page });
+      return null;
+    };
+    await handleSlashCommand('/resume', state, hooks);
+    expect(hooks.prepareResume).toHaveBeenNthCalledWith(2, true, undefined, 10);
+    expect(hooks.ensureConnected).not.toHaveBeenCalled();
+  });
+
   it('opens a cold preview without IPC and revalidates the selection with the Host', async () => {
     const state = createState();
     const { hooks } = createHooks();
@@ -1729,6 +1754,7 @@ describe('/export and interactive /resume slash commands', () => {
       createdAt: '2026-11-26T00:00:00Z',
       updatedAt: '2026-11-26T00:00:00Z',
     };
+    hooks.previewSession = vi.fn();
     hooks.prepareResume = vi.fn(async (previewList) => (previewList ? [item] : undefined));
     hooks.pickSession = vi.fn(async (sessions) => {
       expect(sessions).toEqual([item]);
@@ -1742,6 +1768,10 @@ describe('/export and interactive /resume slash commands', () => {
       result: { id: 'saved', runCount: 0 },
     });
     await handleSlashCommand('/resume', state, hooks);
+    expect(hooks.previewSession).toHaveBeenCalledWith('saved');
+    expect(vi.mocked(hooks.previewSession).mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(hooks.prepareResume).mock.invocationCallOrder[1]!,
+    );
     expect(hooks.prepareResume).toHaveBeenNthCalledWith(2, false);
     expect(vi.mocked(client.request).mock.calls.map(([, command]) => command)).toEqual([
       { type: 'session.query', sessionId: 'saved' },

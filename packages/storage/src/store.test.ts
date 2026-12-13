@@ -33,6 +33,7 @@ import {
 } from '../dist/index.js';
 import { writeFixtureBackupManifest } from '../test/backup-fixtures.js';
 import { Sqlite } from './driver.js';
+import { buildQueryTables, captureHistory } from './history-archive.js';
 import {
   connectHistory,
   hydrateArchive,
@@ -2013,6 +2014,8 @@ it.each(['todo_write', 'skill'] as const)('reads session pages with %s', async (
 
     const sessions = await store.sessionList({ type: 'session.list', workspaceId, limit: 10 });
     expect(readWorkspaceSessionPreview(dir)).toEqual(sessions);
+    expect(readWorkspaceSessionPreview(dir, 1)).toEqual([]);
+    expect(readWorkspaceSessionPreview(dir, -1)).toBeUndefined();
     expect(sessions).toMatchObject([
       {
         id: sessionId,
@@ -2079,6 +2082,27 @@ it.each(['todo_write', 'skill'] as const)('reads session pages with %s', async (
     ).rejects.toMatchObject({ code: 'INVALID_CURSOR' });
   } finally {
     await store.close();
+  }
+  const source = new Sqlite(filename, { readonly: true });
+  const send = vi.fn();
+  const rootUri = toolName === 'skill' ? 'file:///other' : pathToFileURL(dir).href;
+  const db = new Sqlite(':memory:');
+  try {
+    db.pragma('foreign_keys=OFF');
+    const bytes = source.transaction(() => captureHistory(source).encode())();
+    db.transaction(() => buildQueryTables(db, bytes, { rootUri, send }))();
+    if (toolName === 'skill') expect(send).not.toHaveBeenCalled();
+    else {
+      expect(send).toHaveBeenCalledOnce();
+      const pages = send.mock.calls[0]![0];
+      expect(pages).toMatchObject([{ sessionId: 's-det' }]);
+      expect(pages[0].messages).toContainEqual({ role: 'user', text: 'hi' });
+      expect(JSON.stringify(pages)).not.toContain('worker finding');
+      expect(JSON.stringify(pages)).not.toContain('Check the requested tool');
+    }
+  } finally {
+    db.close();
+    source.close();
   }
 });
 

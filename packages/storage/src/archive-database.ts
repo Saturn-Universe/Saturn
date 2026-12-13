@@ -10,6 +10,7 @@ import {
   restoreHistory,
   tableLayout,
   type StartupState,
+  type PreviewSink,
   type ChangesByTable,
 } from './history-archive.js';
 
@@ -21,6 +22,7 @@ const connections = new WeakMap<
     readonly: boolean;
     key?: Buffer | undefined;
     prewarm?: boolean;
+    preview?: PreviewSink | undefined;
     plan?: StartupState | undefined;
     fingerprint?: string;
     building?: StartupState;
@@ -75,12 +77,12 @@ export function hasQueryBase(db: Database) {
   return !!(connection?.plan || connection?.prepared);
 }
 
-function prepareBase(disk: Database, filename: string, key: Buffer) {
+function prepareBase(disk: Database, filename: string, key: Buffer, preview?: PreviewSink) {
   if (process.platform === 'win32') return;
   const bytes = disk.prepare('SELECT data FROM saturn_archive WHERE id=1').get()?.data;
   if (!Buffer.isBuffer(bytes) || !bytes.subarray(-32).equals(key)) return;
   try {
-    return buildQueryImage(filename, (db) => buildQueryTables(db, bytes));
+    return buildQueryImage(filename, (db) => buildQueryTables(db, bytes, preview));
   } catch (error) {
     // A filesystem may prohibit named scratch files or writing after unlink.
     // Let SQLite choose its normal temporary directory in that case.
@@ -94,7 +96,12 @@ function prepareBase(disk: Database, filename: string, key: Buffer) {
   }
 }
 
-export function connectHistory(filename: string, readonly = false, cacheMinBytes?: number): Database {
+export function connectHistory(
+  filename: string,
+  readonly = false,
+  cacheMinBytes?: number,
+  preview?: PreviewSink,
+): Database {
   if (!existsSync(filename) && !readonly) return new Sqlite(filename);
   const disk = new Sqlite(filename, { readonly, fileMustExist: true });
   if (!isPackedFile(disk)) return disk;
@@ -109,7 +116,7 @@ export function connectHistory(filename: string, readonly = false, cacheMinBytes
       if (Buffer.isBuffer(row?.digest)) {
         key = Buffer.from(row.digest);
         cached = readQueryImage(filename, key);
-        if (!cached) prepared = prepareBase(disk, filename, key);
+        if (!cached) prepared = prepareBase(disk, filename, key, preview);
       }
     }
   } finally {
@@ -125,7 +132,14 @@ export function connectHistory(filename: string, readonly = false, cacheMinBytes
       db.pragma('main.journal_mode=MEMORY');
     }
     db.prepare('ATTACH DATABASE ? AS durable').run(filename);
-    connections.set(db, { filename, readonly, key, plan: cached?.plan, ...(prepared && { prepared }) });
+    connections.set(db, {
+      filename,
+      readonly,
+      key,
+      preview,
+      plan: cached?.plan,
+      ...(prepared && { prepared }),
+    });
     return db;
   } catch (error) {
     db.close();
@@ -188,7 +202,7 @@ export function hydrateArchive(db: Database, source = db): void {
           connection.pending = writeQueryImage(connection.filename, Buffer.from(digest), db, plan);
         }
       : undefined);
-  const layout = restoreHistory(db, bytes, changes, image);
+  const layout = restoreHistory(db, bytes, changes, image, connection.preview);
   if (prepared?.blocks) {
     connection.building = prepared.plan;
     connection.pending = writeQueryImage(

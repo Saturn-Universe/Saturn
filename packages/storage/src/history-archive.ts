@@ -1,3 +1,4 @@
+import { sameWorkspaceRootUri } from '@saturn-universe/core';
 import type { ProjectionState } from '@saturn-universe/projections';
 import { coreProjectionName, coreProjectionVersion, deferredCollection } from '@saturn-universe/projections';
 import { ArchiveReader, ArchiveWriter, verifyArchive } from './archive-values.js';
@@ -161,11 +162,98 @@ function startupProjection(plan: StartupState, decode: (token: number) => unknow
   return state as unknown as ProjectionState;
 }
 
-export function buildQueryTables(db: Database, bytes: Buffer) {
+export interface StartupPreview {
+  sessionId: string;
+  messages: { role: 'user' | 'assistant'; text: string; steering?: true }[];
+}
+
+export interface PreviewSink {
+  rootUri: string;
+  send: (preview: StartupPreview[]) => void;
+}
+
+// A read-only excerpt of the last compacted snapshot, never a replay cursor.
+// Reuse the worker's verified archive reader before building any SQL indexes.
+// Do not emit tool results, reasoning, worker messages or internal user prompts.
+function previewArchive(
+  reader: ArchiveReader,
+  directory: ArchiveDirectory,
+  state: ProjectionState,
+  sink: PreviewSink,
+) {
+  try {
+    const roots = Object.values(state.workspaces);
+    if (roots.length !== 1 || !sameWorkspaceRootUri(roots[0]!.rootUri, sink.rootUri)) return;
+    const range = directory.tables.events!;
+    const [type, session, agent, run, payload] = [
+      'event_type',
+      'session_id',
+      'agent_session_id',
+      'run_id',
+      'payload_json',
+    ].map((name) => range.columns.indexOf(name));
+    const pages = new Map<string, StartupPreview>();
+    let remaining = 65536;
+    const end = range.start + range.count;
+    for (let i = end - 1; i >= Math.max(range.start, end - 262144) && remaining > 0; i--) {
+      const token = reader.roots[i]!;
+      const column = (index: number) => reader.get(reader.column(token, index));
+      const event = column(type!);
+      if (event !== 'message.user.added' && event !== 'message.assistant.added') continue;
+      const sessionId = column(session!);
+      if (
+        typeof sessionId !== 'string' ||
+        sessionId.length > 256 ||
+        !Object.hasOwn(state.sessions, sessionId)
+      )
+        continue;
+      const page = pages.get(sessionId);
+      if (
+        page
+          ? page.messages.length >= 6 &&
+            (event !== 'message.user.added' || page.messages.some((m) => m.role === 'user'))
+          : pages.size >= 24
+      )
+        continue;
+      const main = state.indexes.mainBindingBySession[sessionId];
+      if (!main || column(agent!) !== main) continue;
+      const current = state.runs[String(column(run!))];
+      if (current?.sessionId !== sessionId) continue;
+      const { message, steering } = column(payload!) as {
+        message: { id: string; content?: { type: string; text?: string }[] };
+        steering?: boolean;
+      };
+      const user = event === 'message.user.added';
+      if (user && steering !== true && message.id !== current.inputMessageId) continue;
+      const text = message.content
+        ?.filter((p) => p.type === 'text' && typeof p.text === 'string')
+        .map((p) => p.text)
+        .join('\n')
+        .trim();
+      if (!text) continue;
+      const size = Math.min(remaining, 2048);
+      const entry = page ?? { sessionId, messages: [] };
+      if (entry.messages.length === 6) entry.messages.shift();
+      entry.messages.unshift({
+        role: user ? 'user' : 'assistant',
+        text: text.length > size ? text.slice(0, size) + '…' : text,
+        ...(user && steering === true ? { steering: true as const } : {}),
+      });
+      pages.set(sessionId, entry);
+      remaining -= Math.min(text.length, size);
+    }
+    if (pages.size) sink.send([...pages.values()]);
+  } catch {
+    // An unavailable excerpt must never prevent the normal restore.
+  }
+}
+
+export function buildQueryTables(db: Database, bytes: Buffer, preview?: PreviewSink) {
   const reader = new ArchiveReader(bytes);
   const directory = reader.get(reader.roots.at(-1)!) as ArchiveDirectory;
   const plan = planStartup(reader, directory);
   const base = startupProjection(plan, (token) => reader.get(token));
+  if (preview) previewArchive(reader, directory, base, preview);
   restoreTables(db, reader, directory, base, new Map());
   return plan;
 }
@@ -175,6 +263,7 @@ export function restoreHistory(
   bytes: Buffer,
   changes: ChangesByTable,
   image?: StartupState | ((plan: StartupState) => void),
+  preview?: PreviewSink,
 ) {
   let reader: ArchiveReader | undefined;
   const decode = (token: number) => (reader ??= new ArchiveReader(bytes)).get(token);
@@ -191,6 +280,7 @@ export function restoreHistory(
   const base = plan
     ? startupProjection(plan, decode)
     : (reader!.get(reader!.roots[directory!.stateRoot]!) as ProjectionState);
+  if (preview && reader && directory) previewArchive(reader, directory, base, preview);
   archiveContexts.set(db, { base, stateHash: plan?.stateHash ?? directory!.stateHash });
   db.function('saturn_decode_event', { deterministic: true }, (text: string, blob: Buffer | null) =>
     text.startsWith(packedPayloadPrefix)
