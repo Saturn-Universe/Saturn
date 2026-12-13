@@ -33,7 +33,13 @@ import {
 } from '../dist/index.js';
 import { writeFixtureBackupManifest } from '../test/backup-fixtures.js';
 import { Sqlite } from './driver.js';
-import { openHistoryReader } from './archive-database.js';
+import {
+  connectHistory,
+  hydrateArchive,
+  openHistoryReader,
+  pendingQueryImage,
+  usedQueryImage,
+} from './archive-database.js';
 import { readOfflineWorkspaceSessions, readWorkspaceSessionPreview } from './session-preview.js';
 import { workspaceDataDir } from './workspace-paths.js';
 import { storeEventPayload } from './event-payload.js';
@@ -2217,6 +2223,79 @@ it('flushes an up-to-date checkpoint on clean close when deferred by larger chec
   } finally {
     await reopened.close();
   }
+});
+
+it('reuses the immutable query image, reapplies live rows and ignores damaged or stale images', async () => {
+  const dir = await mkdtemp(path.resolve('.tmp/archive-image-'));
+  const filename = path.join(dir, 'runtime.sqlite');
+  const cache = filename + '.query-cache';
+  const original = await openSqliteStore({ filename, instanceId: 'plain' });
+  await original.commit(request(original.epoch, [workspace('file:///cached')]));
+  await original.close();
+  await compactSqliteHistory(filename);
+  const check = async (hit: boolean, owner?: string, expectedEvents = 1) => {
+    const db = connectHistory(filename, false, 0);
+    try {
+      expect(usedQueryImage(db)).toBe(hit);
+      db.pragma('foreign_keys=OFF');
+      db.transaction(() => hydrateArchive(db)).immediate();
+      await pendingQueryImage(db);
+      expect(db.pragma('quick_check')).toEqual([{ quick_check: 'ok' }]);
+      expect(db.pragma('foreign_key_check')).toEqual([]);
+      expect(db.prepare('SELECT event_type FROM events_decoded WHERE position=1').get()?.event_type).toBe(
+        'workspace.created',
+      );
+      expect(db.prepare('SELECT count(*) AS n FROM events_decoded').get()?.n).toBe(expectedEvents);
+      if (owner) {
+        expect(db.prepare('SELECT owner_instance_id FROM host_leases').get()?.owner_instance_id).toBe(owner);
+      }
+      db.prepare('UPDATE host_leases SET owner_instance_id=?').run('changed');
+    } finally {
+      db.close();
+    }
+  };
+  await check(false);
+  const bytes = await readFile(cache);
+  await check(true, 'changed');
+  expect(await readFile(cache)).toEqual(bytes);
+  const update = await openSqliteStore({ filename, instanceId: 'updated', checkpointInterval: 1 });
+  try {
+    await update.commit(
+      request(
+        update.epoch,
+        [
+          {
+            id: randomUUID() as EventId,
+            type: 'agent.created',
+            eventVersion: 1,
+            occurredAt: time,
+            causationId: null,
+            scope: { kind: 'workspace', workspaceId },
+            payload: {
+              agent: {
+                id: 'cache-agent' as AgentId,
+                workspaceId,
+                role: 'main',
+                defaultScope: 'session',
+                modeRef: 'm1',
+                createdAt: time,
+              },
+            },
+          },
+        ],
+        1,
+      ),
+    );
+  } finally {
+    await update.close();
+  }
+  await check(true, 'updated', 2);
+  await writeFile(cache, bytes.subarray(0, 32));
+  await check(false, 'changed', 2);
+  await compactSqliteHistory(filename);
+  await check(false, 'changed', 2);
+  await check(true, 'changed', 2);
+  await rm(dir, { recursive: true, force: true });
 });
 
 it('writes through a packed history, fences stale writers and restores its backup and plain SQLite export', async () => {

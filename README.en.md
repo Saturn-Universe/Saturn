@@ -53,6 +53,8 @@ On first launch, follow the prompt to connect a model. Then give Saturn a task i
 
 Use `/exit` to leave the interface. By default, the workspace Host keeps running submitted tasks (`keep_alive`). Set `exit_policy = "if_idle"` under `[host]` in `config.toml` to stop the Host after the last local TUI exits and all runs finish. Selecting `"shutdown"` requests immediate shutdown and may interrupt unfinished work. When you launch `saturn` again, use `/resume` to reopen the session. See the [TUI guide](https://saturn-universe.github.io/Saturn-docs/en/guide/tui-and-workflow).
 
+For large packed workspaces, the Host builds `runtime.sqlite.query-cache` next to the database to speed up subsequent starts. The cache may contain session data and needs the same protection as the database. It uses up to about 192 MiB and can be omitted from backups. You can delete it after stopping the Host. Saturn rebuilds missing, damaged or outdated caches.
+
 In the full-screen terminal, use `/theme` to switch between light and dark or `/theme list` to preview themes with the arrow keys. Press Enter to apply a theme and run `/theme --save` to keep it. To customize the colors, start with the [Harbor example](theme.example.toml) and the [theme guide](https://saturn-universe.github.io/Saturn-docs/en/guide/themes).
 
 In scripts, run a UTF-8 task file with `saturn exec --text-file task.md --permission-mode strict`. For piped or redirected input, replace `--text-file task.md` with `--stdin`. See the [CLI reference](https://saturn-universe.github.io/Saturn-docs/en/reference/cli-and-slash).

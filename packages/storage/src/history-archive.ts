@@ -124,7 +124,12 @@ export interface OverlayRow {
 export type ChangesByTable = Map<string, Map<string | bigint, OverlayRow>>;
 const packedPayloadPrefix = '"saturn-packed:';
 
-export function restoreHistory(db: Database, bytes: Buffer, changes: ChangesByTable) {
+export function restoreHistory(
+  db: Database,
+  bytes: Buffer,
+  changes: ChangesByTable,
+  image?: 'loaded' | (() => void),
+) {
   const reader = new ArchiveReader(bytes);
   const directory = reader.get(reader.roots.at(-1)!) as ArchiveDirectory;
   const base = reader.get(reader.roots[directory.stateRoot]!) as ProjectionState;
@@ -134,6 +139,41 @@ export function restoreHistory(db: Database, bytes: Buffer, changes: ChangesByTa
       ? JSON.stringify(reader.get(Number(text.slice(packedPayloadPrefix.length, -1))))
       : decodeEventPayload(text, blob),
   );
+  if (!image) return restoreTables(db, reader, directory, base, changes);
+  const layout = image === 'loaded' ? tableLayout(db) : restoreTables(db, reader, directory, base, new Map());
+  if (typeof image === 'function') image();
+  // Overlay values are full replacements. Remove old rows first so swaps of
+  // unique keys never collide with a base row waiting to be replaced.
+  for (const { name, columns, rowKey } of layout) {
+    const rows = changes.get(name);
+    if (!rows?.size || name === 'schema_migrations') continue;
+    const table = quoteIdentifier(name);
+    if (name !== 'events') {
+      const drop = db.prepare('DELETE FROM ' + table + ' WHERE ' + quoteIdentifier(rowKey) + '=?');
+      for (const key of rows.keys()) drop.run(typeof key === 'string' ? Buffer.from(key, 'hex') : key);
+    }
+    const fields = rowKey === 'rowid' ? ['rowid', ...columns] : columns;
+    const insert = db.prepare(
+      'INSERT INTO ' +
+        table +
+        '(' +
+        fields.map(quoteIdentifier).join(',') +
+        ') VALUES (' +
+        fields.map(() => '?').join(',') +
+        ')',
+    );
+    for (const row of rows.values()) if (row.values) insert.run(...row.values);
+  }
+  return layout;
+}
+
+function restoreTables(
+  db: Database,
+  reader: ArchiveReader,
+  directory: ArchiveDirectory,
+  base: ProjectionState,
+  changes: ChangesByTable,
+) {
   initializeDatabaseSchema(db, () => {
     throw new Error('Expected an empty archive query database');
   });
@@ -165,18 +205,20 @@ export function restoreHistory(db: Database, bytes: Buffer, changes: ChangesByTa
       if (JSON.stringify(range.columns) !== JSON.stringify(fields) || range.rowKey !== rowKey)
         throw new Error('Invalid archived table layout');
       const keyIndex = rowKey === 'rowid' ? 0 : fields.indexOf(rowKey);
+      const values: SqlValue[] = [];
       for (let i = range.start; i < range.start + range.count; i++) {
         const token = reader.roots[i]!;
         if (overlay?.size) {
           const key = unpackCell(reader.get(reader.column(token, keyIndex)));
           if (overlay.has(Buffer.isBuffer(key) ? key.toString('hex') : BigInt(String(key)))) continue;
         }
-        const values = fields.map((field, j) => {
+        for (let j = 0; j < fields.length; j++) {
           const cell = reader.column(token, j);
-          return name === 'events' && field === 'payload_json'
-            ? packedPayloadPrefix + cell + '"'
-            : unpackCell(reader.get(cell));
-        });
+          values[j] =
+            name === 'events' && fields[j] === 'payload_json'
+              ? packedPayloadPrefix + cell + '"'
+              : unpackCell(reader.get(cell));
+        }
         insert.run(...values);
       }
     } else if (name !== 'blobs') throw new Error('Missing archived table: ' + name);

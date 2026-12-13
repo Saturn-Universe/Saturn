@@ -16,6 +16,9 @@ it('round trips identical subtrees, typed identifiers, arbitrary keys and UTF-16
   const reader = new ArchiveReader(encoded);
   expect(reader.roots[0]).toBe(reader.roots[1]);
   expect(JSON.stringify(reader.get(reader.roots[0]!))).toBe(JSON.stringify(input));
+  const decoded = reader.get(reader.roots[0]!) as Record<string, unknown>;
+  expect(Object.hasOwn(decoded, '__proto__')).toBe(true);
+  expect(decoded.__proto__).toBe('data');
   expect(stateDigest(input)).toBe(canonicalDigest(input));
   encoded[32] = encoded[32]! ^ 1;
   expect(() => new ArchiveReader(encoded)).toThrow('digest');

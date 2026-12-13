@@ -1,10 +1,14 @@
+import { readQueryImage, writeQueryImage } from './archive-image-cache.js';
 import { previewSchema } from './archive-preview.js';
 import { existsSync } from 'node:fs';
 import { deserialize, serialize } from 'node:v8';
 import { Sqlite, type Database, type SqlValue } from './driver.js';
 import { quoteIdentifier, restoreHistory, tableLayout, type ChangesByTable } from './history-archive.js';
 
-const connections = new WeakMap<Database, { filename: string; readonly: boolean }>();
+const connections = new WeakMap<
+  Database,
+  { filename: string; readonly: boolean; key?: Buffer | undefined; loaded?: boolean; pending?: Promise<void> }
+>();
 export const packedSchema = `
   CREATE TABLE saturn_archive (id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL);
   CREATE TABLE saturn_overlay (
@@ -24,15 +28,34 @@ export function isArchiveConnection(db: Database) {
   return connections.has(db);
 }
 
-export function connectHistory(filename: string, readonly = false): Database {
+export function pendingQueryImage(db: Database) {
+  return connections.get(db)?.pending;
+}
+
+export function usedQueryImage(db: Database) {
+  return connections.get(db)?.loaded === true;
+}
+
+export function connectHistory(filename: string, readonly = false, cacheMinBytes?: number): Database {
   if (!existsSync(filename) && !readonly) return new Sqlite(filename);
   const disk = new Sqlite(filename, { readonly, fileMustExist: true });
   if (!isPackedFile(disk)) return disk;
-  disk.close();
-  const db = new Sqlite(':memory:');
+  let key: Buffer | undefined;
+  try {
+    if (cacheMinBytes !== undefined && !readonly) {
+      const row = disk
+        .prepare('SELECT substr(data,-32) AS digest FROM saturn_archive WHERE id=1 AND length(data)>=?')
+        .get(cacheMinBytes);
+      if (Buffer.isBuffer(row?.digest)) key = row.digest;
+    }
+  } finally {
+    disk.close();
+  }
+  const cached = key && readQueryImage(filename, key);
+  const db = cached ?? new Sqlite(':memory:');
   try {
     db.prepare('ATTACH DATABASE ? AS durable').run(filename);
-    connections.set(db, { filename, readonly });
+    connections.set(db, { filename, readonly, key, loaded: !!cached });
     return db;
   } catch (error) {
     db.close();
@@ -66,7 +89,17 @@ export function hydrateArchive(db: Database, source = db): void {
       values: Buffer.isBuffer(row.row_data) ? (deserialize(row.row_data) as SqlValue[]) : null,
     });
   }
-  const layout = restoreHistory(db, bytes, changes);
+  // Re-check inside the transaction: a compactor can replace the base after connect.
+  const digest = bytes.subarray(-32);
+  if (connection.loaded && !connection.key?.equals(digest)) throw new Error('Stale query image');
+  const image = connection.loaded
+    ? 'loaded'
+    : connection.key
+      ? () => {
+          connection.pending = writeQueryImage(connection.filename, Buffer.from(digest), db);
+        }
+      : undefined;
+  const layout = restoreHistory(db, bytes, changes, image);
   if (connection.readonly) return;
   trackArchiveWrites(db, layout);
 }

@@ -3,6 +3,8 @@ import { updatePackedPreview } from './archive-preview.js';
 import { fork, spawn, type ChildProcess } from 'node:child_process';
 import {
   isPackedFile,
+  usedQueryImage,
+  pendingQueryImage,
   attachArchiveWriter,
   backupHistory,
   connectHistory,
@@ -109,7 +111,8 @@ const DATABASE_BUSY_TIMEOUT_MS = 5000;
 const REQUEST_BUSY_TIMEOUT_MS = 100;
 const WAL_CHECKPOINT_BYTES = 2 * 1024 * 1024;
 mkdirSync(path.dirname(options.filename), { recursive: true });
-let db = connectHistory(options.filename);
+const QUERY_CACHE_MIN_BYTES = 8 * 1024 * 1024;
+let db = connectHistory(options.filename, false, options.autoCompact ? QUERY_CACHE_MIN_BYTES : undefined);
 const artifactStore = new LocalArtifactStore(options.artifactRoot);
 let epoch = 0;
 let generation = 1;
@@ -669,6 +672,7 @@ const commands = {
     )
       await startCheckpoint();
     await checkpointWorker?.terminate();
+    await pendingQueryImage(db);
     db.pragma(isArchiveConnection(db) ? 'durable.wal_checkpoint(TRUNCATE)' : 'wal_checkpoint(TRUNCATE)');
     db.close();
     if (archiveProcess?.connected) {
@@ -711,7 +715,8 @@ async function open() {
     return await openDatabase();
   } catch (error) {
     // An offline compactor may have published after this connection was opened.
-    if (isArchiveConnection(db) || !isPackedFile(db)) throw error;
+    // Retry a rejected cache exactly once using the authoritative archive.
+    if (!usedQueryImage(db) && (isArchiveConnection(db) || !isPackedFile(db))) throw error;
     db.close();
     db = connectHistory(options.filename);
     resetReaders();
@@ -731,10 +736,13 @@ async function openDatabase() {
   const pageBytes = Number(db.prepare('PRAGMA page_size').get()!.page_size);
   db.pragma('wal_autocheckpoint=' + Math.max(1, Math.floor(WAL_CHECKPOINT_BYTES / pageBytes)));
   let rebuiltOnOpen = false;
+  let archiveHydrationMs = 0;
   const integrity = db
     .transaction(() => {
       if (isArchiveConnection(db)) {
+        const started = performance.now();
         hydrateArchive(db);
+        archiveHydrationMs = Math.round(performance.now() - started);
       }
       if (
         initializeDatabaseSchema(db, () => {
@@ -795,7 +803,12 @@ async function openDatabase() {
   if (rebuiltOnOpen) scheduleCheckpoint(true);
   scheduleArchive();
   db.pragma(`busy_timeout=${REQUEST_BUSY_TIMEOUT_MS}`);
-  return { epoch, generation, startupTimings, ...integrity };
+  return {
+    epoch,
+    generation,
+    startupTimings: { ...startupTimings, archiveHydrationMs, queryImageHit: usedQueryImage(db) },
+    ...integrity,
+  };
 }
 
 function reclaimFreePages(): void {

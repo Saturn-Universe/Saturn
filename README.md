@@ -53,6 +53,8 @@ saturn
 
 想暂时关闭界面，可输入 `/exit`。默认情况下，工作区 Host 会继续执行已提交的任务。若希望最后一个本地 TUI 退出后在任务结束时自动关停 Host，可在 `config.toml` 的 `[host]` 下设置 `exit_policy = "if_idle"`。`"keep_alive"` 为默认值，`"shutdown"` 会请求立即关停，可能中断未完成的任务。再次运行 `saturn` 后，用 `/resume` 打开原来的会话。详见 [TUI 使用指南](https://saturn-universe.github.io/Saturn-docs/guide/tui-and-workflow)。
 
+大型压缩工作区首次打开时，Host 会在数据库旁生成 `runtime.sqlite.query-cache`，供下次启动复用。它可能包含会话内容，应与数据库同样保护。缓存最大约 192 MiB，无需备份。关停 Host 后可以删除，缓存缺失、损坏或归档变化时会重新构建。
+
 在全屏终端中输入 `/theme` 切换明暗，或用 `/theme list` 和方向键预览主题。按 Enter 应用，输入 `/theme --save` 保存偏好。想自己配色，可以从 [Harbor 示例](theme.example.toml) 和 [自定义主题指南](https://saturn-universe.github.io/Saturn-docs/guide/themes) 开始。
 
 脚本也可以用 `saturn exec --text-file task.md --permission-mode strict` 执行 UTF-8 任务文件。从管道或重定向读取任务时，把 `--text-file task.md` 换成 `--stdin`。详见 [CLI 命令参考](https://saturn-universe.github.io/Saturn-docs/reference/cli-and-slash)。

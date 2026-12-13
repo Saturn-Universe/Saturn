@@ -15,7 +15,9 @@ interface Directory {
   roots: number;
   sizes: number[];
 }
-type DecodedGroup = { keys: string[]; columns: number[][] } | { offsets: number[]; children: number[] };
+type DecodedGroup =
+  | { keys: string[]; columns: number[][]; nullPrototype: boolean }
+  | { offsets: number[]; children: number[] };
 const magic = Buffer.from('SATPACK1');
 const checksum = (bytes: Buffer) => createHash('sha256').update(bytes).digest();
 
@@ -176,11 +178,15 @@ export class ArchiveReader {
     this.shapes = vector(directory.shapes);
     this.roots = vector(directory.roots, true);
     this.groups = directory.groups.map((group) => {
-      if ('keys' in group)
+      if ('keys' in group) {
+        const keys = group.keys.map((key) => this.strings[key / 3]!);
         return {
-          keys: group.keys.map((key) => this.strings[key / 3]!),
+          keys,
+          // Use V8 shared shapes for repeated records, but never invoke the legacy prototype setter.
+          nullPrototype: keys.includes('__proto__'),
           columns: group.cols.map((col) => vector(col, true)),
         };
+      }
       const offsets = [0];
       for (const length of vector(group.lengths)) offsets.push(offsets[offsets.length - 1]! + length);
       return { offsets, children: vector(group.data, true) };
@@ -209,10 +215,8 @@ export class ArchiveReader {
     const group = this.groups[shape]!;
     const row = this.rows[index]!;
     if ('columns' in group) {
-      const result: Record<string, unknown> = Object.create(null);
-      group.keys.forEach((key, i) => {
-        result[key] = this.get(group.columns[i]![row]!);
-      });
+      const result: Record<string, unknown> = group.nullPrototype ? Object.create(null) : {};
+      for (let i = 0; i < group.keys.length; i++) result[group.keys[i]!] = this.get(group.columns[i]![row]!);
       return result;
     }
     const start = group.offsets[row]!;

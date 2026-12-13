@@ -53,7 +53,12 @@ type WorkerResult<Method extends keyof SqliteWorkerMethods> = Awaited<
 export interface SqliteStore extends RuntimeCommit, EventReader, JournalWriter {
   readonly epoch: number;
   readonly failure: RuntimeError | undefined;
-  readonly startupTimings: { readonly checkpointMs: number; readonly replayMs: number };
+  readonly startupTimings: {
+    readonly checkpointMs: number;
+    readonly replayMs: number;
+    readonly archiveHydrationMs?: number;
+    readonly queryImageHit?: boolean;
+  };
   snapshot(): Promise<{
     generation: number;
     state: ProjectionState;
