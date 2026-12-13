@@ -1,3 +1,4 @@
+import { releaseBlock } from './archive-values.js';
 import { Worker } from 'node:worker_threads';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -18,7 +19,8 @@ import { Sqlite, type Database } from './driver.js';
 
 // A disposable image of the immutable base only. Never cache the lease or overlay
 // from an active connection. Bump the format if the query schema or row encoding changes.
-const format = Buffer.from('SATSQL05');
+const format = Buffer.from('SATSQL06');
+const previousFormat = Buffer.from('SATSQL05');
 const legacyFormat = Buffer.from('SATSQL04');
 const compress = promisify(zstdCompress);
 const maxPacked = 192 * 1024 * 1024;
@@ -38,9 +40,9 @@ const options = {
   chunkSize: 1024 * 1024,
 };
 
-function block(data: Buffer) {
+function block(data: Buffer, metadata = false) {
   const header = Buffer.alloc(4);
-  header.writeUInt32LE(data.length);
+  header.writeUInt32LE(data.length + (metadata ? 0x80000000 : 0));
   return [header, data];
 }
 
@@ -53,7 +55,12 @@ function openPages(filename: string, blocks: Iterable<Buffer>) {
   let db: Database | undefined;
   try {
     try {
-      for (const pages of blocks) writeFileSync(fd, pages);
+      for (const pages of blocks) {
+        writeFileSync(fd, pages);
+        // zlib owns a dedicated slab for each decompressed block. Once
+        // copied to the private file the next read can reclaim it immediately.
+        releaseBlock(pages);
+      }
     } finally {
       closeSync(fd);
     }
@@ -93,22 +100,26 @@ export function readQueryImage(filename: string, key: Buffer) {
         return bytes;
       }
       const expected = read(32);
-      const hash = imageHash(key);
-      // Existing images still have full configs and equivalent unique keys.
-      const legacy = imageHash(key, legacyFormat);
-      function take(limit: number) {
-        const header = read(4);
-        const n = header.readUInt32LE();
+      // Version 6 sets the high bit of the first length. Older binaries
+      // will reject the oversized block before opening a columnar image.
+      const first = read(4);
+      const current = (first[3]! & 128) !== 0;
+      const hash = imageHash(key, current ? format : previousFormat);
+      const legacy = current ? undefined : imageHash(key, legacyFormat);
+      function take(limit: number, header = read(4)) {
+        const n = header.readUInt32LE() - (header === first && current ? 0x80000000 : 0);
         if (n > limit + 1024 * 1024) throw new Error('Oversized compressed block');
         const packed = read(n);
         hash.update(header).update(packed);
-        legacy.update(header).update(packed);
-        return zstdDecompressSync(packed, {
+        legacy?.update(header).update(packed);
+        const expanded = zstdDecompressSync(packed, {
           maxOutputLength: limit,
           chunkSize: Math.min(limit + 1, blockSize + 1),
         });
+        releaseBlock(packed);
+        return expanded;
       }
-      const metadata = take(maxPlan);
+      const metadata = take(maxPlan, first);
       let plan!: StartupState;
       function* pages() {
         let total = 0;
@@ -119,9 +130,10 @@ export function readQueryImage(filename: string, key: Buffer) {
           yield chunk;
         }
         // openPages exhausts the iterator before SQLite can inspect the file.
-        if (!total || (!hash.digest().equals(expected) && !legacy.digest().equals(expected)))
+        if (!total || (!hash.digest().equals(expected) && !legacy?.digest().equals(expected)))
           throw new Error('Invalid query image digest');
         plan = JSON.parse(metadata.toString()) as StartupState;
+        releaseBlock(metadata);
       }
       const db = openPages(filename, pages());
       return { db, plan };
@@ -176,9 +188,10 @@ export function stageImage(file: number, key: Buffer, fd: number, metadata: Uint
   let length = 0;
   writeFileSync(file, Buffer.alloc(32));
   const append = (data: Buffer) => {
+    const first = length === 0;
     length += data.length + 4;
     if (length > maxPacked) throw new Error('Oversized query image');
-    for (const part of block(data)) {
+    for (const part of block(data, first)) {
       hash.update(part);
       writeFileSync(file, part);
     }
@@ -286,7 +299,7 @@ export async function writeQueryImage(
     await Promise.resolve();
     const metadata = Buffer.from(JSON.stringify(plan));
     if (metadata.length > maxPlan) return;
-    const chunks = block(await compress(metadata, options));
+    const chunks = block(await compress(metadata, options), true);
     let length = chunks[1]!.length + 4;
     if (packed) chunks.push(...packed);
     else if (image)

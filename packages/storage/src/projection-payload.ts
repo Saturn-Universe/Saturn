@@ -94,7 +94,7 @@ export function createProjectionPayloadWriter(db: Database) {
   };
 }
 
-const projectionColumns = [
+export const projectionColumns = [
   [
     'session_messages',
     'generation,message_id,agent_session_id,run_id,turn_id,role,source_event_id,order_seq,order_part,active,superseded_by,message_json',

@@ -1,6 +1,15 @@
 import { sameWorkspaceRootUri } from '@saturn-universe/core';
 import type { ProjectionState } from '@saturn-universe/projections';
 import { coreProjectionName, coreProjectionVersion, deferredCollection } from '@saturn-universe/projections';
+import {
+  projectedFields,
+  projectionCell,
+  indirectEventFields,
+  eventReference,
+  installColumnViews,
+  bindArchiveColumns,
+  indexCauses,
+} from './archive-columns.js';
 import { ArchiveReader, ArchiveWriter, verifyArchive } from './archive-values.js';
 import { archiveContexts, archivedCheckpoint, sessionClocks } from './archive-context.js';
 import { databaseHead, replayTail } from './event-log.js';
@@ -140,6 +149,7 @@ const deferred = new Set([
 export interface StartupState {
   verified?: string;
   sessionTimes?: Record<string, string>;
+  direct?: boolean;
   stateHash: string;
   hot: Record<string, unknown>;
   records: Record<string, [string, number][]>;
@@ -249,13 +259,14 @@ function previewArchive(
   }
 }
 
-export function buildQueryTables(db: Database, bytes: Buffer, preview?: PreviewSink) {
-  const reader = new ArchiveReader(bytes);
+export function buildQueryTables(db: Database, source: Buffer | ArchiveReader, preview?: PreviewSink) {
+  const reader = Buffer.isBuffer(source) ? new ArchiveReader(source) : source;
   const directory = reader.get(reader.roots.at(-1)!) as ArchiveDirectory;
   const plan = planStartup(reader, directory);
   const base = startupProjection(plan, (token) => reader.get(token));
   if (preview) previewArchive(reader, directory, base, preview);
-  restoreTables(db, reader, directory, base, new Map(), 'startup', plan.sessionTimes);
+  plan.direct = true;
+  restoreTables(db, reader, directory, base, new Map(), 'startup', plan.sessionTimes, true);
   reader.dispose();
   return plan;
 }
@@ -286,18 +297,23 @@ export function restoreHistory(
   changes: ChangesByTable,
   image?: StartupState | ((plan: StartupState) => void),
   preview?: PreviewSink,
+  ownership: 'borrow' | 'consume' = 'borrow',
 ) {
   let reader: ArchiveReader | undefined;
-  const decode = (token: number) => (reader ??= new ArchiveReader(bytes)).get(token);
+  const read = () => (reader ??= new ArchiveReader(bytes, ownership));
+  const decode = (token: number) => read().get(token);
   let directory: ArchiveDirectory | undefined;
   let plan: StartupState | undefined;
   if (typeof image === 'object') {
     verifyArchive(bytes);
     plan = image;
   } else {
-    reader = new ArchiveReader(bytes);
+    reader = read();
     directory = reader.get(reader.roots.at(-1)!) as ArchiveDirectory;
-    if (image) plan = planStartup(reader, directory);
+    if (image) {
+      plan = planStartup(reader, directory);
+      plan.direct = true;
+    }
   }
   const base = plan
     ? startupProjection(plan, decode)
@@ -313,11 +329,31 @@ export function restoreHistory(
       ? JSON.stringify(decode(Number(text.slice(packedPayloadPrefix.length, -1))))
       : decodeEventPayload(text, blob),
   );
+  if (plan?.direct) bindArchiveColumns(db, read, unpackCell);
+  // Apply the same boundary on cache hits, rebuilds and full reads. A
+  // failed cached open can fall back to a full restore of the same overlay.
+  const cutoff = BigInt(base.through);
+  for (const [key, row] of changes.get('events') ?? []) {
+    if (
+      typeof key !== 'bigint' ||
+      key <= cutoff ||
+      !row.values ||
+      row.values[0] !== key ||
+      row.values[1] !== key
+    )
+      throw new Error('Invalid event archive overlay');
+  }
+  // Negative codes are private references. Only ordinary kinds or
+  // tombstones (during projection rebuild) can come from the durable DB.
+  for (const { values } of changes.get('causal_facts')?.values() ?? []) {
+    if (values && (typeof values[2] !== 'bigint' || values[2] < 0n))
+      throw new Error('Invalid causal archive overlay');
+  }
   if (!image) return restoreTables(db, reader!, directory!, base, changes, 'complete');
   const layout =
     typeof image === 'object'
       ? tableLayout(db)
-      : restoreTables(db, reader!, directory!, base, new Map(), 'startup', plan!.sessionTimes);
+      : restoreTables(db, reader!, directory!, base, new Map(), 'startup', plan!.sessionTimes, true);
   if (typeof image === 'function') image(plan!);
   // Session ordering only needs one maximum per session. Install the clock
   // before overlay inserts, so both replay and live appends update it in the
@@ -380,10 +416,10 @@ function deferEventKeys(sql: string) {
 // re-compaction use the full config from the projection or the complete
 // archive. Do not copy shared tool schemas into every private index row.
 function membershipIndex(reader: ArchiveReader, token: number) {
-  const config = reader.jsonObject(token);
-  if (!config) return unpackCell(reader.get(token));
+  const config = reader.jsonObjectToken(token);
+  if (config === undefined) return unpackCell(reader.get(token));
   const index: Record<string, unknown> = {};
-  for (const [key, child] of config) {
+  for (const [key, child] of reader.entries(config)) {
     if (key === 'modeRef' || key === 'checkpoint') index[key] = reader.get(child);
   }
   return JSON.stringify(index);
@@ -414,6 +450,7 @@ function restoreTables(
   changes: ChangesByTable,
   indexesFor: 'startup' | 'complete',
   sessionTimes?: Record<string, string>,
+  direct = false,
 ) {
   const keys: { table: string; columns: string }[] = [];
   initializeDatabaseSchema(
@@ -437,6 +474,8 @@ function restoreTables(
   });
   const changesToCheckpoints = changes.get('checkpoints');
   const layout = tableLayout(db);
+  if (direct)
+    installColumnViews(db, layout.find((t) => t.name === 'causal_facts')!.columns, BigInt(base.through));
   const supportedTables = new Set(layout.map((table) => table.name));
   if (Object.keys(directory.tables).some((name) => !supportedTables.has(name)))
     throw new Error('Unsupported archived table');
@@ -453,8 +492,15 @@ function restoreTables(
       const fields = rowKey === 'rowid' ? ['archive_rowid', ...columns] : columns;
       if (JSON.stringify(range.columns) !== JSON.stringify(fields) || range.rowKey !== rowKey)
         throw new Error('Invalid archived table layout');
+      if (direct && name === 'causal_facts') {
+        indexCauses(db, reader, range, unpackCell);
+        continue;
+      }
       const keyIndex = rowKey === 'rowid' ? 0 : fields.indexOf(rowKey);
       const config = startup && name === 'run_agents' ? fields.indexOf('config_json') : -1;
+      const projected = direct ? projectedFields(name) : undefined;
+      const indirect = fields.map((field) => direct && name === 'events' && indirectEventFields.has(field));
+      const fromProjection = fields.map((field) => projected?.includes(field));
       const typeIndex = fields.indexOf('event_type');
       const payload = name === 'events' ? fields.indexOf('payload_json') : -1;
       const sessionIndex = fields.indexOf('session_id');
@@ -487,7 +533,9 @@ function restoreTables(
           } else {
             if (tokens[j] !== cell) {
               tokens[j] = cell;
-              last[j] = j === config ? membershipIndex(reader, cell) : unpackCell(reader.get(cell));
+              if (indirect[j]) last[j] = eventReference(reader, fields[j]!, cell, unpackCell);
+              else if (fromProjection[j]) last[j] = projectionCell(reader, cell, unpackCell);
+              else last[j] = j === config ? membershipIndex(reader, cell) : unpackCell(reader.get(cell));
             }
             values[offset + j] = last[j]!;
           }
@@ -512,6 +560,12 @@ function restoreTables(
     } else if (name !== 'blobs') throw new Error('Missing archived table: ' + name);
     for (const row of overlay?.values() ?? []) if (row.values) insert.run(...row.values);
   }
+  if (
+    direct &&
+    String(db.prepare('SELECT CAST(COALESCE(MAX(position),0) AS TEXT) AS head FROM events').get()!.head) !==
+      base.through
+  )
+    throw new Error('Archive event boundary differs from checkpoint');
   // The seed has a stable rowid so an overlay replacement can supersede it.
   if (!changesToCheckpoints?.has(1n)) {
     db.prepare(

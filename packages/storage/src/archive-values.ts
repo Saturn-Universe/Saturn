@@ -148,7 +148,14 @@ export function verifyArchive(data: Buffer) {
     throw new Error('Invalid Saturn archive digest');
 }
 
+// Only pass a standalone allocation privately owned by the caller.
+export function releaseBlock(block: Buffer | Uint32Array) {
+  if (block.byteLength >= 512 * 1024 && block.byteOffset === 0 && block.buffer instanceof ArrayBuffer)
+    (block.buffer as ArrayBuffer & { transfer(length: number): ArrayBuffer }).transfer(0);
+}
+
 export class ArchiveReader {
+  private readonly stringCount: number;
   private readonly strings: (token: number) => string;
   private readonly primitives: Primitive[];
   private readonly shapes: Uint32Array;
@@ -159,13 +166,14 @@ export class ArchiveReader {
 
   private readonly blocks: (Buffer | Uint32Array)[];
 
-  constructor(data: Buffer) {
+  constructor(data: Buffer, ownership: 'borrow' | 'consume' = 'borrow') {
     verifyArchive(data);
     const structureSize = data.readUInt32LE(8);
     if (16 + structureSize + data.readUInt32LE(12) + 32 !== data.length)
       throw new Error('Invalid archive lengths');
     const structure = expandArchive(data.subarray(16, 16 + structureSize));
     const text = expandArchive(data.subarray(16 + structureSize, -32));
+    if (ownership === 'consume') releaseBlock(data);
     this.blocks = [structure, text];
     let offset = 4 + structure.readUInt32LE(0);
     const directory = JSON.parse(structure.toString('utf8', 4, offset)) as Directory;
@@ -180,12 +188,10 @@ export class ArchiveReader {
       if (values.byteLength >= 512 * 1024) this.blocks.push(values);
       return values;
     };
-    this.strings = unpackStrings(
-      parts[directory.ids]!,
-      vector(directory.idSizes),
-      text,
-      vector(directory.textSizes),
-    );
+    const idSizes = vector(directory.idSizes);
+    const textSizes = vector(directory.textSizes);
+    this.stringCount = idSizes.length + textSizes.length;
+    this.strings = unpackStrings(parts[directory.ids]!, idSizes, text, textSizes);
     this.primitives = JSON.parse(parts[directory.primitives]!.toString());
     this.shapes = vector(directory.shapes);
     this.roots = vector(directory.roots, true);
@@ -222,9 +228,7 @@ export class ArchiveReader {
   // them before verification and compression overlap. Never detach a
   // pooled buffer or the caller's archive.
   dispose() {
-    for (const block of this.blocks)
-      if (block.byteLength >= 512 * 1024 && block.byteOffset === 0 && block.buffer instanceof ArrayBuffer)
-        (block.buffer as ArrayBuffer & { transfer(length: number): ArrayBuffer }).transfer(0);
+    for (const block of this.blocks) releaseBlock(block);
   }
 
   private group(shape: number) {
@@ -245,16 +249,22 @@ export class ArchiveReader {
     return result;
   }
 
-  // Unwrap a canonical JSON object cell without materializing its descendants.
-  jsonObject(token: number) {
+  // Canonical JSON cells have already round-tripped through JSON.stringify
+  // at compaction. Keep arrays (event paths) and strings (zstd) in SQL.
+  jsonObjectToken(token: number) {
     const node = Math.floor(token / 3);
     if (token % 3 !== 2 || this.shapes[node] !== 0) return;
     const group = this.group(0);
     const row = this.rows[node]!;
     if ('children' in group && group.offsets[row + 1] === group.offsets[row]! + 1) {
       const child = group.children[group.offsets[row]!]!;
-      if (child % 3 === 2 && this.shapes[Math.floor(child / 3)]) return this.entries(child);
+      if (child % 3 === 2 && this.shapes[Math.floor(child / 3)]) return child;
     }
+  }
+
+  isText(token: number, nullable: boolean) {
+    if (token % 3 === 0) return token / 3 < this.stringCount;
+    return nullable && token % 3 === 1 && this.primitives[Math.floor(token / 3)] === null;
   }
 
   // Row columns can be indexed without decoding an event body.

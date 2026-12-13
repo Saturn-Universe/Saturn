@@ -35,11 +35,12 @@ import {
 import { writeFixtureBackupManifest } from '../test/backup-fixtures.js';
 import { Sqlite } from './driver.js';
 import { readSessionList } from './queries.js';
-import { buildQueryTables, captureHistory } from './history-archive.js';
+import { restoreHistory, buildQueryTables, captureHistory } from './history-archive.js';
 import {
   connectHistory,
   hydrateArchive,
   openHistoryReader,
+  packedSchema,
   pendingQueryImage,
   markQueryImageVerified,
   verifiedQueryImage,
@@ -2102,7 +2103,21 @@ it.each(['todo_write', 'skill'] as const)('reads session pages with %s', async (
   try {
     db.pragma('foreign_keys=OFF');
     const bytes = source.transaction(() => captureHistory(source).encode())();
-    db.transaction(() => buildQueryTables(db, bytes, { rootUri, send }))();
+    const plan = db.transaction(() => buildQueryTables(db, bytes, { rootUri, send }))();
+    db.transaction(() => restoreHistory(db, bytes, new Map(), plan))();
+    for (const [name, order] of [
+      ['events_decoded', 'position'],
+      ['model_requests_decoded', 'generation,request_id'],
+      ['session_messages_decoded', 'generation,message_id'],
+      ['tool_calls_decoded', 'generation,tool_call_id'],
+      ['tool_executions_decoded', 'generation,attempt_id'],
+    ]) {
+      const sql = 'SELECT * FROM ' + name + ' ORDER BY ' + order;
+      expect(db.prepare(sql).safeIntegers().all()).toEqual(source.prepare(sql).safeIntegers().all());
+    }
+    expect(db.prepare('SELECT * FROM archive_causes ORDER BY position').safeIntegers().all()).toEqual(
+      source.prepare('SELECT * FROM causal_facts ORDER BY position').safeIntegers().all(),
+    );
     const queryFields = `SELECT run_id,agent_session_id,
       json_extract(config_json,'$.modeRef') mode,
       json_extract(config_json,'$.checkpoint.sourceRunId') source
@@ -2116,6 +2131,60 @@ it.each(['todo_write', 'skill'] as const)('reads session pages with %s', async (
         ('command_receipts','steps','model_requests','tool_calls','session_messages','tool_executions')
       ORDER BY 1,2`;
     expect(db.prepare(keys).all()).toEqual(source.prepare(keys).all());
+    // Update an archived row without changing the referenced payload.
+    // The durable overlay must be usable without either the cache or its
+    // column functions, including by the full backup/export reader.
+    const packed = filename + '.columns';
+    const disk = new Sqlite(packed);
+    try {
+      disk.exec(packedSchema);
+      disk.prepare('INSERT INTO saturn_archive VALUES(1,?)').run(bytes);
+    } finally {
+      disk.close();
+    }
+    const query = 'SELECT * FROM session_messages_decoded ORDER BY generation,message_id';
+    const expectedMessages = source.prepare(query).all();
+    for (const hit of [false, true]) {
+      const cached = connectHistory(packed, false, 0);
+      try {
+        expect(usedQueryImage(cached)).toBe(hit);
+        cached.pragma('foreign_keys=OFF');
+        cached.transaction(() => hydrateArchive(cached)).immediate();
+        await pendingQueryImage(cached);
+        cached.pragma('foreign_keys=ON');
+        expect(cached.prepare(query).all()).toEqual(expectedMessages);
+        if (!hit) {
+          expect(
+            cached.prepare(`SELECT 1 FROM session_messages WHERE message_json LIKE '"saturn-cell:%'`).get(),
+          ).toBeDefined();
+          cached.exec('UPDATE session_messages SET role=role');
+          expect(
+            cached
+              .prepare(
+                `SELECT 1 FROM durable.saturn_overlay WHERE instr(row_data,CAST('saturn-cell:' AS BLOB))>0`,
+              )
+              .get(),
+          ).toBeUndefined();
+        }
+      } finally {
+        cached.close();
+      }
+    }
+    await rm(packed + '.query-cache');
+    const complete = openHistoryReader(packed);
+    try {
+      expect(complete.prepare(query).all()).toEqual(expectedMessages);
+      expect(complete.pragma('foreign_key_check')).toEqual([]);
+    } finally {
+      complete.close();
+    }
+    const corrupt = new Sqlite(packed);
+    try {
+      corrupt.exec("INSERT INTO saturn_overlay VALUES('events',1,NULL)");
+      expect(() => openHistoryReader(packed)).toThrow('Invalid event archive overlay');
+    } finally {
+      corrupt.close();
+    }
     if (toolName === 'skill') expect(send).not.toHaveBeenCalled();
     else {
       expect(send).toHaveBeenCalledOnce();
@@ -2310,7 +2379,7 @@ it('keeps the latest session time across image reuse, replay, out-of-order appen
         .all()
         .map((row) => String(row.name));
       const source = db
-        .prepare('SELECT * FROM events WHERE session_id=? ORDER BY position LIMIT 1')
+        .prepare('SELECT * FROM events_decoded WHERE session_id=? ORDER BY position LIMIT 1')
         .get(sessionId)!;
       const insert = db.prepare('INSERT INTO events VALUES(' + fields.map(() => '?').join(',') + ')');
       function append(seq: number, at: string) {
@@ -2391,6 +2460,21 @@ it('reuses the immutable query image, reapplies live rows and ignores damaged or
       db.pragma('foreign_keys=OFF');
       db.transaction(() => hydrateArchive(db)).immediate();
       expect(verifiedQueryImage(db)).toBe(verified);
+      const envelope = db
+        .prepare('SELECT command_hash,actor_json,recorded_at,links_json FROM events_decoded WHERE position=1')
+        .get();
+      const complete = openHistoryReader(filename);
+      try {
+        expect(envelope).toEqual(
+          complete
+            .prepare(
+              'SELECT command_hash,actor_json,recorded_at,links_json FROM events_decoded WHERE position=1',
+            )
+            .get(),
+        );
+      } finally {
+        complete.close();
+      }
       const uniqueKeys = db
         .prepare("SELECT name FROM pragma_index_list('events') WHERE [unique]=1")
         .all()

@@ -1,4 +1,5 @@
 import { fileURLToPath } from 'node:url';
+import { columnArchives } from './archive-columns.js';
 import { updatePackedPreview } from './archive-preview.js';
 import { fork, spawn, type ChildProcess } from 'node:child_process';
 import {
@@ -880,7 +881,11 @@ function journalStatement(sql: string): Statement {
   return statement;
 }
 
-const causalIndex = new CausalIndex(journalStatement, () => archiveContexts.get(db)?.indexedAfter);
+const causalIndex = new CausalIndex(
+  journalStatement,
+  () => archiveContexts.get(db)?.indexedAfter,
+  () => columnArchives.has(db),
+);
 
 function commitBatch(batch: readonly WriteRequest[]): void {
   let next = state;
@@ -1211,7 +1216,7 @@ function rebuildProjection(through?: EventPosition) {
       db.exec(`DELETE FROM event_streams;
       INSERT INTO event_streams SELECT scope_kind,stream_id,MAX(stream_seq) FROM events GROUP BY scope_kind,stream_id;
       DELETE FROM command_receipts;
-      INSERT INTO command_receipts SELECT command_id,MIN(command_hash),COUNT(*),MIN(position),MAX(position) FROM events GROUP BY command_id;`);
+      INSERT INTO command_receipts SELECT command_id,MIN(command_hash),COUNT(*),MIN(position),MAX(position) FROM events_decoded GROUP BY command_id;`);
       db.prepare("UPDATE projection_generations SET status='retired' WHERE status='active'").run();
       db.prepare("UPDATE projection_generations SET status='active' WHERE generation=?").run(target);
       db.prepare(

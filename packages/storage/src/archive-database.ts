@@ -4,6 +4,8 @@ import {
   readQueryImage,
   writeQueryImage,
 } from './archive-image-cache.js';
+import { ArchiveReader } from './archive-values.js';
+import { columnArchives, projectedFields } from './archive-columns.js';
 import { createHash } from 'node:crypto';
 import { previewSchema } from './archive-preview.js';
 import { sessionClocks } from './archive-context.js';
@@ -137,7 +139,16 @@ function prepareBase(
   const bytes = disk.prepare('SELECT data FROM saturn_archive WHERE id=1').get()?.data;
   if (!Buffer.isBuffer(bytes) || !bytes.subarray(-32).equals(key)) return;
   try {
-    return buildQueryImage(filename, (db) => buildQueryTables(db, bytes, preview), concurrent);
+    return buildQueryImage(
+      filename,
+      (db) => {
+        const reader = new ArchiveReader(bytes, 'consume');
+        // This SELECT returned a private BLOB. The reader now owns separate
+        // decoded blocks. Hydration checks the durable bytes again under lock.
+        return buildQueryTables(db, reader, preview);
+      },
+      concurrent,
+    );
   } catch (error) {
     // A filesystem may prohibit named scratch files or writing after unlink.
     // Let SQLite choose its normal temporary directory in that case.
@@ -258,7 +269,7 @@ export function hydrateArchive(db: Database, source = db): void {
     });
   }
   // Re-check inside the transaction: a compactor can replace the base after connect.
-  const digest = bytes.subarray(-32);
+  const digest = Buffer.from(bytes.subarray(-32));
   if (hasQueryBase(db) && !connection.key?.equals(digest)) throw new Error('Stale query image');
   const prepared = connection.prepared;
   const image =
@@ -266,19 +277,13 @@ export function hydrateArchive(db: Database, source = db): void {
     (connection.key
       ? (plan: StartupState) => {
           connection.building = plan;
-          connection.pending = writeQueryImage(connection.filename, Buffer.from(digest), db, plan);
+          connection.pending = writeQueryImage(connection.filename, digest, db, plan);
         }
       : undefined);
-  const layout = restoreHistory(db, bytes, changes, image, connection.preview);
+  const layout = restoreHistory(db, bytes, changes, image, connection.preview, 'consume');
   if (prepared?.blocks) {
     connection.building = prepared.plan;
-    connection.pending = writeQueryImage(
-      connection.filename,
-      Buffer.from(digest),
-      db,
-      prepared.plan,
-      prepared.blocks,
-    );
+    connection.pending = writeQueryImage(connection.filename, digest, db, prepared.plan, prepared.blocks);
     prepared.blocks = undefined;
   }
   if (signature && !connection.enforcingOverlay) {
@@ -299,9 +304,11 @@ function trackArchiveWrites(db: Database, layout: ReturnType<typeof restoreHisto
   for (const { name, columns, rowKey } of layout) {
     const table = quoteIdentifier(name);
     const key = quoteIdentifier(rowKey);
-    const fields = (rowKey === 'rowid' ? ['rowid', ...columns] : columns).map(
-      (col) => 'NEW.' + quoteIdentifier(col),
-    );
+    const projected = columnArchives.has(db) ? projectedFields(name) : undefined;
+    const fields = (rowKey === 'rowid' ? ['rowid', ...columns] : columns).map((col) => {
+      const value = 'NEW.' + quoteIdentifier(col);
+      return projected?.includes(col) ? 'saturn_expand_cell(' + value + ')' : value;
+    });
     const write = (row: string, data: string) => `INSERT INTO saturn_overlay(table_name,row_key,row_data)
       VALUES('${name}',${row}.${key},${data}) ON CONFLICT(table_name,row_key) DO UPDATE SET row_data=excluded.row_data;`;
     for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
