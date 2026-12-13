@@ -2294,9 +2294,25 @@ it('reuses the immutable query image, reapplies live rows and ignores damaged or
     await update.close();
   }
   await check(true, 'updated', 2, false);
+  const invalidDigest = Buffer.from(bytes);
+  invalidDigest[0] = invalidDigest[0]! ^ 1;
+  await writeFile(cache, invalidDigest);
+  await check(false, 'changed', 2);
   await writeFile(cache, bytes.subarray(0, 32));
   await check(false, 'changed', 2);
-  await compactSqliteHistory(filename);
+  // A compactor can replace the archive while the next Host prepares its private tables.
+  if (process.platform !== 'win32') await rm(cache);
+  const stale = connectHistory(filename, false, 0);
+  try {
+    await compactSqliteHistory(filename);
+    expect(() => stale.transaction(() => hydrateArchive(stale)).immediate()).toThrow('Stale query image');
+    expect(pendingQueryImage(stale)).toBeUndefined();
+  } finally {
+    stale.close();
+  }
+  expect(
+    (await readdir(dir)).filter((name) => name.includes('.query-') && !name.endsWith('.query-cache')),
+  ).toEqual([]);
   await check(false, 'changed', 2);
   await check(true, 'changed', 2);
   await rm(dir, { recursive: true, force: true });

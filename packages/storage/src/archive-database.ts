@@ -1,10 +1,11 @@
-import { readQueryImage, writeQueryImage } from './archive-image-cache.js';
+import { buildQueryImage, readQueryImage, writeQueryImage } from './archive-image-cache.js';
 import { createHash } from 'node:crypto';
 import { previewSchema } from './archive-preview.js';
 import { existsSync } from 'node:fs';
 import { deserialize, serialize } from 'node:v8';
 import { Sqlite, type Database, type SqlValue } from './driver.js';
 import {
+  buildQueryTables,
   quoteIdentifier,
   restoreHistory,
   tableLayout,
@@ -23,6 +24,7 @@ const connections = new WeakMap<
     plan?: StartupState | undefined;
     fingerprint?: string;
     building?: StartupState;
+    prepared?: ReturnType<typeof buildQueryImage>;
     pending?: Promise<void>;
   }
 >();
@@ -68,32 +70,62 @@ export function usedQueryImage(db: Database) {
   return !!connections.get(db)?.plan;
 }
 
+export function hasQueryBase(db: Database) {
+  const connection = connections.get(db);
+  return !!(connection?.plan || connection?.prepared);
+}
+
+function prepareBase(disk: Database, filename: string, key: Buffer) {
+  if (process.platform === 'win32') return;
+  const bytes = disk.prepare('SELECT data FROM saturn_archive WHERE id=1').get()?.data;
+  if (!Buffer.isBuffer(bytes) || !bytes.subarray(-32).equals(key)) return;
+  try {
+    return buildQueryImage(filename, (db) => buildQueryTables(db, bytes));
+  } catch (error) {
+    // A filesystem may prohibit named scratch files or writing after unlink.
+    // Let SQLite choose its normal temporary directory in that case.
+    if (
+      /^(EACCES|ENOSPC|EPERM|EROFS|SQLITE_(CANTOPEN|IOERR|FULL))/.test(
+        String((error as NodeJS.ErrnoException)?.code),
+      )
+    )
+      return;
+    throw error;
+  }
+}
+
 export function connectHistory(filename: string, readonly = false, cacheMinBytes?: number): Database {
   if (!existsSync(filename) && !readonly) return new Sqlite(filename);
   const disk = new Sqlite(filename, { readonly, fileMustExist: true });
   if (!isPackedFile(disk)) return disk;
   let key: Buffer | undefined;
+  let cached: ReturnType<typeof readQueryImage>;
+  let prepared: ReturnType<typeof prepareBase>;
   try {
     if (cacheMinBytes !== undefined && !readonly) {
       const row = disk
         .prepare('SELECT substr(data,-32) AS digest FROM saturn_archive WHERE id=1 AND length(data)>=?')
         .get(cacheMinBytes);
-      if (Buffer.isBuffer(row?.digest)) key = row.digest;
+      if (Buffer.isBuffer(row?.digest)) {
+        key = Buffer.from(row.digest);
+        cached = readQueryImage(filename, key);
+        if (!cached) prepared = prepareBase(disk, filename, key);
+      }
     }
   } finally {
     disk.close();
   }
-  const cached = key && readQueryImage(filename, key);
+
   // An empty filename gives SQLite a private temporary database which may
   // spill pages under pressure during the initial, uncached restore.
-  const db = cached?.db ?? new Sqlite(key ? '' : ':memory:');
+  const db = cached?.db ?? prepared?.db ?? new Sqlite(key ? '' : ':memory:');
   try {
-    if (key && !cached) {
+    if (key && !cached && !prepared) {
       db.pragma('main.cache_size=-32768');
       db.pragma('main.journal_mode=MEMORY');
     }
     db.prepare('ATTACH DATABASE ? AS durable').run(filename);
-    connections.set(db, { filename, readonly, key, plan: cached?.plan });
+    connections.set(db, { filename, readonly, key, plan: cached?.plan, ...(prepared && { prepared }) });
     return db;
   } catch (error) {
     db.close();
@@ -145,8 +177,10 @@ export function hydrateArchive(db: Database, source = db): void {
   }
   // Re-check inside the transaction: a compactor can replace the base after connect.
   const digest = bytes.subarray(-32);
-  if (connection.plan && !connection.key?.equals(digest)) throw new Error('Stale query image');
+  if (hasQueryBase(db) && !connection.key?.equals(digest)) throw new Error('Stale query image');
+  const prepared = connection.prepared;
   const image =
+    prepared?.plan ??
     connection.plan ??
     (connection.key
       ? (plan: StartupState) => {
@@ -155,6 +189,17 @@ export function hydrateArchive(db: Database, source = db): void {
         }
       : undefined);
   const layout = restoreHistory(db, bytes, changes, image);
+  if (prepared?.blocks) {
+    connection.building = prepared.plan;
+    connection.pending = writeQueryImage(
+      connection.filename,
+      Buffer.from(digest),
+      db,
+      prepared.plan,
+      prepared.blocks,
+    );
+    prepared.blocks = undefined;
+  }
   if (signature) {
     // Publishing a compaction re-emits these two rows. Hash their effective
     // contents so identical replacements still match the checked staged image.
@@ -212,9 +257,15 @@ export function openHistoryReader(filename: string, prewarm = false) {
     // live Host publishes an archive between opening a reader and its first query.
     source.exec('BEGIN');
     if (!isPackedFile(source)) return source;
-    const db = new Sqlite(prewarm ? '' : ':memory:');
+    const key = prewarm
+      ? source
+          .prepare('SELECT substr(data,-32) AS digest FROM saturn_archive WHERE id=1 AND length(data)>=?')
+          .get(queryCacheMinBytes)?.digest
+      : undefined;
+    const prepared = Buffer.isBuffer(key) ? prepareBase(source, filename, key) : undefined;
+    const db = prepared?.db ?? new Sqlite(prewarm ? '' : ':memory:');
     try {
-      connections.set(db, { filename, readonly: true, prewarm });
+      connections.set(db, { filename, readonly: true, prewarm, ...(prepared && { prepared }) });
       db.pragma('foreign_keys=OFF');
       db.transaction(() => hydrateArchive(db, source))();
       db.pragma('foreign_keys=ON');

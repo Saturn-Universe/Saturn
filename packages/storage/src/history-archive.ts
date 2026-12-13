@@ -161,6 +161,15 @@ function startupProjection(plan: StartupState, decode: (token: number) => unknow
   return state as unknown as ProjectionState;
 }
 
+export function buildQueryTables(db: Database, bytes: Buffer) {
+  const reader = new ArchiveReader(bytes);
+  const directory = reader.get(reader.roots.at(-1)!) as ArchiveDirectory;
+  const plan = planStartup(reader, directory);
+  const base = startupProjection(plan, (token) => reader.get(token));
+  restoreTables(db, reader, directory, base, new Map());
+  return plan;
+}
+
 export function restoreHistory(
   db: Database,
   bytes: Buffer,
@@ -240,15 +249,10 @@ function restoreTables(
     if (name === 'schema_migrations' || name === 'checkpoints') continue;
     const range = directory.tables[name];
     const sqlColumns = rowKey === 'rowid' ? ['rowid', ...columns] : columns;
-    const insert = db.prepare(
-      'INSERT INTO ' +
-        quoteIdentifier(name) +
-        '(' +
-        sqlColumns.map(quoteIdentifier).join(',') +
-        ') VALUES (' +
-        sqlColumns.map(() => '?').join(',') +
-        ')',
-    );
+    const prefix =
+      'INSERT INTO ' + quoteIdentifier(name) + '(' + sqlColumns.map(quoteIdentifier).join(',') + ') VALUES ';
+    const tuple = '(' + sqlColumns.map(() => '?').join(',') + ')';
+    const insert = db.prepare(prefix + tuple);
     const overlay = changes.get(name);
     if (range) {
       const fields = rowKey === 'rowid' ? ['archive_rowid', ...columns] : columns;
@@ -256,6 +260,12 @@ function restoreTables(
         throw new Error('Invalid archived table layout');
       const keyIndex = rowKey === 'rowid' ? 0 : fields.indexOf(rowKey);
       const typeIndex = fields.indexOf('event_type');
+      // Amortize JS/native transitions while bounding the number of bound parameters.
+      const batchSize = Math.min(32, Math.floor(999 / fields.length));
+      const batch =
+        batchSize > 1 && range.count >= batchSize
+          ? db.prepare(prefix + Array(batchSize).fill(tuple).join(','))
+          : undefined;
       const values: SqlValue[] = [];
       for (let i = range.start; i < range.start + range.count; i++) {
         const token = reader.roots[i]!;
@@ -263,17 +273,23 @@ function restoreTables(
           const key = unpackCell(reader.get(reader.column(token, keyIndex)));
           if (overlay.has(Buffer.isBuffer(key) ? key.toString('hex') : BigInt(String(key)))) continue;
         }
+        const offset = values.length;
         for (let j = 0; j < fields.length; j++) {
           const cell = reader.column(token, j);
-          values[j] =
+          values[offset + j] =
             name === 'events' && fields[j] === 'payload_json'
-              ? values[typeIndex] === 'message.user.added'
+              ? values[offset + typeIndex] === 'message.user.added'
                 ? JSON.stringify(reader.get(cell))
                 : packedPayloadPrefix + cell + '"'
               : unpackCell(reader.get(cell));
         }
-        insert.run(...values);
+        if (!batch || values.length === batchSize * fields.length) {
+          (batch ?? insert).run(...values);
+          values.length = 0;
+        }
       }
+      for (let i = 0; i < values.length; i += fields.length)
+        insert.run(...values.slice(i, i + fields.length));
     } else if (name !== 'blobs') throw new Error('Missing archived table: ' + name);
     for (const row of overlay?.values() ?? []) if (row.values) insert.run(...row.values);
   }

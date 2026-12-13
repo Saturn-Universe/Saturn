@@ -4,6 +4,7 @@ import { fork, spawn, type ChildProcess } from 'node:child_process';
 import {
   isPackedFile,
   usedQueryImage,
+  hasQueryBase,
   verifiedQueryImage,
   markQueryImageVerified,
   pendingQueryImage,
@@ -114,7 +115,9 @@ const DATABASE_BUSY_TIMEOUT_MS = 5000;
 const REQUEST_BUSY_TIMEOUT_MS = 100;
 const WAL_CHECKPOINT_BYTES = 2 * 1024 * 1024;
 mkdirSync(path.dirname(options.filename), { recursive: true });
+const connectingAt = performance.now();
 let db = connectHistory(options.filename, false, options.autoCompact ? queryCacheMinBytes : undefined);
+const archiveConnectMs = isArchiveConnection(db) ? performance.now() - connectingAt : 0;
 const artifactStore = new LocalArtifactStore(options.artifactRoot);
 let epoch = 0;
 let generation = 1;
@@ -718,7 +721,7 @@ async function open() {
   } catch (error) {
     // An offline compactor may have published after this connection was opened.
     // Retry a rejected cache exactly once using the authoritative archive.
-    if (!usedQueryImage(db) && (isArchiveConnection(db) || !isPackedFile(db))) throw error;
+    if (!hasQueryBase(db) && (isArchiveConnection(db) || !isPackedFile(db))) throw error;
     db.close();
     db = connectHistory(options.filename);
     resetReaders();
@@ -729,7 +732,7 @@ async function openDatabase() {
   db.pragma(`busy_timeout=${DATABASE_BUSY_TIMEOUT_MS}`);
   db.pragma(isArchiveConnection(db) ? 'foreign_keys=OFF' : 'foreign_keys=ON');
   db.pragma('page_size=4096');
-  if (!usedQueryImage(db)) db.pragma('auto_vacuum=INCREMENTAL');
+  if (!hasQueryBase(db)) db.pragma('auto_vacuum=INCREMENTAL');
   await enableWriteAheadLog();
   // Reuse OS-backed pages for integrity scans and recovery reads. SQLite caps
   // the mapping at the database size and falls back to ordinary reads.
@@ -744,7 +747,7 @@ async function openDatabase() {
       if (isArchiveConnection(db)) {
         const started = performance.now();
         hydrateArchive(db);
-        archiveHydrationMs = Math.round(performance.now() - started);
+        archiveHydrationMs = Math.round(archiveConnectMs + performance.now() - started);
       }
       if (
         initializeDatabaseSchema(db, () => {
