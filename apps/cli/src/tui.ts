@@ -309,6 +309,7 @@ export interface OrbitalViewModel extends SlashCommandContext {
   readonly composerScrollOffset?: number | undefined;
   readonly queuedCount?: number | undefined;
   readonly queuedPrompt?: { readonly text: string; readonly count: number } | undefined;
+  readonly queueFeedback?: 'pending' | 'accepted' | 'returned' | undefined;
   readonly sideQuestion?: SideQuestion | undefined;
   readonly paletteDismissed?: boolean | undefined;
   readonly paletteState?: PaletteState | undefined;
@@ -646,7 +647,8 @@ function renderActivityLine(model: OrbitalViewModel, cols: number, p: Painter): 
       ? `${liveMemberId} · ${agentStatus(live, now)}`
       : [model.thinking?.label ?? 'Saturn Orbiting', runElapsed].filter(Boolean).join(' · ');
 
-  const queueLabel = (model.queuedCount ?? 0) > 0 ? `排队 ${model.queuedCount}` : undefined;
+  const queueLabel =
+    !model.queuedPrompt && (model.queuedCount ?? 0) > 0 ? `排队 ${model.queuedCount}` : undefined;
   const label = [baseLabel, queueLabel].filter(Boolean).join(' · ');
 
   const spinnerColor =
@@ -2477,6 +2479,52 @@ function renderFeedPane(
   };
 }
 
+// Keep the transcript and cursor stationary as messages enter and leave the queue.
+function renderComposerFooter(
+  model: OrbitalViewModel,
+  cols: number,
+  p: Painter,
+  border: (text: string) => string,
+) {
+  const queue = model.queuedPrompt;
+  const feedback = model.queueFeedback;
+  if ((!model.activeRun && !model.thinking) || (!queue && !feedback))
+    return border('╰' + '─'.repeat(cols - 2) + '╯');
+
+  const inputBusy =
+    model.buffer ||
+    model.approvalPrompt ||
+    model.startupSelection ||
+    model.choicePicker ||
+    model.secretPrompt ||
+    model.sideQuestion ||
+    model.providerWizard;
+  let action = '';
+  if (feedback === 'pending') action = p.cyan(model.winpty ? '插队中...' : '插队中…');
+  else if (feedback === 'accepted') action = p.green('✓ 已插队');
+  else if (feedback === 'returned') action = p.yellow('已放回队列');
+  else if (!inputBusy) action = p.dim(cols < 25 ? '↵ 插队' : 'Enter 插队');
+
+  // Reserve both corners and at least one rule between the preview and the action.
+  const space = cols - 2 - (action ? stringDisplayWidth(action) + 3 : 0);
+  let left = '';
+  if (queue && space >= 8) {
+    let label = queue.count > 1 ? '待发 ' + queue.count : '待发';
+    if (stringDisplayWidth(label) > space - 4) label = '待发';
+    // Omit a fragment that would crowd the shortcut on narrow terminals.
+    const budget = Math.min(48, space - stringDisplayWidth(label) - 8);
+    let preview = '';
+    if (budget >= 10) {
+      const plain = terminalText(queue.text.slice(0, 256)).replace(/\s+/g, ' ').trim();
+      const clipped = queue.text.length > 256 || stringDisplayWidth(plain) > budget;
+      preview = clipped ? truncateDisplay(plain, budget - 1) + (model.winpty ? '~' : '…') : plain;
+    }
+    left = border('─ ') + p.cyan(label) + (preview ? '  ' + p.dim(preview) : '') + ' ';
+  }
+  const rule = border('─'.repeat(space - stringDisplayWidth(left)));
+  return border('╰') + left + rule + (action ? ' ' + action + border(' ─') : '') + border('╯');
+}
+
 function renderInputDock(
   model: OrbitalViewModel,
   cols: number,
@@ -2511,29 +2559,11 @@ function renderInputDock(
   const suffixBadges = [sandboxBadge, model.permissionMode].filter(Boolean).join(' · ');
   const borderColor = (text: string) => roleText('composer.border', text, p.colored);
   const promptColor = (text: string) => roleText('composer.prompt', text, p.colored);
-  const botBorder = borderColor(`╰${'─'.repeat(Math.max(0, cols - 2))}╯`);
 
   const innerWidth = Math.max(4, cols - 8);
   const showActivity =
     maxDockLines >= 4 && (model.detaching || ((model.activeRun || model.thinking) && !model.approvalPrompt));
   const headerLines = showActivity ? [renderActivityLine(model, cols, p)] : [];
-  if (maxDockLines - headerLines.length >= 4 && (model.activeRun || model.thinking) && model.queuedPrompt) {
-    const { text, count } = model.queuedPrompt;
-    const prefix = `↳ Queued (${count}): "`;
-    const suffix = `"${count > 1 ? ` (+${count - 1})` : ''} · Enter 插队`;
-    const budget = Math.max(0, cols - stringDisplayWidth(prefix + suffix));
-    const plain = terminalText(text).replace(/\s+/g, ' ').trim();
-    const summary =
-      stringDisplayWidth(plain) <= budget
-        ? plain
-        : budget > 0
-          ? truncateDisplay(plain, budget - 1) + '…'
-          : '';
-    const line = budget
-      ? prefix + summary + suffix
-      : `↳ Queued (${count})${count > 1 ? ` (+${count - 1})` : ''}: ${plain}`;
-    headerLines.push(p.dim(fitCell(line, cols)));
-  }
   const framed = maxDockLines >= 3;
   const borderRows = framed ? 2 : 0;
   const inputTop = headerLines.length + (framed ? 1 : 0);
@@ -2637,7 +2667,7 @@ function renderInputDock(
   const title = `╭${titleText}${'─'.repeat(topFill)}${scrollTag}╮`;
   const topBorder = borderColor(model.winpty ? winptyLabel(title) : title);
   const lines: string[] = [...headerLines, ...(framed ? [topBorder] : []), ...inputLines];
-  if (framed) lines.push(botBorder);
+  if (framed) lines.push(renderComposerFooter(model, cols, p, borderColor));
 
   const board =
     dockStatus.board && dockStatus.board.row <= status.length
@@ -2975,6 +3005,14 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     value !== null && value.trim().length > 0 && !value.trimStart().startsWith('/');
   let submissionWaiter: ((value: string | null) => void) | undefined;
   let steeringQueuedPrompt = false;
+  let steerResult: 'accepted' | 'returned' | undefined;
+  let steerTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function clearSteerResult() {
+    clearTimeout(steerTimer);
+    steerTimer = undefined;
+    steerResult = undefined;
+  }
   let approvalWaiter: ((value: 'y' | 'n' | 'd' | null) => void) | undefined;
   let choiceWaiter: ((id: string | null) => void) | undefined;
   let resumePicker:
@@ -3033,6 +3071,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       composerScrollOffset,
       queuedCount: telemetry.queuedCount ?? prompts.length,
       queuedPrompt: prompts.length ? { text: prompts[0]!, count: prompts.length } : undefined,
+      queueFeedback: steeringQueuedPrompt ? 'pending' : steerResult,
       paletteDismissed,
       paletteState: getPaletteState(),
       paletteIndex,
@@ -3730,9 +3769,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       submissionQueue.push(value);
       if (telemetry.startupSelection) queueRender();
       if (value?.trim() && (telemetry.activeRun || telemetry.thinking)) {
-        statusHint = isPrompt(value)
-          ? `已加入队列（${submissionQueue.filter(isPrompt).length}）`
-          : '命令已加入队列，当前任务暂停或结束后执行';
+        if (!isPrompt(value)) statusHint = '命令已加入队列，当前任务暂停或结束后执行';
         renderNow();
       }
     }
@@ -3796,6 +3833,15 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
           steeringQueuedPrompt = false;
           if (left) return;
           if (!accepted) submissionQueue.splice(queueIndex, 0, queued ?? text);
+          if (!submissionWaiter && (telemetry.activeRun || telemetry.thinking)) {
+            clearSteerResult();
+            steerResult = accepted ? 'accepted' : 'returned';
+            steerTimer = setTimeout(() => {
+              clearSteerResult();
+              if (!left) queueRender();
+            }, 1800);
+            steerTimer.unref();
+          }
           // A finished Run may already be waiting for the next submission.
           if (submissionWaiter && submissionQueue.length > 0) {
             const resolve = submissionWaiter;
@@ -3908,6 +3954,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       disarmCtrlC();
     }
     statusHint = undefined;
+    clearSteerResult();
 
     if (providerWizard) {
       providerWizard.handleKey(str, key);
@@ -4570,6 +4617,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     leave() {
       if (!entered || left) return terminalHandoff;
       left = true;
+      clearSteerResult();
       closeSideQuestion();
       disarmCtrlC();
       clearDragScroll();
@@ -4687,6 +4735,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     },
 
     updateTelemetry(patch) {
+      if (patch.activeRun === false) clearSteerResult();
       if ('operatorRequests' in patch && patch.operatorRequests !== telemetry.operatorRequests) {
         feedLayout.invalidate(feed.historyPreview.length ? 0 : feed.entries.length);
         if (feed.scrollOffset > 0 && patch.operatorRequests?.length) feed.newFeedOutput = true;
