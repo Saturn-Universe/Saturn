@@ -7,6 +7,7 @@ import {
   hasQueryBase,
   verifiedQueryImage,
   markQueryImageVerified,
+  verifyPreparedBase,
   pendingQueryImage,
   queryCacheMinBytes,
   attachArchiveWriter,
@@ -54,6 +55,7 @@ import {
   coreProjectionVersion,
   initialProjection,
   projectBatchWithChanges,
+  transferableProjection,
   sessionHasActiveRun,
   type ProjectionState,
 } from '@saturn-universe/projections';
@@ -72,7 +74,8 @@ import {
 } from './projection-checkpoint.js';
 import { decodeCommit } from './validation.js';
 import { databaseHead, eventFromRow, safeCount, readCompleteEventLog, replayTail } from './event-log.js';
-import type { CheckpointReply } from './checkpoint-worker.js';
+import type { CheckpointReply, CheckpointRequest } from './checkpoint-worker.js';
+import { collectDelta } from './checkpoint-frames.js';
 import { CausalIndex } from './journal-causality.js';
 import {
   LocalArtifactStore,
@@ -279,7 +282,11 @@ async function publishArchive(image: PreparedArchive) {
         generation,
       );
     }).immediate();
-    archiveContexts.set(db, { base: state, stateHash: image.stateHash });
+    archiveContexts.set(db, {
+      base: state,
+      stateHash: image.stateHash,
+      indexedAfter: archiveContexts.get(db)?.indexedAfter,
+    });
     checkpoint = checkpointMark(state.through, LARGE_CHECKPOINT_BYTES);
   } catch (error) {
     if (!installed && db !== original) {
@@ -335,6 +342,12 @@ async function encodeCheckpoint(target: CheckpointTarget): Promise<CheckpointDat
   // During close all prior writes have drained. This worker already owns the exact final state.
   if (closingCheckpoints)
     return encodeProjectionCheckpoint(state, target.generation, archiveContexts.get(db));
+  // Capture exactly this immutable state before the next journal append.
+  // Reopening a packed DB in the checkpoint worker would rebuild all its tables.
+  const archive = archiveContexts.get(db);
+  const request: CheckpointRequest = archive
+    ? { ...target, delta: { changes: collectDelta(state, archive.base), hash: archive.stateHash } }
+    : target;
   const worker = (checkpointWorker ??= new Worker(new URL('./checkpoint-worker.js', import.meta.url), {
     workerData: options.filename,
   }));
@@ -355,7 +368,12 @@ async function encodeCheckpoint(target: CheckpointTarget): Promise<CheckpointDat
       worker.off('message', onMessage).off('error', onError).off('exit', onExit);
     }
     worker.once('message', onMessage).once('error', onError).once('exit', onExit);
-    worker.postMessage(target);
+    try {
+      worker.postMessage(request);
+    } catch (error) {
+      cleanup();
+      reject(error);
+    }
   });
 }
 
@@ -506,7 +524,7 @@ const commands = {
       .all(runId, BigInt(after), BigInt(through), limit)
       .map(eventFromRow);
   },
-  snapshot: () => ({ generation, state }),
+  snapshot: () => ({ generation, state: transferableProjection(state) }),
   sessionHistory: (command: Parameters<typeof readSessionHistory>[3]) =>
     readSessionHistory(db, state, generation, command),
   sessionList: (command: Parameters<typeof readSessionList>[3], sessionIds?: readonly string[]) =>
@@ -681,6 +699,9 @@ const commands = {
     if (
       checkpointRequested ||
       shouldCheckpoint() ||
+      // The packed delta contains only writes since compaction. Saving a
+      // short tail on clean shutdown avoids replaying it on every restart.
+      (archiveContexts.has(db) && state.through !== checkpoint.position) ||
       BigInt(state.through) - BigInt(checkpoint.position) >= 256n
     )
       await startCheckpoint();
@@ -738,7 +759,8 @@ async function open() {
 }
 async function openDatabase() {
   db.pragma(`busy_timeout=${DATABASE_BUSY_TIMEOUT_MS}`);
-  db.pragma(isArchiveConnection(db) ? 'foreign_keys=OFF' : 'foreign_keys=ON');
+  db.pragma(isArchiveConnection(db) && !hasQueryBase(db) ? 'foreign_keys=OFF' : 'foreign_keys=ON');
+  verifyPreparedBase(db, verify);
   db.pragma('page_size=4096');
   if (!hasQueryBase(db)) db.pragma('auto_vacuum=INCREMENTAL');
   await enableWriteAheadLog();
@@ -855,7 +877,7 @@ function journalStatement(sql: string): Statement {
   return statement;
 }
 
-const causalIndex = new CausalIndex(journalStatement);
+const causalIndex = new CausalIndex(journalStatement, () => archiveContexts.get(db)?.indexedAfter);
 
 function commitBatch(batch: readonly WriteRequest[]): void {
   let next = state;
@@ -1207,8 +1229,9 @@ function verify(database: Database, reuseCheckedImage = false) {
   const [major, minor, patch] = sqliteVersion.split('.').map(Number);
   if (major! < 3 || (major === 3 && (minor! < 51 || (minor === 51 && patch! < 3))))
     throw new RuntimeError('UNSUPPORTED_SQLITE', 'SQLite 3.51.3 or newer required');
-  // Explicit verification and backups always scan all tables. At startup an
-  // unchanged verified snapshot only needs the durable store and fresh lease checked.
+  // Explicit verification and backups always scan all tables. At startup a
+  // verified base with SQL-enforced changes only needs the durable store and
+  // fresh lease checked. Deferred FK failures roll back the opening transaction.
   const quickCheck = String(
     database.prepare(reuseCheckedImage ? 'PRAGMA main.quick_check(host_leases)' : 'PRAGMA quick_check').get()!
       .quick_check,

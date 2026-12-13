@@ -2,6 +2,7 @@ import { expect, it, vi } from 'vitest';
 import {
   copyProjectionCollection,
   deferredCollection,
+  transferableProjection,
   initialProjection,
 } from '@saturn-universe/projections';
 import { applyCheckpointDelta, checkpointDelta } from './checkpoint-frames.js';
@@ -57,6 +58,20 @@ it('keeps historical records cold when copying, checkpointing and replaying one 
   expect(restored.terminal.__proto__).toEqual({ token: 4 });
   expect(base.terminal.edited).toEqual({ token: 2 });
   expect(base.terminal.removed).toEqual({ token: 3 });
+
+  const next = copyProjectionCollection(restored.terminal);
+  next.__proto__ = { token: 7 };
+  delete next.added;
+  next.removed = { token: 8 };
+  const delta2 = checkpointDelta({ ...restored, terminal: next }, restored, hash);
+  const rebuilt = applyCheckpointDelta(delta2.compressed, restored, hash).state;
+  expect(Object.keys(rebuilt.terminal).sort()).toEqual(['__proto__', 'edited', 'old', 'removed']);
+  expect(rebuilt.terminal.__proto__).toEqual({ token: 7 });
+  expect(rebuilt.terminal.removed).toEqual({ token: 8 });
+  expect(restored.terminal.added).toEqual({ token: 6 });
+  const transferred = structuredClone(transferableProjection(rebuilt));
+  expect(transferred.terminal.__proto__).toEqual({ token: 7 });
+  expect(stateDigest(transferred)).toBe(stateDigest(rebuilt));
 });
 
 it('reads directory tokens from both small and wide records without expanding child objects', () => {

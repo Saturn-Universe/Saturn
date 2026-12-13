@@ -254,8 +254,28 @@ export function buildQueryTables(db: Database, bytes: Buffer, preview?: PreviewS
   const plan = planStartup(reader, directory);
   const base = startupProjection(plan, (token) => reader.get(token));
   if (preview) previewArchive(reader, directory, base, preview);
-  restoreTables(db, reader, directory, base, new Map());
+  restoreTables(db, reader, directory, base, new Map(), 'startup');
   return plan;
+}
+
+// The overlay isn't stored in dependency order. In SQLite, once a child
+// references a missing parent, each parent insertion can scan unindexed
+// children to resolve deferred constraints. Install parents first, especially
+// events before receipts and causal facts. Cycles still resolve at COMMIT.
+function overlayOrder(db: Database, layout: ReturnType<typeof tableLayout>, changes: ChangesByTable) {
+  const pending = new Map(layout.filter((t) => changes.has(t.name)).map((t) => [t.name, t]));
+  const ordered: typeof layout = [];
+  function visit(name: string) {
+    const table = pending.get(name);
+    if (!table) return;
+    pending.delete(name);
+    for (const parent of db.prepare('PRAGMA foreign_key_list(' + quoteIdentifier(name) + ')').all())
+      visit(String(parent.table));
+    ordered.push(table);
+  }
+  visit('events');
+  for (const name of pending.keys()) visit(name);
+  return ordered;
 }
 
 export function restoreHistory(
@@ -281,19 +301,25 @@ export function restoreHistory(
     ? startupProjection(plan, decode)
     : (reader!.get(reader!.roots[directory!.stateRoot]!) as ProjectionState);
   if (preview && reader && directory) previewArchive(reader, directory, base, preview);
-  archiveContexts.set(db, { base, stateHash: plan?.stateHash ?? directory!.stateHash });
+  archiveContexts.set(db, {
+    base,
+    stateHash: plan?.stateHash ?? directory!.stateHash,
+    indexedAfter: image ? BigInt(base.through) : undefined,
+  });
   db.function('saturn_decode_event', { deterministic: true }, (text: string, blob: Buffer | null) =>
     text.startsWith(packedPayloadPrefix)
       ? JSON.stringify(decode(Number(text.slice(packedPayloadPrefix.length, -1))))
       : decodeEventPayload(text, blob),
   );
-  if (!image) return restoreTables(db, reader!, directory!, base, changes);
+  if (!image) return restoreTables(db, reader!, directory!, base, changes, 'complete');
   const layout =
-    typeof image === 'object' ? tableLayout(db) : restoreTables(db, reader!, directory!, base, new Map());
+    typeof image === 'object'
+      ? tableLayout(db)
+      : restoreTables(db, reader!, directory!, base, new Map(), 'startup');
   if (typeof image === 'function') image(plan!);
   // Overlay values are full replacements. Remove old rows first so swaps of
   // unique keys never collide with a base row waiting to be replaced.
-  for (const { name, columns, rowKey } of layout) {
+  for (const { name, columns, rowKey } of overlayOrder(db, layout, changes)) {
     const rows = changes.get(name);
     if (!rows?.size || name === 'schema_migrations') continue;
     const table = quoteIdentifier(name);
@@ -322,6 +348,7 @@ function restoreTables(
   directory: ArchiveDirectory,
   base: ProjectionState,
   changes: ChangesByTable,
+  indexesFor: 'startup' | 'complete',
 ) {
   initializeDatabaseSchema(db, () => {
     throw new Error('Expected an empty archive query database');
@@ -409,6 +436,19 @@ function restoreTables(
       directory.stateHash,
       directory.generation,
     );
-  for (const index of indexes) db.exec(String(index.sql));
+  // SQLite exports copy their indexes directly from the restored schema.
+  if (indexesFor === 'complete') {
+    for (const index of indexes) db.exec(String(index.sql));
+    return layout;
+  }
+  // These are disposable query tables. Explicit causal references use the
+  // position PK, so only index the writable tail for new runs. Keep every
+  // historical row available to export, rebuild and historical lookups.
+  for (const index of indexes) {
+    if (index.name === 'events_correlation_position' || index.name === 'events_causation') continue;
+    const sql = String(index.sql);
+    db.exec(String(index.name).startsWith('causal_') ? sql + ' AND position>' + BigInt(base.through) : sql);
+  }
+  db.exec('CREATE INDEX archive_session_time ON events(session_id,occurred_at)');
   return layout;
 }

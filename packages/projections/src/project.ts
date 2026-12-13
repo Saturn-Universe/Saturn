@@ -370,34 +370,106 @@ type LazyCollection = {
   materialize(): Record<string, unknown>;
 };
 
-// A shallow spread would evaluate every cold getter on the first new message.
-// Keep the same getters across copies so unchanged records retain identity.
-const deferredCollections = new WeakSet<object>();
+// Share the immutable token directory across batches. Only changed keys and
+// deletions are copied on write, never the full history or a chain of proxies.
+type Dictionary = Record<string, unknown>;
+type DeferredBase = { tokens: Map<string, number>; get: (key: string) => unknown };
+interface DeferredState {
+  base: DeferredBase;
+  writes: Dictionary;
+  removed: Set<string>;
+}
+const deferredCollections = new WeakMap<object, DeferredState>();
 
 export function deferredCollection(entries: [string, number][], decode: (token: number) => unknown) {
-  const values: Record<string, unknown> = Object.create(null);
-  for (const [key, token] of entries) {
-    let cached: unknown;
-    Object.defineProperty(values, key, {
-      enumerable: true,
-      configurable: true,
-      get() {
-        return (cached ??= decode(token));
-      },
-      set(this: object, value: unknown) {
-        Object.defineProperty(this, key, { value, writable: true, configurable: true, enumerable: true });
-      },
-    });
-  }
-  deferredCollections.add(values);
-  return values;
+  const tokens = new Map(entries);
+  const cache = new Map<string, unknown>();
+  const base = {
+    tokens,
+    get(key: string) {
+      if (!cache.has(key)) cache.set(key, decode(tokens.get(key)!));
+      return cache.get(key);
+    },
+  };
+  return deferredView({ base, writes: Object.create(null), removed: new Set() });
 }
 
-export function copyProjectionCollection(source: Record<string, unknown>): Record<string, unknown> {
-  if (!deferredCollections.has(source)) return { ...source };
-  const copy = Object.create(null, Object.getOwnPropertyDescriptors(source));
-  deferredCollections.add(copy);
-  return copy;
+function deferredView(state: DeferredState): Dictionary {
+  const { base, writes, removed } = state;
+  const archived = (key: PropertyKey): key is string =>
+    typeof key === 'string' && base.tokens.has(key) && !removed.has(key);
+  const view = new Proxy(writes, {
+    get(target, key) {
+      if (Object.hasOwn(target, key)) return Reflect.get(target, key);
+      return archived(key) ? base.get(key) : undefined;
+    },
+    has(target, key) {
+      return Object.hasOwn(target, key) || archived(key);
+    },
+    ownKeys(target) {
+      const keys = new Set<string | symbol>();
+      for (const key of base.tokens.keys()) if (!removed.has(key)) keys.add(key);
+      for (const key of Reflect.ownKeys(target)) keys.add(key);
+      return [...keys];
+    },
+    getOwnPropertyDescriptor(target, key) {
+      const written = Reflect.getOwnPropertyDescriptor(target, key);
+      if (written || !archived(key)) return written;
+      return { enumerable: true, configurable: true, get: () => base.get(key) };
+    },
+    set(target, key, value) {
+      return Reflect.set(target, key, value);
+    },
+    deleteProperty(target, key) {
+      if (!Reflect.deleteProperty(target, key)) return false;
+      if (archived(key)) removed.add(key);
+      return true;
+    },
+  });
+  deferredCollections.set(view, state);
+  return view;
+}
+
+export function copyProjectionCollection(source: Dictionary): Dictionary {
+  const state = deferredCollections.get(source);
+  if (!state) return { ...source };
+  return deferredView({
+    base: state.base,
+    writes: Object.assign(Object.create(null), state.writes),
+    removed: new Set(state.removed),
+  });
+}
+
+// The base can itself contain writes after in-place history compaction.
+export function deferredChanges(previous: Dictionary, current: Dictionary) {
+  const from = deferredCollections.get(previous);
+  const to = deferredCollections.get(current);
+  if (!from || !to || from.base !== to.base) return;
+  const keys = new Set([
+    ...Object.keys(from.writes),
+    ...from.removed,
+    ...Object.keys(to.writes),
+    ...to.removed,
+  ]);
+  const group: Record<string, unknown[]> = Object.create(null);
+  for (const key of keys) {
+    if (!Object.hasOwn(current, key)) {
+      if (Object.hasOwn(previous, key)) group[key] = [];
+    } else if (!Object.hasOwn(from.writes, key) || from.writes[key] !== current[key]) {
+      group[key] = [current[key]];
+    }
+  }
+  return group;
+}
+
+// Structured clone does not accept proxies. Only full snapshot requests
+// explicitly materialize the archived dictionaries for transfer.
+export function transferableProjection(state: ProjectionState): ProjectionState {
+  const result = { ...state };
+  for (const key of projectionCollections) {
+    if (deferredCollections.has(state[key])) Object.assign(result, { [key]: { ...state[key] } });
+  }
+  return result;
 }
 
 function createLazyCollection(

@@ -2317,6 +2317,26 @@ it('reuses the immutable query image, reapplies live rows and ignores damaged or
   } finally {
     await update.close();
   }
+  // The original image is a verified base. A new agent can be restored with
+  // SQLite enforcing constraints, without a second scan of the full archive.
+  for (const orphan of [false, true]) {
+    const db = connectHistory(filename, false, 0);
+    try {
+      db.pragma('foreign_keys=ON');
+      const hydrate = db.transaction(() => {
+        if (orphan)
+          db.exec("INSERT INTO durable.saturn_overlay SELECT 'workspaces',rowid,NULL FROM workspaces");
+        hydrateArchive(db);
+        expect(verifiedQueryImage(db)).toBe(true);
+        expect(db.prepare('SELECT 1 FROM agents').get()).toBeDefined();
+      });
+      if (orphan) expect(() => hydrate.immediate()).toThrow(/FOREIGN KEY/);
+      else hydrate.immediate();
+      expect(db.inTransaction).toBe(false);
+    } finally {
+      db.close();
+    }
+  }
   await check(true, 'updated', 2, false);
   const invalidDigest = Buffer.from(bytes);
   invalidDigest[0] = invalidDigest[0]! ^ 1;
@@ -2402,6 +2422,11 @@ it('writes through a packed history, fences stale writers and restores its backu
   const { DatabaseSync } = await import('node:sqlite');
   const native = new DatabaseSync(exported, { readOnly: true });
   try {
+    const indexes = native.prepare("SELECT name,sql FROM sqlite_schema WHERE type='index'").all();
+    expect(indexes.map((row) => row.name)).toEqual(
+      expect.arrayContaining(['causal_run', 'events_causation', 'events_correlation_position']),
+    );
+    expect(indexes.find((row) => row.name === 'causal_run')?.sql).not.toContain('AND position>');
     expect(
       native
         .prepare(

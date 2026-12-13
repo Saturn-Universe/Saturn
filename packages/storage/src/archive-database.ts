@@ -25,6 +25,7 @@ const connections = new WeakMap<
     preview?: PreviewSink | undefined;
     plan?: StartupState | undefined;
     fingerprint?: string;
+    enforcingOverlay?: boolean;
     building?: StartupState;
     prepared?: ReturnType<typeof buildQueryImage>;
     pending?: Promise<void>;
@@ -57,7 +58,37 @@ export function pendingQueryImage(db: Database) {
 // verified when it was built. Lease rows change on every open and have no FKs.
 export function verifiedQueryImage(db: Database) {
   const connection = connections.get(db);
-  return !!connection?.fingerprint && connection.plan?.verified === connection.fingerprint;
+  return (
+    (!!connection?.enforcingOverlay && db.inTransaction) ||
+    (!!connection?.fingerprint && connection.plan?.verified === connection.fingerprint)
+  );
+}
+
+function finishFingerprint(db: Database, signature: ReturnType<typeof createHash>) {
+  // Compaction re-emits these rows. Hash their effective contents rather than
+  // treating an identical replacement as a change.
+  for (const table of ['checkpoints', 'projection_generations']) {
+    for (const row of db
+      .prepare('SELECT rowid,* FROM ' + table + ' ORDER BY rowid')
+      .safeIntegers()
+      .iterate())
+      signature.update(serialize(row));
+  }
+  return signature.digest('hex');
+}
+
+function startFingerprint(db: Database) {
+  return createHash('sha256').update(String(db.prepare('SELECT sqlite_source_id() AS id').get()!.id));
+}
+
+// Certify the freshly built base before any live data is applied. Even if the
+// cache was lost after many writes, its replacement remains reusable on the
+// next edit. Run this outside the durable write transaction.
+export function verifyPreparedBase(db: Database, check: (db: Database) => void) {
+  const prepared = connections.get(db)?.prepared;
+  if (!prepared) return;
+  check(db);
+  prepared.plan.verified = finishFingerprint(db, startFingerprint(db));
 }
 
 export function markQueryImageVerified(db: Database) {
@@ -158,9 +189,19 @@ export function hydrateArchive(db: Database, source = db): void {
   if (!Buffer.isBuffer(bytes)) throw new Error('Missing Saturn history archive');
   if (connection.prewarm && bytes.length >= queryCacheMinBytes)
     connection.key = Buffer.from(bytes.subarray(-32));
-  const signature = connection.key
-    ? createHash('sha256').update(String(db.prepare('SELECT sqlite_source_id() AS id').get()!.id))
-    : undefined;
+  const signature = connection.key ? startFingerprint(db) : undefined;
+  const plan = connection.plan ?? connection.prepared?.plan;
+  // A snapshot checked with no overlay (except the lease) is a known-good
+  // starting point. Replay changes with normal SQL constraints enabled and
+  // defer FKs until COMMIT, since children and parents arrive out of order.
+  // A memo for a different overlay cannot certify the underlying base.
+  if (signature && plan && db.inTransaction && db.prepare('PRAGMA foreign_keys').get()?.foreign_keys === 1) {
+    db.pragma('defer_foreign_keys=ON');
+    connection.enforcingOverlay =
+      !!plan.verified &&
+      db.prepare('PRAGMA defer_foreign_keys').get()?.defer_foreign_keys === 1 &&
+      finishFingerprint(db, signature.copy()) === plan.verified;
+  }
   const changes: ChangesByTable = new Map();
   for (const row of source
     .prepare('SELECT table_name,row_key,row_data FROM ' + prefix + 'saturn_overlay')
@@ -169,6 +210,7 @@ export function hydrateArchive(db: Database, source = db): void {
     const table = String(row.table_name);
     if (
       signature &&
+      !connection.enforcingOverlay &&
       table !== 'host_leases' &&
       table !== 'checkpoints' &&
       table !== 'projection_generations'
@@ -194,8 +236,7 @@ export function hydrateArchive(db: Database, source = db): void {
   if (hasQueryBase(db) && !connection.key?.equals(digest)) throw new Error('Stale query image');
   const prepared = connection.prepared;
   const image =
-    prepared?.plan ??
-    connection.plan ??
+    plan ??
     (connection.key
       ? (plan: StartupState) => {
           connection.building = plan;
@@ -214,17 +255,8 @@ export function hydrateArchive(db: Database, source = db): void {
     );
     prepared.blocks = undefined;
   }
-  if (signature) {
-    // Publishing a compaction re-emits these two rows. Hash their effective
-    // contents so identical replacements still match the checked staged image.
-    for (const table of ['checkpoints', 'projection_generations']) {
-      for (const row of db
-        .prepare('SELECT rowid,* FROM ' + table + ' ORDER BY rowid')
-        .safeIntegers()
-        .iterate())
-        signature.update(serialize(row));
-    }
-    connection.fingerprint = signature.digest('hex');
+  if (signature && !connection.enforcingOverlay) {
+    connection.fingerprint = finishFingerprint(db, signature);
   }
   if (connection.readonly) return;
   trackArchiveWrites(db, layout);
