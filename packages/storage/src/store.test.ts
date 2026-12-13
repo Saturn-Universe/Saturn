@@ -34,6 +34,7 @@ import {
 } from '../dist/index.js';
 import { writeFixtureBackupManifest } from '../test/backup-fixtures.js';
 import { Sqlite } from './driver.js';
+import { CausalIndex } from './journal-causality.js';
 import { readSessionList } from './queries.js';
 import { restoreHistory, buildQueryTables, captureHistory } from './history-archive.js';
 import {
@@ -2118,6 +2119,26 @@ it.each(['todo_write', 'skill'] as const)('reads session pages with %s', async (
     expect(db.prepare('SELECT * FROM archive_causes ORDER BY position').safeIntegers().all()).toEqual(
       source.prepare('SELECT * FROM causal_facts ORDER BY position').safeIntegers().all(),
     );
+    // Historical correlation IDs live only in the archive. Both causal
+    // lookup paths must resolve them before attaching a new command.
+    const causal = new CausalIndex(
+      (sql) => db.prepare(sql),
+      () => BigInt(plan.hot.through as string),
+      () => true,
+    );
+    const original = new CausalIndex((sql) => source.prepare(sql));
+    const correlated = source
+      .prepare("SELECT event_id,run_id FROM events WHERE event_type='run.started'")
+      .all();
+    expect(correlated.length).toBeGreaterThan(0);
+    for (const row of correlated) {
+      const id = row.event_id as EventId;
+      const run = String(row.run_id);
+      expect(causal.byId(id)).toEqual(original.byId(id));
+      expect(causal.latest(run, 'runId', run, 'run.started')).toEqual(
+        original.latest(run, 'runId', run, 'run.started'),
+      );
+    }
     const queryFields = `SELECT run_id,agent_session_id,
       json_extract(config_json,'$.modeRef') mode,
       json_extract(config_json,'$.checkpoint.sourceRunId') source

@@ -34,6 +34,22 @@ it('round trips identical subtrees, typed identifiers, arbitrary keys and UTF-16
   expect(() => new ArchiveReader(encoded)).toThrow('digest');
 });
 
+it('reads sparse columns in any order before materializing complete records', () => {
+  const writer = new ArchiveWriter();
+  const records = [
+    { key: 'one', user: { name: 'A' }, data: [1] },
+    { key: 'two', user: { name: 'B' }, data: [2] },
+  ];
+  for (const record of records) writer.roots.push(writer.add(record));
+  const reader = new ArchiveReader(writer.finish());
+  const [a, b] = reader.roots;
+  expect(reader.get(reader.column(b!, 2))).toEqual([2]);
+  expect(reader.get(reader.column(a!, 0))).toEqual('one');
+  expect(reader.get(a!)).toEqual(records[0]);
+  expect(reader.get(b!)).toEqual(records[1]);
+  expect(reader.hasToken(0xffffffff)).toBe(false);
+});
+
 it('preserves full uint32 vectors, signed deltas and rejects malformed values', () => {
   const values = [0xffffffff, 0, 127, 128, 16384, 1, 0x80000000];
   for (const delta of [false, true])

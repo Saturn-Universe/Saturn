@@ -80,13 +80,23 @@ export function unpackStrings(ids: Buffer, idSizes: Uint32Array, text: Buffer, t
     }
     return text;
   }
+  // A single scratch buffer avoids allocating five substrings and a
+  // temporary array for every UUID in the event and projection indexes.
+  const uuid = Buffer.from('00000000-0000-0000-0000-000000000000');
+  const hex = Buffer.from('0123456789abcdef');
   function id(index: number) {
     if (index >= idSizes.length) throw new Error('Invalid embedded identifier');
     const start = idSizes[index]!;
-    const s = ids.toString('hex', start, idSizes[index + 1] ?? ids.length);
-    return s.length === 64
-      ? s
-      : [s.slice(0, 8), s.slice(8, 12), s.slice(12, 16), s.slice(16, 20), s.slice(20)].join('-');
+    const end = idSizes[index + 1] ?? ids.length;
+    if (end - start === 32) return ids.toString('hex', start, end);
+    let at = 0;
+    for (let i = start; i < end; i++) {
+      if (at === 8 || at === 13 || at === 18 || at === 23) at++;
+      const value = ids[i]!;
+      uuid[at++] = hex[value >>> 4]!;
+      uuid[at++] = hex[value & 15]!;
+    }
+    return uuid.toString('latin1');
   }
   return function lookup(token: number): string {
     const slot = token % slots;

@@ -16,7 +16,7 @@ interface Directory {
   sizes: number[];
 }
 type DecodedGroup =
-  | { keys: string[]; columns: Uint32Array[]; nullPrototype: boolean }
+  | { keys: string[]; columns: Uint32Array[]; load: (index: number) => Uint32Array; nullPrototype: boolean }
   | { offsets: Uint32Array; children: Uint32Array };
 const magic = Buffer.from('SATPACK1');
 const checksum = (bytes: Buffer) => createHash('sha256').update(bytes).digest();
@@ -202,11 +202,15 @@ export class ArchiveReader {
       const group = directory.groups[shape]!;
       if ('keys' in group) {
         const keys = group.keys.map((key) => this.strings(key / 3));
+        // A history page often needs only the actor and payload of an
+        // event. Leave the other encoded vectors in the archive until used.
+        const columns: Uint32Array[] = [];
         return {
           keys,
           // Use V8 shared shapes for repeated records, but never invoke the legacy prototype setter.
           nullPrototype: keys.includes('__proto__'),
-          columns: group.cols.map((col) => vector(col, true)),
+          columns,
+          load: (index) => (columns[index] = vector(group.cols[index]!, true)),
         };
       }
       const lengths = vector(group.lengths);
@@ -242,7 +246,8 @@ export class ArchiveReader {
     if (token % 3 !== 2 || !shape) throw new Error('Expected archive dictionary');
     const group = this.group(shape);
     const row = this.rows[node]!;
-    if ('columns' in group) return group.keys.map((key, i) => [key, group.columns[i]![row]!]);
+    if ('columns' in group)
+      return group.keys.map((key, i) => [key, (group.columns[i] ?? group.load(i))[row]!]);
     const result: [string, number][] = [];
     for (let i = group.offsets[row]!; i < group.offsets[row + 1]!; i += 2)
       result.push([String(this.get(group.children[i]!)), group.children[i + 1]!]);
@@ -262,6 +267,15 @@ export class ArchiveReader {
     }
   }
 
+  hasToken(token: number) {
+    const index = Math.floor(token / 3);
+    return token % 3 === 0
+      ? index < this.stringCount
+      : token % 3 === 1
+        ? index < this.primitives.length
+        : index < this.shapes.length;
+  }
+
   isText(token: number, nullable: boolean) {
     if (token % 3 === 0) return token / 3 < this.stringCount;
     return nullable && token % 3 === 1 && this.primitives[Math.floor(token / 3)] === null;
@@ -272,7 +286,7 @@ export class ArchiveReader {
     const node = Math.floor(token / 3);
     const group = this.group(this.shapes[node]!);
     if (!('columns' in group)) throw new Error('Expected an archive row');
-    return group.columns[index]![this.rows[node]!]!;
+    return (group.columns[index] ?? group.load(index))[this.rows[node]!]!;
   }
 
   get(token: number): unknown {
@@ -284,7 +298,8 @@ export class ArchiveReader {
     const row = this.rows[index]!;
     if ('columns' in group) {
       const result: Record<string, unknown> = group.nullPrototype ? Object.create(null) : {};
-      for (let i = 0; i < group.keys.length; i++) result[group.keys[i]!] = this.get(group.columns[i]![row]!);
+      for (let i = 0; i < group.keys.length; i++)
+        result[group.keys[i]!] = this.get((group.columns[i] ?? group.load(i))[row]!);
       return result;
     }
     const start = group.offsets[row]!;

@@ -1,3 +1,4 @@
+import { eventView, eventPayloadColumn } from './archive-events.js';
 import { projectionColumns } from './projection-payload.js';
 import { decodeProjectionPayload } from './stored-json.js';
 import type { ArchiveReader } from './archive-values.js';
@@ -9,18 +10,6 @@ const prefix = '"saturn-cell:';
 export const projectedFields = (table: string) => projectionColumns.find(([t]) => t === table)?.[2];
 type Decode = (value: unknown) => SqlValue;
 export const columnArchives = new WeakSet<Database>();
-
-// All fields used for filtering, ordering, scope checks, unique keys and
-// foreign keys stay native. SQLite only evaluates the other expressions
-// for columns the caller actually selects.
-export const indirectEventFields = new Set([
-  'recorded_at',
-  'causation_id',
-  'command_hash',
-  'actor_json',
-  'traceparent',
-  'links_json',
-]);
 
 export function bindArchiveColumns(db: Database, reader: () => ArchiveReader, unpack: Decode) {
   columnArchives.add(db);
@@ -34,6 +23,11 @@ export function bindArchiveColumns(db: Database, reader: () => ArchiveReader, un
     { deterministic: true },
     (value: string | null, parent: string | null) => decodeProjectionPayload(expand(value), parent),
   );
+  db.function('saturn_row_payload', { deterministic: true }, (token: number) => {
+    const source = reader();
+    return JSON.stringify(source.get(source.column(token, eventPayloadColumn)));
+  });
+  // Version 6 encoded separate column references.
   db.function('saturn_event_field', { deterministic: true }, (id: string) =>
     unpack(reader().get(Number(id))),
   );
@@ -46,23 +40,7 @@ export function bindArchiveColumns(db: Database, reader: () => ArchiveReader, un
 }
 
 export function installColumnViews(db: Database, causes: string[], cutoff: bigint) {
-  const sql = String(db.prepare("SELECT sql FROM sqlite_schema WHERE name='events_decoded'").get()!.sql);
-  const pending = new Set(indirectEventFields);
-  const view = sql.replace(/e\.([a-z_]+)/g, (text: string, field: string) => {
-    if (!pending.delete(field)) return text;
-    return (
-      'CASE WHEN e.position<=' +
-      cutoff +
-      ' THEN saturn_event_field(' +
-      text +
-      ') ELSE ' +
-      text +
-      ' END AS ' +
-      field
-    );
-  });
-  if (pending.size) throw new Error('Unsupported event view');
-  db.exec('DROP VIEW events_decoded;' + view);
+  eventView(db, cutoff);
   // The first archive field is the physical rowid. A negative kind is
   // reserved for immutable rows. New and rebuilt facts use ordinary codes.
   const fields = causes.map((field, i) =>
@@ -76,17 +54,6 @@ export function installColumnViews(db: Database, causes: string[], cutoff: bigin
         field,
   );
   db.exec('CREATE VIEW archive_causes AS SELECT ' + fields.join(',') + ' FROM causal_facts');
-}
-
-export function eventReference(reader: ArchiveReader, field: string, token: number, unpack: Decode) {
-  if (field === 'actor_json' || field === 'links_json') {
-    const text = unpack(reader.get(token));
-    if (typeof text !== 'string') throw new Error('Invalid archived JSON');
-    JSON.parse(text);
-  } else if (!reader.isText(token, field !== 'command_hash' && field !== 'recorded_at')) {
-    throw new Error('Invalid archived event field');
-  }
-  return String(token);
 }
 
 // Only canonical objects can be replaced. Arrays locate event payloads

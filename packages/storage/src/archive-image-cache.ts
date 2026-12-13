@@ -19,7 +19,8 @@ import { Sqlite, type Database } from './driver.js';
 
 // A disposable image of the immutable base only. Never cache the lease or overlay
 // from an active connection. Bump the format if the query schema or row encoding changes.
-const format = Buffer.from('SATSQL06');
+const format = Buffer.from('SATSQL07');
+const columnFormat = Buffer.from('SATSQL06');
 const previousFormat = Buffer.from('SATSQL05');
 const legacyFormat = Buffer.from('SATSQL04');
 const compress = promisify(zstdCompress);
@@ -42,7 +43,7 @@ const options = {
 
 function block(data: Buffer, metadata = false) {
   const header = Buffer.alloc(4);
-  header.writeUInt32LE(data.length + (metadata ? 0x80000000 : 0));
+  header.writeUInt32LE(data.length + (metadata ? 0xc0000000 : 0));
   return [header, data];
 }
 
@@ -100,14 +101,15 @@ export function readQueryImage(filename: string, key: Buffer) {
         return bytes;
       }
       const expected = read(32);
-      // Version 6 sets the high bit of the first length. Older binaries
-      // will reject the oversized block before opening a columnar image.
+      // Reserve the top bits of the bounded metadata length. An older
+      // reader rejects a newer format as oversized before opening its pages.
       const first = read(4);
-      const current = (first[3]! & 128) !== 0;
-      const hash = imageHash(key, current ? format : previousFormat);
-      const legacy = current ? undefined : imageHash(key, legacyFormat);
+      const tag = first.readUInt32LE() >>> 30;
+      if (tag === 1) return;
+      const hash = imageHash(key, tag === 3 ? format : tag === 2 ? columnFormat : previousFormat);
+      const legacy = tag === 0 ? imageHash(key, legacyFormat) : undefined;
       function take(limit: number, header = read(4)) {
-        const n = header.readUInt32LE() - (header === first && current ? 0x80000000 : 0);
+        const n = header === first ? header.readUInt32LE() & 0x3fffffff : header.readUInt32LE();
         if (n > limit + 1024 * 1024) throw new Error('Oversized compressed block');
         const packed = read(n);
         hash.update(header).update(packed);

@@ -4,12 +4,11 @@ import { coreProjectionName, coreProjectionVersion, deferredCollection } from '@
 import {
   projectedFields,
   projectionCell,
-  indirectEventFields,
-  eventReference,
   installColumnViews,
   bindArchiveColumns,
   indexCauses,
 } from './archive-columns.js';
+import { indexEvents } from './archive-events.js';
 import { ArchiveReader, ArchiveWriter, verifyArchive } from './archive-values.js';
 import { archiveContexts, archivedCheckpoint, sessionClocks } from './archive-context.js';
 import { databaseHead, replayTail } from './event-log.js';
@@ -189,7 +188,7 @@ export interface PreviewSink {
 function previewArchive(
   reader: ArchiveReader,
   directory: ArchiveDirectory,
-  state: ProjectionState,
+  state: Pick<ProjectionState, 'sessions' | 'runs' | 'indexes' | 'workspaces'>,
   sink: PreviewSink,
 ) {
   try {
@@ -263,10 +262,12 @@ export function buildQueryTables(db: Database, source: Buffer | ArchiveReader, p
   const reader = Buffer.isBuffer(source) ? new ArchiveReader(source) : source;
   const directory = reader.get(reader.roots.at(-1)!) as ArchiveDirectory;
   const plan = planStartup(reader, directory);
-  const base = startupProjection(plan, (token) => reader.get(token));
+  // A disposable index needs only hot fields. Build the deferred key
+  // maps once on the live connection, after the base has been verified.
+  const base = plan.hot as Pick<ProjectionState, 'through' | 'sessions' | 'runs' | 'indexes' | 'workspaces'>;
   if (preview) previewArchive(reader, directory, base, preview);
   plan.direct = true;
-  restoreTables(db, reader, directory, base, new Map(), 'startup', plan.sessionTimes, true);
+  restoreTables(db, reader, directory, base, new Map(), 'startup', plan.sessionTimes);
   reader.dispose();
   return plan;
 }
@@ -353,7 +354,7 @@ export function restoreHistory(
   const layout =
     typeof image === 'object'
       ? tableLayout(db)
-      : restoreTables(db, reader!, directory!, base, new Map(), 'startup', plan!.sessionTimes, true);
+      : restoreTables(db, reader!, directory!, base, new Map(), 'startup', plan!.sessionTimes);
   if (typeof image === 'function') image(plan!);
   // Session ordering only needs one maximum per session. Install the clock
   // before overlay inserts, so both replay and live appends update it in the
@@ -446,11 +447,10 @@ function restoreTables(
   db: Database,
   reader: ArchiveReader,
   directory: ArchiveDirectory,
-  base: ProjectionState,
+  base: Pick<ProjectionState, 'through'>,
   changes: ChangesByTable,
   indexesFor: 'startup' | 'complete',
   sessionTimes?: Record<string, string>,
-  direct = false,
 ) {
   const keys: { table: string; columns: string }[] = [];
   initializeDatabaseSchema(
@@ -474,7 +474,7 @@ function restoreTables(
   });
   const changesToCheckpoints = changes.get('checkpoints');
   const layout = tableLayout(db);
-  if (direct)
+  if (startup)
     installColumnViews(db, layout.find((t) => t.name === 'causal_facts')!.columns, BigInt(base.through));
   const supportedTables = new Set(layout.map((table) => table.name));
   if (Object.keys(directory.tables).some((name) => !supportedTables.has(name)))
@@ -492,19 +492,20 @@ function restoreTables(
       const fields = rowKey === 'rowid' ? ['archive_rowid', ...columns] : columns;
       if (JSON.stringify(range.columns) !== JSON.stringify(fields) || range.rowKey !== rowKey)
         throw new Error('Invalid archived table layout');
-      if (direct && name === 'causal_facts') {
+      if (startup && name === 'events') {
+        indexEvents(db, reader, range, unpackCell, sessionTimes!);
+        continue;
+      }
+      if (startup && name === 'causal_facts') {
         indexCauses(db, reader, range, unpackCell);
         continue;
       }
       const keyIndex = rowKey === 'rowid' ? 0 : fields.indexOf(rowKey);
       const config = startup && name === 'run_agents' ? fields.indexOf('config_json') : -1;
-      const projected = direct ? projectedFields(name) : undefined;
-      const indirect = fields.map((field) => direct && name === 'events' && indirectEventFields.has(field));
+      const projected = startup ? projectedFields(name) : undefined;
       const fromProjection = fields.map((field) => projected?.includes(field));
       const typeIndex = fields.indexOf('event_type');
       const payload = name === 'events' ? fields.indexOf('payload_json') : -1;
-      const sessionIndex = fields.indexOf('session_id');
-      const timeIndex = fields.indexOf('occurred_at');
       // Adjacent rows often share IDs, actor JSON and tool definitions. Reuse
       // only the previous row, never an unbounded dictionary of serialized JSON.
       const tokens: number[] = [];
@@ -533,22 +534,11 @@ function restoreTables(
           } else {
             if (tokens[j] !== cell) {
               tokens[j] = cell;
-              if (indirect[j]) last[j] = eventReference(reader, fields[j]!, cell, unpackCell);
-              else if (fromProjection[j]) last[j] = projectionCell(reader, cell, unpackCell);
+              if (fromProjection[j]) last[j] = projectionCell(reader, cell, unpackCell);
               else last[j] = j === config ? membershipIndex(reader, cell) : unpackCell(reader.get(cell));
             }
             values[offset + j] = last[j]!;
           }
-        }
-        if (sessionTimes && name === 'events') {
-          const session = values[offset + sessionIndex];
-          const time = values[offset + timeIndex];
-          if (
-            typeof session === 'string' &&
-            typeof time === 'string' &&
-            (sessionTimes[session] === undefined || sessionTimes[session]! < time)
-          )
-            sessionTimes[session] = time;
         }
         if (!batch || values.length === batchSize * fields.length) {
           (batch ?? insert).run(...values);
@@ -561,7 +551,7 @@ function restoreTables(
     for (const row of overlay?.values() ?? []) if (row.values) insert.run(...row.values);
   }
   if (
-    direct &&
+    startup &&
     String(db.prepare('SELECT CAST(COALESCE(MAX(position),0) AS TEXT) AS head FROM events').get()!.head) !==
       base.through
   )
@@ -606,7 +596,14 @@ function restoreTables(
   // historical row available to export, rebuild and historical lookups.
   for (const index of indexesToBuild) {
     if (index.name === 'events_correlation_position' || index.name === 'events_causation') continue;
-    db.exec(String(index.sql));
+    // Timeline and history scans already have scope/position indexes.
+    // Only index types used by point lookups and recovery across streams.
+    if (index.name === 'events_type_position') {
+      db.exec(
+        String(index.sql) +
+          " WHERE event_type='message.user.added' OR event_type='surface.compacted' OR event_type='run.failed' OR event_type='run.started' OR event_type='turn.paused' OR event_type='tool.approval.resolved' OR event_type='tool.call.requested'",
+      );
+    } else db.exec(String(index.sql));
   }
   return layout;
 }

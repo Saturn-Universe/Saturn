@@ -163,7 +163,7 @@ export class CausalIndex {
     return factFromRow(
       this.statement(
         `SELECT c.*,e.position,e.run_id,e.event_type,e.event_id,e.correlation_id
-      FROM events e LEFT JOIN ${this.columnar?.() ? 'archive_causes' : 'causal_facts'} c USING(position) WHERE e.event_id=?`,
+      FROM ${this.columnar?.() ? 'events_decoded' : 'events'} e LEFT JOIN ${this.columnar?.() ? 'archive_causes' : 'causal_facts'} c USING(position) WHERE e.event_id=?`,
       )
         .safeIntegers()
         .get(id),
@@ -193,7 +193,7 @@ export class CausalIndex {
       this.statement(
         `SELECT c.*,e.event_type,e.event_id,e.correlation_id FROM (
         SELECT * FROM ${!tail && this.columnar?.() ? 'archive_causes' : 'causal_facts'} WHERE run_id=?${entity}${match}${tail} ORDER BY position DESC LIMIT 1
-      ) c JOIN events e USING(position)`,
+      ) c JOIN ${this.columnar?.() ? 'events_decoded' : 'events'} e USING(position)`,
       )
         .safeIntegers()
         .get(...args),
