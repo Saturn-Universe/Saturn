@@ -36,6 +36,7 @@ import {
   saveProviderLogin,
 } from './auth-config.js';
 import { AuthError } from './cli-diagnostics.js';
+import { cliDisplay, cleanText } from './cli-display.js';
 import { topicHelp } from './cli-help.js';
 import {
   inferProviderProtocol,
@@ -302,9 +303,28 @@ export async function runProviderCommand(args: string[], options: ProviderOption
       [p.profile, p.selected ? '当前默认' : '', p.configured ? '已配置' : '缺少密钥']
         .filter(Boolean)
         .join(' · ');
+    const renderProviders = (items: Awaited<ReturnType<typeof profiles>>) => {
+      if (!process.stdout.isTTY || options.writeLine || json) return items.map(describe).join('\n');
+      const ui = cliDisplay();
+      return [
+        ui.title('Providers', String(items.length)),
+        '',
+        ...items.map(
+          (p) =>
+            '  ' +
+            ui.paint(p.selected ? 'accent' : 'secondary', (p.selected ? '● ' : '  ') + cleanText(p.profile)) +
+            '  ' +
+            ui.paint(p.configured ? 'muted' : 'status.error', p.configured ? '已配置' : '缺少密钥') +
+            (p.selected ? '  默认' : ''),
+        ),
+        ...(!items.length
+          ? ['  运行 ' + ui.paint('secondary', 'saturn provider add') + ' 连接第一个 Provider。']
+          : []),
+      ].join('\n');
+    };
     if (!args.length && prompt) {
       const items = await profiles();
-      print(items.map(describe).join('\n') || '还没有 AI 服务。');
+      print(renderProviders(items) || '还没有 AI 服务。');
       const actions = items.length ? ['add', 'test', 'use', 'edit', 'remove', 'back'] : ['add', 'back'];
       const actionLabels: Record<string, string> = {
         add: '添加服务',
@@ -342,10 +362,7 @@ export async function runProviderCommand(args: string[], options: ProviderOption
         return result({ help: topicHelp('provider') }, topicHelp('provider'));
       case 'list': {
         const items = await profiles();
-        return result(
-          items,
-          items.map(describe).join('\n') || '还没有 AI 服务。运行 saturn provider add 开始设置。',
-        );
+        return result(items, renderProviders(items) || '还没有 AI 服务。运行 saturn provider add 开始设置。');
       }
       case 'use':
       case 'test': {

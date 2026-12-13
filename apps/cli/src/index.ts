@@ -8,6 +8,7 @@ import {
   contextExtensionRefPattern,
   modeSelectorPattern,
   parseSessionListResult,
+  parseHostStatusResult,
 } from '@saturn-universe/protocol';
 import { LocalHostUnavailableError, workspaceRoot } from './client.js';
 import {
@@ -40,6 +41,7 @@ import { runConfigCommand } from './config-cli.js';
 import type { CliOutput, CliResult } from './results.js';
 import { readSubmissionPrompt } from './submission-prompt.js';
 import { inspectUserConfig } from './user-config.js';
+import { cliDisplay, cleanText, formatActivityList, formatHelp, formatStatus } from './cli-display.js';
 import { SATURN_CLI_VERSION } from './version.js';
 import { printUpdateNotice, scheduleUpdateCheck } from './update-notifier.js';
 
@@ -114,8 +116,13 @@ async function main(): Promise<void> {
     }
     return;
   }
+  if (head === 'hosts') {
+    if (workspace) throw new UsageError('hosts 查看本机所有工作区，请移除 -C。');
+    const { runHosts } = await import('./hosts-cli.js');
+    return runHosts(args.slice(1), json);
+  }
   if (head === 'host') {
-    if (workspace && hasPositionalHostRoot(args.slice(1)))
+    if (workspace && hostRootIndex(args.slice(1)) >= 0)
       throw new UsageError('请使用 -C 指定 Host 工作区，或传入一个位置参数目录。');
     await runHostProcess(args.slice(1), workspace);
     return;
@@ -139,6 +146,7 @@ async function main(): Promise<void> {
     ...settingsSubcommands,
     'access',
     'host',
+    'hosts',
     'provider',
     'run',
     'serve',
@@ -147,21 +155,22 @@ async function main(): Promise<void> {
   throw unknownCommand(head, recognized);
 }
 
-function hasPositionalHostRoot(args: readonly string[]): boolean {
+function hostRootIndex(args: readonly string[]): number {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === '--allow-unsafe-sandbox-fallback') continue;
     if (['--config', '--profile', '--task-profile', '--mode', '--gateway-identity'].includes(arg)) i++;
-    else if (!arg.startsWith('-')) return true;
+    else if (!arg.startsWith('-')) return i;
   }
-  return false;
+  return -1;
 }
 
 async function runHostProcess(hostArgs: string[], workspace?: string): Promise<void> {
   const hostEntry = await resolveHostEntry();
-  const resolvedArgs = hasPositionalHostRoot(hostArgs)
-    ? hostArgs
-    : [await workspaceRoot(workspace ?? process.cwd()), ...hostArgs];
+  const resolvedArgs = [...hostArgs];
+  const index = hostRootIndex(hostArgs);
+  if (index >= 0) resolvedArgs[index] = path.resolve(hostArgs[index]!);
+  else resolvedArgs.unshift(await workspaceRoot(workspace ?? process.cwd()));
   const child = spawn(process.execPath, [hostEntry, ...resolvedArgs], {
     stdio: 'inherit',
     windowsHide: true,
@@ -259,11 +268,13 @@ async function runFlagFirst(args: string[], workspace?: string): Promise<void> {
             .map((s) => ({ id: s.latestRunId, title: s.title, status: s.latestRunStatus }));
     if (json) process.stdout.write(JSON.stringify({ ok: true, result: items }) + '\n');
     else {
-      for (const item of items)
-        process.stdout.write(
-          item.title.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ') + ' · ' + item.status + ' · ' + item.id + '\n',
-        );
-      if (!items.length) process.stdout.write('当前工作区还没有记录。\n');
+      if (process.stdout.isTTY) process.stdout.write(formatActivityList(group, items) + '\n');
+      else
+        for (const item of items)
+          process.stdout.write(
+            item.title.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ') + ' · ' + item.status + ' · ' + item.id + '\n',
+          );
+      if (!process.stdout.isTTY && !items.length) process.stdout.write('当前工作区还没有记录。\n');
       if (group === 'session' && tty && !action) {
         const { pickAction } = await import('./menu.js');
         const selected = await pickAction('打开对话', ['新建对话', ...sessions.map((s) => s.title), '返回']);
@@ -567,20 +578,34 @@ function output(value: CliOutput, destination: NodeJS.WritableStream = process.s
     return;
   }
   if (!value.ok) {
-    process.stderr.write(formatCommandDiagnostic(value.error) + '\n');
+    printProblem(formatCommandDiagnostic(value.error));
     return;
   }
   const result = value.result;
+  const tty = destination === process.stdout && !!process.stdout.isTTY;
   if (result.help) {
-    destination.write(result.help + '\n');
+    destination.write((tty ? formatHelp(result.help) : result.help) + '\n');
     return;
   }
-  if (value.commandId) destination.write('commandId=' + value.commandId + '\n');
-  if (result.runId)
-    destination.write('Run ' + result.runId + (result.status ? ' ' + result.status : '') + '\n');
-  if (result.sessionId) destination.write('Session ' + result.sessionId + '\n');
-  if (result.workspaceId) destination.write('Workspace ' + result.workspaceId + '\n');
-  if (result.cursor !== undefined) destination.write('cursor=' + result.cursor + '\n');
+  if (tty && result.epoch && result.activeMode) {
+    const status = parseHostStatusResult(result);
+    if (status) {
+      destination.write(formatStatus(status) + '\n');
+      return;
+    }
+  }
+  const ui = tty ? cliDisplay() : undefined;
+  function field(name: string, text: string, plain: string) {
+    destination.write((ui ? ui.key(name, text) : plain) + '\n');
+  }
+  if (value.commandId) field('Command', value.commandId, 'commandId=' + value.commandId);
+  if (result.runId) {
+    const run = result.runId + (result.status ? ' ' + result.status : '');
+    field('Run', run, 'Run ' + run);
+  }
+  if (result.sessionId) field('Session', result.sessionId, 'Session ' + result.sessionId);
+  if (result.workspaceId) field('Workspace', result.workspaceId, 'Workspace ' + result.workspaceId);
+  if (result.cursor !== undefined) field('Cursor', String(result.cursor), 'cursor=' + result.cursor);
   if (result.compactionId)
     destination.write('Compaction ' + result.compactionId + ' replaced=' + result.replacedCount + '\n');
   if (result.compacted === false)
@@ -631,7 +656,7 @@ function output(value: CliOutput, destination: NodeJS.WritableStream = process.s
     if (event.error) process.stderr.write(formatDiagnosticReference(event.error) + '\n');
   }
   if (result.epoch) destination.write('Host epoch=' + result.epoch + '\n');
-  if (result.stopping) destination.write('Host stopping\n');
+  if (result.stopping) field('Host', '正在停止', 'Host stopping');
 }
 
 function runExit(result: Pick<CliResult, 'status'>): void {
@@ -651,6 +676,14 @@ function errorValue(error: CliError) {
   };
 }
 
+function printProblem(message: string) {
+  if (!process.stderr.isTTY) return process.stderr.write(message + '\n');
+  const ui = cliDisplay(true, process.stderr.columns);
+  return process.stderr.write(
+    ui.paint('status.error', '✕ Saturn') + '  ' + message.split('\n').map(cleanText).join('\n  ') + '\n',
+  );
+}
+
 main()
   .then(async () => {
     if (showUpdate && !process.exitCode)
@@ -661,7 +694,7 @@ main()
   .catch((error) => {
     const safe = error instanceof CliError ? error : new CliError('COMMAND_FAILED');
     if (json) output({ ok: false, error: errorValue(safe) });
-    else if (safe instanceof CommandError) process.stderr.write(safe.detail + '\n');
+    else if (safe instanceof CommandError) printProblem(safe.detail);
     else if (safe.code === 'USAGE') {
       let target: string[] = [];
       try {
@@ -669,9 +702,9 @@ main()
       } catch {
         // An invalid workspace argument can prevent command lookup.
       }
-      process.stderr.write(`参数无法识别。运行 saturn ${[...target, '--help'].join(' ')} 查看用法。\n`);
+      printProblem(`参数无法识别。运行 saturn ${[...target, '--help'].join(' ')} 查看用法。`);
     } else if (safe.code === 'HOST_UNAVAILABLE')
-      process.stderr.write('当前工作区尚未连接。运行 saturn 打开工作台后重试。\n');
+      printProblem('当前工作区尚未连接。运行 saturn 打开工作台后重试。');
     else output({ ok: false, error: errorValue(safe) });
     process.exitCode = exitCode(safe.code);
   });

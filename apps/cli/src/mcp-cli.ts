@@ -1,3 +1,4 @@
+import { formatDetails } from './cli-display.js';
 import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { parse } from 'smol-toml';
@@ -908,6 +909,35 @@ export async function runMcpCommand(
     const info = await listMcpServersInfo(workdir, liveStatus, env);
     if (parsed.values.json) {
       process.stdout.write(JSON.stringify({ ok: true, ...info }) + '\n');
+      return;
+    }
+    if (process.stdout.isTTY) {
+      process.stdout.write(
+        formatDetails(
+          'MCP',
+          [
+            ...info.servers.map((srv) => ({
+              name: srv.id,
+              meta: [
+                srv.scope,
+                srv.config.transport,
+                srv.status,
+                ...(srv.toolCount !== undefined ? [srv.toolCount + ' tools'] : []),
+              ].join('  ·  '),
+              detail:
+                srv.config.transport === 'http'
+                  ? srv.config.url
+                  : [srv.config.command, ...(srv.config.args ?? [])].join(' '),
+              ...(srv.error && { status: 'error' as const, meta: srv.status + '  ·  ' + srv.error }),
+            })),
+            ...(info.mcpJsonError
+              ? [{ name: '.mcp.json', status: 'error' as const, detail: info.mcpJsonError }]
+              : []),
+            ...(info.warnings ?? []).map((name) => ({ name, status: 'warning' as const })),
+          ],
+          '运行 saturn mcp 添加第一个 MCP Server。',
+        ) + '\n',
+      );
       return;
     }
     if (!info.servers.length && !info.mcpJsonError) {

@@ -1,3 +1,4 @@
+import { formatDetails } from './cli-display.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
@@ -456,6 +457,21 @@ export async function runSkillCommand(
             path: rootDir,
           })),
         }) + '\n',
+      );
+      return;
+    }
+    if (process.stdout.isTTY) {
+      process.stdout.write(
+        formatDetails(
+          'Skills',
+          skills.map((s) => ({
+            name: s.name,
+            meta: s.scope + (s.resources.length ? '  ·  ' + s.resources.length + ' resources' : ''),
+            detail: s.description,
+            path: s.rootDir,
+          })),
+          '尚未发现已安装的 Skill。',
+        ) + '\n',
       );
       return;
     }

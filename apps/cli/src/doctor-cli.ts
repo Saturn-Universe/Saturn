@@ -1,3 +1,4 @@
+import { formatDetails } from './cli-display.js';
 import { execFile } from 'node:child_process';
 import { access } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -221,9 +222,14 @@ export async function runDoctorCommand(
   const ok = checks.every(({ status }) => status !== 'error');
   const output = json
     ? JSON.stringify({ ok, checks })
-    : checks
-        .map(({ status, label, message }) => `[${status.toUpperCase()}] ${label} · ${message}`)
-        .join('\n');
+    : process.stdout.isTTY
+      ? formatDetails(
+          'Doctor',
+          checks.map(({ status, label, message }) => ({ status, name: label, detail: message })),
+        )
+      : checks
+          .map(({ status, label, message }) => `[${status.toUpperCase()}] ${label} · ${message}`)
+          .join('\n');
   process.stdout.write(output + '\n');
   return ok ? 0 : 1;
 }

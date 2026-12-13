@@ -169,6 +169,8 @@ async function main(): Promise<void> {
     const statusSnapshot = () =>
       ({
         hostVersion,
+        hostPid: process.pid,
+        activeWork: runtime.hasActiveWork,
         epoch: store!.epoch,
         cursor: latestCursor,
         ...runtime.status,

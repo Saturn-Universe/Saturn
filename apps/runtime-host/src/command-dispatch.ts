@@ -74,7 +74,7 @@ export function createCommandDispatch({
     connection: AbortSignal,
     policy: HostStatusSnapshot['exitPolicy'],
   ) {
-    if (!policy || connection.aborted || shutdownScheduled) return;
+    if (connection.aborted || shutdownScheduled) return;
     if (action === 'open') {
       if (terminals.has(connection)) return;
       generation++;
@@ -83,7 +83,7 @@ export function createCommandDispatch({
       connection.addEventListener('abort', () => terminals.delete(connection), { once: true });
       return;
     }
-    if (!terminals.delete(connection) || terminals.size) return;
+    if (!terminals.delete(connection) || terminals.size || !policy) return;
     const ticket = ++generation;
     const eligible = () =>
       !stop.signal.aborted && !shutdownScheduled && generation === ticket && !terminals.size;
@@ -119,10 +119,22 @@ export function createCommandDispatch({
       if (command.type === 'host.shutdown') {
         if (command.expectedEpoch !== undefined && command.expectedEpoch !== epoch)
           throw new RuntimeError('HOST_EPOCH_MISMATCH', 'Shutdown targets a different Host epoch');
+        const managed = command.unattendedPid !== undefined;
+        if (
+          managed &&
+          (!command.ifIdle || command.unattendedPid !== process.pid || command.expectedEpoch !== epoch)
+        )
+          throw new RuntimeError('HOST_EPOCH_MISMATCH', 'Different Host instance');
         if (command.ifIdle) {
           await queues.mutations.submit(async () => {
             if (shutdownScheduled) return;
-            await prepareIdleShutdown();
+            if (managed) {
+              const eligible = () => !terminals.size && !connection.aborted && !stop.signal.aborted;
+              if (!eligible()) throw new RuntimeError('HOST_BUSY', 'Host has an attached terminal');
+              // This overload checks recoverable Runs as well as active work
+              // and rechecks the terminal set just before stopping admission.
+              await prepareIdleShutdown(eligible);
+            } else await prepareIdleShutdown();
             scheduleShutdown();
           });
         } else scheduleShutdown();
@@ -139,7 +151,11 @@ export function createCommandDispatch({
           if (shutdownScheduled) throw new RuntimeError('HOST_CLOSING', 'Host is shutting down');
           terminal(command.tui, connection, snapshot.exitPolicy);
         }
-        return { requestId, ok: true, result: snapshot as unknown as JsonValue };
+        return {
+          requestId,
+          ok: true,
+          result: { ...snapshot, terminalCount: terminals.size } as unknown as JsonValue,
+        };
       }
       const lane = commandLanes[command.type];
       const signal = lane === 'mutations' ? undefined : AbortSignal.any([connection, stop.signal]);

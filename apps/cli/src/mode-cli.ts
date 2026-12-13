@@ -1,3 +1,4 @@
+import { formatDetails } from './cli-display.js';
 import { execFile } from 'node:child_process';
 import {
   cp,
@@ -829,6 +830,23 @@ export async function runModeCommand(
       }
       if (json) {
         process.stdout.write(JSON.stringify({ ok: errors.length === 0, builtins, bundles, errors }) + '\n');
+      } else if (process.stdout.isTTY) {
+        process.stdout.write(
+          formatDetails(
+            'Modes',
+            [
+              ...builtins.map((name) => ({ name, meta: 'builtin' })),
+              ...bundles.map((b) => ({
+                name: b.directory,
+                meta: 'bundle  ·  ' + (b.version ?? '—'),
+                detail:
+                  b.modeRefs.join(', ') + (b.skills.length ? '  ·  Skills  ' + b.skills.join(', ') : ''),
+              })),
+              ...errors.map((e) => ({ name: e.directory, detail: e.message, status: 'error' as const })),
+            ],
+            '尚未发现 Mode。',
+          ) + '\n',
+        );
       } else {
         for (const ref of builtins) output(`[builtin] ${ref}`);
         for (const { directory, modeRefs, skills, version } of bundles) {

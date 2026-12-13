@@ -397,6 +397,7 @@ const commandSchema = z.discriminatedUnion('type', [
     type: z.literal('host.shutdown'),
     expectedEpoch: z.number().int().positive().optional(),
     ifIdle: z.boolean().optional(),
+    unattendedPid: z.number().int().positive().optional(),
   }),
   z.strictObject({
     type: z.literal('run.submit'),

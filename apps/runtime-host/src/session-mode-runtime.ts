@@ -423,6 +423,9 @@ export async function createSessionModeRuntime({
 
   return {
     logger,
+    get hasActiveWork() {
+      return [...mounts.values()].some(({ runtime }) => runtime.hasActiveWork);
+    },
     get status(): ModeRuntime['status'] {
       const defaultStatus = mounts.get(defaultRef)?.runtime.status;
       const driverFailures = [

@@ -1,0 +1,174 @@
+import { help, helpSections } from './cli-help.js';
+import { initialTheme, resolveColors } from './tui-theme.js';
+import { stringDisplayWidth, truncateDisplay, truncateDisplayPath } from './terminal-text.js';
+import { SATURN_CLI_VERSION } from './version.js';
+import type { HostStatusSnapshot } from '@saturn-universe/protocol';
+
+const fallback = {
+  accent: '1;33',
+  secondary: '36',
+  muted: '2',
+  'status.success': '32',
+  'status.error': '31',
+};
+type Role = keyof typeof fallback;
+export const cleanText = (value: unknown) =>
+  String(value).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, ' ');
+export function cliDisplay(
+  tty = !!process.stdout.isTTY,
+  columns = process.stdout.columns ?? 80,
+  env = process.env,
+) {
+  const color = tty && !('NO_COLOR' in env) && env.TERM !== 'dumb' && env.FORCE_COLOR !== '0';
+  const rgb = color && (/^(truecolor|24bit)$/i.test(env.COLORTERM ?? '') || !!env.WT_SESSION);
+  const colors = rgb ? resolveColors(initialTheme(env), 'truecolor') : undefined;
+  const width = tty ? Math.max(30, columns - 1) : 120;
+  function paint(role: Role, text: string) {
+    if (!color) return text;
+    const hex = colors?.[role];
+    const code = hex
+      ? (role === 'accent' ? '1;' : '') +
+        '38;2;' +
+        [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(';')
+      : fallback[role];
+    return '\x1b[' + code + 'm' + text + '\x1b[0m';
+  }
+  const title = (topic: string, detail = '') =>
+    paint('accent', '✦ Saturn') + '  ' + topic + (detail ? '  ' + paint('muted', detail) : '');
+  const key = (name: string, text: string) => '  ' + paint('muted', name.padEnd(12)) + cleanText(text);
+  const pathText = (root: string) =>
+    tty ? truncateDisplayPath(cleanText(root), width - 4) : cleanText(root);
+  return { width, paint, title, key, pathText };
+}
+
+export function formatStatus(status: HostStatusSnapshot, ui = cliDisplay()) {
+  const profile = status.selectedProfile ?? status.defaultProfile;
+  const version = typeof status.hostVersion === 'string' ? status.hostVersion : '—';
+  return [
+    ui.title('Host', cleanText(version)),
+    '',
+    ui.key('Mode', status.activeMode.ref),
+    ui.key('Profile', profile ?? '—'),
+    ...(status.modelId ? [ui.key('Model', status.modelId)] : []),
+    ...(status.hostPid ? [ui.key('PID', String(status.hostPid))] : []),
+    ui.key('Epoch', String(status.epoch)),
+    ui.key('Cursor', status.cursor),
+    ...(version !== '—' && version !== SATURN_CLI_VERSION
+      ? ['', ui.paint('muted', '  CLI ' + SATURN_CLI_VERSION + '  ·  saturn hosts')]
+      : []),
+  ].join('\n');
+}
+
+export function formatActivityList(
+  group: string,
+  items: readonly { title: string; id: string | undefined; status: string | undefined }[],
+  ui = cliDisplay(),
+) {
+  const lines = [ui.title(group === 'session' ? 'Sessions' : 'Runs', String(items.length)), ''];
+  if (!items.length) lines.push('  当前工作区还没有记录。');
+  for (const item of items) {
+    const status = cleanText(item.status ?? '—');
+    const label = cleanText(item.title || 'Untitled');
+    const id = cleanText(item.id ?? '');
+    const tone =
+      status === 'failed' ? 'status.error' : status === 'completed' ? 'status.success' : 'secondary';
+    const left = '  ' + ui.paint(tone, status.padEnd(12));
+    const available = ui.width - 16 - stringDisplayWidth(id);
+    if (available >= 22) {
+      const name = truncateDisplay(label, available);
+      lines.push(
+        left +
+          name +
+          ' '.repeat(Math.max(2, available - stringDisplayWidth(name) + 2)) +
+          ui.paint('muted', id),
+      );
+    } else lines.push(left + truncateDisplay(label, ui.width - 14), '    ' + ui.paint('muted', id));
+  }
+  return lines.join('\n');
+}
+
+export function formatHelp(text: string, ui = cliDisplay()) {
+  if (text === help) return overview(ui);
+  const lines = text.split('\n');
+  const heading = ui.title(lines[0] ?? '');
+  return [
+    heading,
+    ...lines.slice(1).map((line) => {
+      if (!line.trim()) return '';
+      if (!line.startsWith(' ')) return '  ' + ui.paint('muted', line);
+      const [, name, spaces, rest] = /^  (.+?)( {2,})(.+)$/.exec(line) ?? [];
+      if (name && spaces && rest) {
+        const desc = stringDisplayWidth(line) > ui.width ? '\n    ' : spaces;
+        return '  ' + ui.paint('secondary', name) + desc + rest;
+      }
+      return ui.paint('secondary', line);
+    }),
+  ].join('\n');
+}
+
+function overview(ui: ReturnType<typeof cliDisplay>) {
+  const lines = [ui.title('CLI', 'v' + SATURN_CLI_VERSION), ''];
+  const sections = helpSections.map(({ title, rows }) => {
+    const pad = Math.max(...rows.map(([name]) => name.length)) + 2;
+    return [
+      { text: '  ' + ui.paint('accent', title), width: 2 + title.length },
+      ...rows.map(([name, summary]) => {
+        const width = 2 + pad + stringDisplayWidth(summary);
+        const gap = width > ui.width ? '\n    ' : ' '.repeat(pad - name.length);
+        return { text: '  ' + ui.paint('secondary', name) + gap + summary, width };
+      }),
+    ];
+  });
+  const maximum = (column: number) =>
+    Math.max(
+      ...sections
+        .filter((_, i) => i % 2 === column)
+        .flat()
+        .map((r) => r.width),
+    );
+  const left = maximum(0) + (ui.width >= 85 ? 4 : 1);
+  const paired = left + maximum(1) <= ui.width;
+  for (let i = 0; i < sections.length; i += paired ? 2 : 1) {
+    const a = sections[i]!;
+    const b = paired ? sections[i + 1] : undefined;
+    for (let j = 0; j < Math.max(a.length, b?.length ?? 0); j++) {
+      const first = a[j],
+        second = b?.[j];
+      lines.push((first?.text ?? '') + (second ? ' '.repeat(left - (first?.width ?? 0)) + second.text : ''));
+    }
+    lines.push('');
+  }
+  const hint = '  ' + ui.paint('secondary', 'saturn help <command>') + '  查看参数';
+  const advanced = ui.paint('secondary', 'saturn --advanced-help') + '  脚本与退出码';
+  lines.push(hint + (ui.width >= 75 ? '    ' : '\n  ') + advanced);
+  return lines.join('\n');
+}
+
+type DetailRow = {
+  name: string;
+  meta?: string;
+  detail?: string;
+  path?: string;
+  status?: 'ok' | 'warning' | 'error';
+};
+export function formatDetails(title: string, rows: readonly DetailRow[], empty = '', ui = cliDisplay()) {
+  const lines = [ui.title(title, String(rows.length)), ''];
+  if (!rows.length && empty) lines.push('  ' + empty);
+  for (const item of rows) {
+    const indicator =
+      item.status === 'ok'
+        ? ui.paint('status.success', '✓ ')
+        : item.status === 'warning'
+          ? ui.paint('accent', '! ')
+          : item.status === 'error'
+            ? ui.paint('status.error', '✕ ')
+            : '';
+    const name = cleanText(item.name);
+    const meta = cleanText(item.meta ?? '');
+    const gap = stringDisplayWidth(name + meta) + 6 > ui.width ? '\n    ' : '  ';
+    lines.push('  ' + indicator + ui.paint('secondary', name) + (meta ? gap + ui.paint('muted', meta) : ''));
+    if (item.detail) lines.push('    ' + cleanText(item.detail));
+    if (item.path) lines.push('    ' + ui.paint('muted', ui.pathText(item.path)));
+  }
+  return lines.join('\n');
+}
