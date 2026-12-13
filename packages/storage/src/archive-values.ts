@@ -154,15 +154,43 @@ export function releaseBlock(block: Buffer | Uint32Array) {
     (block.buffer as ArrayBuffer & { transfer(length: number): ArrayBuffer }).transfer(0);
 }
 
+export function indexArchiveRows(locations: Uint32Array, groups: number) {
+  // Pack the shape and its row into the original shape vector when
+  // even the worst-case row fits. Wide layouts keep separate full-width
+  // arrays. This affects only the reader, never the serialized archive.
+  const counts = new Uint32Array(groups);
+  const bits = 32 - Math.clz32(counts.length - 1);
+  const wide = bits >= 32 || locations.length > 2 ** (32 - bits);
+
+  const shapeMask = wide ? 0xffffffff : 2 ** bits - 1;
+  const wideRows = wide ? new Uint32Array(locations.length) : undefined;
+  for (let i = 0; i < locations.length; i++) {
+    const shape = locations[i]!;
+    if (shape >= counts.length) throw new Error('Invalid archive shape');
+    const row = counts[shape]!;
+    counts[shape] = row + 1;
+    if (wideRows) wideRows[i] = row;
+    else locations[i] = (row << bits) | shape;
+  }
+  return { shift: bits, shapeMask, wideRows };
+}
+
 export class ArchiveReader {
   private readonly stringCount: number;
   private readonly strings: (token: number) => string;
   private readonly primitives: Primitive[];
-  private readonly shapes: Uint32Array;
-  private readonly rows: Uint32Array;
+  private readonly locations: Uint32Array;
+  private readonly shapeMask: number;
+  private readonly shift: number;
+  private readonly wideRows?: Uint32Array;
   private readonly groups: (DecodedGroup | undefined)[];
   private readonly decodeGroup: (shape: number) => DecodedGroup;
-  readonly roots: Uint32Array;
+  private readonly decodeRoots: () => Uint32Array;
+  private rootVector?: Uint32Array;
+
+  get roots() {
+    return (this.rootVector ??= this.decodeRoots());
+  }
 
   private readonly blocks: (Buffer | Uint32Array)[];
 
@@ -193,8 +221,9 @@ export class ArchiveReader {
     this.stringCount = idSizes.length + textSizes.length;
     this.strings = unpackStrings(parts[directory.ids]!, idSizes, text, textSizes);
     this.primitives = JSON.parse(parts[directory.primitives]!.toString());
-    this.shapes = vector(directory.shapes);
-    this.roots = vector(directory.roots, true);
+    this.locations = vector(directory.shapes);
+    // Indexed queries already have row tokens and need no table scan.
+    this.decodeRoots = () => vector(directory.roots, true);
     // Most nested event and projection shapes are never read during startup.
     // Keep their original vectors packed until a query needs that shape.
     this.groups = new Array(directory.groups.length);
@@ -218,14 +247,21 @@ export class ArchiveReader {
       for (let i = 0; i < lengths.length; i++) offsets[i + 1] = offsets[i]! + lengths[i]!;
       return { offsets, children: vector(group.data, true) };
     };
-    const counts = new Uint32Array(directory.groups.length);
-    this.rows = new Uint32Array(this.shapes.length);
-    this.blocks.push(this.rows);
-    for (let i = 0; i < this.rows.length; i++) {
-      const id = this.shapes[i]!;
-      this.rows[i] = counts[id]!;
-      counts[id] = this.rows[i]! + 1;
+    const index = indexArchiveRows(this.locations, directory.groups.length);
+    this.shift = index.shift;
+    this.shapeMask = index.shapeMask;
+    if (index.wideRows) {
+      this.wideRows = index.wideRows;
+      this.blocks.push(index.wideRows);
     }
+  }
+
+  private shape(node: number) {
+    if (node >= this.locations.length) throw new Error('Invalid archive node');
+    return (this.locations[node]! & this.shapeMask) >>> 0;
+  }
+  private row(node: number) {
+    return this.wideRows ? this.wideRows[node]! : this.locations[node]! >>> this.shift;
   }
 
   // A one-shot bulk reader owns these large zlib allocations. Release
@@ -242,10 +278,10 @@ export class ArchiveReader {
   // Inspect dictionary keys without expanding the referenced subtrees.
   entries(token: number): [string, number][] {
     const node = Math.floor(token / 3);
-    const shape = this.shapes[node]!;
+    const shape = this.shape(node);
     if (token % 3 !== 2 || !shape) throw new Error('Expected archive dictionary');
     const group = this.group(shape);
-    const row = this.rows[node]!;
+    const row = this.row(node);
     if ('columns' in group)
       return group.keys.map((key, i) => [key, (group.columns[i] ?? group.load(i))[row]!]);
     const result: [string, number][] = [];
@@ -258,12 +294,12 @@ export class ArchiveReader {
   // at compaction. Keep arrays (event paths) and strings (zstd) in SQL.
   jsonObjectToken(token: number) {
     const node = Math.floor(token / 3);
-    if (token % 3 !== 2 || this.shapes[node] !== 0) return;
+    if (token % 3 !== 2 || this.shape(node) !== 0) return;
     const group = this.group(0);
-    const row = this.rows[node]!;
+    const row = this.row(node);
     if ('children' in group && group.offsets[row + 1] === group.offsets[row]! + 1) {
       const child = group.children[group.offsets[row]!]!;
-      if (child % 3 === 2 && this.shapes[Math.floor(child / 3)]) return child;
+      if (child % 3 === 2 && this.shape(Math.floor(child / 3))) return child;
     }
   }
 
@@ -273,7 +309,7 @@ export class ArchiveReader {
       ? index < this.stringCount
       : token % 3 === 1
         ? index < this.primitives.length
-        : index < this.shapes.length;
+        : index < this.locations.length;
   }
 
   isText(token: number, nullable: boolean) {
@@ -284,18 +320,18 @@ export class ArchiveReader {
   // Row columns can be indexed without decoding an event body.
   column(token: number, index: number): number {
     const node = Math.floor(token / 3);
-    const group = this.group(this.shapes[node]!);
+    const group = this.group(this.shape(node));
     if (!('columns' in group)) throw new Error('Expected an archive row');
-    return (group.columns[index] ?? group.load(index))[this.rows[node]!]!;
+    return (group.columns[index] ?? group.load(index))[this.row(node)]!;
   }
 
   get(token: number): unknown {
     const index = Math.floor(token / 3);
     if (token % 3 === 0) return this.strings(index);
     if (token % 3 === 1) return this.primitives[index];
-    const shape = this.shapes[index]!;
+    const shape = this.shape(index);
     const group = this.group(shape);
-    const row = this.rows[index]!;
+    const row = this.row(index);
     if ('columns' in group) {
       const result: Record<string, unknown> = group.nullPrototype ? Object.create(null) : {};
       for (let i = 0; i < group.keys.length; i++)

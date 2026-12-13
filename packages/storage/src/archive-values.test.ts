@@ -6,7 +6,7 @@ import {
   initialProjection,
 } from '@saturn-universe/projections';
 import { applyCheckpointDelta, checkpointDelta } from './checkpoint-frames.js';
-import { ArchiveReader, ArchiveWriter } from './archive-values.js';
+import { ArchiveReader, ArchiveWriter, indexArchiveRows } from './archive-values.js';
 import { decodeVector, encodeVector } from './archive-vectors.js';
 import { unpackStrings } from './archive-strings.js';
 import { validateCheckpoint } from './projection-checkpoint.js';
@@ -32,6 +32,21 @@ it('round trips identical subtrees, typed identifiers, arbitrary keys and UTF-16
   expect(stateDigest(input)).toBe(canonicalDigest(input));
   encoded[32] = encoded[32]! ^ 1;
   expect(() => new ArchiveReader(encoded)).toThrow('digest');
+});
+
+it('preserves high row bits and falls back before a packed location overflows', () => {
+  const shapes = 65536;
+  const max = new Uint32Array(65536).fill(shapes - 1);
+  const packed = indexArchiveRows(max, shapes);
+  expect(packed.wideRows).toBeUndefined();
+  expect(max.at(-1)).toBe(0xffffffff);
+  expect(max.at(-1)! >>> packed.shift).toBe(65535);
+  expect(max.at(-1)! & packed.shapeMask).toBe(65535);
+  const large = new Uint32Array(max.length + 1).fill(shapes - 1);
+  const wide = indexArchiveRows(large, shapes);
+  expect(wide.wideRows?.at(-1)).toBe(65536);
+  expect(large.at(-1)).toBe(65535);
+  expect(() => indexArchiveRows(Uint32Array.of(2), 2)).toThrow('Invalid archive shape');
 });
 
 it('reads sparse columns in any order before materializing complete records', () => {
