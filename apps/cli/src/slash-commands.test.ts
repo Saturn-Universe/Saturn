@@ -1732,13 +1732,14 @@ describe('/export and interactive /resume slash commands', () => {
     hooks.prepareResume = vi.fn(async (preview, _signal, offset) =>
       preview ? (offset ? [] : page) : undefined,
     );
+    const signal = new AbortController().signal;
     hooks.browseResumeSessions = async (load) => {
-      expect(await load()).toMatchObject({ kind: 'page', canLoadMore: true });
-      expect(await load()).toMatchObject({ kind: 'page', canLoadMore: false, sessions: page });
+      expect(await load(signal)).toMatchObject({ kind: 'page', canLoadMore: true });
+      expect(await load(signal)).toMatchObject({ kind: 'page', canLoadMore: false, sessions: page });
       return null;
     };
     await handleSlashCommand('/resume', state, hooks);
-    expect(hooks.prepareResume).toHaveBeenNthCalledWith(2, true, undefined, 10);
+    expect(hooks.prepareResume).toHaveBeenNthCalledWith(2, true, signal, 10);
     expect(hooks.ensureConnected).not.toHaveBeenCalled();
   });
 

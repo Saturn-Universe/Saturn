@@ -7,6 +7,7 @@ import {
 } from '@saturn-universe/projections';
 import { applyCheckpointDelta, checkpointDelta } from './checkpoint-frames.js';
 import { ArchiveReader, ArchiveWriter } from './archive-values.js';
+import { validateCheckpoint } from './projection-checkpoint.js';
 import { stateDigest } from './state-digest.js';
 import { canonicalDigest } from './integrity.js';
 
@@ -49,7 +50,7 @@ it('keeps historical records cold when copying, checkpointing and replaying one 
   terminal.added = { token: 6 };
   const hash = 'a'.repeat(64);
   const delta = checkpointDelta({ ...base, terminal }, base, hash);
-  const restored = applyCheckpointDelta(delta.compressed, base, hash).state;
+  const restored = validateCheckpoint(applyCheckpointDelta(delta.compressed, base, hash).state);
   expect(decode).not.toHaveBeenCalledWith(1);
   expect(restored.terminal.edited).toEqual({ token: 5 });
   expect(restored.terminal.added).toEqual({ token: 6 });
@@ -64,7 +65,7 @@ it('keeps historical records cold when copying, checkpointing and replaying one 
   delete next.added;
   next.removed = { token: 8 };
   const delta2 = checkpointDelta({ ...restored, terminal: next }, restored, hash);
-  const rebuilt = applyCheckpointDelta(delta2.compressed, restored, hash).state;
+  const rebuilt = validateCheckpoint(applyCheckpointDelta(delta2.compressed, restored, hash).state);
   expect(Object.keys(rebuilt.terminal).sort()).toEqual(['__proto__', 'edited', 'old', 'removed']);
   expect(rebuilt.terminal.__proto__).toEqual({ token: 7 });
   expect(rebuilt.terminal.removed).toEqual({ token: 8 });
