@@ -370,13 +370,43 @@ type LazyCollection = {
   materialize(): Record<string, unknown>;
 };
 
+// A shallow spread would evaluate every cold getter on the first new message.
+// Keep the same getters across copies so unchanged records retain identity.
+const deferredCollections = new WeakSet<object>();
+
+export function deferredCollection(entries: [string, number][], decode: (token: number) => unknown) {
+  const values: Record<string, unknown> = Object.create(null);
+  for (const [key, token] of entries) {
+    let cached: unknown;
+    Object.defineProperty(values, key, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        return (cached ??= decode(token));
+      },
+      set(this: object, value: unknown) {
+        Object.defineProperty(this, key, { value, writable: true, configurable: true, enumerable: true });
+      },
+    });
+  }
+  deferredCollections.add(values);
+  return values;
+}
+
+export function copyProjectionCollection(source: Record<string, unknown>): Record<string, unknown> {
+  if (!deferredCollections.has(source)) return { ...source };
+  const copy = Object.create(null, Object.getOwnPropertyDescriptors(source));
+  deferredCollections.add(copy);
+  return copy;
+}
+
 function createLazyCollection(
   source: Record<string, unknown>,
   markChanged: (id: string) => void,
 ): LazyCollection {
   let current = source;
   let copy: Record<string, unknown> | undefined;
-  const writable = () => (copy ??= { ...source });
+  const writable = () => (copy ??= copyProjectionCollection(source));
   const proxy = new Proxy(
     {},
     {

@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { compactSqliteHistory, installPreparedHistory, reclaimArchivedPages } from './compact-history.js';
 
@@ -27,7 +27,7 @@ if (!process.connected) {
 const directory = await mkdtemp(path.join(path.dirname(filename), '.saturn-history-'));
 const staged = path.join(directory, 'candidate.sqlite');
 try {
-  const packed = await compactSqliteHistory(filename, staged);
+  const packed = await compactSqliteHistory(filename, staged, true);
   if (
     packed.epoch === Number(requestedEpoch) &&
     packed.through === requestedHead &&
@@ -41,8 +41,10 @@ try {
         () => {},
       );
     await decided;
-    if (decision === 'installed') await reclaimArchivedPages(filename);
     if (decision === 'closed') installPreparedHistory(filename, staged, packed.through, packed.epoch);
+    if (decision === 'installed' || decision === 'closed')
+      await rename(staged + '.query-cache', filename + '.query-cache').catch(() => {});
+    if (decision === 'installed') await reclaimArchivedPages(filename);
   }
 } catch (error) {
   if (process.connected)

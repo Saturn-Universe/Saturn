@@ -1,6 +1,6 @@
 import type { ProjectionState } from '@saturn-universe/projections';
-import { coreProjectionName, coreProjectionVersion } from '@saturn-universe/projections';
-import { ArchiveReader, ArchiveWriter } from './archive-values.js';
+import { coreProjectionName, coreProjectionVersion, deferredCollection } from '@saturn-universe/projections';
+import { ArchiveReader, ArchiveWriter, verifyArchive } from './archive-values.js';
 import { archiveContexts, archivedCheckpoint } from './archive-context.js';
 import { databaseHead, replayTail } from './event-log.js';
 import { initializeDatabaseSchema, supportsSessionPreview } from './database-schema.js';
@@ -124,24 +124,74 @@ export interface OverlayRow {
 export type ChangesByTable = Map<string, Map<string | bigint, OverlayRow>>;
 const packedPayloadPrefix = '"saturn-packed:';
 
+// Retain only the directories of expensive per-run records. Historical values
+// are immutable and are decoded once, on the first read of that specific key.
+const deferred = new Set([
+  'memberships',
+  'surfaces',
+  'models',
+  'calls',
+  'attempts',
+  'steps',
+  'terminal',
+  'teams',
+]);
+export interface StartupState {
+  verified?: string;
+  stateHash: string;
+  hot: Record<string, unknown>;
+  records: Record<string, [string, number][]>;
+}
+
+function planStartup(reader: ArchiveReader, directory: ArchiveDirectory): StartupState {
+  const hot: StartupState['hot'] = Object.create(null);
+  const records: StartupState['records'] = Object.create(null);
+  for (const [key, token] of reader.entries(reader.roots[directory.stateRoot]!)) {
+    if (deferred.has(key)) records[key] = reader.entries(token);
+    else hot[key] = reader.get(token);
+  }
+  return { stateHash: directory.stateHash, hot, records };
+}
+
+function startupProjection(plan: StartupState, decode: (token: number) => unknown) {
+  const state = { ...plan.hot };
+  for (const [name, entries] of Object.entries(plan.records)) {
+    state[name] = deferredCollection(entries, decode);
+  }
+  return state as unknown as ProjectionState;
+}
+
 export function restoreHistory(
   db: Database,
   bytes: Buffer,
   changes: ChangesByTable,
-  image?: 'loaded' | (() => void),
+  image?: StartupState | ((plan: StartupState) => void),
 ) {
-  const reader = new ArchiveReader(bytes);
-  const directory = reader.get(reader.roots.at(-1)!) as ArchiveDirectory;
-  const base = reader.get(reader.roots[directory.stateRoot]!) as ProjectionState;
-  archiveContexts.set(db, { base, stateHash: directory.stateHash });
+  let reader: ArchiveReader | undefined;
+  const decode = (token: number) => (reader ??= new ArchiveReader(bytes)).get(token);
+  let directory: ArchiveDirectory | undefined;
+  let plan: StartupState | undefined;
+  if (typeof image === 'object') {
+    verifyArchive(bytes);
+    plan = image;
+  } else {
+    reader = new ArchiveReader(bytes);
+    directory = reader.get(reader.roots.at(-1)!) as ArchiveDirectory;
+    if (image) plan = planStartup(reader, directory);
+  }
+  const base = plan
+    ? startupProjection(plan, decode)
+    : (reader!.get(reader!.roots[directory!.stateRoot]!) as ProjectionState);
+  archiveContexts.set(db, { base, stateHash: plan?.stateHash ?? directory!.stateHash });
   db.function('saturn_decode_event', { deterministic: true }, (text: string, blob: Buffer | null) =>
     text.startsWith(packedPayloadPrefix)
-      ? JSON.stringify(reader.get(Number(text.slice(packedPayloadPrefix.length, -1))))
+      ? JSON.stringify(decode(Number(text.slice(packedPayloadPrefix.length, -1))))
       : decodeEventPayload(text, blob),
   );
-  if (!image) return restoreTables(db, reader, directory, base, changes);
-  const layout = image === 'loaded' ? tableLayout(db) : restoreTables(db, reader, directory, base, new Map());
-  if (typeof image === 'function') image();
+  if (!image) return restoreTables(db, reader!, directory!, base, changes);
+  const layout =
+    typeof image === 'object' ? tableLayout(db) : restoreTables(db, reader!, directory!, base, new Map());
+  if (typeof image === 'function') image(plan!);
   // Overlay values are full replacements. Remove old rows first so swaps of
   // unique keys never collide with a base row waiting to be replaced.
   for (const { name, columns, rowKey } of layout) {
@@ -205,6 +255,7 @@ function restoreTables(
       if (JSON.stringify(range.columns) !== JSON.stringify(fields) || range.rowKey !== rowKey)
         throw new Error('Invalid archived table layout');
       const keyIndex = rowKey === 'rowid' ? 0 : fields.indexOf(rowKey);
+      const typeIndex = fields.indexOf('event_type');
       const values: SqlValue[] = [];
       for (let i = range.start; i < range.start + range.count; i++) {
         const token = reader.roots[i]!;
@@ -216,7 +267,9 @@ function restoreTables(
           const cell = reader.column(token, j);
           values[j] =
             name === 'events' && fields[j] === 'payload_json'
-              ? packedPayloadPrefix + cell + '"'
+              ? values[typeIndex] === 'message.user.added'
+                ? JSON.stringify(reader.get(cell))
+                : packedPayloadPrefix + cell + '"'
               : unpackCell(reader.get(cell));
         }
         insert.run(...values);

@@ -1,9 +1,15 @@
 import { savePreviewRows } from './archive-preview.js';
-import { mkdir, mkdtemp, link, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, link, rm, stat, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { isTerminalRunStatus } from '@saturn-universe/core';
 import { Sqlite, type Database } from './driver.js';
-import { isPackedFile, openHistoryReader, packedSchema } from './archive-database.js';
+import {
+  isPackedFile,
+  openHistoryReader,
+  packedSchema,
+  markQueryImageVerified,
+  pendingQueryImage,
+} from './archive-database.js';
 import { captureHistory, quoteIdentifier } from './history-archive.js';
 import { databaseHead } from './event-log.js';
 import { initializeDatabaseSchema } from './database-schema.js';
@@ -24,7 +30,7 @@ function snapshotIdentity(db: Database) {
 
 // The caller holds workspace ownership during an in-place rewrite. SQLite
 // commits the format switch atomically. A crash before VACUUM only leaves free pages.
-export async function compactSqliteHistory(filename: string, destination?: string) {
+export async function compactSqliteHistory(filename: string, destination?: string, prewarm = false) {
   const target = path.resolve(destination ?? filename);
   const parent = path.dirname(target);
   await mkdir(parent, { recursive: true });
@@ -60,7 +66,7 @@ export async function compactSqliteHistory(filename: string, destination?: strin
     } finally {
       stagedDb.close();
     }
-    const check = openHistoryReader(staged);
+    const check = openHistoryReader(staged, prewarm);
     try {
       if (
         databaseHead(check) !== identity.head ||
@@ -68,8 +74,10 @@ export async function compactSqliteHistory(filename: string, destination?: strin
         check.prepare('PRAGMA foreign_key_check').get()
       )
         throw new Error('Invalid compacted history');
+      markQueryImageVerified(check);
     } finally {
       check.close();
+      await pendingQueryImage(check);
     }
     const wal = await stat(filename + '-wal').catch((error: NodeJS.ErrnoException) => {
       if (error.code !== 'ENOENT') throw error;
@@ -81,6 +89,7 @@ export async function compactSqliteHistory(filename: string, destination?: strin
     } else {
       installPreparedHistory(filename, staged, String(identity.head), Number(identity.epoch));
     }
+    if (prewarm) await rename(staged + '.query-cache', target + '.query-cache').catch(() => {});
     return {
       through: String(identity.head),
       epoch: Number(identity.epoch),

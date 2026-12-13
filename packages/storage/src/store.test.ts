@@ -38,6 +38,8 @@ import {
   hydrateArchive,
   openHistoryReader,
   pendingQueryImage,
+  markQueryImageVerified,
+  verifiedQueryImage,
   usedQueryImage,
 } from './archive-database.js';
 import { readOfflineWorkspaceSessions, readWorkspaceSessionPreview } from './session-preview.js';
@@ -2233,15 +2235,17 @@ it('reuses the immutable query image, reapplies live rows and ignores damaged or
   await original.commit(request(original.epoch, [workspace('file:///cached')]));
   await original.close();
   await compactSqliteHistory(filename);
-  const check = async (hit: boolean, owner?: string, expectedEvents = 1) => {
+  const check = async (hit: boolean, owner?: string, expectedEvents = 1, verified = hit) => {
     const db = connectHistory(filename, false, 0);
     try {
       expect(usedQueryImage(db)).toBe(hit);
       db.pragma('foreign_keys=OFF');
       db.transaction(() => hydrateArchive(db)).immediate();
-      await pendingQueryImage(db);
+      expect(verifiedQueryImage(db)).toBe(verified);
       expect(db.pragma('quick_check')).toEqual([{ quick_check: 'ok' }]);
       expect(db.pragma('foreign_key_check')).toEqual([]);
+      markQueryImageVerified(db);
+      await pendingQueryImage(db);
       expect(db.prepare('SELECT event_type FROM events_decoded WHERE position=1').get()?.event_type).toBe(
         'workspace.created',
       );
@@ -2289,7 +2293,7 @@ it('reuses the immutable query image, reapplies live rows and ignores damaged or
   } finally {
     await update.close();
   }
-  await check(true, 'updated', 2);
+  await check(true, 'updated', 2, false);
   await writeFile(cache, bytes.subarray(0, 32));
   await check(false, 'changed', 2);
   await compactSqliteHistory(filename);

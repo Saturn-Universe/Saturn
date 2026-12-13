@@ -4,7 +4,10 @@ import { fork, spawn, type ChildProcess } from 'node:child_process';
 import {
   isPackedFile,
   usedQueryImage,
+  verifiedQueryImage,
+  markQueryImageVerified,
   pendingQueryImage,
+  queryCacheMinBytes,
   attachArchiveWriter,
   backupHistory,
   connectHistory,
@@ -111,8 +114,7 @@ const DATABASE_BUSY_TIMEOUT_MS = 5000;
 const REQUEST_BUSY_TIMEOUT_MS = 100;
 const WAL_CHECKPOINT_BYTES = 2 * 1024 * 1024;
 mkdirSync(path.dirname(options.filename), { recursive: true });
-const QUERY_CACHE_MIN_BYTES = 8 * 1024 * 1024;
-let db = connectHistory(options.filename, false, options.autoCompact ? QUERY_CACHE_MIN_BYTES : undefined);
+let db = connectHistory(options.filename, false, options.autoCompact ? queryCacheMinBytes : undefined);
 const artifactStore = new LocalArtifactStore(options.artifactRoot);
 let epoch = 0;
 let generation = 1;
@@ -151,7 +153,7 @@ function scheduleArchive() {
   const size =
     (statSync(options.filename, { throwIfNoEntry: false })?.size ?? 0) +
     (statSync(options.filename + '-wal', { throwIfNoEntry: false })?.size ?? 0);
-  if (size < 8 * 1024 * 1024 || state.through === '0') return;
+  if (size < queryCacheMinBytes || state.through === '0') return;
   lastArchiveAttempt = state.through;
   const child = fork(
     new URL('./compact-process.js', import.meta.url),
@@ -727,11 +729,11 @@ async function openDatabase() {
   db.pragma(`busy_timeout=${DATABASE_BUSY_TIMEOUT_MS}`);
   db.pragma(isArchiveConnection(db) ? 'foreign_keys=OFF' : 'foreign_keys=ON');
   db.pragma('page_size=4096');
-  db.pragma('auto_vacuum=INCREMENTAL');
+  if (!usedQueryImage(db)) db.pragma('auto_vacuum=INCREMENTAL');
   await enableWriteAheadLog();
   // Reuse OS-backed pages for integrity scans and recovery reads. SQLite caps
   // the mapping at the database size and falls back to ordinary reads.
-  db.pragma('mmap_size=268435456');
+  if (!isArchiveConnection(db)) db.pragma('mmap_size=268435456');
   db.pragma('synchronous=FULL');
   const pageBytes = Number(db.prepare('PRAGMA page_size').get()!.page_size);
   db.pragma('wal_autocheckpoint=' + Math.max(1, Math.floor(WAL_CHECKPOINT_BYTES / pageBytes)));
@@ -755,7 +757,8 @@ async function openDatabase() {
         persistProjection(db, state, 1);
         seedCheckpoint(db, 1, state.through);
       }
-      const verified = verify(db);
+      const verified = verify(db, verifiedQueryImage(db));
+      markQueryImageVerified(db);
 
       const currentEpoch = persistedLeaseEpoch();
       if (options.resumeEpoch !== undefined) {
@@ -1188,13 +1191,23 @@ function rebuildProjection(through?: EventPosition) {
   causalIndex.clearCache();
   reclaimFreePages();
 }
-function verify(database: Database) {
+function verify(database: Database, reuseCheckedImage = false) {
   const sqliteVersion = String(database.prepare('SELECT sqlite_version() value').get()!.value);
   const [major, minor, patch] = sqliteVersion.split('.').map(Number);
   if (major! < 3 || (major === 3 && (minor! < 51 || (minor === 51 && patch! < 3))))
     throw new RuntimeError('UNSUPPORTED_SQLITE', 'SQLite 3.51.3 or newer required');
-  const quickCheck = String(database.prepare('PRAGMA quick_check').get()!.quick_check);
-  if (quickCheck !== 'ok' || database.prepare('PRAGMA foreign_key_check').all().length)
+  // Explicit verification and backups always scan all tables. At startup an
+  // unchanged verified snapshot only needs the durable store and fresh lease checked.
+  const quickCheck = String(
+    database.prepare(reuseCheckedImage ? 'PRAGMA main.quick_check(host_leases)' : 'PRAGMA quick_check').get()!
+      .quick_check,
+  );
+  if (
+    quickCheck !== 'ok' ||
+    (reuseCheckedImage
+      ? database.prepare('PRAGMA durable.quick_check').get()?.quick_check !== 'ok'
+      : database.prepare('PRAGMA foreign_key_check').all().length)
+  )
     throw new RuntimeError('CORRUPT_DATABASE', 'database integrity failed');
   return {
     sqliteVersion,

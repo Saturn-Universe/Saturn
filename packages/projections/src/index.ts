@@ -1,4 +1,6 @@
 export {
+  copyProjectionCollection,
+  deferredCollection,
   projectBatch,
   projectBatchWithChanges,
   createProjectionReplay,

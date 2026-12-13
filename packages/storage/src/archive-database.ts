@@ -1,13 +1,30 @@
 import { readQueryImage, writeQueryImage } from './archive-image-cache.js';
+import { createHash } from 'node:crypto';
 import { previewSchema } from './archive-preview.js';
 import { existsSync } from 'node:fs';
 import { deserialize, serialize } from 'node:v8';
 import { Sqlite, type Database, type SqlValue } from './driver.js';
-import { quoteIdentifier, restoreHistory, tableLayout, type ChangesByTable } from './history-archive.js';
+import {
+  quoteIdentifier,
+  restoreHistory,
+  tableLayout,
+  type StartupState,
+  type ChangesByTable,
+} from './history-archive.js';
 
+export const queryCacheMinBytes = 8 * 1024 * 1024;
 const connections = new WeakMap<
   Database,
-  { filename: string; readonly: boolean; key?: Buffer | undefined; loaded?: boolean; pending?: Promise<void> }
+  {
+    filename: string;
+    readonly: boolean;
+    key?: Buffer | undefined;
+    prewarm?: boolean;
+    plan?: StartupState | undefined;
+    fingerprint?: string;
+    building?: StartupState;
+    pending?: Promise<void>;
+  }
 >();
 export const packedSchema = `
   CREATE TABLE saturn_archive (id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL);
@@ -32,8 +49,23 @@ export function pendingQueryImage(db: Database) {
   return connections.get(db)?.pending;
 }
 
+// The memo is scoped to a checksummed image and the exact non-lease rows
+// verified when it was built. Lease rows change on every open and have no FKs.
+export function verifiedQueryImage(db: Database) {
+  const connection = connections.get(db);
+  return !!connection?.fingerprint && connection.plan?.verified === connection.fingerprint;
+}
+
+export function markQueryImageVerified(db: Database) {
+  const connection = connections.get(db);
+  if (connection?.building && connection.fingerprint) {
+    connection.building.verified = connection.fingerprint;
+    delete connection.building;
+  }
+}
+
 export function usedQueryImage(db: Database) {
-  return connections.get(db)?.loaded === true;
+  return !!connections.get(db)?.plan;
 }
 
 export function connectHistory(filename: string, readonly = false, cacheMinBytes?: number): Database {
@@ -52,10 +84,16 @@ export function connectHistory(filename: string, readonly = false, cacheMinBytes
     disk.close();
   }
   const cached = key && readQueryImage(filename, key);
-  const db = cached ?? new Sqlite(':memory:');
+  // An empty filename gives SQLite a private temporary database which may
+  // spill pages under pressure during the initial, uncached restore.
+  const db = cached?.db ?? new Sqlite(key ? '' : ':memory:');
   try {
+    if (key && !cached) {
+      db.pragma('main.cache_size=-32768');
+      db.pragma('main.journal_mode=MEMORY');
+    }
     db.prepare('ATTACH DATABASE ? AS durable').run(filename);
-    connections.set(db, { filename, readonly, key, loaded: !!cached });
+    connections.set(db, { filename, readonly, key, plan: cached?.plan });
     return db;
   } catch (error) {
     db.close();
@@ -64,7 +102,7 @@ export function connectHistory(filename: string, readonly = false, cacheMinBytes
 }
 
 // Hold one SQLite transaction across base selection and overlay hydration.
-// The in-memory SQL tables preserve native constraints and indexed query plans.
+// The private query tables preserve native constraints and indexed query plans.
 // TEMP triggers commit the latest dirty rows to the single attached durable DB.
 export function hydrateArchive(db: Database, source = db): void {
   const connection = connections.get(db);
@@ -72,12 +110,28 @@ export function hydrateArchive(db: Database, source = db): void {
   const prefix = source === db ? 'durable.' : '';
   const bytes = source.prepare('SELECT data FROM ' + prefix + 'saturn_archive WHERE id=1').get()?.data;
   if (!Buffer.isBuffer(bytes)) throw new Error('Missing Saturn history archive');
+  if (connection.prewarm && bytes.length >= queryCacheMinBytes)
+    connection.key = Buffer.from(bytes.subarray(-32));
+  const signature = connection.key
+    ? createHash('sha256').update(String(db.prepare('SELECT sqlite_source_id() AS id').get()!.id))
+    : undefined;
   const changes: ChangesByTable = new Map();
   for (const row of source
     .prepare('SELECT table_name,row_key,row_data FROM ' + prefix + 'saturn_overlay')
     .safeIntegers()
     .iterate()) {
     const table = String(row.table_name);
+    if (
+      signature &&
+      table !== 'host_leases' &&
+      table !== 'checkpoints' &&
+      table !== 'projection_generations'
+    ) {
+      signature.update(
+        serialize([table, row.row_key, Buffer.isBuffer(row.row_data) ? row.row_data.length : null]),
+      );
+      if (Buffer.isBuffer(row.row_data)) signature.update(row.row_data);
+    }
     let group = changes.get(table);
     if (!group) {
       group = new Map();
@@ -91,15 +145,28 @@ export function hydrateArchive(db: Database, source = db): void {
   }
   // Re-check inside the transaction: a compactor can replace the base after connect.
   const digest = bytes.subarray(-32);
-  if (connection.loaded && !connection.key?.equals(digest)) throw new Error('Stale query image');
-  const image = connection.loaded
-    ? 'loaded'
-    : connection.key
-      ? () => {
-          connection.pending = writeQueryImage(connection.filename, Buffer.from(digest), db);
+  if (connection.plan && !connection.key?.equals(digest)) throw new Error('Stale query image');
+  const image =
+    connection.plan ??
+    (connection.key
+      ? (plan: StartupState) => {
+          connection.building = plan;
+          connection.pending = writeQueryImage(connection.filename, Buffer.from(digest), db, plan);
         }
-      : undefined;
+      : undefined);
   const layout = restoreHistory(db, bytes, changes, image);
+  if (signature) {
+    // Publishing a compaction re-emits these two rows. Hash their effective
+    // contents so identical replacements still match the checked staged image.
+    for (const table of ['checkpoints', 'projection_generations']) {
+      for (const row of db
+        .prepare('SELECT rowid,* FROM ' + table + ' ORDER BY rowid')
+        .safeIntegers()
+        .iterate())
+        signature.update(serialize(row));
+    }
+    connection.fingerprint = signature.digest('hex');
+  }
   if (connection.readonly) return;
   trackArchiveWrites(db, layout);
 }
@@ -138,16 +205,16 @@ function trackArchiveWrites(db: Database, layout: ReturnType<typeof restoreHisto
       UPDATE saturn_archive_status SET epoch=NEW.epoch WHERE id=1; END;`);
 }
 
-export function openHistoryReader(filename: string) {
+export function openHistoryReader(filename: string, prewarm = false) {
   const source = new Sqlite(filename, { readonly: true, fileMustExist: true });
   try {
     // Select the format and the rows under the same snapshot, including when a
     // live Host publishes an archive between opening a reader and its first query.
     source.exec('BEGIN');
     if (!isPackedFile(source)) return source;
-    const db = new Sqlite(':memory:');
+    const db = new Sqlite(prewarm ? '' : ':memory:');
     try {
-      connections.set(db, { filename, readonly: true });
+      connections.set(db, { filename, readonly: true, prewarm });
       db.pragma('foreign_keys=OFF');
       db.transaction(() => hydrateArchive(db, source))();
       db.pragma('foreign_keys=ON');

@@ -1,4 +1,10 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import {
+  copyProjectionCollection,
+  deferredCollection,
+  initialProjection,
+} from '@saturn-universe/projections';
+import { applyCheckpointDelta, checkpointDelta } from './checkpoint-frames.js';
 import { ArchiveReader, ArchiveWriter } from './archive-values.js';
 import { stateDigest } from './state-digest.js';
 import { canonicalDigest } from './integrity.js';
@@ -22,4 +28,44 @@ it('round trips identical subtrees, typed identifiers, arbitrary keys and UTF-16
   expect(stateDigest(input)).toBe(canonicalDigest(input));
   encoded[32] = encoded[32]! ^ 1;
   expect(() => new ArchiveReader(encoded)).toThrow('digest');
+});
+
+it('keeps historical records cold when copying, checkpointing and replaying one changed key', () => {
+  const decode = vi.fn((token: number) => ({ token }));
+  const base = initialProjection();
+  base.terminal = deferredCollection(
+    [
+      ['old', 1],
+      ['edited', 2],
+      ['removed', 3],
+      ['__proto__', 4],
+    ],
+    decode,
+  );
+  const terminal = copyProjectionCollection(base.terminal);
+  terminal.edited = { token: 5 };
+  delete terminal.removed;
+  terminal.added = { token: 6 };
+  const hash = 'a'.repeat(64);
+  const delta = checkpointDelta({ ...base, terminal }, base, hash);
+  const restored = applyCheckpointDelta(delta.compressed, base, hash).state;
+  expect(decode).not.toHaveBeenCalledWith(1);
+  expect(restored.terminal.edited).toEqual({ token: 5 });
+  expect(restored.terminal.added).toEqual({ token: 6 });
+  expect(Object.hasOwn(restored.terminal, 'removed')).toBe(false);
+  expect(restored.terminal.old).toBe(base.terminal.old);
+  expect(restored.terminal.__proto__).toEqual({ token: 4 });
+  expect(base.terminal.edited).toEqual({ token: 2 });
+  expect(base.terminal.removed).toEqual({ token: 3 });
+});
+
+it('reads directory tokens from both small and wide records without expanding child objects', () => {
+  for (const count of [2, 70]) {
+    const record = Object.fromEntries(Array.from({ length: count }, (_, i) => [String(i), { i }]));
+    const writer = new ArchiveWriter();
+    writer.roots.push(writer.add(record));
+    const reader = new ArchiveReader(writer.finish());
+    const entries = reader.entries(reader.roots[0]!);
+    expect(Object.fromEntries(entries.map(([key, token]) => [key, reader.get(token)]))).toEqual(record);
+  }
 });

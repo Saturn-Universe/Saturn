@@ -14,6 +14,7 @@ export function compressArchive(input: Buffer, level: number): Buffer {
 export function expandArchive(input: Buffer): Buffer {
   return zstdDecompressSync(input, {
     params: { [constants.ZSTD_d_windowLogMax]: 28 },
+    chunkSize: 1024 * 1024,
     maxOutputLength: 2 ** 31 - 1,
   });
 }
@@ -50,14 +51,20 @@ export function encodeVector(values: readonly number[], delta: boolean): Buffer 
   return Buffer.from(out);
 }
 
-export function decodeVector(bytes: Buffer, delta: boolean): number[] {
-  const out: number[] = [];
+export function decodeVector(bytes: Buffer, delta: boolean): Uint32Array {
+  // Each varint has exactly one terminating byte. Avoid growing and copying
+  // millions of array elements while expanding the archive directory.
+  let count = 0;
+  for (let i = 0; i < bytes.length; i++) count += 1 - (bytes[i]! >>> 7);
+  const out = new Uint32Array(count);
+  let at = 0;
   const cursor = { at: 0 };
   let previous = 0;
   while (cursor.at < bytes.length) {
     const value = readUnsigned(bytes, cursor);
     previous = delta ? previous + (value % 2 ? -(value + 1) / 2 : value / 2) : value;
-    out.push(previous);
+    if (previous < 0 || previous > 0xffffffff) throw new Error('Invalid archive vector index');
+    out[at++] = previous;
   }
   return out;
 }
