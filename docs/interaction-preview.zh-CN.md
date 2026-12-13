@@ -1,6 +1,16 @@
 # Saturn 终端交互预览
 
-本地预览版 `0.1.5-dev.3-local.5`。打开新终端运行 `saturn`，输入 `/shortcuts` 查看快捷键。若工作区仍连接旧版 Host，请等现有任务结束后再重启 Host，以启用会话队列和主任务撤回。
+本地预览版 `0.1.5-dev.3-local.6`。打开新终端运行 `saturn`，输入 `/shortcuts` 查看快捷键。若工作区仍连接旧版 Host，请等现有任务结束后再重启 Host，以启用会话队列和主任务撤回。
+
+## CLI 和 Host 管理
+
+运行 `saturn --help` 查看分组命令。在宽终端中会并排显示两组命令，窄终端自动改成单列。可用 `NO_COLOR` 关闭颜色，脚本建议用 `--json`。
+
+在任意目录运行 `saturn hosts`，或在 TUI 输入 `/hosts`，即可查看当前系统、当前用户下各工作区的 Host。Windows 与 WSL 分开查看。列表按需查询进程和本地 IPC，不启动 Host，也不扫描归档。
+
+- `saturn hosts prune` 只预览。确认后加 `--yes`，仅请求低于当前 CLI 版本、可验证空闲且没有已登记 TUI 的 Host 退出。不会删除工作区或历史数据。
+- `Legacy` 表示旧版 Host 无法报告连接情况，批量清理会跳过。先确认没有终端在用，再运行 `saturn hosts stop <PID>`。该操作检查最近的 Run 状态，并由 Host 在退出前复核活动任务。无法验证时不会强制终止。
+- TUI 支持相同的 `/hosts prune`、`/hosts prune --yes` 和 `/hosts stop <PID>`，自动保护当前工作区。
 
 ## 大型工作区正在恢复时
 
