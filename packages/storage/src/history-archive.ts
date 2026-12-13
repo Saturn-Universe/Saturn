@@ -256,6 +256,7 @@ export function buildQueryTables(db: Database, bytes: Buffer, preview?: PreviewS
   const base = startupProjection(plan, (token) => reader.get(token));
   if (preview) previewArchive(reader, directory, base, preview);
   restoreTables(db, reader, directory, base, new Map(), 'startup', plan.sessionTimes);
+  reader.dispose();
   return plan;
 }
 
@@ -375,6 +376,36 @@ function deferEventKeys(sql: string) {
   return sql;
 }
 
+// Startup SQL only reads these two paths. Runtime membership, export and
+// re-compaction use the full config from the projection or the complete
+// archive. Do not copy shared tool schemas into every private index row.
+function membershipIndex(reader: ArchiveReader, token: number) {
+  const config = reader.jsonObject(token);
+  if (!config) return unpackCell(reader.get(token));
+  const index: Record<string, unknown> = {};
+  for (const [key, child] of config) {
+    if (key === 'modeRef' || key === 'checkpoint') index[key] = reader.get(child);
+  }
+  return JSON.stringify(index);
+}
+
+// These are strict rowid tables with non-null primary key fields. A
+// bulk-built UNIQUE index enforces the same identity and is available
+// before we enable foreign keys, replay the overlay or accept any writes.
+function deferRowKeys(sql: string, keys: { table: string; columns: string }[]) {
+  return deferEventKeys(sql).replace(
+    /CREATE TABLE (steps|model_requests|session_messages|tool_calls|tool_executions|command_receipts) \([\s\S]*?\) STRICT;/g,
+    (statement: string, table: string) =>
+      statement.replace(
+        /command_id TEXT PRIMARY KEY|(?:PRIMARY KEY|UNIQUE)\((generation, [a-z_, ]+)\),/g,
+        (_: string, columns?: string) => {
+          keys.push({ table, columns: columns ?? 'command_id' });
+          return columns ? '' : 'command_id TEXT NOT NULL';
+        },
+      ),
+  );
+}
+
 function restoreTables(
   db: Database,
   reader: ArchiveReader,
@@ -384,17 +415,26 @@ function restoreTables(
   indexesFor: 'startup' | 'complete',
   sessionTimes?: Record<string, string>,
 ) {
+  const keys: { table: string; columns: string }[] = [];
   initializeDatabaseSchema(
     db,
     () => {
       throw new Error('Expected an empty archive query database');
     },
-    indexesFor === 'startup' ? deferEventKeys : undefined,
+    indexesFor === 'startup' ? (sql) => deferRowKeys(sql, keys) : undefined,
   );
   const indexes = db
     .prepare("SELECT name,sql FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL")
     .all();
-  for (const index of indexes) db.exec('DROP INDEX ' + quoteIdentifier(String(index.name)));
+  const startup = indexesFor === 'startup';
+  const indexesToBuild = indexes.filter((index) => {
+    db.exec('DROP INDEX ' + quoteIdentifier(String(index.name)));
+    if (!startup || !String(index.name).startsWith('causal_')) return true;
+    // The base contains no tail rows. Evaluate the cutoff as rows arrive
+    // rather than scanning the entire table separately for each empty index.
+    db.exec(String(index.sql).replace(' WHERE ', ' WHERE position>' + BigInt(base.through) + ' AND '));
+    return false;
+  });
   const changesToCheckpoints = changes.get('checkpoints');
   const layout = tableLayout(db);
   const supportedTables = new Set(layout.map((table) => table.name));
@@ -414,6 +454,7 @@ function restoreTables(
       if (JSON.stringify(range.columns) !== JSON.stringify(fields) || range.rowKey !== rowKey)
         throw new Error('Invalid archived table layout');
       const keyIndex = rowKey === 'rowid' ? 0 : fields.indexOf(rowKey);
+      const config = startup && name === 'run_agents' ? fields.indexOf('config_json') : -1;
       const typeIndex = fields.indexOf('event_type');
       const payload = name === 'events' ? fields.indexOf('payload_json') : -1;
       const sessionIndex = fields.indexOf('session_id');
@@ -446,7 +487,7 @@ function restoreTables(
           } else {
             if (tokens[j] !== cell) {
               tokens[j] = cell;
-              last[j] = unpackCell(reader.get(cell));
+              last[j] = j === config ? membershipIndex(reader, cell) : unpackCell(reader.get(cell));
             }
             values[offset + j] = last[j]!;
           }
@@ -504,13 +545,14 @@ function restoreTables(
   }
   for (const [index, [, , columns]] of eventKeys.entries())
     db.exec('CREATE UNIQUE INDEX archive_event_key_' + index + ' ON events(' + columns + ')');
+  for (const [index, { table, columns }] of keys.entries())
+    db.exec('CREATE UNIQUE INDEX archive_row_key_' + index + ' ON ' + table + '(' + columns + ')');
   // These are disposable query tables. Explicit causal references use the
   // position PK, so only index the writable tail for new runs. Keep every
   // historical row available to export, rebuild and historical lookups.
-  for (const index of indexes) {
+  for (const index of indexesToBuild) {
     if (index.name === 'events_correlation_position' || index.name === 'events_causation') continue;
-    const sql = String(index.sql);
-    db.exec(String(index.name).startsWith('causal_') ? sql + ' AND position>' + BigInt(base.through) : sql);
+    db.exec(String(index.sql));
   }
   return layout;
 }

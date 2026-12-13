@@ -1,8 +1,13 @@
-import { buildQueryImage, readQueryImage, writeQueryImage } from './archive-image-cache.js';
+import {
+  packWhileChecking,
+  buildQueryImage,
+  readQueryImage,
+  writeQueryImage,
+} from './archive-image-cache.js';
 import { createHash } from 'node:crypto';
 import { previewSchema } from './archive-preview.js';
 import { sessionClocks } from './archive-context.js';
-import { existsSync } from 'node:fs';
+import { closeSync, existsSync } from 'node:fs';
 import { deserialize, serialize } from 'node:v8';
 import { Sqlite, type Database, type SqlValue } from './driver.js';
 import {
@@ -85,11 +90,23 @@ function startFingerprint(db: Database) {
 // Certify the freshly built base before any live data is applied. Even if the
 // cache was lost after many writes, its replacement remains reusable on the
 // next edit. Run this outside the durable write transaction.
-export function verifyPreparedBase(db: Database, check: (db: Database) => void) {
-  const prepared = connections.get(db)?.prepared;
+export async function verifyPreparedBase(db: Database, check: (db: Database) => void) {
+  const connection = connections.get(db);
+  const prepared = connection?.prepared;
   if (!prepared) return;
-  check(db);
-  prepared.plan.verified = finishFingerprint(db, startFingerprint(db));
+  const fd = prepared.fd;
+  prepared.fd = undefined;
+  try {
+    const verified = finishFingerprint(db, startFingerprint(db));
+    if (fd !== undefined && connection.key)
+      await packWhileChecking(connection.filename, connection.key, fd, { ...prepared.plan, verified }, () =>
+        check(db),
+      );
+    else check(db);
+    prepared.plan.verified = verified;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 export function markQueryImageVerified(db: Database) {
@@ -109,12 +126,18 @@ export function hasQueryBase(db: Database) {
   return !!(connection?.plan || connection?.prepared);
 }
 
-function prepareBase(disk: Database, filename: string, key: Buffer, preview?: PreviewSink) {
+function prepareBase(
+  disk: Database,
+  filename: string,
+  key: Buffer,
+  preview?: PreviewSink,
+  concurrent = false,
+) {
   if (process.platform === 'win32') return;
   const bytes = disk.prepare('SELECT data FROM saturn_archive WHERE id=1').get()?.data;
   if (!Buffer.isBuffer(bytes) || !bytes.subarray(-32).equals(key)) return;
   try {
-    return buildQueryImage(filename, (db) => buildQueryTables(db, bytes, preview));
+    return buildQueryImage(filename, (db) => buildQueryTables(db, bytes, preview), concurrent);
   } catch (error) {
     // A filesystem may prohibit named scratch files or writing after unlink.
     // Let SQLite choose its normal temporary directory in that case.
@@ -133,6 +156,7 @@ export function connectHistory(
   readonly = false,
   cacheMinBytes?: number,
   preview?: PreviewSink,
+  options?: { parallelVerification: boolean },
 ): Database {
   if (!existsSync(filename) && !readonly) return new Sqlite(filename);
   const disk = new Sqlite(filename, { readonly, fileMustExist: true });
@@ -148,7 +172,7 @@ export function connectHistory(
       if (Buffer.isBuffer(row?.digest)) {
         key = Buffer.from(row.digest);
         cached = readQueryImage(filename, key);
-        if (!cached) prepared = prepareBase(disk, filename, key, preview);
+        if (!cached) prepared = prepareBase(disk, filename, key, preview, options?.parallelVerification);
       }
     }
   } finally {
@@ -174,6 +198,7 @@ export function connectHistory(
     });
     return db;
   } catch (error) {
+    if (prepared?.fd !== undefined) closeSync(prepared.fd);
     db.close();
     throw error;
   }

@@ -39,6 +39,7 @@ import type {
   SessionHistoryPage,
   SessionListItem,
   SessionSurface,
+  Usage,
   SessionUsageBucket,
   SessionUsageSummary,
   SettledToolExecution,
@@ -670,18 +671,17 @@ export function createProjectionReaders(
       const targetSessionId = mainSession ? id : teamMemberSession(state, id).run.sessionId;
       found(state.sessions[targetSessionId]);
       const agentSessionId = mainSession ? state.indexes.mainBindingBySession[id] : id;
-      const lastCompactionSeq = agentSessionId
-        ? state.surfaces[agentSessionId]?.lastCompactionSeq
+      // Read only the latest compaction event. Resolving the surface would
+      // also decode all archived messages just to locate one stream sequence.
+      const completed = agentSessionId
+        ? db
+            .prepare(
+              `SELECT occurred_at, payload_json FROM events_decoded
+            WHERE event_type='surface.compacted' AND scope_kind='agent_session'
+              AND stream_id=? AND position<=? ORDER BY position DESC LIMIT 1`,
+            )
+            .get(agentSessionId, BigInt(state.through))
         : undefined;
-      const completed =
-        !agentSessionId || lastCompactionSeq === undefined
-          ? undefined
-          : db
-              .prepare(
-                `SELECT occurred_at, payload_json FROM events_decoded
-                 WHERE scope_kind='agent_session' AND stream_id=? AND stream_seq=? AND event_type='surface.compacted'`,
-              )
-              .get(agentSessionId, lastCompactionSeq);
       const compaction = completed
         ? (JSON.parse(String(completed.payload_json)) as RuntimeEvent<'surface.compacted'>['payload'])
             .compaction
@@ -707,7 +707,7 @@ export function createProjectionReaders(
       };
       const modelAttempts = db
         .prepare(
-          `SELECT model.request_id, requested.occurred_at AS requested_at,
+          `SELECT model.request_id, model.agent_session_id, model.charged_usage_json, model.responded_event_id, requested.occurred_at AS requested_at,
             responded.occurred_at AS responded_at, responded.position AS responded_position
            FROM model_requests model
            LEFT JOIN events requested ON requested.event_id=model.requested_event_id
@@ -717,19 +717,24 @@ export function createProjectionReaders(
         .safeIntegers();
       let latestPos = -1n;
       let latest: SessionUsageSummary['latest'];
-      let latestModel: SessionUsageSummary['model'];
+      let firstRequest: string | undefined;
+      let lastResponse: { id: string; usage: Usage; tps: number | undefined } | undefined;
       let totalOutputForRate = 0;
       let totalElapsedSecForRate = 0;
 
       for (const runId of runIds) {
         const mainAgentSessionId = state.indexes.mainMembershipByRun[runId];
         for (const row of modelAttempts.iterate(generation, runId)) {
-          const fact = state.models[String(row.request_id)];
-          if (!fact) continue;
-          const usage = fact.chargedUsage;
-          const isMain = fact.request.agentSessionId === mainAgentSessionId;
+          // Summing charges must not materialize or pin every historical
+          // request, response and provider context in the deferred projection.
+          const id = String(row.request_id);
+          if (!Object.hasOwn(state.models, id)) continue;
+          const usage = row.charged_usage_json
+            ? (JSON.parse(String(row.charged_usage_json)) as Usage)
+            : undefined;
+          const isMain = row.agent_session_id === mainAgentSessionId;
           const target = isMain ? mainBucket : subBucket;
-          latestModel ??= fact.request.model;
+          firstRequest ??= id;
           target.requests += 1;
           if (!usage) {
             target.unknownUsageRequests += 1;
@@ -741,7 +746,7 @@ export function createProjectionReaders(
             target.cacheWriteInputTokens = (target.cacheWriteInputTokens ?? 0) + usage.cacheWriteInputTokens;
           target.outputTokens += usage.outputTokens;
           target.reasoningTokens += usage.reasoningTokens ?? 0;
-          if (!fact.respondedEventId) continue;
+          if (!row.responded_event_id) continue;
 
           let tps: number | undefined;
           if (row.requested_at && row.responded_at && usage.outputTokens > 0) {
@@ -756,23 +761,29 @@ export function createProjectionReaders(
           const pos = (row.responded_position as bigint | null) ?? 0n;
           if (isMain && pos >= latestPos) {
             latestPos = pos;
-            latestModel = fact.request.model;
-            latest = {
-              ...(fact.request.budget.windowInputTokens !== undefined
-                ? { windowInputTokens: fact.request.budget.windowInputTokens }
-                : {}),
-              estimatedInputTokens: fact.request.budget.estimatedInputTokens,
-              inputTokens: usage.inputTokens,
-              cachedInputTokens: usage.cachedInputTokens ?? 0,
-              ...(usage.cacheWriteInputTokens !== undefined
-                ? { cacheWriteInputTokens: usage.cacheWriteInputTokens }
-                : {}),
-              outputTokens: usage.outputTokens,
-              reasoningTokens: usage.reasoningTokens ?? 0,
-              ...(tps !== undefined ? { outputTokensPerSec: tps } : {}),
-            };
+            lastResponse = { id, usage, tps };
           }
         }
+      }
+      const selected = lastResponse?.id ?? firstRequest;
+      const request = selected === undefined ? undefined : state.models[selected]?.request;
+      const latestModel = request?.model;
+      if (request && lastResponse) {
+        const { usage, tps } = lastResponse;
+        latest = {
+          ...(request.budget.windowInputTokens !== undefined
+            ? { windowInputTokens: request.budget.windowInputTokens }
+            : {}),
+          estimatedInputTokens: request.budget.estimatedInputTokens,
+          inputTokens: usage.inputTokens,
+          cachedInputTokens: usage.cachedInputTokens ?? 0,
+          ...(usage.cacheWriteInputTokens !== undefined
+            ? { cacheWriteInputTokens: usage.cacheWriteInputTokens }
+            : {}),
+          outputTokens: usage.outputTokens,
+          reasoningTokens: usage.reasoningTokens ?? 0,
+          ...(tps !== undefined ? { outputTokensPerSec: tps } : {}),
+        };
       }
       const total: SessionUsageBucket = {
         inputTokens: mainBucket.inputTokens + subBucket.inputTokens,

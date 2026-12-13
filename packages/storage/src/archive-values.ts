@@ -157,6 +157,8 @@ export class ArchiveReader {
   private readonly decodeGroup: (shape: number) => DecodedGroup;
   readonly roots: Uint32Array;
 
+  private readonly blocks: (Buffer | Uint32Array)[];
+
   constructor(data: Buffer) {
     verifyArchive(data);
     const structureSize = data.readUInt32LE(8);
@@ -164,6 +166,7 @@ export class ArchiveReader {
       throw new Error('Invalid archive lengths');
     const structure = expandArchive(data.subarray(16, 16 + structureSize));
     const text = expandArchive(data.subarray(16 + structureSize, -32));
+    this.blocks = [structure, text];
     let offset = 4 + structure.readUInt32LE(0);
     const directory = JSON.parse(structure.toString('utf8', 4, offset)) as Directory;
     const parts = directory.sizes.map((size) => {
@@ -172,7 +175,11 @@ export class ArchiveReader {
       return part;
     });
     if (offset !== structure.length) throw new Error('Invalid Saturn archive directory');
-    const vector = (id: number, delta = false) => decodeVector(parts[id]!, delta);
+    const vector = (id: number, delta = false) => {
+      const values = decodeVector(parts[id]!, delta);
+      if (values.byteLength >= 512 * 1024) this.blocks.push(values);
+      return values;
+    };
     this.strings = unpackStrings(
       parts[directory.ids]!,
       vector(directory.idSizes),
@@ -202,11 +209,22 @@ export class ArchiveReader {
       return { offsets, children: vector(group.data, true) };
     };
     const counts = new Uint32Array(directory.groups.length);
-    this.rows = this.shapes.map((id) => {
-      const next = counts[id]!;
-      counts[id] = next + 1;
-      return next;
-    });
+    this.rows = new Uint32Array(this.shapes.length);
+    this.blocks.push(this.rows);
+    for (let i = 0; i < this.rows.length; i++) {
+      const id = this.shapes[i]!;
+      this.rows[i] = counts[id]!;
+      counts[id] = this.rows[i]! + 1;
+    }
+  }
+
+  // A one-shot bulk reader owns these large zlib allocations. Release
+  // them before verification and compression overlap. Never detach a
+  // pooled buffer or the caller's archive.
+  dispose() {
+    for (const block of this.blocks)
+      if (block.byteLength >= 512 * 1024 && block.byteOffset === 0 && block.buffer instanceof ArrayBuffer)
+        (block.buffer as ArrayBuffer & { transfer(length: number): ArrayBuffer }).transfer(0);
   }
 
   private group(shape: number) {
@@ -225,6 +243,18 @@ export class ArchiveReader {
     for (let i = group.offsets[row]!; i < group.offsets[row + 1]!; i += 2)
       result.push([String(this.get(group.children[i]!)), group.children[i + 1]!]);
     return result;
+  }
+
+  // Unwrap a canonical JSON object cell without materializing its descendants.
+  jsonObject(token: number) {
+    const node = Math.floor(token / 3);
+    if (token % 3 !== 2 || this.shapes[node] !== 0) return;
+    const group = this.group(0);
+    const row = this.rows[node]!;
+    if ('children' in group && group.offsets[row + 1] === group.offsets[row]! + 1) {
+      const child = group.children[group.offsets[row]!]!;
+      if (child % 3 === 2 && this.shapes[Math.floor(child / 3)]) return this.entries(child);
+    }
   }
 
   // Row columns can be indexed without decoding an event body.

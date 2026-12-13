@@ -7,6 +7,7 @@ import {
 } from '@saturn-universe/projections';
 import { applyCheckpointDelta, checkpointDelta } from './checkpoint-frames.js';
 import { ArchiveReader, ArchiveWriter } from './archive-values.js';
+import { decodeVector, encodeVector } from './archive-vectors.js';
 import { unpackStrings } from './archive-strings.js';
 import { validateCheckpoint } from './projection-checkpoint.js';
 import { stateDigest } from './state-digest.js';
@@ -31,6 +32,25 @@ it('round trips identical subtrees, typed identifiers, arbitrary keys and UTF-16
   expect(stateDigest(input)).toBe(canonicalDigest(input));
   encoded[32] = encoded[32]! ^ 1;
   expect(() => new ArchiveReader(encoded)).toThrow('digest');
+});
+
+it('preserves full uint32 vectors, signed deltas and rejects malformed values', () => {
+  const values = [0xffffffff, 0, 127, 128, 16384, 1, 0x80000000];
+  for (const delta of [false, true])
+    expect([...decodeVector(encodeVector(values, delta), delta)]).toEqual(values);
+  expect(() => decodeVector(Buffer.from([128]), false)).toThrow('Invalid integer');
+  expect(() => decodeVector(Buffer.from([1]), true)).toThrow('Invalid archive vector');
+  expect(() => decodeVector(encodeVector([2 ** 32], false), false)).toThrow('Invalid archive vector');
+});
+
+it('releases private expansion buffers without detaching the input archive', () => {
+  const writer = new ArchiveWriter();
+  const content = 'abcdef'.repeat(200000);
+  writer.roots.push(writer.add([content]));
+  const data = writer.finish();
+  const reader = new ArchiveReader(data);
+  reader.dispose();
+  expect(new ArchiveReader(data).get(writer.roots[0]!)).toEqual([content]);
 });
 
 it('can evict and decode colliding string and embedded UUID tokens repeatedly', () => {

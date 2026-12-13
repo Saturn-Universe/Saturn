@@ -1,3 +1,4 @@
+import { openSync, closeSync } from 'node:fs';
 import { describe, it, expect, vi } from 'vitest';
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, rmdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -2102,6 +2103,19 @@ it.each(['todo_write', 'skill'] as const)('reads session pages with %s', async (
     db.pragma('foreign_keys=OFF');
     const bytes = source.transaction(() => captureHistory(source).encode())();
     db.transaction(() => buildQueryTables(db, bytes, { rootUri, send }))();
+    const queryFields = `SELECT run_id,agent_session_id,
+      json_extract(config_json,'$.modeRef') mode,
+      json_extract(config_json,'$.checkpoint.sourceRunId') source
+      FROM run_agents ORDER BY rowid`;
+    expect(db.prepare(queryFields).all()).toEqual(source.prepare(queryFields).all());
+    expect(db.pragma('foreign_key_check')).toEqual([]);
+    const keys = `SELECT t.name AS table_name,
+      (SELECT group_concat(name, ',') FROM pragma_index_info(i.name) ORDER BY seqno) AS columns
+      FROM sqlite_schema t, pragma_index_list(t.name) i
+      WHERE t.type='table' AND i.[unique]=1 AND t.name IN
+        ('command_receipts','steps','model_requests','tool_calls','session_messages','tool_executions')
+      ORDER BY 1,2`;
+    expect(db.prepare(keys).all()).toEqual(source.prepare(keys).all());
     if (toolName === 'skill') expect(send).not.toHaveBeenCalled();
     else {
       expect(send).toHaveBeenCalledOnce();
@@ -2325,6 +2339,42 @@ it('keeps the latest session time across image reuse, replay, out-of-order appen
     }
   }
 });
+
+it.skipIf(process.platform === 'win32')(
+  'publishes streamed cache blocks only after successful verification',
+  async () => {
+    const { packWhileChecking, readQueryImage } = await import('../dist/archive-image-cache.js');
+    const dir = await mkdtemp(path.resolve('.tmp/archive-stream-'));
+    const filename = path.join(dir, 'base.sqlite');
+    const db = new Sqlite(filename);
+    db.exec('CREATE TABLE sample(value BLOB); INSERT INTO sample VALUES(zeroblob(9000000))');
+    db.close();
+    const fd = openSync(filename, 'r');
+    const key = Buffer.alloc(32, 12);
+    const plan = { stateHash: 'test', hot: {}, records: {} };
+    try {
+      await packWhileChecking(filename, key, fd, plan, () => {});
+      const cached = readQueryImage(filename, key);
+      try {
+        expect(cached?.db.prepare('SELECT length(value) n FROM sample').get()?.n).toBe(9000000);
+        expect(cached?.plan).toEqual(plan);
+      } finally {
+        cached?.db.close();
+      }
+      const before = await readFile(filename + '.query-cache');
+      await expect(
+        packWhileChecking(filename, key, fd, { ...plan, stateHash: 'invalid' }, () => {
+          throw new Error('bad base');
+        }),
+      ).rejects.toThrow('bad base');
+      expect(await readFile(filename + '.query-cache')).toEqual(before);
+      expect((await readdir(dir)).sort()).toEqual(['base.sqlite', 'base.sqlite.query-cache']);
+    } finally {
+      closeSync(fd);
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 it('reuses the immutable query image, reapplies live rows and ignores damaged or stale images', async () => {
   const dir = await mkdtemp(path.resolve('.tmp/archive-image-'));

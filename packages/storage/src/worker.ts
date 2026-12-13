@@ -127,6 +127,7 @@ let db = connectHistory(
   options.previewRoot
     ? { rootUri: options.previewRoot, send: (preview) => port.postMessage({ startupPreview: preview }) }
     : undefined,
+  { parallelVerification: true },
 );
 const archiveConnectMs = isArchiveConnection(db) ? performance.now() - connectingAt : 0;
 const artifactStore = new LocalArtifactStore(options.artifactRoot);
@@ -760,7 +761,9 @@ async function open() {
 async function openDatabase() {
   db.pragma(`busy_timeout=${DATABASE_BUSY_TIMEOUT_MS}`);
   db.pragma(isArchiveConnection(db) && !hasQueryBase(db) ? 'foreign_keys=OFF' : 'foreign_keys=ON');
-  verifyPreparedBase(db, verify);
+  const verifyingAt = performance.now();
+  await verifyPreparedBase(db, verify);
+  const verifyingMs = performance.now() - verifyingAt;
   db.pragma('page_size=4096');
   if (!hasQueryBase(db)) db.pragma('auto_vacuum=INCREMENTAL');
   await enableWriteAheadLog();
@@ -777,7 +780,7 @@ async function openDatabase() {
       if (isArchiveConnection(db)) {
         const started = performance.now();
         hydrateArchive(db);
-        archiveHydrationMs = Math.round(archiveConnectMs + performance.now() - started);
+        archiveHydrationMs = Math.round(archiveConnectMs + verifyingMs + performance.now() - started);
       }
       if (
         initializeDatabaseSchema(db, () => {
