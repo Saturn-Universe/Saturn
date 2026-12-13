@@ -1752,7 +1752,7 @@ it('keeps usage telemetry with its own member across navigation and partial prog
 
   const footers: string[] = [];
   const captureFooter = () => {
-    const { lines } = renderOrbitalFrame(model, 120, 18);
+    const { lines } = renderOrbitalFrame({ ...model, showDetails: true }, 120, 18);
     footers.push(lines.find((line) => line.includes('CTX ') && line.includes('CACHE ')) ?? '');
   };
   const main = {
@@ -2387,12 +2387,16 @@ it('refreshes sandbox.activeContainers via host.status during active runs and re
     hostContainers = 1;
     progress(output, { position: '1', type: 'run.started' });
     await vi.waitFor(() => expect(model.sandbox?.activeContainers).toBe(1));
-    expect(renderOrbitalFrame(model, 120, 22).lines.join('\n')).toContain('docker · 1 container');
+    expect(renderOrbitalFrame({ ...model, showSidebar: true }, 120, 22).lines.join('\n')).toContain(
+      'docker · 1 container',
+    );
 
     hostContainers = 2;
     progress(output, { position: '2', type: 'turn.started', memberId: 'worker-1' });
     await vi.waitFor(() => expect(model.sandbox?.activeContainers).toBe(2));
-    expect(renderOrbitalFrame(model, 120, 22).lines.join('\n')).toContain('docker · 2 containers');
+    expect(renderOrbitalFrame({ ...model, showSidebar: true }, 120, 22).lines.join('\n')).toContain(
+      'docker · 2 containers',
+    );
 
     hostContainers = 0;
     return { cursor: '2', status: 'completed' };
@@ -2401,7 +2405,9 @@ it('refreshes sandbox.activeContainers via host.status during active runs and re
   submissions = ['sandbox task', null];
   await startRepl({ workdir: process.cwd() });
   expect(model.sandbox?.activeContainers).toBe(0);
-  expect(renderOrbitalFrame(model, 120, 22).lines.join('\n')).toContain('docker · 0 containers');
+  expect(renderOrbitalFrame({ ...model, showSidebar: true }, 120, 22).lines.join('\n')).toContain(
+    'docker · 0 containers',
+  );
 });
 
 it('replays ledger, skill, and web blocks uniformly in subagent history without switching noise', async () => {
@@ -2500,12 +2506,27 @@ it('withdraws keyboard steering before dispatch and never cancels an in-flight H
   await vi.waitFor(() => expect(finish).toBeDefined());
   try {
     const before = new AbortController();
-    const cancelled = steerHandler!('withdraw', before.signal);
     before.abort();
+    const cancelled = steerHandler!('withdraw', before.signal);
     await expect(cancelled).resolves.toBe(false);
     expect(mocks.send.mock.calls.map(([, command]) => command.type)).not.toContain('run.steer');
     const after = new AbortController();
     const send = mocks.send.getMockImplementation()!;
+    mocks.send.mockImplementation(async (root, command, ...rest) => {
+      if (command.type === 'run.steer') return { runId: 'run-1', accepted: true };
+      if (command.type === 'run.withdraw') return { withdrawn: true };
+      return send(root, command, ...rest);
+    });
+    const recall = await steerHandler!('still pending', new AbortController().signal);
+    expect(typeof recall).toBe('function');
+    if (typeof recall === 'function') await expect(recall()).resolves.toBe(true);
+    const id = mocks.send.mock.calls.find(([, cmd]) => cmd.type === 'run.steer')?.[2]?.commandId;
+    expect(id).toBeTruthy();
+    expect(mocks.send).toHaveBeenCalledWith(expect.any(String), {
+      type: 'run.withdraw',
+      runId: 'run-1',
+      steeringId: id,
+    });
     mocks.send.mockImplementation(async (root, command, ...rest) => {
       if (command.type === 'run.steer') {
         after.abort();

@@ -454,7 +454,7 @@ it('reuses unchanged transcript rows and matches a fresh layout across edits and
     tui.removeEntry('hidden');
     compare([first, activity, activity], { turnCount: 1 });
     tui.setEntry(note, 'middle', 'two');
-    process.stdin.emit('data', '\x14');
+    process.stdin.emit('data', '\x0f');
     compare([first, activity, note, activity], { turnCount: 1, showDetails: true });
     tui.updateTelemetry({ showSidebar: true, color: true });
     compare([first, activity, note, activity], {
@@ -1177,7 +1177,7 @@ it('changes the live terminal palette locally while retaining the timeline and b
     expect(last()).toContain('48;2;209;205;220');
     expect(last()).toContain('48;2;203;205;199');
     expect(screen()).toBe(original);
-    send('\x14');
+    send('\x0f');
     expect(screen()).toContain('file contents');
     send('/theme dark\r');
     expect(last()).toContain('48;2;16;20;30');
@@ -3133,7 +3133,7 @@ it.each([20, 34, 70, 120])('keeps queue feedback on the composer border at %i co
       expect(line).toContain(
         { pending: '插队中', returned: '已放回队列', accepted: '已插队' }[queueFeedback],
       );
-    } else expect(line).toContain(cols < 25 ? '↵ 插队' : 'Enter 插队');
+    } else expect(line).toContain(cols < 25 ? '↑ 编辑' : 'Esc 撤回');
   }
 });
 
@@ -3192,7 +3192,7 @@ it('steers drafts with Ctrl+Enter and ignores Alt+Enter', async () => {
   const type = (value: string) => process.stdin.emit('data', value);
   try {
     tui.enter();
-    type('queued first\rqueued second\r');
+    type('queued first\tqueued second\t');
     expect(stripAnsi(String(output.mock.calls.at(-1)?.[0]))).toContain('待发 2  queued first');
     type('kitty draft\x1b[13;5u');
     type('xterm draft\x1b[27;5;');
@@ -3222,7 +3222,7 @@ it('steers drafts with Ctrl+Enter and ignores Alt+Enter', async () => {
   }
 });
 
-it.each([true, false])('steers past deferred /effort on empty Enter (accepted %s)', async (accepted) => {
+it.each([true, false])('steers past deferred /effort on Ctrl+Enter (accepted %s)', async (accepted) => {
   const { output, screen } = captureScreen();
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
@@ -3234,17 +3234,17 @@ it.each([true, false])('steers past deferred /effort on empty Enter (accepted %s
     vi.useFakeTimers();
     tui.enter();
     process.stdin.emit('data', '/effort\r');
-    process.stdin.emit('data', 'check progress\r');
+    process.stdin.emit('data', 'check progress\t');
     expect(screen()).toContain('待发  check progress');
-    process.stdin.emit('data', '\r');
+    process.stdin.emit('data', '\x1b[13;5u');
     expect(steer).toHaveBeenCalledExactlyOnceWith('check progress', expect.any(AbortSignal));
     expect(screen()).toContain('插队中');
-    expect(screen()).not.toContain('待发');
+    expect(screen()).not.toContain('待发  check');
     await vi.advanceTimersByTimeAsync(0);
     expect(screen()).toContain(accepted ? '已插队' : '已放回队列');
     await vi.advanceTimersByTimeAsync(2000);
     expect(screen()).not.toMatch(/已插队|已放回队列/);
-    expect(screen().includes('Enter 插队')).toBe(!accepted);
+    expect(screen().includes('Esc 撤回')).toBe(!accepted);
     expect(screen().includes('待发  check progress')).toBe(!accepted);
     tui.updateTelemetry({ activeRun: false });
     await expect(tui.waitForSubmission()).resolves.toBe('/effort');
@@ -3329,7 +3329,7 @@ it.each([
     try {
       vi.useFakeTimers();
       tui.enter();
-      process.stdin.emit('data', direct ? 'second\rfirst\x1b[13;5u\x1b' : 'first\rsecond\r\r\x1b');
+      process.stdin.emit('data', direct ? 'second\tfirst\r\x1b' : 'first\tsecond\t\x1b[13;5u\x1b');
       await vi.advanceTimersByTimeAsync(55);
       expect(withdrawal.aborted).toBe(true);
       expect(interrupt).not.toHaveBeenCalled();
@@ -3337,7 +3337,7 @@ it.each([
       complete(result);
       await vi.advanceTimersByTimeAsync(0);
       expect(screen()).toContain(result === 'unknown' ? '送达未确认' : result ? '已插队' : '已撤回');
-      process.stdin.emit('data', '!\r');
+      process.stdin.emit('data', '!\t');
       await expect(tui.waitForSubmission()).resolves.toBe('second');
       await expect(tui.waitForSubmission()).resolves.toBe(result === false ? 'first!' : '!');
     } finally {
@@ -3350,7 +3350,7 @@ it.each([
   },
 );
 
-it('queues nonempty drafts and steers only the first ordinary prompt on an empty Enter', async () => {
+it('queues drafts with Tab and ignores empty Enter before Ctrl+Enter', async () => {
   const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
   const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
@@ -3361,14 +3361,16 @@ it('queues nonempty drafts and steers only the first ordinary prompt on an empty
   try {
     tui.enter();
     type('\r');
-    type('/he\rfirst prompt\r');
-    expect(stripAnsi(String(output.mock.calls.at(-1)?.[0]))).toContain('Enter 插队');
-    type('second prompt\r');
+    type('/he\rfirst prompt\t');
+    expect(stripAnsi(String(output.mock.calls.at(-1)?.[0]))).toContain('Esc 撤回');
+    type('second prompt\t');
     const choice = tui.promptChoice({ title: 'Choose', options: [{ id: 'selected', label: 'Selected' }] });
     type('\r');
     await expect(choice).resolves.toBe('selected');
     expect(steer).not.toHaveBeenCalled();
     type('\r');
+    expect(steer).not.toHaveBeenCalled();
+    type('\x1b[13;5u');
     expect(steer).toHaveBeenCalledExactlyOnceWith('first prompt', expect.any(AbortSignal));
 
     tui.updateTelemetry({ activeRun: false });
@@ -3402,7 +3404,7 @@ it.each([true, false])(
     tui.onSteer(steer);
     try {
       tui.enter();
-      process.stdin.emit('data', 'first\r/help\rlast\r\r\r');
+      process.stdin.emit('data', 'first\t/help\rlast\t\x1b[13;5u\r');
       expect(steer).toHaveBeenCalledExactlyOnceWith('first', expect.any(AbortSignal));
 
       tui.updateTelemetry({ activeRun: false });
@@ -3851,5 +3853,41 @@ it('supports wheel scrolling, Space pagination, and copying inside /btw and choi
     else Reflect.deleteProperty(process.stdout, 'columns');
     if (rowsDesc) Object.defineProperty(process.stdout, 'rows', rowsDesc);
     else Reflect.deleteProperty(process.stdout, 'rows');
+  }
+});
+
+it('steers with Enter, queues with Tab and searches input without submitting a second time', async () => {
+  const { output, screen } = captureScreen();
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model({ activeRun: true }) });
+  const type = (value: string) => process.stdin.emit('data', value);
+  const steer = vi.fn(async () => true as const);
+  tui.onSteer(steer);
+  try {
+    vi.useFakeTimers();
+    tui.enter();
+    type('now\r');
+    await vi.advanceTimersByTimeAsync(30);
+    expect(steer).toHaveBeenCalledWith('now', expect.any(AbortSignal));
+    type('later\t');
+    expect(screen()).toContain('待发  later');
+    type('\x12now\r');
+    await vi.advanceTimersByTimeAsync(30);
+    expect(screen()).toContain('now');
+    expect(steer).toHaveBeenCalledTimes(1);
+    type('\x10');
+    expect(screen()).toContain('命令');
+    type('\x1b');
+    await vi.advanceTimersByTimeAsync(55);
+    type('\x14');
+    expect(screen()).toContain('待发消息');
+    expect(steer).toHaveBeenCalledTimes(1);
+  } finally {
+    tui.leave();
+    vi.useRealTimers();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
   }
 });

@@ -1,5 +1,6 @@
 import path from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
+import { followUps, type FollowUps } from './follow-ups.js';
+import { FileCheckpoint, workingDiff } from './file-checkpoint.js';
 import { randomUUID } from 'node:crypto';
 import { readWorkspaceSessionPreview } from '@saturn-universe/storage';
 import { createInterface } from 'node:readline/promises';
@@ -928,7 +929,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       inboxCount: 0,
       activeRun: false,
       satellites: [{ id: 'main', role: 'main', status: 'idle' }],
-      showSidebar: true,
+      showSidebar: false,
+      compactView: true,
     },
   });
   tui.onExit(() => {
@@ -937,7 +939,16 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     confirmExit();
   });
 
+  const files = new FileCheckpoint();
+  let queueSession: string | undefined;
+  let queue: FollowUps | undefined;
+  let drainQueue: FollowUps | undefined;
   const syncTuiTelemetry = (phaseOverride?: HostPhase) => {
+    if (tui.useFollowUps && state.host && queueSession !== state.sessionId) {
+      queueSession = state.sessionId;
+      queue = queueSession ? followUps(state.workdir, queueSession) : undefined;
+      tui.useFollowUps(queue);
+    }
     const status = state.host?.status;
     const hostPhase: HostPhase =
       phaseOverride ?? (state.host ? (state.host.owned ? 'ready' : 'attached') : 'connecting');
@@ -1518,6 +1529,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     if (followingRun) throw new Error('当前正在跟随一个任务');
     state.lastRunId = runId;
     followingRun = runId;
+    const runQueue = queue;
+    files.start();
     reconciliationsResolved = 0;
     if (operatorRequestRunId !== runId) updateOperatorRequests(runId, []);
     else scheduleOperatorRefresh();
@@ -1618,6 +1631,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         if (event.type === 'model.responded' && summary?.trim()) return;
       }
       if (event.type === 'message.user.added') {
+        if (event.steering && event.text && !memberView) tui.steeringConsumed?.(event.text);
         if (!event.messageId) return;
         const key = messageEntryKey(event.messageId);
         if (memberView || event.steering) {
@@ -2254,6 +2268,12 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       if (interruptingRun === runId) interruptingRun = undefined;
       if (detachingRun === runId) detachingRun = undefined;
       followingRun = undefined;
+      if (terminalStatus && !detached) {
+        await files.finish().catch(() => tui.appendEntry('system', '无法校验文件检查点，未回滚文件。'));
+        if (terminalStatus === 'completed' && queue === runQueue && queueSession === state.sessionId)
+          drainQueue = runQueue;
+        if (process.stdout.isTTY && process.env.SATURN_BELL === '1') process.stdout.write('\x07');
+      }
       if (terminalStatus) {
         updateOperatorRequests(undefined, []);
         if (unfinishedRun === runId) unfinishedRun = undefined;
@@ -2378,7 +2398,10 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     const createsSession = !state.sessionId;
     const sessionId = await ensureSessionId(state, undefined, signal);
     signal.throwIfAborted();
-    if (createsSession) bindHistory(sessionId);
+    if (createsSession) {
+      bindHistory(sessionId);
+      syncTuiTelemetry();
+    }
 
     const input =
       submissions.unconfirmed?.input ??
@@ -2479,24 +2502,23 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     }
   }
 
-  const keyboardSteerUndoMs = 500;
   async function steer(content: string, withdraw?: AbortSignal) {
     const agentSessionId = state.member?.agentSessionId;
-    const target = followingRun;
-    const starting = pendingRun;
-    // Keyboard steering has a short undo window. Capture the target before
-    // waiting so a quick session or member switch cannot redirect the message.
-    if (withdraw) await delay(keyboardSteerUndoMs, undefined, { signal: withdraw });
-    const runId = target ?? (await starting)?.runId;
+    const runId = followingRun ?? (await pendingRun)?.runId;
     withdraw?.throwIfAborted();
-    if (!runId || (withdraw && followingRun !== runId)) throw new Error('No active run to steer');
-    // Do not abort IPC after dispatch. Esc can only restore a rejected request.
-    await sendHostCommand(state.workdir, {
-      type: 'run.steer',
-      runId,
-      content,
-      ...(agentSessionId ? { agentSessionId } : {}),
-    });
+    if (!runId) throw new Error('No active run to steer');
+    const commandId = randomUUID();
+    await sendHostCommand(
+      state.workdir,
+      { type: 'run.steer', runId, content, ...(agentSessionId ? { agentSessionId } : {}) },
+      { commandId },
+    );
+    if (!withdraw || agentSessionId) return;
+    // Never assume a lost client receipt cancelled delivery. Only the Host
+    // can remove a steering command before the journal append has begun.
+    return async () =>
+      (await sendHostCommand(state.workdir, { type: 'run.withdraw', runId, steeringId: commandId }))
+        .withdrawn;
   }
 
   const hooks: ReplHooks = {
@@ -2506,6 +2528,83 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     writeLine: (text) => tui.appendEntry('system', text),
     clearScreen: () => tui.clearEntries(),
     onNewSession: () => tui.restartWelcomeAnimation(),
+    async interaction(cmd) {
+      if (cmd === '/diff') {
+        tui.showInfoOverlay('工作区改动', () => workingDiff(state.workdir));
+        return;
+      }
+      if (followingRun || pendingRun) throw new Error('请等待当前任务结束。');
+      if (cmd === '/checkpoint') {
+        const { count, skipped } = await files.capture(state.workdir);
+        tui.appendEntry(
+          'system',
+          '已记录 ' +
+            count +
+            ' 个已跟踪文本文件，跳过 ' +
+            skipped +
+            ' 个。检查点仅在本次终端内有效，适用于下一次任务。',
+        );
+        return;
+      }
+      if (cmd === '/undo') {
+        const changed = files.files();
+        if (!changed.length) throw new Error('没有可恢复的文件。请先 /checkpoint，再执行任务。');
+        const choice = await tui.promptChoice({
+          title: '恢复 ' + changed.length + ' 个文件？',
+          subtitle: '包含任务期间的所有编辑。不会删除新文件。',
+          details: changed,
+          options: [
+            { id: 'cancel', label: '取消' },
+            { id: 'restore', label: '恢复列出的文件' },
+          ],
+        });
+        if (choice !== 'restore') return;
+        const { restored, skipped } = await files.undo();
+        tui.appendEntry(
+          'system',
+          '已恢复 ' +
+            restored.length +
+            ' 个文件。' +
+            (skipped.length ? '已跳过后续改动 ' + skipped.join(', ') : ''),
+        );
+        return;
+      }
+      if (cmd === '/fork' || cmd === '/rewind') {
+        if (!state.sessionId || state.member) throw new Error('请先选择主会话。');
+        await ensureConnected();
+        const id = state.sessionId;
+        const page = await sendHostCommand(state.workdir, {
+          type: 'session.history',
+          sessionId: id,
+          limit: 20,
+        });
+        const messages = page.messages.filter((m) => m.role === 'user' || m.role === 'assistant');
+        if (!messages.length) throw new Error('没有可分支的消息。');
+        const chosen =
+          cmd === '/fork'
+            ? messages.at(-1)!.id
+            : await tui.promptChoice({
+                title: '从哪条消息继续？',
+                subtitle: '将在新会话中准备上下文草稿，原会话不变',
+                options: messages
+                  .map((m) => ({
+                    id: m.id,
+                    label: m.role + '  ' + m.text.replace(/\s+/g, ' ').slice(0, 100),
+                  }))
+                  .reverse(),
+              });
+        if (!chosen) return;
+        const context = messages
+          .slice(0, messages.findIndex((m) => m.id === chosen) + 1)
+          .map((m) => m.role + ' · ' + m.text + (m.nextOffset ? '…' : ''))
+          .join('\n\n')
+          .slice(-16000);
+        if (!tui.restoreInput('以下为原会话的历史摘录，仅供参考。\n' + context + '\n\n接下来，请'))
+          throw new Error('请先暂存当前草稿。');
+        await handleSlashCommand('/new 分支-' + id.slice(0, 8), state, hooks);
+        tui.appendEntry('system', '已准备最近对话的摘录，请确认并补充要求后再发送。原会话和文件未修改。');
+      }
+    },
     boardInStatus: true,
     requestUpdate,
     submitAndFollow,
@@ -2521,7 +2620,9 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     ensureConnected,
     refreshHostStatus: () => connection.refreshSnapshot(exitController.signal),
     isRunActive: () => Boolean(followingRun),
-    steer,
+    steer: async (content) => {
+      await steer(content);
+    },
     showSideQuestion: (question, ask) =>
       tui.showSideQuestion(question, async (signal) => {
         try {
@@ -2760,8 +2861,15 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   });
   tui.onSteer(async (text, signal) => {
     try {
-      await steer(text, signal);
-      return true;
+      const recall = await steer(text, signal);
+      if (recall && signal.aborted) {
+        try {
+          return !(await recall());
+        } catch {
+          return 'unknown';
+        }
+      }
+      return recall ?? true;
     } catch (error) {
       if (
         signal.aborted &&
@@ -2783,7 +2891,19 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   async function consumeSubmissions() {
     while (!exiting && !readyUpdate) {
       waitingForInput = true;
-      const rawLine = await tui.waitForSubmission();
+      const ready = drainQueue;
+      drainQueue = undefined;
+      let next: string | undefined;
+      if (ready && ready === queue && queueSession === state.sessionId && !state.member) {
+        try {
+          await ready.refresh();
+          next = await ready.take();
+          tui.renderNow();
+        } catch {
+          if (ready.list().length) tui.appendEntry('system', '未确认队列状态，请用 /queue 检查。');
+        }
+      }
+      const rawLine = next ?? (await tui.waitForSubmission());
       waitingForInput = false;
       if (exiting || rawLine === null || readyUpdate) break;
       const trimmed = rawLine.trim();
@@ -2832,6 +2952,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     navigationAbort?.abort();
     sessionToken.abort();
     for (const { loader } of viewHistory.values()) loader.close();
+    await queue?.flush();
     await tui.leave();
     if (state.sessionId) {
       process.stdout.write(

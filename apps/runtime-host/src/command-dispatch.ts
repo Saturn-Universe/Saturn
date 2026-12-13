@@ -25,6 +25,8 @@ const commandLanes = {
   'workspace.query': 'reads',
   'run.cancel': 'mutations',
   'run.resume': 'mutations',
+  'session.queue': 'mutations',
+  'run.withdraw': 'mutations',
   'run.steer': 'mutations',
   'board.action': 'mutations',
   'agent.message': 'mutations',

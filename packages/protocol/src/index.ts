@@ -323,6 +323,33 @@ const commandSchema = z.discriminatedUnion('type', [
     limit: z.number().int().min(1).max(MAX_RUN_PROGRESS_PAGE_SIZE),
     interactive: z.boolean().optional(),
   }),
+  z.strictObject({
+    type: z.literal('session.queue'),
+    sessionId: brandedId<'session'>(),
+    replace: z
+      .strictObject({
+        revision: id,
+        items: z
+          .array(
+            z.strictObject({
+              id: z.string().uuid(),
+              text: z
+                .string()
+                .min(1)
+                .max(131072)
+                .refine((s) => !!s.trim() && !s.trimStart().startsWith('/')),
+            }),
+          )
+          .max(64)
+          .refine((items) => new Set(items.map((i) => i.id)).size === items.length),
+      })
+      .optional(),
+  }),
+  z.strictObject({
+    type: z.literal('run.withdraw'),
+    runId: brandedId<'run'>(),
+    steeringId: z.string().uuid(),
+  }),
   z.strictObject({ type: z.literal('workspace.create'), rootUri: z.string().min(1) }),
   z.strictObject({
     type: z.literal('session.create'),

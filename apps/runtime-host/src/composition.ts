@@ -1,3 +1,4 @@
+import { sessionQueue } from './session-queue.js';
 import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { realpath, stat } from 'node:fs/promises';
 import { randomUUID, createHash } from 'node:crypto';
@@ -2320,6 +2321,17 @@ async function assembleRuntime(
             cursor: await store.head(),
           } satisfies HostCommandResults['tool.reconcile'];
         });
+      }
+      case 'session.queue':
+        if (actor) throw new RuntimeError('REMOTE_FORBIDDEN', 'Queue is local only');
+        return sessionQueue(root, command);
+      case 'run.withdraw': {
+        if (actor) throw new RuntimeError('REMOTE_FORBIDDEN', 'Withdrawal is local only');
+        const { route } = await environment.load(command.runId);
+        const runtime = await workerRuntime(command.runId, route.agentSessionId);
+        return {
+          withdrawn: runtime.agent.withdrawSteering(route.agentSessionId, command.runId, command.steeringId),
+        };
       }
       case 'session.query':
         return (await store.sessionDetails(command.sessionId)) as unknown as JsonValue;

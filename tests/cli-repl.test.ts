@@ -554,7 +554,7 @@ it('groups tool successes, preserves detailed history, and anchors history as ne
   ];
   const compact = renderOrbitalFrame(makeBaseOrbitalModel({ entries }), 120, 30).lines.join('\n');
   expect(compact).toContain('✓ 查看了 1 个目录 · 读取了 1 个文件 · 搜索了 1 次');
-  expect(compact).toContain('Ctrl+T / Ctrl+O 详情');
+  expect(compact).toContain('Ctrl+O 详情');
   expect(compact).toContain('provider summary');
   expect(compact).not.toContain('private output');
   const expanded = renderOrbitalFrame(
@@ -562,7 +562,7 @@ it('groups tool successes, preserves detailed history, and anchors history as ne
     120,
     30,
   ).lines.join('\n');
-  expect(expanded).toContain('Ctrl+T / Ctrl+O 摘要');
+  expect(expanded).toContain('Ctrl+O 摘要');
   expect(renderReplHelp()).toContain('全屏终端快捷键');
   expect(expanded).toContain('provider summary');
   expect(expanded).toContain('private output');

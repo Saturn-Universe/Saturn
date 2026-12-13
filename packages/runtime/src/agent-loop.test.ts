@@ -61,6 +61,7 @@ describe('workerSoftCheckpointMs reminder', () => {
     options?: {
       failSoftCheckpoint?: boolean;
       steerAt?: 'model' | 'tool';
+      withdraw?: boolean;
       oneSoftCheckpoint?: true;
       inputTokens?: () => number;
       beforeModel?: () => void;
@@ -237,6 +238,11 @@ describe('workerSoftCheckpointMs reminder', () => {
       async executeBatch(batch) {
         if (options?.steerAt === 'tool') {
           await steerWorker();
+          if (options.withdraw) {
+            expect(loop.withdrawSteering(agentSessionId, runId, 'another')).toBe(false);
+            expect(loop.withdrawSteering(agentSessionId, runId, 'steer-worker')).toBe(true);
+            expect(loop.withdrawSteering(agentSessionId, runId, 'steer-worker')).toBe(false);
+          }
           expect(batch.signal.aborted).toBe(false);
           expect(order).not.toContain('steering recorded');
           order.push('tool batch settled');
@@ -440,6 +446,12 @@ describe('workerSoftCheckpointMs reminder', () => {
       ),
     };
   }
+
+  it('withdraws only pending steering without interrupting tools or recording the message', async () => {
+    const run = await runWithClock(1, [0, 0], { steerAt: 'tool', withdraw: true });
+    expect(run.result.status).toBe('completed');
+    expect(run.order).not.toContain('steering recorded');
+  });
 
   it.each([
     { steerAt: 'model', order: ['steering recorded', 'next model request'] },
