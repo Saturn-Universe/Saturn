@@ -58,6 +58,7 @@ import type {
   ToolPermissionPolicyRequest,
   OperatorResponse,
 } from '@saturn-universe/core';
+import { boundedObservation } from './observation-budget.js';
 import type { Registry } from './registry.js';
 import { dataReviewToolName } from './data-review.js';
 import { askOperatorToolName, readOperatorPrompt } from './operator.js';
@@ -141,9 +142,11 @@ const observationSchema = z.strictObject({
     }),
   ]),
 });
+type LiveInvocations = Map<AttemptId, { session: AgentSessionId; done: Promise<void> }>;
+
 export function createToolExecutor(d: ExecutorDependencies): Executor {
   const locks = new ToolLocks();
-  const activeInvocations = new Map<AttemptId, Promise<void>>();
+  const activeInvocations: LiveInvocations = new Map();
   const fileSnapshotsByRun = new Map<RunId, Map<string, Map<string, string>>>();
   function fileSnapshots(input: ToolBatchInput) {
     let sessions = fileSnapshotsByRun.get(input.runId);
@@ -636,7 +639,7 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
                     code: cancelled ? 'CANCELLED' : 'TOOL_READ_RESULT_UNAVAILABLE',
                     message: cancelled
                       ? 'Run cancelled before the read result was available'
-                      : 'Read result could not be recovered within the Run retry or execution budget',
+                      : `Read result unavailable after retries. ${call.unknownEvidence?.reason ?? 'No response received.'}`,
                     retryable: false,
                   },
                 },
@@ -964,7 +967,7 @@ async function invoke(
   deadlineAt: string | undefined,
   toolState: ToolBatchState,
   hasTeam: boolean,
-  activeInvocations: Map<AttemptId, Promise<void>>,
+  activeInvocations: LiveInvocations,
   lockScope?: InvocationLocks,
 ): Promise<void> {
   let call = original;
@@ -1081,9 +1084,21 @@ async function invoke(
         activeInvocations,
         resources,
       );
-      if (!observation || !(await commitToolObservation(d, env, input, call, attempt, observation))) return;
+      if (
+        !observation ||
+        !(await commitToolObservation(
+          d,
+          env,
+          input,
+          call,
+          attempt,
+          observation,
+          activeInvocations.has(attempt.id),
+        ))
+      )
+        return;
     } finally {
-      if (lock) releaseInvocationLock(lock, attempt && activeInvocations.get(attempt.id));
+      if (lock) releaseInvocationLock(lock, attempt && activeInvocations.get(attempt.id)?.done);
     }
     call = await d.reader.read(call.call.id);
   }
@@ -1138,6 +1153,10 @@ function preflightDenied(code: string): boolean {
   ].includes(code);
 }
 
+function retryDelay(env: ExecutionEnvironment, attempt: number) {
+  return Math.min(env.config.retry.maxDelayMs, env.config.retry.baseDelayMs * 2 ** (attempt - 1));
+}
+
 async function waitForRetry(
   d: ExecutorDependencies,
   env: ExecutionEnvironment,
@@ -1145,8 +1164,13 @@ async function waitForRetry(
   call: ToolExecution,
   deadlineAt: string | undefined,
 ): Promise<boolean> {
-  if (call.retryAt) {
-    const delay = Math.max(0, Date.parse(call.retryAt) - Date.parse(d.clock.now()));
+  const previous = call.attempts.at(-1);
+  const recoveredRead =
+    previous && call.definition?.effects === 'read' && call.unknownEvidence?.attemptId === previous.id;
+  if (recoveredRead || call.retryAt) {
+    const delay = recoveredRead
+      ? retryDelay(env, previous.number)
+      : Math.max(0, Date.parse(call.retryAt!) - Date.parse(d.clock.now()));
     if (deadlineAt !== undefined && delay >= Date.parse(deadlineAt) - Date.parse(d.clock.now())) {
       await exhausted(d, env, call);
       return false;
@@ -1252,7 +1276,7 @@ async function invokeObservation(
   handler: ToolHandler,
   attemptId: AttemptId,
   toolState: ToolBatchState,
-  activeInvocations: Map<AttemptId, Promise<void>>,
+  activeInvocations: LiveInvocations,
   resources?: readonly string[],
 ): Promise<ToolObservation | undefined> {
   const remaining = deadlineAt !== undefined ? Date.parse(deadlineAt) - Date.parse(d.clock.now()) : Infinity;
@@ -1282,6 +1306,23 @@ async function invokeObservation(
       };
     }
   }
+  // A timed-out adapter may ignore abort. It still owns its slot until it exits.
+  const session = input.agentSessionId;
+  if (
+    [...activeInvocations.values()].filter((work) => work.session === session).length >=
+    env.config.limits.maxParallelTools
+  )
+    return {
+      effect: 'none',
+      outcome: {
+        status: 'error',
+        error: {
+          code: 'TOOL_BUSY',
+          message: 'Previous tool work is still stopping. Wait before retrying.',
+          retryable: true,
+        },
+      },
+    };
   const { toolTimeoutMs, shellTimeoutMs } = env.config.limits;
   let invocationLimit = toolTimeoutMs;
   if (definition.name === 'shell' && definition.source.kind === 'builtin') {
@@ -1312,7 +1353,7 @@ async function invokeObservation(
       ...(resources ? { resources } : {}),
     });
     const clear = () => void activeInvocations.delete(attemptId);
-    activeInvocations.set(attemptId, work.then(clear, clear));
+    activeInvocations.set(attemptId, { session, done: work.then(clear, clear) });
     observation = await abortable(work, signal, definition.abortGraceMs);
   } catch (error) {
     if (definition.effects === 'read' && input.signal.aborted)
@@ -1357,9 +1398,16 @@ async function invokeObservation(
   } finally {
     clearTimeout(timer);
   }
-  const validation = observationSchema.safeParse(observation);
-  if (!validation.success) {
-    const missingArtifact = validation.error.issues.every(
+  observation = boundedObservation(observation, definition.effects === 'read');
+  let validation;
+  try {
+    validation = observationSchema.safeParse(observation);
+  } catch {
+    // Adapter-owned objects can throw while being inspected.
+    validation = undefined;
+  }
+  if (!validation?.success) {
+    const missingArtifact = validation?.error.issues.every(
       (issue) =>
         issue.code === 'custom' &&
         issue.path[0] === 'outcome' &&
@@ -1379,6 +1427,14 @@ async function invokeObservation(
         },
       };
     const reason = 'Adapter returned an invalid observation';
+    if (definition.effects === 'read')
+      return {
+        effect: 'none',
+        outcome: {
+          status: 'error',
+          error: { code: 'TOOL_INVALID_OBSERVATION', message: reason, retryable: false },
+        },
+      };
     await unknown(d, env, call, reason, unknownError('TOOL_INVALID_OBSERVATION', reason), input.signal);
     return;
   }
@@ -1417,6 +1473,7 @@ async function commitToolObservation(
   call: ToolExecution,
   attempt: ToolAttempt,
   observation: ToolObservation,
+  stillRunning: boolean,
 ): Promise<boolean> {
   const { id: attemptId, stepId } = attempt;
   const result: ToolResult = { toolCallId: call.call.id, ...observation };
@@ -1455,10 +1512,11 @@ async function commitToolObservation(
     return false;
   }
   const failure = observation.outcome.error;
-  const error =
-    call.definition?.effects === 'read' &&
-    observation.outcome.status === 'error' &&
-    transientReadError(failure.code)
+  const error = stillRunning
+    ? { ...failure, retryable: false }
+    : call.definition?.effects === 'read' &&
+        observation.outcome.status === 'error' &&
+        transientReadError(failure.code)
       ? { ...failure, retryable: true }
       : failure;
   const retry =
@@ -1467,10 +1525,7 @@ async function commitToolObservation(
     observation.effect === 'none' &&
     attempt.number < env.config.retry.toolMaxAttemptsPerCall &&
     !input.signal.aborted;
-  const delay = Math.min(
-    env.config.retry.maxDelayMs,
-    env.config.retry.baseDelayMs * 2 ** (attempt.number - 1),
-  );
+  const delay = retryDelay(env, attempt.number);
   const retryAt = retry ? new Date(Date.parse(d.clock.now()) + delay).toISOString() : undefined;
   await d.journal.append(`attempt:${attemptId}:failed`, [
     d.journal.event('tool.call.failed', env.route, {

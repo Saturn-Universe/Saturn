@@ -558,6 +558,14 @@ it.each([1, 3])('settles repeated unknown reads with the frozen tool attempt lim
   try {
     expect(await f.executor.executeBatch(f.input)).toMatchObject({ status: 'settled' });
     expect(invocations).toBe(limit);
+    expect(
+      (await f.store.toolReader.read(f.toolCalls[0]!.id)).attempts.map((a) => Date.parse(a.startedAt)),
+    ).toEqual(
+      Array.from(
+        { length: limit },
+        (_, i) => Date.parse(f.clock.now()) - config.retry.baseDelayMs * (2 ** (limit - 1) - 2 ** i),
+      ),
+    );
     expect((await f.store.toolReader.read(f.toolCalls[0]!.id)).result).toMatchObject({
       effect: 'none',
       outcome: { status: 'error', error: { code: 'TOOL_READ_RESULT_UNAVAILABLE' } },
@@ -1650,5 +1658,103 @@ describe('Artifact results', () => {
         }
       });
     }
+  }
+});
+
+it.each(['large', 'deep', 'cycle', 'largeError', 'applied', 'unknown'] as const)(
+  'isolates %s tool output and replays the bounded settlement',
+  async (mode) => {
+    const effect = mode === 'unknown' ? 'unknown' : mode === 'applied' ? 'applied' : 'none';
+    let attempts = 0;
+    const f = await toolHarness({
+      config: { ...config, retry: resolveRetryPolicy() },
+      logger: quiet,
+      bindings: [
+        {
+          definition: { ...definition, effects: effect === 'none' ? 'read' : 'idempotent_write' },
+          handler: {
+            async invoke(input) {
+              attempts++;
+              if ((input as { small?: boolean }).small) return { effect: 'none', outcome: success };
+              if (mode === 'largeError')
+                return {
+                  effect,
+                  outcome: {
+                    status: 'error',
+                    error: { code: 'FAIL', message: 'x'.repeat(3 * 1024 * 1024), retryable: false },
+                  },
+                };
+              let data: import('@saturn-universe/core').JsonValue = {};
+              if (mode === 'cycle') Object.assign(data, { self: data });
+              else if (mode === 'deep') for (let i = 0; i < 2500; i++) data = { x: data };
+              else data = { report: '界'.repeat(850000) };
+              return {
+                effect,
+                evidenceRef: 'receipt',
+                outcome: {
+                  status: 'success',
+                  data,
+                  content: [
+                    { type: 'text', text: mode === 'cycle' || mode === 'deep' ? '' : JSON.stringify(data) },
+                  ],
+                },
+              };
+            },
+          },
+        },
+      ],
+      calls: [
+        { name: 'audit', args: '{}' },
+        { name: 'audit', args: '{"small":true}' },
+      ],
+    });
+    try {
+      expect(await f.executor.executeBatch(f.input)).toMatchObject({ status: 'settled' });
+      await f.reopen();
+      expect((await f.store.toolReader.read(f.toolCalls[0]!.id)).result).toMatchObject({
+        effect,
+        outcome: {
+          status: 'error',
+          error: {
+            code: mode === 'cycle' || mode === 'deep' ? 'TOOL_INVALID_OBSERVATION' : 'TOOL_RESULT_TOO_LARGE',
+            retryable: false,
+          },
+        },
+      });
+      expect((await f.store.toolReader.read(f.toolCalls[1]!.id)).result?.outcome.status).toBe('success');
+      expect(attempts).toBe(2);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it('keeps a timed-out read in its slot until the handler actually exits', async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const invoke = vi.fn(async () => {
+    await held;
+    return { effect: 'none' as const, outcome: success };
+  });
+  const f = await toolHarness({
+    logger: quiet,
+    config: { ...config, limits: { ...config.limits, maxParallelTools: 1 } },
+    bindings: [{ definition: { ...definition, effects: 'read', timeoutMs: 40 }, handler: { invoke } }],
+    calls: [
+      { name: 'audit', args: '{}' },
+      { name: 'audit', args: '{}' },
+    ],
+  });
+  try {
+    expect(await f.executor.executeBatch(f.input)).toMatchObject({ status: 'settled' });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    const calls = await Promise.all(f.toolCalls.map((call) => f.store.toolReader.read(call.id)));
+    expect(calls[0]?.result?.outcome).toMatchObject({ error: { code: 'TIMEOUT', retryable: false } });
+    expect(calls[1]?.result?.outcome).toMatchObject({ error: { code: 'TOOL_BUSY' } });
+  } finally {
+    release();
+    await f.close();
   }
 });
