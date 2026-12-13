@@ -21,7 +21,8 @@ assert.equal(
 
 const args = process.argv.slice(2);
 assert.ok(args.length === 0 || (args.length === 1 && args[0] === '--dry-run'), 'Expected only --dry-run');
-const channel = semver.prerelease(version) ? 'dev' : 'latest';
+const promoted = packages.get('@saturn-universe/cli').manifest.saturnLatestPrereleases ?? [];
+const channel = semver.prerelease(version) && !promoted.includes(version) ? 'dev' : 'latest';
 console.log('Publishing %s on npm channel %s', version, channel);
 execSync(
   'pnpm -r publish --access public --no-git-checks --tag ' + channel + (args.length ? ' --dry-run' : ''),

@@ -124,3 +124,15 @@ it('does not contact either source when explicitly disabled', async () => {
   expect(request).not.toHaveBeenCalled();
 });
 import { spawn, type ChildProcess } from 'node:child_process';
+
+it('tracks latest for promoted prereleases while keeping normal dev builds on dev', async () => {
+  const promoted = '0.1.5-dev.1';
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ latest: promoted, dev: '0.1.5-dev.2' }))
+    .mockResolvedValueOnce(Response.json({ version: promoted }))
+    .mockResolvedValueOnce(Response.json({ latest: '0.1.5', dev: '0.1.6-dev.1' }))
+    .mockResolvedValueOnce(Response.json({ version: '0.1.5' }));
+  await expect(checkForUpdate('0.1.4', request)).resolves.toMatchObject({ target: promoted });
+  await expect(checkForUpdate(promoted, request)).resolves.toMatchObject({ target: '0.1.5' });
+});

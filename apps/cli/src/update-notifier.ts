@@ -8,7 +8,7 @@ import { saturnHomeDir, userConfigPath } from '@saturn-universe/protocol';
 import { atomicWriteText } from './config-file.js';
 import { withUserConfigLock } from './config-lock.js';
 import { buildHostSpawnEnv } from './host-launcher.js';
-import { SATURN_CLI_VERSION } from './version.js';
+import { SATURN_CLI_VERSION, latestPrereleases } from './version.js';
 
 const intervalMs = 86_400_000;
 type Channel = 'dev' | 'latest';
@@ -20,6 +20,7 @@ interface UpdateCache {
 }
 
 function channel(version: string): Channel {
+  if (latestPrereleases.has(version)) return 'latest';
   return prerelease(version)?.[0] === 'dev' ? 'dev' : 'latest';
 }
 
@@ -27,7 +28,7 @@ function validVersion(value: unknown, target: Channel): value is string {
   return (
     typeof value === 'string' &&
     valid(value) === value &&
-    (target === 'dev' ? channel(value) === 'dev' : prerelease(value) === null)
+    (target === 'dev' ? channel(value) === 'dev' : prerelease(value) === null || latestPrereleases.has(value))
   );
 }
 
