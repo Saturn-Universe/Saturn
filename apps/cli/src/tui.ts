@@ -248,6 +248,7 @@ export interface OrbitalViewModel extends SlashCommandContext {
   readonly winpty?: boolean;
   readonly hyperlinks?: boolean | undefined;
   readonly hostPhase: HostPhase;
+  readonly connectingSince?: number | undefined;
   readonly hostError?: string | undefined;
   readonly spinnerFrame?: number | undefined;
   readonly welcomeFrame?: number | undefined;
@@ -521,11 +522,12 @@ function renderDockMetadata(model: OrbitalViewModel, cols: number, p: Painter): 
       ? ` · ${terminalText(model.reasoningEffort).replace(/\s+/g, ' ').trim()}`
       : '';
   const modelPlain = hasModel ? `${rawModel}${effort}` : '';
+  const waitingForProfile = model.hostPhase === 'connecting' && !hasModel;
   const leftLabel = hasModel
     ? model.credReady
       ? modelPlain
       : `⚠ ${modelPlain}`
-    : !model.credReady
+    : !model.credReady && !waitingForProfile
       ? '⚠ 未配置 Provider · /provider'
       : '';
   const styleLeft = (text: string) => (!text ? '' : model.credReady ? p.cyan(text) : p.yellow(text));
@@ -570,8 +572,8 @@ function renderDockMetadata(model: OrbitalViewModel, cols: number, p: Painter): 
     }
   }
 
-  const warnPrefix = model.credReady ? '' : `${p.yellow('⚠')} `;
-  const fallbackBudget = Math.max(4, cols - (model.credReady ? 0 : 2));
+  const warnPrefix = model.credReady || waitingForProfile ? '' : `${p.yellow('⚠')} `;
+  const fallbackBudget = Math.max(4, cols - (warnPrefix ? 2 : 0));
   for (const right of candidates) {
     if (stringDisplayWidth(right) <= fallbackBudget) return [fitCell(`${warnPrefix}${right}`, cols)];
   }
@@ -723,7 +725,16 @@ function renderDockStatus(model: OrbitalViewModel, cols: number, p: Painter, hid
   if (model.hostPhase === 'connecting') {
     connectionRow = lines.length;
     const spinner = SPINNER_FRAMES[(model.spinnerFrame ?? 0) % SPINNER_FRAMES.length]!;
-    lines.push(fitCell(p.cyan(`${spinner} Linking Orbit`), cols));
+    const elapsed =
+      model.connectingSince === undefined ? 0 : (model.nowMs ?? Date.now()) - model.connectingSince;
+    const label = `${spinner} Linking Orbit${elapsed >= 1000 ? ' · ' + formatDuration(elapsed) : ''}`;
+    const hint = ' · 可输入 /resume 预览会话';
+    lines.push(
+      fitCell(
+        p.cyan(label) + (elapsed >= 3000 && stringDisplayWidth(label + hint) <= cols ? p.dim(hint) : ''),
+        cols,
+      ),
+    );
   } else if (model.hostPhase === 'error') {
     lines.push(fitCell(p.red(`✕ ${terminalText(model.hostError ?? 'Host connection error')}`), cols));
   }
@@ -2902,6 +2913,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   let paletteDismissed = false;
   let paletteIndex = 0;
   let paletteNavigated = false;
+  let connectingSince = telemetry.hostPhase === 'connecting' ? Date.now() : undefined;
   let spinnerFrame = 0;
   let approvalPrompt: PendingApprovalView | undefined;
   let choicePicker: ChoicePicker | undefined;
@@ -2983,6 +2995,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       theme: themes.current.mode,
       winpty,
       spinnerFrame,
+      connectingSince,
       welcomeFrame:
         welcome?.feed === feed ? Math.floor((Date.now() - welcome.startedAt) / welcomeFrameMs) : 0,
       entries: showPreview ? [...feed.historyPreview, ...feed.entries] : feed.entries,
@@ -3634,7 +3647,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         telemetry.thinking !== undefined ||
         Object.values(telemetry.liveAgents ?? {}).some((agent) => agent.requestStartedAt !== undefined));
     const interval = reducedMotion
-      ? elapsedTimeVisible
+      ? elapsedTimeVisible || animation.connection
         ? 1_000
         : undefined
       : animation.activity || overlayMoving
@@ -4642,6 +4655,8 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         feedLayout.invalidate(feed.historyPreview.length ? 0 : feed.entries.length);
         if (feed.scrollOffset > 0 && patch.operatorRequests?.length) feed.newFeedOutput = true;
       }
+      if (patch.hostPhase && patch.hostPhase !== telemetry.hostPhase)
+        connectingSince = patch.hostPhase === 'connecting' ? Date.now() : undefined;
       telemetry = { ...telemetry, ...patch };
       if ('modeRef' in patch || 'activeMode' in patch) {
         try {

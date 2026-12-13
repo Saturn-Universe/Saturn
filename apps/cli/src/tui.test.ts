@@ -845,6 +845,21 @@ it('keeps narrow paused actions, active thinking and connection errors visible',
   const connecting = renderOrbitalFrame(model({ hostPhase: 'connecting' }), 40, 10).lines.join('\n');
   expect(connecting).toContain('Linking Orbit');
   expect(connecting).not.toContain('Linking Orbit.');
+  const waiting = model({
+    hostPhase: 'connecting',
+    connectingSince: 1000,
+    nowMs: 5600,
+    modelId: '—',
+    credReady: false,
+  });
+  const slow = renderOrbitalFrame(waiting, 100, 20).lines.join('\n');
+  expect(slow).toContain('Linking Orbit · 4s');
+  expect(slow).toContain('/resume');
+  expect(slow).not.toContain('未配置 Provider');
+  expect(renderOrbitalFrame(waiting, 32, 10).lines.join('\n')).not.toContain('/resume');
+  const ready = renderOrbitalFrame({ ...waiting, hostPhase: 'ready' }, 100, 20).lines.join('\n');
+  expect(ready).toContain('未配置 Provider');
+  expect(ready).not.toContain('Linking Orbit');
   const defaultThinking = renderOrbitalFrame(model({ activeRun: true }), 40, 10).lines.join('\n');
   expect(defaultThinking).toContain('Saturn Orbiting');
   expect(defaultThinking).not.toContain('Saturn Orbiting.');
