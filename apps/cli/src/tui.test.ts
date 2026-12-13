@@ -3182,6 +3182,43 @@ it.each([true, false])(
   },
 );
 
+it('keeps local editing and archive search usable while the host is restoring', async () => {
+  const { output, screen } = captureScreen();
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const tui = createOrbitalTui({
+    hints: SLASH_COMMAND_HINTS,
+    initialModel: model({ hostPhase: 'connecting', activeRun: false }),
+  });
+  const type = (value: string) => process.stdin.emit('data', value);
+  try {
+    vi.useFakeTimers();
+    tui.enter();
+    tui.updateTelemetry({ startupSelection: 'target', archivePreviewReady: true });
+    tui.showHistoryPreview([{ kind: 'assistant', text: 'archived hello' }]);
+    type('first draft\rsecond draft\r');
+    type('/queue\r');
+    expect(screen()).toContain('选择消息取回编辑');
+    type('second\r');
+    await vi.advanceTimersByTimeAsync(70);
+    expect(screen()).toContain('second draft');
+    type('\x06hello');
+    expect(screen()).toContain('archived hello');
+    type('\x1b');
+    await vi.advanceTimersByTimeAsync(65);
+    tui.updateTelemetry({ hostPhase: 'ready', startupSelection: undefined, sessionId: 'target' });
+    type(' edited\r');
+    expect(await tui.waitForSubmission()).toBe('first draft');
+    expect(await tui.waitForSubmission()).toBe('second draft edited');
+  } finally {
+    tui.leave();
+    vi.useRealTimers();
+    output.mockRestore();
+    pause.mockRestore();
+    resume.mockRestore();
+  }
+});
+
 it('steers drafts with Ctrl+Enter and ignores Alt+Enter', async () => {
   const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);

@@ -722,7 +722,7 @@ function renderDockStatus(model: OrbitalViewModel, cols: number, p: Painter, hid
     lines.push(fitCell(p.yellow('/reconcile · 工具操作结果待核对'), cols));
   if (model.startupDraft) {
     const summary = terminalText(model.startupDraft.slice(0, 128)).replace(/\s+/g, ' ').trim();
-    lines.push(fitCell(p.cyan('Esc 撤回 · 启动后发送 · ' + summary), cols));
+    lines.push(fitCell(p.cyan((cols >= 60 ? '↑ 编辑 · ' : '') + 'Esc 撤回 · 启动后发送 · ' + summary), cols));
   }
   if (!model.activeRun && !model.thinking && (model.queuedCount ?? 0) > 0) {
     lines.push(fitCell(p.dim(`排队 ${model.queuedCount} 条消息等待发送`), cols));
@@ -769,7 +769,7 @@ function renderDockStatus(model: OrbitalViewModel, cols: number, p: Painter, hid
       model.connectingSince === undefined ? 0 : (model.nowMs ?? Date.now()) - model.connectingSince;
     const label = `${spinner} Linking Orbit${elapsed >= 1000 ? ' · ' + formatDuration(elapsed) : ''}`;
     const hint = model.archivePreviewReady
-      ? ' · 后台恢复中 · /resume 预览会话'
+      ? ' · 后台重建索引 · 可输入 · /resume 预览'
       : ' · 可输入 /resume 预览会话';
     lines.push(
       fitCell(
@@ -3129,7 +3129,10 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
           meta: satelliteLabels[a.status] ?? a.status,
         })),
         { id: '/queue', label: '待发消息' },
-        { id: '/resume', label: '会话列表' },
+        {
+          id: '/resume',
+          label: telemetry.startupDraft || telemetry.startupSelection ? '浏览会话节选' : '会话列表',
+        },
         { id: '/attach', label: '重新附着任务' },
         ...(telemetry.activeRun ? [{ id: '/cancel', label: '停止当前任务' }] : []),
       ]);
@@ -3147,10 +3150,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       )
         dispatchCommand(id);
     } else {
-      const entries = feed.entries
-        .slice()
-        .reverse()
-        .filter((e) => e.text || e.detail);
+      const entries = [...feed.historyPreview, ...feed.entries].reverse().filter((e) => e.text || e.detail);
       const id = await findItem(
         '执行记录',
         entries.map((e, i) => ({
@@ -3192,6 +3192,26 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   }
   async function manageQueue() {
     const q = remoteQueue;
+    if (!q && (telemetry.startupDraft || telemetry.startupSelection)) {
+      const start = telemetry.startupSelection ? startupQueueStart : 0;
+      const head = telemetry.startupDraft;
+      const items = submissionQueue.slice(start);
+      const options = items.flatMap((text, i) =>
+        isPrompt(text) ? [{ id: String(i), label: text.replace(/\s+/g, ' ').slice(0, 160) }] : [],
+      );
+      if (head) options.unshift({ id: 'draft', label: head.replace(/\s+/g, ' ').slice(0, 160) });
+      const id = await findItem('启动后发送 · 选择消息取回编辑', options);
+      if (!id || left || telemetry.hostPhase !== 'connecting' || head !== telemetry.startupDraft) return;
+      if (id === 'draft') {
+        interruptHandler?.();
+        return;
+      }
+      const index = Number(id);
+      if (items[index] === submissionQueue[start + index] && typeof items[index] === 'string') {
+        withdrawPrompt(submissionQueue.splice(start + index, 1)[0]!);
+      }
+      return;
+    }
     if (!q) {
       statusHint = '当前会话尚未连接队列';
       renderNow();
@@ -4050,7 +4070,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       resolve(value);
     } else {
       submissionQueue.push(value);
-      if (telemetry.startupSelection) queueRender();
+      if (telemetry.hostPhase === 'connecting' || telemetry.startupSelection) queueRender();
       if (value?.trim() && (telemetry.activeRun || telemetry.thinking)) {
         if (!isPrompt(value)) statusHint = '命令已加入队列，当前任务暂停或结束后执行';
         renderNow();
@@ -4669,6 +4689,17 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       if (moveCursorVertical(-1)) {
         renderNow();
         return;
+      }
+      if (!buffer && (telemetry.startupDraft || telemetry.startupSelection)) {
+        if (telemetry.startupDraft) {
+          interruptHandler?.();
+          return;
+        }
+        const index = submissionQueue.findIndex((value, i) => i >= startupQueueStart && isPrompt(value));
+        if (index >= 0) {
+          insertText(submissionQueue.splice(index, 1)[0]!);
+          return;
+        }
       }
       if (!buffer && (remoteQueue?.list().length || submissionQueue.some(isPrompt)) && withdrawSteering())
         return;

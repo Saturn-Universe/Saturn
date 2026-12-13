@@ -2840,8 +2840,44 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     runNavigation(`/team ${runId} --member ${memberId}`, memberId);
   });
 
+  // The submission loop may be waiting for Host readiness. Browsing an
+  // excerpt must neither wait behind that draft nor change its destination.
+  async function browseDuringRestore() {
+    const pages = excerpts;
+    const rows = readWorkspaceSessionPreview(state.workdir) ?? [];
+    const titles = new Map(rows.map((row) => [String(row.id), row.title]));
+    const ids = [...new Set([...titles.keys(), ...pages.map((page) => page.sessionId)])];
+    if (!ids.length) {
+      tui.appendEntry('system', '会话预览尚未就绪，待发消息已保留。');
+      return;
+    }
+    const id = await tui.promptChoice({
+      title: '会话预览',
+      subtitle: '只读浏览 · 不改变待发消息的目标会话',
+      options: ids.map((id) => ({ id, label: titles.get(id) || id })),
+    });
+    if (!id || exiting) return;
+    const page = [...excerpts, ...pages].find((p) => p.sessionId === id);
+    tui.showInfoOverlay(
+      titles.get(id) || id,
+      async () =>
+        page?.messages.map((m) => (m.role === 'user' ? '你' : 'Saturn') + ' · ' + m.text).join('\n\n') ||
+        '暂无对话节选，完整历史将在启动后可用。',
+      '归档节选 · 只读',
+    );
+  }
   tui.onNavigation?.((value) => {
     const command = value.trim();
+    if (
+      hostBootPromise &&
+      (withdrawStartupDraft || pendingSelection) &&
+      command.toLowerCase() === '/resume'
+    ) {
+      void browseDuringRestore().catch((error) => {
+        if (!exiting) tui.appendEntry('error', formatCliError(error));
+      });
+      return true;
+    }
     if (!followingRun || !/^\/(?:team(?:\s|$)|session\s)/.test(command)) return false;
     runNavigation(command);
     return true;

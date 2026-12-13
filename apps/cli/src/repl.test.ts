@@ -140,6 +140,7 @@ let selectSatelliteHandler: ((memberId: string) => void | Promise<void>) | undef
 let detachHandler: (() => void) | undefined;
 let exitHandler: (() => void) | undefined;
 let interruptHandler: (() => void) | undefined;
+let navigateCold: (line: string) => boolean;
 let steerHandler: Parameters<import('./tui.js').OrbitalTui['onSteer']>[0] | undefined;
 let immediateHandler: ((line: string) => void) | undefined;
 let olderHistoryHandler: (() => void) | undefined;
@@ -232,6 +233,9 @@ beforeEach(() => {
       }),
       openProviderWizard: vi.fn(async () => ({ saved: false })),
       closeSideQuestion() {},
+      onNavigation(handler: (line: string) => boolean) {
+        navigateCold = handler;
+      },
       onInterrupt(handler: () => void) {
         interruptHandler = handler;
       },
@@ -287,6 +291,33 @@ it('shows only the requested archived conversation before Host readiness and rep
     expect(showHistoryPreview).toHaveBeenLastCalledWith([]);
     expect(model.startupDraft).toBeUndefined();
     expect(mocks.send.mock.calls.filter(([, command]) => command.type === 'run.submit')).toHaveLength(1);
+  } finally {
+    boot.resolve({ owned: false, status: hostStatusFixture({}) });
+    await repl;
+  }
+});
+
+it('browses a read-only excerpt while a draft waits without switching or sending to another session', async () => {
+  const boot = deferred<ManagedHost>();
+  mocks.ensureHost.mockReturnValueOnce(boot.promise);
+  submissions = ['draft with destination', null];
+  const repl = startRepl({ workdir: process.cwd() });
+  try {
+    await vi.waitFor(() => expect(model.startupDraft).toBe('draft with destination'));
+    mocks.ensureHost.mock.calls[0]![1].onStartupPreview([
+      { sessionId: 'peek', messages: [{ role: 'assistant', text: 'archived answer' }] },
+    ]);
+    promptChoice.mockResolvedValueOnce('peek');
+    expect(navigateCold('/resume')).toBe(true);
+    await vi.waitFor(() =>
+      expect(appendEntry).toHaveBeenCalledWith('system', expect.stringContaining('archived answer')),
+    );
+    expect(model.startupDraft).toBe('draft with destination');
+    expect(model.startupSelection).toBeUndefined();
+    expect(model.sessionId).toBeUndefined();
+    interruptHandler!();
+    await vi.waitFor(() => expect(restoreInput).toHaveBeenCalledWith('draft with destination'));
+    expect(mocks.send).not.toHaveBeenCalled();
   } finally {
     boot.resolve({ owned: false, status: hostStatusFixture({}) });
     await repl;
