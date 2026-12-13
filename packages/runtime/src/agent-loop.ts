@@ -61,7 +61,6 @@ import type {
   BudgetUsage,
   LiveAgentTelemetry,
   Usage,
-  JsonValue,
   HostCommand,
   CommandId,
   RunId,
@@ -634,11 +633,13 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         return { status: 'paused', turnId: input.turnId, reason: result.reason };
       if (result.status === 'cancelled') return interrupt(input, 'cancelled', undefined, signal);
       if (result.status === 'interrupted') return interrupt(input, result.reason, result.budget);
-      const recentCalls = attempts
-        .flatMap((attempt) => (attempt.status === 'responded' ? attempt.assistant.toolCalls : []))
+      // A parallel batch represents one decision. Give the model the entire batch's
+      // feedback before counting another failure, regardless of fan-out.
+      const batches = attempts
+        .flatMap((attempt) => (attempt.status === 'responded' ? [attempt.assistant.toolCalls] : []))
         .slice(-10);
-      if (recentCalls.length >= 3) {
-        const recentIds = new Set(recentCalls.map(({ id }) => id));
+      if (batches.reduce((total, batch) => total + batch.length, 0) >= 3) {
+        const recentIds = new Set(batches.flat().map(({ id }) => id));
         const surface = await d.surface.read(input.agentSessionId);
         const outcomes = new Map(
           surface.items.flatMap(({ message }) =>
@@ -648,23 +649,17 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           ),
         );
         const failures: string[] = [];
-        for (const call of recentCalls.reverse()) {
-          const outcome = outcomes.get(call.id);
-          if (!outcome) break;
-          const data = outcome.status === 'success' ? outcome.data : undefined;
-          const fields =
-            data && typeof data === 'object' && !Array.isArray(data)
-              ? (data as Readonly<Record<string, JsonValue>>)
-              : undefined;
-          const exitCode = fields?.exitCode ?? fields?.exit_code;
-          const code =
-            outcome.status !== 'success'
-              ? outcome.error.code
-              : typeof exitCode === 'number' && exitCode !== 0
-                ? 'NONZERO_EXIT'
-                : undefined;
-          if (!code) break;
-          failures.push(d.hash([call.toolName, call.arguments, code]));
+        const failedCalls: string[] = [];
+        for (const batch of batches.reverse()) {
+          const keys: string[] = [];
+          for (const call of batch) {
+            const outcome = outcomes.get(call.id);
+            if (!outcome || outcome.status === 'success') break;
+            keys.push(d.hash([call.toolName, call.arguments, outcome.error.code]));
+          }
+          if (!keys.length || keys.length !== batch.length) break;
+          failedCalls.push(...keys.reverse());
+          failures.push(d.hash([...new Set(keys)].sort()));
         }
         const repeated = failures.findIndex((key) => key !== failures[0]);
         const same = repeated === -1 ? failures.length : repeated;
@@ -674,8 +669,15 @@ export function createAgentLoop(d: AgentLoopDependencies) {
             message: 'Repeated tool failures prevented further progress',
             retryable: false,
           });
+        // Warn on the first large failed batch as well as across small batches.
+        // Only the hard stop above requires repeated decisions.
+        const changed = failedCalls.findIndex((key) => key !== failedCalls[0]);
+        const identical = changed < 0 ? failedCalls.length : changed;
         const batchSize = last.assistant.toolCalls.length;
-        if ((same >= 3 && same - batchSize < 3) || (failures.length >= 8 && failures.length - batchSize < 8))
+        if (
+          (identical >= 3 && identical - batchSize < 3) ||
+          (failedCalls.length >= 8 && failedCalls.length - batchSize < 8)
+        )
           await promptForProgress(
             input,
             route,

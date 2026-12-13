@@ -172,3 +172,80 @@ it('finishes a long unattended Team Run across tool errors, filtering, a worker 
     await mcp.close();
   }
 });
+
+it.each(['miss', 'exitCode', 'exit_code', 'oversized'] as const)(
+  'lets the model respond to one batch of ten distinct %s results',
+  async (mode) => {
+    let turns = 0;
+    const f = await runtimeHarness({
+      bindings: [
+        {
+          definition: {
+            name: 'probe',
+            version: '1',
+            description: 'read probe',
+            inputSchema: { type: 'object' },
+            source: { kind: 'builtin' },
+            effects: 'read',
+            supportsIdempotencyKey: false,
+            supportsReconcile: false,
+            concurrency: 'parallel',
+            timeoutMs: 1000,
+          },
+          handler: {
+            async invoke(input) {
+              if (mode === 'oversized' && (input as { i: number }).i === 0) {
+                const data = { checked_pages: 18939, report: 'x'.repeat(2500000) };
+                return {
+                  effect: 'none',
+                  outcome: {
+                    status: 'success',
+                    data,
+                    content: [{ type: 'text', text: JSON.stringify(data) }],
+                  },
+                };
+              }
+              return {
+                effect: 'none',
+                outcome:
+                  mode === 'miss'
+                    ? {
+                        status: 'error',
+                        error: { code: 'NO_MATCH', message: 'No matches', retryable: false },
+                      }
+                    : {
+                        status: 'success',
+                        content: [{ type: 'text', text: 'Differences found' }],
+                        data: { [mode]: 1 },
+                      },
+              };
+            },
+          },
+        },
+      ],
+      model() {
+        return {
+          response: nativeResponse(
+            ++turns === 1
+              ? Array.from({ length: 10 }, (_, i) => callItem('probe', JSON.stringify({ i }), 'probe-' + i))
+              : [textItem('Recovered')],
+          ),
+        };
+      },
+    });
+    try {
+      const id = f.task.runId;
+      await f.runtime.loop.drive(id, new AbortController().signal);
+      expect(turns).toBe(2);
+      if (mode === 'oversized') {
+        const feedback = JSON.stringify(f.fixture.requests[1]?.body.input);
+        expect(feedback).toContain('TOOL_RESULT_TOO_LARGE');
+        expect(feedback).toContain('checked_pages');
+        expect(feedback.length).toBeLessThan(100000);
+      }
+      expect((await f.store.stateReader.run(id)).status).toBe('completed');
+    } finally {
+      await f.close();
+    }
+  },
+);

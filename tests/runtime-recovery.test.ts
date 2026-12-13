@@ -169,8 +169,9 @@ it.each([
   { batches: [9], same: false, prompts: 1, failed: false },
   { batches: [3, 1], same: true, prompts: 1, failed: false },
   { batches: [8, 1], same: false, prompts: 1, failed: false },
-  { batches: [3, 2], same: true, prompts: 1, failed: true },
-  { batches: [10], same: false, prompts: 0, failed: true },
+  { batches: [3, 2], same: true, prompts: 1, failed: false },
+  { batches: [10], same: false, prompts: 1, failed: false },
+  { batches: [3, 1, 1, 1, 1], same: true, prompts: 1, failed: true },
 ])(
   'handles consecutive tool failures across batches $batches',
   async ({ batches, same, prompts, failed }) => {
