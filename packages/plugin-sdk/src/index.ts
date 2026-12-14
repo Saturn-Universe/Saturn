@@ -210,6 +210,25 @@ export interface IsolatedTool extends ToolHandler {
   health(): { readonly active: number; readonly failures: number; readonly lastError?: string };
 }
 
+/** A handoff is visible to one named plugin under this user's Saturn home. */
+export interface HandoffRef extends ArtifactRef {
+  readonly id: string;
+  readonly contract: string;
+  readonly producer: string;
+  readonly originRun: RunId;
+  readonly consumer: string;
+  readonly expiresAt: number;
+}
+export interface ArtifactExchange {
+  publish(input: {
+    readonly contract: string;
+    readonly mediaType: string;
+    readonly consumer: string;
+    readonly bytes: Uint8Array;
+  }): Promise<HandoffRef>;
+  read(id: string): Promise<{ readonly ref: HandoffRef; readonly bytes: Uint8Array }>;
+}
+
 export interface SaturnPluginRegistrarV1 {
   readonly pluginId: string;
   readonly pluginVersion: string;
@@ -218,6 +237,7 @@ export interface SaturnPluginRegistrarV1 {
   /** Bind a fixed program during setup. The Host scopes its handles to this plugin and agent. */
   defineSandboxJob?(definition: SandboxJobDefinition): SandboxJob;
   defineIsolatedTool?(options: IsolatedToolOptions): IsolatedTool;
+  defineArtifactExchange?(options: { readonly accept?: readonly string[] }): ArtifactExchange;
   /** Configure future sandbox launches within this Mode. Run values take precedence over Session values. */
   registerSandboxConfigProvider?(provider: SandboxConfigProvider): () => void;
   registerRunResource?(provider: RunResourceProvider): () => void;
