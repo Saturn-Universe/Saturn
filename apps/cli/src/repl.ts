@@ -1560,6 +1560,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     let pauseReason: string | undefined;
     let detached = false;
     let terminalStatus: TerminalRunStatus | undefined;
+    let reconnecting = false;
+    let returning = initialAfter !== '0';
     let resumableCheckpoint =
       observedResumeState?.runId === runId && observedResumeState.state === 'checkpoint';
     const toolEntries = new Map<string, OrbitalEntry>();
@@ -1784,11 +1786,29 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
             }
           },
         },
-        onReconnect(message) {
-          clearDraft();
-          tui.appendEntry('system', message);
+        onReconnect() {
+          if (!reconnecting) tui.updateTelemetry({ reconnecting: true });
+          reconnecting = true;
         },
         onPage(page, newEvents) {
+          if (reconnecting || returning) {
+            tui.updateTelemetry({ reconnecting: false });
+            const pending = page.pendingApprovals?.length ?? 0;
+            tui.setEntry(
+              {
+                kind: 'system',
+                text:
+                  (reconnecting ? '连接已恢复' : '已重新接入') +
+                  ' · ' +
+                  newEvents.length +
+                  ' 条新事件' +
+                  (pending ? ' · ' + pending + ' 项待审批' : ''),
+              },
+              'reconnect:' + runId,
+            );
+            reconnecting = false;
+            returning = false;
+          }
           const viewKey = currentViewKey();
           const viewChanged = renderedViewGeneration !== viewGeneration || activeViewKey !== viewKey;
           if (viewChanged) {
@@ -2341,6 +2361,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         }
         tui.updateTelemetry({
           activeRun: false,
+          reconnecting: false,
           detaching: false,
           pauseReason,
           reconciliationPending: false,
@@ -2544,7 +2565,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     onNewSession: () => tui.restartWelcomeAnimation(),
     async interaction(cmd) {
       if (cmd === '/diff') {
-        tui.showInfoOverlay('工作区改动', () => workingDiff(state.workdir));
+        if (tui.showWorkspaceDiff) tui.showWorkspaceDiff();
+        else tui.showInfoOverlay('工作区改动', () => workingDiff(state.workdir));
         return;
       }
       if (followingRun || pendingRun) throw new Error('请等待当前任务结束。');
@@ -2608,6 +2630,17 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
                   .reverse(),
               });
         if (!chosen) return;
+        if (cmd === '/rewind') {
+          const choice = await tui.promptChoice({
+            title: '确认会话分支',
+            subtitle: '将截至所选消息的对话节选放入新会话草稿，保留原会话和文件。',
+            options: [
+              { id: 'create', label: '创建分支草稿' },
+              { id: 'cancel', label: '取消' },
+            ],
+          });
+          if (choice !== 'create' || id !== state.sessionId) return;
+        }
         const context = messages
           .slice(0, messages.findIndex((m) => m.id === chosen) + 1)
           .map((m) => m.role + ' · ' + m.text + (m.nextOffset ? '…' : ''))

@@ -231,6 +231,7 @@ const modeLimitsSchema = z.strictObject(configuredRunBudgetShape());
 const modeDefinitionShape = {
   tui: z.strictObject({ theme: z.string().regex(/^[a-z0-9][a-z0-9._-]*$/) }).optional(),
   remote_write: z.boolean().optional(),
+  diff_sidebar: z.boolean().optional(),
   display_name: z.string().trim().min(1).max(200).optional(),
   description: z.string().trim().min(1).max(1000).optional(),
   instructions: instructionsText.optional(),

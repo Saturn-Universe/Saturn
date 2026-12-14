@@ -318,9 +318,11 @@ function configureMode(ref: string, raw: RawModeDefinition, builtin?: Registered
   const retry = raw.retry ? readModeRetry(raw.retry) : base?.retry;
   if (retry) resolveRetryPolicy(retry);
   const compaction = raw.compaction ? readModeCompaction(raw.compaction) : base?.compaction;
+  const diffSidebar = raw.diff_sidebar ?? base?.diffSidebar;
   const definition: ModeDefinition = {
     ref,
     remoteWrite: raw.remote_write ?? base?.remoteWrite ?? false,
+    ...(diffSidebar !== undefined ? { diffSidebar } : {}),
     displayName: raw.display_name ?? base?.displayName ?? ref,
     description:
       raw.description ??

@@ -253,6 +253,7 @@ export interface WorkerExecutionConfig {
 
 export interface ModeDefinition {
   readonly remoteWrite?: boolean;
+  readonly diffSidebar?: boolean;
   readonly ref: string;
   readonly displayName: string;
   readonly description: string;
@@ -271,6 +272,7 @@ export interface ModeDefinition {
 
 export interface ModeSummary {
   readonly remoteWrite?: boolean;
+  readonly diffSidebar?: boolean;
   readonly ref: string;
   readonly displayName: string;
   readonly description: string;
@@ -627,6 +629,14 @@ export interface SessionUsageBucket extends SessionUsageCounts {
 }
 
 export interface SessionUsageSummary {
+  readonly agents?: readonly {
+    readonly memberId: string;
+    readonly requests: number;
+    readonly inputTokens: number;
+    readonly cachedInputTokens: number;
+    readonly outputTokens: number;
+    readonly unknownUsageRequests: number;
+  }[];
   readonly sessionId: string;
   readonly model?: ModelRef;
   readonly latest?: SessionUsageCounts & {

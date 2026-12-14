@@ -69,6 +69,8 @@ text_file = "prompts/worker.md"
 
 `[bundle]` and all its fields are optional. `schema_version` accepts `1`, `name` uses 1–64 lowercase ASCII letters, digits, dots, underscores, or hyphens and starts with a letter or digit. `version` and `min_saturn_version` use SemVer, including prereleases. Saturn reports a configuration error if it is older than the required version. `license`, `homepage`, and `description` are strings. Existing manifests with inline prompts and the legacy top-level `version = 1` remain supported.
 
+Set `diff_sidebar = true` or `false` in the Mode table to show or hide Git changes in the local TUI sidebar. The default is on for `default` and `coding`, off for other Modes. The CLI environment variable `SATURN_DIFF_SIDEBAR=1` or `0` takes precedence. This setting leaves timeline edit summaries and explicit `/diff` review available.
+
 `instructions_file` replaces `instructions`. `text_file` replaces `text` in `prompts.core`, `prompts.execution_policy`, and the `main`, `planner`, and `worker` prompt arrays. Choose one field in each section. Paths are relative to `mode.toml` and must point to regular `.md` files inside the bundle. Each file can contain up to 16 KiB of valid UTF-8 without NUL bytes. Use inline `instructions` and `text` for local `config.toml` overrides.
 
 ### Mode fields

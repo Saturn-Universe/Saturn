@@ -1,3 +1,4 @@
+import { Sidebar } from './workspace-sidebar.js';
 import { expect, it, vi } from 'vitest';
 import { hostStatusFixture } from '../test-fixtures/host-status.js';
 import { argumentsFor } from './commands.js';
@@ -755,6 +756,93 @@ it('repaints rows that lose reverse video when a drag shrinks or is cancelled', 
   }
 });
 
+it('opens the last worker and file independently and filters without losing the scroll position', () => {
+  const sidebar = new Sidebar();
+  const m = model({
+    compactView: true,
+    sidebar,
+    showSidebar: true,
+    color: true,
+    hyperlinks: true,
+    boardUrl: 'http://127.0.0.1:5000',
+    satellites: [
+      { role: 'main', id: 'main', status: 'running' },
+      ...Array.from({ length: 36 }, (_, i) => ({
+        role: 'worker' as const,
+        id: 'agent-' + i,
+        status: i === 35 ? 'completed' : 'running',
+      })),
+    ],
+    changedFiles: Array.from({ length: 128 }, (_, i) => ({
+      path: '目录/中文文件-' + i + '.ts',
+      kind: 'text',
+      added: i,
+      removed: 1,
+    })),
+  });
+  function paint(width = 128, height = 28) {
+    const f = renderOrbitalFrame(m, width, height);
+    sidebar.update(f.sidebarTargets);
+    for (const line of f.lines) expect(stringDisplayWidth(line)).toBeLessThanOrEqual(width);
+    return stripAnsi(f.lines.join('\n'));
+  }
+  expect(paint()).toContain('Board ↗');
+  sidebar.open('agents');
+  paint();
+  sidebar.key('end', '');
+  paint();
+  expect(sidebar.key('return', '')?.memberId).toBe('agent-35');
+  sidebar.key('tab', '');
+  paint();
+  sidebar.key('end', '');
+  paint();
+  expect(sidebar.key('return', '')?.file).toBe('目录/中文文件-127.ts');
+  sidebar.key('', '/');
+  paint();
+  sidebar.key('', '文件-32');
+  paint();
+  expect(sidebar.key('return', '')?.file).toBe('目录/中文文件-32.ts');
+  sidebar.key('escape', '');
+  paint();
+  sidebar.key('escape', '');
+  expect(paint()).toContain('agent-35');
+  expect(paint()).toContain('127.ts');
+  paint(100, 1);
+  paint(100, 18);
+});
+it('keeps the main and worker drafts separate and returns from the usage page without submitting', async () => {
+  const { output, screen } = captureScreen();
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  vi.useFakeTimers();
+  const tui = createOrbitalTui({ hints: [], initialModel: model({ compactView: true }) });
+  const type = (value: string) => process.stdin.emit('data', value);
+  try {
+    tui.enter();
+    type('main-draft');
+    tui.selectTimeline?.('worker');
+    type('worker-draft');
+    await vi.advanceTimersByTimeAsync(80);
+    expect(screen()).not.toContain('main-draft');
+    expect(screen()).toContain('worker-draft');
+    tui.selectTimeline?.('main');
+    tui.setEntry({ kind: 'system', text: 'old-content' }, 'row');
+    tui.showInfoOverlay('用量统计', async () => 'agent usage');
+    await vi.advanceTimersByTimeAsync(80);
+    expect(screen()).toContain('agent usage');
+    expect(screen()).not.toContain('old-content');
+    type('\x1b');
+    await vi.advanceTimersByTimeAsync(80);
+    expect(screen()).toContain('main-draft');
+    expect(screen()).toContain('old-content');
+  } finally {
+    tui.leave();
+    vi.useRealTimers();
+    resume.mockRestore();
+    pause.mockRestore();
+    output.mockRestore();
+  }
+});
 function model(overrides: Partial<OrbitalViewModel> = {}): OrbitalViewModel {
   return {
     workdir: 'D:\\workspace',
@@ -953,7 +1041,7 @@ it('shows complete local shortcut help via /shortcuts', async () => {
     'Ctrl+E',
     'Ctrl+U',
     'Ctrl+W',
-    'Ctrl+T',
+    'Ctrl+F',
     'Ctrl+B',
     'Ctrl+C',
     'PgUp',
@@ -1601,6 +1689,8 @@ it('moves from the highlighted completion after telemetry removes candidates', a
 
 it.each([
   { terminal: 'kitty', up: '\x1b[1;1:9A', down: '\x1b[1;1:9B' },
+  { terminal: 'kitty with Num Lock', up: '\x1b[1;129A', down: '\x1b[1;129B' },
+  { terminal: 'kitty with both locks', up: '\x1b[1;193A', down: '\x1b[1;193B' },
   { terminal: 'rxvt', up: '\x1b[a', down: '\x1b[b' },
 ])('navigates the slash palette with $terminal arrows', ({ up, down }) => {
   const { output, screen } = captureScreen();
@@ -3918,6 +4008,11 @@ it('steers with Enter, queues with Tab and searches input without submitting a s
     type('\x1b');
     await vi.advanceTimersByTimeAsync(55);
     type('\x14');
+    expect(screen()).toContain('工作区改动');
+    type('\x14');
+    expect(screen()).not.toContain('工作区改动');
+    type('\x15/queue\r');
+    await vi.advanceTimersByTimeAsync(55);
     expect(screen()).toContain('待发消息');
     expect(steer).toHaveBeenCalledTimes(1);
   } finally {

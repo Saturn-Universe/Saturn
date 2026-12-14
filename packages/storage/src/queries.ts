@@ -705,6 +705,18 @@ export function createProjectionReaders(
         requests: 0,
         unknownUsageRequests: 0,
       };
+      // Group the same charged attempts without materializing request bodies or archived messages.
+      const agents = new Map<
+        string,
+        {
+          memberId: string;
+          requests: number;
+          inputTokens: number;
+          cachedInputTokens: number;
+          outputTokens: number;
+          unknownUsageRequests: number;
+        }
+      >();
       const modelAttempts = db
         .prepare(
           `SELECT model.request_id, model.agent_session_id, model.charged_usage_json, model.responded_event_id, requested.occurred_at AS requested_at,
@@ -724,6 +736,10 @@ export function createProjectionReaders(
 
       for (const runId of runIds) {
         const mainAgentSessionId = state.indexes.mainMembershipByRun[runId];
+        const names = new Map<string, string>();
+        for (const member of state.teams[runId]?.members ?? []) names.set(member.agentSessionId, member.id);
+        const planner = state.teams[runId]?.plan?.plannerAgentSessionId;
+        if (planner) names.set(planner, 'planner');
         for (const row of modelAttempts.iterate(generation, runId)) {
           // Summing charges must not materialize or pin every historical
           // request, response and provider context in the deferred projection.
@@ -734,6 +750,23 @@ export function createProjectionReaders(
             : undefined;
           const isMain = row.agent_session_id === mainAgentSessionId;
           const target = isMain ? mainBucket : subBucket;
+          const memberId = isMain ? 'main' : (names.get(String(row.agent_session_id)) ?? '其他子代理');
+          const key = agents.has(memberId) || agents.size < 128 || isMain ? memberId : '其他子代理';
+          const agent = agents.get(key) ?? {
+            memberId: key,
+            requests: 0,
+            inputTokens: 0,
+            cachedInputTokens: 0,
+            outputTokens: 0,
+            unknownUsageRequests: 0,
+          };
+          agents.set(key, agent);
+          agent.requests++;
+          if (usage) {
+            agent.inputTokens += usage.inputTokens;
+            agent.cachedInputTokens += usage.cachedInputTokens ?? 0;
+            agent.outputTokens += usage.outputTokens;
+          } else agent.unknownUsageRequests++;
           firstRequest ??= id;
           target.requests += 1;
           if (!usage) {
@@ -816,6 +849,13 @@ export function createProjectionReaders(
                 replacedCount: compaction.replacedMessageIds.length,
                 ...(compaction.trigger ? { trigger: compaction.trigger } : {}),
               },
+            }
+          : {}),
+        ...(agents.size
+          ? {
+              agents: [...agents.values()].sort(
+                (a, b) => b.inputTokens + b.outputTokens - a.inputTokens - a.outputTokens,
+              ),
             }
           : {}),
         main: { ...main, ...(mainWrites !== undefined ? { cacheWriteInputTokens: mainWrites } : {}) },

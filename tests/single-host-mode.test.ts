@@ -1841,10 +1841,16 @@ it('discovers skills from the active Mode package and loads them using the skill
     );
     await writeSkill(path.join(f.home, 'skills'), 'user-workflow', 'User workflow', 'USER_INSTRUCTIONS');
     await writeSkill(path.join(other, 'skills'), 'other-workflow', 'Other Mode', 'OTHER_INSTRUCTIONS');
-    await writeFile(path.join(sample, 'mode.toml'), '[modes."sample@1"]\ndisplay_name = "Sample"');
+    await writeFile(
+      path.join(sample, 'mode.toml'),
+      '[modes."sample@1"]\ndisplay_name = "Sample"\ndiff_sidebar = true',
+    );
     await writeFile(path.join(other, 'mode.toml'), '[modes."other@1"]\ndisplay_name = "Other"');
     await f.start();
     const target = await f.createWorkspaceAndSession();
+    expect(f.host.status.availableModes).toContainEqual(
+      expect.objectContaining({ ref: 'sample@1', diffSidebar: true }),
+    );
     expect(f.host.status.discoveredSkills).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'bundled-workflow', scope: 'mode', source: 'mode:sample@1' }),
