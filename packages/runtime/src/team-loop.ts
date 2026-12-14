@@ -223,7 +223,11 @@ export async function driveTeam(
           ...(memberCfg?.workSubpath !== undefined ? { workSubpath: memberCfg.workSubpath } : {}),
         });
       } catch (error) {
-        if (activeSignal.aborted) throw error;
+        if (
+          activeSignal.aborted ||
+          (error instanceof RuntimeError && error.code === 'RUN_RESOURCE_UNAVAILABLE')
+        )
+          throw error;
         const failure: RuntimeFailure = {
           code: error instanceof RuntimeError ? error.code : 'WORKER_START_FAILED',
           message: error instanceof Error ? error.message : 'Worker startup failed',
@@ -285,7 +289,11 @@ export async function driveTeam(
     signal.removeEventListener('abort', onWake);
     for (const reply of wake.waiters) reply();
     wake.waiters.clear();
-    stop.abort();
+    stop.abort(
+      driverError?.cause instanceof RuntimeError && driverError.cause.code === 'RUN_RESOURCE_UNAVAILABLE'
+        ? hostSuspension
+        : undefined,
+    );
     await Promise.all(inFlight.values());
     if (driverError && signal.reason !== hostSuspension) {
       const latest = await readTeam().catch(() => undefined);
@@ -1030,7 +1038,12 @@ export async function driveTeam(
                   !memberSignal.aborted &&
                   !(
                     cause instanceof RuntimeError &&
-                    ['STORAGE_UNAVAILABLE', 'STORAGE_BUSY', 'STALE_HOST'].includes(cause.code)
+                    [
+                      'STORAGE_UNAVAILABLE',
+                      'STORAGE_BUSY',
+                      'STALE_HOST',
+                      'RUN_RESOURCE_UNAVAILABLE',
+                    ].includes(cause.code)
                   )
                 ) {
                   try {

@@ -338,6 +338,7 @@ export interface RunPluginContributionBindings {
   readonly hooks: readonly HookBinding[];
 }
 export interface RunPluginBindings extends RunPluginContributionBindings {
+  readonly runResources?: readonly string[];
   readonly modelProvider?: {
     readonly profileRef: string;
     readonly providerId: string;
@@ -2210,7 +2211,7 @@ interface RunPluginBlock {
   readonly message: string;
 }
 export interface PluginVersionBlock extends RunPluginBlock {
-  readonly code: 'PLUGIN_VERSION_UNAVAILABLE';
+  readonly code: 'PLUGIN_VERSION_UNAVAILABLE' | 'RUN_RESOURCE_UNAVAILABLE';
 }
 export interface RunStopDetails {
   readonly pauseReason?: string | undefined;

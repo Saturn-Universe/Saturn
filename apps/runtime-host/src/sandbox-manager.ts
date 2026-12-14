@@ -42,7 +42,7 @@ import type {
   SessionId,
   WorkerSandboxProfile,
 } from '@saturn-universe/core';
-import type { SandboxConfigProvider } from '@saturn-universe/plugin-sdk';
+import type { RunResourceProvider, SandboxConfigProvider } from '@saturn-universe/plugin-sdk';
 import {
   assertSandboxPathContained,
   computeDirectoryBytes,
@@ -68,6 +68,8 @@ import type {
 } from '@saturn-universe/tools';
 import { resolveSessionPaths } from './session-paths.js';
 import { createSandboxLaunchConfig } from './sandbox-launch.js';
+import { createRunConnection } from './run-connection.js';
+import { createRunResources, type ResourceGrant } from './run-resources.js';
 
 export interface SandboxMetaRecord {
   readonly version: 1;
@@ -182,6 +184,13 @@ export interface SandboxManager {
   ): { session: ContainerSandboxSession; runner: ContainerRunner };
   activate(signal?: AbortSignal): Promise<void>;
   registerConfigProvider(pluginId: string, version: string, provider: SandboxConfigProvider): () => void;
+  registerRunResource(pluginId: string, version: string, provider: RunResourceProvider): () => void;
+  resourceBindings(): readonly string[];
+  checkResources(
+    runId: RunId,
+    agentSessionId: AgentSessionId,
+    signal: AbortSignal,
+  ): Promise<void> | undefined;
   ensureMainSandbox(
     runId: RunId,
     agentSessionId: AgentSessionId,
@@ -565,12 +574,14 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
   const lifetime = new AbortController();
   const workspaceHash = computeWorkspaceHash(root);
   const workspaceRoot = realpathSync.native(root);
+  const resources = createRunResources(workspaceRoot);
   const dataDir = workspaceDataDir(root);
   const sandboxesRoot = path.join(dataDir, 'sandboxes');
   const sessionsRoot = path.join(dataDir, 'sessions');
   const resolveSandboxesBase = (sessionId?: string) =>
     sessionId ? resolveSessionPaths(root, sessionId).sandboxesDir : sandboxesRoot;
   const runner = options.runner ?? createDockerContainerRunner();
+  const connections = createRunConnection(runner, workspaceHash, logger);
   const hostWorkerWorkspaces = new Map<RunId, Map<AgentSessionId, HostWorkerWorkspace>>();
   const hostFallback = createHostExecutionBackend(
     (wd) => wd,
@@ -591,6 +602,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
   let workspaceRecoveryTimer: ReturnType<typeof setInterval> | undefined;
 
   interface ActiveEntry {
+    readonly grant?: ResourceGrant;
     readonly session: ContainerSandboxSession;
     readonly launch: SandboxLaunchConfig;
     readonly metaPath: string;
@@ -856,6 +868,8 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     readonly readonly: boolean;
     readonly effectiveNetwork: SandboxNetworkMode;
     readonly readonlyMounts: readonly SandboxReadonlyMount[];
+    readonly resourceGrant?: ResourceGrant;
+    readonly replacing?: boolean;
     readonly launch: SandboxLaunchConfig;
     readonly signal?: AbortSignal;
     readonly logKvmUnavailable: boolean;
@@ -885,41 +899,51 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         ? `${process.getuid()}:${process.getgid()}`
         : undefined;
     const containerName = `saturn-${workspaceHash}-${safeRun.slice(0, 12)}-${safeMember.slice(0, 16)}-${randomUUID().slice(0, 8)}`;
-    const egress = params.effectiveNetwork === 'strict_proxy' ? await ensureStrictEgress(params) : undefined;
+    if (params.resourceGrant)
+      await params.resourceGrant.check(params.signal ?? lifetime.signal, params.replacing);
     params.signal?.throwIfAborted();
-    const { containerId } = await runner.startContainer({
-      backend: containerBackend!,
-      name: containerName,
-      image: resolvedImage!,
-      workDirHost: params.workDir,
-      workDirContainer: params.containerWorkDir,
-      workDirReadOnly: params.readonly,
-      network: params.effectiveNetwork,
-      ...(egress
-        ? { networkName: egress.networkName }
-        : sandboxConfig.networkName
-          ? { networkName: sandboxConfig.networkName }
+    const egress = params.effectiveNetwork === 'strict_proxy' ? await ensureStrictEgress(params) : undefined;
+    const { containerId } = await runner
+      .startContainer({
+        backend: containerBackend!,
+        name: containerName,
+        image: resolvedImage!,
+        workDirHost: params.workDir,
+        workDirContainer: params.containerWorkDir,
+        workDirReadOnly: params.readonly,
+        network: params.effectiveNetwork,
+        ...(egress
+          ? { networkName: egress.networkName }
+          : sandboxConfig.networkName
+            ? { networkName: sandboxConfig.networkName }
+            : {}),
+        ...(!params.readonly && params.launch.proxyUrl ? { proxyUrl: params.launch.proxyUrl } : {}),
+        ...(params.launch.env ? { env: params.launch.env } : {}),
+        ...(!params.readonly && params.launch.extraHosts ? { extraHosts: params.launch.extraHosts } : {}),
+        ...(sandboxConfig.capAdd ? { capAdd: sandboxConfig.capAdd } : {}),
+        ...(params.readonlyMounts.length ? { readonlyMounts: params.readonlyMounts } : {}),
+        ...(kvmActive ? { kvm: true } : {}),
+        ...(sandboxConfig.tmpfsSizeMb !== undefined ? { tmpfsSizeMb: sandboxConfig.tmpfsSizeMb } : {}),
+        ...(sandboxConfig.resources
+          ? { resources: params.role === 'main' ? sandboxConfig.resources : sharedResourceLimits }
           : {}),
-      ...(!params.readonly && params.launch.proxyUrl ? { proxyUrl: params.launch.proxyUrl } : {}),
-      ...(params.launch.env ? { env: params.launch.env } : {}),
-      ...(!params.readonly && params.launch.extraHosts ? { extraHosts: params.launch.extraHosts } : {}),
-      ...(sandboxConfig.capAdd ? { capAdd: sandboxConfig.capAdd } : {}),
-      ...(params.readonlyMounts.length ? { readonlyMounts: params.readonlyMounts } : {}),
-      ...(kvmActive ? { kvm: true } : {}),
-      ...(sandboxConfig.tmpfsSizeMb !== undefined ? { tmpfsSizeMb: sandboxConfig.tmpfsSizeMb } : {}),
-      ...(sandboxConfig.resources
-        ? { resources: params.role === 'main' ? sandboxConfig.resources : sharedResourceLimits }
-        : {}),
-      ...(posixUser ? { user: posixUser } : {}),
-      workspaceHash,
-      runId: params.runId,
-      memberId: params.memberId,
-    });
+        ...(posixUser ? { user: posixUser } : {}),
+        workspaceHash,
+        runId: params.runId,
+        memberId: params.memberId,
+      })
+      .catch((error: unknown) => {
+        // A daemon can include the full host bind source in its diagnostic.
+        if (params.resourceGrant)
+          throw new RuntimeError('SANDBOX_START_FAILED', 'Could not start the sandbox with its Run dataset');
+        throw error;
+      });
     egress?.connectedContainers.add(containerId);
     return { containerId, containerName, kvmActive };
   }
 
   async function ensureStrictEgress({
+    resourceGrant,
     runId,
     memberId,
     agentSessionId,
@@ -929,7 +953,10 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     readonly memberId: string;
     readonly agentSessionId: AgentSessionId;
     readonly signal?: AbortSignal;
+    readonly resourceGrant?: ResourceGrant;
   }): Promise<StrictEgress> {
+    if (connections.enabled && !resourceGrant?.approvedNetwork)
+      throw new RuntimeError('RUN_RESOURCE_UNAVAILABLE', 'Approved service access is missing');
     const current = strictEgress.get(agentSessionId);
     if (current) return current;
     if (!runner.createInternalNetwork || !runner.startEgressProxy || !runner.removeNetwork)
@@ -952,6 +979,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       const { containerId: proxyId } = await runner.startEgressProxy({
         name: `${networkName}-proxy`,
         image: egressImage,
+        ...(resourceGrant?.approvedNetwork && { approvedNetwork: resourceGrant.approvedNetwork }),
         networkName,
         allowedDestinations: sandboxConfig.strictProxy!.allowedDestinations,
         labels,
@@ -1024,9 +1052,11 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
 
     const work = (async (): Promise<ContainerSandboxSession | undefined> => {
       if (liveEntry) {
-        if (!runner.inspectContainerState) return liveEntry.session;
-        const inspected = await runner.inspectContainerState(liveEntry.session.containerId);
-        if (inspected.running) return liveEntry.session;
+        const inspected = await runner.inspectContainerState?.(liveEntry.session.containerId);
+        if (!inspected || inspected.running) {
+          if (entry.grant) await entry.grant.check(lifetime.signal);
+          return liveEntry.session;
+        }
         if (!inspected.exists && inspected.error)
           throw new RuntimeError(
             'SANDBOX_UNAVAILABLE',
@@ -1069,6 +1099,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           readonly: prevSession.readonly,
           effectiveNetwork: prevSession.network,
           readonlyMounts: prevSession.readonlyMounts,
+          ...(entry.grant && { resourceGrant: entry.grant, replacing: true }),
           launch: entry.launch,
           signal: lifetime.signal,
           logKvmUnavailable: false,
@@ -1126,11 +1157,19 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     return signal ? waitForOperation(signal, () => work) : work;
   }
 
+  function checkTargetRun(agentSessionId: AgentSessionId, runId?: RunId) {
+    const entry =
+      sessionsByAgentSession.get(agentSessionId) ?? quotaExceededSessions.get(agentSessionId)?.entry;
+    if (entry && ((runId !== undefined && entry.session.runId !== runId) || (entry.grant && !runId)))
+      throw new RuntimeError('SANDBOX_UNAVAILABLE', 'Sandbox session does not belong to this Run');
+  }
+
   const containerBackendExecutor = createContainerSandboxBackend({
     runner,
     hostFallback,
     resolveSession: (target) => {
       if (state !== 'ready' || fallbackActive || !target?.agentSessionId) return undefined;
+      checkTargetRun(target.agentSessionId, target.runId);
       return sessionsByAgentSession.get(target.agentSessionId)?.session;
     },
     failClosed: (target) =>
@@ -1150,6 +1189,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     },
     recoverSession: async (target, signal) => {
       if (!target?.agentSessionId) return undefined;
+      checkTargetRun(target.agentSessionId, target.runId);
       return recoverContainerSession(target.agentSessionId, signal);
     },
     onAfterCommand: async (session) => {
@@ -1383,23 +1423,35 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     })();
   }
 
-  async function allocateMemberSandbox(params: {
-    runId: RunId;
-    sessionId?: string;
-    role: 'main' | 'worker';
-    memberId: string;
-    agentSessionId: AgentSessionId;
-    parentAgentSessionId?: AgentSessionId;
-    sandboxProfile: WorkerSandboxProfile | 'main';
-    workSubpath?: string;
-    signal?: AbortSignal;
-    preserveJobOutputs?: boolean;
-  }): Promise<void> {
+  async function allocateMemberSandbox(
+    params: (
+      | {
+          role: 'main';
+          sandboxProfile: 'main';
+        }
+      | {
+          role: 'worker';
+          sandboxProfile: WorkerSandboxProfile;
+        }
+    ) & {
+      runId: RunId;
+      sessionId?: string;
+      memberId: string;
+      agentSessionId: AgentSessionId;
+      parentAgentSessionId?: AgentSessionId;
+      workSubpath?: string;
+      signal?: AbortSignal;
+      preserveJobOutputs?: boolean;
+    },
+  ): Promise<void> {
     await pendingFinalizations.get(params.agentSessionId);
     if (disposed || state !== 'ready' || fallbackActive || !containerBackend || !resolvedImage) return;
     if (pendingRunTeardowns.has(params.runId)) return;
+    checkTargetRun(params.agentSessionId, params.runId);
     if (sessionsByAgentSession.has(params.agentSessionId)) return;
     const inflight = pendingAllocations.get(params.agentSessionId);
+    if (inflight && inflight.runId !== params.runId)
+      throw new RuntimeError('SANDBOX_UNAVAILABLE', 'Sandbox allocation belongs to another Run');
     if (inflight) return inflight.work;
 
     const work = (async () => {
@@ -1480,9 +1532,38 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         }
 
         const readonly = params.sandboxProfile === 'readonly';
-        const effectiveNetwork: SandboxNetworkMode = readonly ? 'none' : (sandboxConfig.network ?? 'none');
         const containerWorkDir = '/workspace';
-        const readonlyMounts = resolveReadonlyMounts(root, launch.readonlyMounts);
+        const baseMounts = resolveReadonlyMounts(root, launch.readonlyMounts);
+        signal.throwIfAborted();
+        if (pendingRunTeardowns.has(params.runId))
+          throw new RuntimeError('SANDBOX_UNAVAILABLE', 'The Run is closing');
+        const consumer = {
+          runId: params.runId,
+          agentSessionId: params.agentSessionId,
+          ...(effectiveSessionId !== undefined ? { sessionId: effectiveSessionId as SessionId } : {}),
+          ...(params.role === 'main'
+            ? { role: 'main' as const }
+            : {
+                role: 'worker' as const,
+                sandboxProfile: params.sandboxProfile,
+              }),
+          signal,
+        };
+        const datasets = await resources.grant(consumer, baseMounts);
+        const connection = connections.enabled ? await connections.grant(consumer) : undefined;
+        const effectiveNetwork: SandboxNetworkMode =
+          readonly || (connections.enabled && !connection) ? 'none' : (sandboxConfig.network ?? 'none');
+        const readonlyMounts = datasets?.mounts ?? baseMounts;
+        const grant: ResourceGrant | undefined = connection
+          ? {
+              mounts: readonlyMounts,
+              approvedNetwork: connection.networkName,
+              async check(checkSignal, reauthorize) {
+                await datasets?.check(checkSignal, reauthorize);
+                await connection.check(checkSignal);
+              },
+            }
+          : datasets;
         const { workDir, workLocation, started } = await startWithSandboxWork(
           memberDir,
           previous,
@@ -1515,6 +1596,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
               readonly,
               effectiveNetwork,
               readonlyMounts,
+              ...(grant && { resourceGrant: grant }),
               launch,
               signal,
               logKvmUnavailable: true,
@@ -1575,6 +1657,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         sessionsByAgentSession.set(params.agentSessionId, {
           session,
           launch,
+          ...(grant && { grant }),
           metaPath,
           memberDir,
           ...(resolvedSubpath ? { workSubpath: resolvedSubpath.subpath } : {}),
@@ -1975,6 +2058,32 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
   return {
     executionBackend,
     registerConfigProvider: launchConfig.register,
+    resourceBindings: () => [...resources.bindings(), ...connections.bindings()],
+    checkResources(runId, agentSessionId, signal) {
+      const entry =
+        sessionsByAgentSession.get(agentSessionId) ?? quotaExceededSessions.get(agentSessionId)?.entry;
+      if (!entry?.grant) return;
+      checkTargetRun(agentSessionId, runId);
+      return entry.grant.check(signal, true);
+    },
+    registerRunResource(pluginId, version, provider) {
+      if (
+        backend === 'host' ||
+        scope === 'none' ||
+        allowUnsafeFallback ||
+        sandboxConfig.fallbackPolicy === 'allow_host_fallback'
+      )
+        throw new RuntimeError(
+          'SANDBOX_CONFIG_INVALID',
+          'Run datasets require fail-closed container isolation',
+        );
+      if (provider.kind === 'approved-connection') {
+        if (!strict)
+          throw new RuntimeError('SANDBOX_CONFIG_INVALID', 'Approved connections require strict_proxy');
+        return connections.register(pluginId, version, provider);
+      }
+      return resources.register(pluginId, version, provider);
+    },
     jobSandbox(runId, agentSessionId, sessionId) {
       const entry = resolveTargetOwner(runId, agentSessionId);
       if (
@@ -2241,6 +2350,8 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     async teardownRun(runId, status) {
       const current = pendingRunTeardowns.get(runId);
       if (current) return current;
+      resources.cancel(runId);
+      connections.cancel(runId);
       for (const waiter of [...slotWaiters]) {
         if (waiter.runId === runId)
           waiter.cancel(new RuntimeError('SANDBOX_UNAVAILABLE', 'The Run is closing'));
@@ -2277,7 +2388,11 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         runProbeContext.delete(runId);
         runLaunchConfigs.delete(runId);
         scheduleCleanupDirectories(resolveSandboxesBase(runSessionId));
-      })().finally(() => pendingRunTeardowns.delete(runId));
+      })().finally(async () => {
+        resources.release(runId);
+        await connections.release(runId);
+        pendingRunTeardowns.delete(runId);
+      });
       pendingRunTeardowns.set(runId, work);
       return work;
     },
@@ -2632,6 +2747,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     async dispose() {
       disposed = true;
       lifetime.abort();
+      resources.dispose();
       cleanupRequested = false;
       clearInterval(workspaceRecoveryTimer);
       workspaceRecoveryTimer = undefined;
@@ -2656,6 +2772,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         ...strictEgress.keys(),
       ]);
       await Promise.allSettled([...activeIds].map((id) => finalizeEntry(id, 'cancelled')));
+      await connections.dispose();
       quotaExceededSessions.clear();
       hostWorkerWorkspaces.clear();
       sandboxRequiredSessions.clear();

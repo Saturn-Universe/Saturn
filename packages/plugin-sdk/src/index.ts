@@ -18,6 +18,7 @@ import type {
   ToolExecutionQuery,
   ToolHandler,
   ToolRegistrationOptions,
+  WorkerSandboxProfile,
 } from '@saturn-universe/core';
 
 export type { ContextProviderInput, ToolContext };
@@ -101,6 +102,44 @@ export type SandboxConfigProvider = { readonly id: string } & (
     }
 );
 
+export interface RunResourceContext {
+  readonly runId: RunId;
+  readonly sessionId?: SessionId;
+  readonly signal: AbortSignal;
+}
+
+export type RunResourceConsumer = RunResourceContext & {
+  readonly agentSessionId: AgentSessionId;
+} & ({ readonly role: 'main' } | { readonly role: 'worker'; readonly sandboxProfile: WorkerSandboxProfile });
+
+/** A trusted Mode can grant a pre-existing directory to individual container sandboxes. */
+export interface RunDatasetProvider {
+  readonly id: string;
+  readonly kind: 'readonly-dataset';
+  readonly containerPath: string;
+  /** Called for each consumer. Only an explicit true grants access. */
+  authorize(consumer: RunResourceConsumer): boolean | Promise<boolean>;
+  /** Resolve an approved absolute directory once per Run. Must be safe to repeat after restart. */
+  resolve(input: RunResourceContext): string | Promise<string>;
+}
+
+export interface RunConnectionContext extends RunResourceContext {
+  /** Private Docker network created by the Host. Attach only the approved service endpoint. */
+  readonly networkName: string;
+}
+
+export interface RunConnectionProvider {
+  readonly kind: 'approved-connection';
+  readonly id: string;
+  authorize(consumer: RunResourceConsumer): boolean | Promise<boolean>;
+  open(input: RunConnectionContext): Promise<void>;
+  check(input: RunConnectionContext): Promise<boolean>;
+  /** Idempotent, including after partial setup. */
+  release(input: RunConnectionContext): Promise<void>;
+}
+
+export type RunResourceProvider = RunDatasetProvider | RunConnectionProvider;
+
 export interface SandboxJobState {
   readonly status: 'starting' | 'running' | 'exited' | 'unknown';
   readonly exitCode: number | null;
@@ -149,6 +188,7 @@ export interface SaturnPluginRegistrarV1 {
   defineSandboxJob?(definition: SandboxJobDefinition): SandboxJob;
   /** Configure future sandbox launches within this Mode. Run values take precedence over Session values. */
   registerSandboxConfigProvider?(provider: SandboxConfigProvider): () => void;
+  registerRunResource?(provider: RunResourceProvider): () => void;
   /** Host-scoped credential redaction for diagnostics and exports. */
   registerSecret?(value: string): void;
   redactValue?(value: JsonValue): JsonValue;

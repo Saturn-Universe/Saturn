@@ -49,6 +49,7 @@ export interface ContainerStartSpec extends SandboxLaunchConfig {
 }
 
 export interface EgressProxyStartSpec {
+  readonly approvedNetwork?: string;
   readonly name: string;
   readonly image: string;
   readonly networkName: string;
@@ -1456,7 +1457,12 @@ export function createDockerContainerRunner(dockerBinary = 'docker'): ContainerR
           );
           if (ready.exitCode === 0) {
             // Connect only after the listener has bound the isolated address, so the outbound bridge exposes no listener.
-            const connected = await runSimpleCli(dockerBinary, ['network', 'connect', 'bridge', containerId]);
+            const connected = await runSimpleCli(dockerBinary, [
+              'network',
+              'connect',
+              spec.approvedNetwork ?? 'bridge',
+              containerId,
+            ]);
             spec.signal?.throwIfAborted();
             if (connected.exitCode !== 0)
               throw new RuntimeError(
