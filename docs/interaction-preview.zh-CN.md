@@ -1,6 +1,6 @@
-# Saturn 终端交互预览
+# Saturn 终端使用指南
 
-本地预览版 `0.1.5-dev.3-local.6`。打开新终端运行 `saturn`，输入 `/shortcuts` 查看快捷键。若工作区仍连接旧版 Host，请等现有任务结束后再重启 Host，以启用会话队列和主任务撤回。
+本指南适用于 npm `dev` 通道。打开新终端运行 `saturn`，输入 `/shortcuts` 查看快捷键。若工作区仍连接旧版 Host，请等现有任务结束后再重启 Host，以启用会话队列和主任务撤回。
 
 ## CLI 和 Host 管理
 
