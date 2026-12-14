@@ -1601,6 +1601,8 @@ it('moves from the highlighted completion after telemetry removes candidates', a
 
 it.each([
   { terminal: 'kitty', up: '\x1b[1;1:9A', down: '\x1b[1;1:9B' },
+  { terminal: 'kitty with Num Lock', up: '\x1b[1;129A', down: '\x1b[1;129B' },
+  { terminal: 'kitty with both locks', up: '\x1b[1;193A', down: '\x1b[1;193B' },
   { terminal: 'rxvt', up: '\x1b[a', down: '\x1b[b' },
 ])('navigates the slash palette with $terminal arrows', ({ up, down }) => {
   const { output, screen } = captureScreen();

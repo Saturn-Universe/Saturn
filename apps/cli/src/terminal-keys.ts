@@ -139,7 +139,9 @@ export function decodeKeySequence(sequence: string): DecodedKey | undefined {
   if (!match) return;
   const parameters = match[1]!;
   const terminator = match[2]!;
-  if (terminator !== 'u' && !parameters.includes(':')) return;
+  // readline only consumes a single modifier digit. Kitty's Caps Lock (65)
+  // and Num Lock (129) otherwise leak the tail of the CSI into the draft.
+  if (terminator !== 'u' && !parameters.includes(':') && !/^\d*;\d{2,}$/.test(parameters)) return;
   const [keyFields, modifierFields, textFields] = parameters.split(';').map((field) => field.split(':'));
   const keyCode = keyFields?.[0];
   const modifiers = Number(modifierFields?.[0] || 1);
@@ -148,6 +150,7 @@ export function decodeKeySequence(sequence: string): DecodedKey | undefined {
     if (!keyCode) return;
     return textKey(sequence, Number(keyCode), modifiers, event, textFields);
   }
+  if (terminator === 'Z') return pressKey(sequence, 'tab', ((modifiers - 1) | 1) + 1, event);
   const name = terminator === '~' ? tildeNames[Number(keyCode)] : letterNames[terminator];
   return name ? pressKey(sequence, name, modifiers, event) : undefined;
 }

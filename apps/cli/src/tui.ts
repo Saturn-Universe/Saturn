@@ -3751,7 +3751,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         return;
       }
       // Readline can emit the suffix of an unrecognized CSI sub-parameter as typed text.
-      if (text.startsWith('\x1b[') && text.includes(':')) return;
+      if (text.startsWith('\x1b[') && (text.includes(':') || /;\d{2,}[A-Z~]$/.test(text))) return;
       keyboardInput.write(text);
     },
     ({ x, y, direction }) => {

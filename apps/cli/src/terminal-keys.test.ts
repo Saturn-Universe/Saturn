@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import { createTerminalInput } from './terminal-input.js';
 import { decodeKeySequence } from './terminal-keys.js';
 
 function decoded(sequence: string) {
@@ -29,6 +30,42 @@ it('decodes arrows that carry event type sub-parameters instead of leaking them 
   expect(decoded('\x1b[1;2:1B')).toMatchObject({ name: 'down', shift: true });
 });
 
+it('decodes lock states without turning them into text or extra modifiers', () => {
+  expect(decoded('\x1b[1;129A')).toMatchObject({
+    name: 'up',
+    ctrl: false,
+    shift: false,
+    meta: false,
+    text: undefined,
+  });
+  expect(decoded('\x1b[1;65B')).toMatchObject({
+    name: 'down',
+    ctrl: false,
+    shift: false,
+    meta: false,
+    text: undefined,
+  });
+  expect(decoded('\x1b[1;197D')).toMatchObject({ name: 'left', ctrl: true, shift: false });
+  expect(decoded('\x1b[3;130~')).toMatchObject({ name: 'delete', shift: true });
+  expect(decoded('\x1b[1;129:3B')).toMatchObject({ release: true });
+});
+it('handles every split point and consecutive lock-state arrows', () => {
+  const raw = '\x1b[1;129A\x1b[1;129B\x1b[1;129:3B';
+  for (let i = 1; i < raw.length; i++) {
+    const seen: string[] = [];
+    const input = createTerminalInput(
+      (seq) => {
+        const key = decodeKeySequence(seq);
+        if (!key?.release) seen.push(key?.key.name ?? seq);
+      },
+      () => {},
+    );
+    input.write(Buffer.from(raw.slice(0, i)));
+    input.write(Buffer.from(raw.slice(i)));
+    input.reset();
+    expect(seen).toEqual(['up', 'down']);
+  }
+});
 it('drops kitty release events and keeps repeats', () => {
   expect(decoded('\x1b[1;1:3A')).toMatchObject({ name: 'up', release: true });
   expect(decoded('\x1b[1;5:3B')).toMatchObject({ name: 'down', ctrl: true, release: true });
