@@ -13,6 +13,7 @@ import { contributionScopeKey, globalScope, validateContributionScope } from './
 import type { PluginContributions } from './plugin-contributions.js';
 import { createPluginRunScope } from './plugin-run-scope.js';
 import { createIsolatedTool } from '../isolated-tool.js';
+import { createArtifactExchange } from '../artifact-exchange.js';
 
 // Allow for slow Windows PATH scans within the CLI's 15-second Host readiness budget.
 export const HOST_PLUGIN_STARTUP_TIMEOUT_MS = 12_000;
@@ -249,6 +250,12 @@ export function adaptSaturnPlugin<Config>(
           },
         };
         // Keep the original enumerable registrar shape for plugins that inspect it.
+        Object.defineProperty(registrar, 'defineArtifactExchange', {
+          value: ((options) => {
+            requireSetup();
+            return createArtifactExchange(id, () => runScope.requireRun(), options.accept ?? []);
+          }) satisfies NonNullable<SaturnPluginRegistrarV1['defineArtifactExchange']>,
+        });
         Object.defineProperty(registrar, 'defineIsolatedTool', {
           value: ((options) => {
             requireSetup();

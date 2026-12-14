@@ -463,6 +463,28 @@ Call `api.registerCompletionGuard(id, check)` during plugin setup. Saturn evalua
 
 Capture `api.bindCoordinatorWake()` during a callback for that Run. Call the returned handle when its external state changes. The handle wakes the existing Coordinator for that Run and returns `false` after the driver or plugin has stopped. A guard exception or timeout holds completion and reports a reason. The Run deadline and cancellation still apply.
 
+### Share a reviewed document across Modes
+
+Use `api.defineArtifactExchange({ accept })` during plugin setup. The Host supplies the producer identity and Run ID. A handoff is scoped to one recipient plugin in the same Saturn home, even when the producer and consumer use different workspaces. The receiver needs the ID and a matching versioned contract. Never put credentials in a handoff. This is a local trust boundary between cooperating plugins running as the same OS user.
+
+```ts
+const exchange = api.defineArtifactExchange?.({ accept: ['saturn.markdown@1'] });
+if (!exchange) throw new Error('This plugin requires artifact exchange');
+
+// In a producer's Run callback, after review and redaction.
+const receipt = await exchange.publish({
+  contract: 'saturn.markdown@1',
+  mediaType: 'text/markdown',
+  consumer: 'knowledge-wiki',
+  bytes: Buffer.from(markdown, 'utf8'),
+});
+return { id: receipt.id };
+```
+
+A receiver calls `await exchange.read(id)` in its own Run callback. Saturn verifies the recipient, contract, size and SHA-256 before returning `{ ref, bytes }`. Use the digest as a durable import key and verify an existing import on retry. Keep the body out of tool arguments and results. Knowledge Wiki accepts the ID in `wiki_import_artifact` and stores one immutable raw document per digest. Its local path and digest receipts continue to work.
+
+Each handoff contains up to 8 MiB. It expires at the UTC day boundary after seven full days. Subsequent exports reclaim expired handoffs under `$SATURN_HOME/exchange/v1`. The exchange is temporary storage. Keep authoritative documents in the producer or consumer workspace.
+
 ### Isolate a tool handler
 
 Use `defineIsolatedTool` for trusted handlers that do CPU-heavy work or may crash. Setup remains inside the Host. Register the returned handler with `registerTool` to keep the same permissions, concurrency policy, journal and approval checks.

@@ -1,3 +1,4 @@
+export { publishExchange, readExchange } from './exchange.js';
 export type { StartupPreview } from './history-archive.js';
 export type { RunDetails } from './queries.js';
 export type { SessionExportPage, SessionExportRecord } from '@saturn-universe/core';
