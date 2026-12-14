@@ -44,6 +44,43 @@ import type {
 
 import { resumeTeamAdmission, spawnRejectionInput, type AdmitTeam } from './team-admission.js';
 
+// Cheap progress signal from the existing run projection. Defer at most one
+// heartbeat: a worker can spend tokens without getting closer to completion.
+export function createCoordinatorWatchdog() {
+  let baseline: RunState['workerBudgets'];
+  let stepsAtIdle = 0;
+  let deferred = false;
+  return {
+    reset(budgets: RunState['workerBudgets'], steps: number) {
+      baseline = budgets;
+      stepsAtIdle = steps;
+      deferred = false;
+    },
+    delay(
+      interval: number,
+      workers: readonly Pick<TeamMemberState, 'status' | 'agentSessionId'>[],
+      budgets: RunState['workerBudgets'],
+      elapsed: number,
+      steps: number,
+    ) {
+      if (!interval || elapsed < interval || deferred) return deferred ? interval * 2 : interval;
+      deferred =
+        workers.length > 0 &&
+        workers.every(({ agentSessionId, status }) => {
+          if (status !== 'running') return false;
+          const usage = budgets?.[agentSessionId];
+          // Per-worker accounting exists only with worker token limits. Without it
+          // only a lone worker can be credited for steps since the parent went idle.
+          if (!usage) return workers.length === 1 && steps > stepsAtIdle + 1;
+          return (
+            usage.chargedUsage.outputTokens > (baseline?.[agentSessionId]?.chargedUsage.outputTokens ?? 0)
+          );
+        });
+      return deferred ? interval * 2 : interval;
+    },
+  };
+}
+
 interface Dependencies {
   admitTeam: AdmitTeam;
   agent: AgentLoop;
@@ -107,6 +144,8 @@ export async function driveTeam(
   const workerWorkSubpaths = new Map<string, string | undefined>();
   const processedMainSpawnTurns = new Set<TurnId>();
   let lastMainActivityAt = Date.now();
+  const heartbeat = createCoordinatorWatchdog();
+  let captureBaseline = true;
   let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
   let driverError: { cause: unknown } | undefined;
   const finishWorker = async (member: TeamMemberState, status: 'completed' | 'failed' | 'interrupted') => {
@@ -743,7 +782,17 @@ export async function driveTeam(
           return result;
         }
 
-        const pollIntervalMs = asyncCoordinator ? coordinatorPollIntervalMs(mainEnv.config) : 0;
+        if (captureBaseline && !inFlight.has(teamRootId)) {
+          heartbeat.reset(run.workerBudgets, run.stepsStarted);
+          captureBaseline = false;
+        }
+        const pollIntervalMs = heartbeat.delay(
+          asyncCoordinator ? coordinatorPollIntervalMs(mainEnv.config) : 0,
+          activeWorkers,
+          run.workerBudgets,
+          Date.now() - lastMainActivityAt,
+          run.stepsStarted,
+        );
         const watchdogDue =
           asyncCoordinator &&
           pollIntervalMs > 0 &&
@@ -1016,6 +1065,7 @@ export async function driveTeam(
             )
             .finally(() => {
               if (member.id === teamRootId) {
+                captureBaseline = true;
                 lastMainActivityAt = Date.now();
               }
               wake.workers.delete(member.id);
@@ -1044,7 +1094,7 @@ export async function driveTeam(
           if (shouldWatchdog) {
             const remainingMs = Math.max(1, pollIntervalMs - (Date.now() - lastMainActivityAt));
             const watchdog = new Promise<void>((resolve) => {
-              watchdogTimer = setTimeout(resolve, remainingMs);
+              watchdogTimer = setTimeout(resolve, Math.min(remainingMs, 2_147_483_647));
             });
             await Promise.race([completion, external, watchdog]);
             clearTimeout(watchdogTimer);

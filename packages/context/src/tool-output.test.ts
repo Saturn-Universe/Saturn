@@ -1,12 +1,30 @@
 import { describe, expect, it } from 'vitest';
 import type { ToolCallId, ToolOutcome, ToolResult } from '@saturn-universe/core';
-import { modelToolOutcome, toolResultPage, toolResultTextPage } from './tool-output.js';
+import { compactToolOutcome, modelToolOutcome, toolResultPage, toolResultTextPage } from './tool-output.js';
 
 function successOutcome(text: string): ToolOutcome {
   return { status: 'success', content: [{ type: 'text', text }] };
 }
 
 describe('tool-output', () => {
+  it('projects redundant structured data once without changing the durable result', () => {
+    const text = '{"b":[1,2],"a":"sample"}';
+    const data = { a: 'sample', b: [1, 2] };
+    const result = {
+      status: 'success' as const,
+      content: [{ type: 'text' as const, text }],
+      data,
+    };
+    expect(compactToolOutcome(result)).toEqual(successOutcome(text));
+    expect(result.data).toBe(data);
+    for (const other of ['short summary', '{"b":[1,2]}', '{invalid']) {
+      const formatted = { ...result, content: [{ type: 'text' as const, text: other }] };
+      expect(compactToolOutcome(formatted)).toBe(formatted);
+    }
+    const multiple = { ...result, content: [...result.content, ...result.content] };
+    expect(compactToolOutcome(multiple)).toBe(multiple);
+  });
+
   it('includes evidence in new unknown tool results and preserves legacy model history', () => {
     const result: ToolResult = {
       toolCallId: 'write-call' as ToolCallId,

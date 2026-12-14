@@ -31,7 +31,12 @@ import type {
   ToolOutcome,
   ToolResult,
 } from '@saturn-universe/core';
-import { formatModelToolOutcome, modelToolOutcome, modelToolOutcomeWithEvidence } from './tool-output.js';
+import {
+  compactToolOutcome,
+  formatModelToolOutcome,
+  modelToolOutcome,
+  modelToolOutcomeWithEvidence,
+} from './tool-output.js';
 import { projectRemovedToolHistory, type RemovedToolHistory } from './removed-tool-history.js';
 
 type BackgroundMessage = BackgroundHistoryMessage;
@@ -165,20 +170,23 @@ export function createHistoryBuilder(d: {
         canReadRetainedResult || input.previewToolResults
           ? { contextWindow: input.capabilities.contextWindow, canReadRetainedResult }
           : undefined;
+      // Frozen requests and active turns must reproduce their original input digest.
+      const recordedPlan = input.frozenRequest?.responses ?? currentBlocks[0]?.requestPlan;
+      const compact = !recordedPlan || recordedPlan.compactToolData === true;
+      const project = (value: ToolOutcome) => (compact ? compactToolOutcome(value) : value);
       const defaultOutcome = (result: ToolResult) =>
-        preview ? modelToolOutcome(result, preview) : modelToolOutcomeWithEvidence(result);
+        project(preview ? modelToolOutcome(result, preview) : modelToolOutcomeWithEvidence(result));
       const presented = new Map<ToolResult, ToolOutcome>();
       const basePresent = formatToolResult
         ? async (result: ToolResult) => {
             const cached = presented.get(result);
             if (cached) return cached;
-            const outcome = await formatModelToolOutcome(result, formatToolResult, preview);
+            const outcome = project(await formatModelToolOutcome(result, formatToolResult, preview));
             presented.set(result, outcome);
             return outcome;
           }
         : defaultOutcome;
       // An existing chain must keep the projection that produced its original prefix.
-      const recordedPlan = input.frozenRequest?.responses ?? currentBlocks[0]?.requestPlan;
       const removedHistory =
         !recordedPlan || recordedPlan.projectedToolHistory
           ? projectRemovedToolHistory(input, active)
@@ -279,6 +287,7 @@ export function createHistoryBuilder(d: {
           d,
           present,
           basePresent,
+          compact,
           projected,
         );
         const replayed = new Map<string, string>();
@@ -388,6 +397,7 @@ async function plan(
   d: Parameters<typeof createHistoryBuilder>[0],
   present: (result: ToolResult) => ToolOutcome | Promise<ToolOutcome>,
   basePresent: (result: ToolResult) => ToolOutcome | Promise<ToolOutcome>,
+  compact: boolean,
   projected: RemovedToolHistory | undefined,
 ): Promise<ResponsesHistoryPlan> {
   const latest = blocks.at(-1);
@@ -432,6 +442,7 @@ async function plan(
   else if (latest && latest.requestPlan.backgroundDigest !== backgroundDigest) reason = 'prefix_changed';
   else if (latest && !samePrefix) reason = 'prefix_changed';
   else if (prunedToolResults) reason = 'history_trimmed';
+  else if (latest && compact && !latest.requestPlan.compactToolData) reason = 'prefix_changed';
   else if (projected && !latest?.requestPlan.projectedToolHistory) reason = 'prefix_changed';
   const prunerReset = prunedToolResults && reason === 'history_trimmed';
   if (chain && reason && !prunerReset)
@@ -561,6 +572,7 @@ async function plan(
     ...(pruning.images.size ? { prunedToolImageCallIds: [...pruning.images] } : {}),
     ...(appendedBackground?.length ? { appendedBackground } : {}),
     ...(projected ? { projectedToolHistory: true } : {}),
+    ...(compact ? { compactToolData: true as const } : {}),
     ...(items.some(({ message }) => message.role === 'tool' && resultImages(message.result).length)
       ? { toolImageOutputs: true as const }
       : {}),

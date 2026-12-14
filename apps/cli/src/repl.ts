@@ -1083,6 +1083,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     if (!navigationPausesHistory) history?.loader.resume();
   }
   let lastSummaryRefresh = 0;
+  let progressSummary: AbortSignal | undefined;
   let lastHostStatusRefresh = 0;
   let hostStatusRefreshInFlight: ReturnType<typeof connection.refreshStatus> | undefined;
   let hostStatusRefreshQueued = false;
@@ -2088,7 +2089,17 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
             upsertSatellite({ id: memberId, role: 'worker', status: 'running' });
             telemetryDirty = true;
           }
-          if (events.length && Date.now() - lastSummaryRefresh >= 750) void refreshSummary();
+          if (
+            events.length &&
+            Date.now() - lastSummaryRefresh >= 750 &&
+            progressSummary !== sessionToken.signal
+          ) {
+            const signal = sessionToken.signal;
+            progressSummary = signal;
+            void refreshSummary().finally(() => {
+              if (progressSummary === signal) progressSummary = undefined;
+            });
+          }
           const sandboxLifecycleEvent = events.some(
             (event) =>
               event.type === 'run.started' ||

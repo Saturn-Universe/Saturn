@@ -168,6 +168,65 @@ it('appends a submitted Run to the open timeline and renders typed entries and a
   expect(tui.appendEntry.mock.calls.map(([, line]) => line).join('\n')).not.toContain('internal-run-id');
 });
 
+it('cancels a superseded remote member lookup and keeps the latest target', async () => {
+  connectAsLead();
+  const stdin = Readable.from([]) as unknown as typeof process.stdin;
+  Object.defineProperty(stdin, 'isTTY', { value: true });
+  vi.spyOn(process, 'stdin', 'get').mockReturnValue(stdin);
+  const descriptor = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
+  Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
+  let choose!: (id: string) => void;
+  let blocked: AbortSignal | undefined;
+  const tui = {
+    enter: vi.fn(),
+    leave: vi.fn(),
+    onOlderHistory: vi.fn(),
+    onDetach: vi.fn(),
+    onSelectSatellite: (handler: typeof choose) => {
+      choose = handler;
+    },
+    updateTelemetry: vi.fn(),
+    appendEntry: vi.fn(),
+    clearEntries: vi.fn(),
+    prependHistory: vi.fn(),
+    waitForSubmission: async () => {
+      choose('slow');
+      expect(blocked?.aborted).toBe(false);
+      choose('fast');
+      expect(blocked?.aborted).toBe(true);
+      await vi.waitFor(() =>
+        expect(tui.updateTelemetry).toHaveBeenCalledWith(expect.objectContaining({ teamMember: 'fast' })),
+      );
+      return '/exit';
+    },
+  };
+  createTui.mockReturnValue(tui);
+  let queries = 0;
+  send.mockImplementation(async (_transport, command, options) => {
+    if (command.type === 'session.query') {
+      if (++queries === 2) {
+        const signal: AbortSignal = options.signal;
+        blocked = signal;
+        return new Promise((_resolve, reject) =>
+          signal.addEventListener('abort', () => reject(signal.reason)),
+        );
+      }
+      return { id: 'session', latestRun: { id: 'run', status: 'completed' } };
+    }
+    if (command.type === 'team.query') return { members: [{ id: 'fast', agentSessionId: 'worker' }] };
+    if (command.type === 'session.history') return { through: '0', messages: [] };
+    throw new Error(command.type);
+  });
+  try {
+    await runRemoteRepl(transport, 'session');
+    expect(tui.updateTelemetry).not.toHaveBeenCalledWith(expect.objectContaining({ teamMember: 'slow' }));
+    expect(tui.updateTelemetry).toHaveBeenCalledWith({ pendingSatellite: undefined });
+  } finally {
+    if (descriptor) Object.defineProperty(process.stdout, 'isTTY', descriptor);
+    else Reflect.deleteProperty(process.stdout, 'isTTY');
+  }
+});
+
 it('finishes a chunked message before printing later messages to a non-interactive terminal', async () => {
   connectAsLead();
   vi.spyOn(process, 'stdin', 'get').mockReturnValue(
