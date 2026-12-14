@@ -310,6 +310,7 @@ export interface OrbitalViewModel extends SlashCommandContext {
   readonly scrollOffset: number;
   readonly newFeedOutput?: boolean;
   readonly showSidebar: boolean;
+  readonly pluginHints?: readonly SlashCommandHint[] | undefined;
   readonly compactView?: boolean;
   readonly sidebarPinnedOff?: boolean;
   readonly showDetails?: boolean;
@@ -336,7 +337,9 @@ export interface OrbitalViewModel extends SlashCommandContext {
   readonly approvalPrompt?: PendingApprovalView | undefined;
   readonly operatorRequests?: readonly OrbitalEntry[] | undefined;
   readonly choicePicker?: ChoicePicker | undefined;
-  readonly secretPrompt?: { readonly label: string; readonly maskLength: number } | undefined;
+  readonly secretPrompt?:
+    | { readonly label: string; readonly plain?: string; readonly maskLength: number }
+    | undefined;
   readonly providerWizard?: ProviderWizardView | undefined;
   readonly statusHint?: string | undefined;
   readonly updateNotice?: string | undefined;
@@ -451,7 +454,7 @@ export interface OrbitalTui extends OrbitalTimeline {
   restoreInput(text: string): boolean;
   promptApproval(pending: PendingApprovalView, signal?: AbortSignal): Promise<'y' | 'n' | 'd' | null>;
   promptChoice(prompt: ChoicePrompt): Promise<string | null>;
-  promptSecret(label: string): Promise<string | null>;
+  promptSecret(label: string, visible?: boolean): Promise<string | null>;
   openProviderWizard(deps: ProviderWizardDeps): Promise<ProviderWizardResult>;
   promptResumeSession?(load: LoadResumeSessions): Promise<ResumeSessionSelection>;
   onDetach(fn: () => void): void;
@@ -1255,23 +1258,32 @@ function formatPickerTime(iso: string): string {
 
 function renderChoiceOverlay(picker: ChoicePicker, leftWidth: number, p: Painter, maxRows: number) {
   if (
+    picker.page ||
     picker.title === '执行记录' ||
     picker.title.startsWith('从哪条消息') ||
     picker.title === '确认会话分支'
   ) {
     const w = leftWidth - 4;
+    const subtitle = terminalText(picker.subtitle ?? '');
+    const rows = picker.page
+      ? wrapTextByWidth(subtitle, w).slice(0, Math.max(1, maxRows - 7))
+      : [truncateDisplay(subtitle, w)];
     const lines = [
-      '  ' + p.gold(picker.title),
+      '  ' + p.gold(truncateDisplay(terminalText(picker.title), w)),
       '',
-      '  ' + p.dim(truncateDisplay(terminalText(picker.subtitle ?? ''), w)),
+      ...rows.map((text) => '  ' + p.dim(text)),
       '',
     ];
     const targets: { id: string; row: number; colEnd: number }[] = [];
-    const limit = Math.max(1, maxRows - 6);
+    const limit = Math.max(1, maxRows - lines.length - 2);
     const start = choiceViewport(picker.selectedIndex, picker.options.length, limit);
     for (const [i, item] of picker.options.slice(start, start + limit).entries()) {
       const active = start + i === picker.selectedIndex;
-      const tail = p.dim(truncateDisplay(terminalText(item.meta ?? ''), Math.floor(w / 3)));
+      const tail = p.dim(
+        picker.page
+          ? truncateMiddle(terminalText(item.meta ?? ''), Math.floor(w / 2))
+          : truncateDisplay(terminalText(item.meta ?? ''), Math.floor(w / 3)),
+      );
       const label = truncateDisplay(terminalText(item.label), w - 3 - stringDisplayWidth(tail));
       const line = fitCell(active ? p.gold('▸ ' + label) : '  ' + label, w - stringDisplayWidth(tail)) + tail;
       lines.push('  ' + (active && p.colored ? tintRow(line, 'member') : line));
@@ -1322,7 +1334,10 @@ function renderSecretOverlay(
 ) {
   const width = Math.min(82, cols);
   const inner = width - 4;
-  const mask = '•'.repeat(Math.min(prompt.maskLength, inner - 2));
+  const mask =
+    prompt.plain !== undefined
+      ? truncateMiddle(terminalText(prompt.plain) + '▏', inner - 2)
+      : '•'.repeat(Math.min(prompt.maskLength, inner - 2));
   return [
     choiceHeader(`─ ${terminalText(prompt.label).trim()} `, width, 0, 0, p),
     `${p.cyan('│')} ${fitCell('› ' + mask, inner)} ${p.cyan('│')}`,
@@ -3047,7 +3062,8 @@ function renderFrame(
 export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   const stdin = process.stdin;
   const stdout = process.stdout;
-  const hints = options.hints;
+  const hints = () =>
+    telemetry.pluginHints?.length ? [...options.hints, ...telemetry.pluginHints] : options.hints;
   const reducedMotion = process.env.SATURN_REDUCED_MOTION === '1';
   const winpty = options.initialModel.winpty ?? usesTermiusWinpty();
   const initial = options.initialModel;
@@ -3134,7 +3150,12 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   let approvalPrompt: PendingApprovalView | undefined;
   let choicePicker: ChoicePicker | undefined;
   let secretPrompt:
-    | { readonly label: string; value: string; readonly resolve: (value: string | null) => void }
+    | {
+        readonly label: string;
+        value: string;
+        visible: boolean;
+        readonly resolve: (value: string | null) => void;
+      }
     | undefined;
   let providerWizard: ProviderWizardController | undefined;
   let sideQuestion: SideQuestion | undefined;
@@ -3296,7 +3317,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         setDraft({ text, cursor: text.length });
       }
     } else if (kind === 'p') {
-      const commands = [...hints].sort(
+      const commands = [...hints()].sort(
         (a, b) => recentCommands.lastIndexOf(b.command) - recentCommands.lastIndexOf(a.command),
       );
       const command = await findItem(
@@ -3507,7 +3528,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       ? undefined
       : resolvePaletteState(
           buffer,
-          hints,
+          hints(),
           /^\/theme\b/i.test(buffer)
             ? { ...telemetry, theme: themes.current.mode, themeId: themes.current.id, themeIds: themes.ids }
             : telemetry,
@@ -3565,6 +3586,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         ? {
             secretPrompt: {
               label: secretPrompt.label,
+              ...(secretPrompt.visible ? { plain: secretPrompt.value } : {}),
               maskLength: Array.from(segmentGraphemes(secretPrompt.value)).length,
             },
           }
@@ -4308,7 +4330,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     sideRequest = request;
     sideQuestion = {
       title,
-      ...(/^(用量统计|工作区改动|执行记录)/.test(title) ? { page: true } : {}),
+      ...(/^(用量统计|工作区改动|执行记录|\/)/.test(title) ? { page: true } : {}),
       ...(subtitle ? { question: subtitle } : {}),
       ...(loadingLabel ? { loadingLabel } : {}),
       scroll: 0,
@@ -5590,12 +5612,12 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
 
     promptChoice,
 
-    promptSecret(label) {
+    promptSecret(label, visible = false) {
       if (left || choicePicker || secretPrompt || providerWizard) return Promise.resolve(null);
       clearDragScroll();
       selection = undefined;
       return new Promise((resolve) => {
-        secretPrompt = { label, value: '', resolve };
+        secretPrompt = { label, value: '', resolve, visible };
         renderNow();
       });
     },

@@ -4,6 +4,8 @@ export {
   checkPluginCordisPath,
   verifyPackageDependencies as checkPluginPackageDependencies,
 } from './cordis/plugin-loader.js';
+export { discoverPluginCommands } from './plugin-command-catalog.js';
+export { executePluginCommand, type PluginPrompt } from './plugin-command-client.js';
 export { BUILTIN_MODES } from './modes.js';
 export { parseProviderToml } from './provider-catalog.js';
 export { loadProviderConfiguration } from './host-configuration.js';

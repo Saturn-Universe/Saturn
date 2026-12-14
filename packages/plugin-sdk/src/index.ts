@@ -192,7 +192,34 @@ export interface SaturnPluginRegistrarV1 {
   onDispose(cleanup: () => void | Promise<void>): void;
 }
 
+/** Local user commands run separately from model tools and never receive Host capabilities. */
+export interface PluginCommandOption {
+  readonly id: string;
+  readonly label: string;
+  readonly meta?: string;
+  readonly current?: boolean;
+}
+export interface PluginCommandUI {
+  select(title: string, options: readonly PluginCommandOption[], subtitle?: string): Promise<string | null>;
+  confirm(title: string, detail?: string): Promise<boolean>;
+  input(label: string): Promise<string | null>;
+  page(title: string, text: string): Promise<void>;
+  table(title: string, rows: readonly (readonly string[])[]): Promise<void>;
+  notify(text: string): Promise<void>;
+}
+export interface PluginCommandContext {
+  readonly args: string;
+  readonly workspaceRoot: string;
+  readonly saturnHome: string;
+  readonly modeRef: string;
+  readonly ui: PluginCommandUI;
+}
+export interface PluginCommandRegistrar {
+  registerCommand(name: string, execute: (context: PluginCommandContext) => Promise<void> | void): void;
+}
 export interface SaturnPluginV1<Config = unknown> extends PluginV1 {
+  /** Called lazily in a local command process, without invoking setup(). */
+  readonly setupCommands?: (api: PluginCommandRegistrar, config: Config) => void | Promise<void>;
   readonly kind: 'saturn-registrar';
   readonly setup: (api: SaturnPluginRegistrarV1, config: Config) => void | Promise<void>;
 }

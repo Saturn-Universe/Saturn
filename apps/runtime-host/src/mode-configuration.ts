@@ -5,7 +5,12 @@ import semver from 'semver';
 import { parse } from 'smol-toml';
 import { z } from 'zod';
 import { RuntimeError } from '@saturn-universe/core';
-import { isInsideSkillDir, userModeDirectories } from '@saturn-universe/protocol';
+import {
+  isInsideSkillDir,
+  userModeDirectories,
+  pluginCommandSchema,
+  type PluginCommandSummary,
+} from '@saturn-universe/protocol';
 import {
   bundleModeDefinitionsSchema,
   modeDefinitionsSchema,
@@ -30,11 +35,14 @@ const bundleMetadataSchema = z.strictObject({
 const bundleSchema = z.object({
   bundle: bundleMetadataSchema.optional(),
   modes: bundleModeDefinitionsSchema,
+  // An invalid optional command must not prevent loading the rest of a Mode.
+  commands: z.array(pluginCommandSchema).max(32).catch([]),
 });
 const { version: saturnVersion } = createRequire(import.meta.url)('../package.json') as { version: string };
 const maxPromptFileBytes = 16 * 1024;
 
 export interface ModeBundle {
+  readonly commands?: readonly PluginCommandSummary[];
   readonly directory: string;
   readonly metadata: z.output<typeof bundleMetadataSchema> | undefined;
   readonly modes: Record<string, RawModeDefinition>;
@@ -61,7 +69,7 @@ export async function readModeBundle(directory: string): Promise<ModeBundle | un
     throw invalid('Could not read or parse TOML');
   }
   try {
-    const { bundle, modes } = bundleSchema.parse(manifest);
+    const { bundle, modes, commands } = bundleSchema.parse(manifest);
     // Compare the prerelease components as well as the major, minor and patch versions.
     const minimum = bundle?.min_saturn_version;
     if (minimum && semver.lt(saturnVersion, minimum)) {
@@ -98,7 +106,12 @@ export async function readModeBundle(directory: string): Promise<ModeBundle | un
       }
       mode.prompts = prompts;
     }
-    return { directory: root, metadata: bundle, modes: modeDefinitionsSchema.parse(modes) };
+    return {
+      directory: root,
+      metadata: bundle,
+      ...(commands.length ? { commands } : {}),
+      modes: modeDefinitionsSchema.parse(modes),
+    };
   } catch (error) {
     if (!(error instanceof z.ZodError)) throw error;
     const issue = error.issues[0]!;
@@ -126,6 +139,7 @@ async function readPromptFile(directory: string, supplied: string): Promise<stri
 }
 
 interface ModePluginSource {
+  readonly commands?: readonly PluginCommandSummary[];
   readonly directory: string;
   readonly bundled: boolean;
 }
@@ -144,7 +158,14 @@ export async function loadModeConfiguration(env: NodeJS.ProcessEnv, configured: 
       const bundle = await readModeBundle(directory);
       if (!bundle) continue;
       for (const [ref, mode] of Object.entries(bundle.modes)) {
-        discovered.set(ref, { modes: { [ref]: mode }, pluginSource: { directory, bundled: true } });
+        discovered.set(ref, {
+          modes: { [ref]: mode },
+          pluginSource: {
+            directory,
+            bundled: true,
+            ...(bundle.commands ? { commands: bundle.commands.filter((c) => c.mode === ref) } : {}),
+          },
+        });
         modePackageDirectories.set(ref, directory);
       }
     } catch (error) {

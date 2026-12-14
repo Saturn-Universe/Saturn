@@ -40,6 +40,12 @@ import { applyReplSessionMode, createReplHostConnection } from './repl-host.js';
 import { formatBoardUrlForSession } from './board-url.js';
 import { createReplRunObserver } from './repl-run-observer.js';
 import { pausePrompt } from './reconcile-command.js';
+import {
+  observePluginCommands,
+  visiblePluginCommands,
+  pluginCommandHints,
+  runPluginCommand,
+} from './plugin-commands.js';
 import { readGatewayPresence } from './gateway-presence.js';
 import { watchUpdateNotice } from './update-notifier.js';
 import { installSelfUpdate, prepareSelfUpdate, updateChoice, type SelfUpdatePlan } from './self-update.js';
@@ -944,6 +950,22 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   let queueSession: string | undefined;
   let queue: FollowUps | undefined;
   let drainQueue: FollowUps | undefined;
+  let installedCommands: HostStatusSnapshot['pluginCommands'];
+  const pluginCommands = () =>
+    state.member || !state.host
+      ? []
+      : visiblePluginCommands(
+          installedCommands ?? state.host?.status.pluginCommands,
+          activeModeRef(state, state.host?.status),
+        );
+  let refreshCommands: (() => void) | undefined;
+  const watchCommands = () =>
+    observePluginCommands(state.workdir, hostOptions.config, exitController.signal, (items) => {
+      installedCommands = items;
+      tui.updateTelemetry({ pluginHints: pluginCommandHints(pluginCommands()) });
+    });
+  const findPluginCommand = (line: string) =>
+    pluginCommands().find((c) => '/' + c.name === line.split(/\s/, 1)[0]?.toLowerCase());
   const syncTuiTelemetry = (phaseOverride?: HostPhase) => {
     if (tui.useFollowUps && state.host && queueSession !== state.sessionId) {
       queueSession = state.sessionId;
@@ -974,6 +996,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       todos: [...todos],
       availableProfiles: status?.profiles,
       availableModes: status?.availableModes,
+      pluginHints: pluginCommandHints(pluginCommands()),
       availableSkills: status?.skills,
       discoveredSkills: status?.discoveredSkills,
       mcpServers: status?.mcpServers,
@@ -1371,6 +1394,9 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
 
   function adoptLaunchedHost(host: ManagedHost): ManagedHost {
     connection.accept(host);
+    refreshCommands ??= watchCommands();
+    // A long-lived Host may predate a Mode installation or removal.
+    if (!host.owned) refreshCommands();
     hydrateDefaultsFromStatus(state, host.status);
     return showConnectedHost(host);
   }
@@ -2926,6 +2952,10 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   }
   tui.onNavigation?.((value) => {
     const command = value.trim();
+    if ((pendingRun || followingRun) && findPluginCommand(command)) {
+      tui.appendEntry('system', '请在当前 Run 结束后使用插件管理命令。');
+      return true;
+    }
     if (
       hostBootPromise &&
       (withdrawStartupDraft || pendingSelection) &&
@@ -3012,6 +3042,22 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
 
       try {
         if (command) {
+          const plugin = findPluginCommand(command);
+          if (plugin) {
+            if (next !== undefined) throw new Error('插件管理命令需要在当前终端手动输入。');
+            if (pendingRun || followingRun || hasResumableWork)
+              throw new Error('请在当前 Run 结束后使用插件管理命令。');
+            await runPluginCommand(
+              tui,
+              plugin,
+              command,
+              state.workdir,
+              activeModeRef(state, state.host?.status)!,
+              hostOptions.config,
+              exitController.signal,
+            );
+            continue;
+          }
           tui.appendEntry('user', trimmed);
           const action = await handleSlashCommand(command, state, hooks);
           if (exiting || action === 'exit') break;
