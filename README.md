@@ -13,7 +13,7 @@
 <h3>一切安全框架皆 Mode</h3>
 
 <p>
-  面向安全分析与工程工作流的本地多智能体运行时——基于 <a href="https://github.com/cordiverse/cordis">Cordis</a> 组装可热切换的 Mode，原生集成零凭据容器沙箱、多智能体事件溯源与多角色远程团队协作。
+  Saturn 是面向安全分析和工程开发的本地多智能体运行时。多个 Agent 可以在同一工作区分工协作，在独立容器里运行工具。切换 Mode 就能换一套工具和工作流程。
 </p>
 
 <p>
@@ -40,29 +40,80 @@ https://github.com/user-attachments/assets/33dd19a6-4703-4383-af57-bba2f77fc852
 
 ## 快速开始
 
-安装 [Node.js 26 或更高版本](https://nodejs.org/)，然后在项目目录中运行以下命令。
+准备好 [Node.js 26 或更高版本](https://nodejs.org/)，在项目目录中运行以下命令。默认模式无需 Docker。
 
 ```bash
 npm install -g @saturn-universe/cli
 saturn
 ```
 
-按提示连接模型，试着问 Saturn 一个问题。
+首次启动时按提示选择模型，或输入 `/provider` 打开配置向导。接下来可以试试这个任务。
 
-> 帮我找到这个项目的启动命令，说明运行前需要哪些配置。先不要改文件。
+> 这个项目怎么跑起来？请查一下启动脚本和示例配置，给我一份最短的操作步骤。先不要改文件。
 
-[其他安装方式与模型配置](https://saturn-universe.github.io/Saturn-docs/guide/quickstart) · [TUI 使用指南](https://saturn-universe.github.io/Saturn-docs/guide/tui-and-workflow)
+### 其他安装方式
 
-## 核心特色
+<details>
+<summary><strong>从源码安装</strong> · Git 和 pnpm 12.18.0</summary>
 
-- 用 **Mode** 切换工作方式。内置模式可以直接改代码，知识库模式可以把分散的项目资料整理成带出处的文档。
-- 把代码和测试交给不同的**子代理**并行检查。你可以查看各自的进度，随时补充线索或调整方向。
-- 邀请同事加入**同一个工作区**，按角色查看进度、分派任务或审批操作。
-- 需要隔离时，让工具在**容器沙箱**里执行，模型服务的密钥留在宿主机。
+```bash
+git clone https://github.com/Saturn-Universe/Saturn.git
+cd Saturn
+pnpm install --frozen-lockfile
+pnpm build
+pnpm link:cli
+saturn --version
+```
+
+`pnpm link:cli` 让 `saturn` 指向这份源码的构建产物。请保留仓库目录，更新源码后重新运行 `pnpm build`。如果终端找不到 `saturn`，将安装时提示的目录加入 `PATH`。
+
+</details>
+
+<details>
+<summary><strong>一键安装 CLI 和沙箱镜像</strong> · macOS、Linux、Windows</summary>
+
+**macOS / Linux**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.sh | bash
+```
+
+**Windows PowerShell**
+
+```powershell
+irm https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.ps1 | iex
+```
+
+脚本会安装 CLI，并在 Docker 可用时拉取沙箱镜像。
+
+</details>
+
+<details>
+<summary><strong>试用开发预览版</strong> · npm dev 通道</summary>
+
+```bash
+npm install -g @saturn-universe/cli@dev
+```
+
+运行 `npm install -g @saturn-universe/cli@latest` 切回默认通道。
+
+</details>
+
+## 多个 Agent 如何分工
+
+如果项目在本地跑得通，到了 CI 却失败了，可以让多个 Agent 分头排查。
+
+```text
+/team 分别检查启动脚本和测试配置，列出本地与 CI 的差异，标明出处。
+```
+
+- **看进度**　输入 `/team` 查看各个 Agent 正在做什么。
+- **补充要求**　任务运行时输入「也检查一下 Windows 下的启动步骤」，按 Enter 发送。
+- **稍后继续**　输入 `/exit` 后，任务默认在后台继续。再次启动 `saturn`，用 `/resume` 回到原会话。
 
 ## Mode 生态与热切换
 
-内置 `default@1` 覆盖日常开发；安全与领域工作流以独立 **Mode Bundle v1** 仓库分发，一行命令安装：
+日常开发可以直接用内置的 `default@1`。需要专门的工具和工作流程时，可以从 Git 仓库安装其他 Mode。
 
 | Mode | 适用场景 | 隔离策略 |
 | --- | --- | --- |
@@ -70,11 +121,14 @@ saturn
 | **[CTF Mode](https://github.com/Saturn-Universe/ctf-mode)**（`ctf@1`） | CTF 自动化解题、按题归档证据与实时 3D Web 看板 | Docker · 每 Worker 独立容器 |
 | **[Knowledge Wiki](https://github.com/Saturn-Universe/knowledge-wiki)** | 从原始资料构建可审核、可溯源的本地知识库 | 宿主机 / 可选沙箱 |
 
+例如，想把项目资料整理成带出处的知识库，可以安装 Knowledge Wiki 并启动建库会话。
+
 ```bash
-saturn mode create my-mode
 saturn mode install https://github.com/Saturn-Universe/knowledge-wiki
 saturn --mode wiki-build@1
 ```
+
+建库完成后，在当前会话输入 `/mode wiki-query@1`，就可以提问并核对原文。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-mode-bundle-lifecycle-dark.svg">
@@ -82,26 +136,37 @@ saturn --mode wiki-build@1
   <img alt="Mode Bundle v1 生命周期与热切换" src="docs/assets/saturn-mode-bundle-lifecycle-light.svg" width="100%">
 </picture>
 
-> 想封装自己的安全或工程框架？查看 **[Mode Bundle v1 开发指南](https://saturn-universe.github.io/Saturn-docs/developer/mode-development)** 或 **[用 AI 写一个自定义 Mode](https://saturn-universe.github.io/Saturn-docs/developer/ai-mode-development)**。
+想自己开发 Mode，可以用 `saturn mode create my-mode` 生成项目骨架，再按 [Mode 开发指南](https://saturn-universe.github.io/Saturn-docs/developer/mode-development) 添加工具。
 
 ## 多角色远程团队协作
 
-一台宿主机跑 `saturn serve` 暴露受控网关，多人通过单次邀请码按角色接入同一工作区，模型配置与凭据始终留在 Host 侧：
+Saturn 让团队成员在同一个工作区查看进度、分派任务或审批操作。模型配置和凭据保留在 Host 上。
+
+| 角色 | 在授权范围内可以做什么 |
+| --- | --- |
+| `observer` | 查看会话、Agent 进度和审批结果 |
+| `collaborator` | 创建会话、分派任务、向 Agent 补充要求 |
+| `lead` | 审批工具调用、回应人工请求、取消或恢复任务 |
+
+<details>
+<summary><strong>在本机试用协作</strong> · 启动网关、邀请成员、登录</summary>
+
+在项目目录中运行 `saturn serve`，保持终端打开。另开一个终端，在同一目录生成一次性邀请码。
 
 ```bash
-# 服务端发布网关并签发邀请码
-saturn serve
 saturn access invite --name alice --role collaborator
+```
 
-# 队员本地接入（支持 TUI 交互、实时纠偏与 Web 看板联动）
+在本机以受邀成员的身份登录，按提示输入邀请码。登录后可以用 `team-box` 这个别名连接工作区。
+
+```bash
+saturn access login --remote http://127.0.0.1:4096 --as team-box
 saturn --remote team-box
 ```
 
-| 角色 | 权限边界 |
-| --- | --- |
-| **`observer`** | 只读查看授权会话、子代理状态、游标进度流与审批结果 |
-| **`collaborator`** | 发起任务、向子代理发言、`/btw` 旁白、实时 `/steer` 纠偏与提交看板 `planner_hint` |
-| **`lead`** | 完整运行控制权：远程审批工具调用、`/respond` 回应人工请求、停用 Worker 与取消/恢复运行 |
+默认网关只监听本机。跨设备连接请参阅[远程部署指南](docs/remote-access.md)。
+
+</details>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-cli-architecture-dark.svg">
@@ -111,10 +176,10 @@ saturn --remote team-box
 
 ## 零凭据容器沙箱
 
-面向不可信代码执行与安全分析场景，Saturn 将**执行环境**与**宿主凭据**彻底隔离：
+需要隔离时，Mode 可以让工具在容器中执行，模型凭据留在 Host 上。Saturn 支持 Docker、gVisor 和 Sysbox。
 
-- **强隔离后端**：支持 Docker / gVisor / Sysbox，配置 `per_run_and_worker` 时每个 Worker 独享容器，容器不可用时默认 `fail_closed` 拒绝回退宿主机。
-- **`strict_proxy` 零密钥出站**：容器默认 `--network=none` 阻断直连公网，仅通过宿主侧代理放行白名单域名并由宿主侧注入凭据——代理退出即断网，容器内零真实 Token。
+- **任务隔离**　选择 `per_run_and_worker` 后，每个 Worker 使用独立容器。沙箱不可用时，默认的 `fail_closed` 策略会阻止工具回退到宿主机执行。
+- **网络访问**　启用 `strict_proxy` 后，容器无法直连公网。Host 代理按白名单放行请求，并按需添加凭据。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-sandbox-network-dark.svg">
@@ -124,6 +189,8 @@ saturn --remote team-box
 
 ## 运行架构
 
+Saturn 通过 [Cordis](https://github.com/cordiverse/cordis) 加载 Mode 插件。Host 将任务事件写入 SQLite，你可以关闭终端，稍后重新打开会话查看执行过程。
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-architecture-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/saturn-architecture-light.svg">
@@ -131,11 +198,11 @@ saturn --remote team-box
 </picture>
 
 <details>
-<summary>展开查看：事件溯源运行原理 &amp; 单次 Run 执行流程图（GB/T 1526）</summary>
+<summary>事件溯源原理与单次 Run 执行流程图</summary>
 
 <br>
 
-**事件溯源与游标进度流**（所有状态写入 SQLite Append-Only EventLog，支持 CAS 崩溃恢复与纯函数投影）：
+**事件溯源与进度流**
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-runtime-principles-dark.svg">
@@ -143,7 +210,7 @@ saturn --remote team-box
   <img alt="Saturn 事件溯源运行原理" src="docs/assets/saturn-runtime-principles-light.svg" width="100%">
 </picture>
 
-**单次 Run 执行流程图**（涵盖准入冻结、模型推理、工具沙箱子流程、完成守卫续跑与预算/中断退出）：
+**单次 Run 的执行流程**
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-execution-flow-dark.svg">
@@ -154,8 +221,6 @@ saturn --remote team-box
 </details>
 
 ## 文档与参考
-
-完整中英文指南请访问 **[Saturn Docs](https://saturn-universe.github.io/Saturn-docs/)**：
 
 | 主题 | 链接 |
 | --- | --- |

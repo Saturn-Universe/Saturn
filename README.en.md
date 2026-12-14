@@ -13,7 +13,7 @@
 <h3>Every security framework can be a Mode.</h3>
 
 <p>
-  A local multi-agent runtime for security and engineering workflows — assemble hot-swappable Modes on <a href="https://github.com/cordiverse/cordis">Cordis</a>, backed by zero-secret container sandboxes, SQLite event sourcing, and role-based remote team collaboration.
+  Saturn is a local multi-agent runtime for security and engineering teams. Agents share a workspace and can run tools in isolated containers. Switch Modes to change the tools and workflows available to the team.
 </p>
 
 <p>
@@ -40,29 +40,80 @@ https://github.com/user-attachments/assets/33dd19a6-4703-4383-af57-bba2f77fc852
 
 ## Quickstart
 
-With [Node.js 26 or later](https://nodejs.org/) installed, run these commands in your project directory.
+Run these commands in your project directory with [Node.js 26 or later](https://nodejs.org/). Docker is optional.
 
 ```bash
 npm install -g @saturn-universe/cli
 saturn
 ```
 
-Follow the prompts to connect a model, then try asking Saturn a question.
+Follow the prompts or type `/provider` to connect a model. Then try this first task.
 
-> How do I start this project? Show me the command and any settings I need. Leave the files unchanged.
+> How do I run this project? Check the startup scripts and sample configuration, then give me the shortest set of steps. Leave the files unchanged.
 
-[Installation options and model setup](https://saturn-universe.github.io/Saturn-docs/en/guide/quickstart) · [TUI guide](https://saturn-universe.github.io/Saturn-docs/en/guide/tui-and-workflow)
+### Other installation options
 
-## Highlights
+<details>
+<summary><strong>Build from source</strong> · Git and pnpm 12.18.0</summary>
 
-- Switch **Modes** to suit the task. Use the built-in Mode to edit code or the knowledge wiki Mode to turn project notes into documentation with sources.
-- Ask **subagents** to review the code and tests in parallel. Follow their progress and give them new information or change direction as they work.
-- Invite teammates into a **shared workspace** to follow progress, assign tasks, or approve actions according to their role.
-- Run tools in a **container sandbox** when a task needs isolation. Model credentials stay on the host.
+```bash
+git clone https://github.com/Saturn-Universe/Saturn.git
+cd Saturn
+pnpm install --frozen-lockfile
+pnpm build
+pnpm link:cli
+saturn --version
+```
+
+`pnpm link:cli` points `saturn` at the build in this checkout. Keep the directory in place and run `pnpm build` again after pulling changes. If your shell cannot find `saturn`, add the directory printed by the link command to your `PATH`.
+
+</details>
+
+<details>
+<summary><strong>Install the CLI and sandbox image</strong> · macOS, Linux, Windows</summary>
+
+**macOS / Linux**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.sh | bash
+```
+
+**Windows PowerShell**
+
+```powershell
+irm https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.ps1 | iex
+```
+
+The installer sets up the CLI and pulls the sandbox image when Docker is available.
+
+</details>
+
+<details>
+<summary><strong>Try the development preview</strong> · npm dev channel</summary>
+
+```bash
+npm install -g @saturn-universe/cli@dev
+```
+
+Run `npm install -g @saturn-universe/cli@latest` to switch back to the default channel.
+
+</details>
+
+## Working with multiple agents
+
+If a project runs locally but fails in CI, ask a team of agents to investigate in parallel.
+
+```text
+/team Compare the local and CI test setups. Cite the files behind each difference.
+```
+
+- **Check progress.** Type `/team` to see what each agent is working on.
+- **Steer the task.** Type “Check the Windows setup steps too” and press Enter while the task is running.
+- **Come back later.** Type `/exit` to leave the terminal. By default, work continues in the background. Start `saturn` in the project directory and use `/resume` to reopen the session.
 
 ## Modes & Hot-Swap
 
-`default@1` handles everyday development out of the box. Domain workflows ship as standalone **Mode Bundle v1** repositories installable in one command:
+Start with the built-in `default@1` for coding. Install a Mode from Git when you need a different set of tools or a dedicated workflow.
 
 | Mode | Purpose | Isolation |
 | --- | --- | --- |
@@ -70,11 +121,14 @@ Follow the prompts to connect a model, then try asking Saturn a question.
 | **[CTF Mode](https://github.com/Saturn-Universe/ctf-mode)** (`ctf@1`) | Automated CTF solving, per-challenge evidence, and live 3D web board | Docker · isolated container per worker |
 | **[Knowledge Wiki](https://github.com/Saturn-Universe/knowledge-wiki)** | Reviewable, source-traceable local wiki built from raw documents | Host / optional sandbox |
 
+For example, install Knowledge Wiki and start a session to build a wiki from project documents.
+
 ```bash
-saturn mode create my-mode
 saturn mode install https://github.com/Saturn-Universe/knowledge-wiki
 saturn --mode wiki-build@1
 ```
+
+Once the wiki is ready, type `/mode wiki-query@1` to ask questions in the same session.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-mode-bundle-lifecycle-dark.svg">
@@ -82,26 +136,37 @@ saturn --mode wiki-build@1
   <img alt="Mode Bundle v1 Lifecycle & Hot-Swap" src="docs/assets/saturn-mode-bundle-lifecycle-light.svg" width="100%">
 </picture>
 
-> Want to package your own security or engineering framework? See the **[Mode Bundle v1 Guide](https://saturn-universe.github.io/Saturn-docs/en/developer/mode-development)** or **[Build a Mode with AI](https://saturn-universe.github.io/Saturn-docs/en/developer/ai-mode-development)**.
+To build your own Mode, run `saturn mode create my-mode` and follow the [Mode development guide](https://saturn-universe.github.io/Saturn-docs/en/developer/mode-development).
 
 ## Remote Team Collaboration
 
-Run `saturn serve` on a host workspace and invite teammates with single-use role codes — model configs and credentials never leave the Host:
+Teammates share one workspace to follow progress, assign tasks and review actions. Model settings and credentials stay on the Host.
+
+| Role | Actions within the assigned scope |
+| --- | --- |
+| `observer` | View sessions, agent progress and approval results |
+| `collaborator` | Create sessions, assign tasks and steer agents |
+| `lead` | Approve tools, answer operator requests, cancel or resume runs |
+
+<details>
+<summary><strong>Try collaboration locally</strong> · Start a gateway, invite a teammate and sign in</summary>
+
+Run `saturn serve` in the project directory and leave it running. Open another terminal in the same directory and create a single-use invitation.
 
 ```bash
-# Host: start gateway & mint a single-use invite
-saturn serve
 saturn access invite --name alice --role collaborator
+```
 
-# Teammate: attach remotely (TUI, live steering, and authorized board actions)
+Sign in as the invited member on the same machine. Enter the code when prompted, then use the alias `team-box` to connect.
+
+```bash
+saturn access login --remote http://127.0.0.1:4096 --as team-box
 saturn --remote team-box
 ```
 
-| Role | Scope |
-| --- | --- |
-| **`observer`** | Read-only access to authorized sessions, subagent state, cursor streams, and approval outcomes |
-| **`collaborator`** | Create sessions, dispatch runs, message subagents, `/btw`, live `/steer`, and board `planner_hint` |
-| **`lead`** | Full run control: remote tool approvals, `/respond` to `ask_operator`, stop workers, cancel/resume runs |
+The gateway listens on loopback by default. For connections from other devices, see the [remote collaboration guide](https://saturn-universe.github.io/Saturn-docs/en/guide/remote-collaboration).
+
+</details>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-cli-architecture-dark.svg">
@@ -111,10 +176,10 @@ saturn --remote team-box
 
 ## Zero-Secret Sandboxes
 
-Designed for untrusted code execution and security testing, Saturn enforces a hard boundary between **execution** and **host secrets**:
+A Mode can run tools in Docker with gVisor or Sysbox. Model credentials stay on the Host.
 
-- **Hard Isolation Backends**: Docker, gVisor, or Sysbox with `per_run_and_worker` containers; `fail_closed` blocks execution rather than silently falling back to the host.
-- **`strict_proxy` Egress Airlock**: Containers run with `--network=none` to block direct egress, routing allowlisted domains through a host-side proxy that injects credentials without ever exposing real tokens inside the container.
+- **Worker isolation.** With `per_run_and_worker`, each worker gets its own container. The default `fail_closed` policy stops execution if the sandbox is unavailable.
+- **Network access.** With `strict_proxy`, the container has no direct internet access. The Host proxy checks the allowlist and adds credentials to approved requests.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-sandbox-network-dark.svg">
@@ -124,6 +189,8 @@ Designed for untrusted code execution and security testing, Saturn enforces a ha
 
 ## Runtime Architecture
 
+Saturn uses [Cordis](https://github.com/cordiverse/cordis) to load Mode plugins. The Host records each run in SQLite so you can close the terminal and return to the session later.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-architecture-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/saturn-architecture-light.svg">
@@ -131,11 +198,11 @@ Designed for untrusted code execution and security testing, Saturn enforces a ha
 </picture>
 
 <details>
-<summary>Expand: Event-Sourcing Runtime Principles &amp; Single-Run Execution Flowchart (GB/T 1526)</summary>
+<summary>Event sourcing and the lifecycle of a run</summary>
 
 <br>
 
-**Event Sourcing & Cursor Streaming** (append-only SQLite EventLog, CAS checkpoints for crash recovery, and pure-function projections):
+**Event sourcing and progress updates**
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-runtime-principles-dark.svg">
@@ -143,7 +210,7 @@ Designed for untrusted code execution and security testing, Saturn enforces a ha
   <img alt="Saturn Event-Sourcing Runtime Principles" src="docs/assets/saturn-runtime-principles-light.svg" width="100%">
 </picture>
 
-**Single-Run Execution Flowchart** (admission freeze, model turn loop, tool/sandbox subprocess, Completion Guard feedback, and budget/abort exits):
+**How a run executes**
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-execution-flow-dark.svg">
@@ -154,8 +221,6 @@ Designed for untrusted code execution and security testing, Saturn enforces a ha
 </details>
 
 ## Documentation
-
-Full bilingual guides live on **[Saturn Docs](https://saturn-universe.github.io/Saturn-docs/en/)**:
 
 | Topic | Links |
 | --- | --- |
