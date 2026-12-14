@@ -1525,10 +1525,12 @@ async function assembleRuntime(
         activeMode: {
           ref: activeMode.ref,
           ...(activeMode.remoteWrite ? { remoteWrite: true } : {}),
+          ...(activeMode.diffSidebar !== undefined ? { diffSidebar: activeMode.diffSidebar } : {}),
           displayName: activeMode.displayName,
           description: activeMode.description,
         },
-        availableModes: availableModes.map(({ ref, displayName, description, remoteWrite }) => ({
+        availableModes: availableModes.map(({ ref, displayName, description, remoteWrite, diffSidebar }) => ({
+          ...(diffSidebar !== undefined ? { diffSidebar } : {}),
           ...(remoteWrite ? { remoteWrite } : {}),
           ref,
           displayName,

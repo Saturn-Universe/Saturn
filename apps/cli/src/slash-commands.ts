@@ -335,7 +335,6 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
     },
   },
   { command: '/queue', summary: '查看、编辑和排序待发消息' },
-  { command: '/tasks', summary: '任务与智能体 · Ctrl+T' },
   { command: '/search', summary: '搜索执行记录 · Ctrl+F' },
   { command: '/diff', summary: '查看 Git 工作区差异' },
   { command: '/checkpoint', summary: '为下一次任务记录文件检查点' },
@@ -925,7 +924,6 @@ export async function handleSlashCommand(
 
   switch (cmd) {
     case '/queue':
-    case '/tasks':
     case '/search':
     case '/diff':
     case '/checkpoint':

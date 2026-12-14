@@ -83,6 +83,18 @@ const sessionUsage = z.object({
     })
     .optional(),
   autoCompaction: z.object({ enabled: z.boolean(), thresholdTokens: count.optional() }).optional(),
+  agents: z
+    .array(
+      z.object({
+        memberId: id,
+        requests: count,
+        inputTokens: count,
+        cachedInputTokens: count,
+        outputTokens: count,
+        unknownUsageRequests: count,
+      }),
+    )
+    .optional(),
   main: usageBucket,
   subagent: usageBucket,
   total: usageBucket,

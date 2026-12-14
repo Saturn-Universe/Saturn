@@ -692,6 +692,9 @@ it('selects the latest session usage by its full SQLite event position regardles
       expect(reader.sessionUsage(f.route.sessionId)).toMatchObject({
         latest: { inputTokens: 20, outputTokens: 20, outputTokensPerSec: 5, windowInputTokens: 615_936 },
         total: { inputTokens: 40, outputTokens: 30, requests: 2 },
+        agents: [
+          { memberId: 'main', inputTokens: 40, outputTokens: 30, requests: 2, unknownUsageRequests: 0 },
+        ],
         avgOutputTokensPerSec: 6,
       });
       expect(reads.size).toBe(1);

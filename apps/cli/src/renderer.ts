@@ -1561,6 +1561,37 @@ export function renderUsageCard(usage: SessionUsageView): string {
       ? [formatBucket('子代理:', usage.subagent)]
       : []),
     formatBucket('合计:  ', usage.total),
+    ...(usage.agents?.length
+      ? [
+          '',
+          '  Agent 用量 · 输入已含缓存',
+          ...usage.agents.map((a) => {
+            const ratio =
+              (a.inputTokens + a.outputTokens) /
+              Math.max(1, usage.total.inputTokens + usage.total.outputTokens);
+            const size = Math.min(12, Math.round(ratio * 12));
+            return (
+              '  ' +
+              a.memberId +
+              '  ' +
+              '━'.repeat(size) +
+              '─'.repeat(12 - size) +
+              ' ' +
+              (ratio * 100).toFixed(1) +
+              '%  ' +
+              a.requests +
+              ' 次请求 · 输入 ' +
+              formatTokenCompact(a.inputTokens) +
+              ' · 缓存 ' +
+              formatTokenCompact(a.cachedInputTokens) +
+              ' · 输出 ' +
+              formatTokenCompact(a.outputTokens) +
+              (a.unknownUsageRequests ? ' · ' + a.unknownUsageRequests + ' 次未知' : '')
+            );
+          }),
+          '',
+        ]
+      : []),
     `  输出速度:   ${speedLine}`,
     `  估算花费:   ${costLine}`,
   ];
@@ -1617,9 +1648,9 @@ export function renderShortcutHelp(): string {
     '  Ctrl+P / Ctrl+R          命令面板 / 搜索输入历史',
     '  Ctrl+S / Ctrl+G          暂存或恢复草稿 / 外部编辑器',
     '  Ctrl+Z / Ctrl+← →        撤销编辑 / 按词移动',
-    '  Ctrl+T / Ctrl+F          任务列表 / 搜索执行记录',
+    '  Ctrl+F                   搜索执行记录',
     '  Esc Esc                  空闲时清空草稿，可按 ↑ 找回',
-    '  Esc                      收起面板；清除选区；撤回待发消息（已有草稿按 ↑ 找回）；无待发消息时中断运行；退出侧栏或返回 main',
+    '  Esc                      退出当前视图或返回 main，在 main 撤回消息，空输入时确认停止任务',
     '  ← / →                    按字符移动光标；空输入按 → 切到右侧栏',
     '  Home / Ctrl+A            移到输入开头',
     '  End / Ctrl+E             移到输入末尾',
@@ -1629,7 +1660,7 @@ export function renderShortcutHelp(): string {
     '  Ctrl+Y                   复制当前输入框全部内容（/btw 浮层中按 c 或 Ctrl+Y 复制回答）',
     '  滚轮 / PgUp / PgDn       滚动对话历史、输入框或浮层；拖选期间支持边缘自动滚屏与滚轮延伸选区；右键复制选区',
     '  Ctrl+O                   切换摘要/详情',
-    '  Ctrl+B                   开关侧栏（需终端宽度 ≥ 100 列）',
+    '  Ctrl+B                   开关侧栏，窄屏临时展开。侧栏内 Tab 换区，/ 筛选',
     '  Ctrl+C                   运行时分离；空闲时清空输入；空输入时连按两次退出',
     '  y / n / d                审批时批准 / 拒绝 / 暂缓',
     '  Ctrl+C                   审批时暂缓并关闭审批框',
