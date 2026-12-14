@@ -146,6 +146,27 @@ export function toolResultTextPage(
   };
 }
 
+// Only change the model projection. Retained results and formatter inputs keep both fields.
+export function compactToolOutcome(outcome: ToolOutcome): ToolOutcome {
+  if (
+    outcome.status !== 'success' ||
+    outcome.content.length !== 1 ||
+    !outcome.data ||
+    typeof outcome.data !== 'object'
+  )
+    return outcome;
+  const part = outcome.content[0];
+  if (part?.type !== 'text' || part.text.length > largeContextInlineLimit || !/^[\[{]/.test(part.text))
+    return outcome;
+  try {
+    if (canonicalJson(JSON.parse(part.text)) !== canonicalJson(outcome.data)) return outcome;
+    const { data: _duplicate, ...projected } = outcome;
+    return projected;
+  } catch {
+    return outcome;
+  }
+}
+
 export function modelToolOutcomeWithEvidence(result: ToolResult) {
   const { effect, evidenceRef, outcome, unknownDisposition } = result;
   return unknownDisposition

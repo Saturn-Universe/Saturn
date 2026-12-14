@@ -899,6 +899,7 @@ it.each(['vision', 'text-only', 'legacy', 'capped', 'pruned', 'durable'] as cons
     }
     const initial = await history.build(input);
     if (initial.status !== 'ready') throw new Error('fixture failed');
+    if (mode === 'legacy') delete (initial.responses as { compactToolData?: true }).compactToolData;
     const first = record(initial, true);
     const imageOutcome = {
       status: 'success',
@@ -942,7 +943,8 @@ it.each(['vision', 'text-only', 'legacy', 'capped', 'pruned', 'durable'] as cons
                   ? imageOutcome
                   : {
                       status: 'success' as const,
-                      content: [{ type: 'text' as const, text: 'Text result in the same batch' }],
+                      content: [{ type: 'text' as const, text: '{"note":"Text result in the same batch"}' }],
+                      data: { note: 'Text result in the same batch' },
                     },
           },
         },
@@ -966,6 +968,11 @@ it.each(['vision', 'text-only', 'legacy', 'capped', 'pruned', 'durable'] as cons
       (item) => item.call_id === 'call_0' && item.type === 'function_call_output',
     )?.output;
     const textOutput = withResults.responses.fullInput.at(-1)?.output;
+    if (mode !== 'capped') {
+      expect((textOutput as string).match(/Text result in the same batch/g)).toHaveLength(
+        mode === 'legacy' ? 2 : 1,
+      );
+    }
     expect(textOutput).toContain(
       mode === 'capped' ? 'reached its maximum tool image size' : 'Text result in the same batch',
     );

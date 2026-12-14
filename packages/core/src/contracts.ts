@@ -1288,6 +1288,7 @@ export interface PersistedResponsesHistoryPlan {
   readonly prunedEmergencyToolCallIds?: readonly ToolCallId[];
   readonly prunedToolImageCallIds?: readonly ToolCallId[];
   readonly projectedToolHistory?: true;
+  readonly compactToolData?: true;
   readonly toolImageOutputs?: true;
   readonly fullInputDigest: string;
   readonly configurationDigest: string;

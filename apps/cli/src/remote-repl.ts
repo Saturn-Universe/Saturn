@@ -246,7 +246,7 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
   let runId: string | undefined;
   let history: ReturnType<typeof createSessionHistoryLoader> | undefined;
   let view = 0;
-  let openRequest = 0;
+  let opening: AbortController | undefined;
   let selection: Promise<void> | undefined;
   let targetReady = true;
   const agents = new Map<string, string>();
@@ -605,12 +605,28 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
       });
   }
   async function open(id: string, member?: string) {
-    const request = ++openRequest;
-    const session = await sendHostCommand(transport, { type: 'session.query', sessionId: id });
-    if (request !== openRequest) return;
+    opening?.abort();
+    const request = new AbortController();
+    opening = request;
+    const { signal } = request;
+    if (member) tui?.updateTelemetry({ pendingSatellite: member });
+    try {
+      await openTarget(id, member, signal);
+    } catch (error) {
+      if (!signal.aborted) throw error;
+    } finally {
+      if (opening === request) {
+        opening = undefined;
+        if (member) tui?.updateTelemetry({ pendingSatellite: undefined });
+      }
+    }
+  }
+  async function openTarget(id: string, member: string | undefined, signal: AbortSignal) {
+    const session = await sendHostCommand(transport, { type: 'session.query', sessionId: id }, { signal });
+    if (signal.aborted) return;
     const nextRun = session.latestRun?.id;
-    const team = nextRun ? await lookupTeam(nextRun) : { members: [] };
-    if (request !== openRequest) return;
+    const team = nextRun ? await lookupTeam(nextRun, signal) : { members: [] };
+    if (signal.aborted) return;
     const worker = member && member !== 'main' ? team.members.find((m) => m.id === member) : undefined;
     if (member && member !== 'main' && !worker) throw new CliError('INVALID_TARGET');
     const nextAgent = member ? worker?.agentSessionId : session.member?.agentSessionId;
@@ -812,7 +828,12 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
           } else readyUpdate = plan;
           continue;
         }
-        await selection;
+        // A second click can supersede the lookup while this submission is waiting.
+        while (selection) {
+          const pending = selection;
+          await pending;
+          if (selection === pending) selection = undefined;
+        }
         if (cmd === '/respond') {
           if (!can('operator.respond')) throw new CliError('REMOTE_FORBIDDEN');
           if (!runId || !arg) throw new CliError('INVALID_TARGET');
@@ -982,7 +1003,8 @@ export async function runRemoteRepl(transport: RemoteHostTransport, initialSessi
     presenceStop.abort();
     stopUpdateNotice?.();
     view++;
-    openRequest++;
+    opening?.abort();
+    opening = undefined;
     history?.close();
     await stop();
     lines?.close();
