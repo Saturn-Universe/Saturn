@@ -40,54 +40,18 @@ https://github.com/user-attachments/assets/33dd19a6-4703-4383-af57-bba2f77fc852
 
 ## 快速开始
 
-在项目目录里运行以下两条命令。需要 Node.js 26 或更高版本。
+安装 [Node.js 26 或更高版本](https://nodejs.org/)，然后在项目目录中运行以下命令。
 
 ```bash
 npm install -g @saturn-universe/cli
 saturn
 ```
 
-首次启动时按提示连接模型，然后试着交给 Saturn 一个任务。
+按提示连接模型，试着问 Saturn 一个问题。
 
-> 看看这个项目怎么启动，给第一次接手它的同事写一段本地运行说明。
+> 帮我找到这个项目的启动命令，说明运行前需要哪些配置。先不要改文件。
 
-想暂时关闭界面，可输入 `/exit`。默认情况下，工作区 Host 会继续执行已提交的任务。若希望最后一个本地 TUI 退出后在任务结束时自动关停 Host，可在 `config.toml` 的 `[host]` 下设置 `exit_policy = "if_idle"`。`"keep_alive"` 为默认值，`"shutdown"` 会请求立即关停，可能中断未完成的任务。再次运行 `saturn` 后，用 `/resume` 打开原来的会话。详见 [TUI 使用指南](https://saturn-universe.github.io/Saturn-docs/guide/tui-and-workflow)。
-
-**本地 TUI（dev 通道）**　运行中按 `Enter` 给当前任务补充要求，按 `Tab` 把消息留给下一轮。用 `/queue` 编辑待发消息，用 `/shortcuts` 查看快捷键。要查看其他工作区的 Host，运行 `saturn hosts` 或输入 `/hosts`。详见[终端使用指南](docs/interaction-preview.zh-CN.md)。
-
-当 Saturn 在后台恢复大型归档时，可用 `/resume` 翻页查找会话，或用 `saturn --session <id>` 直接打开。部分会话会先显示上次压缩时的对话节选，可能缺少最新消息。Host 就绪后会加载正式历史。等待启动时可以输入任务，看到「Esc 撤回」提示时可按 Esc 取回草稿。
-
-大型工作区在自动压缩历史时会预先生成 `runtime.sqlite.query-cache`，供下次启动复用。首次打开已有归档，或缓存缺失、损坏、过期时，需要重新生成。缓存包含会话数据，应与数据库同样保护，无需备份，可在关停 Host 后删除。持久缓存最大约 192 MiB。在 Linux 上，Host 还会使用私有临时文件存放展开的查询表，缓存命中时最多需要额外约 768 MiB 磁盘空间，关闭连接后释放。
-
-在全屏终端中输入 `/theme` 切换明暗，或用 `/theme list` 和方向键预览主题。按 Enter 应用，输入 `/theme --save` 保存偏好。想自己配色，可以从 [Harbor 示例](theme.example.toml) 和 [自定义主题指南](https://saturn-universe.github.io/Saturn-docs/guide/themes) 开始。
-
-脚本也可以用 `saturn exec --text-file task.md --permission-mode strict` 执行 UTF-8 任务文件。从管道或重定向读取任务时，把 `--text-file task.md` 换成 `--stdin`。详见 [CLI 命令参考](https://saturn-universe.github.io/Saturn-docs/reference/cli-and-slash)。
-
-<details>
-<summary>其他安装方式（含沙箱镜像一键脚本 / 源码构建）</summary>
-
-预发行版可以用 `npm install -g @saturn-universe/cli@dev` 安装。
-
-**一键安装 CLI 与容器镜像**（宿主机直跑无需 Docker；未启动 Docker 时会自动跳过镜像拉取，也可传入 `--no-docker` / `-NoDocker` 跳过，或 `--registry` / `-Registry` 指定 npm 镜像源）：
-
-```bash
-# macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.sh | bash
-```
-
-```powershell
-# Windows PowerShell
-irm https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.ps1 | iex
-```
-
-**从源码构建**（需 Git 与 pnpm `12.18.0`）：
-
-```bash
-git clone https://github.com/Saturn-Universe/Saturn.git && cd Saturn
-pnpm install --frozen-lockfile && pnpm build && pnpm link:cli
-```
-
-</details>
+[其他安装方式与模型配置](https://saturn-universe.github.io/Saturn-docs/guide/quickstart) · [TUI 使用指南](https://saturn-universe.github.io/Saturn-docs/guide/tui-and-workflow)
 
 ## 核心特色
 
@@ -195,7 +159,7 @@ saturn --remote team-box
 
 | 主题 | 链接 |
 | --- | --- |
-| **TUI 工作台与常用命令** | [TUI 与工作流指南](https://saturn-universe.github.io/Saturn-docs/guide/tui-and-workflow) · `/provider` `/mode` `/steer` `/team` `/resume` `/respond` |
+| **终端与脚本** | [TUI 工作流](https://saturn-universe.github.io/Saturn-docs/guide/tui-and-workflow) · [CLI 命令参考](https://saturn-universe.github.io/Saturn-docs/reference/cli-and-slash) · [终端主题](https://saturn-universe.github.io/Saturn-docs/guide/themes) |
 | **`config.toml` 全量配置** | [配置参考文档](https://saturn-universe.github.io/Saturn-docs/reference/configuration) · [仓库配置模板](config.example.toml) |
 | **架构与运行原理** | [架构与原理全景](https://saturn-universe.github.io/Saturn-docs/guide/architecture) · [Mode 与沙箱安全](https://saturn-universe.github.io/Saturn-docs/guide/modes-and-sandboxes) |
 | **远程团队协作与部署** | [远程协作在线指南](https://saturn-universe.github.io/Saturn-docs/guide/remote-collaboration) · [仓库部署文档](docs/remote-access.md) |

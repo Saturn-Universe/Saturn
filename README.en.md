@@ -40,54 +40,18 @@ https://github.com/user-attachments/assets/33dd19a6-4703-4383-af57-bba2f77fc852
 
 ## Quickstart
 
-With Node.js 26 or later installed, run these two commands in your project directory.
+With [Node.js 26 or later](https://nodejs.org/) installed, run these commands in your project directory.
 
 ```bash
 npm install -g @saturn-universe/cli
 saturn
 ```
 
-On first launch, follow the prompt to connect a model. Then give Saturn a task in your own words.
+Follow the prompts to connect a model, then try asking Saturn a question.
 
-> Find out how to run this project locally and write a short guide for a teammate who's just joined.
+> How do I start this project? Show me the command and any settings I need. Leave the files unchanged.
 
-Use `/exit` to leave the interface. By default, the workspace Host keeps running submitted tasks (`keep_alive`). Set `exit_policy = "if_idle"` under `[host]` in `config.toml` to stop the Host after the last local TUI exits and all runs finish. Selecting `"shutdown"` requests immediate shutdown and may interrupt unfinished work. When you launch `saturn` again, use `/resume` to reopen the session. See the [TUI guide](https://saturn-universe.github.io/Saturn-docs/en/guide/tui-and-workflow).
-
-**Local TUI (dev channel)** — During a run, press `Enter` to steer the current task or `Tab` to queue a message for the next turn. Use `/queue` to edit pending messages and `/shortcuts` to see key bindings. Run `saturn hosts` or type `/hosts` to find Hosts across workspaces. See the [terminal guide](https://saturn-universe.github.io/Saturn-docs/en/guide/tui-and-workflow).
-
-While Saturn restores a large archive in the background, use `/resume` to browse sessions or start with `saturn --session <id>`. Some sessions show a short excerpt from the last compaction, which may omit newer messages. The Host loads the current history once ready. You can type a task during startup and press Esc to withdraw it while the prompt offers that option.
-
-Automatic history compaction prepares `runtime.sqlite.query-cache` for large workspaces. Opening an existing archive without a valid cache requires a rebuild. The cache contains session data and needs the same protection as the database. It uses up to about 192 MiB and can be omitted from backups. You can delete it after stopping the Host. On Linux a cache hit also uses up to about 768 MiB of temporary disk space for the expanded query tables, released when the connection closes.
-
-In the full-screen terminal, use `/theme` to switch between light and dark or `/theme list` to preview themes with the arrow keys. Press Enter to apply a theme and run `/theme --save` to keep it. To customize the colors, start with the [Harbor example](theme.example.toml) and the [theme guide](https://saturn-universe.github.io/Saturn-docs/en/guide/themes).
-
-In scripts, run a UTF-8 task file with `saturn exec --text-file task.md --permission-mode strict`. For piped or redirected input, replace `--text-file task.md` with `--stdin`. See the [CLI reference](https://saturn-universe.github.io/Saturn-docs/en/reference/cli-and-slash).
-
-<details>
-<summary>Other installation options (sandbox image installer / build from source)</summary>
-
-Install the prerelease with `npm install -g @saturn-universe/cli@dev`.
-
-**Install CLI + sandbox image** (Docker is optional for host-only execution; if Docker is unavailable the installer warns and skips image pull, or pass `--no-docker` / `-NoDocker` to skip and `--registry` / `-Registry` for a custom npm registry):
-
-```bash
-# macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.sh | bash
-```
-
-```powershell
-# Windows PowerShell
-irm https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.ps1 | iex
-```
-
-**Build from source** (requires Git and pnpm `12.18.0`):
-
-```bash
-git clone https://github.com/Saturn-Universe/Saturn.git && cd Saturn
-pnpm install --frozen-lockfile && pnpm build && pnpm link:cli
-```
-
-</details>
+[Installation options and model setup](https://saturn-universe.github.io/Saturn-docs/en/guide/quickstart) · [TUI guide](https://saturn-universe.github.io/Saturn-docs/en/guide/tui-and-workflow)
 
 ## Highlights
 
@@ -195,7 +159,7 @@ Full bilingual guides live on **[Saturn Docs](https://saturn-universe.github.io/
 
 | Topic | Links |
 | --- | --- |
-| **TUI Workbench & Commands** | [TUI & Workflow Guide](https://saturn-universe.github.io/Saturn-docs/en/guide/tui-and-workflow) · `/provider` `/mode` `/steer` `/team` `/resume` `/respond` |
+| **Terminal and scripting** | [TUI workflows](https://saturn-universe.github.io/Saturn-docs/en/guide/tui-and-workflow) · [CLI reference](https://saturn-universe.github.io/Saturn-docs/en/reference/cli-and-slash) · [Terminal themes](https://saturn-universe.github.io/Saturn-docs/en/guide/themes) |
 | **Full `config.toml` Reference** | [Configuration Reference](https://saturn-universe.github.io/Saturn-docs/en/reference/configuration) · [Starter Template](config.example.toml) |
 | **Architecture & Principles** | [Architecture Overview](https://saturn-universe.github.io/Saturn-docs/en/guide/architecture) · [Modes & Sandboxes](https://saturn-universe.github.io/Saturn-docs/en/guide/modes-and-sandboxes) |
 | **Remote Team Collaboration** | [Remote Collaboration Guide](https://saturn-universe.github.io/Saturn-docs/en/guide/remote-collaboration) · [In-Repo Guide (zh-CN)](docs/remote-access.md) |
