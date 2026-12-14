@@ -684,6 +684,15 @@ async function assembleRuntime(
   async function verifyRunVersions(runId: RunId) {
     const { config, route } = await environment.load(runId);
     const state = await store.stateReader.run(runId);
+    if (
+      state.status !== 'cancelling' &&
+      canonicalJson(config.pluginBindings?.runResources ?? []) !==
+        canonicalJson(saturnSandbox?.resourceBindings() ?? [])
+    )
+      throw new RuntimeError(
+        'RUN_RESOURCE_UNAVAILABLE',
+        'Run resource bindings changed. Restore the original Mode providers before resuming.',
+      );
     const remoteRun =
       config.remoteInitiated ||
       state.deliveries?.some((d) => 'memberId' in d.actor && d.status !== 'undelivered');
@@ -753,6 +762,11 @@ async function assembleRuntime(
     );
   }
   const agent = createAgentLoop({
+    ...(saturnSandbox && {
+      checkRunResources: async (input, signal) => {
+        await saturnSandbox.checkResources(input.runId, input.agentSessionId, signal);
+      },
+    }),
     allowsRemoteInput,
     logger,
     environment,
@@ -1363,6 +1377,7 @@ async function assembleRuntime(
           signal,
           { preserveJobOutputs },
         );
+        await saturnSandbox.checkResources(runId, mainEnv.route.agentSessionId, signal);
       }
       await prepare?.(signal);
     };
@@ -1922,6 +1937,7 @@ async function assembleRuntime(
             agentSessionId: AgentSessionId,
           ): RunConfig => {
             const effectiveRole = role === 'main' ? primaryRole(config) : role;
+            const runResources = saturnSandbox?.resourceBindings();
             const legacyTeamTools = previous !== null;
             const { bindings, toolSnapshot } = freezeContributions(
               config,
@@ -1934,6 +1950,7 @@ async function assembleRuntime(
               ...(toolSnapshot ? { toolSnapshot } : {}),
               pluginBindings: {
                 ...bindings,
+                ...(runResources?.length ? { runResources } : {}),
                 modelProvider: {
                   profileRef: model.profileRef,
                   providerId: resolvedModel.binding.profileId,

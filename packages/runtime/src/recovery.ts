@@ -46,7 +46,11 @@ export async function recoverRuntime(
       try {
         await d.loop.checkPluginVersions?.(runId);
       } catch (error) {
-        if (error instanceof RuntimeError && error.code === 'PLUGIN_VERSION_UNAVAILABLE') return;
+        if (
+          error instanceof RuntimeError &&
+          ['PLUGIN_VERSION_UNAVAILABLE', 'RUN_RESOURCE_UNAVAILABLE'].includes(error.code)
+        )
+          return;
         throw error;
       }
       await prepare(runId, signal);

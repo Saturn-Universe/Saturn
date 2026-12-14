@@ -755,6 +755,73 @@ fallback_policy = "fail_closed"
     }
   });
 
+  it('persists a resource blocker across Host restart and resumes only after revalidation', async () => {
+    const stub = createMockRunner();
+    let calls = 0;
+    const f = await createSandboxHarness(
+      () => {
+        calls++;
+        return { response: nativeResponse() };
+      },
+      { runner: stub.runner },
+    );
+    try {
+      const data = path.join(f.home, 'approved');
+      await writeFile(
+        f.configFile,
+        (await readFile(f.configFile, 'utf8')) +
+          '\n[modes."container@1".plugins.samples]\nentry = "./samples.mjs"\n',
+      );
+      await writeFile(
+        path.join(f.home, 'package.json'),
+        JSON.stringify({
+          name: 'samples',
+          type: 'module',
+          private: true,
+          peerDependencies: { '@saturn-universe/plugin-sdk': SATURN_PLUGIN_SDK_VERSION },
+        }),
+      );
+      await writeFile(
+        path.join(f.home, 'samples.mjs'),
+        `
+        export default {id:'samples',kind:'saturn-registrar',apiVersion:1,version:'1',setup(api){
+          api.registerRunResource({id:'samples',kind:'readonly-dataset',containerPath:'/readonly/examples',
+            authorize:()=>true, resolve:()=>${JSON.stringify(data)}});
+        }};`,
+      );
+      await f.start();
+      const ids = await f.createWorkspaceAndSession();
+      const submit = async () => {
+        const { runId } = (await f.send({
+          type: 'run.submit',
+          input: { ...ids, content: [{ type: 'text', text: 'fixture' }] },
+        })) as { runId: RunId };
+        await expect
+          .poll(async () => (await f.store.stateReader.run(runId)).pluginBlock?.code)
+          .toBe('RUN_RESOURCE_UNAVAILABLE');
+        return runId;
+      };
+      const cancelled = await submit();
+      await f.send({ type: 'run.cancel', runId: cancelled, reason: 'cancel fixture' });
+      await f.waitFor(cancelled, 'cancelled');
+      const runId = await submit();
+      await f.stop();
+      await f.start();
+      expect((await f.store.stateReader.run(runId)).pluginBlock).toMatchObject({
+        code: 'RUN_RESOURCE_UNAVAILABLE',
+      });
+      expect(calls).toBe(0);
+      expect(stub.started).toHaveLength(0);
+      await mkdir(data);
+      await f.send({ type: 'run.resume', runId });
+      await f.waitFor(runId, 'completed');
+      expect((await f.store.stateReader.run(runId)).pluginBlock).toBeUndefined();
+      expect(calls).toBe(1);
+    } finally {
+      await f.close();
+    }
+  });
+
   it('resolves a trusted Mode plugin鈥檚 sandbox settings separately for each Run', async () => {
     const stub = createMockRunner();
     const f = await createSandboxHarness(() => ({ response: nativeResponse() }), { runner: stub.runner });
@@ -787,6 +854,11 @@ entry = "./proxy.mjs"
         `
 export default { id: 'proxy', kind: 'saturn-registrar', apiVersion: 1, version: '1',
   setup(api) {
+    api.registerRunResource({
+      id: 'samples', kind: 'readonly-dataset', containerPath: '/readonly/samples',
+      authorize({ role }) { return role === 'main'; },
+      resolve() { return ${JSON.stringify(path.join(f.home, 'samples'))}; }
+    });
     api.registerSandboxConfigProvider({
       id: 'network', scope: 'run',
       resolve({ runId }) { return { env: { ACTIVE_SANDBOX_RUN: runId } }; }
@@ -794,6 +866,7 @@ export default { id: 'proxy', kind: 'saturn-registrar', apiVersion: 1, version: 
   }
 };`,
       );
+      await mkdir(path.join(f.home, 'samples'));
       await f.start();
       const { workspaceId, sessionId } = await f.createWorkspaceAndSession();
       for (const request of ['first run', 'next run']) {
@@ -806,6 +879,9 @@ export default { id: 'proxy', kind: 'saturn-registrar', apiVersion: 1, version: 
           proxyUrl: 'http://host.docker.internal:8888',
           extraHosts: { 'host.docker.internal': 'host-gateway' },
           env: { ACTIVE_SANDBOX_RUN: runId },
+          readonlyMounts: [
+            { hostPath: await realpath(path.join(f.home, 'samples')), containerPath: '/readonly/samples' },
+          ],
         });
       }
     } finally {
@@ -2496,6 +2572,116 @@ fallback_policy = "fail_closed"
     } finally {
       await reloaded.dispose();
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects Run resources when the sandbox can fall back to Host execution', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/run-resource-fallback-'));
+    const manager = createSandboxManager({
+      root,
+      mode: containerMode,
+      logger: { info: vi.fn(), error: vi.fn() },
+      runner: createMockRunner().runner,
+      allowUnsafeFallback: true,
+    });
+    try {
+      expect(() =>
+        manager.registerRunResource('fixtures', '1', {
+          id: 'samples',
+          kind: 'readonly-dataset',
+          containerPath: '/readonly/samples',
+          authorize: () => true,
+          resolve: () => root,
+        }),
+      ).toThrow(/fail-closed/);
+    } finally {
+      await manager.dispose();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('shares a dataset only with authorized consumers and checks grants on container replacement', async () => {
+    const dir = await mkdtemp(path.resolve('.tmp/run-resource-'));
+    const root = path.join(dir, 'workspace');
+    const data = path.join(dir, 'samples');
+    await mkdir(root);
+    await mkdir(data);
+    const stoppedMembers = new Set<string>();
+    const mock = createMockRunner({ stoppedMembers });
+    const createManager = () =>
+      createSandboxManager({
+        root,
+        mode: { ...containerMode, team: { asyncCoordinator: false } },
+        logger: { info: vi.fn(), error: vi.fn() },
+        runner: mock.runner,
+      });
+    let manager = createManager();
+    const runId = 'dataset-run' as RunId;
+    const other = 'different-run' as RunId;
+    const agentSessionId = 'dataset-main' as AgentSessionId;
+    const resolve = vi.fn(() => data);
+    let approved = true;
+    const register = () =>
+      manager.registerRunResource('fixtures', '1', {
+        id: 'samples',
+        kind: 'readonly-dataset',
+        containerPath: '/readonly/samples',
+        authorize: (input) =>
+          approved && input.runId === runId && (input.role === 'main' || input.sandboxProfile === 'readonly'),
+        resolve,
+      });
+    try {
+      await manager.activate();
+      register();
+      await manager.ensureMainSandbox(runId, agentSessionId);
+      const original = mock.started[0]!;
+      const mount = { hostPath: await realpath(data), containerPath: '/readonly/samples' };
+      expect(original.spec.readonlyMounts).toEqual([mount]);
+      const worker = (name: string, sandboxProfile: 'build' | 'readonly') =>
+        manager.ensureWorkerSandbox({
+          runId,
+          memberId: name,
+          sandboxProfile,
+          agentSessionId: name as AgentSessionId,
+        });
+      await worker('allowed', 'readonly');
+      await worker('denied', 'build');
+      await manager.ensureMainSandbox(other, 'other-main' as AgentSessionId);
+      expect(mock.started[1]!.spec.readonlyMounts).toEqual([mount]);
+      expect(mock.started[1]!.spec.workDirHost).not.toEqual(original.spec.workDirHost);
+      expect(mock.started[2]!.spec.readonlyMounts ?? []).toEqual([]);
+      expect(mock.started[3]!.spec.readonlyMounts ?? []).toEqual([]);
+      expect(resolve).toHaveBeenCalledTimes(1);
+      expect(() => manager.executionBackend.resolveContext(root, { runId: other, agentSessionId })).toThrow(
+        /does not belong/,
+      );
+      const start = () =>
+        manager.executionBackend.wrapStartProcess!(
+          { program: 'echo', args: [], cwd: original.spec.workDirHost },
+          { runId, agentSessionId },
+        );
+      stoppedMembers.add(original.containerId);
+      approved = false;
+      await expect(start()).rejects.toMatchObject({ code: 'RUN_RESOURCE_UNAVAILABLE' });
+      expect(mock.started).toHaveLength(4);
+      approved = true;
+      await start();
+      expect(mock.started[4]!.spec.readonlyMounts).toEqual([mount]);
+      await rename(data, data + '-old');
+      await mkdir(data);
+      await expect(start()).rejects.toMatchObject({ code: 'RUN_RESOURCE_UNAVAILABLE' });
+      await expect(worker('late', 'readonly')).rejects.toMatchObject({ code: 'RUN_RESOURCE_UNAVAILABLE' });
+      expect(mock.started).toHaveLength(5);
+      await Promise.all([manager.teardownRun(runId), manager.teardownRun(runId)]);
+      await manager.dispose();
+      manager = createManager();
+      await manager.activate();
+      register();
+      await manager.ensureMainSandbox(runId, agentSessionId);
+      expect(resolve).toHaveBeenCalledTimes(2);
+    } finally {
+      await manager.dispose();
+      await rm(dir, { recursive: true, force: true });
     }
   });
 

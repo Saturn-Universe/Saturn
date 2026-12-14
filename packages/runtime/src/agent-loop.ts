@@ -83,6 +83,7 @@ export type LiveAgentUpdate = {
 } & { readonly reasoningDelta?: string; readonly resetReasoning?: boolean };
 
 export interface AgentLoopDependencies {
+  checkRunResources?(input: AgentInput, signal: AbortSignal): Promise<void>;
   logger: LoggerPort;
   environment: ExecutionEnvironmentReader;
   state: RuntimeStateReader;
@@ -398,6 +399,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         if (paused?.status === 'paused') return paused;
         continue;
       }
+      if (d.checkRunResources) await d.checkRunResources(input, signal);
       const attempts = await d.state.modelAttempts(input.turnId);
       const last = attempts.at(-1);
       if (last?.status === 'requested') {

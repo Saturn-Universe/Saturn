@@ -273,6 +273,12 @@ export function adaptSaturnPlugin<Config>(
         }
         const sandbox = ctx.saturnSandbox;
         if (sandbox) {
+          Object.defineProperty(registrar, 'registerRunResource', {
+            value: ((provider) => {
+              requireSetup();
+              return track(sandbox.registerRunResource(id, version, provider), () => {});
+            }) satisfies NonNullable<SaturnPluginRegistrarV1['registerRunResource']>,
+          });
           Object.defineProperty(registrar, 'registerSandboxConfigProvider', {
             value: ((provider) => {
               requireSetup();

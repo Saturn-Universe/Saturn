@@ -2,7 +2,6 @@ import path from 'node:path';
 import { followUps, type FollowUps } from './follow-ups.js';
 import { FileCheckpoint, workingDiff } from './file-checkpoint.js';
 import { randomUUID } from 'node:crypto';
-import { readWorkspaceSessionPreview } from '@saturn-universe/storage';
 import { createInterface } from 'node:readline/promises';
 import {
   DEFAULT_SESSION_LIST_LIMIT,
@@ -2741,6 +2740,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       if (!signal) tui.updateTelemetry({ statusHint: '正在启动 Saturn，随后恢复会话' });
       try {
         if (previewList) {
+          const { readWorkspaceSessionPreview } = await import('@saturn-universe/storage');
+          signal?.throwIfAborted();
           const snapshot = readWorkspaceSessionPreview(state.workdir, offset);
           const preview = snapshot && parseSessionListResult(snapshot, undefined, DEFAULT_SESSION_LIST_LIMIT);
           if (preview && (preview.length || offset)) return preview;
@@ -2928,6 +2929,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   // excerpt must neither wait behind that draft nor change its destination.
   async function browseDuringRestore() {
     const pages = excerpts;
+    const { readWorkspaceSessionPreview } = await import('@saturn-universe/storage');
     const rows = readWorkspaceSessionPreview(state.workdir) ?? [];
     const titles = new Map(rows.map((row) => [String(row.id), row.title]));
     const ids = [...new Set([...titles.keys(), ...pages.map((page) => page.sessionId)])];

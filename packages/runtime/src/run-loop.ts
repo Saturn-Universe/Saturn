@@ -480,7 +480,11 @@ export function createRunLoop(
     const work = run(runId, runSignal, prepare)
       .catch(async (error: unknown) => {
         if (error === hostSuspension || runSignal.reason === hostSuspension) return;
-        if (!(error instanceof RuntimeError) || error.code !== 'PLUGIN_VERSION_UNAVAILABLE') throw error;
+        if (
+          !(error instanceof RuntimeError) ||
+          !['PLUGIN_VERSION_UNAVAILABLE', 'RUN_RESOURCE_UNAVAILABLE'].includes(error.code)
+        )
+          throw error;
         await recordPluginAvailability(runId, error);
       })
       .finally(async () => {
@@ -497,13 +501,18 @@ export function createRunLoop(
   async function recordPluginAvailability(runId: RunId, error?: RuntimeError) {
     const state = await d.state.run(runId);
     if (!['created', 'running', 'paused'].includes(state.status)) return;
-    if (state.pluginBlock?.message === error?.message) return;
+    if (state.pluginBlock?.message === error?.message && state.pluginBlock?.code === error?.code) return;
     const { route } = await d.environment.load(runId);
     const scope = { kind: 'run' as const, workspaceId: route.workspaceId, sessionId: route.sessionId, runId };
     try {
       await d.journal.append(`run:${runId}:plugin-availability:${state.lastRunSeq}`, [
         d.journal.event('run.plugin.availability', scope, {
-          block: error ? { code: 'PLUGIN_VERSION_UNAVAILABLE', message: error.message } : null,
+          block: error
+            ? {
+                code: error.code === 'RUN_RESOURCE_UNAVAILABLE' ? error.code : 'PLUGIN_VERSION_UNAVAILABLE',
+                message: error.message,
+              }
+            : null,
         }),
       ]);
     } catch (error) {
@@ -517,16 +526,21 @@ export function createRunLoop(
     try {
       await d.verifyPluginVersions(runId);
     } catch (error) {
-      if (error instanceof RuntimeError && error.code === 'PLUGIN_VERSION_UNAVAILABLE')
+      if (
+        error instanceof RuntimeError &&
+        ['PLUGIN_VERSION_UNAVAILABLE', 'RUN_RESOURCE_UNAVAILABLE'].includes(error.code)
+      )
         await recordPluginAvailability(runId, error);
       throw error;
     }
-    if (state.pluginBlock) await recordPluginAvailability(runId);
+    if (state.pluginBlock?.code === 'PLUGIN_VERSION_UNAVAILABLE') await recordPluginAvailability(runId);
   }
   async function run(runId: RunId, signal: AbortSignal, prepare?: PrepareRun): Promise<void> {
     await checkPluginVersions(runId);
     await prepare?.(signal);
     const run = await d.state.run(runId);
+    if (run.pluginBlock?.code === 'RUN_RESOURCE_UNAVAILABLE' && prepare)
+      await recordPluginAvailability(runId);
     if (isTerminalRunStatus(run.status)) return;
     const env = await d.environment.load(runId);
     if (run.status === 'running' || run.status === 'paused') validateStartedRun(run, env.config.limits);

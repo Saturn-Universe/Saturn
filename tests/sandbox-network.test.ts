@@ -175,6 +175,94 @@ describe('sandbox network lifecycle', () => {
 });
 
 describe.runIf(process.env.SATURN_TEST_DOCKER_NETWORK === '1')('Linux Docker isolation', () => {
+  it('shares one approved private service through separate strict proxies and releases it once', async () => {
+    await using dir = await sandboxDirectory();
+    const name = 'saturn-service-fixture-' + randomUUID();
+    const runner = createDockerContainerRunner();
+    const manager = createSandboxManager({
+      root: dir.root,
+      runner,
+      logger,
+      mode: mode({
+        network: 'strict_proxy',
+        strictProxy: { image, allowedDestinations: ['fixture.test:8080'] },
+      }),
+    });
+    const main = run('shared');
+    let opened = 0;
+    let closed = 0;
+    let healthy = true;
+    try {
+      await manager.activate();
+      manager.registerRunResource('fixture', '1', {
+        kind: 'approved-connection',
+        id: 'shared',
+        authorize: (input) =>
+          input.runId === main.runId && (input.role === 'main' || input.sandboxProfile === 'build'),
+        async open({ networkName }) {
+          opened++;
+          await docker(
+            'run',
+            '-d',
+            '--pull=never',
+            '--name',
+            name,
+            '--network',
+            networkName,
+            '--network-alias',
+            'fixture.test',
+            '--entrypoint=python3',
+            image,
+            '-m',
+            'http.server',
+            '8080',
+          );
+        },
+        async check() {
+          return (
+            healthy && (await docker('inspect', '-f', '{{.State.Running}}', name)).stdout.trim() === 'true'
+          );
+        },
+        async release() {
+          closed++;
+          await docker('rm', '-f', name);
+        },
+      });
+      await manager.ensureMainSandbox(main.runId, main.agentSessionId);
+      const request = async (target: typeof main) => {
+        const ctx = manager.executionBackend.resolveContext(dir.root, target);
+        if (!ctx.containerId) throw Error('No container');
+        return runner.execCaptureBuffer(
+          ctx.containerId,
+          ['curl', '-fsS', '--max-time', '3', '-o', '/dev/null', 'http://fixture.test:8080/'],
+          { timeoutMs: 6000, maxBytes: 1024 },
+        );
+      };
+      expect((await request(main)).exitCode).toBe(0);
+      const join = async (id: string, sandboxProfile: 'build' | 'default') => {
+        const target = { runId: main.runId, agentSessionId: id as AgentSessionId };
+        await manager.ensureWorkerSandbox({ ...target, memberId: id, sandboxProfile });
+        return target;
+      };
+      expect((await request(await join('later', 'build'))).exitCode).toBe(0);
+      expect((await request(await join('denied', 'default'))).exitCode).not.toBe(0);
+      const other = run('other');
+      await manager.ensureMainSandbox(other.runId, other.agentSessionId);
+      expect((await request(other)).exitCode).not.toBe(0);
+      expect(opened).toBe(1);
+      healthy = false;
+      await expect(
+        manager.checkResources(main.runId, main.agentSessionId, new AbortController().signal),
+      ).rejects.toMatchObject({ code: 'RUN_RESOURCE_UNAVAILABLE' });
+      await manager.teardownRun(main.runId);
+      await manager.teardownRun(main.runId);
+      expect(closed).toBe(1);
+    } finally {
+      await manager.dispose();
+      await docker('rm', '-f', name).catch(() => {});
+    }
+  }, 60000);
+
   it('allows an exact destination through the proxy while direct access and other ports stay blocked', async () => {
     await using dir = await sandboxDirectory();
     const upstream = `saturn-egress-test-${randomUUID()}`;

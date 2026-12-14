@@ -222,6 +222,42 @@ allowed_destinations = ["packages.example.com:443", "status.example.com:80"]
 
 The proxy image must be installed locally and provide Python 3.11 or later. In strict mode, the Host owns proxy variables and network attachment. CA mounts and other application environment variables remain configurable.
 
+### Run-scoped read-only datasets
+
+Use `registerRunResource` during trusted plugin setup to mount an existing dataset in selected containers. This requires a container backend with `scope = "per_run_and_worker"` and no Host fallback. Keep the source outside the project and its parent directories. Use a dedicated directory without secrets and keep its contents stable for the Run.
+
+The example assumes your plugin has a trusted lookup called `approvedDataset`. It returns an absolute directory for a Run with approval and `undefined` otherwise. Recheck approval after a Host restart. Never derive the source path or approval from model output.
+
+```ts
+if (!api.registerRunResource) throw new Error('This Mode requires Run dataset support');
+api.registerRunResource({
+  id: 'samples',
+  kind: 'readonly-dataset',
+  containerPath: '/readonly/samples',
+  authorize(consumer) {
+    return approvedDataset(consumer.runId) !== undefined &&
+      (consumer.role === 'main' || consumer.sandboxProfile === 'readonly');
+  },
+  resolve({ runId }) {
+    const directory = approvedDataset(runId);
+    if (!directory) throw new Error('Dataset approval expired');
+    return directory;
+  },
+});
+```
+
+Only an explicit `true` grants a mount. Use `agentSessionId` to restrict access to individual Workers. Returning `false` lets the member start without the dataset. Throw if the member must stop instead. A provider has a ten-second budget for authorization and resolution. Honor the supplied `signal`.
+
+Saturn shares one successful resolution per Run, including late joiners. It checks directory identity before mounting and when preparing container commands, and repeats authorization for replacement containers. A failed check reports `RUN_RESOURCE_UNAVAILABLE`. The Host checks at agent and container boundaries. It cannot detect edits inside the directory or revoke access from processes already running. Run teardown drops the grant and leaves the original files intact. A new Host resolves the directory again.
+
+### Approved private service connections
+
+A Docker Mode using `strict_proxy` can register one `approved-connection` provider. The Host creates a private internal Docker network for each Run on the first grant. The provider attaches a pre-approved service endpoint to this network. Each authorized member has a separate workspace and a separate strict proxy. Its proxy uses the private service network as its only upstream and retains the Mode's exact destination allowlist. Denied consumers and readonly Workers receive no network access. Modes without this provider retain their previous networking policy.
+
+Use `authorize(consumer)` to check the Run and member grant. Implement `open`, `check` and `release` on the trusted Host side. Each receives `runId`, optional `sessionId`, `networkName` and an abort signal. Use a dedicated endpoint with no public route. Keep credentials in the provider. The Host does not install or configure a VPN. A managed gateway can expose an approved test service to the private network. The provider must verify actual service readiness in `check`, honor cancellation and clean up partial setup in `release`. Make both setup and cleanup idempotent across crashes.
+
+Saturn records resource provider identities with the Run. When a required resource is unavailable the Run reports `RUN_RESOURCE_UNAVAILABLE` through its existing blocker field. Restore the provider or service and resume. The Host revalidates before continuing. Resource paths, connection objects and credentials are excluded from the blocker. For a Docker integration test using a local HTTP fixture, set `SATURN_TEST_DOCKER_NETWORK=1` and run `pnpm test tests/sandbox-network.test.ts`.
+
 ### Role tool access and reasoning
 
 The Mode-wide and role-specific allowlists are intersected. An omitted allowlist places no further restriction, while an empty allowlist permits zero tools. Either denylist can remove a tool. Plugin tools still require their existing Mode grants and invocation policies. At admission, Saturn pins each agent's available tools. A worker dispatched with `modeRef` uses the target Mode's worker filter.
