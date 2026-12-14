@@ -463,6 +463,25 @@ Call `api.registerCompletionGuard(id, check)` during plugin setup. Saturn evalua
 
 Capture `api.bindCoordinatorWake()` during a callback for that Run. Call the returned handle when its external state changes. The handle wakes the existing Coordinator for that Run and returns `false` after the driver or plugin has stopped. A guard exception or timeout holds completion and reports a reason. The Run deadline and cancellation still apply.
 
+### Isolate a tool handler
+
+Use `defineIsolatedTool` for trusted handlers that do CPU-heavy work or may crash. Setup remains inside the Host. Register the returned handler with `registerTool` to keep the same permissions, concurrency policy, journal and approval checks.
+
+```ts
+if (!api.defineIsolatedTool) throw new Error('This tool needs process isolation');
+const handler = api.defineIsolatedTool({
+  entry: new URL('./summarize.mjs', import.meta.url).href,
+  timeoutMs: 15_000,
+});
+api.registerTool(definition, handler);
+```
+
+Export a default object implementing `IsolatedToolModule`. Each invocation starts a fresh Node process. The module receives JSON input and the Run, session, agent, execution key and working directory. The Host terminates the process on cancellation, timeout or disposal. Reserve stdout for protocol traffic. Each direction is limited to 1 MiB. Use an artifact reference for larger results. There are at most four concurrent processes per handler. `handler.health()` reports the active count, failures and last failure code. An idle handler has no process.
+
+For writes, persist an operation receipt under `context.executionKey` before reporting success. Set `reconcile: true` and implement `reconcile(key, context, input)` to check the durable outcome in a fresh process. Return a completed decision with evidence only after verifying the write. Return `undefined` if its outcome remains unknown. The supervisor never replays a failed invocation. Process-local state disappears on exit.
+
+An in-process handler shares the Host's event loop and memory. Isolated handlers have their own event loop and a minimal environment, but retain the user's OS and filesystem privileges. Use a sandbox job when a program needs container isolation. Install only trusted plugins in all three cases.
+
 ### Offline jobs and durable outputs
 
 A trusted registrar plugin can bind an executable shipped in its image during setup.

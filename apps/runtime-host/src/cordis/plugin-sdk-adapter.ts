@@ -12,6 +12,7 @@ import type {
 import { contributionScopeKey, globalScope, validateContributionScope } from './scoped-layers.js';
 import type { PluginContributions } from './plugin-contributions.js';
 import { createPluginRunScope } from './plugin-run-scope.js';
+import { createIsolatedTool } from '../isolated-tool.js';
 
 // Allow for slow Windows PATH scans within the CLI's 15-second Host readiness budget.
 export const HOST_PLUGIN_STARTUP_TIMEOUT_MS = 12_000;
@@ -248,6 +249,14 @@ export function adaptSaturnPlugin<Config>(
           },
         };
         // Keep the original enumerable registrar shape for plugins that inspect it.
+        Object.defineProperty(registrar, 'defineIsolatedTool', {
+          value: ((options) => {
+            requireSetup();
+            const tool = createIsolatedTool(options);
+            registrar.onDispose(tool.dispose);
+            return tool.handler;
+          }) satisfies NonNullable<SaturnPluginRegistrarV1['defineIsolatedTool']>,
+        });
         for (const name of [
           'registerSecret',
           'redactValue',
