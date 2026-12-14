@@ -15,6 +15,11 @@ function workspaceHashKey(root: string, platform: string = process.platform): st
     .digest('hex');
 }
 
+// Never load unsent user input from a legacy, potentially checked-in workspace.
+export function privateWorkspaceDir(root: string, env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(saturnHomeDir(env), 'workspaces', workspaceHashKey(realpathSync.native(root)));
+}
+
 // Callers share the canonical workspace root used for Host ownership.
 export function workspaceDataDir(root: string, env: NodeJS.ProcessEnv = process.env): string {
   const canonicalRoot = realpathSync.native(root);

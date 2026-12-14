@@ -19,7 +19,7 @@ const configPlacement = '--config FILE 可以放在子命令前或后。相对�
 
 const topics: Readonly<Record<string, HelpTopic>> = {
   exec: {
-    summary: '在无人值守环境中执行任务并跟踪到结束',
+    summary: '执行任务并等待结果',
     options: `${promptOptions} [--config FILE] [--mode MODE] [--profile PROFILE] [--permission-mode strict|default|full] [--timeout-ms MS] [--json]`,
     notes: configPlacement + ' --stdin 从管道或重定向读取 UTF-8 文本。',
   },
@@ -29,13 +29,22 @@ const topics: Readonly<Record<string, HelpTopic>> = {
     notes: configPlacement + ' --stdin 从管道或重定向读取 UTF-8 文本。需要启动 Host 时加 --start-host。',
   },
   update: { summary: '检查并安装 Saturn 更新', options: '' },
+  status: { summary: '查看当前 Host 和 Mode', options: '[--json]' },
+  hosts: {
+    summary: '跨工作区管理本地 Host',
+    actions: {
+      list: ['[--json]', '查看本机当前用户的 Host、版本、PID 和工作区。'],
+      stop: ['<PID> [--json]', '请求指定 Host 在空闲时退出。'],
+      prune: ['[--dry-run | --yes] [--json]', '预览旧版 Host。加 --yes 只关闭空闲旧版，不删除工作区数据。'],
+    },
+  },
   shutdown: { summary: '关闭当前工作区 Host', options: '' },
   steer: {
-    summary: '远程定向纠偏',
+    summary: '向远程 Run 补充指令',
     options: 'saturn --remote ALIAS steer --run RUN_ID [--member MEMBER_ID] [--token-stdin] "内容"',
   },
   serve: {
-    summary: '发布当前工作区的协作网关',
+    summary: '启动协作网关',
     options: '[--bind HOST:PORT] [--tls-cert FILE --tls-key FILE] [--host-identity UID|SID] [--unsafe-http]',
   },
   access: {
@@ -57,21 +66,21 @@ const topics: Readonly<Record<string, HelpTopic>> = {
     },
   },
   provider: {
-    summary: '配置 AI 服务和默认模型',
+    summary: '配置 Provider 和默认模型',
     actions: {
       add: [
         '[<provider>] [--name NAME] [--base-url URL] [--protocol openai-responses|openai-chat|anthropic|gemini] [--models ID[,ID...]] [--default ID | --model ID] [--api-key-stdin | --credential-ref env:NAME | --no-auth] [--no-probe] [--json]',
-        '连接服务商并选择默认模型。交互模式下可直接运行。--no-auth 适用于本机回环端点。',
+        '连接 Provider 并选择默认模型。交互模式下可直接运行。--no-auth 适用于本机回环端点。',
         'saturn provider add',
       ],
-      list: ['[--json]', '列出已配置的服务和模型。'],
+      list: ['[--json]', '列出已配置的 Provider 和模型。'],
       use: ['[<provider/model>]', '设置默认模型。'],
       test: [
         '[<provider/model>] [--config FILE] [--vision] [--json]',
         '测试模型连接。使用 --vision 发送合成图片验证视觉输入。',
       ],
-      remove: ['<provider> [--keep-config]', '移除服务或只移除密钥。'],
-      rename: ['<old> <new>', '重命名服务并保留密钥引用。'],
+      remove: ['<provider> [--keep-config]', '移除 Provider 或只移除密钥。'],
+      rename: ['<old> <new>', '重命名 Provider 并保留密钥引用。'],
     },
   },
   config: {
@@ -108,23 +117,23 @@ const topics: Readonly<Record<string, HelpTopic>> = {
     },
   },
   skill: {
-    summary: '查看和管理技能',
+    summary: '查看和管理 Skill',
     actions: {
-      list: ['[--json]', '列出已安装的技能。'],
-      show: ['<name> [--json]', '查看指定技能的元信息、资源与 SKILL.md 内容。'],
-      check: ['[path] [--json]', '校验指定技能目录或所有已安装本地技能的 SKILL.md。'],
+      list: ['[--json]', '列出已安装的 Skill。'],
+      show: ['<name> [--json]', '查看指定 Skill 的元信息、资源与 SKILL.md 内容。'],
+      check: ['[path] [--json]', '校验指定目录或所有本地 Skill 的 SKILL.md。'],
       add: [
         '<local-path | git-url | github:owner/repo[/subpath]> [--scope user|project] [--name <alias>] [--force] [--json]',
-        '从目录或仓库安装技能。',
+        '从目录或仓库安装 Skill。',
       ],
-      remove: ['<name> [--scope user|project] [--json]', '移除技能。'],
+      remove: ['<name> [--scope user|project] [--json]', '移除 Skill。'],
     },
   },
   mode: {
     summary: '查看和管理 Mode 包',
     actions: {
       list: ['[--json]', '列出内置 Mode 和已安装的 Mode 包。'],
-      show: ['<name|ref> [--json]', '查看内置或已安装 Mode 的详细信息、插件与沙箱配置。'],
+      show: ['<name|ref> [--json]', '查看内置或已安装 Mode 的详细信息、插件与 Sandbox 配置。'],
       create: [
         '<name> [--dir <path>] [--mode-id <id>] [--json]',
         '创建包含清单、提示词、插件和 Skill 的 Mode 包骨架。',
@@ -138,27 +147,27 @@ const topics: Readonly<Record<string, HelpTopic>> = {
     },
   },
   sandbox: {
-    summary: '查看和清理隔离环境',
+    summary: '查看和清理 Sandbox',
     actions: {
-      list: ['[--session <id>] [--json]', '查看隔离环境与磁盘占用。'],
+      list: ['[--session <id>] [--json]', '查看 Sandbox 与磁盘占用。'],
       clean: [
         '[--all | --older-than <hours>] [--dry-run] [--yes] [--session <id>] [--json]',
-        '清理隔离环境。用 --dry-run 预览；非交互强制清理运行中的容器需 --yes。',
+        '清理 Sandbox。用 --dry-run 预览；非交互强制清理运行中的容器需 --yes。',
       ],
     },
   },
-  doctor: { summary: '检查运行环境、用户配置和已安装的 Mode 包', options: '[--json]' },
+  doctor: { summary: '检查环境、配置和 Mode', options: '[--json]' },
   session: {
-    summary: '查看或新建对话',
+    summary: '查看或新建 Session',
     actions: {
-      list: ['[--json]', '查看最近的对话。'],
-      new: ['[--title <title>] [--json]', '新建对话。', 'saturn session new --title "New session"'],
+      list: ['[--json]', '查看最近的 Session。'],
+      new: ['[--title <title>] [--json]', '新建 Session。', 'saturn session new --title "New session"'],
     },
   },
   run: {
-    summary: '查看和管理任务',
+    summary: '查看和管理 Run',
     actions: {
-      list: ['[--json]', '查看最近 50 个对话各自的最后一项任务。'],
+      list: ['[--json]', '查看最近 50 个 Session 各自的最后一个 Run。'],
       show: ['<id> [--json]', '查看任务详情。'],
       attach: ['<id> [--json]', '跟踪任务进度。'],
       wait: ['<id> [--timeout-ms <ms>] [--json]', '等待任务结束。'],
@@ -167,24 +176,47 @@ const topics: Readonly<Record<string, HelpTopic>> = {
   },
 };
 
+type HelpSection = { title: string; rows: readonly (readonly [string, string])[] };
+function group(title: string, ...names: string[]): HelpSection {
+  return { title, rows: names.map((name) => [name, topics[name]!.summary]) };
+}
+
+export const helpSections: HelpSection[] = [
+  {
+    title: 'Quick start',
+    rows: [
+      ['saturn', '打开 TUI'],
+      ['saturn provider add', '连接 Provider'],
+      ['saturn --session ID', '打开 Session'],
+      ['saturn --remote ALIAS', '远程连接'],
+      ['saturn --version, -v', '显示版本'],
+    ],
+  },
+  {
+    title: 'Options',
+    rows: [
+      ['-C, --workspace DIR', '指定工作区'],
+      ['--mode MODE', '选择 Mode'],
+      ['--profile PROFILE', '选择 Profile'],
+      ['--task-profile NAME', 'Task Profile'],
+      ['--skill SKILL', '可重复指定 Skill'],
+      ['--config FILE', '指定 TOML 配置'],
+    ],
+  },
+  group('Session & Run', 'session', 'run', 'exec', 'submit', 'steer'),
+  group('Host & Workspace', 'hosts', 'status', 'shutdown', 'sandbox', 'doctor'),
+  group('Configuration', 'provider', 'config', 'mode', 'skill', 'mcp'),
+  group('Remote & Updates', 'serve', 'access', 'update'),
+];
+
 export const help = [
   'Saturn · 本地 AI 工作台',
   '',
-  '  saturn                 打开工作台',
-  '  saturn provider add    连接 AI 服务',
-  '  saturn --session ID    打开已有对话',
-  '  saturn --remote ALIAS   按成员角色打开远程工作台',
-  '  saturn --version, -v   显示版本',
-  '',
-  '  -C, --workspace DIR    指定工作区',
-  '  --mode MODE            选择工作台模式',
-  '  --profile PROFILE      选择主模型配置',
-  '  --task-profile NAME    选择任务配置',
-  '  --skill SKILL           启用 Skill，可重复传入',
-  '  --config FILE           为本地工作台、exec、submit 或 host 指定 TOML 配置',
-  '',
-  ...Object.entries(topics).map(([name, { summary }]) => '  saturn ' + name.padEnd(16) + summary),
-  '',
+  ...helpSections.flatMap(({ title, rows }, i) => [
+    title,
+    ...rows.map(([name, summary]) => '  ' + (i < 2 ? name : 'saturn ' + name).padEnd(24) + summary),
+    '',
+  ]),
   '运行 saturn help mcp 或 saturn mcp --help 查看命令用法。',
   '脚本参数和退出码见 saturn --advanced-help。',
 ].join('\n');

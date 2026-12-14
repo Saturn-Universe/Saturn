@@ -56,7 +56,12 @@ export function terminalLease(root: string) {
     });
   return {
     async attach(status: import('@saturn-universe/protocol').HostStatusSnapshot) {
-      if (closed || !status.exitPolicy || (epoch === status.epoch && socket && !socket.destroyed)) return;
+      if (
+        closed ||
+        (!status.exitPolicy && !status.hostPid) ||
+        (epoch === status.epoch && socket && !socket.destroyed)
+      )
+        return;
       const { endpoint, privateFallback } = resolveHostEndpoint(root);
       if (privateFallback && (await privateIpcDirectoryState(privateFallback.directory)) !== 'ready') return;
       if (closed) return;

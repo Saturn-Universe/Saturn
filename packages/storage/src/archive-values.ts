@@ -16,7 +16,7 @@ interface Directory {
   sizes: number[];
 }
 type DecodedGroup =
-  | { keys: string[]; columns: Uint32Array[]; nullPrototype: boolean }
+  | { keys: string[]; columns: Uint32Array[]; load: (index: number) => Uint32Array; nullPrototype: boolean }
   | { offsets: Uint32Array; children: Uint32Array };
 const magic = Buffer.from('SATPACK1');
 const checksum = (bytes: Buffer) => createHash('sha256').update(bytes).digest();
@@ -148,21 +148,61 @@ export function verifyArchive(data: Buffer) {
     throw new Error('Invalid Saturn archive digest');
 }
 
+// Only pass a standalone allocation privately owned by the caller.
+export function releaseBlock(block: Buffer | Uint32Array) {
+  if (block.byteLength >= 512 * 1024 && block.byteOffset === 0 && block.buffer instanceof ArrayBuffer)
+    (block.buffer as ArrayBuffer & { transfer(length: number): ArrayBuffer }).transfer(0);
+}
+
+export function indexArchiveRows(locations: Uint32Array, groups: number) {
+  // Pack the shape and its row into the original shape vector when
+  // even the worst-case row fits. Wide layouts keep separate full-width
+  // arrays. This affects only the reader, never the serialized archive.
+  const counts = new Uint32Array(groups);
+  const bits = 32 - Math.clz32(counts.length - 1);
+  const wide = bits >= 32 || locations.length > 2 ** (32 - bits);
+
+  const shapeMask = wide ? 0xffffffff : 2 ** bits - 1;
+  const wideRows = wide ? new Uint32Array(locations.length) : undefined;
+  for (let i = 0; i < locations.length; i++) {
+    const shape = locations[i]!;
+    if (shape >= counts.length) throw new Error('Invalid archive shape');
+    const row = counts[shape]!;
+    counts[shape] = row + 1;
+    if (wideRows) wideRows[i] = row;
+    else locations[i] = (row << bits) | shape;
+  }
+  return { shift: bits, shapeMask, wideRows };
+}
+
 export class ArchiveReader {
+  private readonly stringCount: number;
   private readonly strings: (token: number) => string;
   private readonly primitives: Primitive[];
-  private readonly shapes: Uint32Array;
-  private readonly rows: Uint32Array;
-  private readonly groups: DecodedGroup[];
-  readonly roots: Uint32Array;
+  private readonly locations: Uint32Array;
+  private readonly shapeMask: number;
+  private readonly shift: number;
+  private readonly wideRows?: Uint32Array;
+  private readonly groups: (DecodedGroup | undefined)[];
+  private readonly decodeGroup: (shape: number) => DecodedGroup;
+  private readonly decodeRoots: () => Uint32Array;
+  private rootVector?: Uint32Array;
 
-  constructor(data: Buffer) {
+  get roots() {
+    return (this.rootVector ??= this.decodeRoots());
+  }
+
+  private readonly blocks: (Buffer | Uint32Array)[];
+
+  constructor(data: Buffer, ownership: 'borrow' | 'consume' = 'borrow') {
     verifyArchive(data);
     const structureSize = data.readUInt32LE(8);
     if (16 + structureSize + data.readUInt32LE(12) + 32 !== data.length)
       throw new Error('Invalid archive lengths');
     const structure = expandArchive(data.subarray(16, 16 + structureSize));
     const text = expandArchive(data.subarray(16 + structureSize, -32));
+    if (ownership === 'consume') releaseBlock(data);
+    this.blocks = [structure, text];
     let offset = 4 + structure.readUInt32LE(0);
     const directory = JSON.parse(structure.toString('utf8', 4, offset)) as Directory;
     const parts = directory.sizes.map((size) => {
@@ -171,71 +211,131 @@ export class ArchiveReader {
       return part;
     });
     if (offset !== structure.length) throw new Error('Invalid Saturn archive directory');
-    const vector = (id: number, delta = false) => decodeVector(parts[id]!, delta);
-    this.strings = unpackStrings(
-      parts[directory.ids]!,
-      vector(directory.idSizes),
-      text,
-      vector(directory.textSizes),
-    );
+    const vector = (id: number, delta = false) => {
+      const values = decodeVector(parts[id]!, delta);
+      if (values.byteLength >= 512 * 1024) this.blocks.push(values);
+      return values;
+    };
+    const idSizes = vector(directory.idSizes);
+    const textSizes = vector(directory.textSizes);
+    this.stringCount = idSizes.length + textSizes.length;
+    this.strings = unpackStrings(parts[directory.ids]!, idSizes, text, textSizes);
     this.primitives = JSON.parse(parts[directory.primitives]!.toString());
-    this.shapes = vector(directory.shapes);
-    this.roots = vector(directory.roots, true);
-    this.groups = directory.groups.map((group) => {
+    this.locations = vector(directory.shapes);
+    // Indexed queries already have row tokens and need no table scan.
+    this.decodeRoots = () => vector(directory.roots, true);
+    // Most nested event and projection shapes are never read during startup.
+    // Keep their original vectors packed until a query needs that shape.
+    this.groups = new Array(directory.groups.length);
+    this.decodeGroup = (shape) => {
+      const group = directory.groups[shape]!;
       if ('keys' in group) {
         const keys = group.keys.map((key) => this.strings(key / 3));
+        // A history page often needs only the actor and payload of an
+        // event. Leave the other encoded vectors in the archive until used.
+        const columns: Uint32Array[] = [];
         return {
           keys,
           // Use V8 shared shapes for repeated records, but never invoke the legacy prototype setter.
           nullPrototype: keys.includes('__proto__'),
-          columns: group.cols.map((col) => vector(col, true)),
+          columns,
+          load: (index) => (columns[index] = vector(group.cols[index]!, true)),
         };
       }
       const lengths = vector(group.lengths);
       const offsets = new Uint32Array(lengths.length + 1);
       for (let i = 0; i < lengths.length; i++) offsets[i + 1] = offsets[i]! + lengths[i]!;
       return { offsets, children: vector(group.data, true) };
-    });
-    const counts = this.groups.map(() => 0);
-    this.rows = this.shapes.map((id) => {
-      const next = counts[id]!;
-      counts[id] = next + 1;
-      return next;
-    });
+    };
+    const index = indexArchiveRows(this.locations, directory.groups.length);
+    this.shift = index.shift;
+    this.shapeMask = index.shapeMask;
+    if (index.wideRows) {
+      this.wideRows = index.wideRows;
+      this.blocks.push(index.wideRows);
+    }
+  }
+
+  private shape(node: number) {
+    if (node >= this.locations.length) throw new Error('Invalid archive node');
+    return (this.locations[node]! & this.shapeMask) >>> 0;
+  }
+  private row(node: number) {
+    return this.wideRows ? this.wideRows[node]! : this.locations[node]! >>> this.shift;
+  }
+
+  // A one-shot bulk reader owns these large zlib allocations. Release
+  // them before verification and compression overlap. Never detach a
+  // pooled buffer or the caller's archive.
+  dispose() {
+    for (const block of this.blocks) releaseBlock(block);
+  }
+
+  private group(shape: number) {
+    return (this.groups[shape] ??= this.decodeGroup(shape));
   }
 
   // Inspect dictionary keys without expanding the referenced subtrees.
   entries(token: number): [string, number][] {
     const node = Math.floor(token / 3);
-    const shape = this.shapes[node]!;
+    const shape = this.shape(node);
     if (token % 3 !== 2 || !shape) throw new Error('Expected archive dictionary');
-    const group = this.groups[shape]!;
-    const row = this.rows[node]!;
-    if ('columns' in group) return group.keys.map((key, i) => [key, group.columns[i]![row]!]);
+    const group = this.group(shape);
+    const row = this.row(node);
+    if ('columns' in group)
+      return group.keys.map((key, i) => [key, (group.columns[i] ?? group.load(i))[row]!]);
     const result: [string, number][] = [];
     for (let i = group.offsets[row]!; i < group.offsets[row + 1]!; i += 2)
       result.push([String(this.get(group.children[i]!)), group.children[i + 1]!]);
     return result;
   }
 
+  // Canonical JSON cells have already round-tripped through JSON.stringify
+  // at compaction. Keep arrays (event paths) and strings (zstd) in SQL.
+  jsonObjectToken(token: number) {
+    const node = Math.floor(token / 3);
+    if (token % 3 !== 2 || this.shape(node) !== 0) return;
+    const group = this.group(0);
+    const row = this.row(node);
+    if ('children' in group && group.offsets[row + 1] === group.offsets[row]! + 1) {
+      const child = group.children[group.offsets[row]!]!;
+      if (child % 3 === 2 && this.shape(Math.floor(child / 3))) return child;
+    }
+  }
+
+  hasToken(token: number) {
+    const index = Math.floor(token / 3);
+    return token % 3 === 0
+      ? index < this.stringCount
+      : token % 3 === 1
+        ? index < this.primitives.length
+        : index < this.locations.length;
+  }
+
+  isText(token: number, nullable: boolean) {
+    if (token % 3 === 0) return token / 3 < this.stringCount;
+    return nullable && token % 3 === 1 && this.primitives[Math.floor(token / 3)] === null;
+  }
+
   // Row columns can be indexed without decoding an event body.
   column(token: number, index: number): number {
     const node = Math.floor(token / 3);
-    const group = this.groups[this.shapes[node]!]!;
+    const group = this.group(this.shape(node));
     if (!('columns' in group)) throw new Error('Expected an archive row');
-    return group.columns[index]![this.rows[node]!]!;
+    return (group.columns[index] ?? group.load(index))[this.row(node)]!;
   }
 
   get(token: number): unknown {
     const index = Math.floor(token / 3);
     if (token % 3 === 0) return this.strings(index);
     if (token % 3 === 1) return this.primitives[index];
-    const shape = this.shapes[index]!;
-    const group = this.groups[shape]!;
-    const row = this.rows[index]!;
+    const shape = this.shape(index);
+    const group = this.group(shape);
+    const row = this.row(index);
     if ('columns' in group) {
       const result: Record<string, unknown> = group.nullPrototype ? Object.create(null) : {};
-      for (let i = 0; i < group.keys.length; i++) result[group.keys[i]!] = this.get(group.columns[i]![row]!);
+      for (let i = 0; i < group.keys.length; i++)
+        result[group.keys[i]!] = this.get((group.columns[i] ?? group.load(i))[row]!);
       return result;
     }
     const start = group.offsets[row]!;

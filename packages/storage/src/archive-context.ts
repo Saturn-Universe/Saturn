@@ -1,5 +1,8 @@
 import type { ProjectionState } from '@saturn-universe/projections';
-import type { Database } from './driver.js';
+import type { Database, ReadDatabase } from './driver.js';
+
+// The temporary clock lives with the connection, including across compactions.
+export const sessionClocks = new WeakSet<ReadDatabase>();
 
 export interface ArchiveContext {
   readonly base: ProjectionState;

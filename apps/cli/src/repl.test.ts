@@ -140,6 +140,8 @@ let selectSatelliteHandler: ((memberId: string) => void | Promise<void>) | undef
 let detachHandler: (() => void) | undefined;
 let exitHandler: (() => void) | undefined;
 let interruptHandler: (() => void) | undefined;
+let navigateCold: (line: string) => boolean;
+let steerHandler: Parameters<import('./tui.js').OrbitalTui['onSteer']>[0] | undefined;
 let immediateHandler: ((line: string) => void) | undefined;
 let olderHistoryHandler: (() => void) | undefined;
 const approval = vi.fn();
@@ -189,6 +191,7 @@ beforeEach(() => {
     detachHandler = undefined;
     exitHandler = undefined;
     interruptHandler = undefined;
+    steerHandler = undefined;
     immediateHandler = undefined;
     olderHistoryHandler = undefined;
     return {
@@ -221,13 +224,18 @@ beforeEach(() => {
       onImmediateSubmission(handler: (line: string) => void) {
         immediateHandler = handler;
       },
-      onSteer() {},
+      onSteer(handler: typeof steerHandler) {
+        steerHandler = handler;
+      },
       showSideQuestion() {},
       showInfoOverlay: vi.fn((_title: string, load: (signal: AbortSignal) => Promise<string>) => {
         void load(new AbortController().signal).then((text) => appendEntry('system', text));
       }),
       openProviderWizard: vi.fn(async () => ({ saved: false })),
       closeSideQuestion() {},
+      onNavigation(handler: (line: string) => boolean) {
+        navigateCold = handler;
+      },
       onInterrupt(handler: () => void) {
         interruptHandler = handler;
       },
@@ -283,6 +291,33 @@ it('shows only the requested archived conversation before Host readiness and rep
     expect(showHistoryPreview).toHaveBeenLastCalledWith([]);
     expect(model.startupDraft).toBeUndefined();
     expect(mocks.send.mock.calls.filter(([, command]) => command.type === 'run.submit')).toHaveLength(1);
+  } finally {
+    boot.resolve({ owned: false, status: hostStatusFixture({}) });
+    await repl;
+  }
+});
+
+it('browses a read-only excerpt while a draft waits without switching or sending to another session', async () => {
+  const boot = deferred<ManagedHost>();
+  mocks.ensureHost.mockReturnValueOnce(boot.promise);
+  submissions = ['draft with destination', null];
+  const repl = startRepl({ workdir: process.cwd() });
+  try {
+    await vi.waitFor(() => expect(model.startupDraft).toBe('draft with destination'));
+    mocks.ensureHost.mock.calls[0]![1].onStartupPreview([
+      { sessionId: 'peek', messages: [{ role: 'assistant', text: 'archived answer' }] },
+    ]);
+    promptChoice.mockResolvedValueOnce('peek');
+    expect(navigateCold('/resume')).toBe(true);
+    await vi.waitFor(() =>
+      expect(appendEntry).toHaveBeenCalledWith('system', expect.stringContaining('archived answer')),
+    );
+    expect(model.startupDraft).toBe('draft with destination');
+    expect(model.startupSelection).toBeUndefined();
+    expect(model.sessionId).toBeUndefined();
+    interruptHandler!();
+    await vi.waitFor(() => expect(restoreInput).toHaveBeenCalledWith('draft with destination'));
+    expect(mocks.send).not.toHaveBeenCalled();
   } finally {
     boot.resolve({ owned: false, status: hostStatusFixture({}) });
     await repl;
@@ -1748,7 +1783,7 @@ it('keeps usage telemetry with its own member across navigation and partial prog
 
   const footers: string[] = [];
   const captureFooter = () => {
-    const { lines } = renderOrbitalFrame(model, 120, 18);
+    const { lines } = renderOrbitalFrame({ ...model, showDetails: true }, 120, 18);
     footers.push(lines.find((line) => line.includes('CTX ') && line.includes('CACHE ')) ?? '');
   };
   const main = {
@@ -2383,12 +2418,16 @@ it('refreshes sandbox.activeContainers via host.status during active runs and re
     hostContainers = 1;
     progress(output, { position: '1', type: 'run.started' });
     await vi.waitFor(() => expect(model.sandbox?.activeContainers).toBe(1));
-    expect(renderOrbitalFrame(model, 120, 22).lines.join('\n')).toContain('docker · 1 container');
+    expect(renderOrbitalFrame({ ...model, showSidebar: true }, 120, 22).lines.join('\n')).toContain(
+      'docker · 1 container',
+    );
 
     hostContainers = 2;
     progress(output, { position: '2', type: 'turn.started', memberId: 'worker-1' });
     await vi.waitFor(() => expect(model.sandbox?.activeContainers).toBe(2));
-    expect(renderOrbitalFrame(model, 120, 22).lines.join('\n')).toContain('docker · 2 containers');
+    expect(renderOrbitalFrame({ ...model, showSidebar: true }, 120, 22).lines.join('\n')).toContain(
+      'docker · 2 containers',
+    );
 
     hostContainers = 0;
     return { cursor: '2', status: 'completed' };
@@ -2397,7 +2436,9 @@ it('refreshes sandbox.activeContainers via host.status during active runs and re
   submissions = ['sandbox task', null];
   await startRepl({ workdir: process.cwd() });
   expect(model.sandbox?.activeContainers).toBe(0);
-  expect(renderOrbitalFrame(model, 120, 22).lines.join('\n')).toContain('docker · 0 containers');
+  expect(renderOrbitalFrame({ ...model, showSidebar: true }, 120, 22).lines.join('\n')).toContain(
+    'docker · 0 containers',
+  );
 });
 
 it('replays ledger, skill, and web blocks uniformly in subagent history without switching noise', async () => {
@@ -2482,6 +2523,55 @@ it('replays ledger, skill, and web blocks uniformly in subagent history without 
     expect.objectContaining({ kind: 'web', tone: 'error', text: '✕ FETCH · api.example.test · HTTP 403' }),
   ]);
   expect(appendEntry).not.toHaveBeenCalledWith('system', expect.stringContaining('Switched to session'));
+});
+
+it('withdraws keyboard steering before dispatch and never cancels an in-flight Host command', async () => {
+  let finish!: () => void;
+  mocks.attach.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = () => resolve({ cursor: '1', status: 'completed' });
+      }),
+  );
+  const done = startRepl({ workdir: process.cwd() });
+  await vi.waitFor(() => expect(finish).toBeDefined());
+  try {
+    const before = new AbortController();
+    before.abort();
+    const cancelled = steerHandler!('withdraw', before.signal);
+    await expect(cancelled).resolves.toBe(false);
+    expect(mocks.send.mock.calls.map(([, command]) => command.type)).not.toContain('run.steer');
+    const after = new AbortController();
+    const send = mocks.send.getMockImplementation()!;
+    mocks.send.mockImplementation(async (root, command, ...rest) => {
+      if (command.type === 'run.steer') return { runId: 'run-1', accepted: true };
+      if (command.type === 'run.withdraw') return { withdrawn: true };
+      return send(root, command, ...rest);
+    });
+    const recall = await steerHandler!('still pending', new AbortController().signal);
+    expect(typeof recall).toBe('function');
+    if (typeof recall === 'function') await expect(recall()).resolves.toBe(true);
+    const id = mocks.send.mock.calls.find(([, cmd]) => cmd.type === 'run.steer')?.[2]?.commandId;
+    expect(id).toBeTruthy();
+    expect(mocks.send).toHaveBeenCalledWith(expect.any(String), {
+      type: 'run.withdraw',
+      runId: 'run-1',
+      steeringId: id,
+    });
+    mocks.send.mockImplementation(async (root, command, ...rest) => {
+      if (command.type === 'run.steer') {
+        after.abort();
+        throw new CliError('HOST_DISCONNECTED');
+      }
+      return send(root, command, ...rest);
+    });
+    await expect(steerHandler!('sent', after.signal)).resolves.toBe('unknown');
+    expect(after.signal.aborted).toBe(true);
+    expect(mocks.send.mock.calls.map(([, command]) => command.type)).not.toContain('run.cancel');
+  } finally {
+    finish();
+    await done;
+  }
 });
 
 it('cancels the active run via single Esc soft interrupt and drains queued messages in order', async () => {

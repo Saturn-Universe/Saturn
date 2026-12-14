@@ -1,7 +1,15 @@
-import { buildQueryImage, readQueryImage, writeQueryImage } from './archive-image-cache.js';
+import {
+  packWhileChecking,
+  buildQueryImage,
+  readQueryImage,
+  writeQueryImage,
+} from './archive-image-cache.js';
+import { ArchiveReader } from './archive-values.js';
+import { columnArchives, projectedFields } from './archive-columns.js';
 import { createHash } from 'node:crypto';
 import { previewSchema } from './archive-preview.js';
-import { existsSync } from 'node:fs';
+import { sessionClocks } from './archive-context.js';
+import { closeSync, existsSync } from 'node:fs';
 import { deserialize, serialize } from 'node:v8';
 import { Sqlite, type Database, type SqlValue } from './driver.js';
 import {
@@ -84,11 +92,23 @@ function startFingerprint(db: Database) {
 // Certify the freshly built base before any live data is applied. Even if the
 // cache was lost after many writes, its replacement remains reusable on the
 // next edit. Run this outside the durable write transaction.
-export function verifyPreparedBase(db: Database, check: (db: Database) => void) {
-  const prepared = connections.get(db)?.prepared;
+export async function verifyPreparedBase(db: Database, check: (db: Database) => void) {
+  const connection = connections.get(db);
+  const prepared = connection?.prepared;
   if (!prepared) return;
-  check(db);
-  prepared.plan.verified = finishFingerprint(db, startFingerprint(db));
+  const fd = prepared.fd;
+  prepared.fd = undefined;
+  try {
+    const verified = finishFingerprint(db, startFingerprint(db));
+    if (fd !== undefined && connection.key)
+      await packWhileChecking(connection.filename, connection.key, fd, { ...prepared.plan, verified }, () =>
+        check(db),
+      );
+    else check(db);
+    prepared.plan.verified = verified;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 export function markQueryImageVerified(db: Database) {
@@ -108,12 +128,27 @@ export function hasQueryBase(db: Database) {
   return !!(connection?.plan || connection?.prepared);
 }
 
-function prepareBase(disk: Database, filename: string, key: Buffer, preview?: PreviewSink) {
+function prepareBase(
+  disk: Database,
+  filename: string,
+  key: Buffer,
+  preview?: PreviewSink,
+  concurrent = false,
+) {
   if (process.platform === 'win32') return;
   const bytes = disk.prepare('SELECT data FROM saturn_archive WHERE id=1').get()?.data;
   if (!Buffer.isBuffer(bytes) || !bytes.subarray(-32).equals(key)) return;
   try {
-    return buildQueryImage(filename, (db) => buildQueryTables(db, bytes, preview));
+    return buildQueryImage(
+      filename,
+      (db) => {
+        const reader = new ArchiveReader(bytes, 'consume');
+        // This SELECT returned a private BLOB. The reader now owns separate
+        // decoded blocks. Hydration checks the durable bytes again under lock.
+        return buildQueryTables(db, reader, preview);
+      },
+      concurrent,
+    );
   } catch (error) {
     // A filesystem may prohibit named scratch files or writing after unlink.
     // Let SQLite choose its normal temporary directory in that case.
@@ -132,6 +167,7 @@ export function connectHistory(
   readonly = false,
   cacheMinBytes?: number,
   preview?: PreviewSink,
+  options?: { parallelVerification: boolean },
 ): Database {
   if (!existsSync(filename) && !readonly) return new Sqlite(filename);
   const disk = new Sqlite(filename, { readonly, fileMustExist: true });
@@ -147,7 +183,7 @@ export function connectHistory(
       if (Buffer.isBuffer(row?.digest)) {
         key = Buffer.from(row.digest);
         cached = readQueryImage(filename, key);
-        if (!cached) prepared = prepareBase(disk, filename, key, preview);
+        if (!cached) prepared = prepareBase(disk, filename, key, preview, options?.parallelVerification);
       }
     }
   } finally {
@@ -173,6 +209,7 @@ export function connectHistory(
     });
     return db;
   } catch (error) {
+    if (prepared?.fd !== undefined) closeSync(prepared.fd);
     db.close();
     throw error;
   }
@@ -232,7 +269,7 @@ export function hydrateArchive(db: Database, source = db): void {
     });
   }
   // Re-check inside the transaction: a compactor can replace the base after connect.
-  const digest = bytes.subarray(-32);
+  const digest = Buffer.from(bytes.subarray(-32));
   if (hasQueryBase(db) && !connection.key?.equals(digest)) throw new Error('Stale query image');
   const prepared = connection.prepared;
   const image =
@@ -240,19 +277,13 @@ export function hydrateArchive(db: Database, source = db): void {
     (connection.key
       ? (plan: StartupState) => {
           connection.building = plan;
-          connection.pending = writeQueryImage(connection.filename, Buffer.from(digest), db, plan);
+          connection.pending = writeQueryImage(connection.filename, digest, db, plan);
         }
       : undefined);
-  const layout = restoreHistory(db, bytes, changes, image, connection.preview);
+  const layout = restoreHistory(db, bytes, changes, image, connection.preview, 'consume');
   if (prepared?.blocks) {
     connection.building = prepared.plan;
-    connection.pending = writeQueryImage(
-      connection.filename,
-      Buffer.from(digest),
-      db,
-      prepared.plan,
-      prepared.blocks,
-    );
+    connection.pending = writeQueryImage(connection.filename, digest, db, prepared.plan, prepared.blocks);
     prepared.blocks = undefined;
   }
   if (signature && !connection.enforcingOverlay) {
@@ -263,7 +294,8 @@ export function hydrateArchive(db: Database, source = db): void {
 }
 
 function trackArchiveWrites(db: Database, layout: ReturnType<typeof restoreHistory>) {
-  db.exec('CREATE INDEX IF NOT EXISTS archive_session_time ON events(session_id,occurred_at)');
+  if (!sessionClocks.has(db))
+    db.exec('CREATE INDEX IF NOT EXISTS archive_session_time ON events(session_id,occurred_at)');
   db.function(
     'saturn_encode_row',
     { deterministic: true, varargs: true, safeIntegers: true },
@@ -272,9 +304,11 @@ function trackArchiveWrites(db: Database, layout: ReturnType<typeof restoreHisto
   for (const { name, columns, rowKey } of layout) {
     const table = quoteIdentifier(name);
     const key = quoteIdentifier(rowKey);
-    const fields = (rowKey === 'rowid' ? ['rowid', ...columns] : columns).map(
-      (col) => 'NEW.' + quoteIdentifier(col),
-    );
+    const projected = columnArchives.has(db) ? projectedFields(name) : undefined;
+    const fields = (rowKey === 'rowid' ? ['rowid', ...columns] : columns).map((col) => {
+      const value = 'NEW.' + quoteIdentifier(col);
+      return projected?.includes(col) ? 'saturn_expand_cell(' + value + ')' : value;
+    });
     const write = (row: string, data: string) => `INSERT INTO saturn_overlay(table_name,row_key,row_data)
       VALUES('${name}',${row}.${key},${data}) ON CONFLICT(table_name,row_key) DO UPDATE SET row_data=excluded.row_data;`;
     for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {

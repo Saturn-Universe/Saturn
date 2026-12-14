@@ -680,6 +680,13 @@ it('selects the latest session usage by its full SQLite event position regardles
   const db = new Sqlite(f.filename, { readonly: true });
   try {
     const reader = createProjectionReaders(db, () => snapshot);
+    const reads = new Set<string>();
+    snapshot.state.models = new Proxy(snapshot.state.models, {
+      get(target, key) {
+        reads.add(String(key));
+        return Reflect.get(target, key);
+      },
+    });
     for (const direction of ['OFF', 'ON']) {
       db.pragma(`reverse_unordered_selects=${direction}`);
       expect(reader.sessionUsage(f.route.sessionId)).toMatchObject({
@@ -687,6 +694,7 @@ it('selects the latest session usage by its full SQLite event position regardles
         total: { inputTokens: 40, outputTokens: 30, requests: 2 },
         avgOutputTokensPerSec: 6,
       });
+      expect(reads.size).toBe(1);
     }
   } finally {
     db.close();

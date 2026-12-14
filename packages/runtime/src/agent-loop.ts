@@ -244,6 +244,7 @@ type SteeringCommand = Extract<HostCommand, { type: 'run.steer' }> & { readonly 
 interface TurnSteering {
   readonly input: AgentInput;
   readonly pending: Map<CommandId, SteeringCommand>;
+  consuming?: CommandId | undefined;
   accepting: boolean;
   attempt?: AbortController | undefined;
 }
@@ -275,6 +276,9 @@ export function createAgentLoop(d: AgentLoopDependencies) {
 
   async function appendSteering(turn: TurnSteering, route: AgentExecutionScope): Promise<void> {
     for (const [commandId, command] of [...turn.pending]) {
+      if (!turn.pending.has(commandId)) continue;
+      // Withdrawal cannot race the durable append once consumption has begun.
+      turn.consuming = commandId;
       await d.journal.append(
         `steer:${commandId}`,
         [
@@ -295,6 +299,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         command,
       );
       turn.pending.delete(commandId);
+      turn.consuming = undefined;
     }
   }
 
@@ -1903,12 +1908,22 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       turn.pending.set(commandId, command);
       turn.attempt?.abort();
     },
+    withdrawSteering(agentSessionId: AgentSessionId, runId: RunId, steeringId: string) {
+      const turn = steering.get(agentSessionId);
+      return (
+        !!turn &&
+        turn.input.runId === runId &&
+        turn.consuming !== steeringId &&
+        turn.pending.delete(steeringId as CommandId)
+      );
+    },
     clearSteering(runId: RunId) {
       for (const [agentSessionId, turn] of steering) {
         if (turn.input.runId === runId) steering.delete(agentSessionId);
       }
     },
-  } satisfies AgentLoop & Record<'steer' | 'clearSteering' | 'interruptForDelivery', unknown>;
+  } satisfies AgentLoop &
+    Record<'steer' | 'clearSteering' | 'withdrawSteering' | 'interruptForDelivery', unknown>;
 
   function elapsedBudget(
     maxWallTimeMs: number | undefined,

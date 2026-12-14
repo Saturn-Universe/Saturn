@@ -1,3 +1,4 @@
+import { openSync, closeSync } from 'node:fs';
 import { describe, it, expect, vi } from 'vitest';
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, rmdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -33,11 +34,14 @@ import {
 } from '../dist/index.js';
 import { writeFixtureBackupManifest } from '../test/backup-fixtures.js';
 import { Sqlite } from './driver.js';
-import { buildQueryTables, captureHistory } from './history-archive.js';
+import { CausalIndex } from './journal-causality.js';
+import { readSessionList } from './queries.js';
+import { restoreHistory, buildQueryTables, captureHistory } from './history-archive.js';
 import {
   connectHistory,
   hydrateArchive,
   openHistoryReader,
+  packedSchema,
   pendingQueryImage,
   markQueryImageVerified,
   verifiedQueryImage,
@@ -76,6 +80,79 @@ function request(epoch: number, events: readonly EventIntent[], seq = 0): Commit
   };
 }
 
+function seedAgent(epoch: number, uri: string, agentId: AgentId): CommitRequest {
+  const createWorkspace = workspace(uri);
+  return request(epoch, [
+    createWorkspace,
+    {
+      ...createWorkspace,
+      id: randomUUID() as EventId,
+      type: 'agent.created',
+      scope: { kind: 'workspace', workspaceId },
+      payload: {
+        agent: {
+          id: agentId,
+          workspaceId,
+          role: 'main',
+          defaultScope: 'session',
+          modeRef: 'm1',
+          createdAt: time,
+        },
+      },
+    },
+  ]);
+}
+function seedSession(
+  epoch: number,
+  sessionId: SessionId,
+  agentId: AgentId,
+  agentSessionId: AgentSessionId,
+  title: string,
+): CommitRequest {
+  const event: EventIntent = {
+    id: randomUUID() as EventId,
+    type: 'session.created',
+    eventVersion: 1,
+    scope: { kind: 'session', workspaceId, sessionId },
+    occurredAt: time,
+    causationId: null,
+    payload: {
+      session: { id: sessionId, workspaceId, title, status: 'open', createdAt: time },
+    },
+  };
+  const events: EventIntent[] = [
+    event,
+    {
+      ...event,
+      id: randomUUID() as EventId,
+      type: 'agent_session.created',
+      scope: { kind: 'agent_session', workspaceId, sessionId, agentId, agentSessionId },
+      payload: {
+        agentSession: {
+          id: agentSessionId,
+          workspaceId,
+          agentId,
+          owner: { scope: 'session', sessionId },
+          status: 'open',
+          createdAt: time,
+        },
+      },
+    },
+    {
+      ...event,
+      id: randomUUID() as EventId,
+      type: 'session.agent.bound',
+      payload: { binding: { sessionId, agentId, agentSessionId, role: 'main' } },
+    },
+  ];
+  return {
+    ...request(epoch, events),
+    expected: [
+      { stream: { kind: 'session', id: sessionId }, lastSeq: 0 },
+      { stream: { kind: 'agent_session', id: agentSessionId }, lastSeq: 0 },
+    ],
+  };
+}
 describe('real worker SQLite commits', () => {
   it('defers a foreign, stale, or unsupported session index to Host recovery', async () => {
     const root = await mkdtemp(path.resolve('.tmp/session-preview-'));
@@ -128,28 +205,7 @@ describe('real worker SQLite commits', () => {
     const sessionId = 'wal-only' as SessionId;
     const seed = await openSqliteStore({ filename: source, instanceId: 'seed' });
     try {
-      const createWorkspace = workspace(pathToFileURL(root).href);
-      await seed.commit(
-        request(seed.epoch, [
-          createWorkspace,
-          {
-            ...createWorkspace,
-            id: randomUUID() as EventId,
-            type: 'agent.created',
-            scope: { kind: 'workspace', workspaceId },
-            payload: {
-              agent: {
-                id: agentId,
-                workspaceId,
-                role: 'main',
-                defaultScope: 'session',
-                modeRef: 'm1',
-                createdAt: time,
-              },
-            },
-          },
-        ]),
-      );
+      await seed.commit(seedAgent(seed.epoch, pathToFileURL(root).href, agentId));
     } finally {
       await seed.close();
     }
@@ -159,49 +215,7 @@ describe('real worker SQLite commits', () => {
 
     const writer = await openSqliteStore({ filename: source, instanceId: 'writer' });
     try {
-      const event: EventIntent = {
-        id: randomUUID() as EventId,
-        type: 'session.created',
-        eventVersion: 1,
-        scope: { kind: 'session', workspaceId, sessionId },
-        occurredAt: time,
-        causationId: null,
-        payload: {
-          session: { id: sessionId, workspaceId, title: 'From WAL', status: 'open', createdAt: time },
-        },
-      };
-      const events: EventIntent[] = [
-        event,
-        {
-          ...event,
-          id: randomUUID() as EventId,
-          type: 'agent_session.created',
-          scope: { kind: 'agent_session', workspaceId, sessionId, agentId, agentSessionId },
-          payload: {
-            agentSession: {
-              id: agentSessionId,
-              workspaceId,
-              agentId,
-              owner: { scope: 'session', sessionId },
-              status: 'open',
-              createdAt: time,
-            },
-          },
-        },
-        {
-          ...event,
-          id: randomUUID() as EventId,
-          type: 'session.agent.bound',
-          payload: { binding: { sessionId, agentId, agentSessionId, role: 'main' } },
-        },
-      ];
-      await writer.commit({
-        ...request(writer.epoch, events),
-        expected: [
-          { stream: { kind: 'session', id: sessionId }, lastSeq: 0 },
-          { stream: { kind: 'agent_session', id: agentSessionId }, lastSeq: 0 },
-        ],
-      });
+      await writer.commit(seedSession(writer.epoch, sessionId, agentId, agentSessionId, 'From WAL'));
       await copyFile(source + '-wal', filename + '-wal');
     } finally {
       await writer.close();
@@ -2090,7 +2104,108 @@ it.each(['todo_write', 'skill'] as const)('reads session pages with %s', async (
   try {
     db.pragma('foreign_keys=OFF');
     const bytes = source.transaction(() => captureHistory(source).encode())();
-    db.transaction(() => buildQueryTables(db, bytes, { rootUri, send }))();
+    const plan = db.transaction(() => buildQueryTables(db, bytes, { rootUri, send }))();
+    db.transaction(() => restoreHistory(db, bytes, new Map(), plan))();
+    for (const [name, order] of [
+      ['events_decoded', 'position'],
+      ['model_requests_decoded', 'generation,request_id'],
+      ['session_messages_decoded', 'generation,message_id'],
+      ['tool_calls_decoded', 'generation,tool_call_id'],
+      ['tool_executions_decoded', 'generation,attempt_id'],
+    ]) {
+      const sql = 'SELECT * FROM ' + name + ' ORDER BY ' + order;
+      expect(db.prepare(sql).safeIntegers().all()).toEqual(source.prepare(sql).safeIntegers().all());
+    }
+    expect(db.prepare('SELECT * FROM archive_causes ORDER BY position').safeIntegers().all()).toEqual(
+      source.prepare('SELECT * FROM causal_facts ORDER BY position').safeIntegers().all(),
+    );
+    // Historical correlation IDs live only in the archive. Both causal
+    // lookup paths must resolve them before attaching a new command.
+    const causal = new CausalIndex(
+      (sql) => db.prepare(sql),
+      () => BigInt(plan.hot.through as string),
+      () => true,
+    );
+    const original = new CausalIndex((sql) => source.prepare(sql));
+    const correlated = source
+      .prepare("SELECT event_id,run_id FROM events WHERE event_type='run.started'")
+      .all();
+    expect(correlated.length).toBeGreaterThan(0);
+    for (const row of correlated) {
+      const id = row.event_id as EventId;
+      const run = String(row.run_id);
+      expect(causal.byId(id)).toEqual(original.byId(id));
+      expect(causal.latest(run, 'runId', run, 'run.started')).toEqual(
+        original.latest(run, 'runId', run, 'run.started'),
+      );
+    }
+    const queryFields = `SELECT run_id,agent_session_id,
+      json_extract(config_json,'$.modeRef') mode,
+      json_extract(config_json,'$.checkpoint.sourceRunId') source
+      FROM run_agents ORDER BY rowid`;
+    expect(db.prepare(queryFields).all()).toEqual(source.prepare(queryFields).all());
+    expect(db.pragma('foreign_key_check')).toEqual([]);
+    const keys = `SELECT t.name AS table_name,
+      (SELECT group_concat(name, ',') FROM pragma_index_info(i.name) ORDER BY seqno) AS columns
+      FROM sqlite_schema t, pragma_index_list(t.name) i
+      WHERE t.type='table' AND i.[unique]=1 AND t.name IN
+        ('command_receipts','steps','model_requests','tool_calls','session_messages','tool_executions')
+      ORDER BY 1,2`;
+    expect(db.prepare(keys).all()).toEqual(source.prepare(keys).all());
+    // Update an archived row without changing the referenced payload.
+    // The durable overlay must be usable without either the cache or its
+    // column functions, including by the full backup/export reader.
+    const packed = filename + '.columns';
+    const disk = new Sqlite(packed);
+    try {
+      disk.exec(packedSchema);
+      disk.prepare('INSERT INTO saturn_archive VALUES(1,?)').run(bytes);
+    } finally {
+      disk.close();
+    }
+    const query = 'SELECT * FROM session_messages_decoded ORDER BY generation,message_id';
+    const expectedMessages = source.prepare(query).all();
+    for (const hit of [false, true]) {
+      const cached = connectHistory(packed, false, 0);
+      try {
+        expect(usedQueryImage(cached)).toBe(hit);
+        cached.pragma('foreign_keys=OFF');
+        cached.transaction(() => hydrateArchive(cached)).immediate();
+        await pendingQueryImage(cached);
+        cached.pragma('foreign_keys=ON');
+        expect(cached.prepare(query).all()).toEqual(expectedMessages);
+        if (!hit) {
+          expect(
+            cached.prepare(`SELECT 1 FROM session_messages WHERE message_json LIKE '"saturn-cell:%'`).get(),
+          ).toBeDefined();
+          cached.exec('UPDATE session_messages SET role=role');
+          expect(
+            cached
+              .prepare(
+                `SELECT 1 FROM durable.saturn_overlay WHERE instr(row_data,CAST('saturn-cell:' AS BLOB))>0`,
+              )
+              .get(),
+          ).toBeUndefined();
+        }
+      } finally {
+        cached.close();
+      }
+    }
+    await rm(packed + '.query-cache');
+    const complete = openHistoryReader(packed);
+    try {
+      expect(complete.prepare(query).all()).toEqual(expectedMessages);
+      expect(complete.pragma('foreign_key_check')).toEqual([]);
+    } finally {
+      complete.close();
+    }
+    const corrupt = new Sqlite(packed);
+    try {
+      corrupt.exec("INSERT INTO saturn_overlay VALUES('events',1,NULL)");
+      expect(() => openHistoryReader(packed)).toThrow('Invalid event archive overlay');
+    } finally {
+      corrupt.close();
+    }
     if (toolName === 'skill') expect(send).not.toHaveBeenCalled();
     else {
       expect(send).toHaveBeenCalledOnce();
@@ -2251,6 +2366,106 @@ it('flushes an up-to-date checkpoint on clean close when deferred by larger chec
   }
 });
 
+it('keeps the latest session time across image reuse, replay, out-of-order appends and rollback', async () => {
+  const dir = await mkdtemp(path.resolve('.tmp/archive-clock-'));
+  const filename = path.join(dir, 'runtime.sqlite');
+  const original = await openSqliteStore({ filename, instanceId: 'clock' });
+  const sessionId = 'clock' as SessionId;
+  try {
+    const agentId = 'clock-agent' as AgentId;
+    await original.commit(seedAgent(original.epoch, 'file:///clock', agentId));
+    await original.commit(
+      seedSession(original.epoch, sessionId, agentId, 'as-clock' as AgentSessionId, 'Clock'),
+    );
+  } finally {
+    await original.close();
+  }
+  await compactSqliteHistory(filename);
+  const later = '2026-11-11T00:00:00.000Z';
+  for (const hit of [false, true]) {
+    const db = connectHistory(filename, false, 0);
+    try {
+      expect(usedQueryImage(db)).toBe(hit);
+      db.pragma('foreign_keys=OFF');
+      db.transaction(() => hydrateArchive(db)).immediate();
+      await pendingQueryImage(db);
+      const updated = () =>
+        readSessionList(db, undefined, 1, { type: 'session.list', workspaceId })[0]?.updatedAt;
+      expect(updated()).toBe(hit ? later : time);
+      expect(
+        db.prepare("SELECT name FROM sqlite_schema WHERE name='archive_session_time'").get(),
+      ).toBeUndefined();
+      const fields = db
+        .prepare('PRAGMA table_info(events)')
+        .all()
+        .map((row) => String(row.name));
+      const source = db
+        .prepare('SELECT * FROM events_decoded WHERE session_id=? ORDER BY position LIMIT 1')
+        .get(sessionId)!;
+      const insert = db.prepare('INSERT INTO events VALUES(' + fields.map(() => '?').join(',') + ')');
+      function append(seq: number, at: string) {
+        const values: typeof source = {
+          ...source,
+          position: null,
+          stream_seq: seq,
+          event_id: randomUUID(),
+          command_id: randomUUID(),
+          occurred_at: at,
+        };
+        insert.run(...fields.map((key) => values[key]!));
+      }
+      if (!hit) {
+        append(3, later);
+        append(4, time);
+        expect(updated()).toBe(later);
+        db.exec('BEGIN');
+        append(5, '2026-11-14T00:00:00.000Z');
+        expect(updated()).toBe('2026-11-14T00:00:00.000Z');
+        db.exec('ROLLBACK');
+        expect(updated()).toBe(later);
+      }
+    } finally {
+      db.close();
+    }
+  }
+});
+
+it.skipIf(process.platform === 'win32')(
+  'publishes streamed cache blocks only after successful verification',
+  async () => {
+    const { packWhileChecking, readQueryImage } = await import('../dist/archive-image-cache.js');
+    const dir = await mkdtemp(path.resolve('.tmp/archive-stream-'));
+    const filename = path.join(dir, 'base.sqlite');
+    const db = new Sqlite(filename);
+    db.exec('CREATE TABLE sample(value BLOB); INSERT INTO sample VALUES(zeroblob(9000000))');
+    db.close();
+    const fd = openSync(filename, 'r');
+    const key = Buffer.alloc(32, 12);
+    const plan = { stateHash: 'test', hot: {}, records: {} };
+    try {
+      await packWhileChecking(filename, key, fd, plan, () => {});
+      const cached = readQueryImage(filename, key);
+      try {
+        expect(cached?.db.prepare('SELECT length(value) n FROM sample').get()?.n).toBe(9000000);
+        expect(cached?.plan).toEqual(plan);
+      } finally {
+        cached?.db.close();
+      }
+      const before = await readFile(filename + '.query-cache');
+      await expect(
+        packWhileChecking(filename, key, fd, { ...plan, stateHash: 'invalid' }, () => {
+          throw new Error('bad base');
+        }),
+      ).rejects.toThrow('bad base');
+      expect(await readFile(filename + '.query-cache')).toEqual(before);
+      expect((await readdir(dir)).sort()).toEqual(['base.sqlite', 'base.sqlite.query-cache']);
+    } finally {
+      closeSync(fd);
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
 it('reuses the immutable query image, reapplies live rows and ignores damaged or stale images', async () => {
   const dir = await mkdtemp(path.resolve('.tmp/archive-image-'));
   const filename = path.join(dir, 'runtime.sqlite');
@@ -2266,6 +2481,36 @@ it('reuses the immutable query image, reapplies live rows and ignores damaged or
       db.pragma('foreign_keys=OFF');
       db.transaction(() => hydrateArchive(db)).immediate();
       expect(verifiedQueryImage(db)).toBe(verified);
+      const envelope = db
+        .prepare('SELECT command_hash,actor_json,recorded_at,links_json FROM events_decoded WHERE position=1')
+        .get();
+      const complete = openHistoryReader(filename);
+      try {
+        expect(envelope).toEqual(
+          complete
+            .prepare(
+              'SELECT command_hash,actor_json,recorded_at,links_json FROM events_decoded WHERE position=1',
+            )
+            .get(),
+        );
+      } finally {
+        complete.close();
+      }
+      const uniqueKeys = db
+        .prepare("SELECT name FROM pragma_index_list('events') WHERE [unique]=1")
+        .all()
+        .map(({ name }) =>
+          db
+            .prepare('SELECT name FROM pragma_index_info(?) ORDER BY seqno')
+            .all(name!)
+            .map((c) => c.name)
+            .join(','),
+        );
+      expect(uniqueKeys.sort()).toEqual([
+        'command_id,command_event_index',
+        'event_id',
+        'scope_kind,stream_id,stream_seq',
+      ]);
       expect(db.pragma('quick_check')).toEqual([{ quick_check: 'ok' }]);
       expect(db.pragma('foreign_key_check')).toEqual([]);
       markQueryImageVerified(db);

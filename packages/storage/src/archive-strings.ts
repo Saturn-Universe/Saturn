@@ -67,33 +67,55 @@ export function unpackStrings(ids: Buffer, idSizes: Uint32Array, text: Buffer, t
   }
   offsets(idSizes, ids.length);
   offsets(textSizes, text.length);
-  const values = new Array<string>(idSizes.length + textSizes.length);
+  // IDs are frequently reused across adjacent rows but most are never needed
+  // again. Tag each slot so collisions only evict, never alias, another token.
+  const slots = Math.min(32768, idSizes.length + textSizes.length);
+  const keys = new Uint32Array(slots);
+  const values = new Array<string>(slots);
+  function remember(token: number, text: string) {
+    if (text.length < 256) {
+      const slot = token % slots;
+      keys[slot] = token + 1;
+      values[slot] = text;
+    }
+    return text;
+  }
+  // A single scratch buffer avoids allocating five substrings and a
+  // temporary array for every UUID in the event and projection indexes.
+  const uuid = Buffer.from('00000000-0000-0000-0000-000000000000');
+  const hex = Buffer.from('0123456789abcdef');
   function id(index: number) {
     if (index >= idSizes.length) throw new Error('Invalid embedded identifier');
     const start = idSizes[index]!;
-    const s = ids.toString('hex', start, idSizes[index + 1] ?? ids.length);
-    return s.length === 64
-      ? s
-      : [s.slice(0, 8), s.slice(8, 12), s.slice(12, 16), s.slice(16, 20), s.slice(20)].join('-');
+    const end = idSizes[index + 1] ?? ids.length;
+    if (end - start === 32) return ids.toString('hex', start, end);
+    let at = 0;
+    for (let i = start; i < end; i++) {
+      if (at === 8 || at === 13 || at === 18 || at === 23) at++;
+      const value = ids[i]!;
+      uuid[at++] = hex[value >>> 4]!;
+      uuid[at++] = hex[value & 15]!;
+    }
+    return uuid.toString('latin1');
   }
-  return (token: number): string => {
-    if (values[token] !== undefined) return values[token]!;
-    if (token < idSizes.length) return (values[token] = id(token));
+  return function lookup(token: number): string {
+    const slot = token % slots;
+    if (keys[slot] === token + 1) return values[slot]!;
+    if (token < idSizes.length) return remember(token, id(token));
     const i = token - idSizes.length;
     if (i >= textSizes.length) throw new Error('Invalid string index');
     const bytes = text.subarray(textSizes[i]!, textSizes[i + 1] ?? text.length);
-    if (bytes[0] === 254) return (values[token] = bytes.toString('utf16le', 1));
+    if (bytes[0] === 254) return remember(token, bytes.toString('utf16le', 1));
     let start = 0;
     let result = '';
     for (let next = bytes.indexOf(255); next !== -1; next = bytes.indexOf(255, start)) {
       const cursor = { at: next + 1 };
       const index = readUnsigned(bytes, cursor);
       if (index >= idSizes.length) throw new Error('Invalid embedded identifier');
-      result += bytes.toString('utf8', start, next) + (values[index] ??= id(index));
+      result += bytes.toString('utf8', start, next) + lookup(index);
       start = cursor.at;
     }
     const value = result + bytes.toString('utf8', start);
-    if (bytes.length < 256) values[token] = value;
-    return value;
+    return remember(token, value);
   };
 }

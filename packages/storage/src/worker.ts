@@ -1,4 +1,5 @@
 import { fileURLToPath } from 'node:url';
+import { columnArchives } from './archive-columns.js';
 import { updatePackedPreview } from './archive-preview.js';
 import { fork, spawn, type ChildProcess } from 'node:child_process';
 import {
@@ -127,6 +128,7 @@ let db = connectHistory(
   options.previewRoot
     ? { rootUri: options.previewRoot, send: (preview) => port.postMessage({ startupPreview: preview }) }
     : undefined,
+  { parallelVerification: true },
 );
 const archiveConnectMs = isArchiveConnection(db) ? performance.now() - connectingAt : 0;
 const artifactStore = new LocalArtifactStore(options.artifactRoot);
@@ -760,7 +762,9 @@ async function open() {
 async function openDatabase() {
   db.pragma(`busy_timeout=${DATABASE_BUSY_TIMEOUT_MS}`);
   db.pragma(isArchiveConnection(db) && !hasQueryBase(db) ? 'foreign_keys=OFF' : 'foreign_keys=ON');
-  verifyPreparedBase(db, verify);
+  const verifyingAt = performance.now();
+  await verifyPreparedBase(db, verify);
+  const verifyingMs = performance.now() - verifyingAt;
   db.pragma('page_size=4096');
   if (!hasQueryBase(db)) db.pragma('auto_vacuum=INCREMENTAL');
   await enableWriteAheadLog();
@@ -777,7 +781,7 @@ async function openDatabase() {
       if (isArchiveConnection(db)) {
         const started = performance.now();
         hydrateArchive(db);
-        archiveHydrationMs = Math.round(archiveConnectMs + performance.now() - started);
+        archiveHydrationMs = Math.round(archiveConnectMs + verifyingMs + performance.now() - started);
       }
       if (
         initializeDatabaseSchema(db, () => {
@@ -877,7 +881,11 @@ function journalStatement(sql: string): Statement {
   return statement;
 }
 
-const causalIndex = new CausalIndex(journalStatement, () => archiveContexts.get(db)?.indexedAfter);
+const causalIndex = new CausalIndex(
+  journalStatement,
+  () => archiveContexts.get(db)?.indexedAfter,
+  () => columnArchives.has(db),
+);
 
 function commitBatch(batch: readonly WriteRequest[]): void {
   let next = state;
@@ -1208,7 +1216,7 @@ function rebuildProjection(through?: EventPosition) {
       db.exec(`DELETE FROM event_streams;
       INSERT INTO event_streams SELECT scope_kind,stream_id,MAX(stream_seq) FROM events GROUP BY scope_kind,stream_id;
       DELETE FROM command_receipts;
-      INSERT INTO command_receipts SELECT command_id,MIN(command_hash),COUNT(*),MIN(position),MAX(position) FROM events GROUP BY command_id;`);
+      INSERT INTO command_receipts SELECT command_id,MIN(command_hash),COUNT(*),MIN(position),MAX(position) FROM events_decoded GROUP BY command_id;`);
       db.prepare("UPDATE projection_generations SET status='retired' WHERE status='active'").run();
       db.prepare("UPDATE projection_generations SET status='active' WHERE generation=?").run(target);
       db.prepare(

@@ -334,6 +334,14 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
       return [];
     },
   },
+  { command: '/queue', summary: '查看、编辑和排序待发消息' },
+  { command: '/tasks', summary: '任务与智能体 · Ctrl+T' },
+  { command: '/search', summary: '搜索执行记录 · Ctrl+F' },
+  { command: '/diff', summary: '查看 Git 工作区差异' },
+  { command: '/checkpoint', summary: '为下一次任务记录文件检查点' },
+  { command: '/undo', summary: '选择并恢复检查点中的文件' },
+  { command: '/fork', summary: '从近期对话创建分支草稿' },
+  { command: '/rewind', summary: '从选定消息创建分支草稿' },
   { command: '/btw', summary: '旁白问答（不写入历史）', takesArgs: true },
   {
     command: '/config',
@@ -352,6 +360,22 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
   themeHint,
   { command: '/update', summary: '检查并安装 Saturn 更新', takesArgs: false },
   { command: '/help', summary: '命令与快捷键速查', takesArgs: false },
+  {
+    command: '/hosts',
+    summary: '跨工作区查看和清理本地 Host',
+    takesArgs: true,
+    submitWithoutArgs: true,
+    argOptions: (args) =>
+      args.length === 0
+        ? [
+            { value: 'list', summary: '查看所有 Host' },
+            { value: 'stop', summary: '按 PID 停止空闲 Host', appendSpace: true },
+            { value: 'prune', summary: '预览空闲旧版 Host 清理' },
+          ]
+        : args.length === 1 && args[0] === 'prune'
+          ? [{ value: '--yes', summary: '确认清理空闲旧版 Host' }]
+          : [],
+  },
   { command: '/shutdown', summary: '关闭当前工作区 Host', takesArgs: false },
   { command: '/exit', summary: '退出 Saturn', takesArgs: false },
 ];
@@ -447,6 +471,7 @@ export interface ReplHooks {
   getLiveMemberSession?(sessionId: string): SessionSummary | undefined;
   onSessionChanged?(info: SessionSummary): void | Promise<void>;
   onNewSession?(): void;
+  interaction?(command: string): Promise<void>;
   onRunCancelRequested?(runId: string): void;
   checkSessionSwitch?(info: SessionSummary): void;
   getNavigationSignal?(): AbortSignal | undefined;
@@ -775,6 +800,9 @@ function isReadOnlyImmediateSlash(trimmed: string): boolean {
   const [rawCmd, sub, extra] = tokens;
   if (!rawCmd) return false;
   const cmd = rawCmd.toLowerCase();
+  if (cmd === '/hosts')
+    return tokens.length === 1 || (tokens.length === 2 && (sub === 'list' || sub === 'prune'));
+  if (cmd === '/diff') return tokens.length === 1;
   if (cmd === '/usage' || cmd === '/help' || cmd === '/shortcuts' || cmd === '/sandbox' || cmd === '/board') {
     return tokens.length === 1;
   }
@@ -896,6 +924,17 @@ export async function handleSlashCommand(
   const cmd = command!.toLowerCase();
 
   switch (cmd) {
+    case '/queue':
+    case '/tasks':
+    case '/search':
+    case '/diff':
+    case '/checkpoint':
+    case '/undo':
+    case '/fork':
+    case '/rewind':
+      if (hooks.interaction) await hooks.interaction(cmd);
+      else hooks.writeLine('请在本地全屏终端使用此命令。');
+      return 'continue';
     case '/sandbox': {
       const host = state.host ?? (await Promise.resolve(hooks.ensureConnected()).catch(() => undefined));
       const status =
@@ -2093,6 +2132,12 @@ export async function handleSlashCommand(
       throw new UsageError(suggestion ? `你是想运行 /config ${suggestion} 吗？${usage}` : usage);
     }
 
+    case '/hosts': {
+      const { manageHosts, formatHosts } = await import('./hosts-cli.js');
+      const report = await manageHosts(args, state.workdir);
+      for (const line of formatHosts(report, true).split('\n')) hooks.writeLine(line);
+      return 'continue';
+    }
     case '/shutdown': {
       await stopHost(state.workdir, state.host);
       state.host = undefined;

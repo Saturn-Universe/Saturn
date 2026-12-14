@@ -2303,6 +2303,17 @@ export interface StorageLifecycle {
 
 export type RuntimeCommand =
   | { readonly type: 'workspace.create'; readonly rootUri: string }
+  | {
+      readonly type: 'session.queue';
+      readonly sessionId: SessionId;
+      readonly replace?:
+        | {
+            readonly revision: string;
+            readonly items: readonly { readonly id: string; readonly text: string }[];
+          }
+        | undefined;
+    }
+  | { readonly type: 'run.withdraw'; readonly runId: RunId; readonly steeringId: string }
   | { readonly type: 'session.create'; readonly workspaceId: WorkspaceId; readonly title: string }
   | { readonly type: 'workspace.query' }
   | { readonly type: 'session.query'; readonly sessionId: SessionId }
@@ -2310,7 +2321,12 @@ export type RuntimeCommand =
   | { readonly type: 'surface.query'; readonly agentSessionId: AgentSessionId }
   | { readonly type: 'context.query'; readonly runId: RunId }
   | { readonly type: 'host.status'; readonly tui?: 'open' | 'exit' }
-  | { readonly type: 'host.shutdown'; readonly expectedEpoch?: number; readonly ifIdle?: boolean }
+  | {
+      readonly type: 'host.shutdown';
+      readonly expectedEpoch?: number;
+      readonly ifIdle?: boolean;
+      readonly unattendedPid?: number;
+    }
   | { readonly type: 'run.submit'; readonly input: Omit<SubmitTask, 'commandId'> }
   | { readonly type: 'run.cancel'; readonly runId: RunId; readonly reason: string }
   | { readonly type: 'run.resume'; readonly runId: RunId }

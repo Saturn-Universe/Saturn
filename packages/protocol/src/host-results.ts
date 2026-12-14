@@ -61,6 +61,8 @@ export interface HostCommandResults {
   readonly 'run.timeline': RunTimelinePage;
   readonly 'team.query': TeamQueryResult;
   readonly 'team.inbox': TeamInboxResult;
+  readonly 'session.queue': { revision: string; items: { id: string; text: string }[]; applied: boolean };
+  readonly 'run.withdraw': { withdrawn: boolean };
   readonly 'session.query': SessionSummary;
   readonly 'session.mode.select': Readonly<Wire<z.output<typeof sessionModeSelection>>>;
   readonly 'session.btw': Readonly<z.output<typeof sideQuestion>>;
@@ -175,6 +177,27 @@ export function validHostCommandResult(command: HostCommand, result: unknown): b
       return validTeamQueryResult(command, result);
     case 'team.inbox':
       return validTeamInboxResult(command, result);
+    case 'run.withdraw':
+      return z.strictObject({ withdrawn: z.boolean() }).safeParse(result).success;
+    case 'session.queue':
+      return z
+        .strictObject({
+          revision: z.string().min(1),
+          items: z
+            .array(
+              z.strictObject({
+                id: z.string().uuid(),
+                text: z
+                  .string()
+                  .min(1)
+                  .max(131072)
+                  .refine((t) => !!t.trim() && !t.trimStart().startsWith('/')),
+              }),
+            )
+            .max(64),
+          applied: z.boolean(),
+        })
+        .safeParse(result).success;
     case 'session.query':
       return parseSessionSummaryResult(result, command.sessionId) !== undefined;
     case 'session.mode.select': {

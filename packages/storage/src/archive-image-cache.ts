@@ -1,5 +1,17 @@
+import { frameLengthHint } from './archive-vectors.js';
+import { releaseBlock } from './archive-values.js';
+import { Worker } from 'node:worker_threads';
 import { createHash, randomUUID } from 'node:crypto';
-import { readSync, writeFileSync, unlinkSync, openSync, closeSync, fstatSync, lstatSync } from 'node:fs';
+import {
+  writeSync,
+  readSync,
+  writeFileSync,
+  unlinkSync,
+  openSync,
+  closeSync,
+  fstatSync,
+  lstatSync,
+} from 'node:fs';
 import { rename, unlink, open } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { constants, zstdCompress, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
@@ -8,19 +20,31 @@ import { Sqlite, type Database } from './driver.js';
 
 // A disposable image of the immutable base only. Never cache the lease or overlay
 // from an active connection. Bump the format if the query schema or row encoding changes.
-const format = Buffer.from('SATSQL04');
+const format = Buffer.from('SATSQL07');
+const columnFormat = Buffer.from('SATSQL06');
+const previousFormat = Buffer.from('SATSQL05');
+const legacyFormat = Buffer.from('SATSQL04');
 const compress = promisify(zstdCompress);
 const maxPacked = 192 * 1024 * 1024;
 const maxImage = 768 * 1024 * 1024;
-const imageHash = (key: Buffer) => createHash('sha256').update(format).update(key);
+const imageHash = (key: Buffer, version = format) => createHash('sha256').update(version).update(key);
 
 const blockSize = 8 * 1024 * 1024;
 const maxPlan = 48 * 1024 * 1024;
-const options = { params: { [constants.ZSTD_c_compressionLevel]: 1 }, chunkSize: 1024 * 1024 };
+// Match repeated SQLite page prefixes across an entire block. The frame
+// stays compatible with existing readers and the same decompression limit.
+const options = {
+  params: {
+    [constants.ZSTD_c_compressionLevel]: 1,
+    [constants.ZSTD_c_windowLog]: 23,
+    [constants.ZSTD_c_hashLog]: 19,
+  },
+  chunkSize: 1024 * 1024,
+};
 
-function block(data: Buffer) {
+function block(data: Buffer, metadata = false) {
   const header = Buffer.alloc(4);
-  header.writeUInt32LE(data.length);
+  header.writeUInt32LE(data.length + (metadata ? 0xc0000000 : 0));
   return [header, data];
 }
 
@@ -33,13 +57,18 @@ function openPages(filename: string, blocks: Iterable<Buffer>) {
   let db: Database | undefined;
   try {
     try {
-      for (const pages of blocks) writeFileSync(fd, pages);
+      for (const pages of blocks) {
+        writeFileSync(fd, pages);
+        // zlib owns a dedicated slab for each decompressed block. Once
+        // copied to the private file the next read can reclaim it immediately.
+        releaseBlock(pages);
+      }
     } finally {
       closeSync(fd);
     }
     db = new Sqlite(scratch, { fileMustExist: true });
     db.pragma('main.journal_mode=MEMORY');
-    db.pragma('main.cache_size=-32768');
+    db.pragma('main.cache_size=-16384');
     unlinkSync(scratch);
     return db;
   } catch (error) {
@@ -73,19 +102,30 @@ export function readQueryImage(filename: string, key: Buffer) {
         return bytes;
       }
       const expected = read(32);
-      const hash = imageHash(key);
-      function take(limit: number) {
-        const header = read(4);
-        const n = header.readUInt32LE();
+      // Reserve the top bits of the bounded metadata length. An older
+      // reader rejects a newer format as oversized before opening its pages.
+      const first = read(4);
+      const tag = first.readUInt32LE() >>> 30;
+      if (tag === 1) return;
+      const hash = imageHash(key, tag === 3 ? format : tag === 2 ? columnFormat : previousFormat);
+      const legacy = tag === 0 ? imageHash(key, legacyFormat) : undefined;
+      function take(limit: number, header = read(4)) {
+        const n = header === first ? header.readUInt32LE() & 0x3fffffff : header.readUInt32LE();
         if (n > limit + 1024 * 1024) throw new Error('Oversized compressed block');
         const packed = read(n);
         hash.update(header).update(packed);
-        return zstdDecompressSync(packed, {
+        legacy?.update(header).update(packed);
+        // A large startup plan can span several page slabs. Decode it
+        // in one bounded buffer to avoid a second metadata copy at concat.
+        const hint = header === first ? frameLengthHint(packed) : 0;
+        const expanded = zstdDecompressSync(packed, {
           maxOutputLength: limit,
-          chunkSize: Math.min(limit + 1, blockSize + 1),
+          chunkSize: hint > blockSize && hint <= limit ? hint + 1 : Math.min(limit + 1, blockSize + 1),
         });
+        releaseBlock(packed);
+        return expanded;
       }
-      const metadata = take(maxPlan);
+      const metadata = take(maxPlan, first);
       let plan!: StartupState;
       function* pages() {
         let total = 0;
@@ -96,8 +136,10 @@ export function readQueryImage(filename: string, key: Buffer) {
           yield chunk;
         }
         // openPages exhausts the iterator before SQLite can inspect the file.
-        if (!total || !hash.digest().equals(expected)) throw new Error('Invalid query image digest');
+        if (!total || (!hash.digest().equals(expected) && !legacy?.digest().equals(expected)))
+          throw new Error('Invalid query image digest');
         plan = JSON.parse(metadata.toString()) as StartupState;
+        releaseBlock(metadata);
       }
       const db = openPages(filename, pages());
       return { db, plan };
@@ -111,18 +153,21 @@ export function readQueryImage(filename: string, key: Buffer) {
 
 // A fresh scratch file can be read in blocks once the base transaction commits.
 // The descriptor must be closed before the overlay starts changing these pages.
-export function buildQueryImage(filename: string, restore: (db: Database) => StartupState) {
+export function buildQueryImage(filename: string, restore: (db: Database) => StartupState, stream = false) {
   const scratch = filename + '.query-' + randomUUID();
   const fd = openSync(scratch, 'wx+', 0o600);
   let db: Database | undefined;
   let linked = true;
+  let retained = false;
   try {
     db = new Sqlite(scratch, { fileMustExist: true });
 
-    db.pragma('page_size=4096');
-    db.pragma('auto_vacuum=INCREMENTAL');
+    db.pragma('page_size=8192');
+    // Private images are discarded wholesale. Avoid pointer maps and
+    // auto-vacuum work on every page split during bulk insertion.
+    db.pragma('auto_vacuum=NONE');
     db.pragma('foreign_keys=OFF');
-    db.pragma('main.cache_size=-32768');
+    db.pragma('main.cache_size=-16384');
     db.pragma('main.journal_mode=MEMORY');
     // Give SQLite a valid header before unlinking. An empty file can cause
     // SQLite to reopen the pathname to inspect its filesystem on first write.
@@ -130,18 +175,93 @@ export function buildQueryImage(filename: string, restore: (db: Database) => Sta
     unlinkSync(scratch);
     linked = false;
     const plan = db.transaction(restore)(db);
-    const blocks = packFile(fd);
-    return { db, plan, blocks };
+    retained = stream && fstatSync(fd).size >= 32 * 1024 * 1024;
+    return { db, plan, blocks: retained ? undefined : packFile(fd), fd: retained ? fd : undefined };
   } catch (error) {
     db?.close();
     throw error;
   } finally {
-    closeSync(fd);
+    if (!retained) closeSync(fd);
     if (linked) unlinkSync(scratch);
   }
 }
 
-function packFile(fd: number) {
+// Stage a cache with an invalid digest while the owner verifies the same
+// immutable SQLite pages. Only the owner can publish the finished file.
+export function stageImage(file: number, key: Buffer, fd: number, metadata: Uint8Array) {
+  if (metadata.length > maxPlan) return;
+  const hash = imageHash(key);
+  let length = 0;
+  writeFileSync(file, Buffer.alloc(32));
+  const append = (data: Buffer) => {
+    const first = length === 0;
+    length += data.length + 4;
+    if (length > maxPacked) throw new Error('Oversized query image');
+    for (const part of block(data, first)) {
+      hash.update(part);
+      writeFileSync(file, part);
+    }
+  };
+  append(zstdCompressSync(metadata, options));
+  if (packFile(fd, append)) return hash.digest();
+}
+
+export async function packWhileChecking(
+  filename: string,
+  key: Buffer,
+  fd: number,
+  plan: StartupState,
+  check: () => void,
+) {
+  const destination = filename + '.query-cache';
+  const temp = destination + '.' + randomUUID();
+  let file: number;
+  try {
+    file = openSync(temp, 'wx', 0o600);
+  } catch {
+    check();
+    return;
+  }
+  const packing = new Promise<Uint8Array | undefined>((resolve) => {
+    try {
+      const metadata = Buffer.from(JSON.stringify(plan));
+      if (metadata.length > maxPlan) return resolve(undefined);
+      const worker = new Worker(new URL('./archive-pack-worker.js', import.meta.url), {
+        workerData: { file, key, fd, metadata },
+      });
+      let digest: Uint8Array | undefined;
+      worker.once('message', (data: Uint8Array) => {
+        digest = data;
+      });
+      worker.once('error', () => {
+        digest = undefined;
+      });
+      worker.once('exit', (code) => resolve(code === 0 ? digest : undefined));
+    } catch {
+      resolve(undefined);
+    }
+  });
+  let verified = false;
+  try {
+    check();
+    verified = true;
+  } finally {
+    // Join even after a failed check. Do not close the shared descriptors
+    // or allow overlay writes before the compressor stops reading.
+    const digest = await packing;
+    try {
+      if (verified && digest?.length === 32 && writeSync(file, digest, 0, 32, 0) === 32)
+        await rename(temp, destination);
+    } catch {
+      // Cache publication is optional.
+    } finally {
+      closeSync(file);
+      await unlink(temp).catch(() => {});
+    }
+  }
+}
+
+function packFile(fd: number, emit?: (part: Buffer) => void) {
   try {
     const size = fstatSync(fd).size;
     if (!size || size > maxImage) return;
@@ -154,7 +274,8 @@ function packFile(fd: number) {
       const data = zstdCompressSync(buffer.subarray(0, n), options);
       length += data.length + 4;
       if (length > maxPacked) return;
-      blocks.push(...block(data));
+      if (emit) emit(data);
+      else blocks.push(...block(data));
       pos += n;
     }
     return blocks;
@@ -184,7 +305,7 @@ export async function writeQueryImage(
     await Promise.resolve();
     const metadata = Buffer.from(JSON.stringify(plan));
     if (metadata.length > maxPlan) return;
-    const chunks = block(await compress(metadata, options));
+    const chunks = block(await compress(metadata, options), true);
     let length = chunks[1]!.length + 4;
     if (packed) chunks.push(...packed);
     else if (image)

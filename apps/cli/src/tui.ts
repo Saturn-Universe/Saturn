@@ -1,4 +1,7 @@
 import readline from 'node:readline';
+import { randomUUID } from 'node:crypto';
+import { Drafts, externalEdit, type Draft } from './drafts.js';
+import type { FollowUps } from './follow-ups.js';
 import { PassThrough } from 'node:stream';
 import { DEFAULT_MODE_REF } from '@saturn-universe/protocol';
 import type {
@@ -301,6 +304,8 @@ export interface OrbitalViewModel extends SlashCommandContext {
   readonly scrollOffset: number;
   readonly newFeedOutput?: boolean;
   readonly showSidebar: boolean;
+  readonly compactView?: boolean;
+  readonly sidebarPinnedOff?: boolean;
   readonly showDetails?: boolean;
   readonly focusArea?: TuiFocusArea | undefined;
   readonly focusedSatelliteId?: string | undefined;
@@ -309,6 +314,15 @@ export interface OrbitalViewModel extends SlashCommandContext {
   readonly composerScrollOffset?: number | undefined;
   readonly queuedCount?: number | undefined;
   readonly queuedPrompt?: { readonly text: string; readonly count: number } | undefined;
+  readonly queueFeedback?:
+    | 'pending'
+    | 'checking'
+    | 'accepted'
+    | 'returned'
+    | 'withdrawn'
+    | 'history'
+    | 'unknown'
+    | undefined;
   readonly sideQuestion?: SideQuestion | undefined;
   readonly paletteDismissed?: boolean | undefined;
   readonly paletteState?: PaletteState | undefined;
@@ -406,6 +420,11 @@ export interface OrbitalTimeline {
   removeEntry(key: string): void;
 }
 
+type SteerHandler = (
+  text: string,
+  signal: AbortSignal,
+) => Promise<boolean | 'unknown' | (() => Promise<boolean>)>;
+
 export interface OrbitalTui extends OrbitalTimeline {
   enter(): void;
   leave(): void | Promise<void>;
@@ -430,7 +449,9 @@ export interface OrbitalTui extends OrbitalTimeline {
   onExit(fn: () => void): void;
   onInterrupt?(fn: () => void): void;
   onImmediateSubmission(fn: (value: string) => boolean | void): void;
-  onSteer(fn: (text: string) => Promise<boolean>): void;
+  onSteer(fn: SteerHandler): void;
+  steeringConsumed?(text: string): void;
+  useFollowUps?(queue: FollowUps | undefined): void;
   showSideQuestion(question: string, ask: (signal: AbortSignal) => Promise<string>): void;
   showInfoOverlay(title: string, load: (signal: AbortSignal) => Promise<string>, subtitle?: string): void;
   closeSideQuestion(): void;
@@ -535,12 +556,23 @@ function renderDockMetadata(model: OrbitalViewModel, cols: number, p: Painter): 
       : '';
   const styleLeft = (text: string) => (!text ? '' : model.credReady ? p.cyan(text) : p.yellow(text));
 
+  if (model.compactView && !model.showDetails && leftLabel) {
+    const right = [
+      ctxPct !== undefined ? 'CTX ' + ctxPct + '%' : '',
+      model.activeRun && tpsVal ? tpsVal + ' t/s' : '',
+      cols >= 64 ? 'Ctrl+P 命令' : '',
+    ]
+      .filter(Boolean)
+      .join('   ');
+    const gap = cols - stringDisplayWidth(leftLabel) - stringDisplayWidth(right);
+    if (gap >= 2) return [styleLeft(leftLabel) + ' '.repeat(gap) + p.dim(right)];
+  }
   const full = telemetryString(8, true);
   if (leftLabel) {
     const room = cols - stringDisplayWidth(leftLabel) - stringDisplayWidth(full) - 2;
     if (room >= 0) {
       const keys = [
-        ...(model.entries.length ? [`Ctrl+T / Ctrl+O ${model.showDetails ? '摘要' : '详情'}`] : []),
+        ...(model.entries.length ? [`Ctrl+O ${model.showDetails ? '摘要' : '详情'}`] : []),
         ...(cols >= 100 ? ['Ctrl+B 侧栏'] : []),
         '/ 命令',
       ];
@@ -646,7 +678,8 @@ function renderActivityLine(model: OrbitalViewModel, cols: number, p: Painter): 
       ? `${liveMemberId} · ${agentStatus(live, now)}`
       : [model.thinking?.label ?? 'Saturn Orbiting', runElapsed].filter(Boolean).join(' · ');
 
-  const queueLabel = (model.queuedCount ?? 0) > 0 ? `排队 ${model.queuedCount}` : undefined;
+  const queueLabel =
+    !model.queuedPrompt && (model.queuedCount ?? 0) > 0 ? `排队 ${model.queuedCount}` : undefined;
   const label = [baseLabel, queueLabel].filter(Boolean).join(' · ');
 
   const spinnerColor =
@@ -689,14 +722,14 @@ function renderDockStatus(model: OrbitalViewModel, cols: number, p: Painter, hid
     lines.push(fitCell(p.yellow('/reconcile · 工具操作结果待核对'), cols));
   if (model.startupDraft) {
     const summary = terminalText(model.startupDraft.slice(0, 128)).replace(/\s+/g, ' ').trim();
-    lines.push(fitCell(p.cyan('Esc 撤回 · 启动后发送 · ' + summary), cols));
+    lines.push(fitCell(p.cyan((cols >= 60 ? '↑ 编辑 · ' : '') + 'Esc 撤回 · 启动后发送 · ' + summary), cols));
   }
   if (!model.activeRun && !model.thinking && (model.queuedCount ?? 0) > 0) {
     lines.push(fitCell(p.dim(`排队 ${model.queuedCount} 条消息等待发送`), cols));
   }
   if (model.teamMember)
     lines.push(fitCell(p.cyan('成员 ' + terminalText(model.teamMember) + ' · Esc 返回 main'), cols));
-  if (model.boardUrl && !hideBoard) {
+  if (model.boardUrl && !hideBoard && (!model.compactView || model.showDetails)) {
     const { text, target, width } = renderBoardLine(model.boardUrl, cols, '', Boolean(model.hyperlinks), p);
     if (target) board = { row: lines.length + 1, colStart: 1, colEnd: width, boardUrl: target };
     lines.push(fitCell(text, cols));
@@ -736,7 +769,7 @@ function renderDockStatus(model: OrbitalViewModel, cols: number, p: Painter, hid
       model.connectingSince === undefined ? 0 : (model.nowMs ?? Date.now()) - model.connectingSince;
     const label = `${spinner} Linking Orbit${elapsed >= 1000 ? ' · ' + formatDuration(elapsed) : ''}`;
     const hint = model.archivePreviewReady
-      ? ' · 后台恢复中 · /resume 预览会话'
+      ? ' · 后台重建索引 · 可输入 · /resume 预览'
       : ' · 可输入 /resume 预览会话';
     lines.push(
       fitCell(
@@ -2477,6 +2510,57 @@ function renderFeedPane(
   };
 }
 
+// Keep the transcript and cursor stationary as messages enter and leave the queue.
+function renderComposerFooter(
+  model: OrbitalViewModel,
+  cols: number,
+  p: Painter,
+  border: (text: string) => string,
+) {
+  const queue = model.queuedPrompt;
+  const feedback = model.queueFeedback;
+  if ((!model.activeRun && !model.thinking) || (!queue && !feedback))
+    return border('╰' + '─'.repeat(cols - 2) + '╯');
+
+  const inputBusy =
+    model.approvalPrompt ||
+    model.startupSelection ||
+    model.choicePicker ||
+    model.secretPrompt ||
+    model.sideQuestion ||
+    model.providerWizard;
+  let action = '';
+  if (feedback === 'pending') action = p.cyan(model.winpty ? '插队中...' : '插队中…');
+  else if (feedback === 'checking') action = p.cyan('等待确认');
+  else if (feedback === 'withdrawn') action = p.cyan('已撤回');
+  else if (feedback === 'history') action = p.cyan(cols >= 30 ? '已撤回 · ↑ 找回' : '↑ 找回');
+  else if (feedback === 'unknown') action = p.yellow('送达未确认');
+  else if (feedback === 'accepted') action = p.green('✓ 已插队');
+  else if (feedback === 'returned') action = p.yellow('已放回队列');
+  else if (!inputBusy && !model.buffer)
+    action = p.dim(cols >= 60 ? '↑ 编辑  Esc 撤回' : cols < 25 ? '↑ 编辑' : 'Esc 撤回');
+  else if (!inputBusy && !isSlashDraft(model.buffer)) action = p.dim('Esc 撤回');
+
+  // Reserve both corners and at least one rule between the preview and the action.
+  const space = cols - 2 - (action ? stringDisplayWidth(action) + 3 : 0);
+  let left = '';
+  if (queue && space >= 8) {
+    let label = queue.count > 1 ? '待发 ' + queue.count : '待发';
+    if (stringDisplayWidth(label) > space - 4) label = '待发';
+    // Omit a fragment that would crowd the shortcut on narrow terminals.
+    const budget = Math.min(48, space - stringDisplayWidth(label) - 8);
+    let preview = '';
+    if (budget >= 10) {
+      const plain = terminalText(queue.text.slice(0, 256)).replace(/\s+/g, ' ').trim();
+      const clipped = queue.text.length > 256 || stringDisplayWidth(plain) > budget;
+      preview = clipped ? truncateDisplay(plain, budget - 1) + (model.winpty ? '~' : '…') : plain;
+    }
+    left = border('─ ') + p.cyan(label) + (preview ? '  ' + p.dim(preview) : '') + ' ';
+  }
+  const rule = border('─'.repeat(space - stringDisplayWidth(left)));
+  return border('╰') + left + rule + (action ? ' ' + action + border(' ─') : '') + border('╯');
+}
+
 function renderInputDock(
   model: OrbitalViewModel,
   cols: number,
@@ -2508,32 +2592,20 @@ function renderInputDock(
         ? `⚠ sandbox:${model.sandbox.backend}→host`
         : `sandbox:${model.sandbox.backend}${model.sandbox.activeContainers > 0 ? `(${model.sandbox.activeContainers})` : ''}`
       : undefined;
-  const suffixBadges = [sandboxBadge, model.permissionMode].filter(Boolean).join(' · ');
+  const compact = model.compactView && !model.showDetails;
+  const suffixBadges = [
+    !compact || model.sandbox?.fallbackActive ? sandboxBadge : undefined,
+    compact && model.permissionMode === 'strict' ? undefined : model.permissionMode,
+  ]
+    .filter(Boolean)
+    .join(' · ');
   const borderColor = (text: string) => roleText('composer.border', text, p.colored);
   const promptColor = (text: string) => roleText('composer.prompt', text, p.colored);
-  const botBorder = borderColor(`╰${'─'.repeat(Math.max(0, cols - 2))}╯`);
 
   const innerWidth = Math.max(4, cols - 8);
   const showActivity =
     maxDockLines >= 4 && (model.detaching || ((model.activeRun || model.thinking) && !model.approvalPrompt));
   const headerLines = showActivity ? [renderActivityLine(model, cols, p)] : [];
-  if (maxDockLines - headerLines.length >= 4 && (model.activeRun || model.thinking) && model.queuedPrompt) {
-    const { text, count } = model.queuedPrompt;
-    const prefix = `↳ Queued (${count}): "`;
-    const suffix = `"${count > 1 ? ` (+${count - 1})` : ''} · Enter 插队`;
-    const budget = Math.max(0, cols - stringDisplayWidth(prefix + suffix));
-    const plain = terminalText(text).replace(/\s+/g, ' ').trim();
-    const summary =
-      stringDisplayWidth(plain) <= budget
-        ? plain
-        : budget > 0
-          ? truncateDisplay(plain, budget - 1) + '…'
-          : '';
-    const line = budget
-      ? prefix + summary + suffix
-      : `↳ Queued (${count})${count > 1 ? ` (+${count - 1})` : ''}: ${plain}`;
-    headerLines.push(p.dim(fitCell(line, cols)));
-  }
   const framed = maxDockLines >= 3;
   const borderRows = framed ? 2 : 0;
   const inputTop = headerLines.length + (framed ? 1 : 0);
@@ -2574,7 +2646,12 @@ function renderInputDock(
       if (stringDisplayWidth(placeholder) > innerWidth) placeholder = '任务 / 命令';
       available = innerWidth - stringDisplayWidth(placeholder);
     }
-    const enter = available >= 9 && !model.approvalPrompt && !model.queuedPrompt ? 'Enter ↵' : '';
+    const enter =
+      available >= 22 && model.activeRun && !model.approvalPrompt
+        ? 'Enter 补充  Tab 待发'
+        : available >= 9 && !model.approvalPrompt && !model.queuedPrompt
+          ? 'Enter ↵'
+          : '';
     const pad = ' '.repeat(Math.max(0, available - stringDisplayWidth(enter)));
     inputLines.push(
       `${borderColor('│')}   ${promptColor('❯')} ${roleText('composer.placeholder', placeholder + pad + enter, p.colored)} ${rightEdge}`,
@@ -2637,7 +2714,7 @@ function renderInputDock(
   const title = `╭${titleText}${'─'.repeat(topFill)}${scrollTag}╮`;
   const topBorder = borderColor(model.winpty ? winptyLabel(title) : title);
   const lines: string[] = [...headerLines, ...(framed ? [topBorder] : []), ...inputLines];
-  if (framed) lines.push(botBorder);
+  if (framed) lines.push(renderComposerFooter(model, cols, p, borderColor));
 
   const board =
     dockStatus.board && dockStatus.board.row <= status.length
@@ -2707,7 +2784,9 @@ function renderFrame(
   const safeRows = Math.max(1, Math.floor(rows));
   const p = createTerminalPainter(terminalColorEnabled(model.color));
 
-  const wide = safeCols >= 100 && model.showSidebar;
+  const wide =
+    safeCols >= 100 &&
+    (model.showSidebar || (model.compactView && model.satellites.length > 1 && !model.sidebarPinnedOff));
   const modal = model.providerWizard || model.secretPrompt || model.choicePicker;
   const choiceRows = model.choicePicker ? Math.min(5, model.choicePicker.options.length + 3) : 0;
   const maxDockLines = Math.max(1, safeRows - (modal ? Math.max(3, choiceRows) : 1));
@@ -2939,6 +3018,246 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   let previewingTheme = false;
 
   const history: string[] = [];
+  const drafts = new Drafts();
+  let remoteQueue: FollowUps | undefined;
+  let queuePoll: ReturnType<typeof setInterval> | undefined;
+  let receipt: { text: string; recall: () => Promise<boolean> } | undefined;
+  let finder: { prompt: ChoicePrompt; term: string; fullText?: (id: string) => string } | undefined;
+  let lastEscape = 0;
+  function setDraft(draft: Draft) {
+    drafts.remember(buffer, cursor);
+    buffer = draft.text;
+    cursor = draft.cursor;
+    syncComposerScrollToCursor();
+    resetPalette();
+    renderNow();
+  }
+  function editOutside() {
+    if (!stdin.isTTY || !stdout.isTTY) return;
+    stdin.pause();
+    stopMouseReporting();
+    stdout.write('\x1b[?2004l\x1b[?25h\x1b[?1049l');
+    try {
+      stdin.setRawMode(false);
+      const text = cleanDraftText(externalEdit(drafts.expand(buffer)));
+      drafts.remember(buffer, cursor);
+      buffer = text;
+      cursor = text.length;
+      resetPalette();
+      syncComposerScrollToCursor();
+    } catch (error) {
+      statusHint = error instanceof Error ? error.message : '无法打开编辑器';
+    } finally {
+      stdin.setRawMode(true);
+      mouseReporting = true;
+      stdin.resume();
+      painted = undefined;
+      stdout.write('\x1b[?1049h\x1b[?2004h\x1b[?1002h\x1b[?1006h');
+      renderNow();
+    }
+  }
+  function searchKey(str: string | undefined, key: readline.Key) {
+    if (!finder || !choicePicker) return false;
+    if (key.name === 'backspace')
+      finder.term = finder.term.slice(0, prevCharOffset(finder.term, finder.term.length));
+    else if (!key.ctrl && !key.meta && str && !/[\p{Cc}]/u.test(str)) finder.term += str;
+    else return false;
+    const terms = finder.term.toLowerCase().trim().split(/\s+/);
+    const { fullText } = finder;
+    const options = finder.prompt.options.filter((row) => {
+      const value = (row.label + ' ' + (row.meta ?? '') + ' ' + (fullText?.(row.id) ?? '')).toLowerCase();
+      return terms.every((term) => value.includes(term));
+    });
+    choicePicker = {
+      ...finder.prompt,
+      subtitle: '❯ ' + finder.term + (options.length ? '' : '  无匹配'),
+      options,
+      selectedIndex: 0,
+    };
+    renderNow();
+    return true;
+  }
+  const recentCommands: string[] = [];
+  async function findItem(
+    title: string,
+    options: ChoicePrompt['options'],
+    fullText?: (id: string) => string,
+  ) {
+    if (choicePicker || !options.length) {
+      statusHint = '暂无可选内容';
+      renderNow();
+      return null;
+    }
+    const prompt = { title, options, subtitle: '❯ 输入关键词过滤' };
+    finder = { prompt, term: '', ...(fullText ? { fullText } : {}) };
+    return promptChoice(prompt);
+  }
+  async function openFinder(kind: string) {
+    if (kind === 'r') {
+      const lines = [...new Set([...history].reverse())];
+      const id = await findItem(
+        '输入历史',
+        lines.map((text, i) => ({ id: String(i), label: text.replace(/\s+/g, ' ').slice(0, 240) })),
+        (id) => lines[Number(id)]!,
+      );
+      if (id !== null && !left) {
+        const text = lines[Number(id)]!;
+        setDraft({ text, cursor: text.length });
+      }
+    } else if (kind === 'p') {
+      const commands = [...hints].sort(
+        (a, b) => recentCommands.lastIndexOf(b.command) - recentCommands.lastIndexOf(a.command),
+      );
+      const command = await findItem(
+        '命令',
+        commands.map((h) => ({ id: h.command, label: h.command, meta: h.summary })),
+      );
+      if (!command || left) return;
+      recentCommands.push(command);
+      if (recentCommands.length > 25) recentCommands.shift();
+      const hint = commands.find((h) => h.command === command)!;
+      if (hint.takesArgs && !hint.submitWithoutArgs) {
+        if (buffer) drafts.swap(buffer, cursor);
+        applyPaletteEdit(command + ' ');
+      } else dispatchCommand(command);
+    } else if (kind === 't') {
+      const agents = telemetry.satellites;
+      const id = await findItem('任务 · ' + (telemetry.activeRun ? '运行中' : '空闲'), [
+        ...agents.map((a) => ({
+          id: 'agent:' + a.id,
+          label: a.id + '  ' + (a.task ?? a.role),
+          meta: satelliteLabels[a.status] ?? a.status,
+        })),
+        { id: '/queue', label: '待发消息' },
+        {
+          id: '/resume',
+          label: telemetry.startupDraft || telemetry.startupSelection ? '浏览会话节选' : '会话列表',
+        },
+        { id: '/attach', label: '重新附着任务' },
+        ...(telemetry.activeRun ? [{ id: '/cancel', label: '停止当前任务' }] : []),
+      ]);
+      if (!id || left) return;
+      if (id.startsWith('agent:')) selectSatelliteHandler?.(id.slice(6));
+      else if (
+        id !== '/cancel' ||
+        (await promptChoice({
+          title: '停止当前任务？',
+          options: [
+            { id: 'no', label: '继续运行' },
+            { id: 'yes', label: '停止任务' },
+          ],
+        })) === 'yes'
+      )
+        dispatchCommand(id);
+    } else {
+      const entries = [...feed.historyPreview, ...feed.entries].reverse().filter((e) => e.text || e.detail);
+      const id = await findItem(
+        '执行记录',
+        entries.map((e, i) => ({
+          id: String(i),
+          label: e.text.replace(/\s+/g, ' ').slice(0, 180) || e.kind,
+          meta: e.kind,
+        })),
+        (id) => {
+          const entry = entries[Number(id)]!;
+          return entry.text + ' ' + (entry.detail ?? '');
+        },
+      );
+      if (id !== null && !left) {
+        const e = entries[Number(id)]!;
+        showInfoOverlayImpl('执行记录 · ' + e.kind, async () => e.detail ?? e.text, undefined, '加载中…');
+      }
+    }
+  }
+  function dispatchCommand(value: string) {
+    value = value.startsWith('/') ? value.trimEnd() : value;
+    if (value === '/queue') {
+      void manageQueue().catch(queueError);
+      return;
+    }
+    if (value === '/tasks') {
+      void openFinder('t');
+      return;
+    }
+    if (value === '/search') {
+      void openFinder('f');
+      return;
+    }
+    emitSubmission(value);
+  }
+  function queueError(error: unknown) {
+    if (left) return;
+    statusHint = '队列操作未确认 · ' + (error instanceof Error ? error.message : '请重新检查');
+    renderNow();
+  }
+  async function manageQueue() {
+    const q = remoteQueue;
+    if (!q && (telemetry.startupDraft || telemetry.startupSelection)) {
+      const start = telemetry.startupSelection ? startupQueueStart : 0;
+      const head = telemetry.startupDraft;
+      const items = submissionQueue.slice(start);
+      const options = items.flatMap((text, i) =>
+        isPrompt(text) ? [{ id: String(i), label: text.replace(/\s+/g, ' ').slice(0, 160) }] : [],
+      );
+      if (head) options.unshift({ id: 'draft', label: head.replace(/\s+/g, ' ').slice(0, 160) });
+      const id = await findItem('启动后发送 · 选择消息取回编辑', options);
+      if (!id || left || telemetry.hostPhase !== 'connecting' || head !== telemetry.startupDraft) return;
+      if (id === 'draft') {
+        interruptHandler?.();
+        return;
+      }
+      const index = Number(id);
+      if (items[index] === submissionQueue[start + index] && typeof items[index] === 'string') {
+        withdrawPrompt(submissionQueue.splice(start + index, 1)[0]!);
+      }
+      return;
+    }
+    if (!q) {
+      statusHint = '当前会话尚未连接队列';
+      renderNow();
+      return;
+    }
+    const items = await q.refresh();
+    if (q !== remoteQueue || left) return;
+    const id = await findItem(
+      '待发消息',
+      items.map((m) => ({ id: m.id, label: m.text.replace(/\s+/g, ' ').slice(0, 180) })),
+    );
+    const row = items.find((m) => m.id === id);
+    if (!row || left || q !== remoteQueue) return;
+    const action = await promptChoice({
+      title: '待发消息',
+      options: [
+        { id: 'edit', label: '取回编辑' },
+        { id: 'top', label: '移到队首' },
+        { id: 'drop', label: '移除消息' },
+      ],
+    });
+    if (!action || left || q !== remoteQueue) return;
+    if (action === 'top') await q.first(row.id);
+    else if ((await q.remove(row.id)) && action === 'edit' && !left && q === remoteQueue)
+      withdrawPrompt(row.text);
+    queueRender();
+  }
+  function queueLater() {
+    const text = drafts.expand(buffer);
+    const q = remoteQueue;
+    resetBuffer();
+    if (!q) {
+      emitSubmission(text);
+      return;
+    }
+    rememberPrompt(text);
+    const write = q.add({ id: randomUUID(), text });
+    renderNow();
+    void write
+      .then(() => queueRender())
+      .catch((error) => {
+        if (!left && q === remoteQueue && !buffer) insertText(text);
+        queueError(error);
+      });
+  }
+
   let historyIndex = 0;
   let draftBeforeHistory = '';
 
@@ -2963,7 +3282,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   let exitHandler: (() => void) | undefined;
   let interruptHandler: (() => void) | undefined;
   let immediateHandler: ((value: string) => boolean | void) | undefined;
-  let steerHandler: ((text: string) => Promise<boolean>) | undefined;
+  let steerHandler: SteerHandler | undefined;
   let navigationHandler: ((value: string) => boolean) | undefined;
   let selectSatelliteHandler: ((memberId: string) => void) | undefined;
   let olderHistoryHandler: (() => void) | undefined;
@@ -2975,6 +3294,26 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     value !== null && value.trim().length > 0 && !value.trimStart().startsWith('/');
   let submissionWaiter: ((value: string | null) => void) | undefined;
   let steeringQueuedPrompt = false;
+  const pendingSteers: AbortController[] = [];
+  let steerResult: OrbitalViewModel['queueFeedback'];
+  let steerTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function clearSteerResult() {
+    clearTimeout(steerTimer);
+    steerTimer = undefined;
+    steerResult = undefined;
+  }
+
+  function showSteerResult(result: NonNullable<OrbitalViewModel['queueFeedback']>) {
+    clearSteerResult();
+    steerResult = result;
+    steerTimer = setTimeout(() => {
+      clearSteerResult();
+      queueRender();
+    }, 1800);
+    steerTimer.unref();
+  }
+
   let approvalWaiter: ((value: 'y' | 'n' | 'd' | null) => void) | undefined;
   let choiceWaiter: ((id: string | null) => void) | undefined;
   let resumePicker:
@@ -3000,7 +3339,10 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         );
 
   const buildViewModel = (): OrbitalViewModel => {
-    const prompts = submissionQueue.filter(isPrompt);
+    const prompts = [
+      ...submissionQueue.filter(isPrompt),
+      ...(remoteQueue?.list().map((row) => row.text) ?? []),
+    ];
     const showPreview =
       feed.historyPreview.length > 0 &&
       (telemetry.archivePreviewReady || feed.entries.every((entry) => entry.kind === 'system'));
@@ -3033,6 +3375,11 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       composerScrollOffset,
       queuedCount: telemetry.queuedCount ?? prompts.length,
       queuedPrompt: prompts.length ? { text: prompts[0]!, count: prompts.length } : undefined,
+      queueFeedback: pendingSteers.length
+        ? pendingSteers.at(-1)!.signal.aborted
+          ? 'checking'
+          : 'pending'
+        : steerResult,
       paletteDismissed,
       paletteState: getPaletteState(),
       paletteIndex,
@@ -3603,7 +3950,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         y <= lastFrame.composerRegion.bottomRow &&
         buffer.length > 0
       ) {
-        triggerCopySelection(buffer);
+        triggerCopySelection(drafts.expand(buffer));
       }
     },
     () => onKeypress(undefined, { name: 'escape', sequence: '\x1b' }),
@@ -3714,12 +4061,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     )
       return;
     if (value !== null) {
-      if (value.trim() && history[history.length - 1] !== value) {
-        history.push(value);
-        if (history.length > 200) history.shift();
-      }
-      historyIndex = history.length;
-      draftBeforeHistory = '';
+      if (value.trim()) rememberPrompt(value);
     }
     if (value !== null && navigationHandler?.(value)) return;
     if (submissionWaiter && !steeringQueuedPrompt) {
@@ -3728,11 +4070,9 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       resolve(value);
     } else {
       submissionQueue.push(value);
-      if (telemetry.startupSelection) queueRender();
+      if (telemetry.hostPhase === 'connecting' || telemetry.startupSelection) queueRender();
       if (value?.trim() && (telemetry.activeRun || telemetry.thinking)) {
-        statusHint = isPrompt(value)
-          ? `已加入队列（${submissionQueue.filter(isPrompt).length}）`
-          : '命令已加入队列，当前任务暂停或结束后执行';
+        if (!isPrompt(value)) statusHint = '命令已加入队列，当前任务暂停或结束后执行';
         renderNow();
       }
     }
@@ -3775,43 +4115,115 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     }
   }
 
+  function rememberPrompt(text: string) {
+    if (history.at(-1) !== text) {
+      history.push(text);
+      if (history.length > 200) history.shift();
+    }
+    historyIndex = history.length;
+    draftBeforeHistory = '';
+  }
+
+  function withdrawPrompt(text: string) {
+    if (!buffer) {
+      showSteerResult('withdrawn');
+      insertText(text);
+    } else {
+      rememberPrompt(text);
+      showSteerResult('history');
+      renderNow();
+    }
+  }
+
+  function withdrawSteering() {
+    const pending = pendingSteers.at(-1);
+    if (pending) {
+      // Once dispatched, keep waiting for the real receipt. An aborted
+      // client wait would not tell us whether the Host accepted this text.
+      pending.abort();
+      renderNow();
+      return true;
+    }
+    if ((!telemetry.activeRun && !telemetry.thinking) || telemetry.startupSelection) return false;
+    const q = remoteQueue;
+    const row = q?.list()[0];
+    if (q && row && !submissionQueue.some(isPrompt)) {
+      void q
+        .remove(row.id)
+        .then((ok) => {
+          if (ok && q === remoteQueue && !left) withdrawPrompt(row.text);
+          queueRender();
+        })
+        .catch(queueError);
+      return true;
+    }
+    if (receipt && !submissionQueue.some(isPrompt)) {
+      const current = receipt;
+      receipt = undefined;
+      const control = new AbortController();
+      control.abort();
+      pendingSteers.push(control);
+      renderNow();
+      void current
+        .recall()
+        .then((ok) => {
+          if (left) return;
+          if (ok) withdrawPrompt(current.text);
+          else showSteerResult('accepted');
+        })
+        .catch(queueError)
+        .finally(() => {
+          pendingSteers.splice(pendingSteers.indexOf(control), 1);
+          queueRender();
+        });
+      return true;
+    }
+    const index = submissionQueue.findIndex(isPrompt);
+    if (index < 0) return false;
+    withdrawPrompt(submissionQueue.splice(index, 1)[0]!);
+    return true;
+  }
+
   function steerSubmission() {
     if (!steerHandler || telemetry.startupSelection) return;
-    const draft = buffer;
+    const draft = drafts.expand(buffer);
     const queueIndex = draft.trim() ? -1 : submissionQueue.findIndex(isPrompt);
     if (queueIndex >= 0 && steeringQueuedPrompt) return;
-    const queued = submissionQueue[queueIndex];
-    const text = draft.trim() ? draft : queued;
+    const text = draft.trim() ? draft : submissionQueue[queueIndex];
     if (!text) return;
     resetFeedScroll();
+    const controller = new AbortController();
+    pendingSteers.push(controller);
     if (queueIndex >= 0) {
       steeringQueuedPrompt = true;
       submissionQueue.splice(queueIndex, 1);
     } else resetBuffer();
     renderNow();
-    void steerHandler(text)
-      .catch(() => false)
+    void steerHandler(text, controller.signal)
+      .catch(() => 'unknown' as const)
       .then((accepted) => {
-        if (queueIndex >= 0) {
-          steeringQueuedPrompt = false;
-          if (left) return;
-          if (!accepted) submissionQueue.splice(queueIndex, 0, queued ?? text);
-          // A finished Run may already be waiting for the next submission.
-          if (submissionWaiter && submissionQueue.length > 0) {
-            const resolve = submissionWaiter;
-            submissionWaiter = undefined;
-            resolve(submissionQueue.shift()!);
-          }
-          renderNow();
-          return;
-        }
-        if (accepted || left) return;
-        if (!buffer) {
-          insertText(draft);
+        pendingSteers.splice(pendingSteers.indexOf(controller), 1);
+        if (queueIndex >= 0) steeringQueuedPrompt = false;
+        if (left) return;
+        if (accepted === 'unknown') {
+          // A lost acknowledgement must never turn into an automatic retry.
+          rememberPrompt(text);
+          showSteerResult('unknown');
+        } else if (accepted) {
+          rememberPrompt(text);
+          if (typeof accepted === 'function' && telemetry.activeRun) receipt = { text, recall: accepted };
+          if (!submissionWaiter && (telemetry.activeRun || telemetry.thinking)) showSteerResult('accepted');
+        } else if (controller.signal.aborted || queueIndex < 0) {
+          withdrawPrompt(text);
         } else {
-          history.push(draft);
-          if (history.length > 200) history.shift();
-          historyIndex = history.length;
+          submissionQueue.splice(queueIndex, 0, text);
+          if (!submissionWaiter && (telemetry.activeRun || telemetry.thinking)) showSteerResult('returned');
+        }
+        // A finished Run may already be waiting for the next submission.
+        if (queueIndex >= 0 && submissionWaiter && submissionQueue.length > 0) {
+          const resolve = submissionWaiter;
+          submissionWaiter = undefined;
+          resolve(submissionQueue.shift()!);
         }
         renderNow();
       });
@@ -3841,6 +4253,8 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   };
 
   const resetBuffer = () => {
+    drafts.clearUndo();
+    drafts.prune('');
     buffer = '';
     composerLayout.rows(buffer, composerInnerWidth());
     cursor = 0;
@@ -3879,6 +4293,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
 
   const onKeypress = (str: string | undefined, key: readline.Key) => {
     if (!entered || left || exitRequested) return;
+    if (key.name !== 'escape') lastEscape = 0;
     if (key.name === 'paste-start') {
       paste = '';
       return;
@@ -3897,7 +4312,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
             (telemetry.operatorRequests?.length &&
               (isSlashDraft(buffer) || isOperatorResponseCommand(content))))
         )
-          insertText(cleanDraftText(content));
+          insertText(drafts.fold(cleanDraftText(content)));
       } else if (str) paste += str;
       return;
     }
@@ -3908,6 +4323,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       disarmCtrlC();
     }
     statusHint = undefined;
+    clearSteerResult();
 
     if (providerWizard) {
       providerWizard.handleKey(str, key);
@@ -3932,6 +4348,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     }
 
     if (choicePicker) {
+      if (searchKey(str, key)) return;
       const { options, selectedIndex } = choicePicker;
       if ((key.name === 'up' || key.name === 'down') && options.length) {
         const direction = key.name === 'up' ? -1 : 1;
@@ -3983,7 +4400,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       if (!(key.ctrl && ['c', 'b', 't', 'o'].includes(key.name ?? ''))) return;
     }
 
-    if (key.ctrl && key.name === 'c' && telemetry.activeRun && detachHandler) {
+    if (!approvalWaiter && key.ctrl && key.name === 'c' && telemetry.activeRun && detachHandler) {
       disarmCtrlC();
       detachHandler();
       return;
@@ -4016,14 +4433,18 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         renderNow();
         return;
       }
-      const nextShow = !telemetry.showSidebar;
-      telemetry = { ...telemetry, showSidebar: nextShow };
+      const nextShow = !lastFrame?.sidebarNavigation;
+      telemetry = { ...telemetry, showSidebar: nextShow, sidebarPinnedOff: !nextShow };
       if (!nextShow) focusArea = 'composer';
       renderNow();
       return;
     }
 
-    if (key.ctrl && (key.name === 't' || key.name === 'o')) {
+    if (!approvalWaiter && key.ctrl && key.name && ['r', 'p', 't', 'f'].includes(key.name)) {
+      void openFinder(key.name);
+      return;
+    }
+    if (key.ctrl && key.name === 'o') {
       showDetails = !showDetails;
       renderNow();
       return;
@@ -4043,7 +4464,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
 
     if (key.ctrl && key.name === 'y') {
       if (buffer.length > 0) {
-        triggerCopySelection(buffer);
+        triggerCopySelection(drafts.expand(buffer));
       }
       return;
     }
@@ -4131,6 +4552,16 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         if (!buffer.length) insertText(removed);
         else statusHint = '已撤回，可从输入历史找回。';
         renderNow();
+      } else if (!telemetry.activeRun && !telemetry.thinking && buffer && !telemetry.startupDraft) {
+        const now = Date.now();
+        if (now - lastEscape < 450) {
+          rememberPrompt(drafts.expand(buffer));
+          resetBuffer();
+          lastEscape = 0;
+          renderNow();
+        } else lastEscape = now;
+      } else if (withdrawSteering()) {
+        return;
       } else if (telemetry.activeRun || telemetry.startupDraft) {
         interruptHandler?.();
       } else if (buffer.length === 0 && telemetry.teamMember && telemetry.teamMember !== 'main') {
@@ -4140,11 +4571,39 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     }
 
     if (key.name === 'tab') {
+      if (
+        !approvalWaiter &&
+        !telemetry.startupSelection &&
+        (telemetry.activeRun || telemetry.thinking) &&
+        isPrompt(buffer)
+      ) {
+        queueLater();
+        return;
+      }
       const action = palette && resolvePaletteAction(palette, paletteIndex, 'tab', paletteNavigated);
       if (action?.kind === 'edit') applyPaletteEdit(action.text);
       return;
     }
 
+    if (key.ctrl && key.name === 's') {
+      setDraft(drafts.swap(buffer, cursor));
+      return;
+    }
+    if (key.ctrl && key.name === 'g') {
+      editOutside();
+      return;
+    }
+    if (key.ctrl && key.name === 'z') {
+      const previous = drafts.undo();
+      if (previous) {
+        buffer = previous.text;
+        cursor = previous.cursor;
+        resetPalette();
+        syncComposerScrollToCursor();
+        renderNow();
+      }
+      return;
+    }
     const enter = key.name === 'return' || key.name === 'enter';
     if (enter && key.shift) {
       insertText('\n');
@@ -4152,6 +4611,24 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     }
     if (enter && key.meta) return;
     if (enter && key.ctrl && (telemetry.activeRun || telemetry.thinking)) {
+      const q = remoteQueue;
+      if (!buffer && !submissionQueue.some(isPrompt) && q?.list().length) {
+        const first = q.list()[0]!;
+        void q
+          .remove(first.id)
+          .then((ok) => {
+            if (!ok || left) return;
+            if (q !== remoteQueue || buffer || !telemetry.activeRun) {
+              withdrawPrompt(first.text);
+              return;
+            }
+            buffer = first.text;
+            cursor = buffer.length;
+            steerSubmission();
+          })
+          .catch(queueError);
+        return;
+      }
       steerSubmission();
       return;
     }
@@ -4178,10 +4655,18 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       }
       const submitted =
         !paletteNavigated && /^\/theme(?:\s|$)/i.test(buffer) ? buffer : (action?.text ?? buffer);
-      if (!submitted) {
-        if (!approvalWaiter && (telemetry.activeRun || telemetry.thinking)) steerSubmission();
+      if (!submitted.trim()) return;
+      if (
+        !approvalWaiter &&
+        !telemetry.startupSelection &&
+        (telemetry.activeRun || telemetry.thinking) &&
+        steerHandler &&
+        isPrompt(submitted)
+      ) {
+        steerSubmission();
         return;
       }
+      const full = drafts.expand(submitted);
       resetBuffer();
       if (/^\/theme(?:\s|$)/i.test(submitted)) {
         runThemeCommand(submitted.slice('/theme'.length).trim());
@@ -4189,7 +4674,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         return;
       }
       renderNow();
-      emitSubmission(submitted);
+      dispatchCommand(full);
       return;
     }
 
@@ -4205,6 +4690,19 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         renderNow();
         return;
       }
+      if (!buffer && (telemetry.startupDraft || telemetry.startupSelection)) {
+        if (telemetry.startupDraft) {
+          interruptHandler?.();
+          return;
+        }
+        const index = submissionQueue.findIndex((value, i) => i >= startupQueueStart && isPrompt(value));
+        if (index >= 0) {
+          insertText(submissionQueue.splice(index, 1)[0]!);
+          return;
+        }
+      }
+      if (!buffer && (remoteQueue?.list().length || submissionQueue.some(isPrompt)) && withdrawSteering())
+        return;
       if (history.length > 0 && historyIndex > 0) {
         if (historyIndex === history.length) draftBeforeHistory = buffer;
         historyIndex--;
@@ -4241,9 +4739,22 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       return;
     }
 
+    if (key.name === 'backspace' || key.name === 'delete') {
+      const folded = drafts.removePaste(buffer, cursor, key.name === 'backspace');
+      if (folded) {
+        setDraft(folded);
+        return;
+      }
+    }
+    if (
+      key.name === 'backspace' ||
+      key.name === 'delete' ||
+      (key.ctrl && (key.name === 'u' || key.name === 'w'))
+    )
+      drafts.remember(buffer, cursor);
     if (key.name === 'backspace') {
       if (cursor > 0) {
-        const prev = prevCharOffset(buffer, cursor);
+        const prev = key.ctrl ? prevWordOffset(buffer, cursor) : prevCharOffset(buffer, cursor);
         buffer = composerLayout.edit(buffer, prev, cursor, '');
         cursor = prev;
         syncComposerScrollToCursor();
@@ -4255,7 +4766,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
 
     if (key.name === 'delete') {
       if (cursor < buffer.length) {
-        const next = nextCharOffset(buffer, cursor);
+        const next = drafts.snap(buffer, nextCharOffset(buffer, cursor), false);
         buffer = composerLayout.edit(buffer, cursor, next, '');
         syncComposerScrollToCursor();
         resetPalette();
@@ -4279,7 +4790,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     }
 
     if (key.ctrl && key.name === 'u') {
-      buffer = composerLayout.edit(buffer, 0, cursor, '');
+      buffer = composerLayout.edit(buffer, 0, drafts.snap(buffer, cursor, false), '');
       cursor = 0;
       syncComposerScrollToCursor();
       resetPalette();
@@ -4288,7 +4799,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     }
 
     if (key.ctrl && key.name === 'w') {
-      const prev = prevWordOffset(buffer, cursor);
+      const prev = drafts.snap(buffer, prevWordOffset(buffer, cursor), true);
       buffer = composerLayout.edit(buffer, prev, cursor, '');
       cursor = prev;
       syncComposerScrollToCursor();
@@ -4298,20 +4809,27 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     }
 
     if (key.name === 'left') {
-      cursor = prevCharOffset(buffer, cursor);
+      cursor = drafts.snap(
+        buffer,
+        key.ctrl ? prevWordOffset(buffer, cursor) : prevCharOffset(buffer, cursor),
+        true,
+      );
       syncComposerScrollToCursor();
       renderNow();
       return;
     }
 
     if (key.name === 'right') {
-      if ((key.ctrl || buffer.length === 0) && lastFrame?.sidebarNavigation) {
+      if (buffer.length === 0 && lastFrame?.sidebarNavigation) {
         focusArea = 'sidebar';
         focusedSatelliteId = telemetry.teamMember ?? 'main';
         renderNow();
         return;
       }
-      cursor = nextCharOffset(buffer, cursor);
+      cursor = key.ctrl
+        ? cursor + (buffer.slice(cursor).match(/^\s*\S+/u)?.[0].length ?? buffer.length - cursor)
+        : nextCharOffset(buffer, cursor);
+      cursor = drafts.snap(buffer, cursor, false);
       syncComposerScrollToCursor();
       renderNow();
       return;
@@ -4341,6 +4859,8 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   };
 
   function insertText(text: string) {
+    cursor = drafts.snap(buffer, cursor, false);
+    drafts.remember(buffer, cursor);
     buffer = composerLayout.edit(buffer, cursor, cursor, text);
     cursor += text.length;
     syncComposerScrollToCursor();
@@ -4410,6 +4930,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       closeResumePicker()?.resolve(selected === null ? null : { kind: 'selected', id: selected });
       return;
     }
+    finder = undefined;
     const resolve = choiceWaiter;
     choiceWaiter = undefined;
     choicePicker = undefined;
@@ -4570,6 +5091,9 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     leave() {
       if (!entered || left) return terminalHandoff;
       left = true;
+      clearInterval(queuePoll);
+      for (const pending of pendingSteers) pending.abort();
+      clearSteerResult();
       closeSideQuestion();
       disarmCtrlC();
       clearDragScroll();
@@ -4687,6 +5211,10 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     },
 
     updateTelemetry(patch) {
+      if (patch.activeRun === false) {
+        clearSteerResult();
+        receipt = undefined;
+      }
       if ('operatorRequests' in patch && patch.operatorRequests !== telemetry.operatorRequests) {
         feedLayout.invalidate(feed.historyPreview.length ? 0 : feed.entries.length);
         if (feed.scrollOffset > 0 && patch.operatorRequests?.length) feed.newFeedOutput = true;
@@ -4742,6 +5270,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       if (left || signal?.aborted) return Promise.resolve(null);
       clearDragScroll();
       selection = undefined;
+      if (process.env.SATURN_BELL === '1' && stdout.isTTY) stdout.write('\x07');
       approvalPrompt = pending;
       renderNow();
       return new Promise<'y' | 'n' | 'd' | null>((resolve) => {
@@ -4821,6 +5350,39 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       immediateHandler = fn;
     },
 
+    steeringConsumed(text) {
+      if (receipt?.text === text) receipt = undefined;
+    },
+    useFollowUps(next) {
+      clearInterval(queuePoll);
+      remoteQueue = next;
+      receipt = undefined;
+      if (!next || left) return;
+      let busy = false;
+      const refresh = async (initial: boolean) => {
+        if (busy || left || remoteQueue !== next) return;
+        busy = true;
+        try {
+          const before = next.list();
+          const rows = await next.refresh();
+          if (rows.length !== before.length || rows.some((row, i) => row.id !== before[i]?.id)) queueRender();
+        } catch {
+          if (initial && remoteQueue === next) {
+            clearInterval(queuePoll);
+            remoteQueue = undefined;
+            statusHint = 'Host 队列不可用 · 待发仅保留在当前终端';
+            queueRender();
+          }
+        } finally {
+          busy = false;
+        }
+      };
+      queuePoll = setInterval(() => {
+        if (telemetry.activeRun) void refresh(false);
+      }, 4000);
+      queuePoll.unref();
+      void refresh(true);
+    },
     onSteer(fn) {
       steerHandler = fn;
     },

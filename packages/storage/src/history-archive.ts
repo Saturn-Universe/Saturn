@@ -1,8 +1,16 @@
 import { sameWorkspaceRootUri } from '@saturn-universe/core';
 import type { ProjectionState } from '@saturn-universe/projections';
 import { coreProjectionName, coreProjectionVersion, deferredCollection } from '@saturn-universe/projections';
+import {
+  projectedFields,
+  projectionCell,
+  installColumnViews,
+  bindArchiveColumns,
+  indexCauses,
+} from './archive-columns.js';
+import { indexEvents } from './archive-events.js';
 import { ArchiveReader, ArchiveWriter, verifyArchive } from './archive-values.js';
-import { archiveContexts, archivedCheckpoint } from './archive-context.js';
+import { archiveContexts, archivedCheckpoint, sessionClocks } from './archive-context.js';
 import { databaseHead, replayTail } from './event-log.js';
 import { initializeDatabaseSchema, supportsSessionPreview } from './database-schema.js';
 import { readCheckpoint } from './projection-checkpoint.js';
@@ -139,6 +147,8 @@ const deferred = new Set([
 ]);
 export interface StartupState {
   verified?: string;
+  sessionTimes?: Record<string, string>;
+  direct?: boolean;
   stateHash: string;
   hot: Record<string, unknown>;
   records: Record<string, [string, number][]>;
@@ -151,7 +161,7 @@ function planStartup(reader: ArchiveReader, directory: ArchiveDirectory): Startu
     if (deferred.has(key)) records[key] = reader.entries(token);
     else hot[key] = reader.get(token);
   }
-  return { stateHash: directory.stateHash, hot, records };
+  return { stateHash: directory.stateHash, hot, records, sessionTimes: Object.create(null) };
 }
 
 function startupProjection(plan: StartupState, decode: (token: number) => unknown) {
@@ -178,7 +188,7 @@ export interface PreviewSink {
 function previewArchive(
   reader: ArchiveReader,
   directory: ArchiveDirectory,
-  state: ProjectionState,
+  state: Pick<ProjectionState, 'sessions' | 'runs' | 'indexes' | 'workspaces'>,
   sink: PreviewSink,
 ) {
   try {
@@ -248,13 +258,17 @@ function previewArchive(
   }
 }
 
-export function buildQueryTables(db: Database, bytes: Buffer, preview?: PreviewSink) {
-  const reader = new ArchiveReader(bytes);
+export function buildQueryTables(db: Database, source: Buffer | ArchiveReader, preview?: PreviewSink) {
+  const reader = Buffer.isBuffer(source) ? new ArchiveReader(source) : source;
   const directory = reader.get(reader.roots.at(-1)!) as ArchiveDirectory;
   const plan = planStartup(reader, directory);
-  const base = startupProjection(plan, (token) => reader.get(token));
+  // A disposable index needs only hot fields. Build the deferred key
+  // maps once on the live connection, after the base has been verified.
+  const base = plan.hot as Pick<ProjectionState, 'through' | 'sessions' | 'runs' | 'indexes' | 'workspaces'>;
   if (preview) previewArchive(reader, directory, base, preview);
-  restoreTables(db, reader, directory, base, new Map(), 'startup');
+  plan.direct = true;
+  restoreTables(db, reader, directory, base, new Map(), 'startup', plan.sessionTimes);
+  reader.dispose();
   return plan;
 }
 
@@ -284,18 +298,23 @@ export function restoreHistory(
   changes: ChangesByTable,
   image?: StartupState | ((plan: StartupState) => void),
   preview?: PreviewSink,
+  ownership: 'borrow' | 'consume' = 'borrow',
 ) {
   let reader: ArchiveReader | undefined;
-  const decode = (token: number) => (reader ??= new ArchiveReader(bytes)).get(token);
+  const read = () => (reader ??= new ArchiveReader(bytes, ownership));
+  const decode = (token: number) => read().get(token);
   let directory: ArchiveDirectory | undefined;
   let plan: StartupState | undefined;
   if (typeof image === 'object') {
     verifyArchive(bytes);
     plan = image;
   } else {
-    reader = new ArchiveReader(bytes);
+    reader = read();
     directory = reader.get(reader.roots.at(-1)!) as ArchiveDirectory;
-    if (image) plan = planStartup(reader, directory);
+    if (image) {
+      plan = planStartup(reader, directory);
+      plan.direct = true;
+    }
   }
   const base = plan
     ? startupProjection(plan, decode)
@@ -311,12 +330,48 @@ export function restoreHistory(
       ? JSON.stringify(decode(Number(text.slice(packedPayloadPrefix.length, -1))))
       : decodeEventPayload(text, blob),
   );
+  if (plan?.direct) bindArchiveColumns(db, read, unpackCell);
+  // Apply the same boundary on cache hits, rebuilds and full reads. A
+  // failed cached open can fall back to a full restore of the same overlay.
+  const cutoff = BigInt(base.through);
+  for (const [key, row] of changes.get('events') ?? []) {
+    if (
+      typeof key !== 'bigint' ||
+      key <= cutoff ||
+      !row.values ||
+      row.values[0] !== key ||
+      row.values[1] !== key
+    )
+      throw new Error('Invalid event archive overlay');
+  }
+  // Negative codes are private references. Only ordinary kinds or
+  // tombstones (during projection rebuild) can come from the durable DB.
+  for (const { values } of changes.get('causal_facts')?.values() ?? []) {
+    if (values && (typeof values[2] !== 'bigint' || values[2] < 0n))
+      throw new Error('Invalid causal archive overlay');
+  }
   if (!image) return restoreTables(db, reader!, directory!, base, changes, 'complete');
   const layout =
     typeof image === 'object'
       ? tableLayout(db)
-      : restoreTables(db, reader!, directory!, base, new Map(), 'startup');
+      : restoreTables(db, reader!, directory!, base, new Map(), 'startup', plan!.sessionTimes);
   if (typeof image === 'function') image(plan!);
+  // Session ordering only needs one maximum per session. Install the clock
+  // before overlay inserts, so both replay and live appends update it in the
+  // same transaction. Older images keep using their original covering index.
+  if (plan?.sessionTimes) {
+    db.exec(
+      'CREATE TEMP TABLE archive_session_clock(session_id TEXT PRIMARY KEY, occurred_at TEXT NOT NULL) WITHOUT ROWID',
+    );
+    const insert = db.prepare('INSERT INTO temp.archive_session_clock VALUES(?,?)');
+    for (const [session, time] of Object.entries(plan.sessionTimes)) insert.run(session, time);
+    db.exec(`CREATE TEMP TRIGGER archive_update_clock AFTER INSERT ON main.events WHEN NEW.session_id IS NOT NULL BEGIN
+      INSERT INTO archive_session_clock VALUES(NEW.session_id,NEW.occurred_at)
+      ON CONFLICT(session_id) DO UPDATE SET occurred_at=excluded.occurred_at
+      WHERE excluded.occurred_at>archive_session_clock.occurred_at;
+    END`);
+    sessionClocks.add(db);
+  }
   // Overlay values are full replacements. Remove old rows first so swaps of
   // unique keys never collide with a base row waiting to be replaced.
   for (const { name, columns, rowKey } of overlayOrder(db, layout, changes)) {
@@ -342,23 +397,85 @@ export function restoreHistory(
   return layout;
 }
 
+// Build the three event uniqueness constraints in sorted order after bulk load.
+// This is only used for the private startup image, never durable tables or exports.
+// Abort on migration drift. An image must not become visible without all three.
+const eventKeys = [
+  ['event_id TEXT NOT NULL UNIQUE,', 'event_id TEXT NOT NULL,', 'event_id'],
+  ['UNIQUE(scope_kind, stream_id, stream_seq),', '', 'scope_kind, stream_id, stream_seq'],
+  ['UNIQUE(command_id, command_event_index),', '', 'command_id, command_event_index'],
+] as const;
+function deferEventKeys(sql: string) {
+  for (const [constraint, replacement] of eventKeys) {
+    if (!sql.includes(constraint)) throw new Error('Invalid event key layout');
+    sql = sql.replace(constraint, replacement);
+  }
+  return sql;
+}
+
+// Startup SQL only reads these two paths. Runtime membership, export and
+// re-compaction use the full config from the projection or the complete
+// archive. Do not copy shared tool schemas into every private index row.
+function membershipIndex(reader: ArchiveReader, token: number) {
+  const config = reader.jsonObjectToken(token);
+  if (config === undefined) return unpackCell(reader.get(token));
+  const index: Record<string, unknown> = {};
+  for (const [key, child] of reader.entries(config)) {
+    if (key === 'modeRef' || key === 'checkpoint') index[key] = reader.get(child);
+  }
+  return JSON.stringify(index);
+}
+
+// These are strict rowid tables with non-null primary key fields. A
+// bulk-built UNIQUE index enforces the same identity and is available
+// before we enable foreign keys, replay the overlay or accept any writes.
+function deferRowKeys(sql: string, keys: { table: string; columns: string }[]) {
+  return deferEventKeys(sql).replace(
+    /CREATE TABLE (steps|model_requests|session_messages|tool_calls|tool_executions|command_receipts) \([\s\S]*?\) STRICT;/g,
+    (statement: string, table: string) =>
+      statement.replace(
+        /command_id TEXT PRIMARY KEY|(?:PRIMARY KEY|UNIQUE)\((generation, [a-z_, ]+)\),/g,
+        (_: string, columns?: string) => {
+          keys.push({ table, columns: columns ?? 'command_id' });
+          return columns ? '' : 'command_id TEXT NOT NULL';
+        },
+      ),
+  );
+}
+
 function restoreTables(
   db: Database,
   reader: ArchiveReader,
   directory: ArchiveDirectory,
-  base: ProjectionState,
+  base: Pick<ProjectionState, 'through'>,
   changes: ChangesByTable,
   indexesFor: 'startup' | 'complete',
+  sessionTimes?: Record<string, string>,
 ) {
-  initializeDatabaseSchema(db, () => {
-    throw new Error('Expected an empty archive query database');
-  });
+  const keys: { table: string; columns: string }[] = [];
+  initializeDatabaseSchema(
+    db,
+    () => {
+      throw new Error('Expected an empty archive query database');
+    },
+    indexesFor === 'startup' ? (sql) => deferRowKeys(sql, keys) : undefined,
+  );
   const indexes = db
     .prepare("SELECT name,sql FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL")
     .all();
-  for (const index of indexes) db.exec('DROP INDEX ' + quoteIdentifier(String(index.name)));
+  const startup = indexesFor === 'startup';
+  const indexesToBuild = indexes.filter((index) => {
+    db.exec('DROP INDEX ' + quoteIdentifier(String(index.name)));
+    if (!startup || !String(index.name).startsWith('causal_')) return true;
+    // The base contains no tail rows. Evaluate the cutoff as rows arrive
+    // rather than scanning the entire table separately for each empty index.
+    db.exec(String(index.sql).replace(' WHERE ', ' WHERE position>' + BigInt(base.through) + ' AND '));
+    return false;
+  });
   const changesToCheckpoints = changes.get('checkpoints');
   const layout = tableLayout(db);
+  if (startup)
+    installColumnViews(db, layout.find((t) => t.name === 'causal_facts')!.columns, BigInt(base.through));
   const supportedTables = new Set(layout.map((table) => table.name));
   if (Object.keys(directory.tables).some((name) => !supportedTables.has(name)))
     throw new Error('Unsupported archived table');
@@ -375,8 +492,24 @@ function restoreTables(
       const fields = rowKey === 'rowid' ? ['archive_rowid', ...columns] : columns;
       if (JSON.stringify(range.columns) !== JSON.stringify(fields) || range.rowKey !== rowKey)
         throw new Error('Invalid archived table layout');
+      if (startup && name === 'events') {
+        indexEvents(db, reader, range, unpackCell, sessionTimes!);
+        continue;
+      }
+      if (startup && name === 'causal_facts') {
+        indexCauses(db, reader, range, unpackCell);
+        continue;
+      }
       const keyIndex = rowKey === 'rowid' ? 0 : fields.indexOf(rowKey);
+      const config = startup && name === 'run_agents' ? fields.indexOf('config_json') : -1;
+      const projected = startup ? projectedFields(name) : undefined;
+      const fromProjection = fields.map((field) => projected?.includes(field));
       const typeIndex = fields.indexOf('event_type');
+      const payload = name === 'events' ? fields.indexOf('payload_json') : -1;
+      // Adjacent rows often share IDs, actor JSON and tool definitions. Reuse
+      // only the previous row, never an unbounded dictionary of serialized JSON.
+      const tokens: number[] = [];
+      const last: SqlValue[] = [];
       // Amortize JS/native transitions while bounding the number of bound parameters.
       const batchSize = Math.min(32, Math.floor(999 / fields.length));
       const batch =
@@ -393,12 +526,19 @@ function restoreTables(
         const offset = values.length;
         for (let j = 0; j < fields.length; j++) {
           const cell = reader.column(token, j);
-          values[offset + j] =
-            name === 'events' && fields[j] === 'payload_json'
-              ? values[offset + typeIndex] === 'message.user.added'
+          if (j === payload) {
+            values[offset + j] =
+              values[offset + typeIndex] === 'message.user.added'
                 ? JSON.stringify(reader.get(cell))
-                : packedPayloadPrefix + cell + '"'
-              : unpackCell(reader.get(cell));
+                : packedPayloadPrefix + cell + '"';
+          } else {
+            if (tokens[j] !== cell) {
+              tokens[j] = cell;
+              if (fromProjection[j]) last[j] = projectionCell(reader, cell, unpackCell);
+              else last[j] = j === config ? membershipIndex(reader, cell) : unpackCell(reader.get(cell));
+            }
+            values[offset + j] = last[j]!;
+          }
         }
         if (!batch || values.length === batchSize * fields.length) {
           (batch ?? insert).run(...values);
@@ -410,6 +550,12 @@ function restoreTables(
     } else if (name !== 'blobs') throw new Error('Missing archived table: ' + name);
     for (const row of overlay?.values() ?? []) if (row.values) insert.run(...row.values);
   }
+  if (
+    startup &&
+    String(db.prepare('SELECT CAST(COALESCE(MAX(position),0) AS TEXT) AS head FROM events').get()!.head) !==
+      base.through
+  )
+    throw new Error('Archive event boundary differs from checkpoint');
   // The seed has a stable rowid so an overlay replacement can supersede it.
   if (!changesToCheckpoints?.has(1n)) {
     db.prepare(
@@ -441,14 +587,23 @@ function restoreTables(
     for (const index of indexes) db.exec(String(index.sql));
     return layout;
   }
+  for (const [index, [, , columns]] of eventKeys.entries())
+    db.exec('CREATE UNIQUE INDEX archive_event_key_' + index + ' ON events(' + columns + ')');
+  for (const [index, { table, columns }] of keys.entries())
+    db.exec('CREATE UNIQUE INDEX archive_row_key_' + index + ' ON ' + table + '(' + columns + ')');
   // These are disposable query tables. Explicit causal references use the
   // position PK, so only index the writable tail for new runs. Keep every
   // historical row available to export, rebuild and historical lookups.
-  for (const index of indexes) {
+  for (const index of indexesToBuild) {
     if (index.name === 'events_correlation_position' || index.name === 'events_causation') continue;
-    const sql = String(index.sql);
-    db.exec(String(index.name).startsWith('causal_') ? sql + ' AND position>' + BigInt(base.through) : sql);
+    // Timeline and history scans already have scope/position indexes.
+    // Only index types used by point lookups and recovery across streams.
+    if (index.name === 'events_type_position') {
+      db.exec(
+        String(index.sql) +
+          " WHERE event_type='message.user.added' OR event_type='surface.compacted' OR event_type='run.failed' OR event_type='run.started' OR event_type='turn.paused' OR event_type='tool.approval.resolved' OR event_type='tool.call.requested'",
+      );
+    } else db.exec(String(index.sql));
   }
-  db.exec('CREATE INDEX archive_session_time ON events(session_id,occurred_at)');
   return layout;
 }

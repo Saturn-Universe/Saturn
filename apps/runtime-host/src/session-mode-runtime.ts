@@ -383,6 +383,7 @@ export async function createSessionModeRuntime({
       case 'run.resume':
       case 'agent.message':
       case 'agent.followup':
+      case 'run.withdraw':
       case 'run.steer':
       case 'board.action':
       case 'operator.respond':
@@ -422,6 +423,9 @@ export async function createSessionModeRuntime({
 
   return {
     logger,
+    get hasActiveWork() {
+      return [...mounts.values()].some(({ runtime }) => runtime.hasActiveWork);
+    },
     get status(): ModeRuntime['status'] {
       const defaultStatus = mounts.get(defaultRef)?.runtime.status;
       const driverFailures = [

@@ -70,3 +70,54 @@ it.each(['shutdown', 'if_idle', undefined] as const)(
     }
   },
 );
+
+it('guards managed shutdown with PID, epoch and live TUI leases even on keep-alive', async () => {
+  const shutdown = vi.fn();
+  const prepareIdleShutdown = vi.fn(async (eligible?: () => boolean) => {
+    expect(eligible?.()).toBe(true);
+  });
+  const dispatch = createCommandDispatch({
+    epoch: 3,
+    execute: vi.fn(),
+    status: () => ({
+      epoch: 3,
+      hostPid: process.pid,
+      cursor: '0',
+      activeMode: { ref: 'default@1', displayName: 'Default', description: '' },
+      availableModes: [],
+    }),
+    prepareIdleShutdown,
+    shutdown,
+  });
+  const tui = new AbortController(),
+    client = new AbortController();
+  const stop = (pid = process.pid, epoch = 3, ifIdle = true) =>
+    dispatch.submit(
+      decodeCommand(
+        JSON.stringify({
+          protocolVersion: 1,
+          requestId: randomUUID(),
+          commandId: randomUUID(),
+          command: { type: 'host.shutdown', expectedEpoch: epoch, unattendedPid: pid, ifIdle },
+        }),
+      ),
+      client.signal,
+    );
+  try {
+    await expect(stop(process.pid + 1)).rejects.toMatchObject({ code: 'HOST_EPOCH_MISMATCH' });
+    await expect(stop(process.pid, 2)).rejects.toMatchObject({ code: 'HOST_EPOCH_MISMATCH' });
+    await expect(stop(process.pid, 3, false)).rejects.toMatchObject({ code: 'HOST_EPOCH_MISMATCH' });
+    await expect(dispatch.submit(decodeCommand(frame('open')), tui.signal)).resolves.toMatchObject({
+      result: { terminalCount: 1 },
+    });
+    await expect(stop()).rejects.toMatchObject({ code: 'HOST_BUSY' });
+    expect(prepareIdleShutdown).not.toHaveBeenCalled();
+    tui.abort();
+    await expect(stop()).resolves.toMatchObject({ result: { stopping: true } });
+    await tick();
+    expect(shutdown).toHaveBeenCalledOnce();
+    expect(prepareIdleShutdown).toHaveBeenCalledOnce();
+  } finally {
+    await dispatch.close();
+  }
+});
