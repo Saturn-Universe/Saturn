@@ -34,7 +34,7 @@ export {
   restoreRunProgressActivities,
 } from './run-event-results.js';
 export type { RunQueryResult, ToolReconciliationPreview } from './run-query-result.js';
-export { parseHostStatusResult } from './host-status.js';
+export { parseHostStatusResult, pluginCommandSchema, type PluginCommandSummary } from './host-status.js';
 export { validHostCommandResult, type HostCommandResults } from './host-results.js';
 export type { TeamInboxResult, TeamQueryResult } from './team-results.js';
 export type {

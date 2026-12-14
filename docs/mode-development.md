@@ -453,6 +453,44 @@ const report = api.defineSandboxJob({
 
 To select a GPU, set `sandbox.resources.gpu_device` to a nonnegative device index and use the Docker backend. At Mode activation a disposable offline container checks that `nvidia-smi` sees one GPU using the selected device and image. The main container requests that same device. Configure the NVIDIA container runtime and provide the driver utility in the image or via the driver mount. Worker and target containers receive CPU resources only. For a hardware smoke test, set `SATURN_TEST_GPU_IMAGE` to an existing local image with a POSIX shell and NVIDIA utilities, then run the sandbox execution layer integration suite.
 
+### Local TUI commands
+
+A Mode bundle can contribute commands to the local terminal. Declare each one at the top level of `mode.toml`. The example uses a registrar bound to `notes@1` through the bundle's existing `[modes."notes@1".plugins.notes]` table.
+
+```toml
+[[commands]]
+name = "notes"
+description = "Browse project notes"
+plugin = "notes"
+mode = "notes@1"
+scope = "mode"
+```
+
+Use `scope = "mode"` for a command that belongs to the current session's Mode. Use `scope = "workspace"` for management actions available across Modes. Only enabled plugin entries from installed user bundles can provide commands. A workspace config cannot introduce an executable entry. Built-in names are reserved. If multiple visible plugins claim a name, Saturn hides the ambiguous command.
+
+Add `setupCommands` to the existing `saturn-registrar` descriptor. It receives a separate registrar and the plugin configuration. Selecting a command imports the plugin in a short-lived process without calling its tool `setup`. Keep module initialization free of side effects.
+
+```ts
+setupCommands(api) {
+  api.registerCommand('notes', async ({ args, ui }) => {
+    const topic = args || await ui.input('Topic');
+    if (!topic) return;
+    const id = await ui.select('Notes', [
+      { id: 'overview', label: 'Overview' },
+      { id: 'history', label: 'History' },
+    ], topic);
+    if (!id) return;
+    await ui.page(topic, id === 'overview' ? 'Overview text' : 'History text');
+  });
+},
+```
+
+- Type `/notes` or use Ctrl+P in an idle local main session. The command context supplies `args` (the trimmed text after the command), `modeRef`, `workspaceRoot`, `saturnHome` and `ui`. Command execution consumes no model request unless the plugin itself calls an external service.
+- Await UI calls in sequence. `input(label)` is visible plain text. Never ask for credentials. `select(title, options, subtitle?)` returns an option ID. Escape returns `null` from either input or selection. `confirm(title, detail?)` defaults to cancel. Use `page(title, text)` or `table(title, rows)` for a final read-only view and `notify(text)` for a brief message.
+- Names match `[a-z][a-z0-9-]{0,31}`. A bundle can declare up to 32 commands. Keep labels single-line, options within 128 entries and page text within 64,000 characters. The TUI renders these messages and rejects terminal control sequences.
+- Commands are local operator actions. They are unavailable to model tools, remote clients and piped input. The child process uses a restricted environment and a time limit between prompts. It runs with the user's OS permissions. Only install trusted code, validate paths and confirm writes. The child receives no Host tool registrar or automatic approval grants.
+- The local TUI watches the user Mode directory for installs and removals. A command is revalidated before execution. Restart the Host to load new Mode runtimes or after editing an installed manifest in place.
+
 ## 4. Official External Mode Bundles
 
 Saturn Universe distributes domain workflows in standalone Mode Bundle v1 repositories. [knowledge-wiki](https://github.com/Saturn-Universe/knowledge-wiki) declares several Mode refs in one manifest and bundles its own prompts, plugin, and skills. It supports building, reviewing, and querying a local source-backed wiki.

@@ -16,6 +16,20 @@ import type { DiscoveredSkillSummary } from './skills.js';
 import { modelDisplaySchema, modelPricingSchema } from './wire-shapes.js';
 import type { Assert, Equal, ModelDisplay, Wire } from './wire-shapes.js';
 
+export const pluginCommandSchema = z.strictObject({
+  name: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/),
+  description: z
+    .string()
+    .trim()
+    .min(1)
+    .max(120)
+    .regex(/^[^\p{Cc}\p{Cf}]+$/u),
+  scope: z.enum(['workspace', 'mode']),
+  mode: z.string().min(1).max(128),
+  plugin: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/),
+});
+export type PluginCommandSummary = z.infer<typeof pluginCommandSchema>;
+
 interface HostModelDisplay extends Partial<ModelDisplay> {
   readonly reasoningModel?: boolean;
   readonly reasoningEfforts?: readonly string[];
@@ -58,6 +72,7 @@ export interface HostStatusFields extends HostModelDisplay {
   readonly profiles?: readonly HostProfileSummary[];
   readonly activeMode: ModeSummary;
   readonly availableModes: readonly ModeSummary[];
+  readonly pluginCommands?: readonly PluginCommandSummary[];
   readonly sandbox?: HostSandboxStatus;
   readonly boardUrl?: string;
   readonly boardPending?: boolean;
@@ -126,6 +141,7 @@ const hostStatus = z.object({
     .optional(),
   activeMode: modeSummary,
   availableModes: z.array(modeSummary),
+  pluginCommands: z.array(pluginCommandSchema).max(128).optional(),
   sandbox: z
     .object({
       backend: z.enum(['host', 'docker', 'gvisor', 'sysbox']),

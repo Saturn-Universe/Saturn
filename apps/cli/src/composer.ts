@@ -19,6 +19,7 @@ export interface SlashArgOption {
 }
 
 export interface ChoicePrompt {
+  readonly page?: boolean;
   readonly title: string;
   readonly subtitle?: string;
   readonly details?: readonly string[];

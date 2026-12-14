@@ -86,6 +86,7 @@ import { resolvePluginSessionPaths } from './session-paths.js';
 import { createSandboxJobDeliveries, defineSandboxJob } from './sandbox-job.js';
 import { answerSideQuestion } from './side-question.js';
 import { startHostContext } from './cordis/host-context.js';
+import { commandCatalog } from './plugin-command-catalog.js';
 import { loadModePlugins } from './cordis/plugin-loader.js';
 import type { LoadedHostPlugin } from './cordis/plugin-loader.js';
 import { createSessionModeRuntime } from './session-mode-runtime.js';
@@ -275,6 +276,7 @@ async function assembleRuntime(
   );
   for (const secret of secrets) if (!shared.secrets.includes(secret)) shared.secrets.push(secret);
   const importStarted = performance.now();
+  const pluginCommands = commandCatalog(availableModes, hostConfiguration);
   const externalPlugins = plugins ?? (await loadModePlugins(activeMode, hostConfiguration, logger));
   logger.info(
     {
@@ -1529,6 +1531,7 @@ async function assembleRuntime(
           displayName: activeMode.displayName,
           description: activeMode.description,
         },
+        ...(pluginCommands.length ? { pluginCommands } : {}),
         availableModes: availableModes.map(({ ref, displayName, description, remoteWrite, diffSidebar }) => ({
           ...(diffSidebar !== undefined ? { diffSidebar } : {}),
           ...(remoteWrite ? { remoteWrite } : {}),

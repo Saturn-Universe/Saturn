@@ -756,6 +756,56 @@ it('repaints rows that lose reverse video when a drag shrinks or is cancelled', 
   }
 });
 
+it('refreshes plugin completions, dispatches arguments locally and keeps visible inputs separate from secrets', async () => {
+  const { output, screen } = captureScreen();
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model() });
+  const type = (s: string) => process.stdin.emit('data', s);
+  vi.useFakeTimers();
+  try {
+    tui.enter();
+    type('/wik');
+    expect(screen()).not.toContain('管理知识库');
+    tui.updateTelemetry({
+      pluginHints: [{ command: '/wiki', summary: '管理知识库 · sample', submitWithoutArgs: true }],
+    });
+    await vi.advanceTimersByTimeAsync(60);
+    expect(screen()).toContain('管理知识库');
+    type('i use personal\r');
+    await expect(tui.waitForSubmission()).resolves.toBe('/wiki use personal');
+    type('\x10wiki');
+    await vi.advanceTimersByTimeAsync(60);
+    expect(screen()).toContain('/wiki');
+    type('\r');
+    await vi.advanceTimersByTimeAsync(60);
+    await expect(tui.waitForSubmission()).resolves.toBe('/wiki');
+    const visible = tui.promptSecret('Library', true);
+    type('example-name');
+    await vi.advanceTimersByTimeAsync(60);
+    expect(screen()).toContain('example-name');
+    type('\r');
+    await expect(visible).resolves.toBe('example-name');
+    const secret = tui.promptSecret('Key');
+    type('must-stay-hidden');
+    await vi.advanceTimersByTimeAsync(60);
+    expect(screen()).not.toContain('must-stay-hidden');
+    type('\x1b');
+    await vi.advanceTimersByTimeAsync(80);
+    await expect(secret).resolves.toBeNull();
+    tui.updateTelemetry({ pluginHints: [] });
+    type('/wik');
+    await vi.advanceTimersByTimeAsync(60);
+    expect(screen()).not.toContain('管理知识库');
+  } finally {
+    tui.leave();
+    vi.useRealTimers();
+    resume.mockRestore();
+    pause.mockRestore();
+    output.mockRestore();
+  }
+});
+
 it('opens the last worker and file independently and filters without losing the scroll position', () => {
   const sidebar = new Sidebar();
   const m = model({
