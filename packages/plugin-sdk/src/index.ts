@@ -179,6 +179,37 @@ export type PluginToolDefinition = Omit<
 > &
   Partial<Pick<ToolDefinition, 'source' | 'version' | 'supportsIdempotencyKey' | 'supportsReconcile'>>;
 
+export type IsolatedToolContext = Pick<
+  ToolContext,
+  | 'workspaceId'
+  | 'sessionId'
+  | 'runId'
+  | 'agentSessionId'
+  | 'agentId'
+  | 'executionKey'
+  | 'workingDirectory'
+  | 'turnId'
+  | 'attemptId'
+  | 'resources'
+>;
+export interface IsolatedToolModule {
+  invoke(input: JsonValue, context: IsolatedToolContext): ReturnType<ToolHandler['invoke']>;
+  reconcile?(
+    key: string,
+    context: IsolatedToolContext,
+    input: JsonValue,
+  ): ReturnType<NonNullable<ToolHandler['reconcile']>>;
+}
+export interface IsolatedToolOptions {
+  /** Absolute file URL of a trusted ES module. The worker imports its default export. */
+  readonly entry: string;
+  readonly timeoutMs: number;
+  readonly reconcile?: boolean;
+}
+export interface IsolatedTool extends ToolHandler {
+  health(): { readonly active: number; readonly failures: number; readonly lastError?: string };
+}
+
 export interface SaturnPluginRegistrarV1 {
   readonly pluginId: string;
   readonly pluginVersion: string;
@@ -186,6 +217,7 @@ export interface SaturnPluginRegistrarV1 {
   readonly logger: LoggerPort;
   /** Bind a fixed program during setup. The Host scopes its handles to this plugin and agent. */
   defineSandboxJob?(definition: SandboxJobDefinition): SandboxJob;
+  defineIsolatedTool?(options: IsolatedToolOptions): IsolatedTool;
   /** Configure future sandbox launches within this Mode. Run values take precedence over Session values. */
   registerSandboxConfigProvider?(provider: SandboxConfigProvider): () => void;
   registerRunResource?(provider: RunResourceProvider): () => void;

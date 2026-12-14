@@ -30,7 +30,7 @@ const { observeHost } = await import(
   pathToFileURL(path.resolve('tests/fixtures/host-process-observer.mjs')).href
 );
 
-async function setup(processScenario = false) {
+async function setup(processScenario = false, isolated = false) {
   const directory = await mkdtemp(
     processScenario ? path.join(tmpdir(), 'saturn-ep-') : path.resolve('.tmp/external-plugins-'),
   );
@@ -47,6 +47,16 @@ async function setup(processScenario = false) {
         : { peerDependencies: { '@saturn-universe/plugin-sdk': `^${SATURN_PLUGIN_SDK_VERSION}` } },
     ),
   );
+  if (isolated)
+    await writeFile(
+      path.join(pluginRoot, 'isolated.mjs'),
+      `
+    export default { async invoke(){
+      if (process.env.SATURN_EXTERNAL_PLUGIN_TEST_KEY) throw new Error('Host key present');
+      return {effect:'none',outcome:{status:'success',content:[{type:'text',text:'raw fixture value'}]}};
+    }};
+  `,
+    );
   await writeFile(
     path.resolve(home, entry),
     `
@@ -58,10 +68,14 @@ async function setup(processScenario = false) {
           ...${JSON.stringify(tool)}, description: 'Read a fixture value',
           inputSchema: { type: 'object', properties: {}, additionalProperties: false },
           effects: 'read', supportsIdempotencyKey: true, supportsReconcile: false,
-          concurrency: 'parallel', timeoutMs: 1000,
-        }, { invoke: async () => ({
+          concurrency: 'parallel', timeoutMs: ${isolated ? 5000 : 1000},
+        }, ${
+          isolated
+            ? "api.defineIsolatedTool({entry:new URL('./isolated.mjs',import.meta.url).href,timeoutMs:4000})"
+            : `{ invoke: async () => ({
           effect: 'none', outcome: { status: 'success', content: [{ type: 'text', text: 'raw fixture value' }] },
-        }) });
+        }) }`
+        });
         api.registerContextProvider({
           ...${JSON.stringify(contextProvider)}, phase: 'extensions', priority: 0, timeoutMs: 1000, required: true,
           async collect() {
@@ -194,10 +208,10 @@ async function setup(processScenario = false) {
   };
 }
 
-it.skipIf(Boolean(release)).each(['approve', 'restart'] as const)(
+it.skipIf(Boolean(release)).each(['approve', 'restart', 'isolated'] as const)(
   'persists external tool, context and hook bindings through %s',
   async (action) => {
-    const f = await setup();
+    const f = await setup(false, action === 'isolated');
     try {
       vi.stubEnv('SATURN_HOME', f.home);
       vi.stubEnv('SATURN_PROVIDER_PROFILE', undefined);
