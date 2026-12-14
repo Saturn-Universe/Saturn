@@ -3695,6 +3695,70 @@ it('drops live worker thinking entries when switching to main or another worker 
   expect(finalThinkingOnMain).toEqual([]);
 });
 
+it('returns to main while Host summary queries are stalled and refreshes counts in the background', async () => {
+  const commands = await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
+  mocks.slash.mockImplementation(commands.handleSlashCommand);
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => (release = resolve));
+  let stalled = false;
+  let selected: OrbitalViewModel | undefined;
+  let worker: string | undefined;
+  let refreshed: number | undefined;
+  mocks.send.mockImplementation(async (_root, command) => {
+    if (command.type === 'run.submit') return { runId: 'run-1' };
+    if (command.type === 'session.history') return { through: '5', messages: [] };
+    if (command.type === 'session.query') {
+      const delayed = stalled;
+      if (delayed) await blocked;
+      return {
+        id: command.sessionId,
+        cursor: delayed ? '6' : '5',
+        latestRun: { id: 'run-1', status: 'running' },
+        stepCount: command.sessionId === 'as-a' ? 2 : delayed ? 18 : 17,
+      };
+    }
+    return hostStatusFixture({});
+  });
+  const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+  mocks.attach.mockImplementationOnce(async (_root, _opts, output) => {
+    output({
+      ok: true,
+      type: 'progress',
+      result: {
+        runId: 'run-1',
+        status: 'running',
+        cursor: '5',
+        hasMore: false,
+        events: [],
+        liveAgents: { a: { memberId: 'a', agentSessionId: 'as-a', phase: 'tool' } },
+      },
+    });
+    await tick();
+    stalled = true;
+    selectSatelliteHandler!('a');
+    await tick();
+    worker = model.teamMember;
+    selectSatelliteHandler!('main');
+    await tick();
+    selected = { ...model };
+    release();
+    await tick();
+    refreshed = model.stepCount;
+    return { cursor: '6', status: 'completed' };
+  });
+  try {
+    await startRepl({ workdir: process.cwd() });
+    expect(worker).toBe('a');
+    expect(selected?.sessionId).toBe('session');
+    expect(selected?.pendingSatellite).toBeUndefined();
+    expect(selected?.teamMember).toBeUndefined();
+    expect(selected?.stepCount).toBe(17);
+    expect(refreshed).toBe(18);
+  } finally {
+    release();
+  }
+});
+
 it('opens a live member before history, retains its loaded pages, and pauses superseded reads', async () => {
   const commands = await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
   mocks.slash.mockImplementation(commands.handleSlashCommand);

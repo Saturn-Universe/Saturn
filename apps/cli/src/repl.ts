@@ -906,6 +906,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   let lastHostConnectedAt = 0;
   const liveMemberSessions = new Map<string, string>();
   let liveParentSessionId: string | undefined;
+  let liveParentSummary: SessionSummary | undefined;
   let liveStatus: string | undefined;
   let liveAgents: CliResult['liveAgents'];
   let interruptingRun: string | undefined;
@@ -1293,8 +1294,9 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       selectedHistory.firstLoad ??= selectedHistory.loader.load();
       await selectedHistory.firstLoad;
       if (signal.aborted || exiting) return;
-      // Live membership identifies the route; only the Host summary carries a storage cursor.
-      if (hadFollowingRun && info?.member && !info.cursor) void refreshSummary();
+      // A live route can restore a view before the Host answers. Refresh its
+      // snapshot independently, including a cached parent with an older cursor.
+      if (hadFollowingRun && info && (!info.member || !info.cursor)) void refreshSummary();
       if (hadFollowingRun || followingRun || openingMember) return;
       if (operatorOnly) return;
       const followStatuses = ['created', 'running', 'paused', 'cancelling'];
@@ -2287,6 +2289,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       }
       liveMemberSessions.clear();
       liveParentSessionId = undefined;
+      liveParentSummary = undefined;
       liveStatus = undefined;
       liveAgents = undefined;
       runningModel = undefined;
@@ -2753,6 +2756,15 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     },
     getLiveMemberSession(sessionId) {
       if (!followingRun || !liveParentSessionId || liveStatus !== 'running') return;
+      // Esc must work even when the Host is too busy to answer session.query.
+      if (sessionId === liveParentSessionId) {
+        return {
+          ...(liveParentSummary?.id === sessionId ? liveParentSummary : {}),
+          id: sessionId,
+          latestRun: { id: followingRun, status: liveStatus },
+          ...(state.sessionModeRef ? { modeRef: state.sessionModeRef } : {}),
+        };
+      }
       for (const [id, agentSessionId] of liveMemberSessions) {
         if (id !== 'main' && agentSessionId === sessionId)
           return {
@@ -2767,6 +2779,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       if (operatorRequestRunId !== info.latestRun?.id) updateOperatorRequests(undefined, []);
       if (followingRun && info.latestRun?.id === followingRun) {
         liveParentSessionId = info.member?.parentSessionId ?? info.id;
+        if (sessionSummary?.id === liveParentSessionId && sessionSummary.latestRun?.id === followingRun)
+          liveParentSummary = sessionSummary;
         if (info.member) liveMemberSessions.set(info.member.id, info.member.agentSessionId);
       }
       observedResumeState = undefined;
