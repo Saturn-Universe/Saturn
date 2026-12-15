@@ -1208,6 +1208,12 @@ function renderPaletteOverlay(
   }
 
   const items = palette.items.slice(start, start + visibleCount);
+  // Keep distinct commands legible and columns stable while scrolling.
+  const commandWidth = Math.min(
+    Math.max(1, innerWidth - 3),
+    20,
+    Math.max(11, ...palette.items.map((item) => stringDisplayWidth(item.command))),
+  );
   const topBorder = choiceHeader(`─ Commands (${palette.token}) `, boxWidth, selectedIndex, count, p);
 
   const botBorder = p.cyan(`╰${'─'.repeat(Math.max(0, boxWidth - 2))}╯`);
@@ -1219,9 +1225,9 @@ function renderPaletteOverlay(
     for (let i = 0; i < items.length; i++) {
       const item = items[i]!;
       const selected = i + start === selectedIndex;
-      const cmdCol = padEndDisplay(truncateDisplay(item.command, 11), 11);
+      const cmdCol = padEndDisplay(truncateDisplay(item.command, commandWidth), commandWidth);
       const badgeVal = item.currentBadge;
-      const leftFixedW = 2 + 11 + 1;
+      const leftFixedW = 2 + commandWidth + 1;
       let badgePlain = '';
       let canShowBadge = false;
       if (badgeVal) {

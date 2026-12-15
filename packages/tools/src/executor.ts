@@ -91,6 +91,11 @@ export interface ExecutorDependencies {
   artifactReader?: ArtifactReader;
   journal: RuntimeJournal;
   policy: ToolPermissionPolicy;
+  restrictAccess?: (
+    request: ToolPermissionPolicyRequest,
+    env: ExecutionEnvironment,
+    base: Awaited<ReturnType<ToolPermissionPolicy['evaluate']>>,
+  ) => Awaited<ReturnType<ToolPermissionPolicy['evaluate']>>;
   hooks?: (config: RunConfig, environment: ExecutionEnvironment) => RuntimeHooks;
   toolPermitScope?: (env: ExecutionEnvironment) => Promise<ToolPermitScope | undefined>;
   onOperatorRequest?(runId: RunId, request: import('@saturn-universe/core').ToolApprovalRequest): void;
@@ -346,6 +351,7 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
         let permission: Awaited<ReturnType<ToolPermissionPolicy['evaluate']>>;
         try {
           permission = await d.policy.evaluate(request);
+          if (d.restrictAccess) permission = d.restrictAccess(request, env, permission);
         } catch (error) {
           if (input.signal.aborted) return executeBatch(input, stopReason);
           const failure = preflightError(d, current, error);
@@ -1070,6 +1076,40 @@ async function invoke(
     }
     let attempt: ToolAttempt | undefined;
     try {
+      if (d.restrictAccess) {
+        const check = d.restrictAccess(
+          {
+            toolCallId: call.call.id,
+            definition: call.definition!,
+            argumentsHash: d.hash(call.call.arguments),
+            resources: resources ?? [env.workingDirectory],
+            policyVersion: env.config.policyVersion,
+            runId: env.route.runId,
+          },
+          env,
+          { decision: 'allow' },
+        );
+        if (check.decision === 'deny' || (check.decision === 'ask' && call.approval?.status !== 'approved')) {
+          if (!call.attempts.length)
+            await reject(d, env, call, 'PERMISSION_DENIED', 'Access changed before execution', true);
+          else
+            await settle(
+              d,
+              env,
+              call,
+              {
+                status: 'error',
+                error: {
+                  code: 'PERMISSION_DENIED',
+                  message: 'Access changed before retry',
+                  retryable: false,
+                },
+              },
+              call.lastFailure?.effect ?? 'none',
+            );
+          return;
+        }
+      }
       attempt = await startToolAttempt(d, env, input, call, deadlineAt, hasTeam);
       if (!attempt) return;
       call = await d.reader.read(call.call.id);

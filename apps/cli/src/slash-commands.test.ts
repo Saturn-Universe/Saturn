@@ -474,6 +474,31 @@ url = "https://example.invalid/auth/sensitive-path?secret=sensitive-query"
   });
 });
 
+it('describes native access and saved work on demand without granting permission', async () => {
+  const state = { ...createState(), sessionId: 'test-session', workdir: testSaturnHome! };
+  const { hooks, lines } = createHooks();
+  vi.mocked(hooks.refreshHostStatus).mockResolvedValue(
+    hostStatusFixture({
+      sandbox: {
+        backend: 'native',
+        scope: 'per_run_and_worker',
+        activeContainers: 0,
+        fallbackActive: false,
+        state: 'ready',
+      },
+    }),
+  );
+  for (const cmd of ['/permissions', '/sandbox', '/artifacts']) {
+    expect(isImmediateSlashCommand(cmd)).toBe(true);
+    await handleSlashCommand(cmd, state, hooks);
+  }
+  expect(lines[0]).toContain('不会自动写回');
+  expect(lines[1]).not.toContain('运行中容器');
+  expect(lines[2]).toContain('暂无已保存');
+  expect(state.permissionMode).toBe('default');
+  expect(hooks.ensureConnected).not.toHaveBeenCalled();
+});
+
 it('renders no-argument configuration, MCP, skill, and sandbox status directly', async () => {
   const status = hostStatusFixture({
     discoveredSkills: [],

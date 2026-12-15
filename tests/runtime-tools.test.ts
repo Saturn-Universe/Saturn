@@ -44,6 +44,33 @@ const definition: ToolBinding['definition'] = {
 const success = { status: 'success' as const, content: [], data: { count: 1 } };
 const quiet = { info() {}, error() {} };
 
+it.each([true, false])(
+  'refuses an unavailable local grant without a tool side effect (nonInteractive=%s)',
+  async (nonInteractive) => {
+    let checks = 0;
+    const invoke = vi.fn(async () => ({ effect: 'applied' as const, outcome: success }));
+    const f = await toolHarness({
+      config: nonInteractive ? { ...config, nonInteractive: true } : config,
+      calls: [{ name: definition.name, args: '{}' }],
+      bindings: [{ definition, handler: { invoke } }],
+      restrictAccess: () =>
+        ++checks === 1 && !nonInteractive
+          ? { decision: 'allow' }
+          : { decision: 'ask', reason: 'Revoked before dispatch' },
+    });
+    try {
+      await f.executor.executeBatch(f.input);
+      expect(invoke).not.toHaveBeenCalled();
+      expect(checks).toBe(nonInteractive ? 1 : 2);
+      await f.reopen();
+      const call = await f.store.toolReader.read(f.toolCalls[0]!.id);
+      expect(call.attempts).toHaveLength(0);
+      expect(call.result?.outcome).toMatchObject({ status: 'denied', error: { code: 'PERMISSION_DENIED' } });
+    } finally {
+      await f.close();
+    }
+  },
+);
 it('settles proof of no effect without retrying a tool from a terminal Turn in a live Run', async () => {
   const invoke = vi.fn(
     async () =>

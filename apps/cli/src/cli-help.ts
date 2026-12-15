@@ -146,6 +146,19 @@ const topics: Readonly<Record<string, HelpTopic>> = {
       remove: ['<name> [--json]', '按目录名移除已安装的 Mode 包（别名 rm）。'],
     },
   },
+  permissions: {
+    summary: '查看或收紧工作区权限',
+    actions: {
+      list: ['', '查看本地权限和文件授权。'],
+      set: ['read-only|auto|full', '设置权限上限，并撤销旧文件授权。'],
+      grant: [
+        'run|session|workspace <id|.> <mode@version> write_file|edit_file <file> host|sandbox "<purpose>"',
+        '在 Auto 下为 main 授权一个文件。',
+      ],
+      revoke: ['<id>', '撤销单条授权。'],
+      audit: ['', '查看最近 100 条授权和策略变更。'],
+    },
+  },
   artifacts: {
     summary: '校验与导出工作成果',
     actions: {
@@ -153,7 +166,18 @@ const topics: Readonly<Record<string, HelpTopic>> = {
       verify: ['<id> [--json]', '逐个校验文件大小与 SHA-256。'],
       export: ['<id> --to DIR [--json]', '导出到新目录，保留已有文件。'],
       usage: ['[--json]', '统计已引用内容的去重大小。'],
-      inventory: ['[--json]', '只读检查现有沙箱、待保存工作与旧目录。'],
+      save: ['<copy-id> --file <path> [--json]', '单独保存已停止副本中的文件，不解除保护。'],
+      retry: ['<copy-id> [--json]', '离线重试已停止副本的成果保存。'],
+      discard: ['<copy-id> [--confirm ID] [--json]', '预览丢弃副本，重复 ID 确认永久删除。'],
+      upgrade: ['[--legacy] [--json]', '离线升级成果记录的文件名，--legacy 恢复旧格式，保留 ID 和内容。'],
+      recover: [
+        '<copy-id> --file <path> --to DIR [--session ID] [--run ID] [--member ID] [--json]',
+        '从工作副本取回单个文件。原件和清理保护保持不变。',
+      ],
+      inventory: [
+        '[--session ID] [--run ID] [--member ID] [--details] [--json]',
+        '只读检查现有沙箱、待保存工作与旧目录。',
+      ],
     },
   },
   sandbox: {
@@ -215,7 +239,7 @@ export const helpSections: HelpSection[] = [
     ],
   },
   group('Session & Run', 'session', 'run', 'exec', 'submit', 'steer'),
-  group('Host & Workspace', 'hosts', 'status', 'shutdown', 'sandbox', 'artifacts', 'doctor'),
+  group('Host & Workspace', 'hosts', 'status', 'shutdown', 'sandbox', 'artifacts', 'permissions', 'doctor'),
   group('Configuration', 'provider', 'config', 'mode', 'skill', 'mcp'),
   group('Remote & Updates', 'serve', 'access', 'update'),
 ];

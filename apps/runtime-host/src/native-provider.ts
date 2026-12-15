@@ -42,7 +42,7 @@ export function selectBackend(config: SandboxConfig) {
     config.kvm ||
     config.tmpfsSizeMb ||
     config.readonlyMounts?.length ||
-    config.resources ||
+    (config.resources && Object.keys(config.resources).some((k) => k !== 'diskSoftLimitMb')) ||
     config.allowTargetServices ||
     config.workerAllowTargetServices ||
     config.maxTargetsPerRun ||
@@ -57,7 +57,7 @@ function unavailable(message: string): never {
   throw new RuntimeError('SANDBOX_UNAVAILABLE', message);
 }
 
-async function runnerPath() {
+export async function runnerPath() {
   if (windows) {
     const bin = path.join(import.meta.dirname, '../dist/saturn-native.exe');
     try {

@@ -1,3 +1,5 @@
+import { saveDeliverables } from '@saturn-universe/storage/deliverables';
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
@@ -116,6 +118,7 @@ it('applies authenticated board actions in the granted Run and records their act
       ...fixtureProcessEnvironment(),
       SATURN_BOARD_TEST_KEY: 'board-model-fixture-local',
       SATURN_HOME: root,
+      SATURN_BOARD_ARTIFACTS: '1',
     },
     children,
     ['--mode', 'board@1'],
@@ -222,6 +225,42 @@ it('applies authenticated board actions in the granted Run and records their act
       runId: teamRun.runId,
       grant: await readGrant(teamRun.runId),
     } as const;
+    const copy = path.join(root, 'test-delivery');
+    await mkdir(copy);
+    await writeFile(path.join(copy, 'report.txt'), 'verified');
+    const receipt = await saveDeliverables(
+      workspaceDataDir(root, { SATURN_HOME: root }),
+      copy,
+      {
+        runId: teamRun.runId,
+        sessionId: rosterSession.sessionId,
+        memberId: 'worker',
+        agentSessionId: 'worker-instance',
+      },
+      'completed',
+      ['report.txt'],
+    );
+    const query = { ...board, action: { kind: 'artifacts_list' as const } };
+    for (const denied of [collaborator, observer])
+      await expect(sendHostCommand(denied.transport, query)).rejects.toMatchObject({
+        code: 'REMOTE_FORBIDDEN',
+      });
+    await expect(sendHostCommand(lead.transport, query)).resolves.toMatchObject({
+      items: [{ id: receipt, bytes: 8 }],
+    });
+    await expect(
+      sendHostCommand(lead.transport, { ...board, action: { kind: 'artifacts_verify', id: receipt! } }),
+    ).resolves.toMatchObject({ verified: receipt });
+    const download = {
+      ...board,
+      action: { kind: 'artifacts_export' as const, id: receipt!, offset: 0, index: 0 },
+    };
+    await expect(sendHostCommand(lead.transport, download)).resolves.toMatchObject({
+      file: { base64: Buffer.from('verified').toString('base64') },
+    });
+    await expect(sendHostCommand(lead.transport, { ...download, grant: randomUUID() })).rejects.toMatchObject(
+      { code: 'REMOTE_FORBIDDEN' },
+    );
     const hint = {
       ...board,
       action: { kind: 'planner_hint', agentSessionId: main.agentSessionId, content: 'BOARD_HINT' },

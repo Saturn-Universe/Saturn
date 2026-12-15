@@ -1,5 +1,6 @@
 import { selectBackend } from './native-provider.js';
 import { nativeSessions } from './native-sessions.js';
+import { inventory } from '@saturn-universe/storage/copy-inventory';
 import { fingerprint, saveDeliverables } from '@saturn-universe/storage/deliverables';
 import { saturnHomeDir } from '@saturn-universe/protocol';
 import {
@@ -102,6 +103,8 @@ export interface SandboxMetaRecord {
   readonly outputState?: 'pending' | 'verified';
   readonly outputId?: string;
   readonly baselineHash?: string;
+  readonly outputLimit?: number;
+  readonly outputFailure?: string;
   readonly outputDirectories?: readonly string[];
   readonly status: 'running' | 'completed' | 'failed' | 'cancelled' | 'quota_exceeded' | 'cleaned';
 }
@@ -324,6 +327,35 @@ async function snapshotWorkspaceToWorkDir(
       const srcPath = path.join(srcDir, entry.name);
       if (srcPath === homeDir || srcPath === workDir) continue;
       const destPath = path.join(destDir, entry.name);
+      // Keep the link check next to the copy and share the eight-file limit
+      // across metadata reads and data transfers.
+      const enqueue = (known?: import('node:fs').Stats) => {
+        copies.push(async () => {
+          const file = known ?? (await lstat(srcPath));
+          if (!file.isFile() || (native && file.nlink !== 1)) return;
+          totalBytes += file.size;
+          if (softLimitBytes !== undefined && totalBytes > softLimitBytes) {
+            throw new RuntimeError(
+              'SANDBOX_DISK_LIMIT_EXCEEDED',
+              `Workspace snapshot exceeded sandbox disk soft limit (${softLimitBytes} bytes)`,
+            );
+          }
+          await copyFile(srcPath, destPath, fsConstants.COPYFILE_FICLONE);
+          if (process.platform !== 'win32') {
+            await chmod(destPath, file.mode & 0o777).catch(() => {});
+          }
+          if (baseline)
+            baseline.set(
+              path.relative(workDir, destPath).split(path.sep).join('/'),
+              fingerprint(await lstat(destPath)),
+            );
+        });
+      };
+      if (native && entry.isFile()) {
+        enqueue();
+        if (copies.length === 8) await flush();
+        continue;
+      }
       let info: Awaited<ReturnType<typeof lstat>>;
       try {
         info = await lstat(srcPath);
@@ -364,24 +396,7 @@ async function snapshotWorkspaceToWorkDir(
         await mkdir(destPath, { recursive: true });
         await walk(srcPath, destPath);
       } else if (info.isFile()) {
-        totalBytes += info.size;
-        if (softLimitBytes !== undefined && totalBytes > softLimitBytes) {
-          throw new RuntimeError(
-            'SANDBOX_DISK_LIMIT_EXCEEDED',
-            `Workspace snapshot exceeded sandbox disk soft limit (${softLimitBytes} bytes)`,
-          );
-        }
-        copies.push(async () => {
-          await copyFile(srcPath, destPath, fsConstants.COPYFILE_FICLONE);
-          if (process.platform !== 'win32') {
-            await chmod(destPath, info.mode & 0o777).catch(() => {});
-          }
-          if (baseline)
-            baseline.set(
-              path.relative(workDir, destPath).split(path.sep).join('/'),
-              fingerprint(await lstat(destPath)),
-            );
-        });
+        enqueue(info);
         if (copies.length === 8) await flush();
       }
     }
@@ -1282,8 +1297,14 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
 
   const native =
     backend === 'native'
-      ? nativeSessions(dataDir, mode.ref, sandboxConfig.outputs ?? [], (source, dest, baseline) =>
-          snapshotWorkspaceToWorkDir(source, dest, snapshotExclusions, softLimitBytes, baseline, true),
+      ? nativeSessions(
+          dataDir,
+          mode.ref,
+          sandboxConfig.outputs ?? [],
+          (source, dest, baseline) =>
+            snapshotWorkspaceToWorkDir(source, dest, snapshotExclusions, softLimitBytes, baseline, true),
+          softLimitBytes,
+          workspaceRoot,
         )
       : undefined;
   const executionBackend: ExecutionBackend =
@@ -1516,6 +1537,8 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
             ? path.join(runSandboxesRoot, safeRun, 'main')
             : path.join(runSandboxesRoot, safeRun, 'workers', safeMember);
         const metaPath = path.join(memberDir, 'meta.json');
+        if (softLimitBytes !== undefined && !(await readStoredSandbox(memberDir)))
+          await inventory(workspaceRoot, dataDir, false, softLimitBytes);
 
         const inheritedSubpath =
           params.workSubpath ??
@@ -1701,6 +1724,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           ...(!readonly
             ? {
                 outputState: 'pending' as const,
+                ...(softLimitBytes !== undefined ? { outputLimit: softLimitBytes } : {}),
                 ...(baselineHash ? { baselineHash } : {}),
                 outputDirectories: previous?.outputDirectories ?? sandboxConfig.outputs ?? ['deliverables'],
               }
@@ -2082,6 +2106,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         status,
         entry.meta.outputDirectories ?? ['deliverables'],
         baseline,
+        entry.meta.outputLimit,
       );
       const updated: SandboxMetaRecord = {
         ...entry.meta,
@@ -2091,7 +2116,10 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       await writeMetaAtomic(entry.metaPath, updated);
       entry.meta = updated;
       if (baseline) await unlink(path.join(entry.memberDir, 'inputs.json')).catch(() => {});
-    } catch {
+    } catch (error) {
+      const outputFailure = (error as NodeJS.ErrnoException).code ?? 'ARTIFACT_SAVE_FAILED';
+      if (entry.meta.status !== 'running')
+        await writeMetaAtomic(entry.metaPath, { ...entry.meta, outputFailure }).catch(() => {});
       logger.error(
         { code: 'ARTIFACT_SAVE_FAILED', runId: entry.meta.runId },
         'Output verification failed. Keeping sandbox files.',
@@ -2943,7 +2971,11 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         ...(resolvedImage ? { image: resolvedImage } : {}),
         activeContainers: sessionsByAgentSession.size + countActiveTargets(),
         fallbackActive,
-        ...(statusReason ? { reason: statusReason } : {}),
+        ...(statusReason
+          ? { reason: statusReason }
+          : native && !native.verified && state === 'ready'
+            ? { reason: '首次使用前将验证系统隔离能力' }
+            : {}),
       };
     },
 

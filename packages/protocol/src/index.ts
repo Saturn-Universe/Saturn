@@ -445,6 +445,17 @@ const commandSchema = z.discriminatedUnion('type', [
     grant: z.string().uuid(),
     action: z.discriminatedUnion('kind', [
       z.strictObject({
+        kind: z.literal('artifacts_list'),
+        offset: z.number().int().nonnegative().optional(),
+      }),
+      z.strictObject({ kind: z.literal('artifacts_verify'), id: z.string().regex(/^[a-f0-9]{64}$/) }),
+      z.strictObject({
+        kind: z.literal('artifacts_export'),
+        id: z.string().regex(/^[a-f0-9]{64}$/),
+        index: z.number().int().nonnegative(),
+        offset: z.number().int().nonnegative(),
+      }),
+      z.strictObject({
         kind: z.literal('approval'),
         approvalId: brandedId<'approval'>(),
         toolCallId: brandedId<'tool-call'>(),

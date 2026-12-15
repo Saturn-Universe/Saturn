@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { RuntimeError, type RunId, type AgentSessionId } from '@saturn-universe/core';
+import { inventory } from '@saturn-universe/storage/copy-inventory';
 import { saveDeliverables, type DeliveryOwner } from '@saturn-universe/storage/deliverables';
 import { sandboxDirectoryExists } from '@saturn-universe/storage/workspace-paths';
 import {
@@ -9,6 +10,7 @@ import {
   releaseNativeView,
   nativeExecutionBackend,
   probeNative,
+  runnerPath,
   type NativeView,
 } from './native-provider.js';
 
@@ -37,12 +39,31 @@ export function nativeSessions(
   mode: string,
   outputs: readonly string[],
   snapshot: (source: string, dest: string, baseline: Map<string, string>) => Promise<void>,
+  limit?: number,
+  workspaceRoot?: string,
 ) {
   const leases = new Map<AgentSessionId, Lease>();
   const pending = new Map<AgentSessionId, Promise<void>>();
   const closing = new Map<AgentSessionId, Promise<void>>();
   let bin: string | undefined;
+  let activated = false;
+  let checking: Promise<string> | undefined;
+  const lifetime = new AbortController();
   let disposed = false;
+  async function ready(signal?: AbortSignal) {
+    if (!activated || disposed) invalid();
+    signal?.throwIfAborted();
+    // Each Host performs the OS probe once, just before the first allocation.
+    // A cancelled worker must not cancel another worker's concurrent probe.
+    if (!bin) {
+      checking ??= probeNative(lifetime.signal).finally(() => {
+        checking = undefined;
+      });
+      bin = await checking;
+    }
+    signal?.throwIfAborted();
+    if (disposed) invalid();
+  }
   const backend = nativeExecutionBackend((target) => {
     const lease = target?.agentSessionId && leases.get(target.agentSessionId);
     if (disposed || !bin || !lease || target?.runId !== lease.owner.runId) return invalid();
@@ -54,6 +75,7 @@ export function nativeSessions(
     source: string | undefined,
     signal?: AbortSignal,
   ) {
+    await ready(signal);
     if (disposed || !bin || closing.has(owner.agentSessionId)) invalid();
     const base = path.join(data, 'native');
     const dir = path.join(
@@ -64,7 +86,8 @@ export function nativeSessions(
     );
     const work = path.join(dir, 'work');
     const meta = path.join(dir, 'lease.json');
-    await sandboxDirectoryExists(data, dir);
+    if (!(await sandboxDirectoryExists(data, dir)) && limit !== undefined && workspaceRoot)
+      await inventory(workspaceRoot, data, false, limit);
     await mkdir(base, { recursive: true, mode: 0o700 });
     if (!(await sandboxDirectoryExists(data, base))) invalid();
     const fresh = await mkdir(dir, { mode: 0o700 }).then(
@@ -87,7 +110,7 @@ export function nativeSessions(
         const encoded = JSON.stringify([...baseline]);
         baselineHash = createHash('sha256').update(encoded).digest('hex');
         await writeFile(path.join(dir, 'inputs.json'), encoded, { flag: 'wx', mode: 0o600, flush: true });
-        await writeFile(meta + '.tmp', JSON.stringify({ record, baselineHash }), {
+        await writeFile(meta + '.tmp', JSON.stringify({ record, baselineHash, outputs, limit }), {
           flag: 'wx',
           mode: 0o600,
           flush: true,
@@ -101,11 +124,23 @@ export function nativeSessions(
       lease = { owner: record, view, baselineHash, dir };
     } else {
       if (!(await sandboxDirectoryExists(data, work)) || !(await lstat(meta)).isFile()) invalid();
-      const { record, baselineHash } = JSON.parse(await readFile(meta, 'utf8')) as {
+      const {
+        record,
+        baselineHash,
+        status,
+        outputs: frozen,
+        limit: originalLimit,
+      } = JSON.parse(await readFile(meta, 'utf8')) as {
+        status?: string;
+        outputs?: string[];
+        limit?: number;
         record: RecordData;
         baselineHash: string;
       };
       if (
+        status !== undefined ||
+        (frozen !== undefined &&
+          (JSON.stringify(frozen) !== JSON.stringify(outputs) || limit !== originalLimit)) ||
         !/^[a-f0-9]{32}$/.test(record.key) ||
         record.runId !== owner.runId ||
         record.sessionId !== owner.sessionId ||
@@ -136,12 +171,30 @@ export function nativeSessions(
       const { owner, view, baselineHash, dir } = lease;
       await releaseNativeView(bin!, view);
       if (!view.readonly) {
-        const file = path.join(dir, 'inputs.json');
-        if (!(await lstat(file)).isFile()) invalid();
-        const encoded = await readFile(file, 'utf8');
-        if (createHash('sha256').update(encoded).digest('hex') !== baselineHash) invalid();
-        const baseline = new Map<string, string>(JSON.parse(encoded));
-        await saveDeliverables(data, view.root, owner, status, outputs, baseline);
+        const closed = async (failure?: string) => {
+          const temp = path.join(dir, 'closed-' + randomUUID());
+          await writeFile(
+            temp,
+            JSON.stringify({ record: owner, baselineHash, outputs, limit, status, failure }),
+            { flag: 'wx', mode: 0o600, flush: true },
+          );
+          await rename(temp, path.join(dir, 'held.json'));
+        };
+        // Mark the released view even when no space remains for a new JSON file.
+        // A crash before the rename leaves the original lease recoverable.
+        await rename(path.join(dir, 'lease.json'), path.join(dir, 'held.json'));
+        try {
+          await closed('interrupted');
+          const file = path.join(dir, 'inputs.json');
+          if (!(await lstat(file)).isFile()) invalid();
+          const encoded = await readFile(file, 'utf8');
+          if (createHash('sha256').update(encoded).digest('hex') !== baselineHash) invalid();
+          const baseline = new Map<string, string>(JSON.parse(encoded));
+          await saveDeliverables(data, view.root, owner, status, outputs, baseline, limit);
+        } catch (error) {
+          await closed((error as NodeJS.ErrnoException).code ?? 'ARTIFACT_SAVE_FAILED').catch(() => {});
+          throw error;
+        }
       }
       // Keep the working copy whenever publication or verification fails.
       if (!(await sandboxDirectoryExists(data, view.root))) invalid();
@@ -153,7 +206,13 @@ export function nativeSessions(
   return {
     backend,
     async activate(signal?: AbortSignal) {
-      bin ??= await probeNative(signal);
+      signal?.throwIfAborted();
+      await runnerPath();
+      signal?.throwIfAborted();
+      activated = true;
+    },
+    get verified() {
+      return Boolean(bin);
     },
     get(run: RunId, id: AgentSessionId) {
       const lease = leases.get(id);
@@ -201,6 +260,7 @@ export function nativeSessions(
     },
     async dispose() {
       disposed = true;
+      lifetime.abort();
       await Promise.allSettled([...pending.values(), ...closing.values()]);
       leases.clear();
     },

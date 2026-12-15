@@ -79,6 +79,112 @@ try {
   assert.match(JSON.stringify(await call('read_file', { path: 'answer.txt' })), /hello/);
   await assert.rejects(access(path.join(root, 'answer.txt')));
   assert.match(JSON.stringify(await call('read_file', { path: '/workspace/answer.txt' })), /hello/);
+  if (win && process.argv.includes('--compat')) {
+    const matrix = {};
+    const direct = (program, args, timeout = 7000) => {
+      const launch = manager.executionBackend.wrapStartProcess({ program, args, cwd: sandbox }, target);
+      return execFileSync(launch.program, launch.args, {
+        cwd: launch.cwd,
+        env: launch.env,
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    };
+    for (const name of ['git', 'node', 'python', 'powershell']) {
+      try {
+        const bin = execFileSync('where.exe', [name + '.exe'], { encoding: 'utf8', windowsHide: true }).split(
+          /\r?\n/,
+        )[0];
+        const args =
+          name === 'powershell' ? "-NoProfile -NonInteractive -Command 'Write-Output ps-ok'" : '--version';
+        try {
+          const out = direct(
+            bin,
+            name === 'powershell'
+              ? ['-NoProfile', '-NonInteractive', '-Command', 'Write-Output ps-ok']
+              : ['--version'],
+          );
+          matrix[name + 'Direct'] = /git version|Python 3|v\d+\.\d+|ps-ok/.test(out);
+        } catch {
+          matrix[name + 'Direct'] = false;
+        }
+        const result = await call('shell', {
+          command: "& '" + bin.replaceAll("'", "''") + "' " + args,
+          description: 'Check version in native view',
+        });
+        matrix[name] = /git version|Python 3|v\d+\.\d+|ps-ok/.test(JSON.stringify(result));
+      } catch {
+        matrix[name] = false;
+      }
+    }
+    console.log('Windows compatibility', matrix);
+    const cmd = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const launch = manager.executionBackend.wrapStartProcess(
+      {
+        program: cmd,
+        args: [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          "[IO.File]::WriteAllText('started.flag','ok');Start-Sleep -Seconds 3;[IO.File]::WriteAllText('late.flag','late')",
+        ],
+        cwd: sandbox,
+      },
+      target,
+    );
+    const { spawn } = await import('node:child_process');
+    const child = spawn(launch.program, launch.args, {
+      cwd: launch.cwd,
+      env: launch.env,
+      windowsHide: true,
+      stdio: 'pipe',
+    });
+    const closed = new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    try {
+      for (let i = 0; i < 200; i++) {
+        if (
+          await access(path.join(sandbox, 'started.flag')).then(
+            () => true,
+            () => false,
+          )
+        )
+          break;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      await access(path.join(sandbox, 'started.flag'));
+    } finally {
+      child.kill();
+      await closed;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 3300));
+    await assert.rejects(access(path.join(sandbox, 'late.flag')));
+    await rm(path.join(sandbox, 'started.flag'));
+    const { createServer } = await import('node:net');
+    let accepted = false;
+    const server = createServer((socket) => {
+      accepted = true;
+      socket.destroy();
+    });
+    await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+    try {
+      const check = await call('shell', {
+        command:
+          "$c=New-Object Net.Sockets.TcpClient; try {if($c.ConnectAsync('127.0.0.1'," +
+          server.address().port +
+          ").Wait(1200) -and $c.Connected){Write-Output 'allowed'}else{Write-Output 'blocked'}} catch {Write-Output 'blocked'} finally {$c.Dispose()}",
+        description: 'Check private loopback isolation',
+      });
+      assert.match(JSON.stringify(check), /blocked/);
+      assert.equal(accepted, false);
+    } finally {
+      server.close();
+    }
+  }
   const compact = bindings(false);
   const managed = await action('managed', () =>
     compact('shell', {
@@ -172,7 +278,41 @@ try {
   await writeFile(path.join(path.dirname(copy), 'inputs.json'), 'invalid index');
   await assert.rejects(manager.teardownRun(recovery.runId, 'failed'), { code: 'ARTIFACT_SAVE_FAILED' });
   assert.equal(await readFile(path.join(copy, 'result.txt'), 'utf8'), 'preserve me');
+  const pending = cli('inventory', '--session', 's')[0];
+  assert.equal(pending.state, 'pending');
+  assert.equal(cli('inventory', '--session', 'another').length, 0);
+  assert.equal(
+    cli('inventory', '--run', recovery.runId, '--member', pending.memberId)[0].copyId,
+    pending.copyId,
+  );
+  assert.equal(cli('inventory', '--member', 'unrelated').length, 0);
+  assert.equal(cli('inventory', '--run', 'unrelated').length, 0);
+  cli(
+    'recover',
+    pending.copyId,
+    '--session',
+    's',
+    '--run',
+    recovery.runId,
+    '--member',
+    pending.memberId,
+    '--file',
+    'result.txt',
+    '--to',
+    'rescue',
+  );
+  assert.equal(await readFile(path.join(root, 'rescue', 'result.txt'), 'utf8'), 'preserve me');
   assert.equal(cli('inventory')[0].state, 'pending');
+  const details = cli('inventory', '--details')[0];
+  assert.ok(details.retryable && details.bytes > 0);
+  const selected = cli('save', pending.copyId, '--file', 'result.txt');
+  assert.equal(cli('verify', selected.receipt).files[0].name, 'result.txt');
+  assert.equal(cli('inventory')[0].state, 'pending');
+  const preview = cli('discard', pending.copyId);
+  assert.equal(preview.preview, true);
+  assert.equal(await readFile(path.join(copy, 'result.txt'), 'utf8'), 'preserve me');
+  assert.equal(cli('discard', pending.copyId, '--confirm', pending.copyId).discarded, true);
+  assert.equal(cli('inventory')[0].state, 'missing');
   console.log({
     platform: process.platform,
     timings,

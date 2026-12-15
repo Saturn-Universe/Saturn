@@ -39,6 +39,7 @@ interface ToolHarnessOptions {
   bindings?: readonly ToolBinding[];
   calls?: readonly { name: string; args: string }[];
   policy?: ToolPermissionPolicy;
+  restrictAccess?: Parameters<typeof createToolExecutor>[0]['restrictAccess'];
   config?: RunConfig;
   counterHold?: boolean;
   artifactReader?: boolean;
@@ -233,6 +234,7 @@ async function prepareToolHarness(root: string, initialStore: SqliteStore, optio
       state: store.stateReader,
       environment,
       journal,
+      ...(options.restrictAccess ? { restrictAccess: options.restrictAccess } : {}),
       policy: options.policy ?? {
         async evaluate() {
           return { decision: 'allow' };

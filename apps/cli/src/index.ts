@@ -327,6 +327,11 @@ async function runFlagFirst(args: string[], workspace?: string): Promise<void> {
     await runMcpCommand(action === '--json' ? ['list', ...args.slice(1)] : args.slice(1), root);
     return;
   }
+  if (group === 'permissions') {
+    const { permissionsText } = await import('./permissions-cli.js');
+    process.stdout.write(permissionsText(await rootForGroup(), args.slice(1)) + '\n');
+    return;
+  }
   if (group === 'artifacts') {
     const { runArtifacts } = await import('./artifacts-cli.js');
     await runArtifacts(args.slice(1), await rootForGroup());

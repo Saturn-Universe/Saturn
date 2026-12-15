@@ -110,7 +110,33 @@ const deliveryFields = z.object({
   position: eventPosition,
 });
 const runSteering = deliveryFields.partial().extend({ runId, accepted: z.literal(true) });
-const boardActionReceipt = z.object({ runId, accepted: z.literal(true) });
+const boardActionReceipt = z.object({
+  runId,
+  accepted: z.literal(true),
+  items: z
+    .array(
+      z.object({
+        id: z.string(),
+        memberId: z.string(),
+        files: z.number(),
+        bytes: z.number(),
+        status: z.string(),
+      }),
+    )
+    .max(20)
+    .optional(),
+  nextOffset: z.number().optional(),
+  verified: z.string().optional(),
+  file: z
+    .object({
+      name: z.string(),
+      sha256: z.string(),
+      size: z.number(),
+      offset: z.number(),
+      base64: z.string().max(262144),
+    })
+    .optional(),
+});
 const deliveryReceipt = deliveryFields.extend({ runId, accepted: z.literal(true) });
 const sideQuestion = z.object({ answer: z.string().trim().min(1) });
 const surfaceCompaction = z.object({

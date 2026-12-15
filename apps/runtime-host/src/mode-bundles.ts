@@ -1,3 +1,4 @@
+export { acquireOwnership } from './ownership.js';
 export async function diagnoseNativeSandbox() {
   return (await import('./native-provider.js')).diagnoseNative();
 }
