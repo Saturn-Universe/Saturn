@@ -686,6 +686,7 @@ export {
   providerCredentialKey,
   providerIdPattern,
   providerPresets,
+  subscriptionGateway,
   providerProtocols,
 } from '@saturn-universe/core';
 export type { ModelMetadata, ModelPricing, ProviderProtocol, ProviderPreset } from '@saturn-universe/core';

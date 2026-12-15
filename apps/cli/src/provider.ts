@@ -898,7 +898,9 @@ async function login(
   const defaultFlag = flags.default ?? flags.model;
   if (
     !flags['no-probe'] &&
-    (openCodeModelsUrl || (flags.models === undefined && defaultFlag === undefined))
+    (openCodeModelsUrl ||
+      (preset?.subscriptionGateway && baseUrl === defaultUrl) ||
+      (flags.models === undefined && defaultFlag === undefined))
   ) {
     const discover = async (key: string, signal?: AbortSignal) => {
       const result = await probe(baseUrl, key, { preferredProtocol, ...(signal ? { signal } : {}) });
@@ -992,6 +994,7 @@ async function login(
       providerId: id,
       baseUrl,
       protocol,
+      ...(explicitProtocol ? { explicitProtocol } : {}),
       apiKey,
       ...(reference ? { credentialRef: reference } : {}),
       models,

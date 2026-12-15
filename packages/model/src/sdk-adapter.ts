@@ -5,7 +5,7 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { generateText, jsonSchema, Output, stepCountIs } from 'ai';
 import type { ContentPart, FinishReason, LanguageModelUsage, TextStreamPart, ToolSet } from 'ai';
 import { z } from 'zod';
-import { geminiModelPath } from '@saturn-universe/core';
+import { geminiModelPath, subscriptionGateway } from '@saturn-universe/core';
 import type {
   JsonValue,
   ModelCapabilities,
@@ -141,7 +141,12 @@ export function createSdkSettings(
   const nativeEndpoint =
     (protocol === 'anthropic' && url.origin === 'https://api.anthropic.com') ||
     (protocol === 'openai-chat' && url.origin === 'https://api.openai.com');
-  const promptCache = connection.promptCache ?? nativeEndpoint;
+  const gateway = subscriptionGateway(baseURL);
+  const promptCache =
+    connection.promptCache ??
+    (gateway && protocol === 'anthropic'
+      ? 'anthropic-messages'
+      : nativeEndpoint || (gateway !== undefined && protocol === 'openai-chat'));
   const prompt = sdkMessages(request, protocol);
   let sdkPrompt: {
     system?:
@@ -180,6 +185,10 @@ export function createSdkSettings(
   }
   const modelId = request.model.modelId;
   const headers = new Headers(connection.headers);
+  if (gateway && promptCache && !invocation.promptCacheOnly) {
+    if (!headers.has('session_id')) headers.set('session_id', request.agentSessionId);
+    if (!headers.has('conversation_id')) headers.set('conversation_id', request.agentSessionId);
+  }
   if (invocation.promptCacheOnly) {
     headers.delete('session_id');
     headers.delete('conversation_id');

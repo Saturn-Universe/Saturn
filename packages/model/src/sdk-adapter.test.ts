@@ -368,6 +368,68 @@ it('marks the final Anthropic message block for a discovered compatible endpoint
   });
 });
 
+it.each([
+  'https://api.openkodo.ai/v1',
+  'https://api.commandcode.ai/provider/v1',
+  'https://amr-link.open-design.ai/v1',
+])('keeps subscription cache signals stable across turns at %s', async (baseURL) => {
+  for (const protocol of ['openai-chat', 'anthropic'] as const) {
+    const sent: { headers: Headers; body: unknown }[] = [];
+    const chat = protocol === 'openai-chat';
+    const transport: typeof fetch = async (url, init) => {
+      expect(String(url)).toBe(baseURL + (chat ? '/chat/completions' : '/messages'));
+      sent.push({ headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) });
+      return Response.json(
+        chat
+          ? {
+              ...responses['openai-chat'].text,
+              usage: { ...usage, prompt_tokens_details: { cached_tokens: 10 } },
+            }
+          : {
+              ...responses.anthropic.text,
+              usage: { ...responses.anthropic.text.usage, cache_read_input_tokens: 10 },
+            },
+      );
+    };
+    const { gateway, makeRequest, options } = await fixture(
+      protocol,
+      baseURL,
+      undefined,
+      undefined,
+      transport,
+    );
+    await gateway.generate(makeRequest(), options);
+    const next = makeRequest([
+      user,
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Sunny.' }] },
+      user,
+    ]);
+    const result = await gateway.generate(next, options);
+    expect(result.usage?.cachedInputTokens).toBe(10);
+    await gateway.generate(next, { ...options, promptCacheOnly: true });
+    const disabled = await fixture(protocol, baseURL, undefined, undefined, transport, undefined, false);
+    await disabled.gateway.generate(disabled.makeRequest(), disabled.options);
+    expect(sent).toHaveLength(4);
+    for (const [index, { headers, body }] of sent.entries()) {
+      expect(headers.get(chat ? 'authorization' : 'x-api-key')).toBe(chat ? 'Bearer ' + apiKey : apiKey);
+      expect(headers.get('session_id')).toBe(index < 2 ? 'agent' : null);
+      expect(headers.get('conversation_id')).toBe(index < 2 ? 'agent' : null);
+      if (index === 3) {
+        expect(body).not.toHaveProperty(chat ? 'prompt_cache_key' : 'system.0.cache_control');
+      } else if (chat) {
+        expect(body).toHaveProperty('prompt_cache_key', 'agent');
+      } else {
+        expect(headers.get('anthropic-version')).toBeTruthy();
+        expect(body).toHaveProperty('system.0.cache_control.type', 'ephemeral');
+        expect(body).toHaveProperty(
+          'messages.' + (index === 0 ? 0 : 2) + '.content.0.cache_control.type',
+          'ephemeral',
+        );
+      }
+    }
+  }
+});
+
 it.each(['inference/go/openai', 'zen/go'])('keeps the OpenCode Go session stable on %s', async (route) => {
   const sent: Headers[] = [];
   const transport: typeof fetch = async (_input, init) => {

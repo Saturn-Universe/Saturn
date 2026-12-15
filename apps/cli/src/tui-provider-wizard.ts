@@ -827,6 +827,7 @@ export function createProviderWizardSession(
           providerId: id,
           baseUrl: resolvedBaseUrl(),
           protocol,
+          ...(explicitProtocol ? { explicitProtocol } : {}),
           apiKey: keyToSave,
           ...(refToSave ? { credentialRef: refToSave } : {}),
           models,
