@@ -27,7 +27,7 @@ import { helpTarget, requestedHelp, unknownCommand } from './cli-help.js';
 import { attach } from './attach.js';
 import { sendHostCommand } from './host-command.js';
 import {
-  buildHostSpawnEnv,
+  buildRuntimeHostEnv,
   connectHost,
   ensureHost,
   inspectHostPermission,
@@ -174,7 +174,7 @@ async function runHostProcess(hostArgs: string[], workspace?: string): Promise<v
   const child = spawn(process.execPath, [hostEntry, ...resolvedArgs], {
     stdio: 'inherit',
     windowsHide: true,
-    env: buildHostSpawnEnv(process.env),
+    env: buildRuntimeHostEnv(process.env),
   });
   await new Promise<void>((resolve, reject) => {
     child.once('error', () => reject(new CliError('HOST_UNAVAILABLE')));

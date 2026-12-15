@@ -226,20 +226,35 @@ export function createProjectionReaders(
   };
   const turns = (runId: RunId) => {
     const { state, generation } = current();
-    return db
-      .prepare('SELECT turn_id FROM turns WHERE generation=? AND run_id=? ORDER BY ordinal')
-      .all(generation, runId)
-      .map((row) => found(state.turns[String(row.turn_id)]));
+    return (
+      db
+        // Start with this Run's memberships so the (generation, agent_session_id,
+        // ordinal) index can serve the lookup without scanning all historical Turns.
+        .prepare(
+          `SELECT t.turn_id FROM run_agents r CROSS JOIN turns t
+        ON t.generation=r.generation AND t.agent_session_id=r.agent_session_id
+        WHERE r.generation=? AND r.run_id=? AND t.run_id=r.run_id
+        ORDER BY t.ordinal, t.turn_id`,
+        )
+        .all(generation, runId)
+        .map((row) => found(state.turns[String(row.turn_id)]))
+    );
+  };
+  // The projection already tracks these IDs. A progress poll should not
+  // prepare two additional statements per member of a large team.
+  const steps = (id: TurnId) => {
+    const { state } = current();
+    return (state.indexes.stepIdsByTurn[id] ?? [])
+      .map((key) => found(state.steps[key]))
+      .sort((a, b) => a.ordinal - b.ordinal);
   };
   const calls = (turnId: TurnId, pending: boolean) => {
-    const { state, generation } = current();
-    const turn = found(state.turns[turnId]);
-    return db
-      .prepare(
-        `SELECT tool_call_id FROM tool_calls WHERE generation=? AND run_id=? AND turn_id=? ${pending ? "AND status<>'settled'" : ''} ORDER BY call_index`,
-      )
-      .all(generation, turn.runId, turnId)
-      .map((row) => found(state.calls[String(row.tool_call_id)]));
+    const { state } = current();
+    found(state.turns[turnId]);
+    const index = pending ? state.indexes.pendingCallIdsByTurn : state.indexes.callIdsByTurn;
+    return (index[turnId] ?? [])
+      .map((key) => found(state.calls[key]))
+      .sort((a, b) => a.call.callIndex - b.call.callIndex);
   };
   return {
     surface,
@@ -387,13 +402,7 @@ export function createProjectionReaders(
       const payload = state.terminal[id];
       return payload ? ({ status: turn.status, ...(payload as object) } as AgentResult) : null;
     },
-    steps(id: TurnId) {
-      const { state, generation } = current();
-      return db
-        .prepare('SELECT step_id FROM steps WHERE generation=? AND turn_id=? ORDER BY ordinal')
-        .all(generation, id)
-        .map((row) => found(state.steps[String(row.step_id)]));
-    },
+    steps,
     modelAttempts(id: TurnId) {
       const { state, generation } = current();
       const turn = found(state.turns[id]);
@@ -536,18 +545,22 @@ export function createProjectionReaders(
       };
     },
     runDetails(id: RunId): RunDetails {
-      const { state, generation } = current();
+      const { state } = current();
       const runState = found(state.runStates[id]);
       const runTurns = turns(id);
       const members = new Map(state.teams[id]?.members.map((member) => [member.agentSessionId, member.id]));
+      // Unary + disqualifies the low-selectivity event type index. Otherwise
+      // SQLite may read every historical Run start on each progress poll.
       const started = db
-        .prepare("SELECT occurred_at FROM events WHERE run_id=? AND event_type='run.started'")
+        .prepare(
+          "SELECT occurred_at FROM events WHERE run_id=? AND +event_type='run.started' ORDER BY position LIMIT 1",
+        )
         .get(id);
       const failed =
         runState.status === 'failed'
           ? db
               .prepare(
-                "SELECT event_id,payload_json FROM events_decoded WHERE run_id=? AND event_type='run.failed' ORDER BY position DESC LIMIT 1",
+                "SELECT event_id,payload_json FROM events_decoded WHERE run_id=? AND +event_type='run.failed' ORDER BY position DESC LIMIT 1",
               )
               .get(id)
           : undefined;
@@ -558,12 +571,7 @@ export function createProjectionReaders(
         ...runState,
         ...(started ? { startedAt: String(started.occurred_at) } : {}),
         turns: runTurns,
-        steps: runTurns.flatMap((turn) =>
-          db
-            .prepare('SELECT step_id FROM steps WHERE generation=? AND turn_id=? ORDER BY ordinal')
-            .all(generation, turn.id)
-            .map((row) => found(state.steps[String(row.step_id)])),
-        ),
+        steps: runTurns.flatMap((turn) => steps(turn.id)),
         ...(failed && failure
           ? {
               error: {
@@ -1154,12 +1162,17 @@ export function readSessionHistory(
   const pageEnd = command.before ? eventPositionCodec.toDatabase(command.before) : snapshotEnd;
   if (snapshotEnd > eventPositionCodec.toDatabase(state.through) || pageEnd > snapshotEnd)
     throw new RuntimeError('INVALID_CURSOR', 'Invalid session history cursor');
+  // Stream candidates in cursor order. OFFSET prevents SQLite flattening
+  // the decoded view and decompressing a payload for each visibility test.
   const rows = agent
     ? db
         .prepare(
-          `SELECT e.position,e.payload_json,e.run_id,e.actor_json FROM events_decoded e WHERE e.agent_session_id=? AND e.session_id=?
-       AND e.position ${command.before ? '<' : '<='} ? AND ${visible}
-       ORDER BY e.position DESC LIMIT ?`,
+          `SELECT e.position,e.payload_json,e.run_id,e.actor_json FROM (
+            SELECT position,payload_json,run_id,actor_json,event_type FROM events_decoded
+            WHERE agent_session_id=? AND session_id=? AND position ${command.before ? '<' : '<='} ?
+              AND event_type IN ('message.user.added','message.assistant.added','tool.call.settled','model.responded','model.failed')
+            ORDER BY position DESC LIMIT -1 OFFSET 0
+          ) e WHERE ${visible} LIMIT ?`,
         )
         .safeIntegers()
         .iterate(agent, sessionId, pageEnd, generation, command.limit + 1)
@@ -1248,12 +1261,18 @@ export function readSessionList(
      WHERE b.generation = ? AND b.session_id = ? AND b.role = 'main'
      LIMIT 1`,
   );
+  // Seek to this session's first message via events_session_position.
+  // Otherwise late sessions repeatedly scan user events from earlier sessions.
   const firstUserStmt = db.prepare(
     `SELECT e.payload_json
-     FROM events_decoded e
-     JOIN runs r ON r.generation = ? AND r.run_id = e.run_id AND r.input_message_id = json_extract(e.payload_json, '$.message.id')
-     WHERE e.session_id = ? AND e.event_type = 'message.user.added'
-     ORDER BY e.position ASC
+     FROM (
+       SELECT run_id,payload_json FROM events_decoded
+       WHERE session_id=? AND +event_type='message.user.added'
+       ORDER BY position ASC LIMIT -1 OFFSET 0
+     ) e WHERE EXISTS (
+       SELECT 1 FROM runs r WHERE r.generation=? AND r.run_id=e.run_id
+       AND r.input_message_id=json_extract(e.payload_json,'$.message.id')
+     )
      LIMIT 1`,
   );
 
@@ -1282,7 +1301,7 @@ export function readSessionList(
         ? (bindingModeStmt.get(generation, id) as { mode_ref?: string } | undefined)
         : undefined;
     const modeRef = selectedModeRef ?? runMode?.mode_ref ?? bindMode?.mode_ref;
-    const firstUserRow = firstUserStmt.get(generation, id) as { payload_json?: string } | undefined;
+    const firstUserRow = firstUserStmt.get(id, generation) as { payload_json?: string } | undefined;
     const firstUserMessage =
       typeof firstUserRow?.payload_json === 'string'
         ? extractFirstMessageText(firstUserRow.payload_json)

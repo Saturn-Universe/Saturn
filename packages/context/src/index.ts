@@ -326,6 +326,7 @@ export function createContextComposer(
       snapshot: import('@saturn-universe/core').ContextStateSnapshot;
       previous: import('@saturn-universe/core').PersistedModelRequest | undefined;
     },
+    retryBackground?: readonly import('@saturn-universe/core').BackgroundHistoryMessage[],
   ) {
     const bindings = input.config.pluginBindings?.contextProviders;
     const providers = bindings
@@ -510,15 +511,19 @@ export function createContextComposer(
             background: orderedBackground
               .filter((section) => !suffix.includes(section))
               .map(({ text }) => text),
-            ...(suffix.length
-              ? {
-                  appendedBackground: suffix.map(({ id, text }) => ({
-                    role: 'user' as const,
-                    sourceBackgroundId: `${id === 'environment-context' ? id : `${input.runId}:${id}`}:${d.hash(text)}`,
-                    content: [{ type: 'text' as const, text: `${BACKGROUND_CONTEXT_PREFIX}${text}` }],
-                  })),
-                }
-              : {}),
+            // A restarted Host may observe new workspace files or a changed
+            // clock. Keep these for the next request, not an in-flight retry.
+            ...(retryBackground !== undefined
+              ? { appendedBackground: retryBackground }
+              : suffix.length
+                ? {
+                    appendedBackground: suffix.map(({ id, text }) => ({
+                      role: 'user' as const,
+                      sourceBackgroundId: `${id === 'environment-context' ? id : `${input.runId}:${id}`}:${d.hash(text)}`,
+                      content: [{ type: 'text' as const, text: `${BACKGROUND_CONTEXT_PREFIX}${text}` }],
+                    })),
+                  }
+                : {}),
             budget: budget.history,
             selection: {
               requiredTurnId: input.turnId,
@@ -597,7 +602,7 @@ export function createContextComposer(
     }
   }
   return {
-    assemble: (input) => assemble(input),
+    assemble: (input, retryBackground) => assemble(input, undefined, undefined, retryBackground),
     async toolResultPresentation(input, contextWindow, canReadRetainedResult) {
       const preview =
         canReadRetainedResult || hasStableCompactTools(input.config.toolSetVersion)

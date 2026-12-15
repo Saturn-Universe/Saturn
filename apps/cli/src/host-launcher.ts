@@ -2,6 +2,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { access, realpath } from 'node:fs/promises';
 import path from 'node:path';
+import { totalmem } from 'node:os';
 import { createRequire } from 'node:module';
 import { Socket } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -164,6 +165,29 @@ export function buildHostSpawnEnv(baseEnv: NodeJS.ProcessEnv = process.env): Nod
   return baseEnv;
 }
 
+// glibc reads these only at process startup. On small boards a growing
+// mmap threshold can leave the large decode buffers in per-thread arenas.
+export function buildRuntimeHostEnv(
+  base: NodeJS.ProcessEnv,
+  platform = process.platform,
+  memory = Math.min(totalmem(), process.constrainedMemory() || Infinity),
+): NodeJS.ProcessEnv {
+  const env = buildHostSpawnEnv(base);
+  if (
+    platform !== 'linux' ||
+    memory > 512 * 1024 * 1024 ||
+    env.GLIBC_TUNABLES !== undefined ||
+    Object.keys(env).some((key) => key.startsWith('MALLOC_'))
+  )
+    return env;
+  return {
+    ...env,
+    MALLOC_ARENA_MAX: '2',
+    MALLOC_TRIM_THRESHOLD_: '131072',
+    SATURN_HOST_ALLOCATOR_DEFAULTS: '1',
+  };
+}
+
 function childIsRunning(child: ChildProcess): boolean {
   return child.exitCode === null && child.signalCode === null;
 }
@@ -322,7 +346,7 @@ async function launchHost(
     stdio: gatedStartup ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
     detached: Boolean(options.detach),
-    env: buildHostSpawnEnv(
+    env: buildRuntimeHostEnv(
       gatedStartup
         ? {
             ...process.env,

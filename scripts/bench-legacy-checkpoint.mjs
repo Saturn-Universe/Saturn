@@ -1,5 +1,9 @@
 // After pnpm build, create the fixture once and measure each build in a fresh process.
 // node --max-old-space-size=8192 scripts/bench-legacy-checkpoint.mjs create .tmp/legacy
+// Use create-entropy to stress a legacy SQLite BLOB with 309 MB of compressed data.
+// Use create-framed instead of create for the current format. Run host in a
+// 2 CPU, 512 MiB, swap-disabled container to include runtime and page latency.
+// node scripts/bench-legacy-checkpoint.mjs host .tmp/legacy
 // node scripts/bench-legacy-checkpoint.mjs measure .tmp/legacy [path/to/baseline/packages/storage/dist]
 import assert from 'node:assert/strict';
 import { createHash, randomUUID, randomBytes } from 'node:crypto';
@@ -8,12 +12,16 @@ import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { Sqlite } from '../packages/storage/dist/driver.js';
-import { readCheckpoint, snapshotDigest } from '../packages/storage/dist/projection-checkpoint.js';
+import {
+  encodeProjectionCheckpoint,
+  readCheckpoint,
+  snapshotDigest,
+} from '../packages/storage/dist/projection-checkpoint.js';
 import { compressStoredJson } from '../packages/storage/dist/stored-json.js';
 
 const [mode, directory, dist = 'packages/storage/dist'] = process.argv.slice(2);
-if (!directory || !['create', 'measure'].includes(mode))
-  throw new Error('Expected create|measure <directory> [storage dist]');
+if (!directory || !['create', 'create-entropy', 'create-framed', 'measure', 'host'].includes(mode))
+  throw new Error('Expected create|create-entropy|create-framed|measure|host <directory> [storage dist]');
 const { openSqliteStore } = await import(pathToFileURL(path.resolve(dist, 'index.js')).href);
 const filename = path.resolve(directory, 'history.sqlite');
 const eventCount = 2 + 50 * (3 + 144 * 9);
@@ -52,7 +60,7 @@ async function create() {
     }
     const batch = [
       ev('workspace.created', ws, {
-        workspace: { id: workspaceId, rootUri: '/test', status: 'open', createdAt: time },
+        workspace: { id: workspaceId, rootUri: 'file:///test', status: 'open', createdAt: time },
       }),
       ev('agent.created', ws, {
         agent: {
@@ -130,8 +138,10 @@ async function create() {
           agent = { ...run, kind: 'agent_session', agentSessionId, agentId };
         const text =
           ordinal <= 119
-            ? createHash('shake256', { outputLength: 5800 }).update(runId).digest('base64') +
-              '汉'.repeat(20350)
+            ? mode === 'create-entropy'
+              ? createHash('shake256', { outputLength: 51500 }).update(runId).digest('base64')
+              : createHash('shake256', { outputLength: 5800 }).update(runId).digest('base64') +
+                '汉'.repeat(20350)
             : 'message ' + runId;
         events.push(
           ev('run.created', run, { runId, inputMessageId, workingDirectoryUri: '/test' }),
@@ -174,17 +184,24 @@ async function create() {
   try {
     const { state } = readCheckpoint(db, 1, String(eventCount));
     assert.equal(state.through, String(eventCount));
-    const buf = Buffer.from(JSON.stringify(state)),
-      digest = snapshotDigest(buf),
-      blob = compressStoredJson(buf);
+    const {
+      digest,
+      compressed: blob,
+      bytes,
+    } = mode === 'create-framed' ? encodeProjectionCheckpoint(state, 1) : legacy(state);
     db.transaction(() => {
       db.prepare('UPDATE checkpoints SET snapshot_hash=?,snapshot_json=?').run(digest, blob);
       db.prepare('UPDATE projection_generations SET digest=?').run(digest);
     })();
-    console.log({ eventCount, bytes: buf.length, compressedBytes: blob.length });
+    console.log({ eventCount, bytes, compressedBytes: blob.length });
   } finally {
     db.close();
   }
+}
+
+function legacy(state) {
+  const buf = Buffer.from(JSON.stringify(state));
+  return { digest: snapshotDigest(buf), compressed: compressStoredJson(buf), bytes: buf.length };
 }
 
 async function measure() {
@@ -192,24 +209,54 @@ async function measure() {
   try {
     const copy = path.join(root, 'copy.sqlite');
     await copyFile(filename, copy);
+    process.env.SATURN_HOME = path.join(root, 'home');
+    const runtime = mode === 'host' ? await import('../apps/runtime-host/dist/composition.js') : undefined;
     const start = performance.now(),
-      store = await openSqliteStore({ filename: copy, instanceId: randomUUID() });
+      store = await openSqliteStore({
+        filename: copy,
+        instanceId: randomUUID(),
+        autoCompact: Boolean(runtime),
+      });
+    let host;
     try {
+      if (runtime) host = await runtime.composeRuntime(store, root, {});
+      const send = (command) =>
+        host.handle({
+          protocolVersion: 1,
+          requestId: randomUUID(),
+          commandId: randomUUID(),
+          command,
+        });
       const opened = performance.now();
-      const list = await store.sessionList({ type: 'session.list', limit: 50 }),
+      const command = { type: 'session.list', limit: 50 };
+      const list = await (host ? send(command) : store.sessionList(command)),
         listed = performance.now(),
         hash = createHash('sha256').update(JSON.stringify(list));
       assert.equal(list.length, 50);
+      const latencies = [];
       for (const session of list) {
-        const page = await store.sessionHistory({
-          type: 'session.history',
-          sessionId: session.id,
-          limit: 25,
-        });
-        assert.equal(page.messages.length, 25);
-        hash.update(JSON.stringify(page));
+        let cursor = {};
+        for (let i = 0; i < (host ? 3 : 1); i++) {
+          const pageCommand = { type: 'session.history', sessionId: session.id, limit: 25, ...cursor };
+          const before = performance.now();
+          const page = await (host ? send(pageCommand) : store.sessionHistory(pageCommand));
+          latencies.push(performance.now() - before);
+          // Long messages reach the response byte budget before the row limit.
+          if (!i) assert.equal(page.messages.length, 25);
+          else assert.ok(page.messages.length > 0 && page.messages.length <= 25);
+          let previous = cursor.before ? BigInt(cursor.before) : BigInt(eventCount) + 1n;
+          for (const message of page.messages.toReversed()) {
+            assert.ok(BigInt(message.position) < previous);
+            previous = BigInt(message.position);
+          }
+          assert.equal(page.nextBefore, String(previous));
+          hash.update(JSON.stringify(page));
+          assert.ok(page.nextBefore);
+          cursor = { before: page.nextBefore, through: page.through };
+        }
       }
       const read = performance.now();
+      latencies.sort((a, b) => a - b);
       assert.equal(await store.head(), String(eventCount));
       assert.ok(store.startupTimings.checkpointMs > 0);
       console.log(
@@ -217,17 +264,20 @@ async function measure() {
           openMs: Math.round(opened - start),
           listMs: Math.round(listed - opened),
           historyMs: Math.round(read - listed),
+          pages: latencies.length,
+          pageP95Ms: latencies[Math.ceil(latencies.length * 0.95) - 1],
           ...store.startupTimings,
           peakMiB: Math.round(process.resourceUsage().maxRSS / 1024),
           digest: hash.digest('hex'),
         }),
       );
     } finally {
+      await host?.close();
       await store.close();
     }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 }
-if (mode === 'create') await create();
+if (mode.startsWith('create')) await create();
 else await measure();

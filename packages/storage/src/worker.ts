@@ -1,3 +1,4 @@
+import { totalmem } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { columnArchives } from './archive-columns.js';
 import { updatePackedPreview } from './archive-preview.js';
@@ -66,9 +67,10 @@ import { canonicalDigest } from './integrity.js';
 import {
   insertProjectionGeneration,
   persistProjection,
-  readCheckpoint,
+  writableCheckpoint,
   seedCheckpoint,
   installCheckpoint,
+  snapshotDigest,
   encodeProjectionCheckpoint,
   type CheckpointTarget,
   type CheckpointData,
@@ -76,7 +78,7 @@ import {
 import { decodeCommit } from './validation.js';
 import { databaseHead, eventFromRow, safeCount, readCompleteEventLog, replayTail } from './event-log.js';
 import type { CheckpointReply, CheckpointRequest } from './checkpoint-worker.js';
-import { collectDelta } from './checkpoint-frames.js';
+import { collectDelta, encodeDeltaInSlices } from './checkpoint-frames.js';
 import { CausalIndex } from './journal-causality.js';
 import {
   LocalArtifactStore,
@@ -114,6 +116,7 @@ export interface SqliteWorkerOptions {
   autoCompact: boolean;
 }
 const options = workerData as SqliteWorkerOptions;
+const memoryBudget = Math.min(totalmem(), process.constrainedMemory() || Infinity);
 const LARGE_CHECKPOINT_BYTES = 4_000_000;
 const LARGE_CHECKPOINT_COOLDOWN_MS = 180_000;
 const DATABASE_BUSY_TIMEOUT_MS = 5000;
@@ -136,6 +139,7 @@ let epoch = 0;
 let generation = 1;
 let state = initialProjection();
 let checkpoint = checkpointMark('0' as EventPosition, 0);
+let sqliteBase: { base: ProjectionState; stateHash: string } | undefined;
 let checkpointWorker: Worker | undefined;
 let checkpointTask: Promise<void> | undefined;
 let checkpointRequested = false;
@@ -157,7 +161,6 @@ let lastArchiveAttempt: string | undefined;
 function scheduleArchive() {
   if (!options.autoCompact || closingCheckpoints || archiveProcess || state.through === lastArchiveAttempt)
     return;
-  if (Object.values(state.runs).some((run) => !isTerminalRunStatus(run.status))) return;
   const base = archiveContexts.get(db)?.base.through;
   if (
     base !== undefined &&
@@ -170,6 +173,15 @@ function scheduleArchive() {
     (statSync(options.filename, { throwIfNoEntry: false })?.size ?? 0) +
     (statSync(options.filename + '-wal', { throwIfNoEntry: false })?.size ?? 0);
   if (size < queryCacheMinBytes || state.through === '0') return;
+  // The packer opens a second projection and stages a query image. Keep
+  // the SQLite history intact if these would crowd out the live host.
+  // A later terminal event or reopen will reconsider the available budget.
+  // On small Linux systems the CLI and packer share the Host's memory
+  // limit. Account for those processes and the staging copy as well as
+  // the live database before forking. Free pages may be reused by SQLite.
+  const headroom = Math.min(memoryBudget - process.memoryUsage.rss(), process.availableMemory());
+  if (checkpoint.bytes + 2 * size + 32 * 1024 * 1024 > headroom) return;
+  if (Object.values(state.runs).some((run) => !isTerminalRunStatus(run.status))) return;
   lastArchiveAttempt = state.through;
   const child = fork(
     new URL('./compact-process.js', import.meta.url),
@@ -284,6 +296,7 @@ async function publishArchive(image: PreparedArchive) {
         generation,
       );
     }).immediate();
+    sqliteBase = undefined;
     archiveContexts.set(db, {
       base: state,
       stateHash: image.stateHash,
@@ -342,14 +355,18 @@ function scheduleCheckpoint(force = false): void {
 
 async function encodeCheckpoint(target: CheckpointTarget): Promise<CheckpointData> {
   // During close all prior writes have drained. This worker already owns the exact final state.
-  if (closingCheckpoints)
-    return encodeProjectionCheckpoint(state, target.generation, archiveContexts.get(db));
+  const archive = archiveContexts.get(db) ?? sqliteBase;
+  if (closingCheckpoints) return encodeProjectionCheckpoint(state, target.generation, archive);
   // Capture exactly this immutable state before the next journal append.
   // Reopening a packed DB in the checkpoint worker would rebuild all its tables.
-  const archive = archiveContexts.get(db);
   const request: CheckpointRequest = archive
     ? { ...target, delta: { changes: collectDelta(state, archive.base), hash: archive.stateHash } }
     : target;
+  if (request.delta && memoryBudget <= 512 * 1024 * 1024) {
+    // Avoid a second V8 isolate and a structured clone of the complete patch.
+    const data = await encodeDeltaInSlices(request.delta.changes, request.delta.hash);
+    return { ...target, ...data, digest: snapshotDigest(data.compressed) };
+  }
   const worker = (checkpointWorker ??= new Worker(new URL('./checkpoint-worker.js', import.meta.url), {
     workerData: options.filename,
   }));
@@ -390,7 +407,7 @@ function startCheckpoint(): Promise<void> | undefined {
       const installed = db
         .transaction(() => holdsWriteLease() && installCheckpoint(db, data, head()))
         .immediate();
-      if (installed) checkpoint = checkpointMark(data.position, data.bytes);
+      if (installed) checkpoint = checkpointMark(data.position, sqliteBase ? checkpoint.bytes : data.bytes);
       return installed;
     })
     .catch((error: unknown) => {
@@ -405,6 +422,18 @@ function startCheckpoint(): Promise<void> | undefined {
     })
     .then((installed) => {
       checkpointTask = undefined;
+      if (
+        installed &&
+        !checkpointRequested &&
+        !options.explicitCheckpointInterval &&
+        checkpoint.bytes >= LARGE_CHECKPOINT_BYTES &&
+        checkpointWorker
+      ) {
+        // The next automatic snapshot is minutes away. Release the encoder
+        // and its independent SQLite projection during this cooldown.
+        void checkpointWorker.terminate();
+        checkpointWorker = undefined;
+      }
       if (installed || checkpointRequested) scheduleCheckpoint();
       tryInstallArchive();
     });
@@ -596,7 +625,7 @@ const commands = {
       'SELECT * FROM events_decoded WHERE run_id=? AND position>? ORDER BY position',
     ).safeIntegers();
     for (const runId of runIds)
-      for (const row of query.all(runId, BigInt(after ?? '0'))) {
+      for (const row of query.iterate(runId, BigInt(after ?? '0'))) {
         const event = eventFromRow(row);
         rows.set(event.id, event);
       }
@@ -698,6 +727,8 @@ const commands = {
   async close() {
     closingCheckpoints = true;
     await checkpointTask;
+    await checkpointWorker?.terminate();
+    checkpointWorker = undefined;
     if (
       checkpointRequested ||
       shouldCheckpoint() ||
@@ -707,7 +738,6 @@ const commands = {
       BigInt(state.through) - BigInt(checkpoint.position) >= 256n
     )
       await startCheckpoint();
-    await checkpointWorker?.terminate();
     await pendingQueryImage(db);
     db.pragma(isArchiveConnection(db) ? 'durable.wal_checkpoint(TRUNCATE)' : 'wal_checkpoint(TRUNCATE)');
     db.close();
@@ -796,6 +826,9 @@ async function openDatabase() {
       }
       const verified = verify(db, verifiedQueryImage(db));
       markQueryImageVerified(db);
+      // Release pages touched by the integrity scan before decoding a large
+      // checkpoint on small boards and memory-limited containers.
+      if (!isArchiveConnection(db) && memoryBudget <= 1024 ** 3) db.pragma('mmap_size=33554432');
 
       const currentEpoch = persistedLeaseEpoch();
       if (options.resumeEpoch !== undefined) {
@@ -860,7 +893,9 @@ function reclaimFreePages(): void {
       db.pragma('auto_vacuum=INCREMENTAL');
       db.exec('VACUUM');
     } else {
-      db.exec('PRAGMA incremental_vacuum');
+      // Bound page relocation during startup. Free pages remain available
+      // for reuse without moving an entire large checkpoint on every open.
+      db.exec('PRAGMA incremental_vacuum(256)');
     }
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code ?? '';
@@ -1181,10 +1216,15 @@ function head(): EventPosition {
 function loadState(g: number): ProjectionState {
   const start = performance.now();
   const eventHead = head();
-  const { state: snapshot, bytes } = readCheckpoint(db, g, eventHead);
+  const {
+    state: snapshot,
+    bytes,
+    base,
+  } = writableCheckpoint(db, g, eventHead, { filename: options.filename, statement: journalStatement });
   const recoveredCheckpoint = checkpointMark(snapshot.through, bytes);
   const replayStart = performance.now();
-  const replayed = replayTail(db, snapshot, eventHead);
+  const replayed = replayTail(db, snapshot, eventHead, undefined, Boolean(base));
+  sqliteBase = base;
   checkpoint = recoveredCheckpoint;
   startupTimings = {
     checkpointMs: Math.round(replayStart - start),
@@ -1228,6 +1268,7 @@ function rebuildProjection(through?: EventPosition) {
     .immediate();
   generation = rebuilt.target;
   state = rebuilt.replayed;
+  sqliteBase = undefined;
   checkpoint = checkpointMark('0' as EventPosition, 0);
   causalIndex.clearCache();
   reclaimFreePages();
