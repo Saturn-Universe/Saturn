@@ -255,6 +255,77 @@ describe('createContinuationCompletionPolicy', () => {
     ...extra,
   });
 
+  it.each(['pending', 'in_progress', 'cancelled'])(
+    'honors the frozen policy for %s TODOs',
+    async (status) => {
+      const surface = makeSurface([
+        userItem(turn1, 1, '先分析，不要改文件'),
+        ...toolExchange(turn1, 2, 'read_file', { path: 'parser.ts' }),
+        ...toolExchange(turn1, 3, 'todo_write', { todos: [{ id: 'later', content: 'Edit', status }] }),
+        finalTextItem(turn1, 4, '下一步可以修改解析器。'),
+      ]);
+      const legacy = makeConfig({ modeRef: 'default@1' });
+      const decide = (config: RunConfig) =>
+        policy.decide(makeState(), makeResult(turn1), baseContext(turn1, surface, { config }));
+      await expect(decide(legacy)).resolves.toMatchObject({ kind: 'continue', reason: 'incomplete_todos' });
+      await expect(decide({ ...legacy, executionPolicy: 'standard' })).resolves.toBe('complete');
+    },
+  );
+
+  it.each(['node test.cjs; echo "exit:$?"', 'npm test || true', 'pnpm test; echo $LASTEXITCODE'])(
+    'does not accept a wrapper exit code as proof of verification: %s',
+    async (command) => {
+      const surface = makeSurface([
+        userItem(turn1, 1, 'Run the test'),
+        ...toolExchange(turn1, 2, 'shell', { command }, 'success', '', { exitCode: 0 }),
+        finalTextItem(turn1, 3, 'Done.'),
+      ]);
+      const config = makeConfig({ executionPolicy: 'standard' });
+      await expect(
+        policy.decide(makeState(), makeResult(turn1), baseContext(turn1, surface, { config })),
+      ).resolves.toEqual({ kind: 'fail', code: 'COMPLETION_UNVERIFIED', reason: 'verification_unconfirmed' });
+      await expect(policy.decide(makeState(), makeResult(turn1), baseContext(turn1, surface))).resolves.toBe(
+        'complete',
+      );
+    },
+  );
+
+  it('tracks a masked verification through deferred process completion', async () => {
+    const process = { process_id: 'test-1' };
+    const surface = makeSurface([
+      userItem(turn1, 1, 'Fix the parser'),
+      ...toolExchange(turn1, 2, 'edit_file', { path: 'parser.ts' }),
+      ...toolExchange(turn1, 3, 'shell', { command: 'npm test || true' }, 'success', '', {
+        ...process,
+        status: 'running',
+      }),
+      ...toolExchange(turn1, 4, 'read_process', process, 'success', '', {
+        ...process,
+        status: 'exited',
+        exit_code: 0,
+      }),
+      finalTextItem(turn1, 5, 'Done.'),
+    ]);
+    const config = makeConfig({ executionPolicy: 'standard' });
+    await expect(
+      policy.decide(makeState(), makeResult(turn1), baseContext(turn1, surface, { config })),
+    ).resolves.toEqual({ kind: 'fail', code: 'COMPLETION_UNVERIFIED', reason: 'unverified_edits' });
+  });
+
+  it('never branches or pivots on failed checks in standard execution', async () => {
+    const surface = makeSurface([
+      userItem(turn1, 1, 'Fix the parser'),
+      ...toolExchange(turn1, 2, 'edit_file', { path: 'parser.ts' }),
+      ...toolExchange(turn1, 3, 'shell', { command: 'npm test' }, 'success', '', { exitCode: 1 }),
+      ...toolExchange(turn1, 4, 'shell', { command: 'npm test' }, 'success', '', { exitCode: 1 }),
+      finalTextItem(turn1, 5, 'Tests failed.'),
+    ]);
+    const config = makeConfig({ executionPolicy: 'standard', search: { mode: 'selective' } });
+    await expect(
+      policy.decide(makeState(), makeResult(turn1), baseContext(turn1, surface, { config })),
+    ).resolves.toEqual({ kind: 'fail', code: 'COMPLETION_UNVERIFIED', reason: 'edited_verification_failed' });
+  });
+
   it.each([
     { name: 'pending todos', todoStatus: 'pending', reason: 'incomplete_todos', text: 'Checked the parser.' },
     {

@@ -164,6 +164,96 @@ it('preserves an in-flight model attempt when the Host suspends after the model 
   }
 });
 
+it('reassesses twice-failed Default tools and stops on the third even across Host restart', async () => {
+  let stop: Promise<void> | undefined;
+  let suspend: () => void = () => {};
+  let calls = 0;
+  const f = await runtimeHarness({
+    config: { ...config, executionPolicy: 'standard' },
+    model: (_body, index) => ({
+      response: nativeResponse([callItem('counter', '{"delta":"invalid"}', `failure-${index}`)]),
+    }),
+    gateway: (gateway) => ({
+      ...gateway,
+      async execute(request, options) {
+        const response = await gateway.execute(request, options);
+        if (++calls === 3) suspend();
+        return response;
+      },
+    }),
+  });
+  try {
+    const { runId } = f.task;
+    suspend = () => {
+      stop = f.runtime.loop.stop();
+    };
+    await f.runtime.loop.drive(runId, new AbortController().signal);
+    expect(stop).toBeDefined();
+    await stop;
+    expect(JSON.stringify(f.fixture.requests[2]?.body.input)).toContain('Reassess the repeated failure');
+    await f.reopen();
+    await f.runtime.loop.drive(runId, new AbortController().signal);
+    await f.reopen();
+    expect(await f.store.runDetails(runId)).toMatchObject({
+      status: 'failed',
+      deliveryOutcome: 'blocked',
+      error: { code: 'TOOL_NO_PROGRESS' },
+    });
+    const events = await f.store.readForRuns([runId], []);
+    expect(events.filter((e) => e.type === 'tool.call.settled')).toHaveLength(3);
+  } finally {
+    await f.close();
+  }
+});
+
+it('counts a failed fan-out once and lets independent success reset Default retries', async () => {
+  const f = await runtimeHarness({
+    config: { ...config, executionPolicy: 'standard' },
+    model: (_body, index) => ({
+      response: nativeResponse(
+        index === 5
+          ? [textItem('Done')]
+          : Array.from({ length: index === 0 ? 3 : 1 }, (_, i) =>
+              callItem('counter', index === 2 ? '{"delta":1}' : '{"delta":"bad"}', `batch-${index}-${i}`),
+            ),
+      ),
+    }),
+  });
+  try {
+    await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+    expect(await f.store.stateReader.run(f.task.runId)).toMatchObject({
+      status: 'completed',
+      deliveryOutcome: 'completed',
+    });
+    expect(JSON.stringify(f.fixture.requests[1]?.body.input)).not.toContain('Reassess the repeated failure');
+  } finally {
+    await f.close();
+  }
+});
+
+it.each(['停止', 'Stop now!'])('cancels standard execution on explicit steering %s', async (content) => {
+  const f = await runtimeHarness({
+    config: { ...config, executionPolicy: 'standard' },
+    model: () => ({ response: nativeResponse([callItem('counter', '{"delta":1}')]) }),
+    policy: {
+      async evaluate() {
+        return { decision: 'ask', reason: 'Approval' };
+      },
+    },
+  });
+  try {
+    const { runId } = f.task;
+    await f.runtime.loop.drive(runId, new AbortController().signal);
+    await f.runtime.loop.steer(randomUUID() as CommandId, { type: 'run.steer', runId, content });
+    await f.runtime.loop.drain();
+    await f.reopen();
+    expect((await f.store.stateReader.run(runId)).status).toBe('cancelled');
+    expect(f.fixture.requests).toHaveLength(1);
+  } finally {
+    await f.close();
+  }
+});
+
 it.each([
   { batches: [4], same: true, prompts: 1, failed: false },
   { batches: [9], same: false, prompts: 1, failed: false },

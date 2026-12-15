@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { isEventPosition } from '@saturn-universe/core';
+import { deliveryOutcomes, isEventPosition } from '@saturn-universe/core';
 import type { EventPosition, ModelPricing, RunStopDetails } from '@saturn-universe/core';
 
 export const memberActorSchema = z
@@ -13,6 +13,7 @@ export const memberActorSchema = z
   })
   .refine((value) => value.id === value.memberId);
 
+export const deliveryOutcomeSchema = z.enum(deliveryOutcomes).optional();
 export const runResultIdentity = { runId: z.string().min(1), status: z.string().min(1) };
 export const eventPositionSchema = z
   .custom<string>(isEventPosition)

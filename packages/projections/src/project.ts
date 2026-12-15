@@ -1024,11 +1024,19 @@ function reduceRunEvent(
       )
         invalid('terminal usage mismatch');
       const status = transitionRun(r.status, e.type);
-      const { pauseReason: _, pluginBlock, completionGuardReason, ...rest } = r;
+      const { pauseReason: _, pluginBlock, completionGuardReason, deliveryOutcome: _outcome, ...rest } = r;
       r = {
         ...rest,
         status,
-        ...(e.type === 'run.paused' ? { pauseReason: e.payload.reason } : {}),
+        ...(e.type === 'run.paused'
+          ? { pauseReason: e.payload.reason, deliveryOutcome: 'needs_input' as const }
+          : {}),
+        ...(e.type === 'run.completed'
+          ? {
+              deliveryOutcome: e.payload.completionWarning ? ('unverified' as const) : ('completed' as const),
+            }
+          : {}),
+        ...(e.type === 'run.failed' ? { deliveryOutcome: failedDelivery(e.payload.error) } : {}),
         ...(e.type === 'run.completed' && e.payload.completionWarning
           ? { completionWarning: e.payload.completionWarning }
           : {}),
@@ -2285,4 +2293,13 @@ function add<T>(map: Record<string, T>, id: string, value: T): void {
 }
 function invalid(message: string): never {
   throw new RuntimeError('INVALID_TRANSITION', message);
+}
+
+function failedDelivery({ code, message }: { code: string; message: string }) {
+  if (code === 'COMPLETION_BLOCKED' || code === 'TOOL_NO_PROGRESS') return 'blocked' as const;
+  if (code === 'COMPLETION_UNVERIFIED') {
+    if (message === 'edited_verification_failed') return 'partial' as const;
+    if (message !== 'verification_failed') return 'unverified' as const;
+  }
+  return 'failed' as const;
 }

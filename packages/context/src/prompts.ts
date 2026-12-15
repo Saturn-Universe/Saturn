@@ -46,7 +46,19 @@ export function buildCoreSystemPrompt(): string {
   ].join('\n');
 }
 
-export function buildExecutionPolicyPrompt(): string {
+export function buildExecutionPolicyPrompt(policy?: 'standard'): string {
+  if (policy === 'standard') {
+    return [
+      'Default execution: follow the latest user request, including any change of scope during this Run.',
+      'Reply to greetings and casual chat directly without tools. Answer questions directly when possible.',
+      'For explanations, investigations, reviews and plans, use only relevant read-only tools as needed. Give findings or a plan and stop. Do not edit, install, delegate changes or start implementation without a request to do so.',
+      'For an explicit fix or implementation, make the smallest changes that address the request. Preserve unrelated work and run relevant checks when permitted.',
+      'Preserve the exit status of each check. Run checks separately, never append "; echo $?" or "|| true" to mask failures, and wait for the actual process to exit before reporting success.',
+      'If the user narrows the task to explanation only, cease changes immediately. Respect stop requests, denials and method restrictions. Never bypass them with an alternative.',
+      'Retry transient errors or correct mistakes when justified. Avoid repeating equivalent failures without new evidence. Complete independent work within scope.',
+      'Reply concisely in the user’s language. Report what changed, what checks actually passed or failed, and any blockers or unverified work. Ask for missing input when needed. Finish once the requested result is delivered, even if planning notes remain open.',
+    ].join('\n');
+  }
   return [
     'Execution discipline:',
     '1. Keep working until the user’s request is fully resolved and verified, or a concrete external blocker prevents completion.',

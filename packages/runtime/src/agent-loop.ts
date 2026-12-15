@@ -73,6 +73,7 @@ import {
   type AutoCompactionOptions,
 } from './compaction.js';
 import { BackgroundCompaction } from './background-compaction.js';
+import { assessToolProgress } from './tool-progress.js';
 import { workerStopReason } from './team-loop.js';
 import { hostSuspension } from './host-suspension.js';
 import { persistToolResultPruning } from './tool-result-pruning.js';
@@ -417,6 +418,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           signal,
           last,
           attempts,
+          config.executionPolicy === 'standard',
           route,
           steering,
           workerId,
@@ -575,6 +577,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     signal: AbortSignal,
     last: Extract<ModelAttemptState, { status: 'responded' }>,
     attempts: readonly ModelAttemptState[],
+    standard: boolean,
     route: AgentExecutionScope,
     steering: TurnSteering,
     workerId?: string,
@@ -640,57 +643,65 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         return { status: 'paused', turnId: input.turnId, reason: result.reason };
       if (result.status === 'cancelled') return interrupt(input, 'cancelled', undefined, signal);
       if (result.status === 'interrupted') return interrupt(input, result.reason, result.budget);
-      // A parallel batch represents one decision. Give the model the entire batch's
-      // feedback before counting another failure, regardless of fan-out.
-      const batches = attempts
-        .flatMap((attempt) => (attempt.status === 'responded' ? [attempt.assistant.toolCalls] : []))
-        .slice(-10);
-      if (batches.reduce((total, batch) => total + batch.length, 0) >= 3) {
-        const recentIds = new Set(batches.flat().map(({ id }) => id));
+      if (standard) {
         const surface = await d.surface.read(input.agentSessionId);
-        const outcomes = new Map(
-          surface.items.flatMap(({ message }) =>
-            message.role === 'tool' && recentIds.has(message.result.toolCallId)
-              ? [[message.result.toolCallId, message.result.outcome] as const]
-              : [],
-          ),
-        );
-        const failures: string[] = [];
-        const failedCalls: string[] = [];
-        for (const batch of batches.reverse()) {
-          const keys: string[] = [];
-          for (const call of batch) {
-            const outcome = outcomes.get(call.id);
-            if (!outcome || outcome.status === 'success') break;
-            keys.push(d.hash([call.toolName, call.arguments, outcome.error.code]));
-          }
-          if (!keys.length || keys.length !== batch.length) break;
-          failedCalls.push(...keys.reverse());
-          failures.push(d.hash([...new Set(keys)].sort()));
-        }
-        const repeated = failures.findIndex((key) => key !== failures[0]);
-        const same = repeated === -1 ? failures.length : repeated;
-        if (same >= 5 || failures.length >= 10)
-          return failTurn(input, {
-            code: 'TOOL_NO_PROGRESS',
-            message: 'Repeated tool failures prevented further progress',
-            retryable: false,
-          });
-        // Warn on the first large failed batch as well as across small batches.
-        // Only the hard stop above requires repeated decisions.
-        const changed = failedCalls.findIndex((key) => key !== failedCalls[0]);
-        const identical = changed < 0 ? failedCalls.length : changed;
-        const batchSize = last.assistant.toolCalls.length;
-        if (
-          (identical >= 3 && identical - batchSize < 3) ||
-          (failedCalls.length >= 8 && failedCalls.length - batchSize < 8)
-        )
-          await promptForProgress(
-            input,
-            route,
-            last.request.id,
-            'Recent tool calls have all failed. Read the error details and try a different approach before repeating a tool call.',
+        const progress = assessToolProgress(surface.items, last.assistant, d.hash);
+        if (progress?.stop)
+          return failTurn(input, { code: 'TOOL_NO_PROGRESS', message: progress.message, retryable: false });
+        if (progress) await promptForProgress(input, route, last.request.id, progress.message);
+      } else {
+        // A parallel batch represents one decision. Give the model the entire batch's
+        // feedback before counting another failure, regardless of fan-out.
+        const batches = attempts
+          .flatMap((attempt) => (attempt.status === 'responded' ? [attempt.assistant.toolCalls] : []))
+          .slice(-10);
+        if (batches.reduce((total, batch) => total + batch.length, 0) >= 3) {
+          const recentIds = new Set(batches.flat().map(({ id }) => id));
+          const surface = await d.surface.read(input.agentSessionId);
+          const outcomes = new Map(
+            surface.items.flatMap(({ message }) =>
+              message.role === 'tool' && recentIds.has(message.result.toolCallId)
+                ? [[message.result.toolCallId, message.result.outcome] as const]
+                : [],
+            ),
           );
+          const failures: string[] = [];
+          const failedCalls: string[] = [];
+          for (const batch of batches.reverse()) {
+            const keys: string[] = [];
+            for (const call of batch) {
+              const outcome = outcomes.get(call.id);
+              if (!outcome || outcome.status === 'success') break;
+              keys.push(d.hash([call.toolName, call.arguments, outcome.error.code]));
+            }
+            if (!keys.length || keys.length !== batch.length) break;
+            failedCalls.push(...keys.reverse());
+            failures.push(d.hash([...new Set(keys)].sort()));
+          }
+          const repeated = failures.findIndex((key) => key !== failures[0]);
+          const same = repeated === -1 ? failures.length : repeated;
+          if (same >= 5 || failures.length >= 10)
+            return failTurn(input, {
+              code: 'TOOL_NO_PROGRESS',
+              message: 'Repeated tool failures prevented further progress',
+              retryable: false,
+            });
+          // Warn on the first large failed batch as well as across small batches.
+          // Only the hard stop above requires repeated decisions.
+          const changed = failedCalls.findIndex((key) => key !== failedCalls[0]);
+          const identical = changed < 0 ? failedCalls.length : changed;
+          const batchSize = last.assistant.toolCalls.length;
+          if (
+            (identical >= 3 && identical - batchSize < 3) ||
+            (failedCalls.length >= 8 && failedCalls.length - batchSize < 8)
+          )
+            await promptForProgress(
+              input,
+              route,
+              last.request.id,
+              'Recent tool calls have all failed. Read the error details and try a different approach before repeating a tool call.',
+            );
+        }
       }
       const spawnCallIds = new Set(
         last.assistant.toolCalls.filter((call) => call.toolName === 'spawn_team').map((call) => call.id),

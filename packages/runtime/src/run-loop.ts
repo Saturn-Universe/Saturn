@@ -262,7 +262,18 @@ export function createRunLoop(
 
   async function steer(commandId: CommandId, command: SteeringCommand): Promise<void> {
     const { runId, agentSessionId } = command;
-    const { route } = await d.environment.load(runId, agentSessionId);
+    const { route, config } = await d.environment.load(runId, agentSessionId);
+    // Only unambiguous, untargeted user commands cancel the whole Run.
+    if (
+      config.executionPolicy === 'standard' &&
+      !agentSessionId &&
+      !command.memberId &&
+      !command.source &&
+      /^(?:stop(?: now)?|cancel|停止|停下|停|取消|停止执行|立即停止)[.!！。]*$/i.test(command.content.trim())
+    ) {
+      await requestCancel(runId, `steer:${commandId}` as CommandId, 'Stopped by user');
+      return;
+    }
     if (!d.agent.steer)
       throw new RuntimeError('STEER_UNAVAILABLE', 'Runtime agent does not support steering');
     try {

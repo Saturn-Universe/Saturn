@@ -19,6 +19,7 @@ import { z } from 'zod';
 import {
   approvalIdentity,
   approvalSummary,
+  deliveryOutcomeSchema,
   runResultIdentity,
   runStopDetailsSchema,
   toolApprovalIdentitiesAreUnique,
@@ -28,6 +29,7 @@ import type { Assert, Equal, Wire } from './wire-shapes.js';
 const position = z.custom<EventPosition>(isEventPosition);
 const runEventPage = {
   ...runResultIdentity,
+  deliveryOutcome: deliveryOutcomeSchema,
   pluginBlock: runStopDetailsSchema.shape.pluginBlock,
   completionGuardReason: z.string().optional(),
   completionWarning: z

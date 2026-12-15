@@ -512,7 +512,8 @@ it('denies approval without applying a tool and cancels a paused Run idempotentl
   }));
   try {
     const first = (await f.cli(submittedCommand('counter once'))).frames[0].result;
-    await f.cli(['attach', first.runId]);
+    const paused = await f.cli(['attach', first.runId]);
+    expect(paused.frames.at(-1)?.result.deliveryOutcome).toBe('needs_input');
     const tool = (await f.cli(['query', first.runId])).frames[0].result.tools[0];
     const deny = [
       'approval',
@@ -530,6 +531,7 @@ it('denies approval without applying a tool and cancels a paused Run idempotentl
     expect((await f.cli(['attach', first.runId])).exitCode).toBe(4);
     expect((await f.cli(['query', first.runId])).frames[0].result).toMatchObject({
       status: 'failed',
+      deliveryOutcome: 'blocked',
       error: { code: 'COMPLETION_BLOCKED' },
     });
     expect(await effects(f.root)).toHaveLength(0);
@@ -537,7 +539,9 @@ it('denies approval without applying a tool and cancels a paused Run idempotentl
     await f.cli(['attach', second.runId]);
     expect((await f.cli(['cancel', second.runId, '--command-id', 'cancel-once'])).exitCode).toBe(0);
     expect((await f.cli(['cancel', second.runId, '--command-id', 'cancel-once'])).exitCode).toBe(0);
-    expect((await f.cli(['query', second.runId])).exitCode).toBe(5);
+    const cancelled = await f.cli(['query', second.runId]);
+    expect(cancelled.exitCode).toBe(5);
+    expect(cancelled.frames[0].result.deliveryOutcome).toBeUndefined();
     expect(await effects(f.root)).toHaveLength(0);
   } finally {
     await f.close();
