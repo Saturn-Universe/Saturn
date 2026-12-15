@@ -89,7 +89,7 @@ On completion, failure or cancellation, Saturn streams selected files into the w
 
 If verification fails, keep the working copy. Check `artifacts inventory` for its location. A pending copy can also belong to a running task. Wait for writers to stop before recovering it manually. Protected files in declared output directories, unsupported filenames, files that change during collection or more than 10,000 selected files can block delivery. Previous Runs without receipts cannot be reconstructed from metadata alone.
 
-## Recover a file from a retained copy (development branch)
+## Recover a file from a retained copy
 
 In the main TUI session, use `/artifacts` to browse saved receipts and `/permissions` to check the approval setting for the next submission and the Host's isolation status. Native activation checks the launcher first. The first allocation runs the OS self-test before granting access. Run `saturn sandbox doctor` for an immediate test.
 
