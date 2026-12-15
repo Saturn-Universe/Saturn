@@ -1,6 +1,6 @@
 {
   "name": "@saturn-universe/storage",
-  "version": "0.1.5-dev.5",
+  "version": "0.1.5-dev.6",
   "license": "AGPL-3.0-only",
   "type": "module",
   "files": [
@@ -15,6 +15,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./deliverables": {
+      "types": "./dist/deliverables.d.ts",
+      "import": "./dist/deliverables.js"
     },
     "./workspace-paths": {
       "types": "./dist/workspace-paths.d.ts",

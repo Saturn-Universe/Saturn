@@ -15,7 +15,34 @@ permissions:
   packages: write
 
 jobs:
+  windows-helper:
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.x
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm build:native
+      - run: node scripts/native-sandbox-smoke.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-helper
+          if-no-files-found: error
+          path: |
+            apps/runtime-host/dist/saturn-native.exe
+            apps/runtime-host/dist/saturn-native.exe.sha256
+
   npm:
+    needs: windows-helper
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     steps:
@@ -31,6 +58,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Verify the tagged workspace
         run: pnpm verify
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-helper
+          path: apps/runtime-host/dist
+      - name: Check the packaged Windows runner
+        run: python3 -B scripts/verify-native-pack.py
       - name: Check the npm CLI tarball
         run: python3 -B scripts/verify-cli-pack.py
       - name: Publish packages on the matching npm channel

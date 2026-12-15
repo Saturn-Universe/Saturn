@@ -26,7 +26,7 @@ import { relativePathWithin } from './path-containment.js';
 import type { ExecCommandInput, ExecutionBackend, ExecutionTarget } from './execution-backend.js';
 import type { ProcessStartInput } from './process-manager.js';
 
-export type ContainerBackendKind = Exclude<SandboxBackendKind, 'host'>;
+export type ContainerBackendKind = Exclude<SandboxBackendKind, 'host' | 'native' | 'auto'>;
 
 export interface ContainerStartSpec extends SandboxLaunchConfig {
   readonly backend: ContainerBackendKind;
@@ -1844,10 +1844,15 @@ export function createContainerSandboxBackend({
       });
       if (res.exitCode !== 0 && !res.truncated) {
         const errText = res.stderr.toString('utf8').trim();
-        throw new RuntimeError(
-          'WORKSPACE_PATH_INVALID',
-          errText || `Container path unavailable: ${normalized}`,
-        );
+        // The container namespace is independent of the host. Do not forward raw runner diagnostics.
+        const message = /(?:^|: )No such file(?: or directory)?$/i.test(errText)
+          ? 'Path not found inside the container. Host paths are not mounted automatically.'
+          : /(?:^|: )Permission denied$/i.test(errText)
+            ? 'Container denied access to this path'
+            : /(?:^|: )Is a directory$/i.test(errText)
+              ? 'Target is a directory. Specify a file path.'
+              : 'Container path unavailable';
+        throw new RuntimeError('WORKSPACE_PATH_INVALID', message);
       }
       const more = res.stdout.length > limit || res.truncated;
       return {

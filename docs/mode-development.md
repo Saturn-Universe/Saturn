@@ -19,7 +19,7 @@ A `ModeDefinition` controls these layers:
 - **`prompts`**: Base instructions, `core` / `execution_policy` overrides, and role-scoped sections (`main`, `planner`, `worker`).
 - **`tools`**: Built-in tool toggles, allowlists/denylists, and default permission mode (`strict` | `default` | `full`).
 - **`plugins`**: In-process Host extensions via `@saturn-universe/plugin-sdk` v1 (`saturn-registrar` or Cordis) with explicit tool grants.
-- **`sandbox`**: Execution backend (`host` | `docker` | `gvisor` | `sysbox`), container lifecycle scope, image, mounts, network, resources, and fail-closed fallback policy.
+- **`sandbox`**: Execution backend (`host` | `native` | `auto` | `docker` | `gvisor` | `sysbox`), container lifecycle scope, image, mounts, network, resources, and fail-closed fallback policy.
 - **`team`**: Default team preset, worker concurrency, delegation depth, and soft checkpoints.
 - **`skills`**: Domain methodology via native Agent Skills auto-discovery, explicit `[skills."name@1"]` entries, or plugin-managed skill stores.
 
@@ -139,7 +139,7 @@ auto_approve_tools = ["audit_record_finding"]
 strict_evidence = true
 
 [modes."code-audit@1".sandbox]
-backend = "docker"                # "host" | "docker" | "gvisor" | "sysbox"
+backend = "docker"                # "host" | "native" | "auto" | "docker" | "gvisor" | "sysbox"
 scope = "per_run_and_worker"      # "none" | "per_run_and_worker"
 image = "saturn-sandbox:latest"   # Local tag; set this to the image actually installed
 network = "none"                  # "none" | "internal" | "proxy" | "strict_proxy" | "bridge"
@@ -170,6 +170,8 @@ ttl_hours = 24
 Use `backend = "host"` with `scope = "per_run_and_worker"` to give Workers separate working directories without a container daemon. The main agent continues working in the project directory. A Worker with `workSubpath` uses the matching Session assets directory when present, then the matching project directory. A Helper with no assignment inherits its parent Worker's directory. Saturn's file tools and command working directories follow that assignment. Shell commands execute with the Host account's OS permissions.
 
 ### Container proxies and CA mounts
+
+For offline work, see the [native sandbox preview and output lifecycle](native-sandbox.md). To archive only a container's designated output directories, set `outputs = ["reports", "exports"]` under the Mode's sandbox table. Omitting this key enables automatic change collection for writable containers using `ttl` or `on_success`. Explicit directories must cover everything the user needs after cleanup.
 
 Use `network = "proxy"` for ordinary proxy configuration. The sandbox keeps its configured Docker network, which defaults to `bridge`. Saturn sets both cases of the HTTP and HTTPS proxy variables from `proxy_url`. To reach a proxy on a Linux Docker host, opt in to Docker's host gateway mapping.
 

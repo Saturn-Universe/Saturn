@@ -556,6 +556,22 @@ describe('createContinuationCompletionPolicy', () => {
     });
   });
 
+  it('does not attribute a later missing document to a rejected assignment with invalid arguments', async () => {
+    const surface = makeSurface([
+      userItem(turn1, 1, 'Check the document archive'),
+      ...toolExchange(turn1, 2, 'spawn_team', {}, 'denied', '', undefined, '', 'INVALID_ARGUMENTS'),
+      ...toolExchange(turn2, 3, 'list_dir', { path: '.' }),
+      finalTextItem(turn2, 4, 'The import is blocked by a missing document.'),
+    ]);
+    for (const history of [surface, structuredClone(surface)]) {
+      await expect(
+        policy.decide(makeState(), makeResult(turn2), baseContext(turn2, history)),
+      ).resolves.not.toMatchObject({
+        reason: 'PERMISSION_DENIED from spawn_team',
+      });
+    }
+  });
+
   it('fails as blocked when approval was denied', async () => {
     const surface = makeSurface([
       userItem(turn1, 1, 'Deploy to remote host'),

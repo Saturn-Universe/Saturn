@@ -26,7 +26,7 @@ import { serializeCommandBody } from './client.js';
 import { subcommandOptions } from './subcommand-options.js';
 import { readSubmissionPrompt, submissionPromptUsage, submissionTooLarge } from './submission-prompt.js';
 
-export const settingsSubcommands = new Set(['config', 'skill', 'mcp', 'sandbox', 'mode']);
+export const settingsSubcommands = new Set(['config', 'skill', 'mcp', 'sandbox', 'artifacts', 'mode']);
 
 export const knownSubcommands = new Set([
   'init',

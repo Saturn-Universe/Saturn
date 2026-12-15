@@ -331,8 +331,9 @@ async function launch() {
       record.outputComplete = true;
       void persist(); return;
     }
-    // Normal completion proves the direct process exited, not detached grandchildren.
-    record.terminationConfirmed = false;
+    // Only our isolated runners own the whole job or PID namespace. A generic
+    // Host child may leave detached grandchildren. Runner failures remain unconfirmed.
+    record.terminationConfirmed = !!record.nativeWorkspace && record.exitCode !== null && record.exitCode !== 125 && !record.signal;
     void finish('exited', true);
   });
   scheduleDeadline();

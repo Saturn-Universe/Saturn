@@ -565,6 +565,34 @@ sleep() {
     // read_file reads container system file via docker exec without touching host FS
     const readTool = byName.get('read_file')!;
     const pagedCtx = { ...mainCtx, resources: ['container_ro:/etc/paged'] };
+    for (const [tool, input, message] of [
+      [
+        'read_file',
+        { path: '/workspace/.saturn-wiki/missing.md' },
+        'Path not found in the current workspace',
+      ],
+      [
+        'glob',
+        { path: '/workspace/.saturn-wiki/missing', pattern: '*' },
+        'Path not found in the current workspace',
+      ],
+      ['grep', { path: '/workspace/.saturn', pattern: 'sample' }, 'Argument references a protected path'],
+      ['glob', { path: '/other', pattern: '*' }, 'Path must stay inside the workspace'],
+      ['read_file', { path: '/workspace/.env' }, 'Argument references a protected path'],
+    ] as const) {
+      await expect(
+        byName.get(tool)!.handler.resolveResources!(input, hostRoot, mainCtx),
+      ).rejects.toMatchObject({
+        code: 'WORKSPACE_PATH_INVALID',
+        message,
+      });
+    }
+    await expect(
+      backend.readContainerFile!('/other/missing', 0, 32, mainCtx.signal, mainCtx),
+    ).rejects.toMatchObject({
+      code: 'WORKSPACE_PATH_INVALID',
+      message: 'Path not found inside the container. Host paths are not mounted automatically.',
+    });
     const bytePage = await readTool.handler.invoke({ path: '/etc/paged', byte_offset: 0 }, pagedCtx);
     expect(bytePage.outcome).toMatchObject({ status: 'success', data: { next_byte_offset: 32 * 1024 - 1 } });
     const next = await readTool.handler.invoke({ path: '/etc/paged', byte_offset: 32 * 1024 - 1 }, pagedCtx);

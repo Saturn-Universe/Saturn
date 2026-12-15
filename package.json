@@ -1,6 +1,6 @@
 {
   "name": "@saturn-universe/core-runtime",
-  "version": "0.1.5-dev.5",
+  "version": "0.1.5-dev.6",
   "private": true,
   "license": "AGPL-3.0-only",
   "type": "module",
@@ -10,6 +10,7 @@
     "pnpm": ">=12.18.0 <13"
   },
   "scripts": {
+    "build:native": "node scripts/build-native.mjs",
     "typecheck": "node scripts/verify-all.mjs typecheck",
     "boundaries": "node scripts/verify-all.mjs boundaries",
     "build": "node scripts/verify-all.mjs build",

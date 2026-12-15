@@ -1,3 +1,6 @@
+import { selectBackend } from './native-provider.js';
+import { nativeSessions } from './native-sessions.js';
+import { fingerprint, saveDeliverables } from '@saturn-universe/storage/deliverables';
 import { saturnHomeDir } from '@saturn-universe/protocol';
 import {
   projectSandboxWorkDir,
@@ -8,7 +11,7 @@ import {
 } from '@saturn-universe/storage/workspace-paths';
 import type { SandboxWorkRecord } from '@saturn-universe/storage/workspace-paths';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, realpathSync } from 'node:fs';
+import { constants as fsConstants, existsSync, realpathSync } from 'node:fs';
 import {
   chmod,
   copyFile,
@@ -96,6 +99,10 @@ export interface SandboxMetaRecord {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly expiresAt?: string;
+  readonly outputState?: 'pending' | 'verified';
+  readonly outputId?: string;
+  readonly baselineHash?: string;
+  readonly outputDirectories?: readonly string[];
   readonly status: 'running' | 'completed' | 'failed' | 'cancelled' | 'quota_exceeded' | 'cleaned';
 }
 
@@ -288,17 +295,30 @@ async function snapshotWorkspaceToWorkDir(
   workDir: string,
   excludedDirectories: ReadonlySet<string>,
   softLimitBytes?: number,
+  baseline?: Map<string, string>,
+  native = false,
 ): Promise<void> {
   const canonicalRoot = await realpath(workspaceRoot);
-  await rm(workDir, { recursive: true, force: true });
-  await mkdir(workDir, { recursive: true });
+  if (!native) {
+    await rm(workDir, { recursive: true, force: true });
+    await mkdir(workDir, { recursive: true });
+  }
   const homeDir = await realpath(saturnHomeDir()).catch(() => saturnHomeDir());
   let totalBytes = 0;
 
   async function walk(srcDir: string, destDir: string): Promise<void> {
     const entries = await readdir(srcDir, { withFileTypes: true });
+    const copies: (() => Promise<void>)[] = [];
+    const flush = async () => {
+      const results = await Promise.allSettled(copies.splice(0).map((copy) => copy()));
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
+    };
     for (const entry of entries) {
-      if (isProtectedSnapshotName(entry.name)) continue;
+      if (
+        isProtectedSnapshotName(entry.name) ||
+        (native && (entry.name.toLowerCase() === '.git' || entry.isSymbolicLink()))
+      )
+        continue;
       const excludedDirectory = excludedDirectories.has(snapshotDirectoryName(entry.name));
       if (excludedDirectory && entry.isDirectory()) continue;
       const srcPath = path.join(srcDir, entry.name);
@@ -307,9 +327,11 @@ async function snapshotWorkspaceToWorkDir(
       let info: Awaited<ReturnType<typeof lstat>>;
       try {
         info = await lstat(srcPath);
-      } catch {
+      } catch (error) {
+        if (native) throw error;
         continue;
       }
+      if (native && (info.isSymbolicLink() || (info.isFile() && info.nlink !== 1))) continue;
       if (info.isSymbolicLink()) {
         const link = await readlink(srcPath).catch(() => undefined);
         if (!link || path.isAbsolute(link)) continue;
@@ -349,12 +371,21 @@ async function snapshotWorkspaceToWorkDir(
             `Workspace snapshot exceeded sandbox disk soft limit (${softLimitBytes} bytes)`,
           );
         }
-        await copyFile(srcPath, destPath);
-        if (process.platform !== 'win32') {
-          await chmod(destPath, info.mode & 0o777).catch(() => {});
-        }
+        copies.push(async () => {
+          await copyFile(srcPath, destPath, fsConstants.COPYFILE_FICLONE);
+          if (process.platform !== 'win32') {
+            await chmod(destPath, info.mode & 0o777).catch(() => {});
+          }
+          if (baseline)
+            baseline.set(
+              path.relative(workDir, destPath).split(path.sep).join('/'),
+              fingerprint(await lstat(destPath)),
+            );
+        });
+        if (copies.length === 8) await flush();
       }
     }
+    if (copies.length) await flush();
   }
 
   await walk(canonicalRoot, workDir);
@@ -416,6 +447,7 @@ async function resolveWorkSubpathSource(
   sessionId?: string,
   mainWorkDir?: string,
   scopedHost = false,
+  requireExisting = false,
 ): Promise<{ readonly subpath: string; readonly sourceDir: string }> {
   let subpath: string;
   try {
@@ -460,6 +492,7 @@ async function resolveWorkSubpathSource(
       'SANDBOX_CONFIG_INVALID',
       `Worker workSubpath must resolve to a directory inside workspace: ${subpath}`,
     );
+  if (requireExisting) throw invalidDirectory();
   if (scopedHost) {
     const target = await assertSandboxPathContained(canonicalRoot, candidate);
     checkScopedHostPath(canonicalRoot, target);
@@ -545,7 +578,9 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     ttlHours === undefined
       ? {}
       : { expiresAt: new Date(Date.parse(now) + ttlHours * 3600 * 1000).toISOString() };
-  const backend = sandboxConfig.backend;
+  const backend = selectBackend(sandboxConfig);
+  if ((sandboxConfig.backend === 'auto' || backend === 'native') && allowUnsafeFallback)
+    throw new RuntimeError('SANDBOX_CONFIG_INVALID', 'Native and auto do not allow unsafe Host fallback');
   const scope = sandboxConfig.scope ?? (backend === 'host' ? 'none' : 'per_run_and_worker');
   const scopeHostWorkers = backend === 'host' && scope === 'per_run_and_worker';
   const strict = sandboxConfig.network === 'strict_proxy';
@@ -737,9 +772,11 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     });
   }
 
-  const resolvedImage = backend === 'host' ? undefined : (sandboxConfig.image ?? DEFAULT_IMAGES[backend]);
+  const resolvedImage =
+    backend === 'host' || backend === 'native' ? undefined : (sandboxConfig.image ?? DEFAULT_IMAGES[backend]);
   const egressImage = sandboxConfig.strictProxy?.image ?? DEFAULT_IMAGES.docker;
-  const containerBackend: ContainerBackendKind | undefined = backend === 'host' ? undefined : backend;
+  const containerBackend: ContainerBackendKind | undefined =
+    backend === 'host' || backend === 'native' ? undefined : backend;
   const { gpuDevice, ...sharedResourceLimits } = sandboxConfig.resources ?? {};
   const softLimitBytes =
     sandboxConfig.resources?.diskSoftLimitMb !== undefined
@@ -1243,8 +1280,14 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     },
   });
 
+  const native =
+    backend === 'native'
+      ? nativeSessions(dataDir, mode.ref, sandboxConfig.outputs ?? [], (source, dest, baseline) =>
+          snapshotWorkspaceToWorkDir(source, dest, snapshotExclusions, softLimitBytes, baseline, true),
+        )
+      : undefined;
   const executionBackend: ExecutionBackend =
-    backend === 'host' || scope === 'none' ? hostFallback : containerBackendExecutor;
+    native?.backend ?? (backend === 'host' || scope === 'none' ? hostFallback : containerBackendExecutor);
 
   function getHostWorkerWorkspace(runId: RunId, agentSessionId: AgentSessionId) {
     const workspace = hostWorkerWorkspaces.get(runId)?.get(agentSessionId);
@@ -1368,6 +1411,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           const parsed = await readStoredSandbox(memberDir);
           if (!parsed) continue;
           const expired = parsed.expiresAt !== undefined && Date.parse(parsed.expiresAt) <= now;
+          if (parsed.outputState === 'pending') continue;
           if (parsed.status && parsed.status !== 'running' && expired) {
             await removeSandboxWorkDir(workspaceRoot, dataDir, memberDir, parsed);
             await rm(memberDir, { recursive: true, force: true });
@@ -1564,12 +1608,36 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
               },
             }
           : datasets;
+        // Keep the baseline outside the mount and load it only while publishing.
+        // Explicit directories avoid walking unrelated project trees at teardown.
+        const trackChanges =
+          !readonly &&
+          sandboxConfig.outputs === undefined &&
+          (sandboxConfig.retention?.mode === 'ttl' || sandboxConfig.retention?.mode === 'on_success');
+        let baselineHash = previous?.outputState === 'pending' ? previous.baselineHash : undefined;
         const { workDir, workLocation, started } = await startWithSandboxWork(
           memberDir,
           previous,
           signal,
           async (workDir) => {
             if (params.preserveJobOutputs) return;
+            if (previous?.outputState === 'pending') {
+              if (
+                previous.runId !== params.runId ||
+                previous.agentSessionId !== params.agentSessionId ||
+                previous.sessionId !== effectiveSessionId ||
+                previous.modeRef !== mode.ref ||
+                previous.workSubpath !== resolvedSubpath?.subpath ||
+                previous.readonly !== readonly ||
+                previous.workDir !== workDir ||
+                !(await lstat(workDir)).isDirectory()
+              )
+                throw new RuntimeError(
+                  'ARTIFACT_SAVE_FAILED',
+                  'Unverified outputs must be recovered before reusing this workspace',
+                );
+              return;
+            }
             const source =
               resolvedSubpath?.sourceDir ??
               (asyncCoordinator && params.role === 'main' && effectiveSessionId
@@ -1584,7 +1652,16 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
               await mkdir(workDir, { recursive: true });
               return;
             }
-            await snapshotWorkspaceToWorkDir(source, workDir, snapshotExclusions, softLimitBytes);
+            const baseline = trackChanges ? new Map<string, string>() : undefined;
+            await snapshotWorkspaceToWorkDir(source, workDir, snapshotExclusions, softLimitBytes, baseline);
+            if (baseline) {
+              const encoded = JSON.stringify([...baseline]);
+              baselineHash = createHash('sha256').update(encoded).digest('hex');
+              await mkdir(memberDir, { recursive: true });
+              const tmp = path.join(memberDir, randomUUID() + '.partial');
+              await writeFile(tmp, encoded, { flag: 'wx', mode: 0o600, flush: true });
+              await rename(tmp, path.join(memberDir, 'inputs.json'));
+            }
           },
           (workDir) =>
             startMemberContainer({
@@ -1621,6 +1698,13 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           agentSessionId: params.agentSessionId,
           sandboxProfile: params.sandboxProfile,
           backend,
+          ...(!readonly
+            ? {
+                outputState: 'pending' as const,
+                ...(baselineHash ? { baselineHash } : {}),
+                outputDirectories: previous?.outputDirectories ?? sandboxConfig.outputs ?? ['deliverables'],
+              }
+            : {}),
           image: resolvedImage,
           containerId,
           containerName,
@@ -1978,6 +2062,44 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     return work;
   }
 
+  async function persistOutputs(entry: ActiveEntry, status: SandboxMetaRecord['status']) {
+    if (entry.meta.outputState !== 'pending') return;
+    try {
+      const work = await storedWorkDir(entry.memberDir, entry.meta);
+      let baseline: Map<string, string> | undefined;
+      if (entry.meta.baselineHash) {
+        const file = path.join(entry.memberDir, 'inputs.json');
+        if (!(await lstat(file)).isFile()) throw new Error('Invalid baseline');
+        const encoded = await readFile(file, 'utf8');
+        if (createHash('sha256').update(encoded).digest('hex') !== entry.meta.baselineHash)
+          throw new Error('Corrupt baseline');
+        baseline = new Map(JSON.parse(encoded) as [string, string][]);
+      }
+      const id = await saveDeliverables(
+        dataDir,
+        work,
+        entry.meta,
+        status,
+        entry.meta.outputDirectories ?? ['deliverables'],
+        baseline,
+      );
+      const updated: SandboxMetaRecord = {
+        ...entry.meta,
+        outputState: 'verified',
+        ...(id ? { outputId: id } : {}),
+      };
+      await writeMetaAtomic(entry.metaPath, updated);
+      entry.meta = updated;
+      if (baseline) await unlink(path.join(entry.memberDir, 'inputs.json')).catch(() => {});
+    } catch {
+      logger.error(
+        { code: 'ARTIFACT_SAVE_FAILED', runId: entry.meta.runId },
+        'Output verification failed. Keeping sandbox files.',
+      );
+      throw new RuntimeError('ARTIFACT_SAVE_FAILED', 'Output verification failed. Working copy retained.');
+    }
+  }
+
   async function finalizeContainer(
     agentSessionId: AgentSessionId,
     terminalStatus: SandboxMetaRecord['status'],
@@ -1990,6 +2112,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     if (entryRunId) tornDownSessions.set(agentSessionId, entryRunId);
     if (!entry) {
       await removeStrictEgress(agentSessionId);
+      if (quotaEntry) await persistOutputs(quotaEntry, terminalStatus);
       if (quotaEntry && sandboxConfig.retention?.mode === 'on_success' && terminalStatus === 'completed') {
         await removeSandboxWorkDir(workspaceRoot, dataDir, quotaEntry.memberDir, quotaEntry.meta).catch(
           () => {},
@@ -2016,6 +2139,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     };
     entry.meta = updated;
     await writeMetaAtomic(entry.metaPath, updated).catch(() => {});
+    await persistOutputs(entry, terminalStatus);
     if (sandboxConfig.retention?.mode === 'on_success' && terminalStatus === 'completed') {
       await removeSandboxWorkDir(workspaceRoot, dataDir, entry.memberDir, entry.meta).catch(() => {});
     }
@@ -2057,7 +2181,14 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
 
   return {
     executionBackend,
-    registerConfigProvider: launchConfig.register,
+    registerConfigProvider: native
+      ? () => {
+          throw new RuntimeError(
+            'SANDBOX_CONFIG_INVALID',
+            'Native provider cannot mount container launch resources',
+          );
+        }
+      : launchConfig.register,
     resourceBindings: () => [...resources.bindings(), ...connections.bindings()],
     checkResources(runId, agentSessionId, signal) {
       const entry =
@@ -2069,6 +2200,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     registerRunResource(pluginId, version, provider) {
       if (
         backend === 'host' ||
+        native ||
         scope === 'none' ||
         allowUnsafeFallback ||
         sandboxConfig.fallbackPolicy === 'allow_host_fallback'
@@ -2101,6 +2233,11 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     },
 
     async activate(signal) {
+      if (backend === 'native') {
+        await native!.activate(signal);
+        state = 'ready';
+        return;
+      }
       if (backend === 'host' || scope === 'none') {
         state = 'disabled';
         fallbackActive = false;
@@ -2190,6 +2327,12 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     },
 
     async ensureMainSandbox(runId, agentSessionId, sessionId, signal, options) {
+      if (native)
+        return native.ensure(
+          { runId, agentSessionId, memberId: 'main', readonly: false, ...(sessionId ? { sessionId } : {}) },
+          mode.team?.asyncCoordinator ? undefined : workspaceRoot,
+          signal,
+        );
       await allocateMemberSandbox({
         runId,
         ...(sessionId !== undefined ? { sessionId } : {}),
@@ -2301,6 +2444,44 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       workSubpath,
       signal,
     }) {
+      if (native) {
+        const parent = parentAgentSessionId ? native.get(runId, parentAgentSessionId) : undefined;
+        if (parentAgentSessionId && (!parent || (sessionId && sessionId !== parent.owner.sessionId)))
+          throw new RuntimeError('SANDBOX_CONFIG_INVALID', 'Native worker parent is unavailable');
+        const boundSession = sessionId ?? parent?.owner.sessionId;
+        const subpath = workSubpath ?? parent?.owner.subpath;
+        if (mode.team?.asyncCoordinator && !subpath)
+          throw new RuntimeError('SANDBOX_CONFIG_INVALID', 'An isolated worker requires workSubpath');
+        if (parent?.owner.subpath && subpath !== parent.owner.subpath)
+          throw new RuntimeError('SANDBOX_CONFIG_INVALID', 'Worker assignment cannot widen the parent scope');
+        if (
+          subpath
+            ?.split('/')
+            .some(
+              (part) => snapshotExclusions.has(snapshotDirectoryName(part)) || part.toLowerCase() === '.git',
+            )
+        )
+          throw new RuntimeError(
+            'SANDBOX_CONFIG_INVALID',
+            'Native worker path is excluded from the snapshot',
+          );
+        const source = subpath
+          ? (await resolveWorkSubpathSource(workspaceRoot, subpath, boundSession, undefined, true, true))
+              .sourceDir
+          : workspaceRoot;
+        return native.ensure(
+          {
+            runId,
+            agentSessionId,
+            memberId,
+            readonly: sandboxProfile === 'readonly' || Boolean(parent?.view.readonly),
+            ...(boundSession ? { sessionId: boundSession } : {}),
+            ...(subpath ? { subpath } : {}),
+          },
+          source,
+          signal,
+        );
+      }
       if (scopeHostWorkers) {
         await bindHostWorkerWorkspace({
           runId,
@@ -2326,6 +2507,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     },
 
     isAgentIsolated(runId, agentSessionId) {
+      if (native) return !disposed && !!native.get(runId, agentSessionId);
       if (
         disposed ||
         state !== 'ready' ||
@@ -2344,10 +2526,12 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     getHostWorkerWorkspace,
 
     async teardownWorker(runId, agentSessionId, status) {
+      if (native) return native.finish(runId, agentSessionId, status ?? 'cancelled');
       await teardownWorkerInternal(runId, agentSessionId, status, new Set());
     },
 
     async teardownRun(runId, status) {
+      if (native) return native.finishRun(runId, status ?? 'cancelled');
       const current = pendingRunTeardowns.get(runId);
       if (current) return current;
       resources.cancel(runId);
@@ -2375,7 +2559,9 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           .find((id) => typeof id === 'string' && id.length > 0);
         const mappedStatus: SandboxMetaRecord['status'] =
           status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'cancelled';
-        await Promise.allSettled([...sessionIds].map((id) => finalizeEntry(id, mappedStatus)));
+        const finalizations = await Promise.allSettled(
+          [...sessionIds].map((id) => finalizeEntry(id, mappedStatus)),
+        );
         for (const id of sessionIds) {
           childSessionsByParent.delete(id);
           const parentId = parentBySession.get(id);
@@ -2388,6 +2574,13 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         runProbeContext.delete(runId);
         runLaunchConfigs.delete(runId);
         scheduleCleanupDirectories(resolveSandboxesBase(runSessionId));
+        const publishError = finalizations.find(
+          (result) =>
+            result.status === 'rejected' &&
+            result.reason instanceof RuntimeError &&
+            result.reason.code === 'ARTIFACT_SAVE_FAILED',
+        );
+        if (publishError?.status === 'rejected') throw publishError.reason;
       })().finally(async () => {
         resources.release(runId);
         await connections.release(runId);
@@ -2398,6 +2591,16 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     },
 
     getProbeContext(runId, agentSessionId) {
+      if (native) {
+        const lease = runId && agentSessionId ? native.get(runId, agentSessionId) : undefined;
+        return {
+          backend: 'native',
+          ...(lease ? { hostWorkspaceRoot: lease.view.root } : {}),
+          ...(lease?.owner.subpath ? { workSubpath: lease.owner.subpath } : {}),
+          network: 'none',
+          ...(process.platform === 'linux' ? { containerWorkDir: '/workspace' } : {}),
+        };
+      }
       if (scopeHostWorkers && runId && agentSessionId) {
         const workspace = getHostWorkerWorkspace(runId, agentSessionId);
         if (workspace) {
@@ -2747,6 +2950,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     async dispose() {
       disposed = true;
       lifetime.abort();
+      await native?.dispose();
       resources.dispose();
       cleanupRequested = false;
       clearInterval(workspaceRecoveryTimer);

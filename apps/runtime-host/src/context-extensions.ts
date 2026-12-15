@@ -179,7 +179,7 @@ export const sandboxSnapshotExcludeSchema = z
   .max(128);
 
 export const modeSandboxSchema = z.strictObject({
-  backend: z.enum(['host', 'docker', 'gvisor', 'sysbox']).optional(),
+  backend: z.enum(['host', 'native', 'auto', 'docker', 'gvisor', 'sysbox']).optional(),
   scope: z.enum(['none', 'per_run_and_worker']).optional(),
   image: z.string().trim().min(1).max(512).optional(),
   network: z.enum(['none', 'internal', 'proxy', 'strict_proxy', 'bridge']).optional(),
@@ -203,6 +203,11 @@ export const modeSandboxSchema = z.strictObject({
   resources: sandboxResourcesSchema.optional(),
   retention: sandboxRetentionSchema.optional(),
   snapshot_exclude: sandboxSnapshotExcludeSchema.optional(),
+  outputs: z
+    .array(z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/))
+    .min(1)
+    .max(32)
+    .optional(),
   fallback_policy: z.enum(['fail_closed', 'allow_host_fallback']).optional(),
   allow_target_services: z.boolean().optional(),
   worker_allow_target_services: z.boolean().optional(),

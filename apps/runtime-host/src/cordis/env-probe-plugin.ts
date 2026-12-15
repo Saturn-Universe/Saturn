@@ -89,7 +89,9 @@ export function createEnvProbePlugin(
               }
             : {}),
           ...cached.snapshot,
-          ...(hostWorkspaceRoot ? { workspaceRoot: hostWorkspaceRoot, hostWorkspaceScoped: true } : {}),
+          ...(hostWorkspaceRoot && options?.sandbox?.backend !== 'native'
+            ? { workspaceRoot: hostWorkspaceRoot, hostWorkspaceScoped: true }
+            : {}),
           ...(workSubpath ? { workSubpath } : {}),
           ...(options?.sandbox ? { sandbox: options.sandbox } : {}),
           ...(options?.mcpServers?.length ? { mcpServers: options.mcpServers } : {}),

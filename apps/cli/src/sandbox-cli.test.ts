@@ -335,6 +335,29 @@ describe('saturn sandbox CLI & TUI status display', () => {
     await expect(access(ttl)).resolves.toBeUndefined();
   });
 
+  it('keeps pending outputs and their live containers even for --all --yes', async () => {
+    const root = await makeTempWorkspace();
+    const id = 'f'.repeat(64);
+    const slot = await writeSandboxFixture(root, ['keep', 'main'], {
+      role: 'main',
+      status: 'running',
+      containerId: id.slice(0, 12),
+      outputState: 'pending',
+    });
+    execDocker.mockImplementation(async ([command]) => ({
+      stdout: command === 'ps' ? JSON.stringify({ ID: id, State: 'running' }) : '',
+    }));
+    await expect(cleanSandboxes(root, { all: true, dryRun: true })).resolves.toMatchObject({
+      planned: { sandboxes: 0, containers: 0 },
+    });
+    await expect(cleanSandboxes(root, { all: true, yes: true })).resolves.toMatchObject({
+      removedSandboxes: 0,
+      removedContainers: 0,
+    });
+    expect(execDocker.mock.calls.some(([args]) => args[0] === 'rm')).toBe(false);
+    await expect(access(path.join(slot, 'work', 'fixture.txt'))).resolves.toBeUndefined();
+  });
+
   it('plans cleanup without side effects and needs consent before removing a live container', async () => {
     const root = await makeTempWorkspace();
     const id = 'a'.repeat(64);

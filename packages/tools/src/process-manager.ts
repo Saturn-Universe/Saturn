@@ -27,6 +27,8 @@ export interface ProcessStartInput {
   /** null uses only the Run deadline; undefined keeps the managed-process default. */
   readonly timeoutMs?: number | null;
   readonly env?: NodeJS.ProcessEnv;
+  /** Set only by the job / PID namespace launcher. Its own cwd is outside the view. */
+  readonly nativeWorkspace?: string;
   readonly stopCommand?: ProcessStopCommand;
   readonly outputCapture?: { readonly root: string; readonly key: readonly string[] };
 }
@@ -121,6 +123,7 @@ interface ProcessRecord {
   args: readonly string[];
   cwd: string;
   env: NodeJS.ProcessEnv;
+  nativeWorkspace?: string;
   stopCommand?: ProcessStopCommand;
   status: ProcessSnapshot['status'];
   port?: number;
@@ -405,6 +408,7 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
           args: input.args,
           cwd: input.cwd,
           env: input.env ?? processEnvironment(),
+          ...(input.nativeWorkspace ? { nativeWorkspace: input.nativeWorkspace } : {}),
           ...(input.stopCommand ? { stopCommand: input.stopCommand } : {}),
           ...(input.outputCapture ? { outputCapture: input.outputCapture } : {}),
           status: 'starting',
@@ -550,7 +554,7 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
       return Promise.all(
         (await list())
           .filter((record) => {
-            const candidate = normalize(record.cwd);
+            const candidate = normalize(record.nativeWorkspace ?? record.cwd);
             return candidate === target || (includeDescendants && isContainedPath(target, candidate));
           })
           .map(stopRecord),

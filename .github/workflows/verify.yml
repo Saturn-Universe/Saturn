@@ -91,6 +91,12 @@ jobs:
         if: runner.os == 'Linux' && matrix.suite != '2/2'
       - run: pnpm build
         if: runner.os == 'Windows' || matrix.suite == '2/2'
+      - name: Verify the Windows native sandbox and runtime tarball
+        if: runner.os == 'Windows' && matrix.suite == '1/2'
+        run: |
+          pnpm build:native
+          node scripts/native-sandbox-smoke.mjs
+          python -B scripts/verify-native-pack.py
       - name: Check the npm CLI tarball
         if: runner.os == 'Linux' && matrix.suite != '2/2'
         run: python3 -B scripts/verify-cli-pack.py
@@ -123,6 +129,8 @@ jobs:
         with:
           python-version: '3.12'
       - run: pnpm install --frozen-lockfile
+      - run: pnpm build:native
+        if: runner.os == 'Windows'
       - run: pnpm exec python -B scripts/package-release.py --output dist/release
       - name: Verify the platform archive
         shell: bash

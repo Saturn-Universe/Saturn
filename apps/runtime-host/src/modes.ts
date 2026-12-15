@@ -175,7 +175,10 @@ function mergeSandbox(
 ): SandboxConfig | undefined {
   if (!base && !raw) return undefined;
   const backend = raw?.backend ?? base?.backend ?? 'host';
-  const scope = raw?.scope ?? base?.scope ?? (backend === 'host' ? 'none' : 'per_run_and_worker');
+  const scope =
+    raw?.scope ??
+    (raw?.backend && raw.backend !== base?.backend ? undefined : base?.scope) ??
+    (backend === 'host' ? 'none' : 'per_run_and_worker');
   const image = raw?.image ?? base?.image;
   const network = raw?.network ?? base?.network;
   const networkName = raw?.network_name ?? base?.networkName;
@@ -222,6 +225,7 @@ function mergeSandbox(
         }
       : undefined;
   const fallbackPolicy = raw?.fallback_policy ?? base?.fallbackPolicy;
+  const outputs = raw?.outputs ?? base?.outputs;
   const snapshotExclude = raw?.snapshot_exclude ?? base?.snapshotExclude;
   const allowTargetServices = raw?.allow_target_services ?? base?.allowTargetServices;
   const workerAllowTargetServices = raw?.worker_allow_target_services ?? base?.workerAllowTargetServices;
@@ -231,6 +235,7 @@ function mergeSandbox(
   return {
     backend,
     scope,
+    ...(outputs ? { outputs } : {}),
     ...(image !== undefined ? { image } : {}),
     ...(network !== undefined ? { network } : {}),
     ...(networkName !== undefined ? { networkName } : {}),

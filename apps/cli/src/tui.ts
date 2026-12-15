@@ -957,7 +957,9 @@ function renderSidebarLines(
     const stateLabel = sb.fallbackActive
       ? p.yellow(`⚠ ${sb.backend}→host (unsafe fallback)`)
       : sb.state === 'ready'
-        ? p.green(`${sb.backend} · ${sb.activeContainers} container${sb.activeContainers === 1 ? '' : 's'}`)
+        ? sb.backend === 'native'
+          ? p.green('Native')
+          : p.green(`${sb.backend} · ${sb.activeContainers} container${sb.activeContainers === 1 ? '' : 's'}`)
         : p.red(`${sb.backend} (${sb.state})`);
     lines.push(`  ${p.dim('Sandbox')} ${stateLabel}`);
   }

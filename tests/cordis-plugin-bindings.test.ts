@@ -651,6 +651,9 @@ it.each([
 
 it.each([
   ['allow then deny', 'full', 'counter', 'deny'],
+  ['mode input validation', 'full', 'counter', 'invalid'],
+  ['policy denial before validation', 'full', 'fixture_plugin', 'invalid'],
+  ['policy denial after validation', 'full', 'counter', 'both'],
   ['allow after ask', undefined, 'counter', 'ask'],
   ['allow after deny', 'full', 'fixture_plugin', 'deny'],
   ['exception after allow', 'full', 'counter', 'error'],
@@ -680,7 +683,18 @@ it.each([
         },
       },
     );
-    if (name === 'counter' && (expected === 'deny' || expected === 'error')) {
+    if (expected === 'invalid' || expected === 'both') {
+      f.hooks.register(
+        // Hook IDs determine evaluation order. This must run between first and second.
+        { id: 'middle-validation', version: '1' },
+        {
+          evaluateToolPermission() {
+            return { decision: 'deny', code: 'INVALID_ARGUMENTS', reason: 'Unknown registered directory' };
+          },
+        },
+      );
+    }
+    if (name === 'counter' && (expected === 'deny' || expected === 'error' || expected === 'both')) {
       f.hooks.register(
         { id: 'second', version: '1' },
         {
@@ -702,8 +716,15 @@ it.each([
     } else {
       const outcome = (await f.events(runId)).find((event) => event.type === 'tool.call.settled')?.payload
         .message.result.outcome;
-      expect(outcome).toMatchObject({ status: 'denied', error: { code: 'PERMISSION_DENIED' } });
-      expect(seen).toEqual(name === 'counter' ? ['allow', 'allow'] : ['deny']);
+      const code = expected === 'invalid' && name === 'counter' ? 'INVALID_ARGUMENTS' : 'PERMISSION_DENIED';
+      expect(outcome).toMatchObject({ status: 'denied', error: { code } });
+      expect(seen).toEqual(
+        name !== 'counter'
+          ? ['deny']
+          : expected === 'invalid'
+            ? ['allow']
+            : ['allow', expected === 'both' ? 'deny' : 'allow'],
+      );
       if (expected === 'error') expect(f.diagnostics.join('')).toContain('TOOL_PERMISSION_HOOK_FAILED');
     }
   } finally {

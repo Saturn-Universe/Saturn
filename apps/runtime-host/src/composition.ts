@@ -1019,6 +1019,18 @@ async function assembleRuntime(
         // Worker token aggregation is best-effort telemetry.
       }
       if (saturnSandbox) {
+        if (
+          saturnSandbox.executionBackend.kind === 'native' &&
+          saturnSandbox.isAgentIsolated(workerInput.runId, workerInput.agentSessionId)
+        ) {
+          const view = saturnSandbox.executionBackend.resolveContext(root, workerInput);
+          const results = await processManager?.stopWorkspace(view.effectiveRoot);
+          if (results?.some((p) => p.status !== 'exited' || !p.terminationConfirmed))
+            throw new RuntimeError(
+              'PROCESS_CLEANUP_UNCONFIRMED',
+              'Cannot confirm native Worker exit. Working copy retained.',
+            );
+        }
         await saturnSandbox.teardownWorker(workerInput.runId, workerInput.agentSessionId, workerInput.status);
       }
       await emitWorkerLifecycle({
@@ -1183,6 +1195,14 @@ async function assembleRuntime(
           'Managed process cleanup requires inspection',
         );
     }
+    if (
+      saturnSandbox?.executionBackend.kind === 'native' &&
+      processes?.some((p) => p.status !== 'exited' || !p.terminationConfirmed)
+    )
+      throw new RuntimeError(
+        'PROCESS_CLEANUP_UNCONFIRMED',
+        'Cannot confirm native process exit. Working copy retained.',
+      );
     await saturnSandbox?.teardownRun(runId as RunId, terminalStatus);
   }
   async function failDrivenRun(

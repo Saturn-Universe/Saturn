@@ -1,3 +1,4 @@
+import { listDeliveries, verifyDelivery } from '@saturn-universe/storage/deliverables';
 import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { EventEmitter } from 'node:events';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -2505,6 +2506,174 @@ fallback_policy = "fail_closed"
     } finally {
       await manager.dispose();
       await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it.runIf(process.env.SATURN_TEST_NATIVE_SANDBOX === '1')(
+    'publishes a native Host Run to its own workspace without editing the source',
+    async () => {
+      let step = 0;
+      const f = await createSandboxHarness(
+        () => {
+          if (++step === 2) {
+            const command =
+              process.platform === 'win32'
+                ? "if ((Get-Content -Raw native-result.txt) -ne 'saved') {exit 1}"
+                : 'test "$(cat native-result.txt)" = saved';
+            return {
+              response: nativeResponse([callItem('shell', JSON.stringify({ command }), 'native-check')]),
+            };
+          }
+          if (step > 2) return { response: nativeResponse() };
+          return {
+            response: nativeResponse([
+              callItem(
+                'write_file',
+                JSON.stringify({ path: 'native-result.txt', content: 'saved' }),
+                'native-write',
+              ),
+            ]),
+          };
+        },
+        { mode: 'default@1' },
+      );
+      try {
+        await writeFile(
+          f.configFile,
+          (await readFile(f.configFile, 'utf8')) +
+            '\n[modes."default@1".sandbox]\nbackend="native"\nnetwork="none"\n',
+        );
+        await f.start();
+        const { workspaceId, sessionId } = await f.createWorkspaceAndSession();
+        const { runId } = (await f.send({
+          type: 'run.submit',
+          input: {
+            workspaceId,
+            sessionId,
+            permissionMode: 'full',
+            content: [{ type: 'text', text: 'Write a test output' }],
+          },
+        })) as { runId: RunId };
+        await f.waitFor(runId, 'completed');
+        expect(environmentText(f.fixture.requests[0]!.body)).toContain('Native sandbox');
+        await expect(access(path.join(f.root, 'native-result.txt'))).rejects.toMatchObject({
+          code: 'ENOENT',
+        });
+        const data = workspaceDataDir(f.root);
+        await expect
+          .poll(async () => (await listDeliveries(data).next()).value, { timeout: 5000 })
+          .toMatchObject({ runId, sessionId, status: 'completed', files: [{ name: 'native-result.txt' }] });
+      } finally {
+        await f.close();
+      }
+    },
+  );
+
+  it('rejects unsupported native settings and routes container features only to Docker', async () => {
+    const options = {
+      root: process.cwd(),
+      logger: { info: () => {}, error: () => {} },
+      runner: createMockRunner().runner,
+    };
+    for (const sandbox of [
+      { backend: 'native', scope: 'per_run_and_worker', network: 'bridge' },
+      { backend: 'auto', scope: 'per_run_and_worker', fallbackPolicy: 'allow_host_fallback' },
+      { backend: 'native', scope: 'none' },
+    ] as const) {
+      expect(() => createSandboxManager({ ...options, mode: { ...containerMode, sandbox } })).toThrow(
+        RuntimeError,
+      );
+    }
+    const manager = createSandboxManager({
+      ...options,
+      mode: { ...containerMode, sandbox: { ...containerMode.sandbox, backend: 'auto' } },
+    });
+    try {
+      expect(manager.status().backend).toBe('docker');
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it('saves changed outputs before on-success cleanup without copying untouched inputs', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/delivery-workspace-'));
+    const mock = createMockRunner();
+    const manager = createSandboxManager({
+      root,
+      mode: {
+        ...containerMode,
+        team: { asyncCoordinator: false },
+        sandbox: { ...containerMode.sandbox, retention: { mode: 'on_success' } },
+      },
+      logger: { info: () => {}, error: () => {} },
+      runner: mock.runner,
+    });
+    const run = 'checked-run' as RunId;
+    try {
+      await writeFile(path.join(root, 'input.txt'), 'unchanged');
+      await manager.activate();
+      await manager.ensureMainSandbox(run, 'main-agent' as AgentSessionId);
+      const work = mock.started[0]!.spec.workDirHost;
+      await writeFile(path.join(work, 'result.bin'), Buffer.from([1, 2, 0, 4]));
+      await manager.teardownRun(run, 'completed');
+      await expect(access(work)).rejects.toMatchObject({ code: 'ENOENT' });
+      const data = workspaceDataDir(root);
+      const records = [];
+      for await (const receipt of listDeliveries(data)) records.push(receipt);
+      expect(records).toHaveLength(1);
+      expect(records[0]!.files.map((f) => f.name)).toEqual(['result.bin']);
+      const dest = path.join(root, 'copy');
+      await verifyDelivery(data, records[0]!.id, dest);
+      expect(await readFile(path.join(dest, 'result.bin'))).toEqual(Buffer.from([1, 2, 0, 4]));
+    } finally {
+      await manager.dispose();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('retains an unverified output even after a restart and an expired TTL', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/delivery-hold-'));
+    const mock = createMockRunner();
+    const makeManager = () =>
+      createSandboxManager({
+        root,
+        mode: {
+          ...containerMode,
+          sandbox: {
+            ...containerMode.sandbox,
+            outputs: ['reports'],
+            retention: { mode: 'ttl', ttlHours: 1 },
+          },
+        },
+        logger: { info: () => {}, error: () => {} },
+        runner: mock.runner,
+      });
+    const run = 'pending-run' as RunId;
+    const manager = makeManager();
+    const restarted = makeManager();
+    try {
+      await manager.activate();
+      await manager.ensureMainSandbox(run, 'first' as AgentSessionId);
+      const work = mock.started[0]!.spec.workDirHost;
+      await mkdir(path.join(work, 'reports'));
+      await writeFile(path.join(work, 'reports', '.env'), 'must remain private');
+      await expect(manager.teardownRun(run, 'cancelled')).rejects.toMatchObject({
+        code: 'ARTIFACT_SAVE_FAILED',
+      });
+      const metaPath = path.join(workspaceDataDir(root), 'sandboxes', run, 'main', 'meta.json');
+      const meta = JSON.parse(await readFile(metaPath, 'utf8'));
+      expect(meta.outputState).toEqual('pending');
+      await writeFile(metaPath, JSON.stringify({ ...meta, expiresAt: '2000-01-01T00:00:00Z' }));
+      await manager.dispose();
+      await restarted.activate();
+      await expect(readFile(path.join(work, 'reports', '.env'), 'utf8')).resolves.toEqual(
+        'must remain private',
+      );
+      expect((await listDeliveries(workspaceDataDir(root)).next()).done).toBe(true);
+    } finally {
+      await manager.dispose();
+      await restarted.dispose();
+      await rm(root, { recursive: true, force: true });
     }
   });
 

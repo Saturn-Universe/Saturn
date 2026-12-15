@@ -327,6 +327,11 @@ async function runFlagFirst(args: string[], workspace?: string): Promise<void> {
     await runMcpCommand(action === '--json' ? ['list', ...args.slice(1)] : args.slice(1), root);
     return;
   }
+  if (group === 'artifacts') {
+    const { runArtifacts } = await import('./artifacts-cli.js');
+    await runArtifacts(args.slice(1), await rootForGroup());
+    return;
+  }
   if (group === 'sandbox') {
     const root = await rootForGroup();
     const { runSandboxCommand } = await import('./sandbox-cli.js');

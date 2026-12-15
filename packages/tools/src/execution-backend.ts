@@ -27,7 +27,7 @@ export interface ExecCommandInput {
 }
 
 export interface ResolvedExecutionContext {
-  readonly kind: 'host' | 'container';
+  readonly kind: 'host' | 'native' | 'container';
   readonly effectiveRoot: string;
   readonly hostWorkspaceRoot?: string;
   readonly containerWorkDir?: string;
@@ -38,7 +38,7 @@ export interface ResolvedExecutionContext {
 }
 
 export interface ExecutionBackend {
-  readonly kind: 'host' | 'container';
+  readonly kind: 'host' | 'native' | 'container';
   resolveContext(workingDirectory: string, target?: ExecutionTarget): ResolvedExecutionContext;
   shellInvocation(
     command: string,

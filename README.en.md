@@ -176,7 +176,7 @@ The gateway listens on loopback by default. For connections from other devices, 
 
 ## Zero-Secret Sandboxes
 
-A Mode can run tools in Docker with gVisor or Sysbox. Model credentials stay on the Host.
+A Mode can run tools in Docker with gVisor or Sysbox. Model credentials stay on the Host. For offline file tasks on Windows or Linux, try the [native sandbox and output export preview](docs/native-sandbox.md) from source.
 
 - **Worker isolation.** With `per_run_and_worker`, each worker gets its own container. The default `fail_closed` policy stops execution if the sandbox is unavailable.
 - **Network access.** With `strict_proxy`, the container has no direct internet access. The Host proxy checks the allowlist and adds credentials to approved requests.

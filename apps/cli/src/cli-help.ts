@@ -146,9 +146,20 @@ const topics: Readonly<Record<string, HelpTopic>> = {
       remove: ['<name> [--json]', '按目录名移除已安装的 Mode 包（别名 rm）。'],
     },
   },
+  artifacts: {
+    summary: '校验与导出工作成果',
+    actions: {
+      list: ['[--session ID] [--limit N] [--offset N] [--json]', '查看交付清单。'],
+      verify: ['<id> [--json]', '逐个校验文件大小与 SHA-256。'],
+      export: ['<id> --to DIR [--json]', '导出到新目录，保留已有文件。'],
+      usage: ['[--json]', '统计已引用内容的去重大小。'],
+      inventory: ['[--json]', '只读检查现有沙箱、待保存工作与旧目录。'],
+    },
+  },
   sandbox: {
     summary: '查看和清理 Sandbox',
     actions: {
+      doctor: ['[--json]', '在临时目录中验证 Native 沙箱可用性。'],
       list: ['[--session <id>] [--json]', '查看 Sandbox 与磁盘占用。'],
       clean: [
         '[--all | --older-than <hours>] [--dry-run] [--yes] [--session <id>] [--json]',
@@ -204,7 +215,7 @@ export const helpSections: HelpSection[] = [
     ],
   },
   group('Session & Run', 'session', 'run', 'exec', 'submit', 'steer'),
-  group('Host & Workspace', 'hosts', 'status', 'shutdown', 'sandbox', 'doctor'),
+  group('Host & Workspace', 'hosts', 'status', 'shutdown', 'sandbox', 'artifacts', 'doctor'),
   group('Configuration', 'provider', 'config', 'mode', 'skill', 'mcp'),
   group('Remote & Updates', 'serve', 'access', 'update'),
 ];
