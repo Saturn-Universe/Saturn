@@ -12,6 +12,7 @@ import {
   providerCredentialKey,
   providerModelRouteSchema,
   providerPresets,
+  subscriptionGateway,
   resolveCredentialMap,
   userAuthCredentialsPath,
   userConfigPath,
@@ -19,11 +20,12 @@ import {
   type ProviderProtocol,
 } from '@saturn-universe/protocol';
 import { AuthError } from './cli-diagnostics.js';
-import type { DiscoveredModel } from './provider-discovery.js';
+import { subscriptionProtocol, type DiscoveredModel } from './provider-discovery.js';
 import { atomicWriteText } from './config-file.js';
 import { withUserConfigLock } from './config-lock.js';
 
 interface LoginConfig {
+  readonly explicitProtocol?: ProviderProtocol;
   readonly providerId: string;
   readonly baseUrl: string;
   readonly protocol: ProviderProtocol;
@@ -298,6 +300,16 @@ export async function saveProviderLogin(
       throw new AuthError('The credential name is already used by another provider.');
 
     const discovered = new Map(input.discovered.map((model) => [model.id, model]));
+    // Manual IDs and --no-probe have no catalog route.
+    const gateway = subscriptionGateway(input.baseUrl);
+    if (gateway) {
+      for (const id of input.models) {
+        const model = discovered.get(id);
+        const protocol =
+          input.explicitProtocol ?? model?.protocol ?? subscriptionProtocol(id) ?? input.protocol;
+        discovered.set(id, { ...model, id, protocol });
+      }
+    }
     const useModelTable =
       priorModels || input.models.some((id) => discovered.get(id)?.protocol !== undefined);
     const overrides = Object.fromEntries(

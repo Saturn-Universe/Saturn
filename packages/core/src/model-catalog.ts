@@ -176,6 +176,7 @@ export interface ProviderPreset {
   readonly defaultProtocol: ProviderProtocol;
   readonly defaultEnvKey: string;
   readonly standardEnvKey?: string;
+  readonly subscriptionGateway?: boolean;
   readonly openCodeModelsUrl?: string;
 }
 
@@ -238,12 +239,43 @@ export const providerPresets: readonly ProviderPreset[] = (
       defaultEnvKey: 'OPENCODE_API_KEY',
       openCodeModelsUrl: 'https://opencode.ai/zen/v1/models',
     },
+    {
+      id: 'openkodo',
+      label: 'OpenKodo Subscription',
+      defaultBaseUrl: 'https://api.openkodo.ai/v1',
+      defaultProtocol: 'openai-chat',
+      standardEnvKey: 'OPENKODO_API_KEY',
+      subscriptionGateway: true,
+    },
+    {
+      id: 'command-code',
+      label: 'Command Code Subscription',
+      defaultBaseUrl: 'https://api.commandcode.ai/provider/v1',
+      defaultProtocol: 'openai-chat',
+      standardEnvKey: 'CMD_API_KEY',
+      defaultEnvKey: 'COMMAND_CODE_API_KEY',
+      subscriptionGateway: true,
+    },
+    {
+      id: 'opendesign',
+      label: 'OpenDesign Subscription',
+      defaultBaseUrl: 'https://amr-link.open-design.ai/v1',
+      defaultProtocol: 'openai-chat',
+      standardEnvKey: 'OPENDESIGN_API_KEY',
+      defaultEnvKey: 'COROUTER_API_KEY',
+      subscriptionGateway: true,
+    },
     { id: 'custom', label: 'Custom', defaultProtocol: 'openai-chat' },
   ] satisfies (Omit<ProviderPreset, 'defaultEnvKey'> & Partial<Pick<ProviderPreset, 'defaultEnvKey'>>)[]
 ).map((preset) => ({
   ...preset,
   defaultEnvKey: 'defaultEnvKey' in preset ? preset.defaultEnvKey : providerCredentialKey(preset.id),
 }));
+
+export function subscriptionGateway(baseUrl: string): ProviderPreset | undefined {
+  const endpoint = normalizeProviderBaseUrl(baseUrl);
+  return providerPresets.find((preset) => preset.subscriptionGateway && preset.defaultBaseUrl === endpoint);
+}
 
 export function providerPresetCredentialKeys(preset: ProviderPreset): readonly string[] {
   return [

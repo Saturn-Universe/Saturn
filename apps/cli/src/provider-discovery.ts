@@ -4,6 +4,7 @@ import {
   normalizeProviderBaseUrl,
   openCodeClientHeaders,
   providerPresets,
+  subscriptionGateway,
   type ModelPricing,
   type ProviderProtocol,
 } from '@saturn-universe/protocol';
@@ -144,10 +145,24 @@ function safeDisplayName(value: unknown, apiKey: string): string | undefined {
     : undefined;
 }
 
+export function subscriptionProtocol(id: string, endpoints?: unknown): ProviderProtocol | undefined {
+  const family = id.split('/').at(-1) ?? '';
+  const routes = Array.isArray(endpoints)
+    ? endpoints.map((path: unknown) => (typeof path === 'string' ? path.replace(/^\/v1\//, '/') : ''))
+    : undefined;
+  if (/^claude-/i.test(family) && (!routes || routes.includes('/messages'))) return 'anthropic';
+  if (/^(?:gpt-|o[134](?:-|$))/i.test(family) && (!routes || routes.includes('/responses')))
+    return 'openai-responses';
+  if (!routes || routes.includes('/chat/completions')) return 'openai-chat';
+  if (routes.includes('/messages')) return 'anthropic';
+  if (routes.includes('/responses')) return 'openai-responses';
+}
+
 function modelList(
   value: unknown,
   protocol: ModelListProtocol,
   apiKey: string,
+  gateway?: string,
 ): DiscoveredModel[] | undefined {
   const body = record(value);
   const items =
@@ -174,6 +189,10 @@ function modelList(
       continue;
     const id = (gemini ? rawId.replace(/^models\//, '') : rawId).trim();
     if (!safeModelId(id, apiKey) || models.has(id)) continue;
+    // OpenKodo also lists video generators with text->text architecture.
+    if (gateway === 'openkodo' && /^(?:happyhorse|kling|viduq|wan[0-9])/i.test(id)) continue;
+    const route = gateway ? subscriptionProtocol(id, row.supported_endpoints) : undefined;
+    if (gateway && !route) continue;
     const metadata = lookupModelMetadata(id);
     const topProvider = record(row.top_provider);
     const gatewayContext = tokenLimit(
@@ -211,6 +230,7 @@ function modelList(
     const displayName = safeDisplayName(row.display_name ?? row.displayName ?? row.name, apiKey);
     models.set(id, {
       id,
+      ...(route ? { protocol: route } : {}),
       ...(displayName ? { displayName } : {}),
       ...(textOutput === undefined ? {} : { textOutput }),
       ...(images === undefined ? {} : { images }),
@@ -439,8 +459,10 @@ export async function probeProviderEndpoint(
   const preset = providerPresets.find(
     (preset) => preset.openCodeModelsUrl && preset.defaultBaseUrl === endpoint,
   );
+  const gateway = endpoint ? subscriptionGateway(endpoint) : undefined;
   const fallback =
     options.preferredProtocol ??
+    gateway?.defaultProtocol ??
     preset?.defaultProtocol ??
     (endpoint ? inferProviderProtocol(endpoint) : 'openai-responses');
   const unavailable: ProviderDiscovery = {
@@ -498,6 +520,12 @@ export async function probeProviderEndpoint(
       // Some providers lack a catalog. A failed supplement need not block a successful list.
     }
   };
+  if (gateway) {
+    const data = await readList('/models', 'openai');
+    const models = modelList(data, 'openai', apiKey, gateway.id);
+    if (models) return { protocol: fallback, confidence: 'detected', models };
+    return sawAuthError ? { ...unavailable, authFailed: true } : unavailable;
+  }
   for (const format of formats) {
     if (signal.aborted) break;
     const suffix = format === 'gemini' ? '/models?pageSize=1000' : '/models';

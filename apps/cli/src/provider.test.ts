@@ -11,6 +11,7 @@ import { inflateSync } from 'node:zlib';
 import { parse } from 'smol-toml';
 import * as clack from '@clack/prompts';
 import { resolveCredentialMap } from '@saturn-universe/protocol';
+import { parseProviderToml } from '@saturn-universe/runtime-host';
 import { saturnUserAgent } from './version.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inspectProviderPresets, runProviderCommand, testModel, testModelVision } from './provider.js';
@@ -271,7 +272,7 @@ describe('saturn provider', () => {
   it('saves only the chosen model using a hidden key', async () => {
     const question = vi
       .fn()
-      .mockResolvedValueOnce('8')
+      .mockResolvedValueOnce('11')
       .mockResolvedValueOnce('')
       .mockResolvedValueOnce('https://relay.example/v1')
       .mockResolvedValueOnce('')
@@ -313,7 +314,7 @@ describe('saturn provider', () => {
       ['API Key: ', true],
       [expect.stringContaining('搜索')],
     ]);
-    expect(writeLine.mock.calls.slice(0, 10).flat()).toEqual([
+    expect(writeLine.mock.calls.slice(0, 13).flat()).toEqual([
       'Provider',
       '  1. OpenAI',
       '  2. Anthropic',
@@ -322,7 +323,10 @@ describe('saturn provider', () => {
       '  5. OpenRouter',
       '  6. OpenCode Go Subscription',
       '  7. OpenCode Zen',
-      '  8. Custom',
+      '  8. OpenKodo Subscription',
+      '  9. Command Code Subscription',
+      '  10. OpenDesign Subscription',
+      '  11. Custom',
       'Protocol',
     ]);
     expect(probe).toHaveBeenCalledWith('https://relay.example/v1', secret, {
@@ -487,6 +491,87 @@ output_per_million = 1.25
       },
     });
     await expect(stat(credentialPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it.each([
+    ['openkodo', 'https://api.openkodo.ai/v1', 'OPENKODO_API_KEY'],
+    ['command-code', 'https://api.commandcode.ai/provider/v1', 'CMD_API_KEY'],
+    ['opendesign', 'https://amr-link.open-design.ai/v1', 'OPENDESIGN_API_KEY'],
+  ])('loads %s subscription routes after a config reload', async (id, endpoint, key) => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+      Response.json({
+        data: [
+          { id: 'claude-sonnet-5', context_length: 1000000 },
+          { id: 'gpt-6.2-sol', supported_endpoints: ['/chat/completions', '/responses'] },
+          { id: 'deepseek/deepseek-v4-flash' },
+          { id: 'other', supported_endpoints: ['/v1/messages'] },
+          { id: 'kling-3.0', architecture: { output_modalities: ['text'] } },
+          { id: 'unsupported', supported_endpoints: ['/images/generations'] },
+        ],
+      }),
+    );
+    await runProviderCommand(
+      ['add', id, '--models', 'claude-sonnet-5,gpt-6.2-sol,deepseek/deepseek-v4-flash,other'],
+      {
+        env: { ...env, [key]: secret },
+        root,
+        writeLine: vi.fn(),
+        prices: async (_, models) => models,
+        probe: async (url, token, options) => {
+          const result = await probeProviderEndpoint(url, token, { ...options, fetch });
+          expect(result.models.map((model) => model.id)).not.toContain('unsupported');
+          if (id === 'openkodo') expect(result.models.map((model) => model.id)).not.toContain('kling-3.0');
+          return result;
+        },
+      },
+    );
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(fetch).toHaveBeenCalledWith(
+      endpoint + '/models',
+      expect.objectContaining({
+        redirect: 'error',
+        headers: expect.objectContaining({ Authorization: 'Bearer ' + secret }),
+      }),
+    );
+    const config = await readFile(configPath, 'utf8');
+    expect(config).not.toContain(secret);
+    const { profiles } = parseProviderToml(config);
+    expect(profiles.map((p) => p.protocol)).toEqual([
+      'anthropic',
+      'openai-responses',
+      'openai-chat',
+      'anthropic',
+    ]);
+    expect(profiles.every((p) => p.baseURL === endpoint && p.credentialRef === 'env:' + key)).toBe(true);
+    expect(profiles[0]?.capabilities?.contextWindow).toBe(1000000);
+  });
+
+  it('routes manual subscription IDs offline and respects an explicit protocol', async () => {
+    const probe = vi.fn();
+    const options = {
+      env: { ...env, COMMAND_CODE_API_KEY: secret, COROUTER_API_KEY: secret },
+      root,
+      probe,
+      writeLine: vi.fn(),
+    };
+    await runProviderCommand(
+      ['add', 'command-code', '--no-probe', '--models', 'claude-sonnet-5,gpt-6.2-sol'],
+      options,
+    );
+    await runProviderCommand(
+      ['add', 'opendesign', '--no-probe', '--model', 'gpt-6.2-sol', '--protocol', 'openai-chat'],
+      options,
+    );
+    expect(probe).not.toHaveBeenCalled();
+    const { profiles } = parseProviderToml(await readFile(configPath, 'utf8'));
+    expect(profiles.map((p) => p.protocol)).toEqual(['anthropic', 'openai-responses', 'openai-chat']);
+  });
+
+  it('stops on subscription authentication failure without retrying other credentials', async () => {
+    const fetch = vi.fn(async () => new Response(null, { status: 401 }));
+    const result = await probeProviderEndpoint('https://amr-link.open-design.ai/v1', secret, { fetch });
+    expect(result).toMatchObject({ authFailed: true, models: [] });
+    expect(fetch).toHaveBeenCalledOnce();
   });
 
   it('preserves manual capabilities, limits and prices when provider add rediscovers a model', async () => {
@@ -1145,6 +1230,9 @@ describe('provider add TTY wizard', () => {
         { label: 'OpenRouter' },
         { label: 'OpenCode Go Subscription' },
         { label: 'OpenCode Zen' },
+        { label: 'OpenKodo Subscription' },
+        { label: 'Command Code Subscription' },
+        { label: 'OpenDesign Subscription' },
         { label: 'Custom' },
       ],
     });
