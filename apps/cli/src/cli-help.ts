@@ -153,7 +153,14 @@ const topics: Readonly<Record<string, HelpTopic>> = {
       verify: ['<id> [--json]', '逐个校验文件大小与 SHA-256。'],
       export: ['<id> --to DIR [--json]', '导出到新目录，保留已有文件。'],
       usage: ['[--json]', '统计已引用内容的去重大小。'],
-      inventory: ['[--json]', '只读检查现有沙箱、待保存工作与旧目录。'],
+      recover: [
+        '<copy-id> --file <path> --to DIR [--session ID] [--run ID] [--member ID] [--json]',
+        '从工作副本取回单个文件。原件和清理保护保持不变。',
+      ],
+      inventory: [
+        '[--session ID] [--run ID] [--member ID] [--json]',
+        '只读检查现有沙箱、待保存工作与旧目录。',
+      ],
     },
   },
   sandbox: {

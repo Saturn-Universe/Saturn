@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, lstat, mkdir, open, opendir, readFile, unlink } from 'node:fs/promises';
+import { link, lstat, mkdir, open, opendir, readFile, realpath, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { RuntimeError } from '@saturn-universe/core';
 import { artifactObjectsDirectory } from './artifacts.js';
@@ -194,11 +194,67 @@ export async function readDelivery(data: string, id: string): Promise<Delivery> 
   return { ...record, id };
 }
 
-export async function* listDeliveries(data: string) {
+// Browsers can explicitly request partial results. Storage accounting and
+// other callers must still fail if a receipt is unreadable.
+export async function* listDeliveries(data: string, onInvalid?: () => void, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   if (!(await sandboxDirectoryExists(data, receipts(data)))) return;
   for await (const entry of await opendir(receipts(data))) {
-    if (entry.isFile() && /^[a-f0-9]{64}\.json$/.test(entry.name))
-      yield await readDelivery(data, entry.name.slice(0, -5));
+    signal?.throwIfAborted();
+    if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/.test(entry.name)) continue;
+    let receipt: Delivery;
+    try {
+      receipt = await readDelivery(data, entry.name.slice(0, -5));
+    } catch (error) {
+      if (!onInvalid || !(error instanceof RuntimeError && error.code === 'ARTIFACT_INVALID')) throw error;
+      onInvalid();
+      continue;
+    }
+    yield receipt;
+  }
+}
+
+// Rescue one explicitly selected file even when the input index or receipt is
+// damaged. This never publishes a receipt, acknowledges a hold or edits the copy.
+export async function recoverWorkingFile(work: string, relative: string, destination: string) {
+  const parts = relative.split('/').map(segment);
+  const source = path.join(work, ...parts);
+  if (!(await sandboxDirectoryExists(work, path.dirname(source)))) invalid('Working directory unavailable');
+  const target = path.resolve(destination);
+  if (!(await sandboxDirectoryExists(path.parse(target).root, path.dirname(target))))
+    invalid('Invalid destination');
+  const sourceRoot = await realpath(work);
+  const output = path.join(await realpath(path.dirname(target)), path.basename(target));
+  const diff = path.relative(sourceRoot, output);
+  if (!path.isAbsolute(diff) && diff !== '..' && !diff.startsWith('..' + path.sep))
+    invalid('Choose a destination outside the copy');
+  const stat = await lstat(source);
+  if (!stat.isFile() || stat.nlink !== 1) invalid('Expected a single regular file');
+  await mkdir(target, { mode: 0o700 });
+  const final = path.join(target, ...parts);
+  await directory(target, path.dirname(final));
+  const tmp = path.join(target, '.recover-' + randomUUID());
+  const handle = await open(tmp, 'wx', 0o600);
+  try {
+    let file;
+    try {
+      file = await transfer(source, handle);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    const check = await transfer(tmp);
+    if (
+      file.sha256 !== check.sha256 ||
+      file.size !== check.size ||
+      fingerprint(stat) !== fingerprint(await lstat(source))
+    )
+      invalid('Recovery verification failed');
+    await link(tmp, final);
+    await syncDirectory(path.dirname(final));
+    return { name: relative, ...file };
+  } finally {
+    await unlink(tmp);
   }
 }
 

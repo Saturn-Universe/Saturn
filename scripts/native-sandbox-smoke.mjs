@@ -172,6 +172,30 @@ try {
   await writeFile(path.join(path.dirname(copy), 'inputs.json'), 'invalid index');
   await assert.rejects(manager.teardownRun(recovery.runId, 'failed'), { code: 'ARTIFACT_SAVE_FAILED' });
   assert.equal(await readFile(path.join(copy, 'result.txt'), 'utf8'), 'preserve me');
+  const pending = cli('inventory', '--session', 's')[0];
+  assert.equal(pending.state, 'pending');
+  assert.equal(cli('inventory', '--session', 'another').length, 0);
+  assert.equal(
+    cli('inventory', '--run', recovery.runId, '--member', pending.memberId)[0].copyId,
+    pending.copyId,
+  );
+  assert.equal(cli('inventory', '--member', 'unrelated').length, 0);
+  assert.equal(cli('inventory', '--run', 'unrelated').length, 0);
+  cli(
+    'recover',
+    pending.copyId,
+    '--session',
+    's',
+    '--run',
+    recovery.runId,
+    '--member',
+    pending.memberId,
+    '--file',
+    'result.txt',
+    '--to',
+    'rescue',
+  );
+  assert.equal(await readFile(path.join(root, 'rescue', 'result.txt'), 'utf8'), 'preserve me');
   assert.equal(cli('inventory')[0].state, 'pending');
   console.log({
     platform: process.platform,

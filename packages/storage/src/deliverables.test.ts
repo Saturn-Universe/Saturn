@@ -2,7 +2,7 @@ import { afterEach, beforeEach, it, expect } from 'vitest';
 import { mkdtemp, mkdir, writeFile, readFile, rm, readdir, link } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { saveDeliverables, listDeliveries, verifyDelivery } from './deliverables.js';
+import { saveDeliverables, listDeliveries, verifyDelivery, recoverWorkingFile } from './deliverables.js';
 import { removeSandboxWorkDir } from './workspace-paths.js';
 
 let data: string;
@@ -38,6 +38,43 @@ it('deduplicates retry and two owners while keeping a byte-exact stream and refu
   await expect(verifyDelivery(data, id!, dest)).rejects.toMatchObject({ code: 'EEXIST' });
   expect(await readFile(file, 'utf8')).toBe('user edit');
   await expect(verifyDelivery(data, '../bad')).rejects.toThrow();
+});
+
+it('rescues a selected regular file without clearing the hold or creating a receipt', async () => {
+  const file = path.join(work, 'reports', 'draft.md');
+  const dest = path.join(data, 'recovered');
+  await writeFile(file, 'draft');
+  const record = await recoverWorkingFile(work, 'reports/draft.md', dest);
+  expect(record.size).toBe(5);
+  expect(await readFile(path.join(dest, 'reports', 'draft.md'), 'utf8')).toBe('draft');
+  await expect(recoverWorkingFile(work, 'reports/draft.md', dest)).rejects.toMatchObject({ code: 'EEXIST' });
+  await expect(recoverWorkingFile(work, 'reports/draft.md', path.join(work, 'nested'))).rejects.toThrow();
+  for (const input of ['../outside', '.env.local', '/outside', 'reports/../draft.md', 'reports\\draft.md']) {
+    await expect(recoverWorkingFile(work, input, path.join(data, 'new'))).rejects.toThrow();
+  }
+  await link(file, path.join(work, 'alias'));
+  await expect(recoverWorkingFile(work, 'alias', path.join(data, 'linked'))).rejects.toThrow();
+  expect(await readFile(file, 'utf8')).toBe('draft');
+  expect((await listDeliveries(data).next()).done).toBe(true);
+});
+
+it('allows partial browsing without silently ignoring damaged receipts for accounting', async () => {
+  await writeFile(path.join(work, 'reports', 'one.txt'), 'ok');
+  const id = await saveDeliverables(data, work, owner, 'completed', ['reports']);
+  const broken = path.join(data, 'deliveries', '0'.repeat(64) + '.json');
+  await writeFile(broken, 'damaged');
+  async function ids(onInvalid?: () => void) {
+    const values = [];
+    for await (const receipt of listDeliveries(data, onInvalid)) values.push(receipt.id);
+    return values;
+  }
+  await expect(ids()).rejects.toMatchObject({ code: 'ARTIFACT_INVALID' });
+  let skipped = 0;
+  expect(await ids(() => skipped++)).toEqual([id]);
+  expect(skipped).toBe(1);
+  const signal = AbortSignal.abort();
+  await expect(listDeliveries(data, () => {}, signal).next()).rejects.toBe(signal.reason);
+  expect(await readFile(broken, 'utf8')).toBe('damaged');
 });
 
 it('never discards a pending or corrupt working copy', async () => {
