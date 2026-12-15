@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { pathToFileURL } from 'node:url';
-import { Worker } from 'node:worker_threads';
+import { MessageChannel, Worker } from 'node:worker_threads';
 import { canonicalJson, MAX_SESSION_HISTORY_PAGE_SIZE } from '@saturn-universe/core';
 import type {
   AgentId,
@@ -50,7 +50,8 @@ import {
 import { readOfflineWorkspaceSessions, readWorkspaceSessionPreview } from './session-preview.js';
 import { workspaceDataDir } from './workspace-paths.js';
 import { storeEventPayload } from './event-payload.js';
-import { decompressStoredJson, packStoredJson } from './stored-json.js';
+import { readLargeLegacyCheckpoint } from '../dist/legacy-checkpoint.js';
+import { compressStoredJson, decompressStoredJson, packStoredJson } from './stored-json.js';
 import { migration } from './migration.js';
 
 const workspaceId = 'w' as WorkspaceId;
@@ -926,6 +927,93 @@ describe('real worker SQLite commits', () => {
       expect(
         db.prepare("SELECT name FROM sqlite_schema WHERE name='schema_migrations'").get(),
       ).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('decodes legacy collections across escaped quotes, nested records and UTF-8 boundaries', () => {
+    const prefix = '{"messages":{"first":"';
+    // Put the escape byte immediately before a decompression chunk boundary.
+    const first = 'a'.repeat(1024 * 1024 - prefix.length - 1) + '"},中😀' + '\\'.repeat(6);
+    const input = {
+      messages: {
+        first,
+        ['__proto__']: { text: 'data' },
+        second: [{ nested: ['{', '}', ']'], body: '测'.repeat(400000) }],
+        third: { value: 'done' },
+      },
+      through: '42',
+      indexes: {},
+    };
+    const bytes = Buffer.from(JSON.stringify(input));
+    const compressed = compressStoredJson(bytes);
+    expect(readLargeLegacyCheckpoint(compressed)).toEqual({
+      state: input,
+      bytes: bytes.length,
+      digest: createHash('sha256').update(bytes).digest('hex'),
+    });
+    expect(() => readLargeLegacyCheckpoint(compressed.subarray(0, -1))).toThrow();
+    for (const invalid of [
+      '{"a":{},}',
+      '{"a":1,, "b":2}',
+      '{"a":{"k":"' + 'x'.repeat(1024 * 1024) + '",}}',
+    ]) {
+      expect(() => readLargeLegacyCheckpoint(compressStoredJson(Buffer.from(invalid)))).toThrow();
+    }
+  });
+
+  it('restarts from large legacy JSON, replays its tail once and rebuilds after truncation', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/legacy-checkpoint-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const agent = 'main' as AgentId;
+    const writer = await openSqliteStore({ filename, instanceId: 'writer', checkpointInterval: 1 });
+    await writer.commit(seedAgent(writer.epoch, root, agent));
+    const before = await writer.snapshot();
+    await writer.close();
+    // JSON whitespace crosses the large-frame threshold without changing the projection.
+    const bytes = Buffer.from(JSON.stringify(before.state) + ' '.repeat(16 * 1024 * 1024));
+    const compressed = compressStoredJson(bytes);
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    const db = new Sqlite(filename);
+    try {
+      db.prepare('UPDATE checkpoints SET snapshot_json=?,snapshot_hash=?').run(compressed, digest);
+      db.prepare('UPDATE projection_generations SET digest=?').run(digest);
+      // Abort after receiving the first batch. The producer cannot finish
+      // because neither slot is acknowledged. Reopening must need no cleanup.
+      const { port1, port2 } = new MessageChannel();
+      const pending = new Int32Array(new SharedArrayBuffer(4));
+      const producer = new Worker(new URL('../dist/legacy-inflate.js', import.meta.url), {
+        workerData: { compressed, pending, port: port2 },
+        transferList: [port2],
+      });
+      try {
+        const [batch] = await once(port1, 'message');
+        expect(batch.boundary).toBe(1);
+      } finally {
+        await producer.terminate();
+        port1.close();
+      }
+      const reader = await openSqliteStore({ filename, instanceId: 'reader' });
+      expect(await reader.snapshot()).toEqual(before);
+      const tail = seedSession(reader.epoch, 's' as SessionId, agent, 'as' as AgentSessionId, '测试');
+      await reader.commit(tail);
+      const after = await reader.snapshot();
+      await reader.close();
+      expect(db.prepare('SELECT through_position FROM checkpoints').get()?.through_position).toBe(2);
+      const restarted = await openSqliteStore({ filename, instanceId: 'restart' });
+      expect(await restarted.snapshot()).toEqual(after);
+      expect((await restarted.commit({ ...tail, hostEpoch: restarted.epoch })).deduplicated).toBe(true);
+      await restarted.close();
+      db.prepare('UPDATE checkpoints SET snapshot_json=?').run(compressed.subarray(0, -1));
+      const recovered = await openSqliteStore({ filename, instanceId: 'recover' });
+      try {
+        const rebuilt = await recovered.snapshot();
+        expect(rebuilt.generation).toBeGreaterThan(after.generation);
+        expect(rebuilt.state).toEqual(after.state);
+      } finally {
+        await recovered.close();
+      }
     } finally {
       db.close();
     }
