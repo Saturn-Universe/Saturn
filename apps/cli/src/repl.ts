@@ -224,7 +224,11 @@ function formatCliError(error: unknown): string {
       return `Error: MODE_MISMATCH (diagnosticId=${error.diagnosticId}). 当前工作区 Host 运行在其他 Mode 下；请使用 \`/mode <target>\` 切换或重启 Host。`;
     }
     if (error.code === 'SANDBOX_UNAVAILABLE' || error.code === 'SANDBOX_IMAGE_MISSING') {
-      return `Error: ${error.code} (diagnosticId=${error.diagnosticId}). Sandbox runtime or image is unavailable; build images via docker/sandboxes/build.sh or pass --allow-unsafe-sandbox-fallback for local debugging.`;
+      const advice =
+        error.code === 'SANDBOX_IMAGE_MISSING'
+          ? '请检查 Mode 的镜像名称和本地镜像。'
+          : '原生沙箱请运行 saturn sandbox doctor，容器沙箱请检查运行时与镜像。';
+      return `沙箱不可用。\n${advice}\n${error.code} · ${error.diagnosticId}`;
     }
     return `Error: ${formatCommandDiagnostic(error, '/reconcile', '/compact')}`;
   }

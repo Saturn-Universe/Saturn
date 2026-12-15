@@ -172,6 +172,8 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
     ],
   },
   { command: '/sandbox', summary: '查看当前沙箱与容器状态', takesArgs: false },
+  { command: '/permissions', summary: '查看审批设置、执行环境和文件去向', takesArgs: false },
+  { command: '/artifacts', summary: '查看本会话已保存的成果与导出方法', takesArgs: true },
   { command: '/new', summary: '新建并切换到新会话', takesArgs: true },
   {
     command: '/resume',
@@ -801,7 +803,8 @@ function isReadOnlyImmediateSlash(trimmed: string): boolean {
   const cmd = rawCmd.toLowerCase();
   if (cmd === '/hosts')
     return tokens.length === 1 || (tokens.length === 2 && (sub === 'list' || sub === 'prune'));
-  if (cmd === '/diff') return tokens.length === 1;
+  if (cmd === '/artifacts') return tokens.length === 1 || (tokens.length === 2 && /^\d+$/.test(sub ?? ''));
+  if (cmd === '/diff' || cmd === '/permissions') return tokens.length === 1;
   if (cmd === '/usage' || cmd === '/help' || cmd === '/shortcuts' || cmd === '/sandbox' || cmd === '/board') {
     return tokens.length === 1;
   }
@@ -933,17 +936,67 @@ export async function handleSlashCommand(
       if (hooks.interaction) await hooks.interaction(cmd);
       else hooks.writeLine('请在本地全屏终端使用此命令。');
       return 'continue';
+    case '/artifacts': {
+      const session = state.sessionId;
+      const offset = Number(args[0] ?? 0);
+      if (!session || state.member || args.length > 1 || !Number.isSafeInteger(offset) || offset < 0) {
+        hooks.writeLine(
+          state.member ? '请返回主会话查看成果。' : !session ? '请先打开会话。' : '用法  /artifacts [偏移量]',
+        );
+        return 'continue';
+      }
+      const root = state.workdir;
+      return presentReadOnly(hooks, '会话成果', async (signal) => {
+        const { sessionDeliverySummary } = await import('./artifacts-cli.js');
+        return sessionDeliverySummary(root, session, offset, signal);
+      });
+    }
+    case '/permissions': {
+      if (args.length) {
+        hooks.writeLine('查看权限用 /permissions，修改下一次任务的审批设置用 /permission。');
+        return 'continue';
+      }
+      return presentReadOnly(hooks, '权限与隔离', async () => {
+        const status = await Promise.resolve(hooks.refreshHostStatus()).catch(() => undefined);
+        const mode = state.permissionMode;
+        const sb = status?.sandbox;
+        const approval =
+          mode === 'strict'
+            ? '写入、命令和越界路径需要审批'
+            : mode === 'default'
+              ? '工作区内常规读写和命令自动放行，越界路径和外部写工具需审批'
+              : '普通操作自动放行，仍受 Mode、角色和系统隔离限制';
+        const location = !status
+          ? 'Host 状态不可用，无法确认隔离范围'
+          : sb?.fallbackActive
+            ? '⚠ 当前已回退到 Host，命令使用宿主机权限'
+            : !sb || sb.backend === 'host' || sb.scope === 'none'
+              ? 'Host · 命令使用宿主机权限，写入可能直接修改项目'
+              : sb.backend === 'native'
+                ? 'Native · 离线工作副本，修改不会自动写回项目'
+                : sb.backend + ' · 容器工作副本';
+        return [
+          '下次提交  ' + mode + ' · ' + approval,
+          location,
+          ...(sb?.reason ? [sb.reason] : []),
+          '',
+          '/permission  调整审批设置，不会改变正在执行的任务',
+          '/artifacts   查看本会话保存的文件',
+        ].join('\n');
+      });
+    }
     case '/sandbox': {
-      const host = state.host ?? (await Promise.resolve(hooks.ensureConnected()).catch(() => undefined));
       const status =
-        (await Promise.resolve(hooks.refreshHostStatus()).catch(() => undefined)) ?? host?.status;
+        (await Promise.resolve(hooks.refreshHostStatus()).catch(() => undefined)) ?? state.host?.status;
       const sandbox = status?.sandbox;
       hooks.writeLine(
         sandbox
           ? [
               `Sandbox: ${sandbox.backend} (${sandbox.state})`,
               `范围 ${sandbox.scope}`,
-              `运行中容器 ${sandbox.activeContainers}`,
+              sandbox.backend === 'native'
+                ? '离线副本 · /artifacts 查看成果'
+                : `运行中容器 ${sandbox.activeContainers}`,
               ...(sandbox.image ? [`镜像 ${sandbox.image}`] : []),
               ...(sandbox.reason ? [sandbox.reason] : []),
             ].join(' · ')

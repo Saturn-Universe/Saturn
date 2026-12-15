@@ -74,4 +74,17 @@ On completion, failure or cancellation, Saturn streams selected files into the w
 
 If verification fails, keep the working copy. Check `artifacts inventory` for its location. A pending copy can also belong to a running task. Wait for writers to stop before recovering it manually. Protected files in declared output directories, unsupported filenames, files that change during collection or more than 10,000 selected files can block delivery. Previous Runs without receipts cannot be reconstructed from metadata alone.
 
+## Recover a file from a retained copy (development branch)
+
+In the main TUI session, use `/artifacts` to browse saved receipts and `/permissions` to check the approval setting for the next submission and the Host's isolation status. Native activation checks the launcher first. The first allocation runs the OS self-test before granting access. Run `saturn sandbox doctor` for an immediate test.
+
+If a receipt is missing or the input index is damaged, wait for writers to stop, then run these commands in the original workspace. Substitute the session ID and the **copy ID** from the inventory, which is different from a receipt ID.
+
+```sh
+saturn artifacts inventory --session SESSION_ID
+saturn artifacts recover COPY_ID --session SESSION_ID --file reports/summary.md --to recovered
+```
+
+If several workers have the same filename, use `--run RUN_ID` and `--member MEMBER_ID` on both commands to narrow the selection. Use a new destination outside the copy. Check `recovered/reports/summary.md` and its printed SHA-256. Recovery leaves the source, receipt state and cleanup protection unchanged. Omit the session filter to inspect older records with no session ID. Entries without a copy ID are unavailable for this command.
+
 To revert the preview, launch your usual configuration in a new Host. Keep any pending copies until you have independently verified your files.
