@@ -190,9 +190,9 @@ export function renderOverview<OrbitalSatellite extends { id: string; role: stri
       ? p.yellow('⚠ ' + sb.backend + ' → host')
       : sb
         ? (sb.state === 'ready' ? p.green('● ') : p.red('● ')) +
-          dim(sb.backend === 'docker' ? 'Docker' : sb.backend) +
-          dim(' ×') +
-          sb.activeContainers
+          (sb.backend === 'native'
+            ? dim('Native')
+            : dim(sb.backend === 'docker' ? 'Docker' : sb.backend) + dim(' ×') + sb.activeContainers)
         : dim('本地环境');
     const board = m.hyperlinks && m.boardUrl && terminalHyperlinkTarget(m.boardUrl);
     const addr = board ? new URL(board).host : '';

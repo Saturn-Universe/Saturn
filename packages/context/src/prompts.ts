@@ -61,9 +61,13 @@ export function buildExecutionPolicyPrompt(): string {
 export function buildEnvironmentContext(env: HostEnvironmentInfo): string {
   const osLabel =
     env.platform === 'win32' ? `Windows (win32) (${env.arch})` : `${env.platform} (${env.arch})`;
-  const activeContainerSandbox = Boolean(env.sandbox && !env.sandbox.fallbackActive);
-  const workspaceRoot =
-    activeContainerSandbox && env.sandbox?.containerWorkDir
+  const native = env.sandbox?.backend === 'native' && !env.sandbox.fallbackActive;
+  const activeContainerSandbox = Boolean(env.sandbox && !native && !env.sandbox.fallbackActive);
+  const workspaceRoot = native
+    ? env.platform === 'win32'
+      ? 'Saturn:\\'
+      : '/workspace'
+    : activeContainerSandbox && env.sandbox?.containerWorkDir
       ? env.sandbox.containerWorkDir
       : env.workspaceRoot;
   const envDetails: string[] = [`Host environment: ${osLabel}`];
@@ -93,6 +97,8 @@ export function buildEnvironmentContext(env: HostEnvironmentInfo): string {
       envDetails.push(
         'Host directory scope applies to file tools and command working directories. Processes run with Host OS permissions.',
       );
+    } else if (native) {
+      envDetails.push('The bound subdirectory is the root of this isolated copy. Use relative paths.');
     } else if (activeContainerSandbox) {
       const workDir = env.sandbox?.containerWorkDir ?? '/workspace';
       envDetails.push(
@@ -133,7 +139,11 @@ export function buildEnvironmentContext(env: HostEnvironmentInfo): string {
     if (env.sandbox.probeSummary) {
       envDetails.push(`Sandbox probe: ${env.sandbox.probeSummary}`);
     }
-    if (activeContainerSandbox) {
+    if (native) {
+      envDetails.push(
+        'Native sandbox: use relative paths in this isolated working copy. No external network. Host tools may be unavailable. Edits do not update the original project. Changed regular files are collected at teardown. Check saturn artifacts list on the Host before claiming delivery.',
+      );
+    } else if (activeContainerSandbox) {
       const workDir = env.sandbox.containerWorkDir ?? '/workspace';
       const networkBoundary =
         env.sandbox.network === 'none'

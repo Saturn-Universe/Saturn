@@ -176,7 +176,7 @@ saturn --remote team-box
 
 ## 零凭据容器沙箱
 
-需要隔离时，Mode 可以让工具在容器中执行，模型凭据留在 Host 上。Saturn 支持 Docker、gVisor 和 Sysbox。
+需要隔离时，Mode 可以让工具在容器中执行，模型凭据留在 Host 上。Saturn 支持 Docker、gVisor 和 Sysbox。想在 Windows 或 Linux 上离线处理文件，也可以从源码试用[原生沙箱与成果导出](docs/native-sandbox.md)。
 
 - **任务隔离**　选择 `per_run_and_worker` 后，每个 Worker 使用独立容器。沙箱不可用时，默认的 `fail_closed` 策略会阻止工具回退到宿主机执行。
 - **网络访问**　启用 `strict_proxy` 后，容器无法直连公网。Host 代理按白名单放行请求，并按需添加凭据。

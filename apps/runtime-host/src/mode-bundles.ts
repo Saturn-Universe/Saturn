@@ -1,3 +1,6 @@
+export async function diagnoseNativeSandbox() {
+  return (await import('./native-provider.js')).diagnoseNative();
+}
 export { modeBundleNamePattern, readModeBundle, type ModeBundle } from './mode-configuration.js';
 export { resolvePluginEntry } from './mode-plugin-entry.js';
 export {

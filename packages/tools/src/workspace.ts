@@ -436,6 +436,9 @@ export function createWorkspaceTools(
     supplied: string,
     ctx: ResolvedExecutionContext,
   ): string => {
+    if (ctx.kind === 'native' && (supplied === '/workspace' || supplied.startsWith('/workspace/'))) {
+      return path.resolve(ctx.effectiveRoot, ...supplied.slice('/workspace'.length).split('/'));
+    }
     if (ctx.kind !== 'container') {
       return path.resolve(ctx.hostWorkspaceRoot ? ctx.effectiveRoot : workingDirectory, supplied);
     }
@@ -447,7 +450,7 @@ export function createWorkspaceTools(
         const rel = normalized.slice(containerRoot.length + 1);
         return rel ? path.resolve(ctx.effectiveRoot, ...rel.split('/')) : ctx.effectiveRoot;
       }
-      throw invalidPath();
+      throw invalidPath('Path must stay inside the workspace');
     }
     return path.resolve(ctx.effectiveRoot, supplied);
   };
@@ -460,12 +463,11 @@ export function createWorkspaceTools(
     strictContainment = false,
   ) => {
     const relative = relativePathWithin(effectiveRoot, target);
-    if (
-      !safePathSyntax(target) ||
-      (!readSpill && !unprotectedPath(relative ?? target, git)) ||
-      (relative === undefined && (strictContainment || isManagedBranchWorkspace(root, effectiveRoot)))
-    )
-      throw invalidPath();
+    if (!safePathSyntax(target)) throw invalidPath('Invalid path syntax');
+    if (relative === undefined && (strictContainment || isManagedBranchWorkspace(root, effectiveRoot)))
+      throw invalidPath('Path must stay inside the workspace');
+    if (!readSpill && !unprotectedPath(relative ?? target, git))
+      throw invalidPath('Argument references a protected path');
   };
   const pathResources = async (cwd: string, paths: readonly string[], target?: ExecutionTarget) => {
     const canonicalRoot = await realpath(sandboxRoot(cwd, target));
@@ -486,9 +488,10 @@ export function createWorkspaceTools(
     const scoped = enforceFileScope(ctx);
     let canonical: string;
     let info: Awaited<ReturnType<typeof lstat>>;
+    let localTarget: string | undefined;
     try {
       const target = resolveInputPath(workingDirectory, supplied, ctx);
-      if (!safePathSyntax(supplied)) throw invalidPath();
+      if (!safePathSyntax(supplied)) throw invalidPath('Invalid path syntax');
       const canonicalRoot = await realpath(effectiveRoot);
       const lexicalRoot =
         readSpill && !isContainedPath(effectiveRoot, target) ? canonicalRoot : effectiveRoot;
@@ -498,12 +501,23 @@ export function createWorkspaceTools(
       if (scoped) {
         await assertSandboxPathContained(canonicalRoot, target);
       }
+      if (isContainedPath(effectiveRoot, target)) localTarget = target;
       canonical = await realpath(target);
       if (spill && path.relative(path.join(canonicalRoot, relative), canonical)) throw invalidPath();
       checkPath(canonicalRoot, canonical, git, spill, scoped);
       info = await lstat(canonical);
     } catch (error) {
-      if (error instanceof RuntimeError && error.code === 'SANDBOX_SYMLINK_ESCAPE') throw error;
+      if (
+        error instanceof RuntimeError &&
+        (error.code === 'SANDBOX_SYMLINK_ESCAPE' || error.code === 'WORKSPACE_PATH_INVALID')
+      )
+        throw error;
+      // Never turn preflight into an existence probe for targets outside the workspace.
+      if (localTarget && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+        const verified = await assertSandboxPathContained(effectiveRoot, localTarget).catch(() => undefined);
+        if (verified && unprotectedPath(path.relative(effectiveRoot, verified), git))
+          throw invalidPath('Path not found in the current workspace');
+      }
       throw invalidPath();
     }
     if (kind === 'file' && info.isDirectory())
@@ -524,7 +538,7 @@ export function createWorkspaceTools(
     execTarget?: ExecutionTarget,
   ): Promise<string> => {
     const ctx = executionContext(workingDirectory, execTarget);
-    if (ctx.kind === 'container' && ctx.readonly) {
+    if (ctx.readonly) {
       throw new RuntimeError('SANDBOX_READONLY', 'Write operation denied in read-only sandbox');
     }
     const effectiveRoot = ctx.effectiveRoot;
@@ -607,7 +621,8 @@ export function createWorkspaceTools(
       const containerRoot = path.posix.normalize(ctx.containerWorkDir ?? '/workspace');
       const normalized = path.posix.normalize(input.path);
       if (normalized !== containerRoot && !normalized.startsWith(containerRoot + '/')) {
-        if (!safePathSyntax(input.path) || !unprotectedPath(normalized, false)) throw invalidPath();
+        if (!safePathSyntax(input.path)) throw invalidPath('Invalid path syntax');
+        if (!unprotectedPath(normalized, false)) throw invalidPath('Argument references a protected path');
         return [containerReadonlyPrefix + normalized];
       }
     }
@@ -628,12 +643,10 @@ export function createWorkspaceTools(
     const effectiveRoot = ctx.effectiveRoot;
     const target = supplied === undefined ? effectiveRoot : resolveInputPath(cwd, supplied, ctx);
     const relative = relativePathWithin(effectiveRoot, target);
-    if (
-      (supplied !== undefined && !safePathSyntax(supplied)) ||
-      relative === undefined ||
-      !isDiscoverablePath(relative)
-    )
-      throw invalidPath();
+    if (supplied !== undefined && !safePathSyntax(supplied)) throw invalidPath('Invalid path syntax');
+    if (relative === undefined) throw invalidPath('Path must stay inside the workspace');
+    if (!unprotectedPath(relative)) throw invalidPath('Argument references a protected path');
+    if (!isDiscoverablePath(relative)) throw invalidPath('Path excluded from workspace search');
     const canonical = await workspacePath(cwd, supplied ?? '.', kind, false, false, execTarget);
     const canonicalRoot = await realpath(effectiveRoot);
     const canonicalRelative = relativePathWithin(canonicalRoot, canonical);
@@ -695,7 +708,7 @@ export function createWorkspaceTools(
     const [directoryResource] = await pathResources(workingDirectory, [directory], target);
     if (!program || !safePathSyntax(program) || program === '.' || program === '..')
       throw new RuntimeError('PROGRAM_INVALID', 'Program path contains invalid characters');
-    if (ctx.kind === 'container') {
+    if (ctx.kind !== 'host') {
       return [program, directoryResource!, ...args];
     }
 
@@ -821,7 +834,7 @@ export function createWorkspaceTools(
     const directory = await workspacePath(workingDirectory, cwd, 'directory', git, false, execTarget);
     const effectiveRoot = ctx.effectiveRoot;
     const canonicalRoot = await realpath(effectiveRoot);
-    if (ctx.kind === 'container') {
+    if (ctx.kind !== 'host') {
       for (const operand of readonlyPathCandidates(base, args)) {
         if (!unprotectedPath(operand, git)) throw invalidPath();
       }
@@ -1000,7 +1013,7 @@ export function createWorkspaceTools(
       ) => {
         const target = targetFor(context);
         const ctx = executionContext(context.workingDirectory, target);
-        if (ctx.kind === 'container' && ctx.readonly) {
+        if (ctx.readonly) {
           throw new RuntimeError('SANDBOX_READONLY', 'Write operation denied in read-only sandbox');
         }
         const file = resolvedWorkspacePath(resource!);
@@ -1287,7 +1300,7 @@ export function createWorkspaceTools(
             ? [context.workspaceWriteDirectory]
             : [cwd!];
         const yieldMs =
-          input.yield_ms ?? (managedShell && ctx.kind === 'host' ? defaultShellYieldMs : undefined);
+          input.yield_ms ?? (managedShell && ctx.kind !== 'container' ? defaultShellYieldMs : undefined);
         if (streamlined && yieldMs !== undefined) {
           const scope = processScope(context);
           const waitStartedAt = Date.now();
@@ -1743,7 +1756,7 @@ export function createWorkspaceTools(
         async (input, context, approvedTargets) => {
           const target = targetFor(context);
           const ctx = executionContext(context.workingDirectory, target);
-          if (ctx.kind === 'container' && ctx.readonly) {
+          if (ctx.readonly) {
             throw new RuntimeError('SANDBOX_READONLY', 'Write operation denied in read-only sandbox');
           }
           const targets = approvedTargets.map(resolvedWorkspacePath);
@@ -2329,8 +2342,8 @@ function unprotectedPath(target: string, git = false): boolean {
     .every((part) => !/^(\.saturn|\.env)$/i.test(part) && (git || !/^\.git$/i.test(part)));
 }
 
-function invalidPath() {
-  return new RuntimeError('WORKSPACE_PATH_INVALID', 'Path is unavailable or outside the permitted workspace');
+function invalidPath(message = 'Path is unavailable or outside the permitted workspace') {
+  return new RuntimeError('WORKSPACE_PATH_INVALID', message);
 }
 
 async function listDirectory(directory: string, signal: AbortSignal) {

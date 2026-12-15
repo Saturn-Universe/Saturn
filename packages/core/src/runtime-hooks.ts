@@ -61,5 +61,12 @@ export function tightenToolPermission(
   if (decision === 'allow') return current;
   if ((decision !== 'ask' && decision !== 'deny') || typeof proposed.reason !== 'string')
     throw new RuntimeError('INVALID_TOOL_PERMISSION', 'Permission hook returned an invalid decision');
+  // A validation failure can never replace an actual policy denial, in either hook order.
+  if (decision === 'deny' && proposed.code === 'INVALID_ARGUMENTS') {
+    if (current.decision === 'deny') return current;
+    return { decision, reason: proposed.reason, code: proposed.code };
+  }
+  if (decision === 'deny' && current.decision === 'deny' && current.code === 'INVALID_ARGUMENTS')
+    return { decision, reason: proposed.reason };
   return severity[decision] > severity[current.decision] ? { decision, reason: proposed.reason } : current;
 }

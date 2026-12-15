@@ -44,6 +44,7 @@ export interface SandboxListEntry {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly expiresAt?: string;
+  readonly outputState?: string;
 }
 
 export interface SandboxListResult {
@@ -158,6 +159,7 @@ interface RawMeta {
   readonly createdAt?: string;
   readonly updatedAt?: string;
   readonly expiresAt?: string;
+  readonly outputState?: string;
 }
 
 async function inspectNetwork(id: string, workspaceHash: string) {
@@ -325,6 +327,7 @@ async function collectSandboxes(
           workDir,
           sizeBytes,
           status: raw.status ?? 'unknown',
+          ...(raw.outputState ? { outputState: raw.outputState } : {}),
           createdAt: raw.createdAt ?? '',
           updatedAt: raw.updatedAt ?? '',
           ...(raw.expiresAt ? { expiresAt: raw.expiresAt } : {}),
@@ -380,6 +383,7 @@ export async function cleanSandboxes(
   const mayOwnRun = activeRunCheck(root);
   const selected: DiskSandbox[] = [];
   for (const entry of entries) {
+    if (entry.outputState && entry.outputState !== 'verified') continue;
     const { containerState: state, live } = entry;
     if (state === 'unknown' || (live && active(live) && !options.all)) continue;
     const orphan = entry.status === 'running' && (state === 'stopped' || state === 'missing');
@@ -396,7 +400,14 @@ export async function cleanSandboxes(
   const containers = new Map<string, DockerContainer>();
   for (const entry of selected) if (entry.live) containers.set(entry.live.id, entry.live);
   if (options.all && !options.sessionId && liveContainers) {
+    const protectedIds = entries
+      .filter((e) => e.outputState && e.outputState !== 'verified' && isDockerId(e.containerId))
+      .map((e) => e.containerId);
     for (const container of liveContainers) {
+      if (protectedIds.some((id) => container.id.startsWith(id))) {
+        containers.delete(container.id);
+        continue;
+      }
       if (container.state !== 'unknown') containers.set(container.id, container);
     }
   }
@@ -540,8 +551,24 @@ export async function runSandboxCommand(args: string[], root: string): Promise<v
     else process.stdout.write(sandboxHelp + '\n');
     return;
   }
+  if (sub === 'doctor' && !extra.length) {
+    const { diagnoseNativeSandbox } = await import('@saturn-universe/runtime-host');
+    const result = await diagnoseNativeSandbox();
+    process.stdout.write(
+      json
+        ? JSON.stringify({ ok: result.available, result }) + '\n'
+        : [
+            '',
+            '  Native Sandbox   ' + result.provider + ' · ' + result.platform,
+            result.available ? '  ✓ Isolated workspace probe passed' : '  × ' + result.reason,
+            '',
+          ].join('\n') + '\n',
+    );
+    if (!result.available) process.exitCode = 1;
+    return;
+  }
   if (extra.length || !['list', 'clean'].includes(sub)) {
-    throw new UsageError('用法：saturn sandbox list | clean。');
+    throw new UsageError('用法：saturn sandbox doctor | list | clean。');
   }
 
   if (sub === 'list') {
@@ -572,7 +599,7 @@ export async function runSandboxCommand(args: string[], root: string): Promise<v
         : 'none';
       const sessionTag = item.sessionId ? `${item.sessionId.slice(0, 8)}/` : '';
       process.stdout.write(
-        `  - ${sessionTag}${item.runId} [${item.role}:${item.memberId}/${item.sandboxProfile}] ${item.backend} status=${item.status} container=${containerTag} size=${formatBytes(item.sizeBytes)}\n    ${item.workDir}\n`,
+        `  - ${sessionTag}${item.runId} [${item.role}:${item.memberId}/${item.sandboxProfile}] ${item.backend} status=${item.status}${item.outputState === 'pending' ? ' · 保存待确认' : ''} container=${containerTag} size=${formatBytes(item.sizeBytes)}\n    ${item.workDir}\n`,
       );
     }
     return;

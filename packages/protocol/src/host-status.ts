@@ -144,7 +144,7 @@ const hostStatus = z.object({
   pluginCommands: z.array(pluginCommandSchema).max(128).optional(),
   sandbox: z
     .object({
-      backend: z.enum(['host', 'docker', 'gvisor', 'sysbox']),
+      backend: z.enum(['host', 'native', 'auto', 'docker', 'gvisor', 'sysbox']),
       scope: z.enum(['none', 'per_run_and_worker']),
       state: z.enum(['disabled', 'ready', 'fallback_host', 'unavailable']),
       image: z.string().optional(),

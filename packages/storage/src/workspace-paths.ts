@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
-import { lstat, rm } from 'node:fs/promises';
+import { containedRelativePath, sandboxDirectoryExists } from './sandbox-paths.js';
+export { sandboxDirectoryExists } from './sandbox-paths.js';
+import { rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -33,19 +35,13 @@ export function workspaceDataDir(root: string, env: NodeJS.ProcessEnv = process.
 
 export interface SandboxWorkRecord {
   readonly workLocation?: unknown;
+  readonly outputState?: unknown;
+  readonly outputId?: unknown;
   readonly workDir?: unknown;
 }
 
 export function projectSandboxesDir(root: string): string {
   return path.join(root, '.saturn', 'sandboxes');
-}
-
-function containedRelativePath(root: string, target: string): string {
-  const relative = path.relative(root, target);
-  if (path.isAbsolute(relative) || relative === '..' || relative.startsWith(`..${path.sep}`)) {
-    throw new Error('Path escapes the sandbox directory');
-  }
-  return relative;
 }
 
 export function projectSandboxWorkDir(root: string, dataDir: string, memberDir: string): string {
@@ -72,27 +68,19 @@ export function resolveSandboxWorkDir(
   return workDir;
 }
 
-/** Check existing path segments without traversing a symbolic link or junction. */
-export async function sandboxDirectoryExists(anchor: string, directory: string): Promise<boolean> {
-  const relative = containedRelativePath(anchor, directory);
-  let current = anchor;
-  for (const segment of ['', ...relative.split(path.sep).filter(Boolean)]) {
-    current = path.join(current, segment);
-    const info = await lstat(current).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'ENOENT') throw error;
-    });
-    if (!info) return false;
-    if (!info.isDirectory()) throw new Error(`Sandbox path is not a directory: ${current}`);
-  }
-  return true;
-}
-
 export async function removeSandboxWorkDir(
   root: string,
   dataDir: string,
   memberDir: string,
   record: SandboxWorkRecord,
 ): Promise<void> {
+  if (record.outputState !== undefined && record.outputState !== 'verified')
+    throw new Error('Unverified sandbox outputs cannot be removed');
+  if (record.outputId !== undefined) {
+    if (typeof record.outputId !== 'string') throw new Error('Invalid sandbox output receipt');
+    const { verifyDelivery } = await import('./deliverables.js');
+    await verifyDelivery(dataDir, record.outputId);
+  }
   const workDir = resolveSandboxWorkDir(root, dataDir, memberDir, record);
   const project = record.workLocation === 'project';
   const directory = project ? path.dirname(workDir) : workDir;

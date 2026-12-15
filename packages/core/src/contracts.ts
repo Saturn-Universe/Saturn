@@ -159,7 +159,7 @@ export interface ModePluginBinding {
   readonly tools?: ModePluginToolsGrant;
 }
 
-export type SandboxBackendKind = 'host' | 'docker' | 'gvisor' | 'sysbox';
+export type SandboxBackendKind = 'host' | 'native' | 'auto' | 'docker' | 'gvisor' | 'sysbox';
 export type SandboxScopeKind = 'none' | 'per_run_and_worker';
 export type SandboxNetworkMode = 'none' | 'internal' | 'proxy' | 'strict_proxy' | 'bridge';
 export type SandboxFallbackPolicy = 'fail_closed' | 'allow_host_fallback';
@@ -208,6 +208,7 @@ export interface SandboxConfig extends SandboxLaunchConfig {
   readonly resources?: SandboxResourceLimits;
   readonly retention?: SandboxRetentionPolicy;
   readonly snapshotExclude?: readonly string[];
+  readonly outputs?: readonly string[];
   readonly fallbackPolicy?: SandboxFallbackPolicy;
   readonly allowTargetServices?: boolean;
   readonly workerAllowTargetServices?: boolean;
@@ -1849,7 +1850,8 @@ export interface ToolPermissionRequest extends ToolPermissionPolicyRequest {
 }
 export type ToolPermission =
   | { readonly decision: 'allow' }
-  | { readonly decision: 'deny'; readonly reason: string }
+  // A hook can reject malformed input without claiming an external authorization failure.
+  | { readonly decision: 'deny'; readonly reason: string; readonly code?: 'INVALID_ARGUMENTS' }
   | { readonly decision: 'ask'; readonly reason: string };
 export type PermissionMode = 'strict' | 'default' | 'full';
 export interface ToolPermissionPolicy {

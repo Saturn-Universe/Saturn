@@ -396,7 +396,9 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
             env.config.policyVersion === '1' &&
             resources.some((value) => value.startsWith(outsideWorkspacePrefix))
               ? 'WORKSPACE_PATH_INVALID'
-              : 'PERMISSION_DENIED';
+              : permission.code === 'INVALID_ARGUMENTS'
+                ? 'INVALID_ARGUMENTS'
+                : 'PERMISSION_DENIED';
           await reject(d, env, current, code, permission.reason, true);
           continue;
         }

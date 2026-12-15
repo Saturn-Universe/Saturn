@@ -771,6 +771,13 @@ function toolErrorSummary(error: RenderProgressEvent['error']): string {
     if (parent) return '团队配置无效 · 成员 ' + parent[2] + ' 引用了未定义的父级 ' + parent[1];
   }
   if (error.code === 'WORKSPACE_PATH_INVALID') {
+    if (error.message === 'Invalid path syntax') return '路径格式无效';
+    if (error.message === 'Path not found in the current workspace') return '当前工作区中没有该路径';
+    if (error.message?.startsWith('Path not found inside the container.'))
+      return '容器内没有该路径，请检查挂载位置';
+    if (error.message === 'Container denied access to this path') return '容器拒绝访问该路径';
+    if (error.message === 'Container path unavailable') return '容器内路径不可用';
+    if (error.message === 'Path excluded from workspace search') return '该路径不在搜索范围内';
     if (error.message?.startsWith('Target is a directory.')) return '目标是目录，请指定文件路径';
     if (error.message?.startsWith('Target is a file.')) return '目标是文件，请指定目录路径';
     if (

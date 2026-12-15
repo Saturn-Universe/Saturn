@@ -219,7 +219,7 @@ function createContextService(
             }
           }
           const sandbox =
-            rawSandbox && !hostWorkspaceRoot
+            rawSandbox && (!hostWorkspaceRoot || rawSandbox.backend === 'native')
               ? {
                   ...rawSandbox,
                   ...(targetServicesAvailable ? { targetServicesAvailable: true } : {}),
