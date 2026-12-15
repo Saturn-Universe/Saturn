@@ -40,6 +40,10 @@ describe('saturn skill CLI', () => {
 
     const env = { ...process.env, SATURN_HOME: saturnHome };
 
+    await expect(addSkillCli(workdir, srcSkill, { name: 'saturn-guide', env })).rejects.toThrow(
+      'saturn-guide is built in',
+    );
+
     // Install into user scope
     const userAdd = await addSkillCli(workdir, srcSkill, { scope: 'user', env });
     expect(userAdd.name).toBe('code-audit');
@@ -66,7 +70,11 @@ describe('saturn skill CLI', () => {
     );
 
     const listed = await listDiscoveredSkillsCli(workdir, env);
-    expect(listed.map((s) => `${s.scope}:${s.name}`)).toEqual(['project:audit-alias', 'user:code-audit']);
+    expect(listed.map((s) => `${s.scope}:${s.name}`)).toEqual([
+      'project:audit-alias',
+      'user:code-audit',
+      'builtin:saturn-guide',
+    ]);
 
     // JSON output via runSkillCommand
     let stdout = '';
@@ -77,7 +85,7 @@ describe('saturn skill CLI', () => {
     await runSkillCommand(['list', '--json'], workdir, env);
     const parsed = JSON.parse(stdout) as { ok: boolean; skills: { name: string }[] };
     expect(parsed.ok).toBe(true);
-    expect(parsed.skills.map((s) => s.name)).toEqual(['audit-alias', 'code-audit']);
+    expect(parsed.skills.map((s) => s.name)).toEqual(['audit-alias', 'code-audit', 'saturn-guide']);
 
     // Remove project and user skills
     const rmProj = await removeSkillCli(workdir, 'audit-alias', { scope: 'project', env });
@@ -107,13 +115,17 @@ describe('saturn skill CLI', () => {
       await writeFile(path.join(dir, 'SKILL.md'), '# Shared\n\nA reusable skill.');
     }
 
-    expect((await listDiscoveredSkillsCli(workdir, env))[0]?.source).toBe('project:.saturn/skills');
+    expect((await listDiscoveredSkillsCli(workdir, env)).find((s) => s.name === name)?.source).toBe(
+      'project:.saturn/skills',
+    );
     expect(await removeSkillCli(workdir, name, { env })).toEqual({
       name,
       scope: 'project',
       path: projectSaturn,
     });
-    expect((await listDiscoveredSkillsCli(workdir, env))[0]?.source).toBe('project:.agents/skills');
+    expect((await listDiscoveredSkillsCli(workdir, env)).find((s) => s.name === name)?.source).toBe(
+      'project:.agents/skills',
+    );
     expect(await removeSkillCli(workdir, name, { env, scope: 'user' })).toEqual({
       name,
       scope: 'user',
@@ -124,12 +136,17 @@ describe('saturn skill CLI', () => {
       scope: 'project',
       path: projectAgents,
     });
-    expect((await listDiscoveredSkillsCli(workdir, env))[0]?.source).toBe('user:.agents/skills');
+    expect((await listDiscoveredSkillsCli(workdir, env)).find((s) => s.name === name)?.source).toBe(
+      'user:.agents/skills',
+    );
     await expect(removeSkillCli(workdir, name, { env, scope: 'project' })).rejects.toThrow(
       'in project scope',
     );
     expect(await removeSkillCli(workdir, name, { env })).toEqual({ name, scope: 'user', path: userAgents });
-    await expect(listDiscoveredSkillsCli(workdir, env)).resolves.toEqual([]);
+    await expect(listDiscoveredSkillsCli(workdir, env)).resolves.toMatchObject([
+      { scope: 'builtin', name: 'saturn-guide' },
+    ]);
+    await expect(removeSkillCli(workdir, 'saturn-guide', { env })).rejects.toThrow('not found');
   });
 
   it('installs a skill from a local git repository URL', async () => {

@@ -1,43 +1,9 @@
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
+import { withSqliteWriteLock } from '@saturn-universe/protocol';
 import { projectMcpConfigPath, saturnHomeDir, workspaceConfigPath } from '@saturn-universe/protocol';
 
-const SQLITE_BUSY = 5;
-const sqlitePrimaryCodeMask = 0xff;
-
-export async function withSqliteWriteLock<T>(
-  filename: string,
-  timeoutError: () => Error,
-  update: () => Promise<T>,
-): Promise<T> {
-  const { DatabaseSync } = await import('node:sqlite');
-  const lock = new DatabaseSync(filename, { timeout: 0 });
-  const deadline = performance.now() + 4_000;
-  try {
-    // Keep the lock file's identity stable. The transaction provides the lock without storing config data.
-    for (;;) {
-      try {
-        lock.exec('BEGIN IMMEDIATE');
-        break;
-      } catch (error) {
-        const { code, errcode } = error as { code?: string; errcode?: number };
-        if (
-          code !== 'ERR_SQLITE_ERROR' ||
-          errcode === undefined ||
-          (errcode & sqlitePrimaryCodeMask) !== SQLITE_BUSY
-        )
-          throw error;
-        const remaining = deadline - performance.now();
-        if (remaining <= 0) throw timeoutError();
-        await delay(Math.min(40, remaining));
-      }
-    }
-    return await update();
-  } finally {
-    lock.close();
-  }
-}
+export { withSqliteWriteLock };
 
 export async function withProjectMcpConfigLock<T>(workdir: string, update: () => Promise<T>): Promise<T> {
   const lockDir = path.dirname(workspaceConfigPath(workdir));

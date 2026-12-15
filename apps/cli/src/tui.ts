@@ -48,7 +48,7 @@ import {
   wrapTextByWidth,
 } from './terminal-text.js';
 import type { TerminalPainter as Painter } from './terminal-text.js';
-import { renderCompactSaturnLogo, renderSaturnLogo } from './renderer.js';
+import { configApprovalLines, renderCompactSaturnLogo, renderSaturnLogo } from './renderer.js';
 import type { ConversationEntry, PendingApprovalView, ToolActivity } from './renderer.js';
 import {
   isImmediateSlashCommand,
@@ -1447,6 +1447,7 @@ function renderApprovalOverlay(
   const rows = [p.yellow(`╭${titleText}${'─'.repeat(topFill)}╮`)];
 
   const [program, workdir, ...args] = pending.resources;
+  const configLines = configApprovalLines(pending);
   const resources =
     pending.toolName === 'run_process' && program && workdir
       ? [`程序 ${program}`, `目录 ${workdir}`, ...(args.length ? [`参数 ${JSON.stringify(args)}`] : [])]
@@ -1454,8 +1455,7 @@ function renderApprovalOverlay(
         ? [`目标 ${pending.resources.join(', ')}`]
         : [];
   const detailLines = [
-    `Tool: ${pending.toolName}`,
-    ...resources,
+    ...(configLines ?? [`Tool: ${pending.toolName}`, ...resources]),
     ...(showDetails ? [`ID: ${pending.approvalId}  Call: ${pending.toolCallId}`, pending.reason] : []),
   ]
     .filter(Boolean)

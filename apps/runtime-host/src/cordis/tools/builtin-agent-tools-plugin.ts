@@ -59,6 +59,8 @@ export function createBuiltinAgentToolsPlugin(
   stopMember?: TeamMemberAction,
   resolveWorkerModeRef?: (selector: string) => string | undefined,
   spawnWorkerChildren?: SpawnWorkerChildren,
+  inspectTool?: ToolBinding,
+  configTool?: ToolBinding,
 ) {
   return {
     name: 'builtin-agent-tools',
@@ -188,8 +190,22 @@ export function createBuiltinAgentToolsPlugin(
         { binding: createPlannerTool(), versions: [], priority: 2 },
         { binding: createDataReviewTool(previousDataReview), versions: [dataReviewToolSet], priority: 3 },
         { binding: createAskOperatorTool(), versions: [], priority: 4 },
+        ...(inspectTool ? [{ binding: inspectTool, versions: [], priority: 5 }] : []),
+        ...(configTool ? [{ binding: configTool, versions: [], priority: 6 }] : []),
         ...(skillService && skillService.skills.length > 0
-          ? [{ binding: createNativeSkillTool(skillService), versions: sets.defaultVersions, priority: 4 }]
+          ? [
+              {
+                binding: createNativeSkillTool(
+                  skillService,
+                  store
+                    ? async ({ runId, agentSessionId }) =>
+                        (await store.environmentReader.load(runId, agentSessionId)).config.disabledSkills
+                    : undefined,
+                ),
+                versions: sets.defaultVersions,
+                priority: 4,
+              },
+            ]
           : []),
       ];
       for (const {

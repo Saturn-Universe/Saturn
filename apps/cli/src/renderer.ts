@@ -1340,12 +1340,36 @@ export function renderConversationEvent(event: RenderProgressEvent): Conversatio
   }
 }
 
+export function configApprovalLines(pending: PendingApprovalView): string[] | undefined {
+  if (pending.toolName !== 'saturn_config' || pending.resources.length !== 4) return;
+  const [detail, maximum, before, after] = pending.resources;
+  if (!before?.startsWith('before:') || !after?.startsWith('after:')) return;
+  const [target, mode, defaults, ceiling] = detail!.split(' · ');
+  if (!target || !mode || !defaults || !ceiling) return;
+  return [
+    target
+      .replace(/^apply /, '保存 ')
+      .replace(/^rollback /, '撤销 ')
+      .replace('user TOML', '用户配置')
+      .replace('workspace TOML', '工作区配置')
+      .replace('explicit TOML', '指定配置') +
+      ' · ' +
+      mode,
+    defaults.replace('default_concurrency ', '默认并发 '),
+    maximum!.replace('max_concurrency ', '配置上限 ').replaceAll('inherited', '继承'),
+    ceiling.replace('ceiling ', '生效上限 '),
+  ];
+}
+
 export function renderApprovalPrompt(pending: PendingApprovalView): string {
+  const configLines = configApprovalLines(pending);
   const inner = [
     `${yellow('[Approval Required]')}${pending.memberId ? ` [${pending.memberId}]` : ''} Tool: ${bold(pending.toolName)} ${dim(`(${pending.toolCallId})`)}`,
     `  Approval ID: ${pending.approvalId}`,
-    ...(pending.reason ? [`  Reason:      ${pending.reason}`] : []),
-    ...(pending.resources.length ? [`  Resources:   ${pending.resources.join(', ')}`] : []),
+    ...(configLines ?? [
+      ...(pending.reason ? [`  Reason:      ${pending.reason}`] : []),
+      ...(pending.resources.length ? [`  Resources:   ${pending.resources.join(', ')}`] : []),
+    ]),
     `  ${bold('[y]')} 批准 / ${bold('[n]')} 拒绝 / ${bold('[d]')} 暂缓`,
   ];
   if (!process.stdout.isTTY) return inner.join('\n');

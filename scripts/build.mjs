@@ -2,6 +2,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  cpSync,
   existsSync,
   lstatSync,
   readdirSync,
@@ -144,6 +145,11 @@ for (const name of dependencyOrder(graph)) {
     pruneCompilerOutputs(dist, emitted);
     const entry = startupEntries.get(name);
     if (entry) await bundleStartupEntry(dir, path.join(dist, entry));
+  }
+  if (builtDist && name === '@saturn-universe/protocol') {
+    const target = path.join(dist, 'builtin-skills');
+    rmSync(target, { recursive: true, force: true });
+    cpSync(path.join(dir, 'src', 'builtin-skills'), target, { recursive: true });
   }
   if (name === '@saturn-universe/runtime-host') {
     // Remove assets left by builds from before plugins were distributed separately.

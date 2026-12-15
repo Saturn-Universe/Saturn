@@ -56,7 +56,7 @@ const mcpEnvironmentContext = buildEnvironmentContext({
   mcpServers: [{ id: 'ledger', discovery: 'ready', toolCount: 1 }],
 });
 const guidanceProviders = ['workspace-tool-guidance', 'process-tool-guidance', 'agent-tool-guidance'];
-const builtinProviders = ['core', 'tools', ...guidanceProviders, 'team-guidance', 'session'];
+const builtinProviders = ['core', 'tools', ...guidanceProviders, 'team-guidance', 'session', 'skills-index'];
 
 async function setup(
   respond: Parameters<typeof modelFixture>[0],
@@ -317,21 +317,28 @@ it('pins dynamic model and context contributions, orders context, and keeps a pa
     });
     const providerOrder = ['priority-mode', 'a-mode', 'b-mode', 'z-extension'];
     expect(config.pluginBindings?.contextProviders).toEqual(
-      ['core', 'priority-mode', 'a-mode', 'b-mode', ...builtinProviders.slice(1), 'z-extension'].map(
-        (id) => ({
-          id,
-          version: '1',
-          ...(id === 'team-guidance' ? { scopeKey: 'role:main' } : {}),
-        }),
-      ),
+      [
+        'core',
+        'priority-mode',
+        'a-mode',
+        'b-mode',
+        ...builtinProviders.slice(1, -1),
+        'z-extension',
+        'skills-index',
+      ].map((id) => ({
+        id,
+        version: '1',
+        ...(id === 'team-guidance' ? { scopeKey: 'role:main' } : {}),
+      })),
     );
     expect(collectOrder).toEqual(providerOrder);
     const [first] = f.fixture.requests;
     expect(first!.body.model).toBe(extensionModel.modelId);
     expect(first!.headers.authorization).toBe('Bearer stage2-extension-test-key');
     expect(first!.headers['x-extension-key']).toBe('stage2-extension-test-key');
-    expect(String(first!.body.instructions).split('\n\n').slice(2, 6)).toEqual([
+    expect(String(first!.body.instructions).split('\n\n').slice(2, 7)).toEqual([
       extensionPrompt,
+      expect.stringContaining('saturn-guide [builtin]'),
       'Higher priority mode',
       'Mode A',
       'Mode B',
@@ -516,11 +523,11 @@ const hasOutput = (body: Record<string, unknown>, id: string) =>
   inputOf(body).some(({ type, call_id }) => type === 'function_call_output' && call_id === id);
 
 // SHA-256 of the instructions and tools JSON values captured over HTTP.
-const coreInstructions = '2c9b1c64c312836591fac915e8093a5c622b442b66aff7b53f42606b00263dbc';
-const workerInstructions = 'a6bb05e035d211bbc897aad38aa55f20bd822dba2f909eeb5c49be2ff75645d7';
+const coreInstructions = '0fe65bf8ced7406282667259b13e0b8f6d625e3c7bdcd43eb5335f72442089ba';
+const workerInstructions = '372e11601a2655f1c8904da6c2840b0a19fda57ac347c1491f5dd121fc51b9b4';
 // The workspace tool set includes the current spawn_team schema at admission.
-const workspaceTools = '7e67ef78d897ed1cf482d2c2c6ade793dd6d0acc9abed014915c5f6969bc941f';
-const workerTools = 'b22bb705ae2a79a0fed68be67496a958f5696838772aa23161e903d5f004f190';
+const workspaceTools = '5e30f90d0e45f77f4869eb465760fe57085c2b80b96cfa30dcbcb7c1466a0b71';
+const workerTools = '80a6568cc5c4dddc1bbfddf5403e69e87a07511f5cd9ed24ceee9a02b5121abd';
 const normalizedV6Tools = {
   main: '3e172f64f473c882e09bb986701be62865de85fe40024a3eaa1e2cf74d78c7f9',
   worker: 'f5537fa19e501585309fea62ce5c721bc32f7bd2495d5b8a8d0bd7eb37a0cc12',
@@ -596,6 +603,7 @@ it.each([
     const { body } = f.fixture.requests[0]!;
     expect(toolsOf(body).map(({ name }) => name)).toEqual([tool]);
     const sections = String(body.instructions).split('\n\n');
+    expect(body.instructions).not.toContain('<available_skills>');
     expect(sections).toHaveLength(5);
     expect(sections.slice(0, 2)).toEqual(staticCore);
     expect(sections[3]).toContain(guide);
@@ -726,6 +734,9 @@ it.each(['single', 'team', 'planner', 'mcp'] as const)(
             ? 'main'
             : 'worker';
         const currentTools = toolsOf(body);
+        if (role !== 'main') expect(hasTool(body, 'saturn_inspect')).toBe(false);
+        // A restricted Mode must never advertise a skill it cannot load.
+        expect(String(body.instructions).includes('saturn-guide [builtin]')).toBe(hasTool(body, 'skill'));
         const operator = currentTools.find(({ name }) => name === askOperatorToolName);
         if (mode === 'planner' || mode === 'mcp') {
           expect(operator?.parameters).toMatchObject({
@@ -742,10 +753,10 @@ it.each(['single', 'team', 'planner', 'mcp'] as const)(
           expect(operator).toBeUndefined();
         }
         if ((mode === 'single' || mode === 'team') && role !== 'planner') {
-          // The older tool prefix predates the depth-one worker's notification tool.
+          // The old prefix predates the notification tool and the bundled guide.
           expect(hasTool(body, teamNotifyParentToolName)).toBe(role === 'worker');
           const restored = structuredClone(
-            currentTools.filter(({ name }) => name !== teamNotifyParentToolName),
+            currentTools.filter(({ name }) => name !== teamNotifyParentToolName && name !== 'skill'),
           );
           for (const { name, parameters } of restored) {
             if (!['run_process', 'run_readonly_command', 'start_process'].includes(name)) continue;

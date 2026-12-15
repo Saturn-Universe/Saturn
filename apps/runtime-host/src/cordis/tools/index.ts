@@ -20,6 +20,8 @@ export interface HostToolOptions {
   trustedConfig: boolean;
   hash: (value: unknown) => string;
   resultReader?: ToolBinding;
+  inspectTool?: ToolBinding;
+  configTool?: ToolBinding;
   artifactStore?: Pick<ArtifactStore, 'put'>;
   processManager?: Omit<ProcessManagerOptions, 'directory'>;
   sharedProcessManager?: ProcessManager;
@@ -99,6 +101,8 @@ export function createToolPlugins(
               stopMember,
               resolveWorkerModeRef,
               spawnWorkerChildren,
+              options.inspectTool,
+              options.configTool,
             ),
           ),
         ]

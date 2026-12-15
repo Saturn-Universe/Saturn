@@ -673,6 +673,7 @@ export type ProtocolSchemaMatchesCore = [
   Assert<Equal<Wire<z.output<typeof replySchema>>, Wire<ProtocolReply>>>,
 ];
 export * from './provider-credentials.js';
+export { atomicWriteText, withSqliteWriteLock } from './config-file.js';
 export * from './skills.js';
 export * from './mcp-config.js';
 export { redactExportValue } from './redaction.js';

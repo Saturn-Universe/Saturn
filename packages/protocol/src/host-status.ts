@@ -162,7 +162,7 @@ const hostStatus = z.object({
       z.object({
         name: z.string(),
         description: z.string(),
-        scope: z.enum(['project', 'user', 'mode', 'config']),
+        scope: z.enum(['builtin', 'project', 'user', 'mode', 'config']),
         source: z.string(),
         resources: strings,
         ref: z.string().optional(),

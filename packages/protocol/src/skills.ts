@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { saturnHomeDir } from './provider-credentials.js';
 
-export type SkillScope = 'project' | 'user' | 'mode' | 'config';
+export const builtinGuideName = 'saturn-guide';
+export type SkillScope = 'builtin' | 'project' | 'user' | 'mode' | 'config';
 
 export interface DiscoveredSkillSummary {
   readonly name: string;
@@ -445,6 +446,8 @@ export async function discoverAgentSkills(
       if (allowSet && !allowSet.has(skill.name) && !allowSet.has(path.basename(skill.rootDir))) {
         continue;
       }
+      // Reserve the official name even when an installation is incomplete.
+      if (skill.name === builtinGuideName && scope !== 'builtin') continue;
       const existing = byName.get(skill.name);
       if (!existing) {
         if (!previous) {
@@ -462,6 +465,7 @@ export async function discoverAgentSkills(
   };
 
   // Precedence: 1. Project (.saturn/skills, .agents/skills) > 2. User (~/.saturn/skills, ~/.agents/skills) > 3. Active Mode > 4. Legacy config [skills]
+  await registerFromDir(path.join(import.meta.dirname, 'builtin-skills'), 'builtin', 'builtin:saturn');
   for (const { dir, scope, source } of localSkillSearchDirectories(workspaceRoot, env)) {
     await registerFromDir(dir, scope, source);
   }
@@ -497,7 +501,7 @@ export async function discoverAgentSkills(
     a.localeCompare(b),
   )) {
     const skillName = ref.split('@')[0]!;
-    if (byName.has(skillName)) continue;
+    if (skillName === builtinGuideName || byName.has(skillName)) continue;
     try {
       const workspaceReal = await realpath(workspaceRoot);
       const manifestPath = path.resolve(workspaceRoot, entry.path);
@@ -550,7 +554,9 @@ export function formatCompactSkillIndex(
   let totalChars = header.join('\n').length + footer.length + 2;
   let included = 0;
 
-  for (const item of skills) {
+  // Keep the official help entry visible even in a crowded index.
+  const ordered = [...skills].sort((a, b) => Number(b.scope === 'builtin') - Number(a.scope === 'builtin'));
+  for (const item of ordered) {
     const rawDesc = escapeXmlText(item.description);
     const desc =
       rawDesc.length > maxDescriptionChars
