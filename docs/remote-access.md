@@ -146,4 +146,16 @@ Host 仅在专用网关管道上向网关 SID 授予读取、写入管道数据�
 
 命令包含 `runId`、`grant` 和 `action`。Lead 可提交 `{ kind: "approval", approvalId, toolCallId, approved, reason }` 或 `{ kind: "stop_worker", memberId, reason }`。Collaborator 和 Lead 可提交 `{ kind: "planner_hint", agentSessionId, content }`。Host 校验当前 Run、会话和目标权限，并在事件中记录执行操作的用户。插件卸载或授权过期后，需要从有效的 Run 回调重新取得授权。
 
+#### 读取已保存的成果（开发预览）
+
+默认关闭。只有工作区所有者在启动 Host 时设置 `SATURN_BOARD_ARTIFACTS=1`，启用远端写入的 Mode 才能让 Board 通过 `board.action` 读取成果。需要有权访问该会话的 Lead 和仍有效的 Run 授权。限制到特定 Agent 的凭据不能访问。每次读取都会检查授权，不能通过该接口提交本机路径或操作待保存副本。
+
+| action | 返回 |
+| --- | --- |
+| `{ kind: "artifacts_list", offset: 0 }` | 本 Run 的 `items`，每页至多 20 条。有下一页时使用 `nextOffset` |
+| `{ kind: "artifacts_verify", id }` | 完整性校验通过后返回 `verified` |
+| `{ kind: "artifacts_export", id, index: 0, offset: 0 }` | `file` 中的文件名、大小、SHA-256、偏移和最多 192 KiB 原始字节的 Base64 编码 |
+
+先校验，再按从零开始的文件序号下载。下一次偏移加上实际解码的字节数。客户端应把文件写入新目录，拒绝链接和越界路径，核对最终长度和 SHA-256 后才交给用户。授权到期、撤销或内容不一致时停止并丢弃未完成下载。界面由各 Mode 的 Board 提供。
+
 请求体上限为 16 KiB，鉴权成功后每台设备每分钟最多 1200 次请求，邀请码兑换和鉴权失败按来源 IP 分桶。客户端应对 429 延迟重试。非回环监听需要 TLS，运维人员可通过 `--unsafe-http` 显式开启明文监听。官方 CLI 只向 HTTPS 或回环 HTTP 发送凭据。

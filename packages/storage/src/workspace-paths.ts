@@ -34,6 +34,10 @@ export function workspaceDataDir(root: string, env: NodeJS.ProcessEnv = process.
 }
 
 export interface SandboxWorkRecord {
+  readonly runId?: unknown;
+  readonly sessionId?: unknown;
+  readonly memberId?: unknown;
+  readonly agentSessionId?: unknown;
   readonly workLocation?: unknown;
   readonly outputState?: unknown;
   readonly outputId?: unknown;
@@ -79,7 +83,19 @@ export async function removeSandboxWorkDir(
   if (record.outputId !== undefined) {
     if (typeof record.outputId !== 'string') throw new Error('Invalid sandbox output receipt');
     const { verifyDelivery } = await import('./deliverables.js');
-    await verifyDelivery(dataDir, record.outputId);
+    const receipt = await verifyDelivery(
+      dataDir,
+      record.outputId,
+      undefined,
+      typeof record.sessionId === 'string' ? record.sessionId : undefined,
+    );
+    if (
+      receipt.runId !== record.runId ||
+      receipt.sessionId !== record.sessionId ||
+      receipt.memberId !== record.memberId ||
+      receipt.agentSessionId !== record.agentSessionId
+    )
+      throw new Error('Sandbox output owner mismatch');
   }
   const workDir = resolveSandboxWorkDir(root, dataDir, memberDir, record);
   const project = record.workLocation === 'project';

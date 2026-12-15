@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { inventory } from './copy-inventory.js';
+import { upgradeDeliveryNames, readDelivery } from './deliverables.js';
 import { afterEach, beforeEach, it, expect } from 'vitest';
 import { mkdtemp, mkdir, writeFile, readFile, rm, readdir, link } from 'node:fs/promises';
 import path from 'node:path';
@@ -77,6 +80,88 @@ it('allows partial browsing without silently ignoring damaged receipts for accou
   expect(await readFile(broken, 'utf8')).toBe('damaged');
 });
 
+it('refuses to release a copy on the strength of another owner’s verified receipt', async () => {
+  const file = path.join(work, 'reports', 'x');
+  await writeFile(file, 'only copy');
+  const outputId = await saveDeliverables(data, work, owner, 'completed', ['reports']);
+  const record = { ...owner, outputId, outputState: 'verified' };
+  for (const other of [
+    { memberId: 'other' },
+    { runId: 'other' },
+    { agentSessionId: 'other' },
+    { sessionId: 'other' },
+  ]) {
+    await expect(
+      removeSandboxWorkDir(data, data, path.dirname(work), { ...record, ...other }),
+    ).rejects.toThrow();
+    expect(await readFile(file, 'utf8')).toBe('only copy');
+  }
+  await removeSandboxWorkDir(data, data, path.dirname(work), record);
+  await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('keeps receipt IDs, sizes and bytes across mixed versions and repeated upgrades', async () => {
+  const dir = path.join(data, 'deliveries');
+  await mkdir(dir);
+  const body = JSON.stringify({ ...owner, status: 'completed', files: [] });
+  const id = createHash('sha256').update(body).digest('hex');
+  await writeFile(path.join(dir, id + '.json'), body);
+  await writeFile(path.join(work, 'reports', 'x'), 'ok');
+  const next = await saveDeliverables(data, work, { ...owner, sessionId: 'other' }, 'completed', ['reports']);
+  async function page(session: string) {
+    const ids = [];
+    for await (const r of listDeliveries(data, undefined, undefined, session)) ids.push(r.id);
+    return ids;
+  }
+  expect(await page('session')).toEqual([id]);
+  expect(await page('other')).toEqual([next]);
+  expect((await readDelivery(data, id, 'session')).id).toBe(id);
+  await expect(readDelivery(data, id, 'other')).rejects.toMatchObject({ code: 'ARTIFACT_INVALID' });
+  expect(await upgradeDeliveryNames(data)).toEqual({ upgraded: 1 });
+  expect(await upgradeDeliveryNames(data)).toEqual({ upgraded: 0 });
+  expect((await readDelivery(data, id)).id).toBe(id);
+  expect((await readDelivery(data, id, 'session')).id).toBe(id);
+  const names = await readdir(dir);
+  expect(names).toHaveLength(2);
+  expect(names.every((n) => n.length === 69)).toBe(true);
+  expect(await Promise.all(names.map((n) => readFile(path.join(dir, n), 'utf8')))).toContain(body);
+  expect(await page('unknown')).toEqual([]);
+  let checks = 0;
+  await expect(
+    upgradeDeliveryNames(data, true, () => {
+      if (++checks === 2) throw new Error('lost ownership');
+    }),
+  ).rejects.toThrow('lost ownership');
+  expect(await page('session')).toEqual([id]);
+  expect(await page('other')).toEqual([next]);
+  expect(await upgradeDeliveryNames(data, true)).toEqual({ upgraded: 1 });
+  expect((await readdir(dir)).sort()).toEqual([id + '.json', next + '.json'].sort());
+});
+it('holds stopped copies at the quota and resumes when verified without deleting originals', async () => {
+  const slot = path.join(data, 'sandboxes', 'run', 'main');
+  const copy = path.join(slot, 'work');
+  await mkdir(copy, { recursive: true });
+  await writeFile(path.join(copy, 'file'), 'kept');
+  const meta = path.join(slot, 'meta.json');
+  await writeFile(meta, JSON.stringify({ ...owner, status: 'failed', outputState: 'pending' }));
+  for (let pass = 0; pass < 2; pass++)
+    await expect(inventory(data, data, false, 4)).rejects.toMatchObject({
+      code: 'SANDBOX_DISK_LIMIT_EXCEEDED',
+    });
+  await writeFile(meta, JSON.stringify({ ...owner, status: 'failed', outputState: 'verified' }));
+  await expect(inventory(data, data, false, 4)).resolves.toEqual([]);
+  expect(await readFile(path.join(copy, 'file'), 'utf8')).toBe('kept');
+});
+it('fails before publishing an oversized output and deduplicates concurrent retries', async () => {
+  await writeFile(path.join(work, 'reports', 'data'), '12345');
+  await expect(
+    saveDeliverables(data, work, owner, 'failed', ['reports'], undefined, 4),
+  ).rejects.toMatchObject({ code: 'SANDBOX_DISK_LIMIT_EXCEEDED' });
+  const save = () => saveDeliverables(data, work, owner, 'failed', ['reports']);
+  const [a, b] = await Promise.all([save(), save()]);
+  expect(a).toEqual(b);
+  expect((await verifyDelivery(data, a!)).files).toHaveLength(1);
+});
 it('never discards a pending or corrupt working copy', async () => {
   const file = path.join(work, 'reports', 'notes.md');
   await writeFile(file, 'original');

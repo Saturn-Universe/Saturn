@@ -2388,6 +2388,14 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
   readonly nonInteractive?: boolean;
 };
 export type BoardAction =
+  | { readonly kind: 'artifacts_list'; readonly offset?: number }
+  | { readonly kind: 'artifacts_verify'; readonly id: string }
+  | {
+      readonly kind: 'artifacts_export';
+      readonly id: string;
+      readonly index: number;
+      readonly offset: number;
+    }
   | {
       readonly kind: 'approval';
       readonly approvalId: ApprovalId;

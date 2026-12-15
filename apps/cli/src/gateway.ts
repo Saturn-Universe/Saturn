@@ -29,7 +29,11 @@ function commandTarget(command: ReturnType<typeof decodeRemoteCommand>['command'
         ? { approvalId: action.approvalId, toolCallId: action.toolCallId }
         : action.kind === 'stop_worker'
           ? { memberId: action.memberId }
-          : { agentSessionId: action.agentSessionId };
+          : action.kind === 'planner_hint'
+            ? { agentSessionId: action.agentSessionId }
+            : 'id' in action
+              ? { id: action.id }
+              : {};
     return JSON.stringify({ runId, kind: action.kind, ...target });
   }
   if (command.type === 'run.submit') return JSON.stringify({ sessionId: command.input.sessionId });

@@ -187,6 +187,22 @@ fn run() -> io::Result<u32> {
             (&raw const limits).cast(),
             size_of_val(&limits) as u32,
         ))?;
+        // Do not launch if the effective job policy differs from the requested
+        // process ceiling or would allow descendants to outlive the launcher.
+        let mut effective = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        check(QueryInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw mut effective).cast(),
+            size_of_val(&effective) as u32,
+            null_mut(),
+        ))?;
+        let required = limits.BasicLimitInformation.LimitFlags;
+        if effective.BasicLimitInformation.LimitFlags & required != required
+            || effective.BasicLimitInformation.ActiveProcessLimit != 64
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let mut info = STARTUPINFOEXW::default();
         info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;

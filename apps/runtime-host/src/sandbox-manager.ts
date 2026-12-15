@@ -1,5 +1,6 @@
 import { selectBackend } from './native-provider.js';
 import { nativeSessions } from './native-sessions.js';
+import { inventory } from '@saturn-universe/storage/copy-inventory';
 import { fingerprint, saveDeliverables } from '@saturn-universe/storage/deliverables';
 import { saturnHomeDir } from '@saturn-universe/protocol';
 import {
@@ -102,6 +103,8 @@ export interface SandboxMetaRecord {
   readonly outputState?: 'pending' | 'verified';
   readonly outputId?: string;
   readonly baselineHash?: string;
+  readonly outputLimit?: number;
+  readonly outputFailure?: string;
   readonly outputDirectories?: readonly string[];
   readonly status: 'running' | 'completed' | 'failed' | 'cancelled' | 'quota_exceeded' | 'cleaned';
 }
@@ -1294,8 +1297,14 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
 
   const native =
     backend === 'native'
-      ? nativeSessions(dataDir, mode.ref, sandboxConfig.outputs ?? [], (source, dest, baseline) =>
-          snapshotWorkspaceToWorkDir(source, dest, snapshotExclusions, softLimitBytes, baseline, true),
+      ? nativeSessions(
+          dataDir,
+          mode.ref,
+          sandboxConfig.outputs ?? [],
+          (source, dest, baseline) =>
+            snapshotWorkspaceToWorkDir(source, dest, snapshotExclusions, softLimitBytes, baseline, true),
+          softLimitBytes,
+          workspaceRoot,
         )
       : undefined;
   const executionBackend: ExecutionBackend =
@@ -1528,6 +1537,8 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
             ? path.join(runSandboxesRoot, safeRun, 'main')
             : path.join(runSandboxesRoot, safeRun, 'workers', safeMember);
         const metaPath = path.join(memberDir, 'meta.json');
+        if (softLimitBytes !== undefined && !(await readStoredSandbox(memberDir)))
+          await inventory(workspaceRoot, dataDir, false, softLimitBytes);
 
         const inheritedSubpath =
           params.workSubpath ??
@@ -1713,6 +1724,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           ...(!readonly
             ? {
                 outputState: 'pending' as const,
+                ...(softLimitBytes !== undefined ? { outputLimit: softLimitBytes } : {}),
                 ...(baselineHash ? { baselineHash } : {}),
                 outputDirectories: previous?.outputDirectories ?? sandboxConfig.outputs ?? ['deliverables'],
               }
@@ -2094,6 +2106,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         status,
         entry.meta.outputDirectories ?? ['deliverables'],
         baseline,
+        entry.meta.outputLimit,
       );
       const updated: SandboxMetaRecord = {
         ...entry.meta,
@@ -2103,7 +2116,10 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       await writeMetaAtomic(entry.metaPath, updated);
       entry.meta = updated;
       if (baseline) await unlink(path.join(entry.memberDir, 'inputs.json')).catch(() => {});
-    } catch {
+    } catch (error) {
+      const outputFailure = (error as NodeJS.ErrnoException).code ?? 'ARTIFACT_SAVE_FAILED';
+      if (entry.meta.status !== 'running')
+        await writeMetaAtomic(entry.metaPath, { ...entry.meta, outputFailure }).catch(() => {});
       logger.error(
         { code: 'ARTIFACT_SAVE_FAILED', runId: entry.meta.runId },
         'Output verification failed. Keeping sandbox files.',

@@ -95,7 +95,7 @@ jobs:
         if: runner.os == 'Windows' && matrix.suite == '1/2'
         run: |
           pnpm build:native
-          node scripts/native-sandbox-smoke.mjs
+          node scripts/native-sandbox-smoke.mjs 101 --compat
           python -B scripts/verify-native-pack.py
       - name: Check the npm CLI tarball
         if: runner.os == 'Linux' && matrix.suite != '2/2'

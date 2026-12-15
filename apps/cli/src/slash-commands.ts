@@ -172,7 +172,7 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
     ],
   },
   { command: '/sandbox', summary: '查看当前沙箱与容器状态', takesArgs: false },
-  { command: '/permissions', summary: '查看审批设置、执行环境和文件去向', takesArgs: false },
+  { command: '/permissions', summary: '查看和收紧工作区权限、撤销授权', takesArgs: true },
   { command: '/artifacts', summary: '查看本会话已保存的成果与导出方法', takesArgs: true },
   { command: '/new', summary: '新建并切换到新会话', takesArgs: true },
   {
@@ -952,8 +952,17 @@ export async function handleSlashCommand(
       });
     }
     case '/permissions': {
+      if (state.member) {
+        hooks.writeLine('请返回主会话管理权限。');
+        return 'continue';
+      }
+      const { permissionsText } = await import('./permissions-cli.js');
       if (args.length) {
-        hooks.writeLine('查看权限用 /permissions，修改下一次任务的审批设置用 /permission。');
+        try {
+          hooks.writeLine(permissionsText(state.workdir, args));
+        } catch (error) {
+          hooks.writeLine(error instanceof Error ? error.message : '无法更新权限。');
+        }
         return 'continue';
       }
       return presentReadOnly(hooks, '权限与隔离', async () => {
@@ -980,7 +989,8 @@ export async function handleSlashCommand(
           location,
           ...(sb?.reason ? [sb.reason] : []),
           '',
-          '/permission  调整审批设置，不会改变正在执行的任务',
+          permissionsText(state.workdir, []),
+          '/permission  调整下一次提交的审批设置',
           '/artifacts   查看本会话保存的文件',
         ].join('\n');
       });

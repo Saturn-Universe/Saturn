@@ -42,7 +42,7 @@ export function selectBackend(config: SandboxConfig) {
     config.kvm ||
     config.tmpfsSizeMb ||
     config.readonlyMounts?.length ||
-    config.resources ||
+    (config.resources && Object.keys(config.resources).some((k) => k !== 'diskSoftLimitMb')) ||
     config.allowTargetServices ||
     config.workerAllowTargetServices ||
     config.maxTargetsPerRun ||

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, lstat, mkdir, open, opendir, readFile, realpath, unlink } from 'node:fs/promises';
+import { link, lstat, mkdir, open, opendir, readFile, realpath, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { RuntimeError } from '@saturn-universe/core';
 import { artifactObjectsDirectory } from './artifacts.js';
@@ -117,7 +117,10 @@ export async function saveDeliverables(
   status: string,
   outputs: readonly string[],
   baseline?: ReadonlyMap<string, string>,
+  limit?: number,
+  selected?: string,
 ) {
+  let bytes = 0;
   const files: Delivery['files'][number][] = [];
   const declared = new Set(outputs.map(segment));
   if (!(await sandboxDirectoryExists(root, root))) invalid('Output workspace missing');
@@ -125,7 +128,9 @@ export async function saveDeliverables(
   let ready = false;
   async function walk(parent: string, relative: string) {
     for await (const entry of await opendir(parent)) {
-      if (!relative && !baseline && !declared.has(entry.name)) continue;
+      if (selected !== undefined) {
+        if ((relative ? relative + '/' : '') + entry.name !== selected) continue;
+      } else if (!relative && !baseline && !declared.has(entry.name)) continue;
       if (
         !declared.has((relative || entry.name).split('/')[0]!) &&
         (/^(?:\.git|\.saturn)$/i.test(entry.name) || /^\.env/i.test(entry.name) || entry.isSymbolicLink())
@@ -134,6 +139,7 @@ export async function saveDeliverables(
       const name = relative ? relative + '/' + segment(entry.name) : segment(entry.name);
       const source = path.join(parent, entry.name);
       const info = await lstat(source);
+      if (selected !== undefined && !info.isFile()) invalid('Expected a regular file');
       if (info.isDirectory()) {
         await walk(source, name);
         continue;
@@ -141,6 +147,9 @@ export async function saveDeliverables(
       if (!info.isFile() || info.nlink !== 1) invalid('Unsafe output; retaining workspace');
       if (baseline?.get(name) === fingerprint(info) && !declared.has(name.split('/')[0]!)) continue;
       if (files.length >= 10000) invalid('Output inventory limit reached; retaining workspace');
+      bytes += info.size;
+      if (limit !== undefined && bytes > limit)
+        throw new RuntimeError('SANDBOX_DISK_LIMIT_EXCEEDED', 'Output limit reached; workspace retained');
       if (!ready) {
         await directory(data, dir);
         ready = true;
@@ -152,7 +161,13 @@ export async function saveDeliverables(
       files.push({ name, ...stored });
     }
   }
-  await walk(root, '');
+  if (selected !== undefined) {
+    const parts = selected.split('/').map(segment);
+    parts.pop();
+    const dir = path.join(root, ...parts);
+    if (!(await sandboxDirectoryExists(root, dir))) invalid('Missing output');
+    await walk(dir, parts.join('/'));
+  } else await walk(root, '');
   if (!files.length) return undefined;
   files.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const body = JSON.stringify({
@@ -165,11 +180,17 @@ export async function saveDeliverables(
   });
   const id = hash(body);
   await directory(data, receipts(data));
+  try {
+    await loadReceipt(data, id + '.json');
+    return id;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
   await publish(receipts(data), async (f) => {
     await f.writeFile(body);
-    return id + '.json';
+    return receiptName(id, owner.sessionId);
   });
-  await readDelivery(data, id);
+  await loadReceipt(data, receiptName(id, owner.sessionId));
   return id;
 }
 
@@ -177,40 +198,170 @@ export function fingerprint(info: import('node:fs').Stats) {
   return [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs].join(':');
 }
 
-export async function readDelivery(data: string, id: string): Promise<Delivery> {
-  if (!digestPattern.test(id) || !(await sandboxDirectoryExists(data, receipts(data))))
-    invalid('Invalid delivery ID');
-  const filename = path.join(receipts(data), id + '.json');
+// v2 filenames keep the exact 69-character footprint of v1. The tag is
+// only a negative filter. Verify the full SHA-256 and owner in the body.
+const oldName = /^[a-f0-9]{64}\.json$/;
+const scopedName = /^w[a-f0-9]{11}[0-9a-v]{52}\.json$/;
+const tag = (session?: string) => 'w' + hash(JSON.stringify(session ?? null)).slice(0, 11);
+const suffix = (id: string) =>
+  BigInt('0x' + id)
+    .toString(32)
+    .padStart(52, '0') + '.json';
+const receiptName = (id: string, session?: string) => tag(session) + suffix(id);
+
+async function loadReceipt(data: string, name: string): Promise<Delivery> {
+  const filename = path.join(receipts(data), name);
   if (!(await lstat(filename)).isFile()) invalid('Invalid receipt');
   const body = await readFile(filename, 'utf8');
-  if (hash(body) !== id) invalid('Receipt digest mismatch');
-  const record = JSON.parse(body) as Delivery;
-  if (!Array.isArray(record.files)) invalid('Invalid receipt');
+  const id = hash(body);
+  let record: Delivery;
+  try {
+    record = JSON.parse(body);
+  } catch {
+    invalid('Invalid receipt');
+  }
+  if (
+    !record ||
+    !Array.isArray(record.files) ||
+    typeof record.memberId !== 'string' ||
+    typeof record.runId !== 'string' ||
+    typeof record.agentSessionId !== 'string' ||
+    typeof record.status !== 'string' ||
+    (record.sessionId !== undefined && typeof record.sessionId !== 'string')
+  )
+    invalid('Invalid receipt');
+  if (name !== id + '.json' && name !== receiptName(id, record.sessionId)) invalid('Receipt digest mismatch');
   for (const f of record.files) {
-    if (!digestPattern.test(f.sha256) || !Number.isSafeInteger(f.size) || f.size < 0)
+    if (
+      !f ||
+      typeof f.name !== 'string' ||
+      typeof f.sha256 !== 'string' ||
+      !digestPattern.test(f.sha256) ||
+      !Number.isSafeInteger(f.size) ||
+      f.size < 0
+    )
       invalid('Invalid file reference');
     f.name.split('/').forEach(segment);
   }
   return { ...record, id };
 }
 
-// Browsers can explicitly request partial results. Storage accounting and
-// other callers must still fail if a receipt is unreadable.
-export async function* listDeliveries(data: string, onInvalid?: () => void, signal?: AbortSignal) {
-  signal?.throwIfAborted();
-  if (!(await sandboxDirectoryExists(data, receipts(data)))) return;
-  for await (const entry of await opendir(receipts(data))) {
-    signal?.throwIfAborted();
-    if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/.test(entry.name)) continue;
+export async function readDelivery(data: string, id: string, session?: string): Promise<Delivery> {
+  if (!digestPattern.test(id) || !(await sandboxDirectoryExists(data, receipts(data))))
+    invalid('Invalid delivery ID');
+  // Session-aware callers can address both versions directly. Only an
+  // unscoped ID lookup needs to enumerate scoped filenames.
+  if (session !== undefined) {
     let receipt: Delivery;
     try {
-      receipt = await readDelivery(data, entry.name.slice(0, -5));
+      receipt = await loadReceipt(data, receiptName(id, session));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      receipt = await loadReceipt(data, id + '.json');
+    }
+    if (receipt.sessionId !== session) invalid('Receipt ownership mismatch');
+    return receipt;
+  }
+  try {
+    return await loadReceipt(data, id + '.json');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+  }
+  const tail = suffix(id);
+  for await (const entry of await opendir(receipts(data))) {
+    if (entry.name.endsWith(tail) && scopedName.test(entry.name)) return loadReceipt(data, entry.name);
+  }
+  return invalid('Missing receipt');
+}
+
+// Explicit offline upgrade, one verified rename at a time. Browsing never
+// mutates historical records. Interrupted upgrades can safely resume.
+export async function upgradeDeliveryNames(data: string, legacy = false, check?: () => void) {
+  let upgraded = 0;
+  const dir = receipts(data);
+  if (await sandboxDirectoryExists(data, dir)) {
+    for await (const entry of await opendir(dir)) {
+      if (!(legacy ? scopedName : oldName).test(entry.name)) continue;
+      const r = await loadReceipt(data, entry.name);
+      const dest = path.join(dir, legacy ? r.id + '.json' : receiptName(r.id, r.sessionId));
+      try {
+        await lstat(dest);
+        invalid('Destination already exists');
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+      }
+      check?.();
+      await rename(path.join(dir, entry.name), dest);
+      upgraded++;
+    }
+    if (upgraded) await syncDirectory(dir);
+  }
+  return { upgraded };
+}
+
+export async function* listDeliveries(
+  data: string,
+  onInvalid?: () => void,
+  signal?: AbortSignal,
+  session?: string,
+) {
+  signal?.throwIfAborted();
+  if (!(await sandboxDirectoryExists(data, receipts(data)))) return;
+  const prefix = session === undefined ? undefined : tag(session);
+  for await (const entry of await opendir(receipts(data))) {
+    signal?.throwIfAborted();
+    if (!oldName.test(entry.name)) {
+      if (!scopedName.test(entry.name) || (prefix && !entry.name.startsWith(prefix))) continue;
+    }
+    let receipt: Delivery;
+    try {
+      receipt = await loadReceipt(data, entry.name);
     } catch (error) {
       if (!onInvalid || !(error instanceof RuntimeError && error.code === 'ARTIFACT_INVALID')) throw error;
       onInvalid();
       continue;
     }
-    yield receipt;
+    if (session === undefined || receipt.sessionId === session) yield receipt;
+  }
+}
+
+// A Board caller chooses an index, never an object key or a Host path.
+export async function deliveryChunk(
+  data: string,
+  id: string,
+  index: number,
+  offset: number,
+  session?: string,
+) {
+  const r = await readDelivery(data, id, session);
+  const file = r.files[index];
+  if (
+    !file ||
+    !Number.isSafeInteger(offset) ||
+    offset < 0 ||
+    offset > file.size ||
+    !(await sandboxDirectoryExists(data, objects(data)))
+  )
+    invalid('Invalid delivery range');
+  const source = path.join(objects(data), file.sha256);
+  const info = await lstat(source);
+  if (!info.isFile() || info.nlink !== 1 || info.size !== file.size) invalid('Invalid object');
+  const handle = await open(source, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    if (fingerprint(info) !== fingerprint(await handle.stat())) invalid('Object changed');
+    const buf = Buffer.alloc(Math.min(file.size - offset, 192 * 1024));
+    const { bytesRead } = await handle.read(buf, 0, buf.length, offset);
+    if ((!bytesRead && offset < file.size) || fingerprint(info) !== fingerprint(await handle.stat()))
+      invalid('Object changed');
+    return {
+      name: file.name,
+      size: file.size,
+      sha256: file.sha256,
+      offset,
+      base64: buf.subarray(0, bytesRead).toString('base64'),
+    };
+  } finally {
+    await handle.close();
   }
 }
 
@@ -259,8 +410,44 @@ export async function recoverWorkingFile(work: string, relative: string, destina
 }
 
 // Export only into a new directory. Never overwrite a user file or follow a link.
-export async function verifyDelivery(data: string, id: string, destination?: string) {
-  const receipt = await readDelivery(data, id);
+export async function verifyDelivery(data: string, id: string, destination?: string, session?: string) {
+  const receipt = await readDelivery(data, id, session);
+  return checkDelivery(data, receipt, destination);
+}
+
+// Read and validate the receipt once during inventory, even when only its
+// content objects survive. Do not retain full manifests while paging.
+export async function* checkSavedDeliveries(data: string, session?: string, run?: string, member?: string) {
+  let failed = false;
+  for await (const r of listDeliveries(
+    data,
+    () => {
+      failed = true;
+    },
+    undefined,
+    session,
+  )) {
+    if ((run && run !== r.runId) || (member && member !== r.memberId)) continue;
+    let valid = true;
+    try {
+      await checkDelivery(data, r);
+    } catch {
+      valid = false;
+    }
+    yield {
+      receipt: r.id,
+      runId: r.runId,
+      memberId: r.memberId,
+      ...(r.sessionId ? { sessionId: r.sessionId } : {}),
+      state: valid ? 'verified' : 'unverified',
+      location: '',
+      bytes: r.files.reduce((n, f) => n + f.size, 0),
+    };
+  }
+  if (failed) yield { state: 'unverified', location: '', reason: 'ARTIFACT_INVALID' };
+}
+
+async function checkDelivery(data: string, receipt: Delivery, destination?: string) {
   if (!(await sandboxDirectoryExists(data, objects(data)))) invalid('Missing output store');
   const check = async (f: Delivery['files'][number], out?: import('node:fs/promises').FileHandle) => {
     const actual = await transfer(path.join(objects(data), f.sha256), out, true);

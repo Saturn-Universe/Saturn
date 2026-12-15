@@ -16,6 +16,14 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./copy-inventory": {
+      "types": "./dist/copy-inventory.d.ts",
+      "import": "./dist/copy-inventory.js"
+    },
+    "./local-access": {
+      "types": "./dist/local-access.d.ts",
+      "import": "./dist/local-access.js"
+    },
     "./deliverables": {
       "types": "./dist/deliverables.d.ts",
       "import": "./dist/deliverables.js"

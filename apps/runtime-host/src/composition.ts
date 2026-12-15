@@ -1,4 +1,5 @@
 import { sessionQueue } from './session-queue.js';
+import { localAccess } from '@saturn-universe/storage/local-access';
 import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { realpath, stat } from 'node:fs/promises';
 import { randomUUID, createHash } from 'node:crypto';
@@ -623,6 +624,7 @@ async function assembleRuntime(
         : [{ role, ...base }, ...variants];
     });
   }
+  const access = localAccess(root);
   const executor = createToolExecutor({
     logger,
     registry,
@@ -632,6 +634,18 @@ async function assembleRuntime(
     environment,
     journal,
     policy: tools.policy,
+    restrictAccess: (request, env, base) =>
+      access.restrict(
+        request,
+        {
+          sessionId: env.route.sessionId,
+          mode: activeMode.ref,
+          main: agentExecutionRole(env.config, env.membership) === 'main' && !env.membership?.searchBranchId,
+          sandboxRoot: () => saturnSandbox?.executionBackend.resolveContext(root, env.route).effectiveRoot,
+          isolated: saturnSandbox?.isAgentIsolated(env.route.runId, env.route.agentSessionId) ?? false,
+        },
+        base,
+      ),
     hooks,
     onOperatorRequest: workers.watchOperatorRequest,
     async toolPermitScope(env) {
@@ -1666,6 +1680,23 @@ async function assembleRuntime(
           !boardGrants.allows(runId, command.grant)
         )
           throw new RuntimeError('REMOTE_FORBIDDEN', 'Board action is not authorized for this Run');
+        if (
+          action.kind === 'artifacts_list' ||
+          action.kind === 'artifacts_verify' ||
+          action.kind === 'artifacts_export'
+        ) {
+          if (process.env.SATURN_BOARD_ARTIFACTS !== '1' || request.memberScope?.agentTargets)
+            throw new RuntimeError('REMOTE_FORBIDDEN', 'Board delivery access disabled');
+          const { boardDeliveries } = await import('./board-deliveries.js');
+          return boardDeliveries(
+            workspaceDataDir(root),
+            runId,
+            await store.runSessionId(runId),
+            action,
+            () => boardGrants.allows(runId, command.grant),
+            requestSignal,
+          );
+        }
         const delegated = { ...request, commandId: `board:${request.commandId}` as typeof request.commandId };
         const key = `member:${hash([actor.memberId, delegated.commandId])}`;
         if (action.kind === 'approval') {
