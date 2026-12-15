@@ -21,6 +21,7 @@ export async function attach(
   cursor: string;
   status?: TerminalRunStatus | 'paused';
   pauseReason?: string;
+  deliveryOutcome?: RunProgressPage['deliveryOutcome'];
   completionWarning?: RunProgressPage['completionWarning'];
   detached?: boolean;
 }> {
@@ -95,6 +96,7 @@ export async function attach(
           cursor,
           status: page.status,
           ...(page.pauseReason ? { pauseReason: page.pauseReason } : {}),
+          ...(page.deliveryOutcome ? { deliveryOutcome: page.deliveryOutcome } : {}),
           ...(page.completionWarning ? { completionWarning: page.completionWarning } : {}),
         };
       if (page.hasMore) continue;

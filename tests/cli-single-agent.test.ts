@@ -1265,10 +1265,7 @@ it('recovers a managed process across Host restart and continues reading and wri
             .at(-1)?.call_id,
       );
     expect(previousCallIds).toEqual([undefined, 'shell', 'write_process', 'read_process', 'stop_process']);
-    expect(f.fixture.completionReviews).toHaveLength(1);
-    const review = f.fixture.completionReviews[0]?.body;
-    expect(review?.instructions).toContain('strict completion verifier');
-    expect(review?.tools ?? []).toEqual([]);
+    expect(f.fixture.completionReviews).toHaveLength(0);
     expect(facts(f.root).some((event: any) => event.event_type === 'tool.call.outcome_unknown')).toBe(false);
   } finally {
     await f.close();

@@ -1,0 +1,60 @@
+import { MessageChannel, receiveMessageOnPort, Worker } from 'node:worker_threads';
+
+// Saturn writes single-segment Zstd frames. For multi-segment frames the
+// content size follows the window descriptor. Unknown sizes take the bounded
+// path too. The header is only a routing hint, never an allocation size.
+export function largeLegacyCheckpoint(input: Buffer): boolean {
+  if (input.length < 10) return false;
+  const descriptor = input[4]!;
+  const sizeCode = descriptor >> 6;
+  const single = Boolean(descriptor & 32);
+  if (sizeCode === 0) return !single;
+  if (sizeCode === 1) return false;
+  if (sizeCode === 3 || descriptor & 3) return true;
+  return input.readUInt32LE(single ? 5 : 6) >= 16 * 1024 * 1024;
+}
+
+type Part = { boundary: number; data: Uint8Array } | { digest: string; bytes: number } | { error: true };
+
+export function readLargeLegacyCheckpoint(compressed: Buffer) {
+  const pending = new Int32Array(new SharedArrayBuffer(4));
+  const { port1, port2 } = new MessageChannel();
+  const worker = new Worker(new URL('./legacy-inflate.js', import.meta.url), {
+    workerData: { compressed, pending, port: port2 },
+    transferList: [port2],
+  });
+  worker.on('error', () => {}); // Startup failure is handled by the synchronous timeout below.
+  const state: Record<string, unknown> = Object.create(null);
+  const decoder = new TextDecoder('utf8', { fatal: true, ignoreBOM: true });
+  let current: string | undefined;
+  try {
+    for (;;) {
+      if (Atomics.wait(pending, 0, 0, 30000) === 'timed-out') throw new Error('checkpoint decoder stalled');
+      const part = receiveMessageOnPort(port1)?.message as Part | undefined;
+      Atomics.sub(pending, 0, 1);
+      Atomics.notify(pending, 0);
+      if (!part || 'error' in part) throw new Error('invalid checkpoint stream');
+      if ('digest' in part) return { state, ...part };
+      const { boundary, data } = part;
+
+      // A cut replaces one comma with closing and opening braces. Both
+      // sides must contain a member, otherwise a trailing comma could pass.
+      const parsed = JSON.parse(decoder.decode(data));
+      const keys = Object.keys(parsed);
+      if (keys.length !== 1) throw new Error('invalid checkpoint member');
+      const key = current ?? keys[0]!;
+      const value = parsed[keys[0]!];
+      if (current !== undefined || boundary === 2) {
+        if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.keys(value).length)
+          throw new Error('invalid checkpoint collection');
+        const collection = current === undefined ? Object.create(null) : state[key];
+        Object.assign(collection, value);
+        state[key] = collection;
+      } else state[key] = value;
+      current = boundary === 2 ? key : undefined;
+    }
+  } finally {
+    port1.close();
+    void worker.terminate();
+  }
+}

@@ -584,6 +584,21 @@ export function renderModelFailure(event: RenderProgressEvent): string {
   ].join(' · ');
 }
 
+function deliveryFailure(error: RenderProgressEvent['error']) {
+  if (error?.code === 'COMPLETION_BLOCKED') return '任务受阻 · ' + (error.message ?? error.code);
+  if (error?.code !== 'COMPLETION_UNVERIFIED') return;
+  switch (error.message) {
+    case 'edited_verification_failed':
+      return '部分完成 · 已修改文件，验证未通过';
+    case 'unverified_edits':
+      return '未验证 · 修改后没有完成检查';
+    case 'verification_unconfirmed':
+      return '未验证 · 无法确认检查命令的退出状态';
+    case 'verification_failed':
+      return '验证失败 · 请查看检查输出';
+  }
+}
+
 export function renderProgressEvent(event: RenderProgressEvent): string | undefined {
   if (isHiddenToolEvent(event)) return;
   const actor = event.memberId ? `:${event.memberId}` : '';
@@ -698,6 +713,8 @@ export function renderProgressEvent(event: RenderProgressEvent): string | undefi
     case 'run.failed':
     case 'turn.failed':
     case 'step.failed':
+      if (event.type === 'run.failed' && deliveryFailure(event.error))
+        return red('[Run]') + ' ' + deliveryFailure(event.error);
       if (event.type === 'step.failed' && event.error?.code === 'steered') return;
       return event.error
         ? `${red(`[Error${actor}]`)} ${formatDiagnosticReference(event.error)}${event.error.message ? ` · ${event.error.message}` : ''}`
@@ -1280,6 +1297,8 @@ export function renderConversationEvent(event: RenderProgressEvent): Conversatio
         detail: `${rendered ?? '[Approval]'} ${event.toolName ?? ''} (${event.toolCallId ?? ''})`,
       };
     case 'run.failed': {
+      const delivery = deliveryFailure(event.error);
+      if (delivery) return { text: delivery, tone: 'warn' };
       const label = event.limit
         ? {
             modelAttempts: '模型请求',

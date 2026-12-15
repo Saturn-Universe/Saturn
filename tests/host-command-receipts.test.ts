@@ -127,6 +127,7 @@ it('rolls back v2 identity with events, heads, checkpoint and receipt and preser
     if (!preparedConfig) throw new Error('Missing the resolved configuration for the legacy receipt');
     // Version-one Hosts stored complete caller limits and did not record per-field override intent.
     const {
+      executionPolicy: _policy, // v1 receipts predate per-Run execution policies.
       runtimeOverrides: _overrides,
       teamMaxConcurrency: _teamCap,
       workerSoftCheckpointMs: _workerSoftCheckpoint,

@@ -1879,7 +1879,8 @@ it.each(['unbound', 'pre-guidance'] as const)(
       const { config } = await f.store.environmentReader.load(runId);
       expect(config.toolSetVersion).toBe('6');
       expect(config.toolSnapshot).toBeUndefined();
-      const { pluginBindings, ...base } = config;
+      const { pluginBindings, executionPolicy, ...base } = config;
+      expect(executionPolicy).toBe('standard');
       const { derived: _derived, ...bindings } = pluginBindings!;
       const legacy =
         kind === 'unbound'
@@ -1929,6 +1930,9 @@ it.each(['unbound', 'pre-guidance'] as const)(
       );
       expect(f.fixture.requests[1]?.body.tools).toEqual(expected);
       const instructions = String(f.fixture.requests[1]?.body.instructions);
+      expect(f.fixture.requests[0]?.body.instructions).toContain('Default execution');
+      expect(instructions).toContain('Execution discipline:');
+      expect(instructions).not.toContain('Default execution');
       expect(instructions).toContain('<environment_context>');
       expect(instructions.includes('Workspace files:')).toBe(kind === 'unbound');
     } finally {

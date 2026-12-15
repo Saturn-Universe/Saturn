@@ -621,6 +621,8 @@ function output(value: CliOutput, destination: NodeJS.WritableStream = process.s
   if (result.compacted === false)
     destination.write('No eligible history to compact. Recent conversation was kept.\n');
   if (result.pauseReason) destination.write('Paused: ' + result.pauseReason + '\n');
+  if (result.deliveryOutcome && result.deliveryOutcome !== result.status)
+    field('Delivery', result.deliveryOutcome, 'deliveryOutcome=' + result.deliveryOutcome);
   if (result.completionWarning)
     destination.write('Completion warning: ' + result.completionWarning.message + '\n');
   if (result.error) process.stderr.write(formatDiagnosticReference(result.error) + '\n');

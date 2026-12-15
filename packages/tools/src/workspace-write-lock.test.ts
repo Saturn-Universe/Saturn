@@ -219,12 +219,14 @@ it('holds every patch target during I/O and lets unrelated files be written', as
   }
 });
 
-it('keeps nested Host worker assignments on one write queue and lets siblings proceed', async () => {
+it.each(['project', 'assets'])('serializes overlapping %s assignments', async (location) => {
   const root = await makeTempDir('host-scoped-write-lock-');
+  const base = location === 'project' ? root : await makeTempDir('external-assets-');
   const scope = new Map([
-    ['sess-a', path.join(root, 'task-a')],
-    ['sess-child', path.join(root, 'task-a', 'child')],
-    ['sess-b', path.join(root, 'task-b')],
+    ['sess-a', path.join(base, 'task-a')],
+    ['sess-peer', path.join(base, 'task-a')],
+    ['sess-child', path.join(base, 'task-a', 'child')],
+    ['sess-b', path.join(base, 'task-b')],
   ]);
   await Promise.all([...scope.values()].map((directory) => mkdir(directory, { recursive: true })));
   const executionBackend = createHostExecutionBackend(
@@ -265,15 +267,20 @@ it('keeps nested Host worker assignments on one write queue and lets siblings pr
     await expect(
       start.handler.resolveResources!(processInput, root, workerContext(root, 'child')),
     ).resolves.toEqual([await realpath(process.execPath), await realpath(scope.get('sess-child')!)]);
+    const peer = invoke('peer', 'peer.txt');
     const child = invoke('child', 'child.txt');
     const sibling = invoke('b', 'sibling.txt');
-    writes.push(child, sibling);
+    writes.push(peer, child, sibling);
     await expect(sibling).resolves.toMatchObject({ outcome: { status: 'success' } });
     await expect(readFile(path.join(scope.get('sess-b')!, 'sibling.txt'), 'utf8')).resolves.toBe('b');
+    const peerFile = path.join(scope.get('sess-a')!, 'peer.txt');
+    await expect(readFile(peerFile, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
     const childFile = path.join(scope.get('sess-child')!, 'child.txt');
     await expect(readFile(childFile, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
     release();
     await expect(first).resolves.toMatchObject({ outcome: { status: 'success' } });
+    await expect(peer).resolves.toMatchObject({ outcome: { status: 'success' } });
+    await expect(readFile(peerFile, 'utf8')).resolves.toBe('peer');
     await expect(child).resolves.toMatchObject({ outcome: { status: 'success' } });
     await expect(readFile(childFile, 'utf8')).resolves.toBe('child');
   } finally {

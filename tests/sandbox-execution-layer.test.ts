@@ -534,6 +534,109 @@ backend = "host"
     }
   });
 
+  it.skipIf(process.platform !== 'linux')(
+    'overlaps independent Host shells in external Session assets and follows yielded processes',
+    async () => {
+      const ids = Array.from({ length: 5 }, (_, i) => 'doc-' + i);
+      const started = new Set<string>();
+      const finished = new Set<string>();
+      let poll = 0;
+      const f = await createSandboxHarness(
+        (body) => {
+          const id = /Bound workSubpath: (doc-\d+)/u.exec(environmentText(body))?.[1];
+          if (!id) return { response: nativeResponse() };
+          if (!started.has(id)) {
+            started.add(id);
+            // The barrier can be crossed only by five live shells. Bound it so regressions fail promptly.
+            const command = [
+              'date +%s%N > start',
+              'for i in $(seq 1 100); do set -- ../doc-*/start; [ "$#" -eq 5 ] && break; sleep 0.05; done',
+              ...(id === 'doc-4' ? ['sleep 0.5'] : []),
+              'tr a-z A-Z < input.txt > output.txt',
+              'date +%s%N > end',
+            ].join('\n');
+            return {
+              delayMs: 800,
+              response: nativeResponse([
+                callItem(
+                  'shell',
+                  JSON.stringify({ command, ...(id === 'doc-4' ? { yield_ms: 0 } : {}) }),
+                  id,
+                ),
+              ]),
+            };
+          }
+          const inputs = body.input as { type: string; output?: string }[];
+          const last = inputs.filter(({ type }) => type === 'function_call_output').at(-1)?.output ?? '';
+          const handle = /Process (\S+): running/u.exec(last)?.[1];
+          if (handle)
+            return {
+              response: nativeResponse([
+                callItem(
+                  'read_process',
+                  JSON.stringify({ process_id: handle, wait_ms: 1000 }),
+                  'poll-' + poll++,
+                ),
+              ]),
+            };
+          if (/Process exit: 0|: exited \(exit code 0/u.test(last)) finished.add(id);
+          return { response: nativeResponse() };
+        },
+        { mode: 'default@1' },
+      );
+      try {
+        await writeFile(
+          f.configFile,
+          (await readFile(f.configFile, 'utf8')) +
+            `
+[run_defaults]
+max_parallel_tools = 4
+[modes."default@1".team]
+max_concurrency = 5
+[modes."default@1".sandbox]
+backend = "host"
+scope = "per_run_and_worker"
+`,
+        );
+        await f.start();
+        const { workspaceId, sessionId } = await f.createWorkspaceAndSession();
+        const { assetsDir } = resolveSessionPaths(f.root, sessionId);
+        for (const id of ids) {
+          await mkdir(path.join(assetsDir, id), { recursive: true });
+          await writeFile(path.join(assetsDir, id, 'input.txt'), id);
+        }
+        const { runId } = (await f.send({
+          type: 'run.submit',
+          input: {
+            workspaceId,
+            sessionId,
+            permissionMode: 'full',
+            config: {
+              team: {
+                concurrency: 5,
+                members: ids.map((id) => ({ id, parent: 'main', task: 'Convert input', workSubpath: id })),
+              },
+            },
+            content: [{ type: 'text', text: 'Convert all inputs' }],
+          },
+        })) as { runId: RunId };
+        await f.waitFor(runId, 'completed', 20_000);
+        const times = await Promise.all(
+          ids.map(async (id) => {
+            const read = (file: string) => readFile(path.join(assetsDir, id, file), 'utf8');
+            expect(await read('output.txt')).toBe(id.toUpperCase());
+            return { start: BigInt(await read('start')), end: BigInt(await read('end')) };
+          }),
+        );
+        expect(times.every(({ start }) => times.every(({ end }) => start < end))).toBe(true);
+        expect(finished).toEqual(new Set(ids));
+        expect(poll).toBeGreaterThan(0);
+      } finally {
+        await f.close();
+      }
+    },
+  );
+
   it('uses the resolved Host Worker directory for tool calls and the environment prompt', async () => {
     let root = '';
     const workerToolOutputs: string[] = [];

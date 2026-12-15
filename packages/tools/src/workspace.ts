@@ -410,8 +410,13 @@ export function createWorkspaceTools(
     executionContext(workingDirectory, target).effectiveRoot;
   const enforceFileScope = (context: ResolvedExecutionContext): boolean =>
     context.kind === 'container' || context.hostWorkspaceRoot !== undefined;
-  const workspaceWriteRoot = (context: ResolvedExecutionContext): string =>
-    context.hostWorkspaceRoot ?? context.effectiveRoot;
+  // Session assets can live outside the project under SATURN_HOME. Use the
+  // canonical Host binding there so siblings don't all fall back to the same
+  // project lock. This schedules cooperating writers, not OS-level isolation.
+  const workspaceWriteRoot = ({ hostWorkspaceRoot, effectiveRoot }: ResolvedExecutionContext): string =>
+    hostWorkspaceRoot && isContainedPath(hostWorkspaceRoot, effectiveRoot)
+      ? hostWorkspaceRoot
+      : effectiveRoot;
   const processFenceOptions = (
     context: ToolContext,
     target: ResolvedExecutionContext,

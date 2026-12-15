@@ -169,6 +169,8 @@ ttl_hours = 24
 
 Use `backend = "host"` with `scope = "per_run_and_worker"` to give Workers separate working directories without a container daemon. The main agent continues working in the project directory. A Worker with `workSubpath` uses the matching Session assets directory when present, then the matching project directory. A Helper with no assignment inherits its parent Worker's directory. Saturn's file tools and command working directories follow that assignment. Shell commands execute with the Host account's OS permissions.
 
+Team concurrency limits active Workers. `max_parallel_tools` applies to each agent's turn. Workers assigned disjoint directories can run foreground shell commands concurrently. Equal or nested assignments share a write queue. The lock lasts until the command exits or returns a process handle, so wait for that process to finish before scheduling conflicting work. Host directories do not isolate processes or prevent writes to other paths.
+
 ### Container proxies and CA mounts
 
 For offline work, see the [native sandbox preview and output lifecycle](native-sandbox.md). To archive only a container's designated output directories, set `outputs = ["reports", "exports"]` under the Mode's sandbox table. Omitting this key enables automatic change collection for writable containers using `ttl` or `on_success`. Explicit directories must cover everything the user needs after cleanup.

@@ -257,6 +257,7 @@ export async function runProgress(
     ...(state.pauseReason ? { pauseReason: state.pauseReason } : {}),
     ...(state.pluginBlock ? { pluginBlock: { ...state.pluginBlock } } : {}),
     ...(state.completionGuardReason ? { completionGuardReason: state.completionGuardReason } : {}),
+    ...(state.deliveryOutcome ? { deliveryOutcome: state.deliveryOutcome } : {}),
     ...(state.completionWarning ? { completionWarning: { ...state.completionWarning } } : {}),
     cursor,
     through,
@@ -283,6 +284,7 @@ export async function runTimeline(
     status: run.status,
     ...(run.pluginBlock ? { pluginBlock: { ...run.pluginBlock } } : {}),
     ...(run.completionGuardReason ? { completionGuardReason: run.completionGuardReason } : {}),
+    ...(run.deliveryOutcome ? { deliveryOutcome: run.deliveryOutcome } : {}),
     ...(run.completionWarning ? { completionWarning: { ...run.completionWarning } } : {}),
     events: events.map((event) => {
       const row = progressEvent(event, new Map());
@@ -439,7 +441,9 @@ function progressEvent(event: RuntimeEvent, memberBySession: ReadonlyMap<string,
     const { code, diagnosticId, message } = event.payload.error;
     const detail =
       diagnosticId ||
-      ['COMPLETION_BLOCKED', 'COMPLETION_UNVERIFIED', 'COMPLETION_GUARD_FAILED'].includes(code)
+      ['COMPLETION_BLOCKED', 'COMPLETION_UNVERIFIED', 'COMPLETION_GUARD_FAILED', 'TOOL_NO_PROGRESS'].includes(
+        code,
+      )
         ? message
         : code === 'INVALID_TEAM_CONFIG'
           ? spawnTeamFailureMessage(message)

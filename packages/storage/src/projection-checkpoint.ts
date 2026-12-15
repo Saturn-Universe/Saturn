@@ -1,3 +1,4 @@
+import { largeLegacyCheckpoint, readLargeLegacyCheckpoint } from './legacy-checkpoint.js';
 import { compressStoredJson, decompressStoredJson, unpackStoredJson } from './stored-json.js';
 import {
   applyCheckpointDelta,
@@ -116,6 +117,11 @@ export function readCheckpoint(db: Database, generation: number, head: EventPosi
       const framed = decodeCheckpointFrames(row.snapshot_json);
       decoded = framed.state;
       bytes = framed.bytes;
+    } else if (Buffer.isBuffer(row.snapshot_json) && largeLegacyCheckpoint(row.snapshot_json)) {
+      const legacy = readLargeLegacyCheckpoint(row.snapshot_json);
+      decoded = legacy.state;
+      bytes = legacy.bytes;
+      digest = legacy.digest;
     } else {
       const serialized = Buffer.isBuffer(row.snapshot_json)
         ? decompressStoredJson(row.snapshot_json)

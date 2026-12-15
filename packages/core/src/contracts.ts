@@ -280,6 +280,8 @@ export interface ModeSummary {
 }
 
 export interface RunConfig {
+  /** Frozen by the Host. Absence retains the original continuation policy on replay. */
+  readonly executionPolicy?: 'standard';
   readonly remoteInitiated?: true;
   readonly nonInteractive?: true;
   readonly modeRef: string;
@@ -2186,7 +2188,18 @@ export interface WorkerBudgetState extends ModelTokenUsage {
   readonly turnsStarted: number;
 }
 
+export const deliveryOutcomes = [
+  'completed',
+  'partial',
+  'needs_input',
+  'blocked',
+  'unverified',
+  'failed',
+] as const;
+export type DeliveryOutcome = (typeof deliveryOutcomes)[number];
+
 export interface RunState extends ModelTokenUsage {
+  readonly deliveryOutcome?: DeliveryOutcome;
   readonly deliveries?: readonly Delivery[];
   readonly runId: RunId;
   readonly status: RunStatus;
@@ -2360,6 +2373,7 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
   readonly config?: Partial<
     Omit<
       RunConfig,
+      | 'executionPolicy'
       | 'remoteInitiated'
       | 'nonInteractive'
       | 'providerBinding'
@@ -2585,6 +2599,7 @@ export interface SessionExportPage {
 }
 
 type RunEventPage = Pick<RunStopDetails, 'pluginBlock'> & {
+  readonly deliveryOutcome?: DeliveryOutcome | undefined;
   readonly runId: string;
   readonly status: string;
   readonly completionGuardReason?: string | undefined;

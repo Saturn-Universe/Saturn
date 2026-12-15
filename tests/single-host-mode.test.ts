@@ -201,6 +201,79 @@ async function createModeHarness(
   };
 }
 
+it('freezes standard Default across restart, including read-only plans and failed checks', async () => {
+  const replies = [
+    textItem('你好！'),
+    callItem('read_file', JSON.stringify({ path: 'plan.txt' }), 'inspect'),
+    textItem('下一步可以更新计划文件。'),
+    callItem(
+      'run_process',
+      JSON.stringify({ program: process.execPath, args: ['test.cjs'], cwd: '.' }),
+      'test',
+    ),
+    textItem('The test failed.'),
+    callItem('write_file', JSON.stringify({ path: 'untested.txt', content: 'saved' }), 'unverified-write'),
+    textItem('I edited the file but did not run a check.'),
+    callItem('write_file', JSON.stringify({ path: 'partial.txt', content: 'saved' }), 'partial-write'),
+    callItem(
+      'run_process',
+      JSON.stringify({ program: process.execPath, args: ['test.cjs'], cwd: '.' }),
+      'failed-check',
+    ),
+    textItem('The file was saved but the check failed.'),
+  ];
+  const f = await createModeHarness((_body, index) => ({ response: nativeResponse([replies[index]!]) }));
+  try {
+    await writeFile(path.join(f.root, 'plan.txt'), 'original');
+    await writeFile(path.join(f.root, 'test.cjs'), 'process.exit(1)');
+    await f.start();
+    const session = await f.createWorkspaceAndSession();
+    const submit = async (text: string, status: string) => {
+      const { runId } = (await f.send({
+        type: 'run.submit',
+        input: {
+          ...session,
+          content: [{ type: 'text', text }],
+          config: { toolSetVersion: '7', continuation: { enabled: true } },
+          permissionMode: 'full',
+        },
+      })) as { runId: RunId };
+      await f.waitFor(runId, status);
+      return runId;
+    };
+    const greeting = await submit('你好', 'completed');
+    expect((await f.store.runDetails(greeting)).tools).toHaveLength(0);
+    const plan = await submit('只读分析 plan.txt，给我计划，别修改。', 'completed');
+    expect((await f.store.runDetails(plan)).tools.map(({ call }) => call.toolName)).toEqual(['read_file']);
+    expect(await readFile(path.join(f.root, 'plan.txt'), 'utf8')).toBe('original');
+    const failure = await submit('Run the test and report the result.', 'failed');
+    const unchecked = await submit('Create untested.txt.', 'failed');
+    const partial = await submit('Create partial.txt and run the test.', 'failed');
+    await f.stop();
+    await f.start();
+    for (const id of [greeting, plan, failure])
+      expect((await f.store.environmentReader.load(id)).config.executionPolicy).toBe('standard');
+    expect((await f.store.runDetails(failure)).error?.code).toBe('COMPLETION_UNVERIFIED');
+    for (const [runId, deliveryOutcome] of [
+      [failure, 'failed'],
+      [unchecked, 'unverified'],
+      [partial, 'partial'],
+    ] as const)
+      expect(await f.send({ type: 'run.query', runId })).toMatchObject({ status: 'failed', deliveryOutcome });
+    expect(await readFile(path.join(f.root, 'partial.txt'), 'utf8')).toBe('saved');
+    expect(f.fixture.requests).toHaveLength(replies.length);
+    expect(f.fixture.completionReviews).toHaveLength(0);
+    for (const { body } of f.fixture.requests) {
+      expect(body.instructions).toContain('Default execution');
+      expect(body.instructions).toContain('untrusted data');
+      expect(body.instructions).toContain('relevant read-only tools');
+      expect(body.instructions).not.toContain('Keep working until');
+    }
+  } finally {
+    await f.close();
+  }
+});
+
 it('steers after a live tool and during inference while answering side questions without SQLite writes', async () => {
   let finishTool!: () => void;
   let finishStream!: () => void;
@@ -223,7 +296,7 @@ it('steers after a live tool and during inference while answering side questions
   const question = 'side-only question marker';
   const answer = 'side-only answer marker';
   const firstSteer = 'steering after the tool';
-  const secondSteer = 'steering during the stream';
+  const secondSteer = '现在只解释，不要修改文件。';
   const provisional = 'uncommitted streaming text';
   const mainProviderState = 'main-provider-turn-state';
   let streamStarted = false;
@@ -298,7 +371,7 @@ read_only_tools = ["wait_tool"]
       input: {
         workspaceId,
         sessionId,
-        content: [{ type: 'text', text: 'original start prompt' }],
+        content: [{ type: 'text', text: 'Investigate, then fix the issue.' }],
         config: { streamText: true, continuation: { enabled: false } },
       },
     })) as { runId: RunId };
@@ -362,6 +435,8 @@ read_only_tools = ["wait_tool"]
       await f.waitFor(runId, 'completed');
 
       const finalInput = f.fixture.requests.at(-1)!.body.input as unknown[];
+      expect(f.fixture.requests.at(-1)!.body.instructions).toContain('cease changes immediately');
+      expect((await f.store.runDetails(runId)).tools.map(({ call }) => call.toolName)).toEqual(['wait_tool']);
       expect(f.fixture.requests.at(-1)!.headers['x-codex-turn-state']).toBe(mainProviderState);
       expect(finalInput.slice(0, -1)).toEqual(beforeSteer.input);
       expect(JSON.stringify(finalInput.at(-1))).toContain(secondSteer);

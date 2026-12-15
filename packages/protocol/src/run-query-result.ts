@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   approvalIdentity,
   approvalSummary,
+  deliveryOutcomeSchema,
   runResultIdentity,
   memberActorSchema,
   runStopDetailsSchema,
@@ -70,6 +71,7 @@ const toolDetails = z
 
 const runQueryResult = z.object({
   ...runResultIdentity,
+  deliveryOutcome: deliveryOutcomeSchema,
   deliveries: z
     .array(
       z.object({

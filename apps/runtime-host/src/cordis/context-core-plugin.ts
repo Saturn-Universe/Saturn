@@ -180,7 +180,17 @@ function createContextService(
                 },
               ],
             };
-          const prompt = [...base.prompt];
+          const prompt = base.prompt.map((section) =>
+            section.id === 'execution-policy' && input.config.executionPolicy === 'standard'
+              ? {
+                  ...section,
+                  text: resolvePromptOverride(
+                    buildExecutionPolicyPrompt('standard'),
+                    activeMode?.prompts?.executionPolicy,
+                  ),
+                }
+              : section,
+          );
           const visibleTools = await saturnTools.registry.specs(input.config);
           const includeReadonlyCommands = visibleTools.some(
             ({ canonicalName }) => canonicalName === 'run_readonly_command',

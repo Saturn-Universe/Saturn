@@ -1230,8 +1230,10 @@ it('injects host environment snapshot, updates todos via todo_write, and returns
 
     await expect
       .poll(async () => (await f.store.stateReader.run(run1.runId)).status, { timeout: 10000 })
-      .toBe('failed');
-    expect((await f.store.runDetails(run1.runId)).error?.code).toBe('COMPLETION_UNVERIFIED');
+      .toBe('completed');
+    expect((await f.store.runDetails(run1.runId)).deliveryOutcome).toBe('completed');
+    expect(f.fixture.requests).toHaveLength(2);
+    expect(f.fixture.completionReviews).toHaveLength(0);
 
     expect(seenInstructions[0]).toContain('Use read_file for a known path');
     expect(seenInstructions[0]).not.toContain('<environment_context>');
@@ -2356,59 +2358,72 @@ it('pages large shell output as plain text and filters with query via read_tool_
   }
 }, 25000);
 
-it('triggers verification-gated continuation turn on premature mid-task bail-out and completes after verification', async () => {
-  const seenInputs: string[] = [];
-  const f = await setupTeamHost(
-    (body, index) => {
-      const input = body.input as { type: string; call_id?: string; output?: string }[];
-      seenInputs.push(JSON.stringify(input));
-      if (index === 0) {
-        return call('read_file', { path: 'check.txt' }, 'read_check');
-      }
-      if (index === 1) {
-        return final('目前还不能确定最终状态，还需要继续检查该文件。', 'premature_bail');
-      }
-      if (index === 2) {
-        return call(
-          'shell',
-          {
-            command: `${process.platform === 'win32' ? 'findstr' : 'grep'} VERIFIED_OK check.txt`,
-          },
-          'verify_cmd',
-        );
-      }
-      return final('已通过只读命令核实：STATUS=VERIFIED_OK。', 'verified_final');
-    },
-    { workspaceTools: true },
-  );
-
-  try {
-    await writeFile(path.join(f.root, 'check.txt'), 'STATUS=VERIFIED_OK\n', 'utf8');
-    const { runId } = (await f.send({
-      type: 'run.submit',
-      input: {
-        workspaceId: f.workspaceId,
-        sessionId: f.sessionId,
-        content: [{ type: 'text', text: 'Inspect check.txt and verify STATUS.' }],
-        permissionMode: 'full',
+it.each([false, true])(
+  'keeps automatic continuation specific to the external Mode (external: %s)',
+  async (external) => {
+    const seenInputs: string[] = [];
+    const f = await setupTeamHost(
+      (body, index) => {
+        const input = body.input as { type: string; call_id?: string; output?: string }[];
+        seenInputs.push(JSON.stringify(input));
+        if (index === 0) {
+          return call('read_file', { path: 'check.txt' }, 'read_check');
+        }
+        if (index === 1) {
+          return final('目前还不能确定最终状态，还需要继续检查该文件。', 'premature_bail');
+        }
+        if (index === 2) {
+          return call(
+            'shell',
+            {
+              command: `${process.platform === 'win32' ? 'findstr' : 'grep'} VERIFIED_OK check.txt`,
+            },
+            'verify_cmd',
+          );
+        }
+        return final('已通过只读命令核实：STATUS=VERIFIED_OK。', 'verified_final');
       },
-    })) as { runId: RunId };
+      { workspaceTools: true, workerRouting: external },
+    );
 
-    await expect
-      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 15000 })
-      .toBe('completed');
+    try {
+      await writeFile(path.join(f.root, 'check.txt'), 'STATUS=VERIFIED_OK\n', 'utf8');
+      const { runId } = (await f.send({
+        type: 'run.submit',
+        input: {
+          workspaceId: f.workspaceId,
+          sessionId: f.sessionId,
+          content: [{ type: 'text', text: 'Inspect check.txt and verify STATUS.' }],
+          permissionMode: 'full',
+        },
+      })) as { runId: RunId };
 
-    expect(f.fixture.requests).toHaveLength(4);
-    expect(seenInputs[2]).toContain('use the available tools to implement and verify the remaining work');
-    const turns = await f.store.stateReader.turns(runId);
-    expect(turns).toHaveLength(2);
-    expect(turns.every((t) => t.status === 'completed')).toBe(true);
-    const checked = (await f.store.runDetails(runId)).tools.find(({ call }) => call.toolName === 'shell');
-    expect(checked?.result?.outcome).toMatchObject({ status: 'success', data: { exitCode: 0 } });
-  } finally {
-    await f.close();
-  }
-}, 25000);
+      await expect
+        .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 15000 })
+        .toBe('completed');
+
+      if (!external) {
+        expect(f.fixture.requests).toHaveLength(2);
+        expect(f.fixture.completionReviews).toHaveLength(0);
+        expect(await f.store.stateReader.turns(runId)).toHaveLength(1);
+        expect((await f.store.runDetails(runId)).tools.map(({ call }) => call.toolName)).toEqual([
+          'read_file',
+        ]);
+        return;
+      }
+      expect(f.fixture.requests).toHaveLength(4);
+      expect(seenInputs[2]).toContain('use the available tools to implement and verify the remaining work');
+      const turns = await f.store.stateReader.turns(runId);
+      expect(turns).toHaveLength(2);
+      expect(turns.every((t) => t.status === 'completed')).toBe(true);
+      const checked = (await f.store.runDetails(runId)).tools.find(({ call }) => call.toolName === 'shell');
+      expect(checked?.result?.outcome).toMatchObject({ status: 'success', data: { exitCode: 0 } });
+    } finally {
+      await f.close();
+    }
+  },
+  25000,
+);
 
 it('supports two-level team delegation when mode team.max_depth=2 and hides spawn_team at depth 2 and default max_depth=1', async () => {
   let w1Tools: string[] = [];

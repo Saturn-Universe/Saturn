@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { planContextWindow } from '@saturn-universe/context';
 import {
+  DEFAULT_MODE_REF,
   RuntimeError,
   agentExecutionRole,
   canonicalJson,
@@ -861,6 +862,7 @@ async function assembleRuntime(
         );
         const legacyTeamTools = parentSpawn !== undefined && ['1', '2', '3'].includes(parentSpawn.version);
         const {
+          executionPolicy,
           contextExtensions: _context,
           pluginBindings,
           toolSnapshot: _snapshot,
@@ -908,6 +910,7 @@ async function assembleRuntime(
         const compaction = modeChanged ? defaults.compaction : parent.compaction;
         config = {
           ...base,
+          ...(!modeChanged && executionPolicy ? { executionPolicy } : {}),
           model,
           providerBinding: binding,
           modeRef: activeMode.ref,
@@ -1992,6 +1995,9 @@ async function assembleRuntime(
             ? { ...selectedConfig, continuation: { enabled: false } }
             : {
                 ...selectedConfig,
+                ...(!previous && activeMode.builtin && activeMode.ref === DEFAULT_MODE_REF
+                  ? { executionPolicy: 'standard' as const }
+                  : {}),
                 ...(await freezeContextExtensions(root, activeMode, catalog?.skills, input.skillRefs)),
               };
           if (input.workingDirectoryUri) await checkWorkingDirectory(input.workingDirectoryUri);

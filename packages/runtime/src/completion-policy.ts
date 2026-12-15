@@ -61,7 +61,7 @@ interface RecordedToolCall {
   readonly arguments: ToolCall['arguments'];
   readonly status: 'success' | 'error' | 'denied' | 'cancelled' | 'pending';
   readonly failed: boolean;
-  readonly verification?: 'passed' | 'failed';
+  readonly verification?: 'passed' | 'failed' | 'unconfirmed';
   readonly substantive: boolean;
   readonly workspaceEdit: boolean;
   readonly blocker?: string;
@@ -111,10 +111,12 @@ export function createContinuationCompletionPolicy(
       if (result.status !== 'completed') return 'fail';
       if (state.status !== 'running' || !context?.surface) return 'complete';
 
+      const standard = context.config.executionPolicy === 'standard';
       const maxTurns =
         context.config.continuation?.maxTurns ?? context.maxContinuationTurns ?? defaultMaxTurns;
       const nowMs = now();
       const canContinue =
+        !standard &&
         context.config.continuation?.enabled !== false &&
         context.continuationTurnsUsed < maxTurns &&
         hasSufficientBudget(state, context, nowMs);
@@ -122,6 +124,7 @@ export function createContinuationCompletionPolicy(
         context.surface,
         context.runId,
         context.config.toolSnapshot?.definitions,
+        standard,
       );
       const turnCalls = callsByTurn.get(context.turnId) ?? [];
       const runCalls = turnOrder.flatMap((turnId) => callsByTurn.get(turnId) ?? []);
@@ -194,12 +197,29 @@ export function createContinuationCompletionPolicy(
           (lastWriteIndex >= 0 || isVerificationAttempt(call, initialUserGoal)),
       );
       const latestCheck = runCalls[latestCheckIndex];
+      if (latestCheck?.verification === 'unconfirmed')
+        return {
+          kind: 'fail',
+          code: 'COMPLETION_UNVERIFIED',
+          reason: lastWriteIndex >= 0 ? 'unverified_edits' : 'verification_unconfirmed',
+        };
       if (
         latestCheck?.verification === 'failed' ||
         (lastWriteIndex >= 0 && latestCheckIndex <= lastWriteIndex && hasVerificationToolsAvailable(context))
       ) {
-        const editedPaths = collectTargets(runCalls.slice(0, lastWriteIndex + 1));
         const reason = lastWriteIndex >= 0 ? 'unverified_edits' : 'verification_failed';
+        if (standard)
+          return {
+            kind: 'fail',
+            code: 'COMPLETION_UNVERIFIED',
+            reason:
+              lastWriteIndex >= 0 &&
+              latestCheckIndex > lastWriteIndex &&
+              latestCheck?.verification === 'failed'
+                ? 'edited_verification_failed'
+                : reason,
+          };
+        const editedPaths = collectTargets(runCalls.slice(0, lastWriteIndex + 1));
         const input =
           latestCheck?.verification === 'failed'
             ? buildFailedVerificationPrompt(latestCheck, editedPaths)
@@ -208,6 +228,10 @@ export function createContinuationCompletionPolicy(
           ? { kind: 'continue', reason, input }
           : requireEvidence(reason, input);
       }
+
+      // Standard ends on the requested deliverable. TODOs and semantic review
+      // cannot reopen a finished response or mask a failed check above.
+      if (standard) return 'complete';
 
       const incompleteTodos = latestTodos.filter(
         (todo) => todo.status === 'pending' || todo.status === 'in_progress',
@@ -342,11 +366,28 @@ function hasSufficientBudget(
   return true;
 }
 
+// A wrapper's zero exit code is not evidence for the wrapped check. Only
+// recognize common terminal suffixes; never interpret arbitrary tool output.
+function masksExitStatus(call: RecordedToolCall): boolean {
+  if (call.toolName !== 'shell' || call.arguments.kind !== 'json') return false;
+  const args = call.arguments.value;
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
+  const command = (args as Readonly<Record<string, JsonValue>>).command;
+  return (
+    typeof command === 'string' &&
+    /(?:\|\|\s*(?:true|:)|[;\n]\s*echo\s+[^;\n&|]*(?:\$\?|\$LASTEXITCODE|%ERRORLEVEL%)["']?)\s*;?\s*$/i.test(
+      command,
+    )
+  );
+}
+
 function analyzeRunSurface(
   surface: SessionSurface,
   runId: RunCompletionContext['runId'],
   definitions: readonly ToolDefinition[] | undefined,
+  standard: boolean,
 ) {
+  const maskedProcesses = new Set<string>();
   const effectByTool = new Map(
     definitions?.map(({ name, version, effects }) => [`${name}:${version}`, effects]),
   );
@@ -430,12 +471,17 @@ function analyzeRunSurface(
             (prev.toolName === 'shell' && typeof data?.process_id === 'string');
           const exitedProcess = managedProcess && data?.status === 'exited';
           const exitCode = managedProcess ? data?.exit_code : data?.exitCode;
+          const processId = typeof data?.process_id === 'string' ? data.process_id : undefined;
+          const masked = standard && masksExitStatus(prev);
+          if (masked && processId) maskedProcesses.add(processId);
           const verificationTool = verificationToolNames.has(prev.toolName);
           const errorCode = outcome.status === 'success' ? undefined : outcome.error.code;
           const verification =
             verificationTool && typeof exitCode === 'number' && (!managedProcess || exitedProcess)
               ? exitCode === 0
-                ? 'passed'
+                ? masked || (processId && maskedProcesses.has(processId))
+                  ? 'unconfirmed'
+                  : 'passed'
                 : 'failed'
               : verificationTool && outcome.status === 'error' && !validationErrors.has(outcome.error.code)
                 ? 'failed'
