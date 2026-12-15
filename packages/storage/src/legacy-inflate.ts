@@ -11,8 +11,12 @@ const { compressed, port, pending } = workerData as {
 
 // The reader is synchronous inside a SQLite transaction. Limit read-ahead to
 // two batches so a fast inflater cannot queue the entire decoded checkpoint.
-function send(message: unknown, transfer: ArrayBuffer[] = []) {
+function waitForSlot() {
   while (Atomics.load(pending, 0) >= 2) Atomics.wait(pending, 0, 2);
+}
+
+function send(message: unknown, transfer: ArrayBuffer[] = []) {
+  waitForSlot();
   port.postMessage(message, transfer);
   Atomics.add(pending, 0, 1);
   Atomics.notify(pending, 0);
@@ -26,10 +30,29 @@ let quoted = false;
 let escaped = false;
 let pieces: Buffer[] = [];
 let size = 0;
+// FIFO acknowledgements let the inflater reuse a pair of buffers without
+// waiting for GC. Transfer exceptional records so they do not pin large slots.
+const slots: Buffer[] = [];
+let sequence = 0;
 function flush(boundary: number) {
   pieces.push(Buffer.from('}'.repeat(boundary)));
-  const data = Buffer.concat(pieces);
-  send({ boundary, data }, data.length >= batchSize ? [data.buffer] : []);
+  waitForSlot();
+  const index = sequence++ % 2;
+  const length = pieces.reduce((sum, piece) => sum + piece.length, 0);
+  if (length > 16 * batchSize) {
+    const data = Buffer.concat(pieces, length);
+    send({ boundary, data }, [data.buffer]);
+  } else {
+    let slot = slots[index];
+    if (!slot || slot.length < length) {
+      slot = Buffer.from(new SharedArrayBuffer(Math.ceil(length / batchSize) * batchSize));
+      slots[index] = slot;
+    }
+    const data = slot.subarray(0, length);
+    let offset = 0;
+    for (const piece of pieces) offset += piece.copy(data, offset);
+    send({ boundary, data });
+  }
   pieces = [Buffer.from(boundary === 2 ? '{"":{' : '{')];
   size = 0;
 }

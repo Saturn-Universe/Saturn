@@ -1,3 +1,4 @@
+import { checkpointText } from './checkpoint-text.js';
 import { compressStoredJson, decompressStoredJson } from './stored-json.js';
 import {
   deferredChanges,
@@ -61,11 +62,13 @@ export function decodeCheckpointFrames(bytes: Buffer): { state: unknown; bytes: 
   const strings: string[] = [];
   const state: Record<string, unknown> = Object.create(null);
   let decodedBytes = 0;
+  let expand: ((value: string) => string) | undefined;
   function decodeString(_key: string, value: unknown) {
-    if (typeof value !== 'string' || !value.startsWith('\0')) return value;
+    if (typeof value !== 'string') return value;
+    if (!value.startsWith('\0')) return value;
     if (value.startsWith('\0!')) return value.slice(2);
     if (value.startsWith('\0=')) {
-      const text = value.slice(2);
+      const text = expand ? expand(value.slice(2)) : value.slice(2);
       strings.push(text);
       return text;
     }
@@ -83,7 +86,9 @@ export function decodeCheckpointFrames(bytes: Buffer): { state: unknown; bytes: 
     const frame = decompressStoredJson(bytes.subarray(pos, pos + size));
     pos += size;
     decodedBytes += frame.length + 1;
-    for (const line of frame.toString('utf8').split('\n')) {
+    const decoded = checkpointText(frame, true);
+    expand = decoded.expand;
+    for (const line of decoded.json.split('\n')) {
       const record: unknown = JSON.parse(line, decodeString);
       if (!Array.isArray(record) || typeof record[0] !== 'string')
         throw new Error('Invalid checkpoint record');

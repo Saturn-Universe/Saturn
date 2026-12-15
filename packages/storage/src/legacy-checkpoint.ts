@@ -1,4 +1,5 @@
-import { MessageChannel, receiveMessageOnPort, Worker } from 'node:worker_threads';
+import { checkpointText } from './checkpoint-text.js';
+import { isMarkedAsUntransferable, MessageChannel, receiveMessageOnPort, Worker } from 'node:worker_threads';
 
 // Saturn writes single-segment Zstd frames. For multi-segment frames the
 // content size follows the window descriptor. Unknown sizes take the bounded
@@ -16,30 +17,38 @@ export function largeLegacyCheckpoint(input: Buffer): boolean {
 
 type Part = { boundary: number; data: Uint8Array } | { digest: string; bytes: number } | { error: true };
 
-export function readLargeLegacyCheckpoint(compressed: Buffer) {
+export function readLargeLegacyCheckpoint(compressed: Buffer, consume = false) {
   const pending = new Int32Array(new SharedArrayBuffer(4));
   const { port1, port2 } = new MessageChannel();
   const worker = new Worker(new URL('./legacy-inflate.js', import.meta.url), {
     workerData: { compressed, pending, port: port2 },
-    transferList: [port2],
+    // Only the private SQLite result can be detached. Never transfer a pooled slice.
+    transferList:
+      consume &&
+      compressed.buffer instanceof ArrayBuffer &&
+      compressed.byteLength === compressed.buffer.byteLength &&
+      !isMarkedAsUntransferable(compressed.buffer)
+        ? [port2, compressed.buffer]
+        : [port2],
   });
   worker.on('error', () => {}); // Startup failure is handled by the synchronous timeout below.
   const state: Record<string, unknown> = Object.create(null);
-  const decoder = new TextDecoder('utf8', { fatal: true, ignoreBOM: true });
   let current: string | undefined;
   try {
     for (;;) {
       if (Atomics.wait(pending, 0, 0, 30000) === 'timed-out') throw new Error('checkpoint decoder stalled');
       const part = receiveMessageOnPort(port1)?.message as Part | undefined;
-      Atomics.sub(pending, 0, 1);
-      Atomics.notify(pending, 0);
       if (!part || 'error' in part) throw new Error('invalid checkpoint stream');
       if ('digest' in part) return { state, ...part };
       const { boundary, data } = part;
 
       // A cut replaces one comma with closing and opening braces. Both
       // sides must contain a member, otherwise a trailing comma could pass.
-      const parsed = JSON.parse(decoder.decode(data));
+      const { json, expand } = checkpointText(Buffer.from(data.buffer, data.byteOffset, data.length), false);
+      const parsed = JSON.parse(
+        json,
+        expand ? (_key, value: unknown) => (typeof value === 'string' ? expand(value) : value) : undefined,
+      );
       const keys = Object.keys(parsed);
       if (keys.length !== 1) throw new Error('invalid checkpoint member');
       const key = current ?? keys[0]!;
@@ -52,6 +61,9 @@ export function readLargeLegacyCheckpoint(compressed: Buffer) {
         state[key] = collection;
       } else state[key] = value;
       current = boundary === 2 ? key : undefined;
+      // The producer may overwrite this slot immediately after acknowledgement.
+      Atomics.sub(pending, 0, 1);
+      Atomics.notify(pending, 0);
     }
   } finally {
     port1.close();

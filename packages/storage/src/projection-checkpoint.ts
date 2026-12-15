@@ -118,7 +118,7 @@ export function readCheckpoint(db: Database, generation: number, head: EventPosi
       decoded = framed.state;
       bytes = framed.bytes;
     } else if (Buffer.isBuffer(row.snapshot_json) && largeLegacyCheckpoint(row.snapshot_json)) {
-      const legacy = readLargeLegacyCheckpoint(row.snapshot_json);
+      const legacy = readLargeLegacyCheckpoint(row.snapshot_json, true);
       decoded = legacy.state;
       bytes = legacy.bytes;
       digest = legacy.digest;

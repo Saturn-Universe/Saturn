@@ -1154,12 +1154,17 @@ export function readSessionHistory(
   const pageEnd = command.before ? eventPositionCodec.toDatabase(command.before) : snapshotEnd;
   if (snapshotEnd > eventPositionCodec.toDatabase(state.through) || pageEnd > snapshotEnd)
     throw new RuntimeError('INVALID_CURSOR', 'Invalid session history cursor');
+  // Stream candidates in cursor order. OFFSET prevents SQLite flattening
+  // the decoded view and decompressing a payload for each visibility test.
   const rows = agent
     ? db
         .prepare(
-          `SELECT e.position,e.payload_json,e.run_id,e.actor_json FROM events_decoded e WHERE e.agent_session_id=? AND e.session_id=?
-       AND e.position ${command.before ? '<' : '<='} ? AND ${visible}
-       ORDER BY e.position DESC LIMIT ?`,
+          `SELECT e.position,e.payload_json,e.run_id,e.actor_json FROM (
+            SELECT position,payload_json,run_id,actor_json,event_type FROM events_decoded
+            WHERE agent_session_id=? AND session_id=? AND position ${command.before ? '<' : '<='} ?
+              AND event_type IN ('message.user.added','message.assistant.added','tool.call.settled','model.responded','model.failed')
+            ORDER BY position DESC LIMIT -1 OFFSET 0
+          ) e WHERE ${visible} LIMIT ?`,
         )
         .safeIntegers()
         .iterate(agent, sessionId, pageEnd, generation, command.limit + 1)
@@ -1250,10 +1255,14 @@ export function readSessionList(
   );
   const firstUserStmt = db.prepare(
     `SELECT e.payload_json
-     FROM events_decoded e
-     JOIN runs r ON r.generation = ? AND r.run_id = e.run_id AND r.input_message_id = json_extract(e.payload_json, '$.message.id')
-     WHERE e.session_id = ? AND e.event_type = 'message.user.added'
-     ORDER BY e.position ASC
+     FROM (
+       SELECT run_id,payload_json FROM events_decoded
+       WHERE session_id=? AND event_type='message.user.added'
+       ORDER BY position ASC LIMIT -1 OFFSET 0
+     ) e WHERE EXISTS (
+       SELECT 1 FROM runs r WHERE r.generation=? AND r.run_id=e.run_id
+       AND r.input_message_id=json_extract(e.payload_json,'$.message.id')
+     )
      LIMIT 1`,
   );
 
@@ -1282,7 +1291,7 @@ export function readSessionList(
         ? (bindingModeStmt.get(generation, id) as { mode_ref?: string } | undefined)
         : undefined;
     const modeRef = selectedModeRef ?? runMode?.mode_ref ?? bindMode?.mode_ref;
-    const firstUserRow = firstUserStmt.get(generation, id) as { payload_json?: string } | undefined;
+    const firstUserRow = firstUserStmt.get(id, generation) as { payload_json?: string } | undefined;
     const firstUserMessage =
       typeof firstUserRow?.payload_json === 'string'
         ? extractFirstMessageText(firstUserRow.payload_json)

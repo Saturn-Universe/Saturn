@@ -50,6 +50,7 @@ import {
 import { readOfflineWorkspaceSessions, readWorkspaceSessionPreview } from './session-preview.js';
 import { workspaceDataDir } from './workspace-paths.js';
 import { storeEventPayload } from './event-payload.js';
+import { decodeCheckpointFrames, encodeCheckpointFrames } from './checkpoint-frames.js';
 import { readLargeLegacyCheckpoint } from '../dist/legacy-checkpoint.js';
 import { compressStoredJson, decompressStoredJson, packStoredJson } from './stored-json.js';
 import { migration } from './migration.js';
@@ -960,6 +961,35 @@ describe('real worker SQLite commits', () => {
       '{"a":{"k":"' + 'x'.repeat(1024 * 1024) + '",}}',
     ]) {
       expect(() => readLargeLegacyCheckpoint(compressStoredJson(Buffer.from(invalid)))).toThrow();
+    }
+  });
+
+  it('preserves long escaped values, dictionary references and keys across reused batches', () => {
+    const key = 'k'.repeat(17000);
+    const messages = Object.fromEntries(
+      Array.from({ length: 12 }, (_, i) => {
+        const text = 'a'.repeat(4090 + i) + '\u0003\\"\n😀' + '汉'.repeat(360000) + i;
+        return [String(i), { [key]: text, repeated: text, marker: '\0@0' }];
+      }),
+    );
+    const input = { messages };
+    const compressed = compressStoredJson(Buffer.from(JSON.stringify(input)));
+    const slice = Buffer.concat([compressed, Buffer.from('!')]).subarray(0, compressed.length);
+    expect(readLargeLegacyCheckpoint(slice, true).state).toEqual(input);
+    expect(slice.equals(compressed)).toBe(true);
+    const framed = encodeCheckpointFrames(input as unknown as Parameters<typeof encodeCheckpointFrames>[0]);
+    expect(decodeCheckpointFrames(framed.compressed)).toEqual({ state: input, bytes: framed.bytes });
+  });
+
+  it('keeps user markers literal and rejects malformed long checkpoint strings', () => {
+    const text = 'x'.repeat(20000);
+    const input = { data: [text, '\x010', '\x011', '\\u00010'] };
+    expect(readLargeLegacyCheckpoint(compressStoredJson(Buffer.from(JSON.stringify(input)))).state).toEqual(
+      input,
+    );
+    for (const bad of ['\\z', '\\u012X', '\n', '\0']) {
+      const bytes = Buffer.from('{"a":"' + text + bad + '"}');
+      expect(() => readLargeLegacyCheckpoint(compressStoredJson(bytes))).toThrow();
     }
   });
 

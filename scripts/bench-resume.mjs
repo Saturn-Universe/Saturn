@@ -31,7 +31,7 @@ const timeout = setTimeout(() => {
 }, 60_000);
 mock.method(process.stdout, 'write', (chunk) => {
   const frame = stripVTControlCharacters(String(chunk));
-  if (firstFrameMs === undefined && frame.includes('◎ >')) {
+  if (firstFrameMs === undefined && (frame.includes('◎ >') || frame.includes('❯ 输入任务'))) {
     firstFrameMs = performance.now();
     setImmediate(() => {
       // A trailing space submits the same bare command with older command palettes too.
@@ -43,7 +43,7 @@ mock.method(process.stdout, 'write', (chunk) => {
   if (submitted !== undefined && !result) {
     if (waitHintMs === undefined && frame.includes('正在启动 Saturn，随后恢复会话'))
       waitHintMs = performance.now() - submitted;
-    const picker = frame.includes('Resume Session');
+    const picker = frame.includes('Resume Session') && !frame.includes('正在加载…');
     if (picker || frame.includes('没有可恢复的历史会话')) {
       result = { kind: picker ? 'picker' : 'empty', submitToListMs: performance.now() - submitted };
       setImmediate(() => {

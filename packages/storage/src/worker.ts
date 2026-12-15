@@ -1,3 +1,4 @@
+import { totalmem } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { columnArchives } from './archive-columns.js';
 import { updatePackedPreview } from './archive-preview.js';
@@ -114,6 +115,7 @@ export interface SqliteWorkerOptions {
   autoCompact: boolean;
 }
 const options = workerData as SqliteWorkerOptions;
+const memoryBudget = Math.min(totalmem(), process.constrainedMemory() || Infinity);
 const LARGE_CHECKPOINT_BYTES = 4_000_000;
 const LARGE_CHECKPOINT_COOLDOWN_MS = 180_000;
 const DATABASE_BUSY_TIMEOUT_MS = 5000;
@@ -170,6 +172,10 @@ function scheduleArchive() {
     (statSync(options.filename, { throwIfNoEntry: false })?.size ?? 0) +
     (statSync(options.filename + '-wal', { throwIfNoEntry: false })?.size ?? 0);
   if (size < queryCacheMinBytes || state.through === '0') return;
+  // The packer opens a second projection and stages a query image. Keep
+  // the SQLite history intact if these would crowd out the live host.
+  // A later terminal event or reopen will reconsider the available budget.
+  if (process.memoryUsage.rss() + checkpoint.bytes + size > memoryBudget) return;
   lastArchiveAttempt = state.through;
   const child = fork(
     new URL('./compact-process.js', import.meta.url),
@@ -796,6 +802,9 @@ async function openDatabase() {
       }
       const verified = verify(db, verifiedQueryImage(db));
       markQueryImageVerified(db);
+      // Release pages touched by the integrity scan before decoding a large
+      // checkpoint on small boards and memory-limited containers.
+      if (!isArchiveConnection(db) && memoryBudget <= 1024 ** 3) db.pragma('mmap_size=33554432');
 
       const currentEpoch = persistedLeaseEpoch();
       if (options.resumeEpoch !== undefined) {
