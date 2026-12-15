@@ -21,7 +21,7 @@ import type {
 import { responsesCodecs } from '@saturn-universe/model';
 import { formatCompactSkillIndex } from '@saturn-universe/protocol';
 import { dataReviewToolSet } from '@saturn-universe/tools';
-import type { SkillRegistryService } from '../skills-runtime.js';
+import { skillToolName, type SkillRegistryService } from '../skills-runtime.js';
 import { responsesTokenCounter } from '../token-estimator.js';
 import {
   executionTarget,
@@ -307,7 +307,8 @@ function createContextService(
       required: false,
       timeoutMs: 15_000,
       async collect(input) {
-        if (input.config.toolSetVersion === dataReviewToolSet) {
+        const visible = await saturnTools.registry.specs(input.config);
+        if (!visible.some(({ canonicalName }) => canonicalName === skillToolName)) {
           return {
             providerId: 'skills-index',
             version: '1',

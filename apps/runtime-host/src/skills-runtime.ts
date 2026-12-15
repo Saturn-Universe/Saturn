@@ -1,7 +1,7 @@
 import { constants as fsConstants } from 'node:fs';
 import { open, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
-import type { ModeDefinition, ToolBinding, ToolObservation } from '@saturn-universe/core';
+import type { ModeDefinition, ToolBinding, ToolContext, ToolObservation } from '@saturn-universe/core';
 import {
   discoverAgentSkills,
   isInsideSkillDir,
@@ -106,7 +106,10 @@ export async function createSkillRegistryService(
   };
 }
 
-export function createNativeSkillTool(service: SkillRegistryService): ToolBinding {
+export function createNativeSkillTool(
+  service: SkillRegistryService,
+  disabledFor?: (ctx: ToolContext) => Promise<readonly string[] | undefined>,
+): ToolBinding {
   return {
     definition: {
       name: skillToolName,
@@ -136,21 +139,25 @@ export function createNativeSkillTool(service: SkillRegistryService): ToolBindin
       timeoutMs: 10000,
     },
     handler: {
-      async invoke(rawInput): Promise<ToolObservation> {
+      async invoke(rawInput, ctx): Promise<ToolObservation> {
         if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
           return errorObservation('INVALID_INPUT', 'Expected an object payload for skill.');
         }
         const input = rawInput as Record<string, unknown>;
         const action = typeof input.action === 'string' ? input.action.trim() : '';
 
+        const disabled = new Set(await disabledFor?.(ctx));
         if (action === 'list') {
-          const items = service.summaries().map((item) => ({
-            name: item.name,
-            description: item.description,
-            scope: item.scope,
-            source: item.source,
-            resources: [...item.resources],
-          }));
+          const items = service
+            .summaries()
+            .filter((item) => !disabled.has(item.name))
+            .map((item) => ({
+              name: item.name,
+              description: item.description,
+              scope: item.scope,
+              source: item.source,
+              resources: [...item.resources],
+            }));
           const text = items.length
             ? items
                 .map(
@@ -180,7 +187,7 @@ export function createNativeSkillTool(service: SkillRegistryService): ToolBindin
         if (!skillName) {
           return errorObservation('INVALID_INPUT', 'skill is required for this action.');
         }
-        const skill = service.get(skillName);
+        const skill = disabled.has(skillName) ? undefined : service.get(skillName);
         if (!skill) {
           return errorObservation('SKILL_NOT_FOUND', `Unknown skill: ${skillName}`);
         }

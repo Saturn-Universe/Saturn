@@ -27,6 +27,7 @@ import {
   localSkillSearchDirectories,
   projectSkillsDir,
   rewriteSkillFrontmatterName,
+  builtinGuideName,
   skillNamePattern,
   userConfigPath,
   userSkillsDir,
@@ -255,6 +256,9 @@ export async function addSkillCli(
       throw new CommandError('SKILL_INVALID', 'Could not read a valid SKILL.md at the selected source.');
     });
     const finalName = options.name?.trim() || inspected.name;
+    if (finalName === builtinGuideName) {
+      throw new UsageError('saturn-guide is built in. Choose a different name with --name.');
+    }
     if (!skillNamePattern.test(finalName)) {
       throw new UsageError('Invalid Skill name. Use 1–64 letters, digits, dots, underscores or hyphens.');
     }

@@ -569,7 +569,14 @@ it('derives dynamic worker bindings, hook versions and schema order from the adm
     const workerDefinitions = config.toolSnapshot!.definitions;
     const parentNames = parent.toolSnapshot!.definitions.map(({ name }) => name);
     expect(parentNames).not.toContain(teamNotifyParentToolName);
-    const sharedTool = (name: string) => name !== spawnTeamToolName && name !== todoWriteToolName;
+    expect(parentNames).toContain('saturn_config');
+    expect(parentNames).toContain('saturn_inspect');
+    expect(workerDefinitions.map(({ name }) => name)).not.toContain('saturn_inspect');
+    const sharedTool = (name: string) =>
+      name !== spawnTeamToolName &&
+      name !== todoWriteToolName &&
+      name !== 'saturn_inspect' &&
+      name !== 'saturn_config';
     const expectedNames = parentNames.filter(sharedTool);
     expect(config.pluginBindings?.tools.map(({ name }) => name)).toEqual(expectedNames);
     expect(workerDefinitions.map(({ name }) => name)).toEqual(expectedNames);

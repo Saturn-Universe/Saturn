@@ -1784,6 +1784,37 @@ it('preserves explicit slash arguments separated by Unicode whitespace when comp
   }
 });
 
+it('shows both settings and scope before approving a configuration edit', () => {
+  const frame = renderOrbitalFrame(
+    model({
+      approvalPrompt: {
+        approvalId: 'a',
+        toolCallId: 'b',
+        toolName: 'saturn_config',
+        reason: 'confirm',
+        resources: [
+          'apply user TOML · default@1 · default_concurrency 3 → 8 · ceiling 10 → 10',
+          'max_concurrency 10 → 10',
+          'before:digest',
+          'after:digest',
+        ],
+      },
+    }),
+    48,
+    18,
+  );
+  const text = frame.lines.join('\n');
+  for (const label of [
+    '保存 用户配置 · default@1',
+    '默认并发 3 → 8',
+    '配置上限 10 → 10',
+    '生效上限 10 → 10',
+    '[y]',
+  ])
+    expect(text).toContain(label);
+  expect(text).not.toContain('digest');
+});
+
 it('keeps small-window palettes and approval controls above the dock', () => {
   const palette = renderOrbitalFrame(model({ buffer: '/', cursor: 1, paletteIndex: 6 }), 40, 10);
   expect(palette.lines[0]).toContain('Commands (/)');

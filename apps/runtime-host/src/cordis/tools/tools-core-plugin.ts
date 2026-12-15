@@ -38,6 +38,8 @@ import type { ProviderCatalog } from '../../provider-catalog.js';
 import { resolveWorkerReasoning } from '../../provider-catalog.js';
 import type { PluginToolGrants } from '../../plugin-tool-grants.js';
 import { skillToolName } from '../../skills-runtime.js';
+import { inspectToolName } from '../../saturn-inspect.js';
+import { configReadResource, configToolName } from '../../saturn-config.js';
 import {
   contributionScopeKey,
   globalScope,
@@ -172,6 +174,8 @@ const compactBuiltinCandidates = new Set([
   teamNotifyParentToolName,
   teamWaitToolName,
   skillToolName,
+  inspectToolName,
+  configToolName,
   ...sandboxTargetToolNames,
   ...webToolNames,
 ]);
@@ -604,7 +608,12 @@ function createToolsService(
         isTeamMemberControlTool(definition.name)
       )
         return { decision: 'allow' };
-      if (definition.name === skillToolName) return { decision: 'allow' };
+      if (definition.name === configToolName)
+        return resources.length === 1 && resources[0] === configReadResource
+          ? { decision: 'allow' }
+          : { decision: 'ask', reason: 'Persist Saturn team settings? ' + resources.slice(0, 2).join(' · ') };
+      if (definition.name === skillToolName || definition.name === inspectToolName)
+        return { decision: 'allow' };
       if (definition.name === askOperatorToolName) return { decision: 'allow' };
       if (definition.name === 'tool_search' && definition.effects === 'read') return { decision: 'allow' };
       if (webToolNames.has(definition.name)) return { decision: 'allow' };
@@ -706,6 +715,19 @@ function createToolsService(
       registry.isActive(askOperatorToolName, '1')
     )
       overrides.set(askOperatorToolName, { name: askOperatorToolName, version: '1', toolSets: [] });
+    // Admit only for new local main Runs, never add tools to an existing frozen prefix.
+    if (
+      admission &&
+      !legacyTeamTools &&
+      target.role === 'main' &&
+      !runConfig.remoteInitiated &&
+      operatorToolSets.includes(runConfig.toolSetVersion)
+    ) {
+      for (const name of [inspectToolName, configToolName]) {
+        if (registry.isActive(name, '1') && !overrides.has(name))
+          overrides.set(name, { name, version: '1', toolSets: [] });
+      }
+    }
     const spawnVersion = legacyTeamTools
       ? '3'
       : (['7', '6', '5'].find((version) => registry.isActive(spawnTeamToolName, version)) ?? '5');

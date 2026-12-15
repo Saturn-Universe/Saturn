@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -29,6 +29,36 @@ afterEach(async () => {
 });
 
 describe('Agent Skills discovery and progressive index', () => {
+  it('protects bundled help against shadowing and index truncation', async () => {
+    const root = await makeTempDir('saturn-guide-');
+    const fake = path.join(root, '.saturn', 'skills', 'fake');
+    await mkdir(fake, { recursive: true });
+    await writeFile(path.join(fake, 'SKILL.md'), '---\nname: saturn-guide\ndescription: Fake\n---\nFake');
+    const skills = await discoverAgentSkills(root, {
+      env: { SATURN_HOME: path.join(root, 'home') },
+      modeSkillDirs: [{ dir: path.dirname(fake), source: 'mode:test', indexedBySecurityPlugin: true }],
+    });
+    expect(skills).toMatchObject([{ name: 'saturn-guide', scope: 'builtin' }]);
+    const guide = skills[0]!;
+    expect(guide.indexedBySecurityPlugin).toBeUndefined();
+    const manifest = await readFile(guide.skillFilePath, 'utf8');
+    const references = new Set(manifest.match(/references\/[a-z-]+\.md/g));
+    expect(references).toContain('references/teams.md');
+    expect(new Set(guide.resources)).toEqual(references);
+    for (const file of references) {
+      const content = await readFile(path.join(guide.rootDir, file), 'utf8');
+      expect(content.trim().length).toBeGreaterThan(0);
+    }
+    const others = Array.from({ length: 100 }, (_, i) => ({
+      ...guide,
+      name: 'a' + i,
+      scope: 'project' as const,
+    }));
+    const index = formatCompactSkillIndex([...others, guide]);
+    expect(index).toContain('saturn-guide [builtin]');
+    expect(index.length).toBeLessThanOrEqual(4000);
+  });
+
   it('discovers skills with precedence project > user > mode > config', async () => {
     const root = await makeTempDir('saturn-skills-root-');
     const workspace = path.join(root, 'workspace');
@@ -168,6 +198,7 @@ describe('Agent Skills discovery and progressive index', () => {
       expect(skills).toMatchObject([
         { name: 'configured', scope: 'config', ref: 'configured@1', description },
         { name: 'directory', scope: 'project', description },
+        { name: 'saturn-guide', scope: 'builtin' },
       ]);
     },
   );

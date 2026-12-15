@@ -156,6 +156,37 @@ export async function loadProviderConfiguration(
   };
 }
 
+export function loadConfiguredModes(
+  env: NodeJS.ProcessEnv,
+  {
+    primaryCatalog: resolvedCatalog,
+    userCatalog,
+    configSource,
+    configPath,
+  }: Pick<
+    Awaited<ReturnType<typeof loadProviderConfiguration>>,
+    'primaryCatalog' | 'userCatalog' | 'configSource' | 'configPath'
+  >,
+): ReturnType<typeof loadModeConfiguration> {
+  const trusted = configSource === 'user' || configSource === 'explicit';
+  return loadModeConfiguration(env, [
+    ...(configSource !== 'user' && userCatalog?.modes
+      ? [
+          {
+            modes: userCatalog.modes,
+            pluginSource: { directory: path.dirname(userConfigPath(env)), bundled: false },
+          },
+        ]
+      : []),
+    {
+      modes: resolvedCatalog?.modes,
+      ...(trusted && configPath
+        ? { pluginSource: { directory: path.dirname(configPath), bundled: false } }
+        : {}),
+    },
+  ]);
+}
+
 export async function loadHostConfiguration(
   root: string,
   explicitFile?: string,
@@ -183,22 +214,12 @@ export async function loadHostConfiguration(
     configPath,
   } = await loadProviderConfiguration(root, explicitFile, env);
   const trusted = configSource === 'user' || configSource === 'explicit';
-  const { modes, modePluginSources, modePackageDirectories } = await loadModeConfiguration(env, [
-    ...(configSource !== 'user' && userCatalog?.modes
-      ? [
-          {
-            modes: userCatalog.modes,
-            pluginSource: { directory: path.dirname(userConfigPath(env)), bundled: false },
-          },
-        ]
-      : []),
-    {
-      modes: resolvedCatalog?.modes,
-      ...(trusted && configPath
-        ? { pluginSource: { directory: path.dirname(configPath), bundled: false } }
-        : {}),
-    },
-  ]);
+  const { modes, modePluginSources, modePackageDirectories } = await loadConfiguredModes(env, {
+    primaryCatalog: resolvedCatalog,
+    userCatalog,
+    configSource,
+    configPath,
+  });
   const trustedWorkspaces = new Set(
     (userCatalog?.trustedMcpWorkspaces ?? []).map((entry) => normalizeWorkspaceTrustPath(entry)),
   );

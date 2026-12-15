@@ -80,6 +80,8 @@ import { loadHostConfiguration } from './host-configuration.js';
 import { freezeContextExtensions } from './context-extensions.js';
 import { createLiveText, runProgress, runTimeline } from './progress.js';
 import { createSkillRegistryService } from './skills-runtime.js';
+import { createSaturnInspectTool } from './saturn-inspect.js';
+import { createSaturnConfigTool, configToolName } from './saturn-config.js';
 import { interactiveToolPolicies, isInteractiveToolPolicy } from './cordis/tools/tools-core-plugin.js';
 import { createPluginToolExecutionReader, createToolResultReader, runQueryTools } from './tool-result.js';
 import { createRunCheckpoint } from './run-checkpoint.js';
@@ -510,6 +512,24 @@ async function assembleRuntime(
       trustedConfig: trustedMcp,
       hash,
       resultReader: createToolResultReader(store.toolReader),
+      inspectTool: createSaturnInspectTool(
+        store,
+        availableModes,
+        catalog?.modes,
+        pluginCommands,
+        configSource,
+      ),
+      ...(hostConfiguration.configPath
+        ? {
+            configTool: createSaturnConfigTool(
+              store,
+              root,
+              activeMode.ref,
+              hostConfiguration.configPath,
+              configSource,
+            ),
+          }
+        : {}),
       artifactStore: store.artifactStore,
       suppressedGuidanceRoles,
       sharedProcessManager: shared.processManager,
@@ -2339,6 +2359,8 @@ async function assembleRuntime(
         const call = await store.toolReader.read(command.decision.toolCallId);
         return withRun(call.runId, async () => {
           const { decidedAt, decidedBy } = command.decision;
+          if (actor && call.call.toolName === configToolName)
+            throw new RuntimeError('REMOTE_FORBIDDEN', 'Configuration changes require local approval.');
           if (actor) {
             if (!(await allowsRemoteInput(call.runId, call.agentSessionId)))
               throw new RuntimeError('MODE_READ_ONLY', 'Mode is read-only');

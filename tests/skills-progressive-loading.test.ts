@@ -81,12 +81,27 @@ describe('Agent Skills progressive disclosure integration', () => {
     vi.stubEnv('SATURN_HOME', home);
     vi.stubEnv('SATURN_SKILL_TEST_KEY', 'test-key');
 
+    let disabledRun = false;
     const fixture = await modelFixture((body) => {
       const outputs = new Map(requestOutputs(body));
-      if (!outputs.has('s-list')) {
+      if (disabledRun && !outputs.has('blocked-guide')) {
+        return {
+          response: nativeResponse([
+            callItem('skill', JSON.stringify({ action: 'load', skill: 'saturn-guide' }), 'blocked-guide'),
+            callItem('skill', JSON.stringify({ action: 'list' }), 'filtered-list'),
+          ]),
+        };
+      }
+      if (!disabledRun && !outputs.has('s-list')) {
         return {
           response: nativeResponse([
             callItem('skill', JSON.stringify({ action: 'list' }), 's-list'),
+            callItem('skill', JSON.stringify({ action: 'load', skill: 'saturn-guide' }), 'guide'),
+            callItem(
+              'skill',
+              JSON.stringify({ action: 'read_resource', skill: 'saturn-guide', path: 'references/teams.md' }),
+              'teams',
+            ),
             callItem('skill', JSON.stringify({ action: 'load', skill: 'repo-audit' }), 's-load'),
             callItem(
               'skill',
@@ -142,6 +157,8 @@ describe('Agent Skills progressive disclosure integration', () => {
       };
       expect(details.status).toBe('completed');
       const byCall = new Map(details.tools.map((t) => [t.call.providerCallId, t.result?.outcome]));
+      expect(byCall.get('guide')).toMatchObject({ status: 'success', data: { scope: 'builtin' } });
+      expect(JSON.stringify(byCall.get('teams'))).toContain('/team --concurrency 8');
       expect(byCall.get('s-load')).toMatchObject({
         status: 'success',
         data: expect.objectContaining({ skill: 'repo-audit', scope: 'project' }),
@@ -178,18 +195,21 @@ describe('Agent Skills progressive disclosure integration', () => {
           expect.objectContaining({
             type: 'tool.call.settled',
             toolName: 'skill',
-            toolBlock: { kind: 'skill', action: 'list', count: 2 },
+            toolBlock: { kind: 'skill', action: 'list', count: 3 },
           }),
         ]),
       });
       const firstInstructions = String(fixture.requests[0]!.body.instructions ?? '');
       expect(firstInstructions).toContain('<available_skills>');
+      expect(firstInstructions).toContain('saturn-guide [builtin]');
+      expect(firstInstructions).not.toContain('references/teams.md');
       expect(firstInstructions).toContain('repo-audit [project]: Project audit workflow');
       expect(firstInstructions).toContain('user-only [user]: User only helper');
       expect(firstInstructions).not.toContain('PROJECT_BODY_TOKEN');
       expect(firstInstructions).not.toContain('REF_TOKEN_OK');
 
       // Second run with disabledSkills omits disabled skill from <available_skills>
+      disabledRun = true;
       const reqCountBefore = fixture.requests.length;
       const run2 = (await sendHostCmd(host, {
         type: 'run.submit',
@@ -197,7 +217,7 @@ describe('Agent Skills progressive disclosure integration', () => {
           workspaceId,
           sessionId,
           permissionMode: 'strict',
-          config: { disabledSkills: ['user-only'] },
+          config: { disabledSkills: ['user-only', 'saturn-guide'] },
           content: [{ type: 'text', text: 'Second run' }],
         },
       })) as { runId: RunId };
@@ -205,6 +225,14 @@ describe('Agent Skills progressive disclosure integration', () => {
       const secondInstructions = String(fixture.requests[reqCountBefore]!.body.instructions ?? '');
       expect(secondInstructions).toContain('repo-audit [project]');
       expect(secondInstructions).not.toContain('user-only [user]');
+      expect(secondInstructions).not.toContain('saturn-guide [builtin]');
+      const second = (await sendHostCmd(host, { type: 'run.query', runId: run2.runId })) as typeof details;
+      const results = new Map(second.tools.map((t) => [t.call.providerCallId, t.result?.outcome]));
+      expect(results.get('blocked-guide')).toMatchObject({
+        status: 'error',
+        error: { code: 'SKILL_NOT_FOUND' },
+      });
+      expect(results.get('filtered-list')).toMatchObject({ data: { skills: [{ name: 'repo-audit' }] } });
     } finally {
       await host.close();
       await store.close();
