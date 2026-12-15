@@ -523,8 +523,8 @@ const hasOutput = (body: Record<string, unknown>, id: string) =>
   inputOf(body).some(({ type, call_id }) => type === 'function_call_output' && call_id === id);
 
 // SHA-256 of the instructions and tools JSON values captured over HTTP.
-const coreInstructions = '0fe65bf8ced7406282667259b13e0b8f6d625e3c7bdcd43eb5335f72442089ba';
-const workerInstructions = '372e11601a2655f1c8904da6c2840b0a19fda57ac347c1491f5dd121fc51b9b4';
+const coreInstructions = '523e365918bc3a9e312a0607a0ef26574952ed5cd6d0f3a760ff2717b8a5c8f9';
+const workerInstructions = '41b18b8b79c3334e675fb4f1971c060a43259a50e8e1fb87bf1b317ca897b250';
 // The workspace tool set includes the current spawn_team schema at admission.
 const workspaceTools = '5e30f90d0e45f77f4869eb465760fe57085c2b80b96cfa30dcbcb7c1466a0b71';
 const workerTools = '80a6568cc5c4dddc1bbfddf5403e69e87a07511f5cd9ed24ceee9a02b5121abd';
@@ -792,7 +792,9 @@ it.each(['single', 'team', 'planner', 'mcp'] as const)(
           expect(bytes(JSON.stringify(restored))).toBe(legacyPlannerTools);
         }
         const sections = String(body.instructions).split('\n\n');
-        expect(sections.slice(0, 2)).toEqual(staticCore);
+        expect(sections.slice(0, 2)).toEqual(
+          mode === 'planner' ? staticCore : [buildCoreSystemPrompt(), buildExecutionPolicyPrompt('standard')],
+        );
         expect(sections.at(-1)).toBe(mode === 'mcp' ? mcpEnvironmentContext : environmentContext);
         expect(
           sections
