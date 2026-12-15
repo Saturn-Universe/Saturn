@@ -51,6 +51,7 @@ import {
   createProjectionReaders,
   readAdmission,
   readSessionHistory,
+  readSessionList,
 } from '../packages/storage/src/queries.js';
 import { decodeCommit, decodeStoredRuntimeEvent } from '../packages/storage/src/validation.js';
 import {
@@ -166,6 +167,25 @@ async function fixture(withArtifact = false, prompt = 'audit') {
   return { root, filename, store, handler, task, route, runScope, artifact };
 }
 
+it('seeks by session for the first user message in the session list', async () => {
+  const f = await fixture();
+  const snapshot = await f.store.snapshot();
+  const db = new Sqlite(f.filename);
+  const prepare = vi.spyOn(db, 'prepare');
+  try {
+    const list = readSessionList(db, snapshot.state, snapshot.generation, { type: 'session.list' });
+    expect(list).toHaveLength(1);
+    const sql = prepare.mock.calls.find(([query]) => query.includes("event_type='message.user.added'"))![0];
+    const plan = db.prepare('EXPLAIN QUERY PLAN ' + sql).all(list[0]!.id, snapshot.generation);
+    expect(plan).toContainEqual(
+      expect.objectContaining({ detail: expect.stringContaining('events_session_position') }),
+    );
+  } finally {
+    prepare.mockRestore();
+    db.close();
+  }
+});
+
 it('clears a resumed pause in memory, SQL and runDetails; excludes stale running/queued results', async () => {
   const f = await fixture();
   const pause = { turnId: f.task.turnId, reason: 'recovery_review' as const };
@@ -192,9 +212,15 @@ it('clears a resumed pause in memory, SQL and runDetails; excludes stale running
         })).runDetails(f.task.runId);
         expect(details.turnResults).toEqual({});
         expect(details.startedAt).toBe(time);
-        expect(prepare.mock.calls.map(([sql]) => sql).filter((sql) => sql.includes('FROM events'))).toEqual([
-          "SELECT occurred_at FROM events WHERE run_id=? AND event_type='run.started'",
-        ]);
+        const statements = prepare.mock.calls.map(([sql]) => sql);
+        const events = statements.filter((sql) => sql.includes('FROM events'));
+        expect(events).toHaveLength(1);
+        expect(events[0]).toContain("event_type='run.started'");
+        expect(statements.some((sql) => /FROM (steps|tool_calls)\b/.test(sql))).toBe(false);
+        const plan = db.prepare('EXPLAIN QUERY PLAN ' + events[0]).all(f.task.runId);
+        expect(plan).toContainEqual(
+          expect.objectContaining({ detail: expect.stringContaining('events_run_position') }),
+        );
       } finally {
         prepare.mockRestore();
       }

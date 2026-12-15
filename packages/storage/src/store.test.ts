@@ -1049,6 +1049,63 @@ describe('real worker SQLite commits', () => {
     }
   });
 
+  it('keeps a large SQLite base immutable and recovers a damaged delta from the journal', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/large-delta-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const agent = 'main' as AgentId;
+    const open = (instanceId: string) => openSqliteStore({ filename, instanceId, checkpointInterval: 1 });
+    const writer = await open('seed');
+    await writer.commit(seedAgent(writer.epoch, root, agent));
+    const before = await writer.snapshot();
+    await writer.close();
+    const bytes = Buffer.from(JSON.stringify(before.state) + ' '.repeat(16 * 1024 * 1024));
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    const db = new Sqlite(filename);
+    try {
+      db.prepare('UPDATE checkpoints SET snapshot_json=?,snapshot_hash=?').run(
+        compressStoredJson(bytes),
+        digest,
+      );
+      db.prepare('UPDATE projection_generations SET digest=?').run(digest);
+      const first = await open('first');
+      const request = seedSession(first.epoch, 's1' as SessionId, agent, 'as1' as AgentSessionId, 'one');
+      await first.commit(request);
+      const one = await first.snapshot();
+      await first.close();
+      const check = () =>
+        db
+          .prepare(
+            'SELECT scope_key,CAST(through_position AS TEXT) AS position FROM checkpoints ORDER BY scope_key',
+          )
+          .all();
+      expect(check()).toEqual([
+        { scope_key: 'global', position: before.state.through },
+        { scope_key: 'global.delta', position: one.state.through },
+      ]);
+      const second = await open('second');
+      expect(await second.snapshot()).toEqual(one);
+      expect((await second.commit({ ...request, hostEpoch: second.epoch })).deduplicated).toBe(true);
+      await second.commit(
+        seedSession(second.epoch, 's2' as SessionId, agent, 'as2' as AgentSessionId, 'two'),
+      );
+      const two = await second.snapshot();
+      await second.close();
+      expect(check()).toEqual([
+        { scope_key: 'global', position: before.state.through },
+        { scope_key: 'global.delta', position: two.state.through },
+      ]);
+      const third = await open('third');
+      expect(await third.snapshot()).toEqual(two);
+      await third.close();
+      db.prepare("UPDATE checkpoints SET snapshot_json=zeroblob(64) WHERE scope_key='global.delta'").run();
+      const restored = await open('restored');
+      expect(await restored.snapshot()).toEqual(two);
+      await restored.close();
+    } finally {
+      db.close();
+    }
+  });
+
   it('rebuilds an incomplete current-version checkpoint from EventLog', async () => {
     const root = await mkdtemp(path.resolve('.tmp/incomplete-checkpoint-'));
     const filename = path.join(root, 'runtime.sqlite');

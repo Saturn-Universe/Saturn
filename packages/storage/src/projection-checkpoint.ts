@@ -3,6 +3,7 @@ import { compressStoredJson, decompressStoredJson, unpackStoredJson } from './st
 import {
   applyCheckpointDelta,
   checkpointDelta,
+  checkpointDeltaBase,
   decodeCheckpointFrames,
   encodeCheckpointFrames,
   isCheckpointDelta,
@@ -12,13 +13,21 @@ import { archiveContexts, archivedCheckpoint, type ArchiveContext } from './arch
 import { createHash } from 'node:crypto';
 import { isEventPosition, RuntimeError } from '@saturn-universe/core';
 import type { EventPosition } from '@saturn-universe/core';
-import { coreProjectionName, coreProjectionVersion, initialProjection } from '@saturn-universe/projections';
+import {
+  coreProjectionName,
+  coreProjectionVersion,
+  deferredCollection,
+  initialProjection,
+} from '@saturn-universe/projections';
 import type { ProjectionChanges, ProjectionState } from '@saturn-universe/projections';
 import type { Database } from './driver.js';
 import { writeProjectionRows } from './persist.js';
 import { createProjectionPayloadWriter } from './projection-payload.js';
 
 const globalScope = 'global';
+// An optional acceleration row. Older readers can replay from the global
+// snapshot, and replacing that snapshot invalidates this row.
+const deltaScope = 'global.delta';
 const projectionVersions = JSON.stringify({ [coreProjectionName]: coreProjectionVersion });
 const { through: _through, indexes, ...collections } = initialProjection();
 const requiredCollections = Object.keys(collections);
@@ -140,7 +149,57 @@ export function readCheckpoint(db: Database, generation: number, head: EventPosi
   const state = validateCheckpoint(decoded);
   if (state.through !== row.cursor || BigInt(state.through) > BigInt(head))
     throw new RuntimeError('REBUILD_REQUIRED', 'invalid checkpoint cursor');
-  return { state, bytes };
+  return { state, bytes, digest };
+}
+
+// Keep large dictionaries immutable across journal appends. Reusing the
+// archive overlay avoids copying every historical run on each worker step.
+export function writableCheckpoint(db: Database, generation: number, head: EventPosition) {
+  const { state, bytes, digest } = readCheckpoint(db, generation, head);
+  if (archiveContexts.has(db) || bytes < 16 * 1024 * 1024) return { state, bytes, base: undefined };
+  for (const name of requiredCollections) {
+    const rows = (state as unknown as Record<string, Record<string, unknown>>)[name]!;
+    const keys = Object.keys(rows);
+    if (keys.length < 1024) continue;
+    const view = deferredCollection(
+      keys.map((key, index) => [key, index]),
+      (index) => rows[keys[index]!],
+    );
+    Object.assign(state, { [name]: view });
+  }
+  const base = { base: state, stateHash: digest };
+  const row = db
+    .prepare(
+      `SELECT snapshot_json,snapshot_hash,CAST(through_position AS TEXT) cursor
+    FROM checkpoints WHERE generation=? AND projection_name=? AND scope_key=? AND projection_version=?
+      AND through_position>? AND through_position<=?
+      AND EXISTS(SELECT 1 FROM events WHERE position=checkpoints.through_position
+        AND command_event_index=command_event_count-1)
+    ORDER BY through_position DESC LIMIT 1`,
+    )
+    .get(
+      generation,
+      coreProjectionName,
+      deltaScope,
+      coreProjectionVersion,
+      BigInt(state.through),
+      BigInt(head),
+    );
+  if (
+    row &&
+    Buffer.isBuffer(row.snapshot_json) &&
+    isCheckpointDelta(row.snapshot_json) &&
+    snapshotDigest(row.snapshot_json) === row.snapshot_hash
+  ) {
+    try {
+      const patched = applyCheckpointDelta(row.snapshot_json, state, digest);
+      const current = validateCheckpoint(patched.state);
+      if (current.through === row.cursor) return { state: current, bytes, base };
+    } catch {
+      // A corrupt or stale cache never invalidates the verified global snapshot.
+    }
+  }
+  return { state, bytes, base };
 }
 
 export interface CheckpointTarget {
@@ -207,14 +266,26 @@ export function installCheckpoint(db: Database, data: CheckpointData, head: Even
   const cursor = BigInt(position);
   if (!eligible.get(generation, BigInt(head), cursor, cursor, coreProjectionName, globalScope, cursor))
     return false;
-  writeCheckpoint(
-    db,
-    generation,
-    position,
-    Buffer.from(compressed.buffer, compressed.byteOffset, compressed.byteLength),
-    digest,
-    head,
-  );
+  const snapshot = Buffer.from(compressed.buffer, compressed.byteOffset, compressed.byteLength);
+  if (!archiveContexts.has(db) && isCheckpointDelta(snapshot)) {
+    const base = db
+      .prepare(
+        'SELECT snapshot_hash FROM checkpoints WHERE generation=? AND projection_name=? AND scope_key=? ORDER BY through_position DESC LIMIT 1',
+      )
+      .get(generation, coreProjectionName, globalScope);
+    if (base?.snapshot_hash !== checkpointDeltaBase(snapshot)) return false;
+    db.prepare('DELETE FROM checkpoints WHERE generation=? AND projection_name=? AND scope_key=?').run(
+      generation,
+      coreProjectionName,
+      deltaScope,
+    );
+    db.prepare(
+      `INSERT INTO checkpoints(generation,projection_name,scope_key,projection_version,through_position,through_stream_seq,snapshot_json,snapshot_hash)
+      VALUES (?,?,?,?,?,0,?,?)`,
+    ).run(generation, coreProjectionName, deltaScope, coreProjectionVersion, cursor, snapshot, digest);
+    return true;
+  }
+  writeCheckpoint(db, generation, position, snapshot, digest, head);
   return true;
 }
 
@@ -226,10 +297,11 @@ function writeCheckpoint(
   digest: string,
   head: EventPosition,
 ) {
-  db.prepare('DELETE FROM checkpoints WHERE generation=? AND projection_name=? AND scope_key=?').run(
+  db.prepare('DELETE FROM checkpoints WHERE generation=? AND projection_name=? AND scope_key IN (?,?)').run(
     generation,
     coreProjectionName,
     globalScope,
+    deltaScope,
   );
   db.prepare(
     `INSERT INTO checkpoints (generation,projection_name,scope_key,projection_version,through_position,

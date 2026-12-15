@@ -152,9 +152,12 @@ export function encodeDelta(changes: Record<string, unknown>, hash: string) {
   };
 }
 
+export function checkpointDeltaBase(bytes: Buffer) {
+  return bytes.toString('hex', deltaMagic.length, deltaMagic.length + 32);
+}
+
 export function applyCheckpointDelta(bytes: Buffer, base: ProjectionState, hash: string) {
-  if (bytes.toString('hex', deltaMagic.length, deltaMagic.length + 32) !== hash)
-    throw new Error('Checkpoint delta base mismatch');
+  if (checkpointDeltaBase(bytes) !== hash) throw new Error('Checkpoint delta base mismatch');
   const decoded = decodeCheckpointFrames(bytes.subarray(deltaMagic.length + 32));
   const patch = decoded.state as Record<string, unknown>;
   const result: Record<string, unknown> = { ...base, through: patch.through };

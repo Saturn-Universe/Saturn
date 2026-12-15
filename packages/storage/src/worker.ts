@@ -67,7 +67,7 @@ import { canonicalDigest } from './integrity.js';
 import {
   insertProjectionGeneration,
   persistProjection,
-  readCheckpoint,
+  writableCheckpoint,
   seedCheckpoint,
   installCheckpoint,
   encodeProjectionCheckpoint,
@@ -138,6 +138,7 @@ let epoch = 0;
 let generation = 1;
 let state = initialProjection();
 let checkpoint = checkpointMark('0' as EventPosition, 0);
+let sqliteBase: { base: ProjectionState; stateHash: string } | undefined;
 let checkpointWorker: Worker | undefined;
 let checkpointTask: Promise<void> | undefined;
 let checkpointRequested = false;
@@ -159,7 +160,6 @@ let lastArchiveAttempt: string | undefined;
 function scheduleArchive() {
   if (!options.autoCompact || closingCheckpoints || archiveProcess || state.through === lastArchiveAttempt)
     return;
-  if (Object.values(state.runs).some((run) => !isTerminalRunStatus(run.status))) return;
   const base = archiveContexts.get(db)?.base.through;
   if (
     base !== undefined &&
@@ -176,6 +176,7 @@ function scheduleArchive() {
   // the SQLite history intact if these would crowd out the live host.
   // A later terminal event or reopen will reconsider the available budget.
   if (process.memoryUsage.rss() + checkpoint.bytes + size > memoryBudget) return;
+  if (Object.values(state.runs).some((run) => !isTerminalRunStatus(run.status))) return;
   lastArchiveAttempt = state.through;
   const child = fork(
     new URL('./compact-process.js', import.meta.url),
@@ -290,6 +291,7 @@ async function publishArchive(image: PreparedArchive) {
         generation,
       );
     }).immediate();
+    sqliteBase = undefined;
     archiveContexts.set(db, {
       base: state,
       stateHash: image.stateHash,
@@ -348,11 +350,10 @@ function scheduleCheckpoint(force = false): void {
 
 async function encodeCheckpoint(target: CheckpointTarget): Promise<CheckpointData> {
   // During close all prior writes have drained. This worker already owns the exact final state.
-  if (closingCheckpoints)
-    return encodeProjectionCheckpoint(state, target.generation, archiveContexts.get(db));
+  const archive = archiveContexts.get(db) ?? sqliteBase;
+  if (closingCheckpoints) return encodeProjectionCheckpoint(state, target.generation, archive);
   // Capture exactly this immutable state before the next journal append.
   // Reopening a packed DB in the checkpoint worker would rebuild all its tables.
-  const archive = archiveContexts.get(db);
   const request: CheckpointRequest = archive
     ? { ...target, delta: { changes: collectDelta(state, archive.base), hash: archive.stateHash } }
     : target;
@@ -396,7 +397,7 @@ function startCheckpoint(): Promise<void> | undefined {
       const installed = db
         .transaction(() => holdsWriteLease() && installCheckpoint(db, data, head()))
         .immediate();
-      if (installed) checkpoint = checkpointMark(data.position, data.bytes);
+      if (installed) checkpoint = checkpointMark(data.position, sqliteBase ? checkpoint.bytes : data.bytes);
       return installed;
     })
     .catch((error: unknown) => {
@@ -602,7 +603,7 @@ const commands = {
       'SELECT * FROM events_decoded WHERE run_id=? AND position>? ORDER BY position',
     ).safeIntegers();
     for (const runId of runIds)
-      for (const row of query.all(runId, BigInt(after ?? '0'))) {
+      for (const row of query.iterate(runId, BigInt(after ?? '0'))) {
         const event = eventFromRow(row);
         rows.set(event.id, event);
       }
@@ -1190,10 +1191,11 @@ function head(): EventPosition {
 function loadState(g: number): ProjectionState {
   const start = performance.now();
   const eventHead = head();
-  const { state: snapshot, bytes } = readCheckpoint(db, g, eventHead);
+  const { state: snapshot, bytes, base } = writableCheckpoint(db, g, eventHead);
   const recoveredCheckpoint = checkpointMark(snapshot.through, bytes);
   const replayStart = performance.now();
-  const replayed = replayTail(db, snapshot, eventHead);
+  const replayed = replayTail(db, snapshot, eventHead, undefined, Boolean(base));
+  sqliteBase = base;
   checkpoint = recoveredCheckpoint;
   startupTimings = {
     checkpointMs: Math.round(replayStart - start),
@@ -1237,6 +1239,7 @@ function rebuildProjection(through?: EventPosition) {
     .immediate();
   generation = rebuilt.target;
   state = rebuilt.replayed;
+  sqliteBase = undefined;
   checkpoint = checkpointMark('0' as EventPosition, 0);
   causalIndex.clearCache();
   reclaimFreePages();

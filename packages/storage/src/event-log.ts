@@ -108,12 +108,13 @@ export function replayTail(
   state: ProjectionState,
   through: EventPosition,
   recordCause?: (event: RuntimeEvent) => void,
+  preserveBase = false,
 ): ProjectionState {
   // A packed checkpoint shares unchanged objects with its immutable base.
   // Copy on write when replaying its tail so later checkpoint deltas compare
   // against the original state.
   const apply =
-    archiveContexts.has(db) && recordCause === undefined
+    (preserveBase || archiveContexts.has(db)) && recordCause === undefined
       ? (events: RuntimeEvent[]) => {
           state = projectBatchWithChanges(state, events, canonicalDigest).state;
         }
