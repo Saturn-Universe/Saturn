@@ -236,6 +236,21 @@ it('assembles deterministically with real built-in providers and passes system/n
   expect(first.providerVersions).toEqual({ core: '1', tools: '1', session: '1' });
 });
 
+it('replays the exact background suffix on ordinary retry after workspace changes', async () => {
+  const snapshot = state();
+  const c = composer(createBuiltinProviders([]), snapshot);
+  const input = { ...request, config: { ...config, toolSetVersion: compactToolSetVersion } };
+  const empty = await c.assemble(input);
+  snapshot.planSummary = 'First plan';
+  const first = await c.assemble(input);
+  expect(first.responses.appendedBackground).toHaveLength(1);
+  snapshot.planSummary = 'Changed after restart';
+  const retry = await c.assemble(input, first.responses.appendedBackground);
+  expect(retry.responses).toEqual(first.responses);
+  expect((await c.assemble(input, [])).responses).toEqual(empty.responses);
+  expect((await c.assemble(input)).responses.fullInputDigest).not.toBe(first.responses.fullInputDigest);
+});
+
 it('retains twelve Turns by token budget and replays changing context as a suffix', async () => {
   const s = surface();
   const original = s.items[0]!;

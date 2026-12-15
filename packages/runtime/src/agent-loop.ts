@@ -1264,7 +1264,10 @@ export function createAgentLoop(d: AgentLoopDependencies) {
             context: { ...last.request.context, surfaceSeq: surface.lastStreamSeq },
           };
         } else {
-          const assembly = await d.composer.assemble({ ...input, config, signal });
+          const assembly = await d.composer.assemble(
+            { ...input, config, signal },
+            last.request.responses.appendedBackground ?? [],
+          );
           request = {
             ...last.request,
             id: d.id() as RequestId,

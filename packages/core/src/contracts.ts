@@ -2106,7 +2106,11 @@ export interface ContextAssembly {
   readonly warnings: readonly string[];
 }
 export interface ContextComposer {
-  assemble(input: ContextRequest): Promise<ContextAssembly>;
+  /** A recovered ordinary retry must reuse the previously delivered suffix, including an empty one. */
+  assemble(
+    input: ContextRequest,
+    retryBackground?: readonly BackgroundHistoryMessage[],
+  ): Promise<ContextAssembly>;
   rebuildAfterOverflow(input: ContextRequest, previous: PersistedModelRequest): Promise<ContextAssembly>;
   toolResultPresentation?(
     input: ContextRequest,
