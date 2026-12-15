@@ -6,6 +6,7 @@ import { hostStatusFixture } from '../test-fixtures/host-status.js';
 import {
   DEFAULT_HOST_READY_TIMEOUT_MS,
   buildHostSpawnEnv,
+  buildRuntimeHostEnv,
   ensureHost,
   recoverHost,
   resolveHostEntry,
@@ -83,6 +84,23 @@ describe('buildHostSpawnEnv', () => {
   it('leaves env untouched when no proxy variables are set', () => {
     const base = { PATH: '/usr/bin' };
     expect(buildHostSpawnEnv(base)).toBe(base);
+  });
+});
+
+describe('buildRuntimeHostEnv', () => {
+  it('limits glibc retention only for small Linux Hosts and preserves explicit tuning', () => {
+    const base = { PATH: '/bin' };
+    const size = 512 * 1024 * 1024;
+    expect(buildRuntimeHostEnv(base, 'linux', size)).toMatchObject({
+      MALLOC_ARENA_MAX: '2',
+      MALLOC_TRIM_THRESHOLD_: '131072',
+      SATURN_HOST_ALLOCATOR_DEFAULTS: '1',
+    });
+    expect(base).toEqual({ PATH: '/bin' });
+    expect(buildRuntimeHostEnv(base, 'linux', size + 1)).toBe(base);
+    expect(buildRuntimeHostEnv(base, 'win32', size)).toBe(base);
+    for (const custom of [{ MALLOC_ARENA_MAX: '4' }, { GLIBC_TUNABLES: 'glibc.malloc.arena_max=4' }])
+      expect(buildRuntimeHostEnv(custom, 'linux', size)).toBe(custom);
   });
 });
 

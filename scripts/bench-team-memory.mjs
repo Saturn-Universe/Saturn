@@ -4,6 +4,7 @@
 // node scripts/bench-team-memory.mjs 8 32 --same-session
 // node scripts/bench-team-memory.mjs 256 1 --bulk
 // Use bench-legacy-checkpoint.mjs create-framed for the optional fixture.
+import { buildRuntimeHostEnv } from '../apps/cli/dist/host-launcher.js';
 import { startHost, hostCommand, until } from '../tests/fixtures/host-process-fixture.mjs';
 import { formatProviderCatalog, parseProviderCatalog } from '../apps/runtime-host/dist/provider-catalog.js';
 import { registerHooks } from 'node:module';
@@ -131,7 +132,7 @@ await writeFile(
   ),
 );
 const send = (type, args = {}, id) => hostCommand(root, { type, ...args }, id);
-const start = () => startHost(root, config, process.env, new Set());
+const start = () => startHost(root, config, buildRuntimeHostEnv(process.env), new Set());
 let h = start();
 try {
   await h.ready;

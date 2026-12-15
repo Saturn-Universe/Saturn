@@ -52,6 +52,12 @@ function waitForStartupPermit(): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  // Keep launcher defaults local to this Host. Tools inherit the original environment.
+  if (process.env.SATURN_HOST_ALLOCATOR_DEFAULTS === '1') {
+    delete process.env.SATURN_HOST_ALLOCATOR_DEFAULTS;
+    delete process.env.MALLOC_ARENA_MAX;
+    delete process.env.MALLOC_TRIM_THRESHOLD_;
+  }
   const startup = performance.now();
   const usesStartupHandoff = process.env.SATURN_HOST_STARTUP_HANDOFF === '1' && Boolean(process.send);
   const args = parseHostArguments(process.argv.slice(2));

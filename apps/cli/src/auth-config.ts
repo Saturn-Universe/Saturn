@@ -1,6 +1,5 @@
 import { readFile, rm } from 'node:fs/promises';
 import { parse, stringify, type TomlTable } from 'smol-toml';
-import { loadProviderConfiguration, parseProviderToml } from '@saturn-universe/runtime-host';
 import {
   credentialRefSchema,
   isLoopbackProviderEndpoint,
@@ -259,6 +258,9 @@ export async function saveProviderLogin(
   env: NodeJS.ProcessEnv,
   root?: string,
 ): Promise<void> {
+  // The REPL imports this module for the wizard. Keep Host dependencies out
+  // of ordinary sessions and load the validator before taking the write lock.
+  const { parseProviderToml } = await import('@saturn-universe/runtime-host');
   await withUserConfigLock({ env, timeoutError: authConfigBusy }, async () => {
     const config = await readConfig(env);
     const providers = table(config.providers);
@@ -491,6 +493,7 @@ function hasCredential(ref: string, values: ReadonlyMap<string, string>) {
 }
 
 export async function listProviderLogins(env: NodeJS.ProcessEnv, root: string, configFile?: string) {
+  const { loadProviderConfiguration } = await import('@saturn-universe/runtime-host');
   const { catalog, environmentProfile, userProfileNames } = await loadProviderConfiguration(
     root,
     configFile,
@@ -519,6 +522,7 @@ export async function listProviderLogins(env: NodeJS.ProcessEnv, root: string, c
 }
 
 export async function chooseDefault(profile: string, root: string, env: NodeJS.ProcessEnv) {
+  const { loadProviderConfiguration } = await import('@saturn-universe/runtime-host');
   await withUserConfigLock({ env, timeoutError: authConfigBusy }, async () => {
     const config = await readConfig(env);
     const item = configuredProfiles(config).find((p) => p.name === profile);
@@ -545,6 +549,7 @@ export async function configuredEndpoint(
   configFile?: string,
   signal?: AbortSignal,
 ) {
+  const { loadProviderConfiguration } = await import('@saturn-universe/runtime-host');
   const { catalog } = await loadProviderConfiguration(root, configFile, env, signal);
   const item = catalog?.profiles.find((p) => p.name === profile);
   if (!item) throw new AuthError('请选择支持对话的模型。');
