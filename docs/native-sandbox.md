@@ -129,8 +129,13 @@ After building, run `node scripts/benchmark-deliveries.mjs 1000`. It generates t
 | --- | ---: | ---: | ---: | ---: |
 | Windows x64 | 457.9 ms | 5.8 ms | 74,708 → 69,240 KiB | 1,867 ms |
 | WSL 2 | 257.1 ms | 9.6 ms | 83,812 → 77,044 KiB | 509 ms |
+| Windows x64, repeat | 751.6 ms | 8.4 ms | 79,092 → 73,724 KiB | 2,229 ms |
+| WSL 2, repeat | 211 ms | 5.2 ms | 83,704 → 77,420 KiB | 416 ms |
+| WSL 2, 10,000 receipts | 2,068.8 ms | 49.4 ms | 103,128 → 82,732 KiB | 4,251 ms |
 
-Both runs kept 1,000 receipts totaling 202,890 bytes. Linux reported 4,096,000 allocated bytes for the receipt files in each case. Node did not report allocated blocks on Windows. The reader still enumerates directory entries. It skips unrelated upgraded receipts before opening them and checks actual session ownership after validating the digest. No extra per-session files, persistent index or in-memory cache are needed.
+The 1,000-receipt samples retained 202,890 bytes of content and Linux reported 4,096,000 allocated bytes before and after. Node did not report allocated blocks on Windows. With `node scripts/benchmark-deliveries.mjs 10000`, the receipt files retained 2,038,890 bytes of content and 40,960,000 allocated bytes on Linux. These figures exclude directory metadata.
+
+The reader still enumerates directory entries. It skips unrelated upgraded receipts before opening them and checks actual session ownership after validating the digest. No extra per-session files, persistent index or in-memory cache are needed.
 
 ### Bound local access
 
