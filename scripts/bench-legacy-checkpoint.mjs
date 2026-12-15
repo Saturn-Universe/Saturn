@@ -1,5 +1,6 @@
 // After pnpm build, create the fixture once and measure each build in a fresh process.
 // node --max-old-space-size=8192 scripts/bench-legacy-checkpoint.mjs create .tmp/legacy
+// Use create-entropy to stress a legacy SQLite BLOB with 309 MB of compressed data.
 // Use create-framed instead of create for the current format. Run host in a
 // 2 CPU, 512 MiB, swap-disabled container to include runtime and page latency.
 // node scripts/bench-legacy-checkpoint.mjs host .tmp/legacy
@@ -19,8 +20,8 @@ import {
 import { compressStoredJson } from '../packages/storage/dist/stored-json.js';
 
 const [mode, directory, dist = 'packages/storage/dist'] = process.argv.slice(2);
-if (!directory || !['create', 'create-framed', 'measure', 'host'].includes(mode))
-  throw new Error('Expected create|create-framed|measure|host <directory> [storage dist]');
+if (!directory || !['create', 'create-entropy', 'create-framed', 'measure', 'host'].includes(mode))
+  throw new Error('Expected create|create-entropy|create-framed|measure|host <directory> [storage dist]');
 const { openSqliteStore } = await import(pathToFileURL(path.resolve(dist, 'index.js')).href);
 const filename = path.resolve(directory, 'history.sqlite');
 const eventCount = 2 + 50 * (3 + 144 * 9);
@@ -137,8 +138,10 @@ async function create() {
           agent = { ...run, kind: 'agent_session', agentSessionId, agentId };
         const text =
           ordinal <= 119
-            ? createHash('shake256', { outputLength: 5800 }).update(runId).digest('base64') +
-              '汉'.repeat(20350)
+            ? mode === 'create-entropy'
+              ? createHash('shake256', { outputLength: 51500 }).update(runId).digest('base64')
+              : createHash('shake256', { outputLength: 5800 }).update(runId).digest('base64') +
+                '汉'.repeat(20350)
             : 'message ' + runId;
         events.push(
           ev('run.created', run, { runId, inputMessageId, workingDirectoryUri: '/test' }),

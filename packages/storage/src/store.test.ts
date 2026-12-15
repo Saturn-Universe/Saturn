@@ -50,9 +50,15 @@ import {
 import { readOfflineWorkspaceSessions, readWorkspaceSessionPreview } from './session-preview.js';
 import { workspaceDataDir } from './workspace-paths.js';
 import { storeEventPayload } from './event-payload.js';
-import { decodeCheckpointFrames, encodeCheckpointFrames } from './checkpoint-frames.js';
+import {
+  decodeCheckpointFrames,
+  encodeCheckpointFrames,
+  encodeDelta,
+  encodeDeltaInSlices,
+} from './checkpoint-frames.js';
 import { readLargeLegacyCheckpoint } from '../dist/legacy-checkpoint.js';
 import { compressStoredJson, decompressStoredJson, packStoredJson } from './stored-json.js';
+import { readCheckpoint } from './projection-checkpoint.js';
 import { migration } from './migration.js';
 
 const workspaceId = 'w' as WorkspaceId;
@@ -979,6 +985,113 @@ describe('real worker SQLite commits', () => {
     expect(slice.equals(compressed)).toBe(true);
     const framed = encodeCheckpointFrames(input as unknown as Parameters<typeof encodeCheckpointFrames>[0]);
     expect(decodeCheckpointFrames(framed.compressed)).toEqual({ state: input, bytes: framed.bytes });
+  });
+
+  it('keeps sliced deltas byte-identical across frame boundaries', async () => {
+    const rows = Object.fromEntries(
+      Array.from({ length: 256 }, (_, i) => [
+        i,
+        [{ text: String(i) + 'abc汉'.repeat(1600), shared: 'text'.repeat(500) }],
+      ]),
+    );
+    const changes = { through: '256', rows };
+    const hash = 'ab'.repeat(32);
+    const expected = encodeDelta(changes, hash);
+    const actual = await encodeDeltaInSlices(changes, hash);
+    expect(actual.bytes).toBe(expected.bytes);
+    expect(actual.compressed.equals(expected.compressed)).toBe(true);
+  });
+
+  it('streams an overflowing SQLite checkpoint without selecting its payload', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/overflow-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const db = new Sqlite(filename);
+    try {
+      const text = createHash('shake256', { outputLength: 2 * 1024 * 1024 })
+        .update('fixture')
+        .digest('base64');
+      const input = { messages: { a: text, b: '你好' } };
+      const bytes = Buffer.from(JSON.stringify(input));
+      const compressed = compressStoredJson(bytes);
+      const digest = createHash('sha256').update(bytes).digest('hex');
+      db.exec('PRAGMA page_size=4096; CREATE TABLE checkpoints(snapshot_json BLOB, snapshot_hash TEXT)');
+      db.prepare('INSERT INTO checkpoints(rowid,snapshot_json,snapshot_hash) VALUES(?,?,?)').run(
+        129,
+        compressed,
+        digest,
+      );
+      const file = {
+        filename,
+        root: Number(
+          db.prepare("SELECT rootpage FROM sqlite_schema WHERE name='checkpoints'").get()!.rootpage,
+        ),
+        id: 129,
+        size: compressed.length,
+      };
+      const restored = readLargeLegacyCheckpoint(file);
+      expect(restored.digest).toBe(digest);
+      expect(restored.state).toEqual(input);
+      expect(() => readLargeLegacyCheckpoint({ ...file, id: 130 })).toThrow();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('recovers an oversized checkpoint from committed events when the main file is stale', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/stale-overflow-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const writer = await openSqliteStore({ filename, instanceId: 'seed', checkpointInterval: 1 });
+    await writer.commit(seedAgent(writer.epoch, root, 'main' as AgentId));
+    const before = await writer.snapshot();
+    await writer.close();
+    const db = new Sqlite(filename);
+    try {
+      db.pragma('wal_autocheckpoint=0');
+      db.prepare('UPDATE checkpoints SET snapshot_json=zeroblob(?)').run(64 * 1024 * 1024 + 1);
+      const recovered = await openSqliteStore({ filename, instanceId: 'reopen' });
+      try {
+        expect(await recovered.snapshot()).toEqual(before);
+      } finally {
+        await recovered.close();
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('loads long user text by immutable event and preserves shared frame strings', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/cold-surface-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const writer = await openSqliteStore({ filename, instanceId: 'seed', checkpointInterval: 1 });
+    await writer.commit(seedAgent(writer.epoch, root, 'main' as AgentId));
+    const { state, generation } = await writer.snapshot();
+    await writer.close();
+    const text = 'abc汉😀'.repeat(6000);
+    const message = { role: 'user', content: [{ type: 'text', text }] };
+    const surface = { items: [{ sourceEventId: 'test-event', message }] };
+    const input = { ...state, surfaces: { a: surface, b: surface } } as unknown as typeof state;
+    const { compressed } = encodeCheckpointFrames(input);
+    const digest = createHash('sha256').update(compressed).digest('hex');
+    const db = new Sqlite(filename);
+    try {
+      db.prepare('UPDATE checkpoints SET snapshot_json=?,snapshot_hash=?').run(compressed, digest);
+      db.prepare('UPDATE projection_generations SET digest=?').run(digest);
+      db.exec('CREATE TEMP TABLE source_messages(event_id TEXT,payload_json TEXT)');
+      db.prepare('INSERT INTO source_messages VALUES(?,?)').run('test-event', JSON.stringify({ message }));
+      const statement = vi.fn(() => db.prepare('SELECT payload_json FROM source_messages WHERE event_id=?'));
+      const value = readCheckpoint(db, generation, state.through, { filename, statement }).state;
+      expect(value).toEqual(input);
+      expect(statement).toHaveBeenCalled();
+      statement.mockClear();
+      expect(value).toEqual(input);
+      expect(statement).not.toHaveBeenCalled();
+      db.exec("UPDATE source_messages SET payload_json='{}'");
+      expect(() => readCheckpoint(db, generation, state.through, { filename, statement })).toThrow(
+        'invalid checkpoint encoding',
+      );
+    } finally {
+      db.close();
+    }
   });
 
   it('keeps user markers literal and rejects malformed long checkpoint strings', () => {

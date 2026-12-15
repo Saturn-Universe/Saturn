@@ -70,6 +70,7 @@ import {
   writableCheckpoint,
   seedCheckpoint,
   installCheckpoint,
+  snapshotDigest,
   encodeProjectionCheckpoint,
   type CheckpointTarget,
   type CheckpointData,
@@ -77,7 +78,7 @@ import {
 import { decodeCommit } from './validation.js';
 import { databaseHead, eventFromRow, safeCount, readCompleteEventLog, replayTail } from './event-log.js';
 import type { CheckpointReply, CheckpointRequest } from './checkpoint-worker.js';
-import { collectDelta } from './checkpoint-frames.js';
+import { collectDelta, encodeDeltaInSlices } from './checkpoint-frames.js';
 import { CausalIndex } from './journal-causality.js';
 import {
   LocalArtifactStore,
@@ -175,7 +176,11 @@ function scheduleArchive() {
   // The packer opens a second projection and stages a query image. Keep
   // the SQLite history intact if these would crowd out the live host.
   // A later terminal event or reopen will reconsider the available budget.
-  if (process.memoryUsage.rss() + checkpoint.bytes + size > memoryBudget) return;
+  // On small Linux systems the CLI and packer share the Host's memory
+  // limit. Account for those processes and the staging copy as well as
+  // the live database before forking. Free pages may be reused by SQLite.
+  const headroom = Math.min(memoryBudget - process.memoryUsage.rss(), process.availableMemory());
+  if (checkpoint.bytes + 2 * size + 32 * 1024 * 1024 > headroom) return;
   if (Object.values(state.runs).some((run) => !isTerminalRunStatus(run.status))) return;
   lastArchiveAttempt = state.through;
   const child = fork(
@@ -357,6 +362,11 @@ async function encodeCheckpoint(target: CheckpointTarget): Promise<CheckpointDat
   const request: CheckpointRequest = archive
     ? { ...target, delta: { changes: collectDelta(state, archive.base), hash: archive.stateHash } }
     : target;
+  if (request.delta && memoryBudget <= 512 * 1024 * 1024) {
+    // Avoid a second V8 isolate and a structured clone of the complete patch.
+    const data = await encodeDeltaInSlices(request.delta.changes, request.delta.hash);
+    return { ...target, ...data, digest: snapshotDigest(data.compressed) };
+  }
   const worker = (checkpointWorker ??= new Worker(new URL('./checkpoint-worker.js', import.meta.url), {
     workerData: options.filename,
   }));
@@ -412,6 +422,18 @@ function startCheckpoint(): Promise<void> | undefined {
     })
     .then((installed) => {
       checkpointTask = undefined;
+      if (
+        installed &&
+        !checkpointRequested &&
+        !options.explicitCheckpointInterval &&
+        checkpoint.bytes >= LARGE_CHECKPOINT_BYTES &&
+        checkpointWorker
+      ) {
+        // The next automatic snapshot is minutes away. Release the encoder
+        // and its independent SQLite projection during this cooldown.
+        void checkpointWorker.terminate();
+        checkpointWorker = undefined;
+      }
       if (installed || checkpointRequested) scheduleCheckpoint();
       tryInstallArchive();
     });
@@ -705,6 +727,8 @@ const commands = {
   async close() {
     closingCheckpoints = true;
     await checkpointTask;
+    await checkpointWorker?.terminate();
+    checkpointWorker = undefined;
     if (
       checkpointRequested ||
       shouldCheckpoint() ||
@@ -714,7 +738,6 @@ const commands = {
       BigInt(state.through) - BigInt(checkpoint.position) >= 256n
     )
       await startCheckpoint();
-    await checkpointWorker?.terminate();
     await pendingQueryImage(db);
     db.pragma(isArchiveConnection(db) ? 'durable.wal_checkpoint(TRUNCATE)' : 'wal_checkpoint(TRUNCATE)');
     db.close();
@@ -870,7 +893,9 @@ function reclaimFreePages(): void {
       db.pragma('auto_vacuum=INCREMENTAL');
       db.exec('VACUUM');
     } else {
-      db.exec('PRAGMA incremental_vacuum');
+      // Bound page relocation during startup. Free pages remain available
+      // for reuse without moving an entire large checkpoint on every open.
+      db.exec('PRAGMA incremental_vacuum(256)');
     }
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code ?? '';
@@ -1191,7 +1216,11 @@ function head(): EventPosition {
 function loadState(g: number): ProjectionState {
   const start = performance.now();
   const eventHead = head();
-  const { state: snapshot, bytes, base } = writableCheckpoint(db, g, eventHead);
+  const {
+    state: snapshot,
+    bytes,
+    base,
+  } = writableCheckpoint(db, g, eventHead, { filename: options.filename, statement: journalStatement });
   const recoveredCheckpoint = checkpointMark(snapshot.through, bytes);
   const replayStart = performance.now();
   const replayed = replayTail(db, snapshot, eventHead, undefined, Boolean(base));

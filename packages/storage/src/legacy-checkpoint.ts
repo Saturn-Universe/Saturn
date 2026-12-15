@@ -1,3 +1,5 @@
+import type { ReleaseSurface } from './checkpoint-frames.js';
+import type { ProjectionState } from '@saturn-universe/projections';
 import { checkpointText } from './checkpoint-text.js';
 import { isMarkedAsUntransferable, MessageChannel, receiveMessageOnPort, Worker } from 'node:worker_threads';
 
@@ -17,7 +19,12 @@ export function largeLegacyCheckpoint(input: Buffer): boolean {
 
 type Part = { boundary: number; data: Uint8Array } | { digest: string; bytes: number } | { error: true };
 
-export function readLargeLegacyCheckpoint(compressed: Buffer, consume = false) {
+export type CheckpointFile = { filename: string; root: number; id: number; size: number };
+export function readLargeLegacyCheckpoint(
+  compressed: Buffer | CheckpointFile,
+  consume = false,
+  release?: ReleaseSurface,
+) {
   const pending = new Int32Array(new SharedArrayBuffer(4));
   const { port1, port2 } = new MessageChannel();
   const worker = new Worker(new URL('./legacy-inflate.js', import.meta.url), {
@@ -25,6 +32,7 @@ export function readLargeLegacyCheckpoint(compressed: Buffer, consume = false) {
     // Only the private SQLite result can be detached. Never transfer a pooled slice.
     transferList:
       consume &&
+      Buffer.isBuffer(compressed) &&
       compressed.buffer instanceof ArrayBuffer &&
       compressed.byteLength === compressed.buffer.byteLength &&
       !isMarkedAsUntransferable(compressed.buffer)
@@ -53,6 +61,9 @@ export function readLargeLegacyCheckpoint(compressed: Buffer, consume = false) {
       if (keys.length !== 1) throw new Error('invalid checkpoint member');
       const key = current ?? keys[0]!;
       const value = parsed[keys[0]!];
+      if (key === 'surfaces' && release && value && typeof value === 'object') {
+        for (const surface of Object.values(value as ProjectionState['surfaces'])) release(surface);
+      }
       if (current !== undefined || boundary === 2) {
         if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.keys(value).length)
           throw new Error('invalid checkpoint collection');

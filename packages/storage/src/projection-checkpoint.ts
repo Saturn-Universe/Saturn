@@ -1,6 +1,8 @@
+import { replayTail } from './event-log.js';
 import { largeLegacyCheckpoint, readLargeLegacyCheckpoint } from './legacy-checkpoint.js';
 import { compressStoredJson, decompressStoredJson, unpackStoredJson } from './stored-json.js';
 import {
+  type ReleaseSurface,
   applyCheckpointDelta,
   checkpointDelta,
   checkpointDeltaBase,
@@ -20,7 +22,7 @@ import {
   initialProjection,
 } from '@saturn-universe/projections';
 import type { ProjectionChanges, ProjectionState } from '@saturn-universe/projections';
-import type { Database } from './driver.js';
+import type { Database, Statement } from './driver.js';
 import { writeProjectionRows } from './persist.js';
 import { createProjectionPayloadWriter } from './projection-payload.js';
 
@@ -74,7 +76,74 @@ export function persistProjection(
   );
 }
 
-export function readCheckpoint(db: Database, generation: number, head: EventPosition) {
+// An immutable event already owns the original content. Keep only a verifier
+// in the surface until that specific message is requested. Never trust mutable
+// projection rows or substitute content from another event.
+interface CheckpointSource {
+  filename: string;
+  statement: (sql: string) => Statement;
+}
+function textDigest(text: string) {
+  // Hash code units directly, preserving even lone surrogate escapes.
+  return createHash('sha256').update(text, 'utf16le').digest('hex');
+}
+function coldMessages(source: CheckpointSource) {
+  // Keep the loader outside the traversal so that it cannot retain parsed blocks.
+  // Bound the active working set per restored projection. Repeated context
+  // reads can reuse verified immutable messages without another SQLite query.
+  const hot = new Map<() => string, string>();
+  const limit = 8 * 1024 * 1024;
+  let units = 0;
+  const loader = (id: string, slot: number, hash: string) => {
+    function readText(): string {
+      const hit = hot.get(readText);
+      if (hit !== undefined) {
+        hot.delete(readText);
+        hot.set(readText, hit);
+        return hit;
+      }
+      const stored = source.statement('SELECT payload_json FROM events_decoded WHERE event_id=?').get(id);
+      const text = stored && JSON.parse(String(stored.payload_json))?.message?.content?.[slot]?.text;
+      if (typeof text !== 'string' || textDigest(text) !== hash)
+        throw new RuntimeError('CORRUPT_DATABASE', 'Checkpoint message does not match source event');
+      if (text.length <= limit) {
+        while (units + text.length > limit) {
+          const oldest = hot.keys().next().value!;
+          units -= hot.get(oldest)!.length;
+          hot.delete(oldest);
+        }
+        units += text.length;
+        hot.set(readText, text);
+      }
+      return text;
+    }
+    return readText;
+  };
+  function retire(
+    message: ProjectionState['surfaces'][string]['items'][number]['message'],
+    sourceEventId: string,
+    release?: Parameters<ReleaseSurface>[1],
+  ) {
+    if (message.role !== 'user') return;
+    message.content.forEach((part, i) => {
+      if (part.type !== 'text' || part.text.length < 16384) return;
+      const readText = loader(sourceEventId, i, textDigest(part.text));
+      release?.(part, readText);
+      Object.defineProperty(part, 'text', { get: readText, enumerable: true, configurable: true });
+    });
+  }
+  const surface: ReleaseSurface = (value, release) => {
+    for (const item of value.items) retire(item.message, item.sourceEventId, release);
+  };
+  return { surface, retire };
+}
+
+export function readCheckpoint(
+  db: Database,
+  generation: number,
+  head: EventPosition,
+  source?: CheckpointSource,
+) {
   const active = db
     .prepare(
       'SELECT status,versions_json,digest,CAST(through_position AS TEXT) cursor FROM projection_generations WHERE generation=?',
@@ -93,7 +162,8 @@ export function readCheckpoint(db: Database, generation: number, head: EventPosi
 
   const row = db
     .prepare(
-      `SELECT snapshot_json,snapshot_hash,projection_version,CAST(through_position AS TEXT) cursor,
+      `SELECT CASE WHEN typeof(snapshot_json)='blob' AND octet_length(snapshot_json)>? THEN NULL ELSE snapshot_json END AS snapshot_json,
+        rowid,octet_length(snapshot_json) AS size,snapshot_hash,projection_version,CAST(through_position AS TEXT) cursor,
               through_position=0 OR EXISTS(
                 SELECT 1 FROM events
                 WHERE position=checkpoints.through_position AND command_event_index=command_event_count-1
@@ -101,17 +171,47 @@ export function readCheckpoint(db: Database, generation: number, head: EventPosi
        FROM checkpoints WHERE generation=? AND projection_name=? AND scope_key=?
        ORDER BY through_position DESC LIMIT 1`,
     )
-    .get(generation, coreProjectionName, globalScope);
+    .get(source ? 64 * 1024 * 1024 : 2147483647, generation, coreProjectionName, globalScope);
   if (!row || row.projection_version !== coreProjectionVersion)
     throw new RuntimeError('REBUILD_REQUIRED', 'missing or outdated checkpoint');
   if (!row.command_boundary)
     throw new RuntimeError('REBUILD_REQUIRED', 'checkpoint cursor is not a committed command boundary');
+  // The generation digest is populated only for a checkpoint at the head.
+  if (active.digest !== null && (row.cursor !== head || active.digest !== row.snapshot_hash))
+    throw new RuntimeError('REBUILD_REQUIRED', 'checkpoint does not match the projection generation digest');
   let decoded: unknown;
   let bytes: number;
   let digest: string;
   try {
     const archive = archiveContexts.get(db);
-    if (archive && row.snapshot_json === archivedCheckpoint) {
+    const cold = source ? coldMessages(source) : undefined;
+    if (source && cold && row.snapshot_json === null) {
+      if (!isEventPosition(row.cursor) || BigInt(row.cursor) > BigInt(head))
+        throw new Error('Invalid checkpoint cursor');
+      try {
+        const root = Number(
+          db.prepare("SELECT rootpage FROM sqlite_schema WHERE name='checkpoints'").get()!.rootpage,
+        );
+        const legacy = readLargeLegacyCheckpoint(
+          { filename: source.filename, root, id: Number(row.rowid), size: Number(row.size) },
+          false,
+          cold.surface,
+        );
+        if (legacy.digest !== row.snapshot_hash) throw new Error('Stale main database');
+        decoded = legacy.state;
+        bytes = legacy.bytes;
+        digest = legacy.digest;
+      } catch {
+        // SQLite is authoritative if pages are in the WAL, the layout is
+        // unsupported or the file digest changed. Avoid materializing the
+        // same oversized BLOB during fallback or a later clean shutdown.
+        const state = replayTail(db, initialProjection(), row.cursor, undefined, false, (events) => {
+          for (const event of events)
+            if (event.type === 'message.user.added') cold.retire(event.payload.message, event.id);
+        });
+        return { state, bytes: Number(row.size), digest: String(row.snapshot_hash), replayed: true };
+      }
+    } else if (archive && row.snapshot_json === archivedCheckpoint) {
       decoded = archive.base;
       digest = archive.stateHash;
       bytes = 4_000_000;
@@ -123,11 +223,11 @@ export function readCheckpoint(db: Database, generation: number, head: EventPosi
     } else if (Buffer.isBuffer(row.snapshot_json) && isFramedCheckpoint(row.snapshot_json)) {
       digest = snapshotDigest(row.snapshot_json);
       if (digest !== row.snapshot_hash) throw new Error('invalid checkpoint digest');
-      const framed = decodeCheckpointFrames(row.snapshot_json);
+      const framed = decodeCheckpointFrames(row.snapshot_json, cold?.surface);
       decoded = framed.state;
       bytes = framed.bytes;
     } else if (Buffer.isBuffer(row.snapshot_json) && largeLegacyCheckpoint(row.snapshot_json)) {
-      const legacy = readLargeLegacyCheckpoint(row.snapshot_json, true);
+      const legacy = readLargeLegacyCheckpoint(row.snapshot_json, true, cold?.surface);
       decoded = legacy.state;
       bytes = legacy.bytes;
       digest = legacy.digest;
@@ -143,9 +243,6 @@ export function readCheckpoint(db: Database, generation: number, head: EventPosi
     throw new RuntimeError('REBUILD_REQUIRED', 'invalid checkpoint encoding');
   }
   if (digest !== row.snapshot_hash) throw new RuntimeError('REBUILD_REQUIRED', 'invalid checkpoint digest');
-  // The generation digest is populated only for a checkpoint at the head.
-  if (active.digest !== null && (row.cursor !== head || active.digest !== digest))
-    throw new RuntimeError('REBUILD_REQUIRED', 'checkpoint does not match the projection generation digest');
   const state = validateCheckpoint(decoded);
   if (state.through !== row.cursor || BigInt(state.through) > BigInt(head))
     throw new RuntimeError('REBUILD_REQUIRED', 'invalid checkpoint cursor');
@@ -154,8 +251,18 @@ export function readCheckpoint(db: Database, generation: number, head: EventPosi
 
 // Keep large dictionaries immutable across journal appends. Reusing the
 // archive overlay avoids copying every historical run on each worker step.
-export function writableCheckpoint(db: Database, generation: number, head: EventPosition) {
-  const { state, bytes, digest } = readCheckpoint(db, generation, head);
+export function writableCheckpoint(
+  db: Database,
+  generation: number,
+  head: EventPosition,
+  source: CheckpointSource,
+) {
+  const { state, bytes, digest, replayed } = readCheckpoint(
+    db,
+    generation,
+    head,
+    archiveContexts.has(db) ? undefined : source,
+  );
   if (archiveContexts.has(db) || bytes < 16 * 1024 * 1024) return { state, bytes, base: undefined };
   for (const name of requiredCollections) {
     const rows = (state as unknown as Record<string, Record<string, unknown>>)[name]!;
@@ -168,6 +275,7 @@ export function writableCheckpoint(db: Database, generation: number, head: Event
     Object.assign(state, { [name]: view });
   }
   const base = { base: state, stateHash: digest };
+  if (replayed) return { state, bytes, base };
   const row = db
     .prepare(
       `SELECT snapshot_json,snapshot_hash,CAST(through_position AS TEXT) cursor

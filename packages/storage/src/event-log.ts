@@ -109,6 +109,7 @@ export function replayTail(
   through: EventPosition,
   recordCause?: (event: RuntimeEvent) => void,
   preserveBase = false,
+  afterBatch?: (events: readonly RuntimeEvent[]) => void,
 ): ProjectionState {
   // A packed checkpoint shares unchanged objects with its immutable base.
   // Copy on write when replaying its tail so later checkpoint deltas compare
@@ -130,6 +131,7 @@ export function replayTail(
     batch.push(event);
     if (endsCommand) {
       apply(batch);
+      afterBatch?.(batch);
       batch = [];
     }
   }

@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises';
 import { checkpointText } from './checkpoint-text.js';
 import { compressStoredJson, decompressStoredJson } from './stored-json.js';
 import {
@@ -17,18 +18,27 @@ export function isFramedCheckpoint(bytes: Buffer): boolean {
 }
 
 export function encodeCheckpointFrames(state: ProjectionState) {
+  const frames = encodeFrames(state, Infinity);
+  const result = frames.next();
+  if (!result.done) throw new Error('Unexpected checkpoint yield');
+  return result.value;
+}
+
+function* encodeFrames(state: ProjectionState, sliceBytes: number) {
   const strings = new Map<string, number>();
   const frames: Buffer[] = [magic];
-  let records: string[] = [];
+  // Reuse one UTF-8 buffer across frames. Joining records first widens ASCII
+  // neighbours of a Unicode record and keeps two whole frames live at flush.
+  let scratch: Buffer | undefined;
   let frameSize = 0;
   let bytes = 0;
   function flush() {
-    if (!records.length) return;
-    const compressed = compressStoredJson(Buffer.from(records.join('\n')));
+    if (!frameSize) return;
+    const compressed = compressStoredJson(scratch!.subarray(0, frameSize - 1));
     const size = Buffer.allocUnsafe(4);
     size.writeUInt32LE(compressed.length);
     frames.push(size, compressed);
-    records = [];
+    if (scratch!.length > frameBytes) scratch = undefined;
     frameSize = 0;
   }
   function encodeString(_key: string, value: unknown) {
@@ -43,39 +53,65 @@ export function encodeCheckpointFrames(state: ProjectionState) {
     const text = JSON.stringify(record, encodeString);
     const length = Buffer.byteLength(text) + 1;
     if (frameSize + length > frameBytes) flush();
-    records.push(text);
+    scratch ??= Buffer.allocUnsafe(Math.max(frameBytes, length));
+    if (length > scratch.length) scratch = Buffer.allocUnsafe(length);
+    scratch.write(text, frameSize, length - 1, 'utf8');
+    scratch[frameSize + length - 1] = 10;
     frameSize += length;
     bytes += length;
   }
+  let nextSlice = sliceBytes;
   for (const [group, value] of Object.entries(state)) {
     if (group === 'through') append([group, value]);
     else {
       append([group]);
-      for (const key of Object.keys(value)) append([group, key, value[key]]);
+      for (const key of Object.keys(value)) {
+        append([group, key, value[key]]);
+        if (bytes >= nextSlice) {
+          yield;
+          nextSlice = bytes + sliceBytes;
+        }
+      }
     }
   }
   flush();
   return { compressed: Buffer.concat(frames), bytes };
 }
 
-export function decodeCheckpointFrames(bytes: Buffer): { state: unknown; bytes: number } {
-  const strings: string[] = [];
+export type ReleaseSurface = (
+  surface: ProjectionState['surfaces'][string],
+  release?: (part: object, read: () => string) => void,
+) => void;
+export function decodeCheckpointFrames(
+  bytes: Buffer,
+  releaseSurface?: ReleaseSurface,
+): { state: unknown; bytes: number } {
+  const strings: (string | (() => string))[] = [];
+  // Keep dictionary references valid after a large surface leaves the decoder.
+  const pending = new Map<object, number>();
+  const release = (part: object, read: () => string) => {
+    const index = pending.get(part);
+    if (index !== undefined) strings[index] = read;
+  };
   const state: Record<string, unknown> = Object.create(null);
   let decodedBytes = 0;
   let expand: ((value: string) => string) | undefined;
-  function decodeString(_key: string, value: unknown) {
+  function decodeString(this: object, key: string, value: unknown) {
     if (typeof value !== 'string') return value;
     if (!value.startsWith('\0')) return value;
     if (value.startsWith('\0!')) return value.slice(2);
     if (value.startsWith('\0=')) {
       const text = expand ? expand(value.slice(2)) : value.slice(2);
+      if (releaseSurface && group === 'surfaces' && key === 'text' && text.length >= 16384)
+        pending.set(this, strings.length);
       strings.push(text);
       return text;
     }
     const index = Number(value.slice(2));
     if (value !== '\0@' + index || !Number.isSafeInteger(index) || index < 0 || index >= strings.length)
       throw new Error('Invalid checkpoint string reference');
-    return strings[index]!;
+    const entry = strings[index]!;
+    return typeof entry === 'function' ? entry() : entry;
   }
   let group: string | undefined;
   let collection: Record<string, unknown> | undefined;
@@ -100,6 +136,10 @@ export function decodeCheckpointFrames(bytes: Buffer): { state: unknown; bytes: 
         typeof key === 'string' &&
         !Object.hasOwn(collection, key)
       ) {
+        if (pending.size) {
+          if (name === 'surfaces') releaseSurface?.(value, release);
+          pending.clear();
+        }
         collection[key] = value;
       } else if (!Object.hasOwn(state, name) && record.length === 1 && name !== 'through') {
         group = name;
@@ -145,7 +185,21 @@ export function collectDelta(state: ProjectionState, base: ProjectionState) {
 }
 
 export function encodeDelta(changes: Record<string, unknown>, hash: string) {
-  const encoded = encodeCheckpointFrames(changes as unknown as ProjectionState);
+  return wrapDelta(encodeCheckpointFrames(changes as unknown as ProjectionState), hash);
+}
+
+// The patch holds immutable rows captured at one cursor. Yield between
+// slices so the storage port can service reads and writes during encoding.
+export async function encodeDeltaInSlices(changes: Record<string, unknown>, hash: string) {
+  const frames = encodeFrames(changes as unknown as ProjectionState, 128 * 1024);
+  for (;;) {
+    const result = frames.next();
+    if (result.done) return wrapDelta(result.value, hash);
+    await setImmediate();
+  }
+}
+
+function wrapDelta(encoded: ReturnType<typeof encodeCheckpointFrames>, hash: string) {
   return {
     compressed: Buffer.concat([deltaMagic, Buffer.from(hash, 'hex'), encoded.compressed]),
     bytes: encoded.bytes,

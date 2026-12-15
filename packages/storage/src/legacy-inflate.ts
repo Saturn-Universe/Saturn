@@ -1,10 +1,14 @@
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { pipeline } from 'node:stream/promises';
+import type { CheckpointFile } from './legacy-checkpoint.js';
 import { constants } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { workerData, type MessagePort } from 'node:worker_threads';
 import { createZstdDecompress } from 'node:zlib';
 
 const { compressed, port, pending } = workerData as {
-  compressed: Uint8Array;
+  compressed: Uint8Array | CheckpointFile;
   port: MessagePort;
   pending: Int32Array;
 };
@@ -92,9 +96,30 @@ function scan(chunk: Buffer) {
 }
 
 try {
-  const stream = createZstdDecompress({ chunkSize: batchSize });
-  stream.end(compressed);
+  const stream = createZstdDecompress({
+    chunkSize: compressed instanceof Uint8Array ? batchSize : 128 * 1024,
+  });
+  const feed =
+    compressed instanceof Uint8Array
+      ? undefined
+      : pipeline(
+          spawn(
+            process.execPath,
+            [
+              fileURLToPath(new URL('./checkpoint-stream.js', import.meta.url)),
+              compressed.filename,
+              String(compressed.root),
+              String(compressed.id),
+              String(compressed.size),
+            ],
+            { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true },
+          ).once('error', (error) => stream.destroy(error)).stdout,
+          stream,
+        );
+  if (compressed instanceof Uint8Array) stream.end(compressed);
+  void feed?.catch(() => {});
   for await (const chunk of stream) scan(chunk);
+  await feed;
   flush(0);
   send({ bytes, digest: hash.digest('hex') });
 } catch {
