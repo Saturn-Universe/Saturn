@@ -57,7 +57,7 @@ function unavailable(message: string): never {
   throw new RuntimeError('SANDBOX_UNAVAILABLE', message);
 }
 
-async function runnerPath() {
+export async function runnerPath() {
   if (windows) {
     const bin = path.join(import.meta.dirname, '../dist/saturn-native.exe');
     try {

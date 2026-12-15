@@ -9,6 +9,7 @@ import {
   releaseNativeView,
   nativeExecutionBackend,
   probeNative,
+  runnerPath,
   type NativeView,
 } from './native-provider.js';
 
@@ -42,7 +43,24 @@ export function nativeSessions(
   const pending = new Map<AgentSessionId, Promise<void>>();
   const closing = new Map<AgentSessionId, Promise<void>>();
   let bin: string | undefined;
+  let activated = false;
+  let checking: Promise<string> | undefined;
+  const lifetime = new AbortController();
   let disposed = false;
+  async function ready(signal?: AbortSignal) {
+    if (!activated || disposed) invalid();
+    signal?.throwIfAborted();
+    // Each Host performs the OS probe once, just before the first allocation.
+    // A cancelled worker must not cancel another worker's concurrent probe.
+    if (!bin) {
+      checking ??= probeNative(lifetime.signal).finally(() => {
+        checking = undefined;
+      });
+      bin = await checking;
+    }
+    signal?.throwIfAborted();
+    if (disposed) invalid();
+  }
   const backend = nativeExecutionBackend((target) => {
     const lease = target?.agentSessionId && leases.get(target.agentSessionId);
     if (disposed || !bin || !lease || target?.runId !== lease.owner.runId) return invalid();
@@ -54,6 +72,7 @@ export function nativeSessions(
     source: string | undefined,
     signal?: AbortSignal,
   ) {
+    await ready(signal);
     if (disposed || !bin || closing.has(owner.agentSessionId)) invalid();
     const base = path.join(data, 'native');
     const dir = path.join(
@@ -153,7 +172,13 @@ export function nativeSessions(
   return {
     backend,
     async activate(signal?: AbortSignal) {
-      bin ??= await probeNative(signal);
+      signal?.throwIfAborted();
+      await runnerPath();
+      signal?.throwIfAborted();
+      activated = true;
+    },
+    get verified() {
+      return Boolean(bin);
     },
     get(run: RunId, id: AgentSessionId) {
       const lease = leases.get(id);
@@ -201,6 +226,7 @@ export function nativeSessions(
     },
     async dispose() {
       disposed = true;
+      lifetime.abort();
       await Promise.allSettled([...pending.values(), ...closing.values()]);
       leases.clear();
     },
