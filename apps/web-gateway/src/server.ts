@@ -3,7 +3,7 @@ import http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import { pathToFileURL } from 'node:url';
-import { maxFrameBytes, providerIdSchema } from '@saturn-universe/protocol';
+import { maxFrameBytes, parseHostStatusResult, providerIdSchema } from '@saturn-universe/protocol';
 import { Authorizer } from './auth.js';
 import type { AuthContext } from './auth.js';
 import { orgRpc } from './org-rpc.js';
@@ -514,8 +514,11 @@ export async function startGateway(options: Options) {
           command.type === 'host.status' &&
           reply.ok
         ) {
+          // Use the protocol's normalized Mode declarations before projecting the local status.
+          const status = parseHostStatusResult(reply.result);
+          if (!status) throw new OrgError(502, 'INVALID_REPLY');
           const result = JSON.parse(
-            JSON.stringify(reply.result, (key, value) =>
+            JSON.stringify(status, (key, value) =>
               /url$|endpoint$|credential|api[_-]?key|authorization/i.test(key) ? undefined : value,
             ),
           );

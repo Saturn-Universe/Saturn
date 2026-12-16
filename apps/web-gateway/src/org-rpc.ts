@@ -92,10 +92,11 @@ export function orgRpc(store: OrgStore) {
       case 'host.status': {
         const status = await hostModes();
         const { allowedModes } = current();
-        const modeSummary = ({ ref, displayName, description }: NonNullable<typeof status.activeMode>) => ({
+        const modeSummary = ({ ref, displayName, description, webWorkspace }: typeof status.activeMode) => ({
           ref,
           displayName,
           description,
+          ...(webWorkspace ? { webWorkspace: { ...webWorkspace } } : {}),
         });
         const modes = status.availableModes
           .filter((mode) => allowedModes.includes(mode.ref))
@@ -180,6 +181,12 @@ export function orgRpc(store: OrgStore) {
         write();
         session(command.sessionId);
         const ref = allowedMode(command.modeRef);
+        // The Host also accepts shorthand selectors. Organizations authorize
+        // exact catalog refs, matching the choices exposed by host.status.
+        const host = await hostModes();
+        if (!host.availableModes.some((mode) => mode.ref === ref)) throw new OrgError(403, 'MODE_FORBIDDEN');
+        write();
+        allowedMode(ref);
         const reply = await call(command, true);
         if (reply.ok)
           store.audit('session', member.id, 'session.mode.select', command.sessionId, { modeRef: ref });

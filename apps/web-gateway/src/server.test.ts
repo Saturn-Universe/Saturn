@@ -16,6 +16,8 @@ import WebSocket from 'ws';
 import { gatewayAuth } from './auth.js';
 import { workspacePath } from './ipc.js';
 import { rotatingLog } from './log.js';
+import { orgRpc } from './org-rpc.js';
+import { OrgStore } from './org-store.js';
 import { startGateway } from './server.js';
 import { gatewayUrl, newToken, normalizePublicOrigin } from './state.js';
 
@@ -170,7 +172,8 @@ it('rotates the daemon log at the byte limit and keeps one backup', async () => 
   expect(await readFile(filename, 'utf8')).toBe('third');
 });
 
-async function mockHost(root: string, position: number, seen: string[]) {
+const defaultMode = { ref: 'default@1', displayName: 'Default', description: 'Default' };
+async function mockHost(root: string, position: number, seen: string[], modes: unknown[] = [defaultMode]) {
   const endpoint = resolveHostEndpoint(root).endpoint;
   await mkdir(path.join(root, '.saturn'), { recursive: true });
   const sessions = [
@@ -184,7 +187,6 @@ async function mockHost(root: string, position: number, seen: string[]) {
       runCount: 1,
     },
   ];
-  const mode = { ref: 'default@1', displayName: 'Default', description: 'Default' };
   const server = net.createServer((socket) => {
     socket.on('error', () => {});
     socket.setEncoding('utf8');
@@ -201,8 +203,8 @@ async function mockHost(root: string, position: number, seen: string[]) {
           result = {
             epoch: position,
             cursor,
-            activeMode: mode,
-            availableModes: [mode],
+            activeMode: modes[0],
+            availableModes: modes,
             profiles: [
               { name: 'safe', modelId: 'example', baseURL: 'https://private.example', apiKey: 'hidden' },
             ],
@@ -211,6 +213,9 @@ async function mockHost(root: string, position: number, seen: string[]) {
           break;
         case 'session.list':
           result = sessions;
+          break;
+        case 'session.mode.select':
+          result = { sessionId: command.sessionId, mode: defaultMode, cursor };
           break;
         case 'run.progress':
           seen.push(command.after);
@@ -259,6 +264,70 @@ async function mockHost(root: string, position: number, seen: string[]) {
   cleanup.push(stop);
   return stop;
 }
+
+it('projects validated workspace declarations only for modes the current identity can select', async () => {
+  const root = await temporary();
+  const webWorkspace = {
+    version: 1,
+    views: [{ id: 'messages', label: 'Messages', component: 'conversation' }],
+    settings: { defaultView: 'messages', compact: true },
+  };
+  const active = { ...defaultMode, webWorkspace };
+  const legacy = { ref: 'legacy@1', displayName: 'Legacy', description: '' };
+  const invalid = { ref: 'unsupported@1', displayName: 'Unsupported', description: '' };
+  await mockHost(
+    root,
+    1,
+    [],
+    [active, legacy, { ...invalid, webWorkspace: { ...webWorkspace, version: 2 } }],
+  );
+  const g = await gateway(root);
+  const { cookie } = await g.login();
+  const command = { type: 'host.status' };
+  const local = await (await g.rpc(command, { cookie, origin: g.origin })).json();
+  expect(local.result.activeMode).toEqual(active);
+  expect(local.result.availableModes).toEqual([active, legacy, invalid]);
+
+  const store = await OrgStore.open(await temporary(), true);
+  cleanup.push(() => store.close());
+  await store.initialize('Workspace', 'admin', root);
+  const member = { ...store.members()[0]!, mustChangePassword: false };
+  const sessionId = 'example';
+  store.ownSession(root, sessionId, member.id, active.ref);
+  const { execute } = orgRpc(store);
+  const signal = new AbortController().signal;
+  const run = (input: unknown) =>
+    execute(root, member, input, undefined, undefined, signal, signal, 'fixture', () => member);
+  const result = (availableModes: unknown[], activeMode?: unknown) => ({
+    epoch: 1,
+    cursor: '1',
+    availableModes,
+    ...(activeMode ? { activeMode } : {}),
+  });
+  expect(await run(command)).toEqual({ requestId: 'fixture', ok: true, result: result([active], active) });
+  const select = { type: 'session.mode.select', sessionId, modeRef: active.ref };
+  await expect(run(select)).resolves.toMatchObject({ ok: true, result: { mode: defaultMode } });
+  member.role = 'viewer';
+  await expect(run(select)).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+  member.role = 'member';
+  member.allowedModes = [legacy.ref, invalid.ref];
+  expect(await run(command)).toEqual({ requestId: 'fixture', ok: true, result: result([legacy, invalid]) });
+  await expect(run(select)).rejects.toMatchObject({
+    status: 403,
+    code: 'MODE_FORBIDDEN',
+  });
+  member.allowedModes.push('default');
+  await expect(run({ type: 'session.mode.select', sessionId, modeRef: 'default' })).rejects.toMatchObject({
+    status: 403,
+    code: 'MODE_FORBIDDEN',
+  });
+  await expect(
+    run({ type: 'session.mode.select', sessionId, modeRef: legacy.ref, webWorkspace }),
+  ).rejects.toMatchObject({
+    status: 400,
+    code: 'INVALID_COMMAND',
+  });
+});
 
 it('bridges framed RPC and batches Run and workspace events, resumes after Host restart and broadcasts shutdown', async () => {
   const root = await temporary();
