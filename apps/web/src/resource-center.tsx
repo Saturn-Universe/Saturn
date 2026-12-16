@@ -265,7 +265,12 @@ function SessionResources({
         </button>
       )}
       {activity ? (
-        <TaskTrace agent={t('Main agent', '主代理')} messages={history.messages} />
+        <TaskTrace
+          root={root}
+          sessionId={session.id}
+          agent={t('Main agent', '主代理')}
+          messages={history.messages}
+        />
       ) : (
         <>
           <p className="muted">

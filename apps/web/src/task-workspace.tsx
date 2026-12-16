@@ -532,7 +532,13 @@ function Detail(
                 />
               </>
             ) : (
-              <TaskTrace key={viewKey} messages={p.messages} agent={p.agent} />
+              <TaskTrace
+                root={p.root}
+                sessionId={p.sessionId}
+                key={viewKey}
+                messages={p.messages}
+                agent={p.agent}
+              />
             )}
           </div>
         </div>

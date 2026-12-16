@@ -93,7 +93,25 @@ try {
       case 'session.history':
         return ok({ messages: history(command.sessionId, command.agentSessionId) });
       case 'session.export':
-        return ok({ sessionId: command.sessionId, records: [], through: '0' });
+        return ok({
+          sessionId: command.sessionId,
+          records: [
+            ['model.requested', { request: { id: 'req', turnId: 't1' } }],
+            ['model.responded', { response: { requestId: 'req' } }],
+            ['message.assistant.added', { requestId: 'req', message: { id: 'm2' } }],
+            ['tool.call.requested', { turnId: 't1', call: { id: 'write1', assistantMessageId: 'm2' } }],
+            ['tool.call.started', { attempt: { toolCallId: 'write1' } }],
+            ['tool.call.settled', { message: { result: { toolCallId: 'write1' } } }],
+          ].map(([kind, payload], i) => ({
+            kind,
+            payload,
+            runId: 'r1',
+            position: String(i + 1),
+            sessionId: command.sessionId,
+            ts: new Date(i * 250).toISOString(),
+          })),
+          through: '6',
+        });
       default:
         throw Error('Unexpected task mutation or RPC: ' + command.type);
     }
@@ -130,6 +148,14 @@ try {
   await page.locator('[data-task-agent="main"]').click();
   await visible('Notes revision 2');
   await tab('Timeline');
+  await tab('Duration');
+  await detail.locator('.trace-bars[data-timed="true"]').waitFor();
+  assert.equal(await detail.getByText('250 ms', { exact: true }).count(), 2);
+  await tab('Rounds');
+  assert.equal(await detail.getByText('R1', { exact: true }).count(), 2);
+  await tab('Call tree');
+  await visible('↳ #2');
+  await tab('Order');
   const search = detail.locator('[data-trace-search]');
   await search.fill('notes.md');
   assert.equal(await detail.locator('[data-trace-row]').count(), 1);

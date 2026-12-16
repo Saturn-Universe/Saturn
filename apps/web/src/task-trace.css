@@ -249,3 +249,38 @@
     transition: transform 130ms ease-out;
   }
 }
+
+.trace-scale {
+  margin-block: 8px;
+  min-height: 40px;
+}
+.trace-value {
+  display: inline-block;
+  min-width: 7ch;
+  color: var(--trace-ink);
+  font: 12px monospace;
+  margin-right: 10px;
+}
+.trace-bars[data-timed='true'] {
+  position: relative;
+  overflow: hidden;
+}
+.trace-bars[data-timed='true'] button {
+  position: absolute;
+  min-width: 4px;
+  display: block;
+  height: 22px;
+  padding: 0;
+}
+.trace-bars[data-timed='true'] button[hidden] {
+  display: none;
+}
+.trace-bars[data-timed='true'] [data-lane='model'] {
+  top: 24px;
+}
+.trace-bars[data-timed='true'] [data-lane='tool'] {
+  top: 48px;
+}
+.trace-bars[data-timed='true'] button:is(:hover, :focus-visible, [aria-pressed='true']) {
+  z-index: 1;
+}
