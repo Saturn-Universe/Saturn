@@ -340,6 +340,8 @@ max_turns = 2
 
 Each `config.team` or `spawn_team` member can set `providerId`, `modelId`, and `limits` with `maxTotalTokens` and `maxTurns`. A TOML preset member uses the same field names as the `worker` table above. Member values override the worker's Mode field by field. With no route override, the worker uses the Run's configured Provider and model. A model-only selection stays with the effective Provider. A Provider-only selection uses the Run's model when available, otherwise the Provider's configured default or its only model. An unknown or ambiguous route returns an admission error.
 
+Local clients can set `run.submit.input.workerProfile` to a configured profile name. Saturn validates the profile and its credential before starting the Run and freezes it alongside the main model. This selection replaces the Mode's default worker route for static and dynamically spawned members that specify neither `providerId` nor `modelId`. Members specifying either field follow the route rules above. Tool permissions and limits still apply. Remote and organization submissions cannot select a local worker profile.
+
 Saturn freezes each worker's route, Provider binding, and limits at admission. It restores them and the worker's recorded usage when the Host restarts. Worker limits apply independently. Set an individual limit to `0` to remove that worker cap. Run-wide limits such as `max_total_tokens` and `max_turns` still apply across all members.
 
 When async coordination uses a per-run-and-worker container sandbox, the coordinator snapshots the session’s assets directory. Each depth-one worker supplies its own `workSubpath`, which a depth-two worker can inherit.

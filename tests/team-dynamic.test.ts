@@ -67,6 +67,7 @@ async function setupTeamHost(
     attempts?: number;
     diagnostics?: string[];
     workerRouting?: boolean;
+    workerProfiles?: boolean;
     remoteWrite?: boolean;
     wallTimeMs?: number;
   } = {},
@@ -130,7 +131,7 @@ async function setupTeamHost(
         credential_ref: 'env:SATURN_V01_TEAM_KEY',
         capabilities: fixture.profile.models.fixed,
       },
-      ...(options.workerRouting
+      ...(options.workerRouting || options.workerProfiles
         ? {
             fast: {
               provider_id: 'main-provider',
@@ -148,6 +149,15 @@ async function setupTeamHost(
               base_url: fixture.baseURL,
               model_id: 'light',
               credential_ref: 'env:SATURN_V01_TEAM_KEY',
+              capabilities: fixture.profile.models.fixed,
+            },
+            unavailable: {
+              provider_id: 'unavailable-provider',
+              revision: '1',
+              codec_version: 1,
+              base_url: fixture.baseURL,
+              model_id: 'unavailable',
+              credential_ref: 'env:SATURN_V01_FIXTURE_MISSING_KEY',
               capabilities: fixture.profile.models.fixed,
             },
           }
@@ -224,61 +234,66 @@ async function setupTeamHost(
   };
 }
 
-it('keeps the original catalog and credential for a Worker spawned after a reload', async () => {
-  const gate = deferred();
-  const f = await setupTeamHost(
-    async (_body, index) => {
-      if (!index) {
-        await gate.promise;
-        return call(
-          'spawn_team',
-          { reason: 'Delegate', members: [{ id: 'helper', task: 'WORK_ITEM' }] },
-          'spawn_late',
-        );
-      }
-      return final('Done', 'item' + index);
-    },
-    { workspaceTools: true, workerRouting: true },
-  );
-  const submit = async () =>
-    (await f.send({
-      type: 'run.submit',
-      input: {
-        workspaceId: f.workspaceId,
-        sessionId: f.sessionId,
-        content: [{ type: 'text', text: 'Organize a review.' }],
+it.each([false, true])(
+  'keeps the original catalog and credential for a Worker spawned after a reload (workerProfile: %s)',
+  async (override) => {
+    const gate = deferred();
+    const f = await setupTeamHost(
+      async (_body, index) => {
+        if (!index) {
+          await gate.promise;
+          return call(
+            'spawn_team',
+            { reason: 'Delegate', members: [{ id: 'helper', task: 'WORK_ITEM' }] },
+            'spawn_late',
+          );
+        }
+        return final('Done', 'item' + index);
       },
-    })) as { runId: RunId };
-  try {
-    const { runId } = await submit();
-    await expect.poll(() => f.fixture.requests.length, { timeout: 5000 }).toBe(1);
-    const config = path.join(f.root, '.saturn', 'config.toml');
-    const initial = await readFile(config, 'utf8');
-    vi.stubEnv('SATURN_V01_TEAM_KEY', 'synthetic-replacement-key');
-    await writeFile(config, initial.replaceAll('light', 'new-light'));
-    await f.host.refreshProviders();
-    expect(f.host.status.providerReload).toEqual({ state: 'applied', generation: 2 });
-    gate.resolve();
-    await expect
-      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 10000 })
-      .toBe('completed');
-    expect(f.fixture.requests.some((r) => r.body.model === 'light')).toBe(true);
-    expect(f.fixture.requests.every((r) => r.headers.authorization === 'Bearer synthetic-v01-team-key')).toBe(
-      true,
+      { workspaceTools: true, workerRouting: !override, workerProfiles: true },
     );
-    const next = await submit();
-    await expect
-      .poll(async () => (await f.store.stateReader.run(next.runId)).status, { timeout: 10000 })
-      .toBe('completed');
-    expect(f.fixture.requests.at(-1)?.headers.authorization).toBe('Bearer synthetic-replacement-key');
-    expect(JSON.stringify(await f.send({ type: 'session.export', sessionId: f.sessionId }))).not.toContain(
-      'synthetic-',
-    );
-  } finally {
-    gate.resolve();
-    await f.close();
-  }
-}, 30000);
+    const submit = async () =>
+      (await f.send({
+        type: 'run.submit',
+        input: {
+          workspaceId: f.workspaceId,
+          sessionId: f.sessionId,
+          content: [{ type: 'text', text: 'Organize a review.' }],
+          ...(override && !f.fixture.requests.length ? { workerProfile: 'light' } : {}),
+        },
+      })) as { runId: RunId };
+    try {
+      const { runId } = await submit();
+      await expect.poll(() => f.fixture.requests.length, { timeout: 5000 }).toBe(1);
+      const config = path.join(f.root, '.saturn', 'config.toml');
+      const initial = await readFile(config, 'utf8');
+      vi.stubEnv('SATURN_V01_TEAM_KEY', 'synthetic-replacement-key');
+      await writeFile(config, initial.replaceAll('light', 'new-light'));
+      await f.host.refreshProviders();
+      expect(f.host.status.providerReload).toEqual({ state: 'applied', generation: 2 });
+      gate.resolve();
+      await expect
+        .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 10000 })
+        .toBe('completed');
+      expect(f.fixture.requests.some((r) => r.body.model === 'light')).toBe(true);
+      expect(
+        f.fixture.requests.every((r) => r.headers.authorization === 'Bearer synthetic-v01-team-key'),
+      ).toBe(true);
+      const next = await submit();
+      await expect
+        .poll(async () => (await f.store.stateReader.run(next.runId)).status, { timeout: 10000 })
+        .toBe('completed');
+      expect(f.fixture.requests.at(-1)?.headers.authorization).toBe('Bearer synthetic-replacement-key');
+      expect(JSON.stringify(await f.send({ type: 'session.export', sessionId: f.sessionId }))).not.toContain(
+        'synthetic-',
+      );
+    } finally {
+      gate.resolve();
+      await f.close();
+    }
+  },
+  30000,
+);
 
 it('preserves main roles across dynamic planning and previews only complete graphemes', async () => {
   const first = 'x'.repeat(118) + '👩🏽‍💻abc';
@@ -651,7 +666,7 @@ async function restoreWorker(rotated: boolean) {
       }
       return final('Coordinator finished.', 'coordinator');
     },
-    { asyncCoordinator: true, remoteWrite: true },
+    { asyncCoordinator: true, remoteWrite: true, workerProfiles: true },
   );
   try {
     const { runId } = (await f.send({
@@ -660,6 +675,7 @@ async function restoreWorker(rotated: boolean) {
         workspaceId: f.workspaceId,
         sessionId: f.sessionId,
         content: [{ type: 'text', text: 'Open external operator request' }],
+        workerProfile: 'light',
         permissionMode: 'default',
       },
     })) as { runId: RunId };
@@ -796,6 +812,8 @@ async function restoreWorker(rotated: boolean) {
       result: { outcome: { status: 'success', data: { kind: 'external_complete' } } },
     });
     expect(workerSawConfirmation).toBe(true);
+    const frozen = await f.store.environmentReader.load(runId, waiting!.agentSessionId);
+    expect(frozen.config.model).toMatchObject({ providerId: 'worker-provider', modelId: 'light' });
   } finally {
     await f.close();
   }
@@ -878,6 +896,60 @@ it.each(['cancel', 'expire'] as const)(
   },
   15000,
 );
+
+it('rejects unavailable worker profiles before submission and freezes a local route for static workers', async () => {
+  const f = await setupTeamHost((_body, index) => final('Done', 'route' + index), { workerRouting: true });
+  const input = {
+    workspaceId: f.workspaceId,
+    sessionId: f.sessionId,
+    content: [{ type: 'text' as const, text: 'Review' }],
+  };
+  try {
+    for (const [workerProfile, code] of [
+      ['missing', 'INVALID_CONFIG'],
+      [' ', 'INVALID_CONFIG'],
+      ['unavailable', 'CREDENTIAL_UNAVAILABLE'],
+    ] as const) {
+      await expect(f.send({ type: 'run.submit', input: { ...input, workerProfile } })).rejects.toMatchObject({
+        code,
+      });
+    }
+    expect(f.fixture.requests).toHaveLength(0);
+    const { runId } = (await f.send({
+      type: 'run.submit',
+      input: {
+        ...input,
+        workerProfile: 'fast',
+        config: {
+          team: {
+            members: [
+              { id: 'inherited', parent: 'main', task: 'Review' },
+              {
+                id: 'explicit',
+                parent: 'main',
+                task: 'Check',
+                providerId: 'worker-provider',
+                modelId: 'light',
+              },
+            ],
+          },
+        },
+      },
+    })) as { runId: RunId };
+    await expect
+      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 10000 })
+      .toBe('completed');
+    const { config } = await f.store.environmentReader.load(runId);
+    expect(config.model.providerSnapshot).toBeTruthy();
+    expect(config.workerModel).toMatchObject({
+      modelId: 'fast',
+      providerSnapshot: config.model.providerSnapshot,
+    });
+    expect(f.fixture.requests.map((r) => r.body.model).sort()).toEqual(['fast', 'fixed', 'light']);
+  } finally {
+    await f.close();
+  }
+}, 15000);
 
 it('freezes static worker routes and limits before committing the Run', async () => {
   const f = await setupTeamHost(

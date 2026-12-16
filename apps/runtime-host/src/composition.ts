@@ -846,11 +846,14 @@ async function assembleRuntime(
     async freeze(parent, team, agentSessionId, member, depth, runConfig) {
       const modeChanged = parent.modeRef !== activeMode.ref;
       const configured = activeMode.worker;
-      const selected = saturnModel.selectWorkerModel(
-        runConfig.model,
-        member.providerId?.trim() ?? configured?.providerId,
-        member.modelId?.trim() ?? configured?.modelId,
-      );
+      const selected =
+        runConfig.workerModel && member.providerId === undefined && member.modelId === undefined
+          ? saturnModel.selectRunModel({ model: runConfig.workerModel }, runConfig.model.providerSnapshot)
+          : saturnModel.selectWorkerModel(
+              runConfig.model,
+              member.providerId?.trim() ?? configured?.providerId,
+              member.modelId?.trim() ?? configured?.modelId,
+            );
       const routeChanged =
         selected !== undefined || canonicalJson(parent.model) !== canonicalJson(runConfig.model);
       const model = selected?.model ?? runConfig.model;
@@ -1530,7 +1533,9 @@ async function assembleRuntime(
     schedule(runId);
   }
   async function recoverRun(runId: RunId, onPrepared?: () => void) {
-    shared.snapshots.pin(runId, (await environment.load(runId)).config.model);
+    const { config } = await environment.load(runId);
+    shared.snapshots.pin(runId, config.model);
+    if (config.workerModel) shared.snapshots.pin(runId, config.workerModel);
     return recoverRuntime(
       {
         reader: store,
@@ -1841,6 +1846,8 @@ async function assembleRuntime(
             return { runId: run.payload.runId, turnId: turn.payload.turnId };
           }
           let input = command.input;
+          if ((webProvider || actor) && input.workerProfile !== undefined)
+            throw new RuntimeError('INVALID_CONFIG', 'A worker profile can only be selected locally');
           if (webProvider) {
             // The outer Host dispatch keeps Mode selection and submission serialized.
             if (activeMode.ref !== webProvider.modeRef)
@@ -1863,12 +1870,18 @@ async function assembleRuntime(
           }
           for (const [name, value] of [
             ['profile', input.profile],
+            ['workerProfile', input.workerProfile],
             ['taskProfile', input.taskProfile],
             ['teamPreset', input.teamPreset],
           ] as const)
             if (value !== undefined && !value.trim())
               throw new RuntimeError('INVALID_CONFIG', `${name} must not be empty`);
           const { model, resolvedModel, profileReasoningEffort } = saturnModel.selectRunModel(input);
+          if (input.workerProfile && !model.providerSnapshot)
+            throw new RuntimeError('INVALID_CONFIG', 'A worker profile requires a local Provider catalog');
+          const workerModel = input.workerProfile
+            ? saturnModel.selectRunModel({ profile: input.workerProfile }, model.providerSnapshot).model
+            : undefined;
           const defaults = catalog?.runDefaults;
           const defaultToolSet = tools.defaultVersion(resolvedModel.capabilities);
           let team: TeamConfig | undefined = input.config?.team;
@@ -2030,6 +2043,7 @@ async function assembleRuntime(
                     defaultTeamConcurrency,
                 }),
             model,
+            ...(workerModel ? { workerModel } : {}),
             ...(effectivePermissionMode
               ? { policyVersion: interactiveToolPolicies[effectivePermissionMode] }
               : {}),
@@ -2125,6 +2139,7 @@ async function assembleRuntime(
             })) as Pick<HostCommandResults['run.submit'], 'runId' | 'turnId'>;
           if (!previous) {
             shared.snapshots.pin(result.runId, model);
+            if (workerModel) shared.snapshots.pin(result.runId, workerModel);
             schedule(result.runId);
           }
           return { runId: result.runId, turnId: result.turnId };
@@ -2363,6 +2378,7 @@ async function assembleRuntime(
               actor,
             )) as Pick<HostCommandResults['run.submit'], 'runId'>;
             shared.snapshots.pin(result.runId, original.model);
+            if (original.workerModel) shared.snapshots.pin(result.runId, original.workerModel);
             schedule(result.runId);
             return { runId: result.runId, cursor: await store.head() };
           }

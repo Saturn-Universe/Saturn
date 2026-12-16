@@ -172,7 +172,7 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
             ...(requestTaskProfile ? { taskProfile: requestTaskProfile } : {}),
           })
         : undefined;
-    const model = selected
+    const model: ModelRef | undefined = selected
       ? {
           ...profileModel(selected),
           ...(selectedSnapshot
