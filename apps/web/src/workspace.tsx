@@ -796,7 +796,7 @@ export function Workspace({
               {root && auth.authenticated && (
                 <NavigationItem
                   label={t('Resources', '资源中心')}
-                  current={resources}
+                  current={false}
                   onSelect={() => {
                     setMenu(false);
                     setResources(true);

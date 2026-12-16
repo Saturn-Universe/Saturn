@@ -57,21 +57,6 @@
   text-align: center;
   font-weight: 600;
 }
-.note-node:before,
-.note-node:after {
-  content: '';
-  position: absolute;
-  width: 26px;
-  height: 1px;
-  top: 50%;
-  background: var(--line);
-}
-.note-node:before {
-  right: 100%;
-}
-.note-node:after {
-  left: 100%;
-}
 .notebook input:not([type='checkbox']),
 .note-form textarea {
   width: 100%;
@@ -102,16 +87,30 @@
     grid-template-columns: 1fr;
     gap: 14px;
   }
-  .note-node:before,
-  .note-node:after {
-    left: 50%;
-    width: 1px;
-    height: 14px;
-  }
-  .note-node:before {
-    top: -14px;
-  }
-  .note-node:after {
-    top: 100%;
-  }
+}
+
+.note-graph {
+  position: relative;
+  isolation: isolate;
+  padding: 20px 16px;
+  border-radius: 14px;
+  background: radial-gradient(var(--line) 0.7px, transparent 0.9px) 0 0 / 15px 15px;
+  border: 1px solid var(--line);
+}
+.note-graph svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: -1;
+  fill: none;
+  stroke: color-mix(in srgb, var(--accent) 58%, var(--line));
+  stroke-width: 1.25;
+}
+.note-graph .note-node {
+  background: color-mix(in srgb, var(--accent) 12%, var(--sidebar));
+}
+.note-graph .note-source[aria-pressed='true'] {
+  border-color: var(--line);
 }

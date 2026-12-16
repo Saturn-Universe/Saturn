@@ -172,6 +172,7 @@ try {
   await page.getByLabel('Note text', { exact: true }).fill('Review meeting');
   await button('Save note').click();
   await tab('Knowledge graph');
+  await page.locator('.note-graph path').nth(1).waitFor({ state: 'attached' });
   await button('Annual summary').click();
   await page.getByLabel('Title', { exact: true }).fill('Annual report');
   await button('Save note').click();
