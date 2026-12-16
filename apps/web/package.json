@@ -4,6 +4,8 @@
   "private": true,
   "scripts": {
     "test:gateway": "node e2e/gateway.mjs",
+    "test:settings": "node e2e/settings.mjs",
+    "test:providers": "node e2e/providers.mjs",
     "test:identity": "node e2e/identity.mjs",
     "test:composer": "node e2e/composer.mjs",
     "test:navigation": "vite build && node e2e/navigation.mjs"

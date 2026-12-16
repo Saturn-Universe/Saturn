@@ -329,6 +329,12 @@ export function Tabs<T extends string>({
       if (tab.offsetLeft < el.scrollLeft) el.scrollLeft = tab.offsetLeft;
       else if (tab.offsetLeft + tab.offsetWidth > el.scrollLeft + el.clientWidth)
         el.scrollLeft = tab.offsetLeft + tab.offsetWidth - el.clientWidth;
+
+      // A nested dialog may first render hidden. Animate only after the first visible measurement.
+      if (tab.offsetWidth && !el.dataset.ready) {
+        getComputedStyle(el, '::after').getPropertyValue('width');
+        el.dataset.ready = 'true';
+      }
     };
     align();
     const observer = new ResizeObserver(align);

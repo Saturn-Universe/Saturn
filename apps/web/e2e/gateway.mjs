@@ -42,6 +42,7 @@ async function cli(...args) {
 }
 
 let calls = 0;
+const seen = [];
 const approvalFile = 'approval-check.txt';
 const gate = Promise.withResolvers();
 const provider = createServer(async (req, res) => {
@@ -49,6 +50,8 @@ const provider = createServer(async (req, res) => {
   for await (const data of req) chunks.push(data);
   const body = JSON.parse(Buffer.concat(chunks).toString());
   const review = JSON.stringify(body).includes('You are a strict completion verifier');
+  if (!review)
+    seen.push({ model: body.model, effort: body.reasoning?.effort, instructions: body.instructions });
   const index = review ? 'review' : ++calls;
   const fragment =
     index === 1 ? 'Streaming from loopback' : index === 2 ? 'Waiting for cancellation' : 'Approval handled';
@@ -81,7 +84,7 @@ const provider = createServer(async (req, res) => {
   const response = {
     id: 'resp_' + index,
     object: 'response',
-    model: 'fixed',
+    model: body.model,
     created_at: 1,
     status: 'completed',
     output: [item],
@@ -141,7 +144,13 @@ default_profile = "local/fixed"
 protocol = "openai-responses"
 base_url = "http://127.0.0.1:${provider.address().port}/custom/v1"
 credential_ref = "none"
-models = ["fixed"]
+models = ["fixed", "large"]
+[providers.local.model_overrides.large]
+reasoning_model = true
+reasoning_efforts = ["medium", "high"]
+[modes."review@1"]
+instructions = "WEB_REVIEW_MARKER"
+allowed_tools = []
 
 [run_defaults]
 permission_mode = "strict"
@@ -199,6 +208,25 @@ permission_mode = "strict"
   assert.equal((await cli('wait', third, '--timeout-ms', '15000')).status, 'completed');
   await assert.rejects(stat(path.join(root, approvalFile)), { code: 'ENOENT' });
   await exerciseLibrary(page);
+  await button('Settings').click();
+  await page.getByRole('tab', { name: 'Model services' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('button', { name: /^Default model ·/ }).click();
+  await page.getByRole('option', { name: /local\/large/ }).click();
+  await dialog.getByRole('button', { name: /^Reasoning effort ·/ }).click();
+  await page.getByRole('option', { name: 'High', exact: true }).click();
+  await page.getByRole('tab', { name: 'Modes' }).click();
+  await page.locator('.mode-name').filter({ hasText: 'review@1' }).click();
+  await button('Close dialog').click();
+  assert.doesNotMatch(await page.locator('.compose-model').innerText(), /large/);
+  await page.getByLabel('New session', { exact: true }).click();
+  await page.locator('.compose-model').filter({ hasText: 'large' }).waitFor();
+  const configured = await send('Please review the fixture.');
+  assert.equal((await cli('wait', configured, '--timeout-ms', '15000')).status, 'completed');
+  assert.equal(seen.at(-1).model, 'large');
+  assert.equal(seen.at(-1).effort, 'high');
+  assert.match(seen.at(-1).instructions, /WEB_REVIEW_MARKER/);
+
   assert.deepEqual(errors, []);
   console.log(
     'Web gateway passed: local login, streamed drafts, completion, reload, cancellation and denied file write.',

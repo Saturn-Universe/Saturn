@@ -5,7 +5,7 @@ import { Dialog, SearchSelect, Tabs } from './controls.js';
 import { useLocale } from './locale.js';
 import './modes.css';
 
-type ModeProps = {
+export type ModeProps = {
   scope: string;
   modes: Mode[];
   value: string;
@@ -68,6 +68,19 @@ function ModeGlyph() {
     </svg>
   );
 }
+export function rememberSessionMode(scope: string, ref: string) {
+  const prefs = readPreferences(scope);
+  const next = { ...prefs, recent: [ref, ...prefs.recent.filter((v) => v !== ref)].slice(0, 20) };
+  storePreferences(scope, next);
+}
+function storePreferences(scope: string, next: Preferences) {
+  try {
+    localStorage.setItem(storageKey(scope), JSON.stringify(next));
+    temporary.delete(scope);
+  } catch {
+    temporary.set(scope, next);
+  }
+}
 export function ModePicker(props: ModeProps) {
   const { t } = useLocale();
   const [open, setOpen] = useState(false);
@@ -123,7 +136,7 @@ export function ModeManager(props: ModeProps) {
   return <ModeList key={props.scope} {...props} quick={false} />;
 }
 
-function ModeList({
+export function ModeList({
   scope,
   modes,
   value,
@@ -134,7 +147,8 @@ function ModeList({
   onRetry,
   onManage,
   quick,
-}: ModeProps & { quick: boolean }) {
+  session = false,
+}: ModeProps & { quick: boolean; session?: boolean }) {
   const { t } = useLocale();
   const [prefs, setPrefs] = useState(() => readPreferences(scope));
   const [query, setQuery] = useState('');
@@ -157,16 +171,11 @@ function ModeList({
   }, [scope]);
   function save(next: Preferences) {
     setPrefs(next);
-    try {
-      localStorage.setItem(storageKey(scope), JSON.stringify(next));
-      temporary.delete(scope);
-    } catch {
-      temporary.set(scope, next);
-    }
+    storePreferences(scope, next);
   }
   function pick(ref: string) {
     if (disabled || loading || error) return;
-    save({ ...prefs, recent: [ref, ...prefs.recent.filter((v) => v !== ref)].slice(0, 20) });
+    if (!session) save({ ...prefs, recent: [ref, ...prefs.recent.filter((v) => v !== ref)].slice(0, 20) });
     onChange(ref);
   }
   const groups = [
@@ -233,7 +242,7 @@ function ModeList({
           }}
         />
       )}
-      <p className="muted">{hint}</p>
+      {!session && <p className="muted">{hint}</p>}
       <div className="mode-find">
         <svg
           aria-hidden="true"
@@ -441,7 +450,7 @@ function ModeList({
           </div>
         </>
       )}
-      {quick ? (
+      {session ? null : quick ? (
         <button type="button" className="mode-manage" onClick={onManage}>
           {t('Manage modes', '管理 Mode')} ↗
         </button>

@@ -198,9 +198,12 @@ try {
   assert.equal(await field.inputValue(), '');
   assert.equal(await page.locator('.inspector-agent').count(), 0);
   const select = (label) => page.getByRole('button', { name: new RegExp('^' + label + ' ·') });
-  await select('Session mode').click();
-  await page.getByRole('combobox').fill('Research');
-  assert.equal(await page.getByRole('option').count(), 1);
+  await page.locator('.mode-launch').click();
+  const search = page.getByRole('searchbox', { name: 'Search installed modes' });
+  await search.fill('Research');
+  assert.equal(await page.locator('.mode-name').count(), 1);
+  await page.keyboard.press('Escape');
+  assert.equal(await search.inputValue(), '');
   await page.keyboard.press('Escape');
   await button('Workspace menu').click();
   await page.getByRole('menuitem', { name: 'Keyboard shortcuts' }).click();

@@ -206,7 +206,13 @@ function Spend({ usage }: { usage?: Usage | undefined }) {
   );
 }
 
-export function Organization({ onPolicyChange }: { onPolicyChange: () => void }) {
+export function Organization({
+  onPolicyChange,
+  providersFirst,
+}: {
+  onPolicyChange: () => void;
+  providersFirst: boolean;
+}) {
   const { t } = useLocale();
 
   const roles = [
@@ -218,7 +224,7 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
     { value: 'active', label: t('Active', '启用') },
     { value: 'disabled', label: t('Disabled', '已停用') },
   ];
-  const [tab, setTab] = useState<Tab>('Members');
+  const [tab, setTab] = useState<Tab>(providersFirst ? 'Providers' : 'Members');
   const [members, setMembers] = useState<Member[]>([]);
   const [providers, setProviders] = useState<Provider[]>([]);
   const [settings, setSettings] = useState<Settings>();

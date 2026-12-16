@@ -175,7 +175,15 @@ function App() {
       key={key}
       auth={auth}
       logout={logout}
-      organization={admin ? <Organization onPolicyChange={() => void synchronize()} /> : null}
+      organization={(providers) =>
+        admin ? (
+          <Organization
+            key={String(providers)}
+            providersFirst={providers}
+            onPolicyChange={() => void synchronize()}
+          />
+        ) : null
+      }
     />
   );
 }

@@ -138,7 +138,7 @@ dialog.sc-dialog > header {
   color: var(--accent);
 }
 @media (prefers-reduced-motion: no-preference) {
-  .sc-tabs::after {
+  .sc-tabs[data-ready='true']::after {
     transition:
       transform 200ms linear,
       width 200ms linear;

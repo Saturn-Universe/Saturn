@@ -18,6 +18,8 @@ export interface ComposerProps {
   models: readonly { value: string; label: string; disabled?: boolean }[];
   model: string;
   onModelChange: (value: string) => void;
+  effort: string;
+  onEffortChange: (effort: string) => void;
   efforts?: readonly string[] | undefined;
   suggestion?: { text: string; key: string } | undefined;
   onSubmit: (text: string, effort?: string) => Promise<boolean>;
@@ -30,7 +32,7 @@ type Queue = { revision: string; items: Item[]; applied: boolean };
 interface Draft {
   text: string;
   files: Attachment[];
-  effort: string;
+
   pending: boolean;
   error: string;
   suggestionKey?: string;
@@ -42,7 +44,7 @@ function newDraft() {
   return createStore<Draft>(() => ({
     text: '',
     files: [],
-    effort: '',
+
     pending: false,
     error: '',
     queue: null,
@@ -80,7 +82,7 @@ export function Composer(props: ComposerProps) {
   const { active, sessionId, workspaceRoot, canSubmit, suggestion, model, org } = props;
   const locked = props.busy || draft.pending || !canSubmit;
   const efforts = org ? [] : (props.efforts ?? []);
-  const effort = efforts.includes(draft.effort) ? draft.effort : '';
+  const effort = efforts.includes(props.effort) ? props.effort : '';
   const [over, setOver] = useState(false);
   const [refresh, reload] = useState(0);
   const [unavailable, setUnavailable] = useState(false);
@@ -408,7 +410,7 @@ export function Composer(props: ComposerProps) {
                 value: v,
                 label: t('Reasoning', '推理') + ' · ' + (v || t('Default', '默认')),
               }))}
-              onChange={(value) => patch({ effort: value })}
+              onChange={props.onEffortChange}
             />
           )}
           <div className="compose-send">

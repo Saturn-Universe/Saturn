@@ -71,6 +71,11 @@ try {
   await page.getByLabel('New password').fill('test fixture change');
   await button('Change password').click();
   await button('Organization').click();
+  await button('Settings').click();
+  await page.getByRole('tab', { name: 'Model services' }).click();
+  await button('Manage in organization').click();
+  await button('Add Provider').waitFor();
+  await page.locator('.org-view').getByRole('tab', { name: 'Members' }).click();
   await button('Add member').click();
   await button('Close dialog').click();
   for (const name of ['Providers', 'Budgets', 'Operations audit', 'Session audit', 'Members']) {
@@ -102,6 +107,12 @@ try {
   await page.getByText('Project B · org_admin', { exact: true }).waitFor();
   await button('Sign out').click();
   await signIn('member');
+  await button('Settings').click();
+  await page.getByRole('tab', { name: 'Model services' }).click();
+  await page.getByText('Managed by your organization').waitFor();
+  assert.equal(await button('Add provider').count(), 0);
+  assert.equal(await button('Manage in organization').count(), 0);
+  await button('Close dialog').click();
   await chat.click();
   await page.getByText('Project A · member').waitFor();
   assert.equal(await field.inputValue(), '');

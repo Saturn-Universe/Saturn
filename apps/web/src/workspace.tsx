@@ -13,7 +13,10 @@ import { Shell } from './shell.js';
 import { Dialog, Menu, SearchSelect, Tabs } from './controls.js';
 import { NavigationItem } from './sidebar.js';
 
-type Profile = { name: string; modelId: string; ready?: boolean };
+import { usePreferences } from './preferences.js';
+import { ModelSettings, SessionModeDialog } from './model-settings.js';
+import { ModeManager, ModePicker } from './modes.js';
+import './settings.css';
 type TeamMember = { agentSessionId?: string; id: string; parent: string | null; status: string };
 type History = { messages: HistoryMessage[]; nextBefore?: string };
 
@@ -195,9 +198,11 @@ export function Workspace({
 }: {
   auth: Exclude<Auth, { mode: 'org'; authenticated: false }>;
   logout: () => void;
-  organization: ReactNode;
+  organization: (providers: boolean) => ReactNode;
 }) {
   const { t, language, change } = useLocale();
+  const [manageProviders, setManageProviders] = useState(false);
+  const [editingMode, setEditingMode] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [section, setSection] = useState('general');
   const { theme, toggleTheme, page, panel, setPage, setPanel, setMenu } = useUI();
@@ -237,9 +242,7 @@ export function Workspace({
   const [progress, setProgress] = useState<Progress>();
   const [runId, setRunId] = useState('');
   const [team, setTeam] = useState<TeamMember[]>([]);
-  const [provider, setProvider] = useState('');
-  const [profile, setProfile] = useState('');
-  const [mode, setMode] = useState('');
+  const [hostLoaded, setHostLoaded] = useState(false);
   const [online, setOnline] = useState(false);
   const [drafts] = useState(() => new ComposerDrafts());
   const suggestionSequence = useRef(0);
@@ -249,9 +252,11 @@ export function Workspace({
   const agentSession = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (roots && !roots.includes(root)) switchRoot(roots[0] ?? '');
-    if (member && provider && !member.providers?.some((p) => p.id === provider)) setProvider('');
-  }, [roots, root, provider, member]);
+  }, [roots, root]);
   const scope = JSON.stringify([identity, root]);
+  const prefs = usePreferences(scope, id, host, member);
+  const { modes, mode, models } = prefs;
+  const { model, efforts, effort } = prefs.current;
   const currentRoot = useRef(root);
   currentRoot.current = root;
   const refreshTicket = useRef(0);
@@ -298,6 +303,7 @@ export function Workspace({
         ({ result }) => {
           if (ticket === refreshTicket.current) {
             setHost(result);
+            setHostLoaded(true);
             setHostError('');
           }
         },
@@ -513,8 +519,8 @@ export function Workspace({
     setSessions([]);
     setHost({});
     setHostError('');
-    setMode('');
-    setProfile('');
+    setHostLoaded(false);
+    setEditingMode(false);
   }
   function switchAgent(agentId: string) {
     const next = agentId === 'main' ? undefined : team.find((a) => a.id === agentId);
@@ -539,11 +545,12 @@ export function Workspace({
       workspaces[0]?.id ??
       (await command<{ workspaceId: string }>({ type: 'workspace.create', rootUri: 'file:///' })).result
         .workspaceId;
-    const selected = mode || host.activeMode?.ref || host.availableModes?.[0]?.ref;
+    const selected = mode;
     const { result } = await command<{ sessionId: string }>(
       { type: 'session.create', workspaceId, title },
       selected && member ? { modeRef: selected } : {},
     );
+    prefs.initialize(result.sessionId);
     if (!member && selected && selected !== host.activeMode?.ref)
       await command({ type: 'session.mode.select', sessionId: result.sessionId, modeRef: selected });
     if (version === generation.current && transferDraft)
@@ -558,6 +565,7 @@ export function Workspace({
   }
   async function submit(text: string, effort?: string) {
     if (currentSession.current !== id || currentRoot.current !== root || agentSession.current) return false;
+    if (prefs.current.missing) return false;
     let sessionId = id;
     let workspaceId = chosen?.workspaceId ?? details?.workspaceId;
     let version = generation.current;
@@ -572,7 +580,7 @@ export function Workspace({
         version = generation.current;
       }
       if (!workspaceId) throw Error(t('Workspace is unavailable', '工作区不可用'));
-      const providerId = provider || member?.providers?.[0]?.id;
+      const providerId = member ? model : undefined;
       const reply = await command<{ runId: string }>(
         {
           type: 'run.submit',
@@ -582,7 +590,7 @@ export function Workspace({
             content: [{ type: 'text', text }],
             ...(!member
               ? {
-                  ...(profile ? { profile } : {}),
+                  ...(model ? { profile: model } : {}),
                   config: {
                     streamText: true,
                     ...(effort ? { responses: { storage: 'local_stateless', reasoning: { effort } } } : {}),
@@ -612,8 +620,23 @@ export function Workspace({
 
   const currentTitle =
     sessions.find((item) => item.id === id)?.title ?? chosen?.title ?? t('Workspace', '工作区');
-  const modes = host.availableModes ?? [];
-  const selectedMode = details?.modeRef || mode || host.activeMode?.ref || modes[0]?.ref;
+  const selectedMode = id ? (details?.modeRef ?? host.activeMode?.ref) : mode;
+  const hostLoading = !hostLoaded && !hostError && auth.authenticated && (!member || !!root);
+  const modeControls = {
+    scope,
+    modes,
+    value: mode,
+    disabled: viewer || busy || hostLoading || !!hostError,
+    loading: hostLoading,
+    error: hostError,
+    onRetry: () => void refresh(),
+    onChange: prefs.chooseMode,
+    onManage: () => {
+      setMenu(false);
+      setSection('modes');
+      setSettingsOpen(true);
+    },
+  };
   const active =
     !!runId &&
     (progress
@@ -637,21 +660,12 @@ export function Workspace({
     return true;
   }
   const metrics = progress?.telemetry?.[agentId] ?? progress?.liveAgents?.[agentId];
-  const models = member
-    ? (member.providers?.map((item) => ({ value: item.id, label: item.label + ' · ' + item.modelId })) ?? [])
-    : [
-        { value: '', label: host.modelId || t('Default profile', '默认配置') },
-        ...(host.profiles ?? []).map((item) => ({
-          value: item.name,
-          label: item.name + ' · ' + item.modelId,
-          disabled: item.ready === false,
-        })),
-      ];
-  const efforts = profile
-    ? host.profiles?.find((p) => p.name === profile)?.reasoningEfforts
-    : host.reasoningEfforts;
   const canSubmit = Boolean(
-    !viewer && !hostError && auth.authenticated && (!member || (root && member.providers?.length)),
+    !viewer &&
+      !hostLoading &&
+      !hostError &&
+      auth.authenticated &&
+      (!member || (root && member.providers?.length)),
   );
   async function readMore(message: HistoryMessage) {
     const version = generation.current;
@@ -688,7 +702,10 @@ export function Workspace({
                 <NavigationItem
                   label={t('Organization', '组织管理')}
                   current={page === 'organization'}
-                  onSelect={() => setPage('organization')}
+                  onSelect={() => {
+                    setManageProviders(false);
+                    setPage('organization');
+                  }}
                 />
               )}
               {admin && (
@@ -730,7 +747,7 @@ export function Workspace({
         ),
         content:
           page === 'organization' && admin ? (
-            organization
+            organization(manageProviders)
           ) : (
             <>
               <div
@@ -837,6 +854,22 @@ export function Workspace({
                     {warning}
                   </p>
                 )}
+                {!worker &&
+                  !viewer &&
+                  !hostLoading &&
+                  !hostError &&
+                  prefs.current.missing &&
+                  models.length > 0 && (
+                    <div className="worker-note" role="alert">
+                      {t(
+                        'Your saved model is unavailable. Select a model before sending.',
+                        '原模型已不可用，请重新选择后再发送。',
+                      )}
+                      <button className="secondary" onClick={() => prefs.chooseModel(model)}>
+                        {t('Use ', '使用 ') + models.find((item) => item.value === model)?.label}
+                      </button>
+                    </div>
+                  )}
                 {worker ? (
                   <div className="worker-note">
                     {worker.id} ·{' '}
@@ -862,8 +895,10 @@ export function Workspace({
                     canSubmit={canSubmit}
                     org={!!member}
                     models={models}
-                    model={member ? provider || member.providers?.[0]?.id || '' : profile}
-                    onModelChange={member ? setProvider : setProfile}
+                    model={model}
+                    effort={effort}
+                    onEffortChange={(value) => prefs.chooseEffort(value)}
+                    onModelChange={(value) => prefs.chooseModel(value)}
                     efforts={efforts}
                     suggestion={worker ? undefined : suggestion}
                     onSubmit={worker ? steer : submit}
@@ -909,24 +944,10 @@ export function Workspace({
       }}
       footer={
         <>
-          {page === 'workspace' && modes.length > 0 && (
+          {page === 'workspace' && (
             <div className="mode-switch">
-              <SearchSelect
-                label={t('Session mode', '会话 Mode')}
-                searchable
-                value={selectedMode ?? ''}
-                options={modes.map((m) => ({ value: m.ref, label: m.displayName || m.ref }))}
-                disabled={viewer || busy || active}
-                onChange={(ref) => {
-                  if (!id) setMode(ref);
-                  else if (ref !== selectedMode)
-                    void action(async () => {
-                      await command({ type: 'session.mode.select', sessionId: id, modeRef: ref });
-                      if (currentSession.current === id)
-                        setDetails((current) => ({ ...current, id, modeRef: ref }));
-                    });
-                }}
-              />
+              <small>{t('New chats', '新对话 Mode')}</small>
+              <ModePicker {...modeControls} />
             </div>
           )}
           <div className="rail-settings">
@@ -993,10 +1014,24 @@ export function Workspace({
               </svg>
             </button>
           )}
+          {page === 'workspace' && id && selectedMode && (
+            <span title={selectedMode} className="current-mode">
+              {modes.find((m) => m.ref === selectedMode)?.displayName || selectedMode}
+            </span>
+          )}
           <Menu
             label={t('Workspace menu', '工作区菜单')}
             trigger={<span aria-hidden="true">•••</span>}
             items={[
+              ...(page === 'workspace' && id && !viewer
+                ? [
+                    {
+                      label: t('Change this session’s Mode', '切换当前会话的 Mode'),
+                      disabled: active || busy || !details || !modes.length || !!hostError,
+                      onSelect: () => setEditingMode(true),
+                    },
+                  ]
+                : []),
               { label: t('Settings', '设置'), onSelect: () => setSettingsOpen(true) },
               {
                 label: t('Keyboard shortcuts', '快捷键'),
@@ -1007,6 +1042,22 @@ export function Workspace({
               },
             ]}
           />
+          {editingMode && id && (
+            <SessionModeDialog
+              key={id}
+              controls={modeControls}
+              current={selectedMode ?? ''}
+              disabled={active || busy}
+              close={() => setEditingMode(false)}
+              apply={async (ref) => {
+                await command({ type: 'session.mode.select', sessionId: id, modeRef: ref });
+                if (id === currentSession.current) {
+                  setDetails((current) => ({ ...current, id, modeRef: ref }));
+                  setEditingMode(false);
+                }
+              }}
+            />
+          )}
           {settingsOpen && (
             <Dialog title={t('Settings', '设置')} close={() => setSettingsOpen(false)}>
               <div className="preferences">
@@ -1016,107 +1067,104 @@ export function Workspace({
                   onChange={setSection}
                   items={[
                     { value: 'general', label: t('Appearance', '外观') },
+                    { value: 'models', label: t('Model services', '模型服务') },
+                    { value: 'modes', label: t('Modes', 'Mode 区') },
                     { value: 'workspace', label: t('Workspace', '工作区') },
                     { value: 'keys', label: t('Shortcuts', '快捷键') },
                   ]}
                 />
-                {section === 'keys' ? (
-                  <dl className="budget-summary">
-                    <dt>{t('Send', '发送')}</dt>
-                    <dd>Enter</dd>
-                    <dt>{t('New line', '换行')}</dt>
-                    <dd>Shift + Enter</dd>
-                    <dt>{t('Close overlay', '关闭浮层')}</dt>
-                    <dd>Esc</dd>
-                    <dt>{t('Next control', '下一个控件')}</dt>
-                    <dd>Tab</dd>
-                  </dl>
-                ) : section === 'general' ? (
-                  <>
-                    <section>
-                      <h3>{t('Theme', '主题')}</h3>
-                      <div className="theme-grid">
-                        {(['obsidian', 'ivory'] as const).map((name) => (
-                          <button
-                            key={name}
-                            type="button"
-                            aria-pressed={theme === name}
-                            onClick={() => {
-                              if (theme !== name) toggleTheme();
-                            }}
-                          >
-                            <span className={'swatch ' + name} aria-hidden="true">
-                              <i />
-                              <i />
-                              <i />
-                            </span>
-                            {name === 'ivory' ? t('Warm Ivory', '暖象牙') : t('Obsidian', '黑曜石')}{' '}
-                            {theme === name ? '✓' : ''}
-                          </button>
-                        ))}
-                      </div>
-                      <h3>{t('Language', '语言')}</h3>{' '}
-                      <SearchSelect
-                        label={t('Language', '语言')}
-                        value={language}
-                        options={[
-                          { value: 'zh-CN', label: '简体中文' },
-                          { value: 'en', label: 'English' },
-                        ]}
-                        onChange={(v) => change(v === 'en' ? 'en' : 'zh-CN')}
-                      />
-                    </section>
-                  </>
-                ) : (
-                  <>
-                    {' '}
-                    {roots && roots.length > 0 && (
+                <div className="settings-content" key={section}>
+                  {section === 'models' ? (
+                    <ModelSettings
+                      key={scope}
+                      prefs={prefs}
+                      root={root}
+                      member={member}
+                      loading={hostLoading}
+                      error={hostError}
+                      onRetry={() => void refresh()}
+                      onAdmin={() => {
+                        setSettingsOpen(false);
+                        setManageProviders(true);
+                        setPage('organization');
+                      }}
+                    />
+                  ) : section === 'modes' ? (
+                    <ModeManager key={scope} {...modeControls} />
+                  ) : section === 'keys' ? (
+                    <dl className="budget-summary">
+                      <dt>{t('Send', '发送')}</dt>
+                      <dd>Enter</dd>
+                      <dt>{t('New line', '换行')}</dt>
+                      <dd>Shift + Enter</dd>
+                      <dt>{t('Close overlay', '关闭浮层')}</dt>
+                      <dd>Esc</dd>
+                      <dt>{t('Next control', '下一个控件')}</dt>
+                      <dd>Tab</dd>
+                    </dl>
+                  ) : section === 'general' ? (
+                    <>
                       <section>
-                        <h3>{t('Workspace', '工作区')}</h3>
+                        <h3>{t('Theme', '主题')}</h3>
+                        <div className="theme-grid">
+                          {(['obsidian', 'ivory'] as const).map((name) => (
+                            <button
+                              key={name}
+                              type="button"
+                              aria-pressed={theme === name}
+                              onClick={() => {
+                                if (theme !== name) toggleTheme();
+                              }}
+                            >
+                              <span className={'swatch ' + name} aria-hidden="true">
+                                <i />
+                                <i />
+                                <i />
+                              </span>
+                              {name === 'ivory' ? t('Warm Ivory', '暖象牙') : t('Obsidian', '黑曜石')}{' '}
+                              {theme === name ? '✓' : ''}
+                            </button>
+                          ))}
+                        </div>
+                        <h3>{t('Language', '语言')}</h3>{' '}
                         <SearchSelect
-                          searchable
-                          options={roots.map((value) => ({ value, label: value }))}
-                          label={t('Workspace directory', '工作区目录')}
-                          value={root}
-                          onChange={switchRoot}
+                          label={t('Language', '语言')}
+                          value={language}
+                          options={[
+                            { value: 'zh-CN', label: '简体中文' },
+                            { value: 'en', label: 'English' },
+                          ]}
+                          onChange={(v) => change(v === 'en' ? 'en' : 'zh-CN')}
                         />
                       </section>
-                    )}
-                    {member ? (
-                      <>
+                    </>
+                  ) : (
+                    <>
+                      {' '}
+                      {roots && roots.length > 0 && (
                         <section>
-                          <h3>{t('Available Modes', '可用 Mode')}</h3>
-                          {member.allowedModes?.map((value) => (
-                            <p key={value}>{value}</p>
-                          ))}
+                          <h3>{t('Workspace', '工作区')}</h3>
+                          <SearchSelect
+                            searchable
+                            options={roots.map((value) => ({ value, label: value }))}
+                            label={t('Workspace directory', '工作区目录')}
+                            value={root}
+                            onChange={switchRoot}
+                          />
                         </section>
+                      )}
+                      {!roots?.length && (
+                        <p className="muted">{t('No workspace assigned.', '尚未分配工作区。')}</p>
+                      )}
+                      {member && personal && (
                         <section>
-                          <h3>{t('Available Providers', '可用服务商')}</h3>
-                          {member.providers?.map((item) => (
-                            <p key={item.id}>
-                              {item.label} · {item.modelId}
-                            </p>
-                          ))}
+                          <h3>{t('Personal budget', '个人预算')}</h3>
+                          <PersonalBudget data={personal} />
                         </section>
-                        {personal && (
-                          <section>
-                            <h3>{t('Personal budget', '个人预算')}</h3>
-                            <PersonalBudget data={personal} />
-                          </section>
-                        )}
-                      </>
-                    ) : (
-                      <section>
-                        <h3>{t('Host profile', '模型配置')}</h3>
-                        <ProfileSelect
-                          profiles={host.profiles ?? []}
-                          profile={profile}
-                          onChange={setProfile}
-                        />
-                      </section>
-                    )}
-                  </>
-                )}{' '}
+                      )}
+                    </>
+                  )}
+                </div>
               </div>
             </Dialog>
           )}
@@ -1126,33 +1174,6 @@ export function Workspace({
   );
 }
 
-function ProfileSelect({
-  profiles,
-  profile,
-  onChange,
-}: {
-  profiles: Profile[];
-  profile: string;
-  onChange: (value: string) => void;
-}) {
-  const { t } = useLocale();
-  return (
-    <SearchSelect
-      searchable
-      label={t('Model profile', '模型配置')}
-      value={profile}
-      onChange={onChange}
-      options={[
-        { value: '', label: t('Default profile', '默认配置') },
-        ...profiles.map((item) => ({
-          value: item.name,
-          label: item.name + ' · ' + item.modelId,
-          disabled: item.ready === false,
-        })),
-      ]}
-    />
-  );
-}
 function PersonalBudget({ data }: { data: Record<string, unknown> }) {
   const { t } = useLocale();
   const usage = data.usage as
