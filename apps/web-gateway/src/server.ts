@@ -45,6 +45,13 @@ interface Options {
   log?: (message: string) => void;
 }
 
+// Non-privileged ports blocked by browsers and Node fetch.
+// https://fetch.spec.whatwg.org/#port-blocking
+const blockedPorts = new Set([
+  1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697,
+  10080,
+]);
+
 function portNumber(address: ReturnType<http.Server['address']>): number {
   if (!address || typeof address === 'string') throw new Error('Missing gateway listen address');
   return address.port;
@@ -634,12 +641,24 @@ export async function startGateway(options: Options) {
       clearInterval(poll);
       reject(error);
     }
-    server.once('error', failListen);
-    server.listen(options.port, state.host, () => {
-      server.off('error', failListen);
-      state.port = portNumber(server.address());
-      resolve();
-    });
+    let retries = 32;
+    function listen() {
+      server.once('error', failListen);
+      server.listen(options.port, state.host, () => {
+        server.off('error', failListen);
+        const port = portNumber(server.address());
+        if (options.port === 0 && (port < 1024 || blockedPorts.has(port))) {
+          server.close(() => {
+            if (retries-- > 0) listen();
+            else failListen(new Error('Could not allocate a browser-compatible gateway port'));
+          });
+          return;
+        }
+        state.port = port;
+        resolve();
+      });
+    }
+    listen();
   });
   server.on('error', () => {
     options.log?.('HTTP listener failed');
