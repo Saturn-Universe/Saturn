@@ -226,6 +226,13 @@ try {
   const third = page.locator('.sessions .navigation-item').nth(2);
   await third.click();
   await page.getByText('78% used').waitFor();
+  const summary = page.locator('.inspector-summary p');
+  assert.ok(
+    await summary.evaluate(
+      (el) =>
+        el.clientHeight <= 2 * parseFloat(getComputedStyle(el).lineHeight) + 1 && el.title === el.textContent,
+    ),
+  );
   await page.getByText('57%', { exact: true }).waitFor();
   await page.getByText('18 t/s', { exact: true }).waitFor();
   const field = page.locator('.composer textarea');

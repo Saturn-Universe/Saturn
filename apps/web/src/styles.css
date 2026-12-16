@@ -1311,6 +1311,10 @@ dialog > :is(label, p, button) {
   min-width: 0;
 }
 .inspector-summary p {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
   overflow-wrap: anywhere;
 }
 .inspection .inspection-title,

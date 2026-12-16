@@ -1,3 +1,4 @@
+import { taskStatus } from './task-orbit.js';
 import { QuickSwitch } from './quick-switch.js';
 import { ResourceCenter, type ResourceView } from './resource-center.js';
 import { TaskWorkspace, isTaskMode } from './task-workspace.js';
@@ -220,7 +221,7 @@ export function Workspace({
   logout: () => void;
   organization: (providers: boolean) => ReactNode;
 }) {
-  const { t, language, change } = useLocale();
+  const { t, language, change, zh } = useLocale();
   const [switching, quick] = useState(false);
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
@@ -1274,8 +1275,8 @@ export function Workspace({
                 {id && (
                   <section className="inspector-summary">
                     <h3>{t('Current session', '当前会话')}</h3>
-                    <p>{currentTitle}</p>
-                    <small>{progress?.status ?? details?.latestRun?.status ?? t('Ready', '就绪')}</small>
+                    <p title={currentTitle}>{currentTitle}</p>
+                    <small>{taskStatus(progress?.status ?? details?.latestRun?.status ?? 'idle', zh)}</small>
                   </section>
                 )}
                 <section>

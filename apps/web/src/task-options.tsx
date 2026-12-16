@@ -77,10 +77,7 @@ export function TaskDefaults({
     );
   }
   return (
-    <fieldset
-      className="task-defaults"
-      hidden={section === 0 && !profile && !limits.maxTurns && !limits.maxTotalTokens}
-    >
+    <fieldset className="task-defaults" hidden={section === 0}>
       <div className="task-options">
         <p className="muted">
           {t(
@@ -88,73 +85,78 @@ export function TaskDefaults({
             '对该任务下所有会话的后续运行生效。',
           )}
         </p>
-        <div>
-          <span>{t('Main model', '主代理模型')}</span>
-          <SearchSelect
-            label={t('Main model', '主代理模型')}
-            value={profile ?? ''}
-            options={[
-              { value: '', label: t('Use session model', '沿用会话模型') },
-              ...models.filter((m) => m.value),
-            ]}
-            onChange={(v) => change({ ...limits, ...(v ? { profile: v } : {}) })}
-          />
-        </div>
-        {profile && !active && (
-          <p role="alert">{t('Model unavailable. Select a replacement.', '模型不可用，请重新选择。')}</p>
-        )}
-        {org ? (
-          <p className="muted">
-            {t('Organization policy controls reasoning and delegation.', '推理和委派由组织策略控制。')}
-          </p>
-        ) : (
+        {section === 1 && (
           <>
-            <p className="muted">
-              {profile
-                ? t(
-                    'An explicit model for an individual member takes precedence.',
-                    '已为单个成员指定模型时，优先使用该成员的设置。',
-                  )
-                : t(
-                    'Select a main model to configure Workers separately.',
-                    '选择主代理模型后，可单独指定子代理模型。',
-                  )}
-            </p>
-            {profile && (
-              <div>
-                <span>{t('Worker model', '子代理模型')}</span>
-                <SearchSelect
-                  label={t('Worker model', '子代理模型')}
-                  value={workerProfile ?? ''}
-                  options={[
-                    { value: '', label: t('Mode default or main model', 'Mode 默认或主代理模型') },
-                    ...models.filter((m) => m.value),
-                  ]}
-                  onChange={(v) =>
-                    change({
-                      ...limits,
-                      profile,
-                      ...(effort ? { effort } : {}),
-                      ...(v ? { workerProfile: v } : {}),
-                    })
-                  }
-                />
-              </div>
+            <div>
+              <span>{t('Main model', '主代理模型')}</span>
+              <SearchSelect
+                label={t('Main model', '主代理模型')}
+                value={profile ?? ''}
+                options={[
+                  { value: '', label: t('Use session model', '沿用会话模型') },
+                  ...models.filter((m) => m.value),
+                ]}
+                onChange={(v) => change({ ...limits, ...(v ? { profile: v } : {}) })}
+              />
+            </div>
+            {profile && !active && (
+              <p role="alert">{t('Model unavailable. Select a replacement.', '模型不可用，请重新选择。')}</p>
             )}
-            {workerProfile && !worker && (
-              <p role="alert">
-                {t('Worker model unavailable. Select a replacement.', '子代理模型不可用，请重新选择。')}
+            {org ? (
+              <p className="muted">
+                {t('Organization policy controls reasoning and delegation.', '推理和委派由组织策略控制。')}
               </p>
-            )}
-            {(!!efforts.length || !!workerEfforts.length) && (
-              <div className="task-pair">
-                {!!efforts.length && reasoning('effort', t('Main reasoning', '主代理推理强度'))}
-                {!!workerEfforts.length && reasoning('workerEffort', t('Worker reasoning', '子代理推理强度'))}
-              </div>
+            ) : (
+              <>
+                <p className="muted">
+                  {profile
+                    ? t(
+                        'An explicit model for an individual member takes precedence.',
+                        '已为单个成员指定模型时，优先使用该成员的设置。',
+                      )
+                    : t(
+                        'Select a main model to configure Workers separately.',
+                        '选择主代理模型后，可单独指定子代理模型。',
+                      )}
+                </p>
+                {profile && (
+                  <div>
+                    <span>{t('Worker model', '子代理模型')}</span>
+                    <SearchSelect
+                      label={t('Worker model', '子代理模型')}
+                      value={workerProfile ?? ''}
+                      options={[
+                        { value: '', label: t('Mode default or main model', 'Mode 默认或主代理模型') },
+                        ...models.filter((m) => m.value),
+                      ]}
+                      onChange={(v) =>
+                        change({
+                          ...limits,
+                          profile,
+                          ...(effort ? { effort } : {}),
+                          ...(v ? { workerProfile: v } : {}),
+                        })
+                      }
+                    />
+                  </div>
+                )}
+                {workerProfile && !worker && (
+                  <p role="alert">
+                    {t('Worker model unavailable. Select a replacement.', '子代理模型不可用，请重新选择。')}
+                  </p>
+                )}
+                {(!!efforts.length || !!workerEfforts.length) && (
+                  <div className="task-pair">
+                    {!!efforts.length && reasoning('effort', t('Main reasoning', '主代理推理强度'))}
+                    {!!workerEfforts.length &&
+                      reasoning('workerEffort', t('Worker reasoning', '子代理推理强度'))}
+                  </div>
+                )}
+              </>
             )}
           </>
         )}
-        <div hidden={section === 1}>
+        <div hidden={section !== 2}>
           <h3>{t('Run limits', '运行限制')}</h3>
           <div className="task-pair">
             {number('maxTotalTokens', t('Token limit per run', '单次运行 Token 上限'), 10000000)}

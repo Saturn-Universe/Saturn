@@ -194,6 +194,10 @@ try {
   await detail.getByRole('button', { name: 'Model roles' }).click();
   await detail.getByRole('button', { name: /Main model/ }).waitFor();
   await detail.getByRole('button', { name: 'Advanced settings' }).click();
+  assert.equal(await detail.getByRole('button', { name: /Main model/ }).count(), 0);
+  await detail.getByLabel('Turn limit per run').fill('0');
+  await detail.getByRole('button', { name: 'Basics' }).click();
+  assert.ok(await detail.getByLabel('Turn limit per run').isVisible());
   await detail.getByLabel('Turn limit per run').fill('8');
   await detail.getByRole('button', { name: 'Basics' }).click();
   await tab('Orbit');
