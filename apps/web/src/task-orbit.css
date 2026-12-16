@@ -6,8 +6,52 @@
   display: flex;
   align-items: center;
   gap: 14px;
-  justify-content: space-between;
+  flex-wrap: wrap;
   margin: 0 0 16px;
+}
+.orbit-heading small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.orbit-heading button {
+  margin-left: auto;
+}
+.orbit-stats {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px;
+  margin: 24px 0;
+}
+.orbit-stats dt {
+  font-size: 13px;
+  color: var(--muted);
+}
+.orbit-stats dd {
+  margin-top: 6px;
+  font-size: clamp(22px, 3cqi, 32px);
+  font-weight: 550;
+  letter-spacing: -0.03em;
+}
+.orbit-stats div:last-child dd {
+  font-size: 18px;
+}
+.orbit-members p {
+  overflow-wrap: anywhere;
+}
+.orbit-members p button {
+  width: auto;
+  margin-top: 12px;
+  color: var(--text);
+  background: var(--panel);
+  padding: 9px 12px;
+}
+@container (max-width:650px) {
+  .orbit-heading small {
+    display: none;
+  }
+  .orbit-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 .orbit-heading strong {
   font-size: 18px;
@@ -39,7 +83,7 @@
   border-radius: 18px;
   color: #fff6ed;
   border: 1px solid #393440;
-  background: radial-gradient(ellipse at center, #402d29 0%, #1d1d2a 42%, #090b13 85%);
+  background: radial-gradient(ellipse at center, #201c22 0%, #101016 42%, #08090c 85%);
 }
 .orbit-sky::before {
   content: '';

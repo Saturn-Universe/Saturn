@@ -136,6 +136,11 @@ try {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await page.goto('https://saturn.test');
   await home.waitFor();
+  const cards = home.getByRole('button', { name: 'Card view' });
+  await cards.click();
+  await home.locator('.task-cards').waitFor();
+  await cards.click();
+  await home.locator('.task-entries').waitFor();
   await task('s1').click();
   await detail.waitFor();
   await visible('Notes revision 1');
@@ -186,6 +191,11 @@ try {
   assert.deepEqual(await top.boundingBox(), anchor);
   const draftName = detail.getByLabel('Task name');
   await draftName.fill('Unsaved task name');
+  await detail.getByRole('button', { name: 'Model roles' }).click();
+  await detail.getByRole('button', { name: /Main model/ }).waitFor();
+  await detail.getByRole('button', { name: 'Advanced settings' }).click();
+  await detail.getByLabel('Turn limit per run').fill('8');
+  await detail.getByRole('button', { name: 'Basics' }).click();
   await tab('Orbit');
   await tab('Settings');
   assert.equal(await draftName.inputValue(), 'Unsaved task name');

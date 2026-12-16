@@ -64,6 +64,7 @@ function Directory(p: Props) {
   const [loading, setLoading] = useState(false);
   const [failure, setFailure] = useState('');
   const [query, search] = useState('');
+  const [cards, setCards] = useState(false);
   const [filter, choose] = useState('all');
   const [creating, setCreating] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -204,6 +205,7 @@ function Directory(p: Props) {
         <div className="tasks-sky">
           <div>
             <small>
+              FEATURED　/　
               {featuredSession
                 ? working(featuredSession.latestRunStatus)
                   ? t('In progress', '进行中')
@@ -212,7 +214,15 @@ function Directory(p: Props) {
             </small>
             <h2>{featured?.task.name ?? t('Your task space', '你的任务空间')}</h2>
             {featuredSession ? (
-              <button onClick={() => p.open(featuredSession)}>{t('Enter cockpit', '进入作战舱')} ↗</button>
+              <>
+                <p>
+                  {t('Sessions', '会话')} {featured!.items.length}　·　
+                  {featuredSession.latestRunStatus
+                    ? taskStatus(featuredSession.latestRunStatus, zh)
+                    : t('No runs', '尚未运行')}
+                </p>
+                <button onClick={() => p.open(featuredSession)}>{t('Enter cockpit', '进入作战舱')} ↗</button>
+              </>
             ) : (
               <p>{t('Competitions and other tasks appear here.', '比赛和其他任务会集中显示在这里。')}</p>
             )}
@@ -230,13 +240,34 @@ function Directory(p: Props) {
             value={filter}
             onChange={choose}
           />
-          <input
-            type="search"
-            aria-label={t('Search tasks', '搜索任务')}
-            placeholder={t('Find a task or session', '搜索任务或会话')}
-            value={query}
-            onChange={(e) => search(e.target.value)}
-          />
+          <div className="task-tools">
+            <input
+              type="search"
+              aria-label={t('Search tasks', '搜索任务')}
+              placeholder={t('Find a task or session', '搜索任务或会话')}
+              value={query}
+              onChange={(e) => search(e.target.value)}
+            />
+            <button
+              aria-label={t('Card view', '卡片视图')}
+              aria-pressed={cards}
+              title={t('Switch view', '切换视图')}
+              onClick={() => setCards(!cards)}
+            >
+              <svg
+                width="18"
+                height="18"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.6"
+              >
+                <path
+                  d={cards ? 'M3 5h18M3 12h18M3 19h18' : 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z'}
+                />
+              </svg>
+            </button>
+          </div>
         </div>
         {!visible.length && (
           <p className="muted">
@@ -245,24 +276,60 @@ function Directory(p: Props) {
               : t('No active tasks yet.', '暂无活跃任务。')}
           </p>
         )}
-        <div className="task-cards">
-          {visible.map(({ task, items }) => (
-            <article key={task.id} data-task-id={task.id}>
-              <small>
-                {task.kind === 'competition' ? t('CTF competition', 'CTF 比赛') : t('Other task', '其他任务')}
-                {task.deadline ? '　·　' + task.deadline.replace('T', ' ') : ''}
-              </small>
-              <h2>{task.name}</h2>
-              {items.map((s) => (
-                <button key={s.id} data-task-session={s.id} onClick={() => p.open(s)}>
-                  <span>{s.title === task.name ? t('Open session', '打开会话') : s.title}</span>
-                  <small>
-                    {s.latestRunStatus ? taskStatus(s.latestRunStatus, zh) : t('No runs', '尚未运行')}　↗
-                  </small>
-                </button>
-              ))}
-            </article>
-          ))}
+        <div className={cards ? 'task-cards' : 'task-entries'}>
+          {visible.map(({ task, items }) => {
+            const done = items.filter((i) => i.latestRunStatus === 'completed').length;
+            return (
+              <article key={task.id} data-task-id={task.id}>
+                {cards && (
+                  <div className="task-art">
+                    <SkyPreview />
+                  </div>
+                )}
+                {items.map((session, index) => (
+                  <button key={session.id} data-task-session={session.id} onClick={() => p.open(session)}>
+                    <span aria-hidden="true" className="task-mark">
+                      <svg
+                        width="20"
+                        height="20"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.6"
+                      >
+                        <circle cx="12" cy="12" r="7" />
+                        <ellipse cx="12" cy="12" rx="11" ry="3" transform="rotate(-30 12 12)" />
+                      </svg>
+                    </span>
+                    <span className="task-label">
+                      <strong>{index ? session.title : task.name}</strong>
+                      <small>
+                        {task.kind === 'competition'
+                          ? t('CTF competition', 'CTF 比赛')
+                          : t('Other task', '其他任务')}
+                        {!index && session.title !== task.name ? ' · ' + session.title : ''}
+                        {task.deadline ? '　·　' + task.deadline.replace('T', ' ') : ''}
+                      </small>
+                    </span>
+                    {!index && (
+                      <span className="task-progress">
+                        <small>
+                          {t('Sessions', '会话')} {done} / {items.length}
+                        </small>
+                        <progress value={done} max={items.length} />
+                      </span>
+                    )}
+                    <small>
+                      {session.latestRunStatus
+                        ? taskStatus(session.latestRunStatus, zh)
+                        : t('No runs', '尚未运行')}
+                    </small>
+                    <span aria-hidden="true">›</span>
+                  </button>
+                ))}
+              </article>
+            );
+          })}
         </div>
         {p.sessions.length >= 30 && more && (
           <button className="secondary" disabled={loading} onClick={() => void next()}>
@@ -307,6 +374,7 @@ function TaskForm({
   const [name, setName] = useState(task?.name ?? '');
   const [kind, setKind] = useState(task?.kind ?? 'competition');
   const [deadline, setDeadline] = useState(task?.deadline ?? '');
+  const [section, setSection] = useState(0);
   const [notice, setNotice] = useState('');
   const [defaults, change] = useState<TaskOptions>(() => {
     if (!task) return {};
@@ -324,6 +392,7 @@ function TaskForm({
   return (
     <form
       className="task-form"
+      onInvalid={(event) => setSection((event.target as HTMLInputElement).type === 'number' ? 2 : 0)}
       onChange={() => setNotice('')}
       onSubmit={async (e) => {
         e.preventDefault();
@@ -343,35 +412,54 @@ function TaskForm({
         }
       }}
     >
-      <label>
-        {t('Task name', '任务名称')}
-        <input
-          autoFocus={!task}
-          required
-          maxLength={80}
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          placeholder={t('Winter workshop', '例如，冬季训练营')}
+      <div className="task-steps">
+        {[t('Basics', '基本信息'), t('Model roles', '模型分工'), t('Advanced settings', '高级配置')].map(
+          (label, i) => (
+            <button
+              key={label}
+              aria-pressed={section === i}
+              type="button"
+              disabled={i !== 0 && !name.trim()}
+              onClick={() => setSection(i)}
+            >
+              <span aria-hidden="true">{i + 1}</span>
+              {label}
+            </button>
+          ),
+        )}
+      </div>
+      <div className="task-basics" hidden={section !== 0}>
+        <label>
+          {t('Task name', '任务名称')}
+          <input
+            autoFocus={!task}
+            required
+            maxLength={80}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder={t('Winter workshop', '例如，冬季训练营')}
+          />
+        </label>
+        <Tabs
+          label={t('Category', '分类')}
+          value={kind}
+          items={[
+            { value: 'competition', label: t('CTF competition', 'CTF 比赛') },
+            { value: 'other', label: t('Other task', '其他任务') },
+          ]}
+          onChange={(v) => {
+            setKind(v);
+            setNotice('');
+          }}
         />
-      </label>
-      <Tabs
-        label={t('Category', '分类')}
-        value={kind}
-        items={[
-          { value: 'competition', label: t('CTF competition', 'CTF 比赛') },
-          { value: 'other', label: t('Other task', '其他任务') },
-        ]}
-        onChange={(v) => {
-          setKind(v);
-          setNotice('');
-        }}
-      />
-      <label>
-        {t('Deadline (optional, local time)', '截止时间（可选，本地时间）')}
-        <input type="datetime-local" value={deadline} onChange={(e) => setDeadline(e.target.value)} />
-      </label>
+        <label>
+          {t('Deadline (optional, local time)', '截止时间（可选，本地时间）')}
+          <input type="datetime-local" value={deadline} onChange={(e) => setDeadline(e.target.value)} />
+        </label>
+      </div>
       <Suspense fallback={<p>{t('Loading settings…', '正在加载设置…')}</p>}>
         <TaskDefaults
+          section={section}
           options={options}
           value={defaults}
           change={(v) => {
@@ -381,7 +469,22 @@ function TaskForm({
         />
       </Suspense>
       <p className="muted">{hint}</p>
-      <div>
+      <div className="task-save">
+        {section > 0 && (
+          <button type="button" onClick={() => setSection(section - 1)}>
+            ← {t('Previous', '上一步')}
+          </button>
+        )}
+        {section < 2 && (
+          <button
+            type="button"
+            className="secondary"
+            disabled={!name.trim()}
+            onClick={() => setSection(section + 1)}
+          >
+            {t('Next', '下一步')}
+          </button>
+        )}
         <button className="primary" disabled={saving || !name.trim()}>
           {task ? t('Save changes', '保存设置') : t('Create task', '创建任务')}
         </button>{' '}
@@ -434,12 +537,43 @@ function Detail(
   return (
     <section className="task-detail" data-task-id={p.task.id} data-task-detail data-task-run={p.runId}>
       <div className="task-path">
-        <button data-task-back onClick={p.back}>
-          ← {t('Tasks', '任务空间')}
+        <button data-task-back aria-label={t('Back to tasks', '返回任务')} onClick={p.back}>
+          ←
         </button>
-        <span>/</span>
+
         <strong>{p.task.name}</strong>
         {p.task.deadline && <small>{p.task.deadline.replace('T', ' ')}</small>}
+        <div className="task-session">
+          {(options.length > 1 || options[0]?.label !== p.task.name) && (
+            <SearchSelect
+              label={t('Session', '会话')}
+              value={p.sessionId}
+              options={options}
+              onChange={(id) => {
+                const row = p.siblings.find((s) => s.id === id);
+                if (row) p.open(row);
+              }}
+            />
+          )}
+          {!p.viewer && (
+            <button
+              className="secondary"
+              disabled={p.busy || p.saving}
+              onClick={() => add(true)}
+              aria-label={t('Add session', '添加会话')}
+            >
+              ＋
+            </button>
+          )}
+          <small className="task-status" title={p.runId}>
+            {p.status ? taskStatus(p.status, zh) : t('No runs', '尚未运行')}
+          </small>
+          {!chat && tab !== 'settings' && (p.pending > 0 || p.alert) && (
+            <button className="secondary" onClick={() => agent('main')}>
+              {p.pending ? t('Review', '待审批') : t('Notice', '通知')}
+            </button>
+          )}
+        </div>
       </div>
       <div className="task-top">
         <Tabs
@@ -458,171 +592,148 @@ function Detail(
         />
       </div>
       {p.warning}
-      <div className="task-session">
-        <SearchSelect
-          label={t('Session', '会话')}
-          value={p.sessionId}
-          options={options}
-          onChange={(id) => {
-            const row = p.siblings.find((s) => s.id === id);
-            if (row) p.open(row);
-          }}
-        />
-        {!p.viewer && (
-          <button
-            className="secondary"
-            disabled={p.busy || p.saving}
-            onClick={() => add(true)}
-            aria-label={t('Add session', '添加会话')}
-          >
-            ＋
-          </button>
-        )}
-        <small className="task-status" title={p.runId}>
-          {p.status ? taskStatus(p.status, zh) : t('No runs', '尚未运行')}
-        </small>
-        {visitedSettings && (
-          <Activity mode={tab === 'settings' ? 'visible' : 'hidden'}>
-            <div className="tasks-scroll" role="tabpanel">
-              <div className="task-body">
-                <h2>{t('Task settings', '任务设置')}</h2>
-                {p.viewer ? (
-                  <p>{t('Read-only access', '仅可查看')}</p>
-                ) : (
-                  <TaskForm
-                    key={p.task.id + ':' + p.reloaded}
-                    options={p.options}
-                    task={p.task}
-                    saving={p.saving}
-                    hint={p.hint}
-                    submit={async (values) =>
-                      p.save({
-                        id: p.task.id,
-                        sessions: p.task.sessions,
-                        ...(p.task.revision ? { revision: p.task.revision } : {}),
-                        ...values,
-                      })
-                    }
-                  />
-                )}
-                <dl className="task-ids">
-                  {[
-                    ['Task', p.task.id],
-                    ['Session', p.sessionId],
-                    ['Run', p.runId || '—'],
-                  ].map(([label, value]) => (
-                    <div key={label}>
-                      <dt>{label}</dt>
-                      <dd>{value}</dd>
-                    </div>
-                  ))}
-                </dl>
-              </div>
+      {visitedSettings && (
+        <Activity mode={tab === 'settings' ? 'visible' : 'hidden'}>
+          <div className="tasks-scroll" role="tabpanel">
+            <div className="task-body task-settings">
+              <small className="task-eyebrow">TASK PREFERENCES</small>
+              <h2>{t('Task settings', '任务设置')}</h2>
+              {p.viewer ? (
+                <p>{t('Read-only access', '仅可查看')}</p>
+              ) : (
+                <TaskForm
+                  key={p.task.id + ':' + p.reloaded}
+                  options={p.options}
+                  task={p.task}
+                  saving={p.saving}
+                  hint={p.hint}
+                  submit={async (values) =>
+                    p.save({
+                      id: p.task.id,
+                      sessions: p.task.sessions,
+                      ...(p.task.revision ? { revision: p.task.revision } : {}),
+                      ...values,
+                    })
+                  }
+                />
+              )}
+              <dl className="task-ids">
+                {[
+                  ['Task', p.task.id],
+                  ['Session', p.sessionId],
+                  ['Run', p.runId || '—'],
+                ].map(([label, value]) => (
+                  <div key={label}>
+                    <dt>{label}</dt>
+                    <dd>{value}</dd>
+                  </div>
+                ))}
+              </dl>
             </div>
-          </Activity>
-        )}
-        {!chat && tab !== 'settings' && (p.pending > 0 || p.alert) && (
-          <button className="secondary" onClick={() => agent('main')}>
-            {p.pending ? t('Review', '待审批') : t('Notice', '通知')}
-          </button>
-        )}
-      </div>
-      {tab === 'cockpit' && (
-        <>
+          </div>
+        </Activity>
+      )}
+      <div className="task-workbench" hidden={tab === 'settings'}>
+        {' '}
+        {tab === 'cockpit' && (
           <div className="task-agents" aria-label={t('Agents', '代理会话')}>
-            {members.map((m) => (
-              <button
-                key={m.id}
-                data-task-agent={m.id}
-                aria-pressed={p.agent === m.id}
-                disabled={m.id !== 'main' && !m.agentSessionId}
-                onClick={() => agent(m.id)}
-              >
-                <i data-live={working(m.status)} />
-                {m.id === 'main' ? t('Main agent', '主代理') : m.id}
-              </button>
+            <small>{t('Main agent', '主代理')}</small>
+            {members.map((m, i) => (
+              <div key={m.id}>
+                {i === 1 && <small>WORKERS · {members.length - 1}</small>}
+                <button
+                  data-task-agent={m.id}
+                  aria-pressed={p.agent === m.id}
+                  disabled={m.id !== 'main' && !m.agentSessionId}
+                  onClick={() => agent(m.id)}
+                >
+                  <i data-live={working(m.status)} data-complete={m.status === 'completed'} />
+                  {m.id === 'main' ? 'Main' : m.id}
+                </button>
+              </div>
             ))}
           </div>
-          <div className="task-sub">
-            <Tabs
-              label={t('Session views', '会话视图')}
-              value={pane}
-              onChange={setPane}
-              items={[
-                { value: 'conversation', label: t('Conversation', '对话') },
-                { value: 'timeline', label: t('Timeline', '轨迹') },
-                { value: 'facts', label: t('Facts', '事实图谱') },
-              ]}
-            />
-          </div>
-        </>
-      )}
-      <div className="task-chat" hidden={!chat} ref={box}>
-        {p.children}
-      </div>
-      {!chat && (
-        <div className="tasks-scroll" key={tab + pane} role="tabpanel">
-          <div className="task-body">
-            {tab === 'orbit' ? (
-              <>
-                <p className="muted">
-                  {p.assignments.length
-                    ? t('Assignments in the latest Run', '最近一次运行的分工完成进度')
-                    : t('Member completion in the latest Run', '最近一次运行的成员完成进度')}
-                </p>
-                <TaskOrbit
-                  members={p.runId ? members : []}
-                  selected={p.agent}
-                  onSelect={agent}
-                  title={t('Orbit board', '星轨看板')}
-                  done={complete}
-                  total={p.runId ? units.length : 0}
-                />
-                {!!p.assignments.length && (
-                  <section className="task-items">
-                    <h3>{t('Assignments', '任务分工')}</h3>
-                    {p.assignments.map((job, index) => (
-                      <button
-                        key={JSON.stringify([job.memberId, job.turnId, index])}
-                        disabled={
-                          job.memberId !== 'main' &&
-                          !members.some((m) => m.id === job.memberId && m.agentSessionId)
-                        }
-                        onClick={() => agent(job.memberId)}
-                      >
-                        <strong>{job.memberId}</strong>
-                        <span>{job.task}</span>
-                        <small>{taskStatus(job.status, zh)}</small>
-                      </button>
-                    ))}
-                  </section>
-                )}
-              </>
-            ) : tab === 'outputs' || pane === 'facts' ? (
-              <>
-                {tab === 'outputs' && <ArtifactShelf root={p.root} sessionIds={p.task.sessions} />}
-                <TaskEvidence
-                  key={viewKey}
-                  kind={tab === 'outputs' ? 'outputs' : 'facts'}
-                  messages={p.messages}
-                  sessionId={p.sessionId}
-                  runId={p.runId}
-                  root={p.root}
-                  org={p.org}
-                />
-              </>
-            ) : (
-              <TaskTrace
-                root={p.root}
-                sessionId={p.sessionId}
-                key={viewKey}
-                messages={p.messages}
-                agent={p.agent}
+        )}
+        <div className="task-stage">
+          {tab === 'cockpit' && (
+            <div className="task-sub">
+              <Tabs
+                label={t('Session views', '会话视图')}
+                value={pane}
+                onChange={setPane}
+                items={[
+                  { value: 'conversation', label: t('Conversation', '对话') },
+                  { value: 'timeline', label: t('Timeline', '轨迹') },
+                  { value: 'facts', label: t('Facts', '事实图谱') },
+                ]}
               />
-            )}
+            </div>
+          )}
+          <div className="task-chat" hidden={!chat} ref={box}>
+            {p.children}
           </div>
+          {!chat && tab !== 'settings' && (
+            <div className="tasks-scroll" key={tab + pane} role="tabpanel">
+              <div className="task-body">
+                {tab === 'orbit' ? (
+                  <>
+                    <TaskOrbit
+                      members={p.runId ? members : []}
+                      selected={p.agent}
+                      onSelect={agent}
+                      title={t('Orbit board', '星轨看板')}
+                      done={complete}
+                      deadline={p.task.deadline}
+                      assignmentCount={p.assignments.length}
+                      total={p.runId ? units.length : 0}
+                    />
+                    {!!p.assignments.length && (
+                      <section className="task-items">
+                        <h3>{t('Assignments', '任务分工')}</h3>
+                        {p.assignments.map((job, index) => (
+                          <button
+                            key={JSON.stringify([job.memberId, job.turnId, index])}
+                            disabled={
+                              job.memberId !== 'main' &&
+                              !members.some((m) => m.id === job.memberId && m.agentSessionId)
+                            }
+                            onClick={() => agent(job.memberId)}
+                          >
+                            <strong>{job.memberId}</strong>
+                            <span>{job.task}</span>
+                            <small>{taskStatus(job.status, zh)}</small>
+                          </button>
+                        ))}
+                      </section>
+                    )}
+                  </>
+                ) : tab === 'outputs' || pane === 'facts' ? (
+                  <>
+                    {tab === 'outputs' && <ArtifactShelf root={p.root} sessionIds={p.task.sessions} />}
+                    <TaskEvidence
+                      key={viewKey}
+                      kind={tab === 'outputs' ? 'outputs' : 'facts'}
+                      messages={p.messages}
+                      sessionId={p.sessionId}
+                      runId={p.runId}
+                      root={p.root}
+                      org={p.org}
+                    />
+                  </>
+                ) : (
+                  <TaskTrace
+                    root={p.root}
+                    sessionId={p.sessionId}
+                    key={viewKey}
+                    messages={p.messages}
+                    agent={p.agent}
+                  />
+                )}
+              </div>
+            </div>
+          )}
         </div>
-      )}
+      </div>{' '}
       {adding && (
         <Dialog
           title={t('Add session', '添加会话')}
