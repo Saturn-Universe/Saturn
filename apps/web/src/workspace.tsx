@@ -34,10 +34,8 @@ type History = { messages: HistoryMessage[]; nextBefore?: string };
 export function Brand() {
   return (
     <div className="brand">
-      <img src="/saturn.svg" alt="" />
-      <span>
-        Saturn<span className="brand-dot">.</span>
-      </span>
+      <img src="/saturn-universe.png" alt="" />
+      <span>Saturn</span>
     </div>
   );
 }

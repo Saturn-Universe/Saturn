@@ -47,7 +47,7 @@ function AccessForm({
         <ThemeButton />
       </div>
       <div className="access-card">
-        <img src="/saturn.svg" alt="" />
+        <img src="/saturn-universe.png" alt="" />
         <h1>{change ? t('Choose a new password', '设置新密码') : t('Sign in to Saturn', '登录 Saturn')}</h1>
         <form onSubmit={(event) => void submit(event)}>
           {!change && (

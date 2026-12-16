@@ -1,43 +1,10 @@
-import { useLayoutEffect, useRef } from 'react';
+import dark from '../../../docs/assets/saturn-wordmark-dark.png';
+import light from '../../../docs/assets/saturn-wordmark-light.png';
 import { useLocale } from './locale.js';
 import { useUI } from './store.js';
 
-// Horizon 5's fixed halftone grid. Only repaint when the theme changes.
-function Planet() {
-  const theme = useUI((ui) => ui.theme);
-  const ref = useRef<HTMLCanvasElement>(null);
-  useLayoutEffect(() => {
-    const ctx = ref.current?.getContext('2d');
-    if (!ctx) return;
-    ctx.clearRect(0, 0, 640, 310);
-    ctx.save();
-    ctx.scale(2, 2);
-    ctx.translate(160, 77.5);
-    ctx.rotate(-0.32);
-    ctx.fillStyle = theme === 'ivory' ? '#ae501e' : '#ffb37e';
-    for (let y = -60; y <= 60; y += 4)
-      for (let x = -128; x <= 128; x += 4) {
-        const a = x / 58,
-          b = y / 58,
-          d = a * a + b * b,
-          k = Math.hypot(a, b * 4.4);
-        const ring = k > 1.26 && k < 2.14 && !(k > 1.73 && k < 1.81) && (d > 1 || b > 0);
-        if (!ring && d >= 1) continue;
-        const z = Math.sqrt(Math.max(0, 1 - d));
-        const tone = ring
-          ? 0.58 + 0.4 * Math.cos(k * 31)
-          : Math.max(0.14, 0.52 + z * 0.32 - a * 0.34 - b * 0.33 + 0.12 * Math.sin(b * 27));
-        ctx.globalAlpha = Math.min(1, tone);
-        ctx.beginPath();
-        ctx.arc(x, y, 0.45 + 0.93 * tone, 0, 2 * Math.PI);
-        ctx.fill();
-      }
-    ctx.restore();
-  }, [theme]);
-  return <canvas width={640} height={310} ref={ref} aria-hidden="true" />;
-}
-
 export function Welcome({ root, suggest }: { root: string; suggest: ((text: string) => void) | undefined }) {
+  const theme = useUI((ui) => ui.theme);
   const { t } = useLocale();
   const examples = [
     t('Summarize this week’s changes', '整理本周更新'),
@@ -51,7 +18,13 @@ export function Welcome({ root, suggest }: { root: string; suggest: ((text: stri
   ];
   return (
     <>
-      <Planet />
+      <img
+        className="saturn-wordmark"
+        width="840"
+        height="588"
+        src={theme === 'ivory' ? light : dark}
+        alt="Saturn"
+      />
       <h1>{t('What are we working on?', '今天想做点什么？')}</h1>
       {root && (
         <small title={root}>

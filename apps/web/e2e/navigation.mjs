@@ -143,6 +143,14 @@ try {
   await page.getByText('Connected', { exact: true }).waitFor();
   // Let the connection's initial session sync finish before counting reads.
   await initialSync;
+  assert.equal(await page.locator('link[rel=icon]').getAttribute('href'), '/saturn-universe.png');
+  await page.locator('.brand img').evaluate((img) => img.decode());
+  for (const variant of ['dark', 'light']) {
+    const mark = page.locator('.saturn-wordmark');
+    await mark.evaluate((img) => img.decode());
+    assert.ok((await mark.getAttribute('src')).includes('saturn-wordmark-' + variant));
+    await button('Toggle theme').click();
+  }
   await page.locator('.starters button').first().click();
   assert.equal(await page.locator('.composer textarea').inputValue(), 'Summarize this week’s changes');
   await page.locator('.composer textarea').fill('');

@@ -155,8 +155,9 @@ progress {
   width: 36px;
   height: 36px;
 }
-.brand-dot {
-  color: var(--accent);
+.brand img,
+.access-card > img {
+  border-radius: 24%;
 }
 .app-shell {
   display: flex;
@@ -350,10 +351,10 @@ progress {
   padding: 16px;
   min-height: 100%;
 }
-.empty-state canvas {
-  width: min(100%, 320px);
+.empty-state .saturn-wordmark {
+  width: min(100%, 260px);
   height: auto;
-  max-height: 18dvh;
+  max-height: 22dvh;
   object-fit: contain;
 }
 .empty-state small {
