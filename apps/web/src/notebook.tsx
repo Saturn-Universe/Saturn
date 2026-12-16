@@ -1,4 +1,4 @@
-import { useImperativeHandle, type Ref, useState } from 'react';
+import { useLayoutEffect, useRef, type ReactNode, useImperativeHandle, type Ref, useState } from 'react';
 import { Dialog, Tabs } from './controls.js';
 import type { Session } from './api.js';
 import { useLocale } from './locale.js';
@@ -170,7 +170,7 @@ export function Notebook({ ref, scope, sessions, current, choose }: Props) {
             </div>
           </article>
         ) : (
-          <div className="note-graph" key={n.id}>
+          <Graph key={n.id}>
             <div>
               {n.sources.map(link)}
               {!n.sources.length && <small>{t('No source', '无来源')}</small>}
@@ -195,7 +195,7 @@ export function Notebook({ ref, scope, sessions, current, choose }: Props) {
               {!related.length && <small>{t('No shared sources or tags', '无共同来源或标签')}</small>}
               {related.length > 6 && <small>+ {related.length - 6}</small>}
             </div>
-          </div>
+          </Graph>
         );
       })}
       {!visible.length && (
@@ -301,5 +301,51 @@ export function Notebook({ ref, scope, sessions, current, choose }: Props) {
         </Dialog>
       )}
     </section>
+  );
+}
+
+function Graph({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [lines, draw] = useState<string[]>([]);
+  useLayoutEffect(() => {
+    const graph = ref.current!;
+    const center = graph.querySelector<HTMLElement>('.note-node')!;
+    const nodes = graph.querySelectorAll<HTMLElement>('.note-source');
+    function measure() {
+      const paths: string[] = [];
+      for (const node of nodes) {
+        const left = node.offsetLeft < center.offsetLeft;
+        const ax = node.offsetLeft + (left ? node.offsetWidth : 0);
+        const ay = node.offsetTop + node.offsetHeight / 2;
+        const bx = center.offsetLeft + (left ? 0 : center.offsetWidth);
+        const by = center.offsetTop + center.offsetHeight / 2;
+        if (node.offsetLeft === center.offsetLeft) {
+          const right = center.offsetLeft + center.offsetWidth;
+          paths.push('M' + right + ' ' + ay + ' H' + (right + 10) + ' V' + by + ' H' + right);
+        } else {
+          const mid = (ax + bx) / 2;
+          paths.push(
+            'M' + ax + ' ' + ay + ' C' + mid + ' ' + ay + ' ' + mid + ' ' + by + ' ' + bx + ' ' + by,
+          );
+        }
+      }
+      draw(paths);
+    }
+    const observer = new ResizeObserver(measure);
+    observer.observe(graph);
+    observer.observe(center);
+    nodes.forEach((n) => observer.observe(n));
+    measure();
+    return () => observer.disconnect();
+  }, [children]);
+  return (
+    <div ref={ref} className="note-graph">
+      <svg aria-hidden="true">
+        {lines.map((line, i) => (
+          <path key={i} d={line} />
+        ))}
+      </svg>
+      {children}
+    </div>
   );
 }
