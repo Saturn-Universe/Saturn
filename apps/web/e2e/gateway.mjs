@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -41,6 +41,7 @@ async function cli(...args) {
 }
 
 let calls = 0;
+const approvalFile = 'approval-check.txt';
 const gate = Promise.withResolvers();
 const provider = createServer(async (req, res) => {
   const chunks = [];
@@ -48,7 +49,8 @@ const provider = createServer(async (req, res) => {
   const body = JSON.parse(Buffer.concat(chunks).toString());
   const review = JSON.stringify(body).includes('You are a strict completion verifier');
   const index = review ? 'review' : ++calls;
-  const fragment = index === 1 ? 'Streaming from loopback' : 'Waiting for cancellation';
+  const fragment =
+    index === 1 ? 'Streaming from loopback' : index === 2 ? 'Waiting for cancellation' : 'Approval handled';
   const text = review
     ? JSON.stringify({
         goalAchieved: true,
@@ -57,14 +59,24 @@ const provider = createServer(async (req, res) => {
         nextConcreteAction: '',
       })
     : fragment + ' complete.';
-  const item = {
-    type: 'message',
-    role: 'assistant',
-    id: 'msg_' + index,
-    phase: 'final_answer',
-    status: 'completed',
-    content: [{ type: 'output_text', text, annotations: [] }],
-  };
+  const item =
+    index === 3
+      ? {
+          type: 'function_call',
+          id: 'fc_approval',
+          call_id: 'call_approval',
+          name: 'write_file',
+          arguments: JSON.stringify({ path: approvalFile, content: 'Browser approval fixture' }),
+          status: 'completed',
+        }
+      : {
+          type: 'message',
+          role: 'assistant',
+          id: 'msg_' + index,
+          phase: 'final_answer',
+          status: 'completed',
+          content: [{ type: 'output_text', text, annotations: [] }],
+        };
   const response = {
     id: 'resp_' + index,
     object: 'response',
@@ -88,11 +100,23 @@ const provider = createServer(async (req, res) => {
   const event = (type, data) => res.write('data: ' + JSON.stringify({ type, ...data }) + '\n\n');
   const part = { output_index: 0, content_index: 0, item_id: item.id };
   event('response.created', { response: { id: response.id, model: response.model, created_at: 1 } });
+  if (item.type === 'function_call') {
+    event('response.output_item.added', { output_index: 0, item: { ...item, arguments: '' } });
+    event('response.function_call_arguments.delta', {
+      output_index: 0,
+      item_id: item.id,
+      delta: item.arguments,
+    });
+    event('response.output_item.done', { output_index: 0, item });
+    event('response.completed', { response });
+    res.end();
+    return;
+  }
   event('response.output_item.added', { output_index: 0, item: { ...item, content: [] } });
   event('response.content_part.added', { ...part, part: { type: 'output_text', text: '', annotations: [] } });
-  event('response.output_text.delta', { ...part, delta: review ? text : fragment });
+  event('response.output_text.delta', { ...part, delta: index === 1 || index === 2 ? fragment : text });
   // Do not send a final answer until the browser actually displays the unfinished draft.
-  if (!review) {
+  if (index === 1 || index === 2) {
     if (index !== 1) return; // Hold the second response open until cancellation.
     await gate.promise;
     event('response.output_text.delta', { ...part, delta: ' complete.' });
@@ -117,6 +141,9 @@ protocol = "openai-responses"
 base_url = "http://127.0.0.1:${provider.address().port}/custom/v1"
 credential_ref = "none"
 models = ["fixed"]
+
+[run_defaults]
+permission_mode = "strict"
 `,
   );
   await cli('init', '--start-host');
@@ -154,8 +181,16 @@ models = ["fixed"]
   await page.getByText('Waiting for cancellation', { exact: true }).waitFor();
   await page.getByRole('button', { name: 'Stop', exact: true }).click();
   assert.equal((await cli('wait', second, '--timeout-ms', '15000')).status, 'cancelled');
+  await page.getByRole('button', { name: 'Stop', exact: true }).waitFor({ state: 'hidden' });
+  const third = await send('Please create a test text file after approval.');
+  const approval = page.locator('.approval').filter({ hasText: 'write_file' });
+  await approval.getByRole('button', { name: 'Deny', exact: true }).click();
+  assert.equal((await cli('wait', third, '--timeout-ms', '15000')).status, 'completed');
+  await assert.rejects(stat(path.join(root, approvalFile)), { code: 'ENOENT' });
   assert.deepEqual(errors, []);
-  console.log('Web gateway passed: local login, streamed drafts, completion, reload and cancellation.');
+  console.log(
+    'Web gateway passed: local login, streamed drafts, completion, reload, cancellation and denied file write.',
+  );
 } finally {
   gate.resolve();
   provider.closeAllConnections();
