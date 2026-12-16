@@ -381,10 +381,15 @@ export async function execute(
       const [host, webGateway] = await Promise.all([
         sendHostCommand(root, { type: 'host.status' }, options).catch((error: unknown) => {
           if (!(error instanceof LocalHostUnavailableError)) throw error;
-          return { host: { status: 'stopped' } } as const;
+          return error;
         }),
         webGatewayStatus(),
       ]);
+      if (host instanceof LocalHostUnavailableError) {
+        // Preserve the CLI's unavailable exit code when neither service is running.
+        if (webGateway.status !== 'running') throw host;
+        return { host: { status: 'stopped' }, webGateway };
+      }
       return { ...host, webGateway };
     }
     case 'web': {

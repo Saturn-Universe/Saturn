@@ -11,6 +11,8 @@ saturn status
 saturn shutdown web
 ```
 
+`saturn status` 同时检查当前工作区的 Host 和 Web 网关。仅网关运行时，命令仍会显示网关地址并返回成功。两者都未运行时，命令保留 `HOST_UNAVAILABLE` 和退出码 3。
+
 `saturn shutdown web` 关闭网关连接。Host 和已启动的 Run 会继续执行。`saturn shutdown` 只关闭当前工作区的 Host。网关连接已经运行的 Host。网关日志位于 `SATURN_HOME/logs/web-gateway.log`，达到 10 MiB 时轮转，保留一份 `.1`。
 
 ## 组织模式

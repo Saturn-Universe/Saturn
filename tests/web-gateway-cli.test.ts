@@ -101,7 +101,7 @@ if (!$acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityR
     expect(replacement.pid).not.toBe(login.pid);
     expect((await cli('shutdown', 'web')).webShutdown).toEqual({ stopped: true, alreadyStopped: false });
     await expect(stat(state)).rejects.toMatchObject({ code: 'ENOENT' });
-    expect((await cli('status')).webGateway).toMatchObject({ status: 'stopped', logPath: login.logPath });
+    await expect(cli('status')).rejects.toMatchObject({ code: 'HOST_UNAVAILABLE' });
     expect((await cli('shutdown', 'web')).webShutdown).toEqual({ stopped: true, alreadyStopped: true });
     expect(await readFile(login.logPath, 'utf8')).toContain('Web gateway stopped');
     await expect(cli('web', '--port', '65536')).rejects.toMatchObject({ code: 'USAGE' });
