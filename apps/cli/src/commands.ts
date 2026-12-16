@@ -1,15 +1,19 @@
 import { parseArgs } from 'node:util';
 import { randomUUID, createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
 import {
   contextExtensionRefPattern,
   maxFrameBytes,
   MAX_RUN_PROGRESS_PAGE_SIZE,
   modeSelectorPattern,
   parseTeamConfig,
+  saturnHomeDir,
 } from '@saturn-universe/protocol';
 import type { HostCommandInput, PermissionMode } from '@saturn-universe/protocol';
-import { CliError, UsageError } from './cli-diagnostics.js';
+import { normalizeGatewayHost, normalizePublicOrigin, tryGatewayLock } from '@saturn-universe/web-gateway';
+import { OrgError, OrgStore } from '@saturn-universe/web-gateway/org';
+import { CliError, CommandError, UsageError } from './cli-diagnostics.js';
+import { LocalHostUnavailableError } from './client.js';
 import { compactionArguments, compactionOptions, compactRun } from './compaction-command.js';
 import {
   ensureHostWorkspace,
@@ -25,6 +29,7 @@ import { help } from './cli-help.js';
 import { serializeCommandBody } from './client.js';
 import { subcommandOptions } from './subcommand-options.js';
 import { readSubmissionPrompt, submissionPromptUsage, submissionTooLarge } from './submission-prompt.js';
+import { launchWebGateway, shutdownWebGateway, webGatewayStatus } from './web-gateway.js';
 
 export const settingsSubcommands = new Set([
   'config',
@@ -55,6 +60,7 @@ export const knownSubcommands = new Set([
   'approval',
   'status',
   'doctor',
+  'web',
   'shutdown',
   'help',
 ]);
@@ -75,6 +81,7 @@ function parseSubcommandArgs(args: string[]) {
 export function argumentsFor(args: string[]) {
   const parsed = parseSubcommandArgs(args);
   const [name, runId, ...extra] = parsed.positionals;
+  const orgInit = name === 'web' && runId === 'org' && extra.length === 1 && extra[0] === 'init';
   const submitOptions = [
     'text',
     'text-file',
@@ -120,22 +127,30 @@ export function argumentsFor(args: string[]) {
       'defer-resume',
     ],
     status: [],
+    web: orgInit ? ['org', 'admin'] : ['host', 'port', 'open', 'public-origin', 'workspace', 'org-mode'],
     shutdown: [],
     help: [],
   };
   if (
     !name ||
     !allowed[name] ||
-    extra.length ||
-    (['init', 'session', 'submit', 'exec', 'status', 'shutdown', 'help'].includes(name)
-      ? runId !== undefined
-      : !runId)
+    (!orgInit && extra.length > 0) ||
+    (!orgInit &&
+      (name === 'shutdown'
+        ? runId !== undefined && runId !== 'web'
+        : ['init', 'session', 'submit', 'exec', 'status', 'web', 'help'].includes(name)
+          ? runId !== undefined
+          : !runId))
   )
     throw new CliError('USAGE');
+  if (orgInit && (!parsed.values.org || !parsed.values.admin))
+    throw new UsageError('用法 saturn web org init --org NAME --admin USER');
   const globalAllowed =
-    name === 'help'
-      ? ['json', 'command-id']
-      : ['json', 'command-id', 'start-host', 'allow-unsafe-sandbox-fallback'];
+    name === 'web'
+      ? ['json']
+      : name === 'help'
+        ? ['json', 'command-id']
+        : ['json', 'command-id', 'start-host', 'allow-unsafe-sandbox-fallback'];
   for (const key of Object.keys(parsed.values))
     if (![...globalAllowed, ...allowed[name]!].includes(key)) throw new CliError('USAGE');
   const { config: configPaths, skill: skillRefs, ...options } = parsed.values;
@@ -362,9 +377,68 @@ export async function execute(
       if (!resolved) throw new CliError('INVALID_COMMAND');
       return resolved.receipt;
     }
-    case 'status':
-      return sendHostCommand(root, { type: 'host.status' }, options);
+    case 'status': {
+      const [host, webGateway] = await Promise.all([
+        sendHostCommand(root, { type: 'host.status' }, options).catch((error: unknown) => {
+          if (!(error instanceof LocalHostUnavailableError)) throw error;
+          return { host: { status: 'stopped' } } as const;
+        }),
+        webGatewayStatus(),
+      ]);
+      return { ...host, webGateway };
+    }
+    case 'web': {
+      if (runId === 'org') {
+        const home = saturnHomeDir();
+        const unlock = tryGatewayLock(home);
+        if (!unlock) throw new UsageError('请先运行 saturn shutdown web。');
+        let store: OrgStore | undefined;
+        try {
+          store = await OrgStore.open(home, true);
+          return { webOrgInit: await store.initialize(values.org!, values.admin!, await realpath(root)) };
+        } catch (error) {
+          if (error instanceof OrgError) throw new CommandError(error.code, '组织初始化失败。');
+          throw error;
+        } finally {
+          store?.close();
+          unlock();
+        }
+      }
+      let host: string | undefined;
+      if (values.host !== undefined) {
+        try {
+          host = normalizeGatewayHost(values.host);
+        } catch {
+          throw new UsageError('--host 只允许 127.0.0.1 或 ::1。');
+        }
+      }
+      const port = values.port === undefined ? undefined : Number(values.port);
+      if (
+        values.port !== undefined &&
+        (!/^\d+$/.test(values.port) || !Number.isInteger(port) || port! > 65535)
+      )
+        throw new UsageError('--port 需要 0 到 65535 之间的整数。');
+      let publicOrigin: string | undefined;
+      if (values['public-origin'] !== undefined) {
+        try {
+          publicOrigin = normalizePublicOrigin(values['public-origin']);
+        } catch {
+          throw new UsageError('--public-origin 需要不含路径和查询参数的 HTTPS Origin。');
+        }
+      }
+      return {
+        webLogin: await launchWebGateway(
+          root,
+          host,
+          port,
+          publicOrigin,
+          values.workspace,
+          values['org-mode'],
+        ),
+      };
+    }
     case 'shutdown':
+      if (runId === 'web') return { webShutdown: await shutdownWebGateway() };
       return sendHostCommand(root, { type: 'host.shutdown' }, options);
     default:
       throw new CliError('USAGE');

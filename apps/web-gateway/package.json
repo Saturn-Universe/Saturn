@@ -1,0 +1,23 @@
+{
+  "name": "@saturn-universe/web-gateway",
+  "version": "0.1.5-dev.9",
+  "description": "Saturn WebUI gateway and daemon",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": "./dist/state.js",
+    "./daemon": "./dist/index.js",
+    "./org": "./dist/org-store.js"
+  },
+  "dependencies": {
+    "@saturn-universe/protocol": "workspace:*",
+    "ws": "8.23.2"
+  },
+  "devDependencies": {
+    "@types/ws": "8.18.2",
+    "@saturn-universe/web": "workspace:*"
+  }
+}

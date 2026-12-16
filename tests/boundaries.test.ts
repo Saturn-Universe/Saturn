@@ -176,6 +176,7 @@ it.each(['dependencies', 'devDependencies', 'peerDependencies', 'optionalDepende
 
 it.each([
   ['apps', 'cli'],
+  ['apps', 'web-gateway'],
   ['packages', 'core'],
   ['packages', 'runtime'],
   ['packages', 'storage'],
@@ -235,3 +236,49 @@ it('accepts an exported entry point and rejects a private file in the same depen
   await writeFile(file, "import '@saturn-universe/core/dist/entry.js';\n");
   expect(check().stderr).toContain('private or unknown package import');
 });
+
+it('keeps the Web gateway on the protocol side of the Host boundary', async () => {
+  const root = await workspaceFixture('web-boundaries-');
+  const forbidden = ['runtime-host', 'storage', 'runtime', 'model', 'tools', 'context', 'plugin-sdk'];
+  const packages = ['core', 'protocol', ...forbidden, 'web-gateway', 'cli'];
+  const directory = (name: string) =>
+    path.join(root, ['web-gateway', 'cli', 'runtime-host'].includes(name) ? 'apps' : 'packages', name);
+  const manifest = async (name: string, dependencies: string[] = []) => {
+    const dir = directory(name);
+    await mkdir(path.join(dir, 'src'), { recursive: true });
+    await writeFile(
+      path.join(dir, 'package.json'),
+      JSON.stringify({
+        name: '@saturn-universe/' + name,
+        dependencies: Object.fromEntries(dependencies.map((dep) => [dep, 'workspace:*'])),
+      }),
+    );
+  };
+  await Promise.all(
+    packages.map((name) =>
+      manifest(
+        name,
+        name === 'cli'
+          ? ['@saturn-universe/web-gateway']
+          : name === 'web-gateway'
+            ? ['@saturn-universe/core', '@saturn-universe/protocol']
+            : [],
+      ),
+    ),
+  );
+  const gatewaySource = path.join(directory('web-gateway'), 'src/index.ts');
+  await writeFile(gatewaySource, "import type { X } from '@saturn-universe/protocol';");
+  const check = () =>
+    spawnSync(process.execPath, ['scripts/check-project-boundaries.mjs', root], { encoding: 'utf8' });
+  const allowed = check();
+  expect(allowed.status, allowed.stderr).toBe(0);
+  for (const name of forbidden) {
+    await manifest('web-gateway', ['@saturn-universe/protocol', '@saturn-universe/' + name]);
+    expect(check().stderr).toContain('forbidden dependency @saturn-universe/' + name);
+  }
+  await manifest('web-gateway', ['@saturn-universe/protocol']);
+  await writeFile(gatewaySource, "import '@deepseek-ai/cordis';");
+  expect(check().stderr).toContain('forbidden Cordis import');
+  await writeFile(gatewaySource, "import '../../runtime-host/src/index.js';");
+  expect(check().stderr).toContain('cross-package relative import');
+}, 30_000);

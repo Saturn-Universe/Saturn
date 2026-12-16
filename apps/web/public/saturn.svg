@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs><pattern id="dots" width="4" height="4" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.45" fill="#df9665"/></pattern></defs>
+  <circle cx="32" cy="32" r="18" fill="url(#dots)"/>
+  <ellipse cx="32" cy="32" rx="29" ry="8" transform="rotate(-24 32 32)" fill="none" stroke="#df9665" stroke-width="2.6"/>
+</svg>

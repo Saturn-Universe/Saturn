@@ -9,6 +9,8 @@ import stat
 import sqlite3
 import subprocess
 import tempfile
+from urllib.parse import urljoin
+from urllib.request import build_opener, ProxyHandler
 from zipfile import ZipFile
 
 
@@ -66,6 +68,24 @@ def verify(archive, node, scenarios):
 
         def cli(workspace, *args):
             return json.loads(command('cli', workspace, *args, '--json'))['result']
+
+        try:
+            login = json.loads(command('web', '--port', '0', '--json'))['result']['webLogin']
+            web = json.loads(command('status', '--json'))['result']['webGateway']
+            if (web['status'] != 'running' or web['pid'] != login['pid']
+                    or not login['url'].startswith(web['url'] + '?token=')):
+                raise RuntimeError('Packaged Web gateway did not report readiness')
+            opener = build_opener(ProxyHandler({}))
+            with opener.open(web['url'], timeout=5) as response:
+                if b'Saturn Workspace' not in response.read():
+                    raise RuntimeError('Packaged Web gateway did not serve the built UI')
+            with opener.open(urljoin(web['url'], '/saturn.svg'), timeout=5) as response:
+                if response.headers.get_content_type() != 'image/svg+xml':
+                    raise RuntimeError('Packaged Web gateway did not serve the static assets')
+        finally:
+            command('shutdown', 'web', '--json')
+        if (saturn_home / 'web-gateway.json').exists():
+            raise RuntimeError('Packaged Web gateway did not remove daemon state')
 
         def with_host(workspace, check, *args, cwd=root):
             with subprocess.Popen([*launcher, 'host', *map(str, args)], cwd=cwd, env=env, stdout=subprocess.PIPE,
@@ -142,14 +162,15 @@ def verify(archive, node, scenarios):
             subprocess.run([*vitest,
                             'tests/cli-single-agent.test.ts',
                             'tests/cli-mcp-approval.test.ts',
-                            'tests/cli-team-tree.test.ts'],
+                            'tests/cli-team-tree.test.ts',
+                            'tests/web-gateway-cli.test.ts'],
                            cwd=checkout, env=release_env, check=True)
             plugin_results.update({
                 'externalPlugins': {'trustedRegistrar': True, 'workspaceRejected': True,
                                     'sharedCordis': True, 'duplicateCordisRejected': True},
                 'hostReadyMs': timings,
             })
-        print(json.dumps({'archive': str(archive), 'startup': True, 'cli': True, 'backup': True,
+        print(json.dumps({'archive': str(archive), 'startup': True, 'cli': True, 'webGateway': True, 'backup': True,
                           'dashPrefixedWorkspace': True,
                           'restore': True, 'restoredEvents': restored['eventCount'], 'scenarios': scenarios,
                           **plugin_results}))

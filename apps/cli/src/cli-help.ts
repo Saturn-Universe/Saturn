@@ -29,7 +29,6 @@ const topics: Readonly<Record<string, HelpTopic>> = {
     notes: configPlacement + ' --stdin 从管道或重定向读取 UTF-8 文本。需要启动 Host 时加 --start-host。',
   },
   update: { summary: '检查并安装 Saturn 更新', options: '' },
-  status: { summary: '查看当前 Host 和 Mode', options: '[--json]' },
   hosts: {
     summary: '跨工作区管理本地 Host',
     actions: {
@@ -38,7 +37,19 @@ const topics: Readonly<Record<string, HelpTopic>> = {
       prune: ['[--dry-run | --yes] [--json]', '预览旧版 Host。加 --yes 只关闭空闲旧版，不删除工作区数据。'],
     },
   },
-  shutdown: { summary: '关闭当前工作区 Host', options: '' },
+  web: {
+    summary: '启动本地或组织 Web 网关',
+    options:
+      '[--port N] [--host ADDRESS] [--workspace DIR] [--org-mode] [--public-origin HTTPS_ORIGIN] [--open] [--json]',
+    notes:
+      '默认监听 127.0.0.1 并自动分配端口。本地链接 5 分钟内有效。可重复指定 --workspace DIR 添加授权目录。组织管理员使用 saturn web org init --org NAME --admin USER 初始化。',
+  },
+  status: { summary: '查看 Host 和网关状态', options: '[--json]' },
+  shutdown: {
+    summary: '关闭 Host 或 Web 网关',
+    options: '[web] [--json]',
+    notes: 'saturn shutdown web 只关闭 Web 网关。',
+  },
   steer: {
     summary: '向远程 Run 补充指令',
     options: 'saturn --remote ALIAS steer --run RUN_ID [--member MEMBER_ID] [--token-stdin] "内容"',
@@ -239,7 +250,17 @@ export const helpSections: HelpSection[] = [
     ],
   },
   group('Session & Run', 'session', 'run', 'exec', 'submit', 'steer'),
-  group('Host & Workspace', 'hosts', 'status', 'shutdown', 'sandbox', 'artifacts', 'permissions', 'doctor'),
+  group(
+    'Host & Workspace',
+    'hosts',
+    'web',
+    'status',
+    'shutdown',
+    'sandbox',
+    'artifacts',
+    'permissions',
+    'doctor',
+  ),
   group('Configuration', 'provider', 'config', 'mode', 'skill', 'mcp'),
   group('Remote & Updates', 'serve', 'access', 'update'),
 ];
@@ -295,6 +316,7 @@ export function helpTarget(args: readonly string[]): string[] {
   const [topic, action] = args;
   if (!hasHelpTopic(topic)) return [];
   const entry = topics[topic]!;
+  if (topic === 'shutdown' && action === 'web') return [topic, action];
   return action && 'actions' in entry && Object.hasOwn(entry.actions, action) ? [topic, action] : [topic];
 }
 
@@ -304,6 +326,7 @@ export function topicHelp(topic?: string, action?: string): string {
   const entry = topics[topic]!;
   const { summary } = entry;
   const command = `saturn ${topic}`;
+  if (topic === 'shutdown' && action === 'web') return '关闭 Web 网关\n\n  saturn shutdown web [--json]';
   if ('options' in entry) {
     if (action !== undefined) throw new CliError('USAGE');
     return [

@@ -10,6 +10,8 @@ import { beforeEach, expect, expectTypeOf, it, vi } from 'vitest';
 import { CliError } from './cli-diagnostics.js';
 import { request, serializeCommandBody } from './client.js';
 import { argumentsFor, execute } from './commands.js';
+import { requestedHelp, help } from './cli-help.js';
+import { stripWorkspaceFlag } from './subcommand-options.js';
 import { sendHostCommand } from './host-command.js';
 import { ensureWorkspaceId, handleSlashCommand } from './slash-commands.js';
 import type { ReplHooks, ReplState } from './slash-commands.js';
@@ -454,4 +456,33 @@ it('stops collecting the timeline when IPC rejects a continuation page', async (
     code: 'INVALID_REPLY',
   });
   expect(mockedRequest).toHaveBeenCalledTimes(2);
+});
+
+it('keeps the primary workspace separate from additional Web roots', () => {
+  const { workspace, rest } = stripWorkspaceFlag([
+    '--workspace',
+    'primary',
+    'web',
+    '--workspace',
+    'a',
+    '--workspace=b',
+  ]);
+  expect(workspace).toBe('primary');
+  expect(argumentsFor(rest).values.workspace).toEqual(['a', 'b']);
+  expect(
+    stripWorkspaceFlag(['--json', 'web', '-C', 'main', '--workspace', 'org', '--workspace=docs']),
+  ).toEqual({
+    workspace: 'main',
+    rest: ['--json', 'web', '--workspace', 'org', '--workspace=docs'],
+  });
+  expect(stripWorkspaceFlag(['status', '--workspace=current'])).toEqual({
+    workspace: 'current',
+    rest: ['status'],
+  });
+});
+
+it('keeps Web gateway help visible alongside host management', () => {
+  expect(help).toMatch(/\bweb\b/);
+  expect(requestedHelp(['web', '--org-mode', '--open', '--help'])).toContain('saturn web org init');
+  expect(requestedHelp(['shutdown', 'web', '--help'])).toContain('saturn shutdown web');
 });

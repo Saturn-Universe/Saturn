@@ -101,6 +101,15 @@ for (const [name, { manifest }] of packages) {
 
 for (const name of dependencyOrder(graph)) {
   const { dir } = packages.get(name);
+  if (name === '@saturn-universe/web') {
+    const result = spawnSync(process.execPath, ['node_modules/vite/bin/vite.js', 'build'], {
+      cwd: dir,
+      stdio: 'inherit',
+    });
+    if (result.error) throw result.error;
+    if (result.status !== 0) process.exit(result.status ?? 1);
+    continue;
+  }
   const result = spawnSync(
     process.execPath,
     [
@@ -150,6 +159,11 @@ for (const name of dependencyOrder(graph)) {
     const target = path.join(dist, 'builtin-skills');
     rmSync(target, { recursive: true, force: true });
     cpSync(path.join(dir, 'src', 'builtin-skills'), target, { recursive: true });
+  }
+  if (name === '@saturn-universe/web-gateway') {
+    const ui = path.join(dist, 'ui');
+    rmSync(ui, { recursive: true, force: true });
+    cpSync(path.join(packages.get('@saturn-universe/web').dir, 'dist'), ui, { recursive: true });
   }
   if (name === '@saturn-universe/runtime-host') {
     // Remove assets left by builds from before plugins were distributed separately.
