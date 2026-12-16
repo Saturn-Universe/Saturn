@@ -213,6 +213,175 @@ function Spend({ usage }: { usage?: Usage | undefined }) {
   );
 }
 
+type Hold = {
+  dispatchId: string;
+  memberId: string;
+  workspace: string;
+  sessionId: string;
+  modelId: string;
+  admitted: number;
+  tokens: number;
+  cost: number;
+};
+type Holds = { entries: Hold[]; nextBefore?: number };
+
+function ReservationReview({
+  members,
+  revision,
+  refresh,
+}: {
+  members: Member[];
+  revision: number;
+  refresh: () => void;
+}) {
+  const [page, setPage] = useState<Holds>();
+  const [before, setBefore] = useState<number>();
+  const [selected, select] = useState<Hold>();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [receipt, setReceipt] = useState('');
+  useEffect(() => {
+    let active = true;
+    setPage(undefined);
+    setError('');
+    void request<Holds>('/api/org/reservations' + (before ? '?before=' + before : '')).then(
+      (result) => {
+        if (active) setPage(result);
+      },
+      () => {
+        if (active) setError('Could not load reservations. Refresh to retry.');
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [before, revision]);
+  async function release(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!selected || saving) return;
+    const data = new FormData(event.currentTarget);
+    const reason = String(data.get('reason') ?? '').trim();
+    if (!reason || !data.has('confirmed')) {
+      setError('Confirm the Host check and enter a reason.');
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      await request('/api/org/reservations/' + encodeURIComponent(selected.dispatchId) + '/release', 'POST', {
+        confirmedNoRun: true,
+        reason,
+      });
+      setReceipt('Released reservation ' + selected.dispatchId + '.');
+      select(undefined);
+      setBefore(undefined);
+      refresh();
+    } catch {
+      setError('Release was not confirmed. Refresh and check the Run before retrying.');
+    } finally {
+      setSaving(false);
+    }
+  }
+  const memberName = (id: string) => members.find((m) => m.id === id)?.username ?? id;
+  const close = () => {
+    if (!saving) {
+      select(undefined);
+      setError('');
+    }
+  };
+  return (
+    <section className="management-form" aria-label="Reservation review">
+      <h2>Pending reservations</h2>
+      <p className="muted">
+        Submissions without a Run ID appear after 15 minutes. Keep the hold if the outcome is uncertain.
+      </p>
+      {receipt && (
+        <p role="status" style={{ overflowWrap: 'anywhere' }}>
+          {receipt}
+        </p>
+      )}
+      {!selected && error && (
+        <p role="alert" className="form-error">
+          {error}
+        </p>
+      )}
+      {!page && !error && <p role="status">Loading reservations…</p>}
+      {page?.entries.length === 0 && (
+        <p>{before ? 'No older reservations.' : 'No reservations need review.'}</p>
+      )}
+      {page?.entries.map((row) => (
+        <div key={row.dispatchId} className="section-heading">
+          <div style={{ overflowWrap: 'anywhere' }}>
+            <strong>
+              {memberName(row.memberId)} · {row.modelId}
+            </strong>
+            <p>
+              {row.tokens.toLocaleString()} tokens · ${row.cost.toFixed(4)} USD
+            </p>
+            <small>
+              {new Date(row.admitted).toLocaleString()} · {row.sessionId}
+            </small>
+          </div>
+          <button
+            className="secondary"
+            onClick={() => {
+              setReceipt('');
+              select(row);
+            }}
+          >
+            Review
+          </button>
+        </div>
+      ))}
+      {before && (
+        <button className="secondary" onClick={() => setBefore(undefined)}>
+          Newest reservations
+        </button>
+      )}
+      {page?.nextBefore && (
+        <button className="secondary" onClick={() => setBefore(page.nextBefore)}>
+          Older reservations
+        </button>
+      )}
+      {selected && (
+        <Dialog title="Review reservation" close={close}>
+          <form className="management-form" onSubmit={release} style={{ overflowWrap: 'anywhere' }}>
+            <p>
+              {memberName(selected.memberId)} · {new Date(selected.admitted).toLocaleString()}
+            </p>
+            <p>Workspace · {selected.workspace}</p>
+            <p>Session · {selected.sessionId}</p>
+            <p>Dispatch · {selected.dispatchId}</p>
+            <p>
+              Releasing returns {selected.tokens.toLocaleString()} tokens and {selected.cost.toFixed(4)} USD
+              to the budget. This action is audited.
+            </p>
+            <label>
+              Reason
+              <input name="reason" maxLength={256} required disabled={saving} />
+            </label>
+            <label>
+              <input type="checkbox" name="confirmed" required disabled={saving} /> I checked the Host and
+              confirmed no Run was created.
+            </label>
+            {error && (
+              <p className="form-error" role="alert">
+                {error}
+              </p>
+            )}
+            <button className="primary" disabled={saving}>
+              {saving ? 'Releasing…' : 'Release reservation'}
+            </button>
+            <button type="button" className="secondary" disabled={saving} onClick={close}>
+              Keep reservation
+            </button>
+          </form>
+        </Dialog>
+      )}
+    </section>
+  );
+}
+
 export function Organization({ onPolicyChange }: { onPolicyChange: () => void }) {
   const [tab, setTab] = useState<Tab>('Members');
   const [members, setMembers] = useState<Member[]>([]);
@@ -431,6 +600,11 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
       {tab === 'Budgets' && settings && (
         <>
           <Spend usage={settings.usage} />
+          <ReservationReview
+            members={members}
+            revision={revision}
+            refresh={() => setRevision((v) => v + 1)}
+          />
           <form
             className="management-form"
             onSubmit={(event) =>
