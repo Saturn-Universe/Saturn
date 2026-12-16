@@ -102,6 +102,15 @@ try {
   await page.goto('https://saturn.test');
   await button('Existing conversation').click();
   await button('Settings').click();
+  await button('Large').click();
+  assert.equal(await page.locator('html').getAttribute('data-reading'), 'large');
+  for (const name of ['Reduce motion', 'New chat suggestions']) {
+    const toggle = page.getByRole('switch', { name });
+    const before = await toggle.getAttribute('aria-checked');
+    await toggle.click();
+    assert.notEqual(await toggle.getAttribute('aria-checked'), before);
+    await toggle.click();
+  }
   await tab('Model services').click();
   await button('Retry').click();
   await button('Edit').waitFor();

@@ -222,6 +222,7 @@ export function ModeList({
       {!quick && (
         <div className="mode-controls">
           <h3>{t('Installed modes', '已安装的 Mode')}</h3>
+          <p className="muted">{hint}</p>
           <button
             type="button"
             className="secondary"
@@ -242,7 +243,7 @@ export function ModeList({
           }}
         />
       )}
-      {!session && <p className="muted">{hint}</p>}
+      {!session && quick && <p className="muted">{hint}</p>}
       <div className="mode-find">
         <svg
           aria-hidden="true"
@@ -366,7 +367,7 @@ export function ModeList({
                       <small>{mode.ref}</small>
                     </span>
                     {quick && groupName && <small className="mode-tag">{groupName}</small>}
-                    {selected && (
+                    {quick && selected && (
                       <span className="mode-check" aria-label={t('Selected', '已选')}>
                         ✓
                       </span>
@@ -412,6 +413,16 @@ export function ModeList({
                       <path d="m12 2 3 6.4 7 1-5 5 .9 7L12 18 5.7 21.4l1.2-7-5-5 7-1z" />
                     </svg>
                   </button>
+                  {!quick && (
+                    <button
+                      type="button"
+                      className="mode-pick"
+                      disabled={disabled || selected}
+                      onClick={() => pick(mode.ref)}
+                    >
+                      {selected ? t('In use', '使用中') : t('Switch', '切换')}
+                    </button>
+                  )}
                 </div>
               );
             })}
@@ -454,14 +465,7 @@ export function ModeList({
         <button type="button" className="mode-manage" onClick={onManage}>
           {t('Manage modes', '管理 Mode')} ↗
         </button>
-      ) : (
-        <p className="muted">
-          {t(
-            'Only locally installed modes are shown. The online Registry is not available yet.',
-            '此处仅显示已安装的 Mode，在线 Registry 尚未开放。',
-          )}
-        </p>
-      )}
+      ) : null}
     </div>
   );
 }
