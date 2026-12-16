@@ -39,9 +39,11 @@ export function ProviderManager({ member, root, onAdmin, onRefresh }: Props) {
             {t('Assigned providers', '可用模型服务')}
             <span className="pm-count">{member.providers?.length ?? 0}</span>
           </h3>
-          {member.role === 'org_admin' && (
+          {(member.role === 'org_admin' || (member.role === 'member' && member.allowCustomProvider)) && (
             <button type="button" className="secondary" onClick={onAdmin}>
-              {t('Manage in organization', '前往组织管理')}
+              {member.role === 'org_admin'
+                ? t('Manage in organization', '前往组织管理')
+                : t('My providers', '我的模型服务')}
             </button>
           )}
         </div>

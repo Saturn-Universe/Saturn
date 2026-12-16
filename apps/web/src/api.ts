@@ -16,7 +16,7 @@ export async function request<T>(url: string, method = 'GET', value?: unknown): 
   });
   const data = await response.json().catch(() => undefined);
   if (!response.ok) {
-    if (response.status === 401 && !url.startsWith('/api/auth/'))
+    if ((response.status === 401 || response.status === 403) && !url.startsWith('/api/auth/'))
       window.dispatchEvent(new Event('saturn-session'));
     throw new RequestError(response.status, data?.error?.code ?? data?.error ?? 'REQUEST_FAILED');
   }
@@ -55,6 +55,7 @@ export interface Identity {
   mustChangePassword: boolean;
   allowedWorkspaces?: string[];
   allowedModes?: string[];
+  allowCustomProvider?: boolean;
   providers?: ProviderChoice[];
 }
 export type Auth =

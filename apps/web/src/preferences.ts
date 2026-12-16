@@ -74,11 +74,17 @@ export function usePreferences(scope: string, id: string, host: HostInfo, member
   const defaults = resolve(saved);
   const current = id ? resolve(read(id)) : defaults;
   const options = host.availableModes ?? [];
-  const modes =
+  const available =
     host.activeMode && !options.some((m) => m.ref === host.activeMode?.ref)
       ? [host.activeMode, ...options]
       : options;
-  const mode = modes.find((m) => m.ref === saved.mode)?.ref ?? host.activeMode?.ref ?? modes[0]?.ref ?? '';
+  const allowed = member?.allowedModes;
+  const modes = allowed ? available.filter((m) => allowed.includes(m.ref)) : available;
+  const mode =
+    modes.find((m) => m.ref === saved.mode)?.ref ??
+    modes.find((m) => m.ref === host.activeMode?.ref)?.ref ??
+    modes[0]?.ref ??
+    '';
   return {
     models,
     current,

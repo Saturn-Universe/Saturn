@@ -12,6 +12,7 @@ type LibraryProps = {
   roots: readonly string[];
   id: string;
   viewer: boolean;
+  canCreate: boolean;
   busy: boolean;
   sessions: readonly Session[];
   onRoot: (root: string) => void;
@@ -98,6 +99,7 @@ function SessionLibrary({
   roots,
   id,
   viewer,
+  canCreate,
   busy,
   sessions,
   onRoot,
@@ -287,7 +289,7 @@ function SessionLibrary({
               reset();
             }}
           />
-          {!viewer && (
+          {!viewer && canCreate && (
             <button
               className="icon-button"
               aria-label={t('New session', '新建对话')}
@@ -342,7 +344,7 @@ function SessionLibrary({
                   <span>{projectName}</span>
                 </span>
               )}
-              {!viewer && (
+              {!viewer && canCreate && (
                 <button
                   className="icon-button"
                   aria-label={t('New project session', '新建项目对话')}
