@@ -48,7 +48,7 @@ interface Draft {
   error: string;
   suggestionKey?: string;
   queue: Queue | null;
-  edit: Item | null;
+  edit: (Item & { original: string }) | null;
 }
 
 function newDraft() {
@@ -204,6 +204,8 @@ export function Composer(props: ComposerProps) {
 
   const queue = draft.queue;
   const items = queue?.items ?? [];
+  const staleEdit =
+    !!draft.edit && !items.some((item) => item.id === draft.edit?.id && item.text === draft.edit.original);
   async function replace(items: Item[]) {
     if (!queue || !sessionId) return false;
     if (
@@ -300,7 +302,7 @@ export function Composer(props: ComposerProps) {
               <button
                 type="button"
                 disabled={locked || !!draft.edit || unavailable}
-                onClick={() => patch({ edit: { ...item } })}
+                onClick={() => patch({ edit: { ...item, original: item.text } })}
               >
                 {t('Edit', '编辑')}
               </button>
@@ -323,23 +325,27 @@ export function Composer(props: ComposerProps) {
                 aria-label={t('Edit queued message', '编辑待发消息')}
                 value={draft.edit.text}
                 disabled={locked}
-                onChange={(e) => patch({ edit: { id: draft.edit!.id, text: e.target.value } })}
+                onChange={(e) => patch({ edit: { ...draft.edit!, text: e.target.value } })}
               />
+              {staleEdit && (
+                <p role="status">
+                  {t(
+                    'This message changed or was removed. Copy your draft before cancelling, then review the queue.',
+                    '这条消息已被修改或移除。请先复制草稿，再取消编辑并核对队列。',
+                  )}
+                </p>
+              )}
               <button type="button" disabled={locked} onClick={() => patch({ edit: null })}>
                 {t('Cancel', '取消')}
               </button>
               <button
                 type="button"
-                disabled={
-                  locked ||
-                  unavailable ||
-                  !draft.edit.text.trim() ||
-                  !items.some((i) => i.id === draft.edit?.id)
-                }
+                disabled={locked || unavailable || !draft.edit.text.trim() || staleEdit}
                 onClick={() =>
                   void perform(async () => {
-                    const edit = draft.edit!;
-                    if (await replace(items.map((i) => (i.id === edit.id ? edit : i)))) patch({ edit: null });
+                    const { id, text } = draft.edit!;
+                    if (await replace(items.map((i) => (i.id === id ? { id, text } : i))))
+                      patch({ edit: null });
                   })
                 }
               >
