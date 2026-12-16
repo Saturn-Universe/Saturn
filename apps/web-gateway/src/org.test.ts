@@ -290,6 +290,16 @@ it('reserves budget concurrently, clamps per-task exposure, records alerts, and 
   expect(response.status).toBe(201);
   const [provider] = f.store.providers(admin);
   expect(provider).toBeDefined();
+  const decimalCap = { ...admin, perTaskBudgetCapUsd: 0.3, dailyCostLimitUsd: 0.3 };
+  const reserveDecimal = (key: string, count: number) =>
+    f.store.reserve(decimalCap, f.root, 'session', 'default@1', provider!, key, count);
+  expect(reserveDecimal('full', 5000).tokens).toBe(3000);
+  f.store.rejectRun('full');
+  expect(reserveDecimal('first', 2000).tokens).toBe(2000);
+  expect(reserveDecimal('rest', 5000).tokens).toBe(1000);
+  expect(() => reserveDecimal('excess', 1)).toThrow('BUDGET_EXCEEDED');
+  f.store.rejectRun('first');
+  f.store.rejectRun('rest');
   f.store.updateOrganization(admin.id, f.store.organization().defaults, {
     ...f.store.organization().budget,
     dailyTokenLimit: 1500,
