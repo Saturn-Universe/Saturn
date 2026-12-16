@@ -30,6 +30,7 @@ export async function exerciseTaskSync({ browser, page, cli, taskId, send, seen 
   }
   await choose('Main model', /local\/large/);
   await choose('Main reasoning', /medium/);
+  await choose('Worker model', /secondary\/worker/);
   await choose('Worker reasoning', /high/);
   await page.getByLabel('Token limit per run').fill('100000');
   await page.getByLabel('Turn limit per run').fill('12');
@@ -54,6 +55,7 @@ export async function exerciseTaskSync({ browser, page, cli, taskId, send, seen 
   const run = await send('Summarize the event notes.');
   const { input } = (await submitted).postDataJSON().command;
   assert.equal(input.profile, 'local/large');
+  assert.equal(input.workerProfile, 'secondary/worker');
   assert.equal(input.config.workerReasoningEffort, 'high');
   assert.deepEqual(input.config.limits, { maxTotalTokens: 100000, maxTurns: 12 });
   assert.equal((await cli('wait', run, '--timeout-ms', '15000')).status, 'completed');

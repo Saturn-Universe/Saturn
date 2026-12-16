@@ -13,6 +13,7 @@ interface Task {
   deadline: string;
   sessions: string[];
   profile?: string;
+  workerProfile?: string;
   effort?: string;
   workerEffort?: string;
   maxTotalTokens?: number;
@@ -29,6 +30,7 @@ const fields = new Set([
   'deadline',
   'sessions',
   'profile',
+  'workerProfile',
   'effort',
   'workerEffort',
   'maxTotalTokens',
@@ -58,6 +60,11 @@ function validate(value: unknown): Task {
     new Set(t.sessions).size !== t.sessions.length ||
     (t.profile !== undefined &&
       (typeof t.profile !== 'string' || !t.profile.trim() || t.profile.length > 256)) ||
+    (t.workerProfile !== undefined &&
+      (!t.profile ||
+        typeof t.workerProfile !== 'string' ||
+        !t.workerProfile.trim() ||
+        t.workerProfile.length > 256)) ||
     (t.effort !== undefined && !id(t.effort)) ||
     (t.workerEffort !== undefined && !id(t.workerEffort)) ||
     (t.maxTotalTokens !== undefined &&
@@ -147,7 +154,8 @@ export class TaskStore {
       if (!task.sessions.every(access.owns)) throw new OrgError(403, 'SESSION_FORBIDDEN');
       if (
         access.provider &&
-        (task.workerEffort ||
+        (task.workerProfile ||
+          task.workerEffort ||
           task.effort ||
           task.maxTurns ||
           (task.profile && !access.provider(task.profile)))
@@ -163,10 +171,16 @@ export class TaskStore {
       const profile = task.profile
         ? host.profiles?.find((p) => p.name === task.profile && p.ready !== false)
         : undefined;
+      const worker = task.workerProfile
+        ? host.profiles?.find((p) => p.name === task.workerProfile && p.ready !== false)
+        : profile;
       const efforts = task.profile ? profile?.reasoningEfforts : host.reasoningEfforts;
       if (
         (task.profile && !profile) ||
-        [task.effort, task.workerEffort].some((e) => e && !efforts?.includes(e))
+        (task.workerProfile && !worker) ||
+        (task.effort && !efforts?.includes(task.effort)) ||
+        (task.workerEffort &&
+          !(task.workerProfile ? worker?.reasoningEfforts : efforts)?.includes(task.workerEffort))
       )
         throw new OrgError(400, 'MODEL_UNAVAILABLE');
     }

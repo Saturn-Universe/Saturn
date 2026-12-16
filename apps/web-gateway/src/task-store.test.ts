@@ -16,7 +16,10 @@ vi.mock('./ipc.js', () => ({
               cursor: '0',
               activeMode,
               availableModes: [activeMode, { ...activeMode, ref: 'ctf@2' }],
-              profiles: [{ name: 'local/m', ready: true, reasoningEfforts: ['low', 'medium', 'high'] }],
+              profiles: [
+                { name: 'secondary/b', ready: true, reasoningEfforts: ['medium'] },
+                { name: 'local/m', ready: true, reasoningEfforts: ['low', 'medium', 'high'] },
+              ],
             }
           : {
               id: command.sessionId,
@@ -48,10 +51,13 @@ it('restores scoped task options, prevents competing writes and checks every new
       sessions: ['s1'],
       profile: 'local/m',
       effort: 'high',
+      workerProfile: 'secondary/b',
       workerEffort: 'medium',
       maxTurns: 10,
       maxTotalTokens: 1024,
     };
+    await expect(request({ task: { ...task, workerEffort: 'high' } })).rejects.toThrow();
+    await expect(request({ task: { ...task, workerProfile: 'missing/m' } })).rejects.toThrow();
     const attempts = await Promise.allSettled([request({ task }), request({ task })]);
     expect(attempts.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
     expect(attempts.find((r) => r.status === 'rejected')).toMatchObject({
@@ -97,6 +103,7 @@ it('restores scoped task options, prevents competing writes and checks every new
       );
     for (const patch of [
       { profile: 'denied' },
+      { profile: 'approved', workerProfile: 'approved' },
       { effort: 'high' },
       { workerEffort: 'high' },
       { maxTurns: 3 },

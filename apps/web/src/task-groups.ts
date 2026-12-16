@@ -4,6 +4,7 @@ import { useLocale } from './locale.js';
 
 export type TaskOptions = {
   profile?: string;
+  workerProfile?: string;
   effort?: string;
   workerEffort?: string;
   maxTotalTokens?: number;

@@ -149,6 +149,14 @@ models = ["fixed", "large"]
 [providers.local.model_overrides.large]
 reasoning_model = true
 reasoning_efforts = ["medium", "high"]
+[providers.secondary]
+protocol = "openai-responses"
+base_url = "http://127.0.0.1:${provider.address().port}/custom/v1"
+credential_ref = "none"
+models = ["worker"]
+[providers.secondary.model_overrides.worker]
+reasoning_model = true
+reasoning_efforts = ["high"]
 [modes."ctf@1"]
 instructions = "Organize event notes."
 allowed_tools = []
