@@ -171,6 +171,8 @@ try {
   await text('writing-13');
   await tab('MCP');
   await text('Calendar');
+  await button('Refresh Host status').click();
+  await text('Updated');
   await button('Close dialog').click();
   await button('Toggle theme').click();
   await page.locator('[data-task-session="s0"]').click();

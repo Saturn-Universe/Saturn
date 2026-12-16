@@ -92,7 +92,7 @@ export function ResourceCenter({ root, scope, sessions, current, host, org, clos
             <h3>{items.find((i) => i.value === tab)?.label}</h3>
           </div>
           {inventory ? (
-            <Inventory host={host} skills={tab === 'skills'} org={org} />
+            <Inventory root={root} host={host} skills={tab === 'skills'} org={org} />
           ) : (
             <>
               <div className="resource-tools">
@@ -289,10 +289,33 @@ function SessionResources({
   );
 }
 
-function Inventory({ host, skills, org }: { host: HostInfo; skills: boolean; org: boolean }) {
+function Inventory({
+  root,
+  host: initial,
+  skills,
+  org,
+}: {
+  root: string;
+  host: HostInfo;
+  skills: boolean;
+  org: boolean;
+}) {
   const { t } = useLocale();
   const [query, search] = useState('');
   const [page, move] = useState(0);
+  const [fresh, update] = useState<HostInfo>();
+  const [status, progress] = useState<'idle' | 'busy' | 'failed' | 'ready'>('idle');
+  const host = fresh ?? initial;
+  async function refresh() {
+    progress('busy');
+    try {
+      const { result } = await rpc<HostInfo>({ type: 'host.status' }, { workspaceRoot: root });
+      update(result);
+      progress('ready');
+    } catch {
+      progress('failed');
+    }
+  }
   const known = host.discoveredSkills ?? [];
   const labels: Record<string, string> = {
     ready: t('Ready', '就绪'),
@@ -333,6 +356,18 @@ function Inventory({ host, skills, org }: { host: HostInfo; skills: boolean; org
             move(0);
           }}
         />
+        <button className="secondary" onClick={() => void refresh()} disabled={status === 'busy'}>
+          {t('Refresh Host status', '刷新 Host 状态')}
+        </button>
+        <small role="status">
+          {status === 'failed'
+            ? t('Host unavailable · showing previous results', '无法连接 Host，显示上次结果')
+            : status === 'ready'
+              ? t('Updated', '已更新')
+              : status === 'busy'
+                ? t('Checking…', '检查中…')
+                : ''}
+        </small>
         <small>
           {matches.length} {t('results', '项')}
         </small>

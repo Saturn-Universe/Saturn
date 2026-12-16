@@ -186,8 +186,61 @@ export function LocalExtensions({ skills }: { skills: boolean }) {
                     </label>
                     <label>
                       {t('Instructions (Markdown)', '指令（Markdown）')}
-                      <textarea name="instructions" required rows={8} maxLength={60000} />
+                      <textarea
+                        aria-label={t('Instructions (Markdown)', '指令（Markdown）')}
+                        name="instructions"
+                        required
+                        rows={8}
+                        maxLength={60000}
+                      />
                     </label>
+                    <label>
+                      {t('Import Markdown instructions', '导入 Markdown 指令')}
+                      <input
+                        type="file"
+                        accept=".md,text/markdown"
+                        onChange={async (e) => {
+                          const input = e.currentTarget;
+                          const file = input.files?.[0];
+                          const form = input.form;
+                          if (!file || !form) return;
+                          try {
+                            if (file.size > 65536) throw Error();
+                            const content = new TextDecoder('utf-8', { fatal: true })
+                              .decode(await file.arrayBuffer())
+                              .replaceAll('\r\n', '\n');
+                            if (!form.isConnected) return;
+                            const header = content.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
+                            const body = content.slice(header?.[0].length ?? 0);
+                            if (!body.trim() || body.length > 60000) throw Error();
+                            const target = form.elements.namedItem('instructions') as HTMLTextAreaElement;
+                            target.value = body;
+                            for (const [name, key] of [
+                              ['id', 'name'],
+                              ['description', 'description'],
+                            ] as const) {
+                              const field = form.elements.namedItem(name) as HTMLInputElement | null;
+                              const value = header?.[1]
+                                ?.split('\n')
+                                .find((line) => line.startsWith(key + ':'))
+                                ?.slice(key.length + 1)
+                                .trim();
+                              if (field && value && !field.value)
+                                field.value = value.replace(/^["']|["']$/g, '');
+                            }
+                            fail(false);
+                          } catch {
+                            fail(true);
+                          }
+                        }}
+                      />
+                    </label>
+                    <small>
+                      {t(
+                        'Only the name, description and text are imported. Review before saving.',
+                        '只导入名称、描述和正文。请核对后保存。',
+                      )}
+                    </small>
                   </>
                 ) : (
                   <>
