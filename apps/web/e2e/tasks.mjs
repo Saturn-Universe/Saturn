@@ -184,6 +184,11 @@ try {
   await visible('notes.md');
   await tab('Settings');
   assert.deepEqual(await top.boundingBox(), anchor);
+  const draftName = detail.getByLabel('Task name');
+  await draftName.fill('Unsaved task name');
+  await tab('Orbit');
+  await tab('Settings');
+  assert.equal(await draftName.inputValue(), 'Unsaved task name');
   await tab('Orbit');
   assert.deepEqual(await top.boundingBox(), anchor);
   await detail.getByRole('button', { name: 'Resume animation' }).click();

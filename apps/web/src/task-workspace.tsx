@@ -2,7 +2,16 @@ import { ArtifactShelf } from './artifact-shelf.js';
 import { taskStorage, type Task, type TaskGroups, type TaskOptions } from './task-groups.js';
 import type { TaskModels } from './task-options.js';
 import { RequestError } from './api.js';
-import { lazy, Suspense, useState, useLayoutEffect, useRef, useEffect, type ReactNode } from 'react';
+import {
+  Activity,
+  lazy,
+  Suspense,
+  useState,
+  useLayoutEffect,
+  useRef,
+  useEffect,
+  type ReactNode,
+} from 'react';
 import { rpc, working, type Assignment, type Session, type HistoryMessage } from './api.js';
 import { useLocale } from './locale.js';
 import { Dialog, Tabs, SearchSelect } from './controls.js';
@@ -396,6 +405,7 @@ function Detail(
 ) {
   const { t, zh } = useLocale();
   const [tab, setTab] = useState('cockpit');
+  const [visitedSettings, visitSettings] = useState(false);
   const [pane, setPane] = useState('conversation');
   const [adding, add] = useState(false);
   const [issue, setIssue] = useState('');
@@ -435,7 +445,10 @@ function Detail(
         <Tabs
           label={t('Task views', '任务视图')}
           value={tab}
-          onChange={setTab}
+          onChange={(next) => {
+            if (next === 'settings') visitSettings(true);
+            setTab(next);
+          }}
           items={[
             { value: 'cockpit', label: t('Cockpit', '作战舱') },
             { value: 'orbit', label: t('Orbit', '星轨看板') },
@@ -468,7 +481,47 @@ function Detail(
         <small className="task-status" title={p.runId}>
           {p.status ? taskStatus(p.status, zh) : t('No runs', '尚未运行')}
         </small>
-        {!chat && (p.pending > 0 || p.alert) && (
+        {visitedSettings && (
+          <Activity mode={tab === 'settings' ? 'visible' : 'hidden'}>
+            <div className="tasks-scroll" role="tabpanel">
+              <div className="task-body">
+                <h2>{t('Task settings', '任务设置')}</h2>
+                {p.viewer ? (
+                  <p>{t('Read-only access', '仅可查看')}</p>
+                ) : (
+                  <TaskForm
+                    key={p.task.id + ':' + p.reloaded}
+                    options={p.options}
+                    task={p.task}
+                    saving={p.saving}
+                    hint={p.hint}
+                    submit={async (values) =>
+                      p.save({
+                        id: p.task.id,
+                        sessions: p.task.sessions,
+                        ...(p.task.revision ? { revision: p.task.revision } : {}),
+                        ...values,
+                      })
+                    }
+                  />
+                )}
+                <dl className="task-ids">
+                  {[
+                    ['Task', p.task.id],
+                    ['Session', p.sessionId],
+                    ['Run', p.runId || '—'],
+                  ].map(([label, value]) => (
+                    <div key={label}>
+                      <dt>{label}</dt>
+                      <dd>{value}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+            </div>
+          </Activity>
+        )}
+        {!chat && tab !== 'settings' && (p.pending > 0 || p.alert) && (
           <button className="secondary" onClick={() => agent('main')}>
             {p.pending ? t('Review', '待审批') : t('Notice', '通知')}
           </button>
@@ -544,41 +597,6 @@ function Detail(
                     ))}
                   </section>
                 )}
-              </>
-            ) : tab === 'settings' ? (
-              <>
-                <h2>{t('Task settings', '任务设置')}</h2>
-                {p.viewer ? (
-                  <p>{t('Read-only access', '仅可查看')}</p>
-                ) : (
-                  <TaskForm
-                    key={p.task.id + ':' + p.reloaded}
-                    options={p.options}
-                    task={p.task}
-                    saving={p.saving}
-                    hint={p.hint}
-                    submit={async (values) =>
-                      p.save({
-                        id: p.task.id,
-                        sessions: p.task.sessions,
-                        ...(p.task.revision ? { revision: p.task.revision } : {}),
-                        ...values,
-                      })
-                    }
-                  />
-                )}
-                <dl className="task-ids">
-                  {[
-                    ['Task', p.task.id],
-                    ['Session', p.sessionId],
-                    ['Run', p.runId || '—'],
-                  ].map(([label, value]) => (
-                    <div key={label}>
-                      <dt>{label}</dt>
-                      <dd>{value}</dd>
-                    </div>
-                  ))}
-                </dl>
               </>
             ) : tab === 'outputs' || pane === 'facts' ? (
               <>
