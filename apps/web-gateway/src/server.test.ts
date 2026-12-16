@@ -32,6 +32,20 @@ async function temporary() {
   return root;
 }
 
+it('retries an automatically assigned port blocked by Fetch before publishing the gateway', async () => {
+  const root = await temporary();
+  const address = vi
+    .spyOn(http.Server.prototype, 'address')
+    .mockReturnValueOnce({ address: '127.0.0.1', family: 'IPv4', port: 6667 });
+  try {
+    const g = await gateway(root);
+    expect(g.gw.state.port).not.toBe(6667);
+    expect((await g.login()).cookie).toBeTruthy();
+  } finally {
+    address.mockRestore();
+  }
+});
+
 async function gateway(root: string, assets = path.join(root, 'dist')) {
   const gw = await startGateway({
     host: '127.0.0.1',
