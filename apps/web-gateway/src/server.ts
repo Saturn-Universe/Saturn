@@ -5,6 +5,7 @@ import type { Socket } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { maxFrameBytes, parseHostStatusResult, providerIdSchema } from '@saturn-universe/protocol';
 import { Authorizer } from './auth.js';
+import { artifactRequest, type ArtifactSource } from './artifacts.js';
 import type { AuthContext } from './auth.js';
 import { orgRpc } from './org-rpc.js';
 import { organizationRoutes, publicProviders } from './org-routes.js';
@@ -32,6 +33,7 @@ export interface LocalProviders {
   remove(id: string): Promise<void>;
 }
 interface Options {
+  artifacts?: ArtifactSource;
   localProviders?: LocalProviders;
   host: string;
   port: number;
@@ -493,7 +495,8 @@ export async function startGateway(options: Options) {
         json(response, status ?? 200, data);
         return;
       }
-      if (pathname !== '/api/rpc' || method !== 'POST') {
+      const artifacts = pathname === '/api/artifacts/list' || pathname === '/api/artifacts/read';
+      if ((!artifacts && pathname !== '/api/rpc') || method !== 'POST') {
         response.writeHead(pathname === '/api/ws' ? 426 : 404).end();
         return;
       }
@@ -512,10 +515,32 @@ export async function startGateway(options: Options) {
       pendingRpc++;
       try {
         const requestId = randomUUID();
-        const { workspaceRoot, command, providerId, modeRef } = await jsonBody(request, maxFrameBytes);
+        const body = await jsonBody(request, artifacts ? 64 * 1024 : maxFrameBytes);
+        const { workspaceRoot, command, providerId, modeRef } = body;
         const root = await rootFor(workspaceRoot, context).catch(() => undefined);
         if (!auth.valid(context)) throw new OrgError(401, 'AUTH_REQUIRED');
         if (!root && context.mode === 'org') throw new OrgError(403, 'WORKSPACE_UNAVAILABLE');
+        if (artifacts) {
+          if (!root) throw new OrgError(403, 'WORKSPACE_UNAVAILABLE');
+          const check = () => {
+            if (!auth.valid(context)) throw new OrgError(401, 'AUTH_REQUIRED');
+            if (context.mode === 'org' && !org?.session(context.token)?.allowedWorkspaces.includes(root))
+              throw new OrgError(403, 'WORKSPACE_UNAVAILABLE');
+          };
+          check();
+          const result = await artifactRequest(
+            pathname === '/api/artifacts/read',
+            body,
+            options.artifacts,
+            root,
+            context.mode === 'org' ? { store: org!, memberId: context.member.id } : undefined,
+            check,
+            signal,
+          );
+          check();
+          json(response, 200, result);
+          return;
+        }
         const reply = !root
           ? failure(requestId, 'WORKSPACE_UNAVAILABLE', 'Workspace directory is unavailable')
           : context.mode === 'org' && rpc && org

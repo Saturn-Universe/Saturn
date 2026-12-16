@@ -1,4 +1,9 @@
-import { main, type LocalProviders } from '@saturn-universe/web-gateway/daemon';
+import { main, type LocalProviders, type ArtifactSource } from '@saturn-universe/web-gateway/daemon';
+import { constants } from 'node:fs';
+import { lstat, open } from 'node:fs/promises';
+import path from 'node:path';
+import { listDeliveries, readDelivery, fingerprint } from '@saturn-universe/storage/deliverables';
+import { sandboxDirectoryExists, workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { OrgError } from '@saturn-universe/web-gateway/org';
 import {
   isLoopbackProviderEndpoint,
@@ -76,7 +81,37 @@ const providers: LocalProviders = {
   },
 };
 
-main(providers).catch(() => {
+// Only the gateway's checked event/receipt resolver can supply an object reference.
+const artifacts: ArtifactSource = {
+  list: (root, signal, session) => listDeliveries(workspaceDataDir(root), () => {}, signal, session),
+  receipt: (root, id, session) => readDelivery(workspaceDataDir(root), id, session),
+  async bytes(root, ref) {
+    const data = workspaceDataDir(root);
+    const { createArtifactStore } = await import('@saturn-universe/storage');
+    const store = createArtifactStore(path.join(data, 'artifacts'));
+    const filename = store.pathFor(ref);
+    if (!(await sandboxDirectoryExists(data, store.objectsRoot))) throw new Error('Missing object');
+    const info = await lstat(filename);
+    if (!info.isFile() || info.nlink !== 1 || info.size !== ref.byteLength) throw new Error('Invalid object');
+    const handle = await open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const unchanged = async () => fingerprint(info) === fingerprint(await handle.stat());
+      if (!(await unchanged())) throw new Error('Changed object');
+      const buffer = Buffer.alloc(ref.byteLength);
+      for (let offset = 0; offset < buffer.length; ) {
+        const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+        if (!bytesRead) throw new Error('Incomplete object');
+        offset += bytesRead;
+      }
+      if (!(await unchanged())) throw new Error('Changed object');
+      return buffer;
+    } finally {
+      await handle.close();
+    }
+  },
+};
+
+main(providers, artifacts).catch(() => {
   console.error('Web gateway failed');
   process.exitCode = 1;
 });

@@ -7,6 +7,8 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { expect, it, vi } from 'vitest';
+import { saveDeliverables } from '@saturn-universe/storage/deliverables';
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
 import { modelFixture, nativeResponse, sseResponse } from './fixtures/responses-fixtures.js';
 
@@ -537,6 +539,60 @@ allowed_tools = []
     releaseFirst();
     await cli('wait', run1.body.result.runId, '--timeout-ms', '15000');
     await cli('wait', run2.body.result.runId, '--timeout-ms', '15000');
+    const binding = { sessionId: one, runId: run1.body.result.runId };
+    const data = workspaceDataDir(root, { SATURN_HOME: home });
+    const bytes = Buffer.from('Document · 一');
+    await writeFile(path.join(root, 'report.md'), bytes);
+    await writeFile(path.join(root, 'sample.bin'), Buffer.from([0, 255, 2]));
+    const delivery = await saveDeliverables(
+      data,
+      root,
+      { ...binding, agentSessionId: 'writer', memberId: 'writer' },
+      'completed',
+      ['report.md', 'sample.bin'],
+    );
+    const list = 'artifacts/list',
+      read = 'artifacts/read';
+    const filter = { sessionIds: [one], runId: binding.runId, author: 'writer', limit: 1 };
+    const artifactPage = await api(list, filter, first.cookie);
+    expect(artifactPage).toMatchObject({
+      status: 200,
+      body: {
+        items: [
+          {
+            ...binding,
+            position: 'd:' + delivery,
+            part: 0,
+            name: 'report.md',
+            mediaType: 'text/markdown',
+            readable: true,
+            author: 'writer',
+          },
+        ],
+        nextCursor: expect.any(String),
+      },
+    });
+    const next = await api(list, { ...filter, cursor: artifactPage.body.nextCursor }, first.cookie);
+    expect(next.body.items).toMatchObject([{ name: 'sample.bin', part: 1 }]);
+    const address = { ...binding, position: 'd:' + delivery, part: 0 };
+    expect((await api(read, address, first.cookie)).body).toEqual({ base64: bytes.toString('base64') });
+    expect((await api(read, { ...address, part: 1 }, first.cookie)).body).toEqual({ base64: 'AP8C' });
+    expect((await api(list, { author: 'writer' }, second.cookie)).body.items).toEqual([]);
+    expect((await api(list, filter, second.cookie)).status).toBe(403);
+    expect((await api(read, address, second.cookie)).status).toBe(403);
+    expect(
+      (await api(read, { ...address, sessionId: two, runId: run2.body.result.runId }, second.cookie)).status,
+    ).toBe(404);
+    expect(
+      (await api(read, { ...address, sha256: artifactPage.body.items[0].sha256 }, first.cookie)).status,
+    ).toBe(400);
+    expect((await api(read, { ...address, path: 'report.md' }, first.cookie)).status).toBe(400);
+    expect((await api(read, address)).status).toBe(401);
+    await writeFile(
+      path.join(data, 'artifacts', 'sha256', artifactPage.body.items[0].sha256),
+      Buffer.alloc(bytes.length),
+    );
+    expect((await api(read, address, first.cookie)).status).toBe(404);
     await vi.waitFor(
       async () => {
         const result = await api('org/audit/sessions?action=run.finish', undefined, admin);

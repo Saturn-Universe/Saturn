@@ -5,6 +5,8 @@ import { saturnHomeDir } from '@saturn-universe/protocol';
 import { OrgStore } from './org-store.js';
 import { rotatingLog } from './log.js';
 import { startGateway, type LocalProviders } from './server.js';
+import type { ArtifactSource } from './artifacts.js';
+export type { ArtifactSource } from './artifacts.js';
 export type { LocalProviders } from './server.js';
 import {
   clearGatewayState,
@@ -17,7 +19,7 @@ import {
   tryGatewayLock,
 } from './state.js';
 
-export async function main(localProviders?: LocalProviders) {
+export async function main(localProviders?: LocalProviders, artifacts?: ArtifactSource) {
   if (process.platform !== 'win32') process.umask(0o077);
   const home = saturnHomeDir();
   const unlock = tryGatewayLock(home);
@@ -85,6 +87,7 @@ export async function main(localProviders?: LocalProviders) {
       host,
       port,
       ...(org ? { org } : localProviders ? { localProviders } : {}),
+      ...(artifacts ? { artifacts } : {}),
       defaultRoot,
       version,
       logPath,
