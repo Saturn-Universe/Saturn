@@ -113,6 +113,17 @@ export function TaskDefaults({
             </p>
           ) : (
             <>
+              <p className="muted">
+                {profile
+                  ? t(
+                      'An explicit model for an individual member takes precedence.',
+                      '已为单个成员指定模型时，优先使用该成员的设置。',
+                    )
+                  : t(
+                      'Select a main model to configure Workers separately.',
+                      '选择主代理模型后，可单独指定子代理模型。',
+                    )}
+              </p>
               {profile && (
                 <div>
                   <span>{t('Worker model', '子代理模型')}</span>
@@ -120,7 +131,7 @@ export function TaskDefaults({
                     label={t('Worker model', '子代理模型')}
                     value={workerProfile ?? ''}
                     options={[
-                      { value: '', label: t('Inherit main model', '沿用主代理模型') },
+                      { value: '', label: t('Mode default or main model', 'Mode 默认或主代理模型') },
                       ...models.filter((m) => m.value),
                     ]}
                     onChange={(v) =>
