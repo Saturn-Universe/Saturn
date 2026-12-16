@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { working } from './api.js';
 import { useLocale } from './locale.js';
 import { useReading } from './reading.js';
 import './task-orbit.css';
@@ -11,6 +12,8 @@ type OrbitProps = {
   done: number;
   total: number;
   title: string;
+  deadline: string;
+  assignmentCount: number;
 };
 
 const tau = Math.PI * 2;
@@ -195,7 +198,16 @@ export function SkyPreview() {
   return <canvas ref={canvas} aria-hidden="true" />;
 }
 
-export function TaskOrbit({ members, selected, onSelect, done, total, title }: OrbitProps) {
+export function TaskOrbit({
+  members,
+  selected,
+  onSelect,
+  done,
+  total,
+  title,
+  deadline,
+  assignmentCount,
+}: OrbitProps) {
   const { t, zh } = useLocale();
   const canvas = useRef<HTMLCanvasElement>(null);
   const clock = useRef({ time: 0, tilt: -0.32 });
@@ -228,6 +240,12 @@ export function TaskOrbit({ members, selected, onSelect, done, total, title }: O
     <section className="task-orbit" aria-label={t('Orbit board', '星轨看板')}>
       <div className="orbit-heading">
         <strong title={title}>{title}</strong>
+        <small>
+          {t(
+            'Drag to rotate · Select a satellite to open its conversation',
+            '拖动旋转视角，点击卫星查看对话',
+          )}
+        </small>
         <button type="button" className="secondary" onClick={() => setPaused(!paused)}>
           <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
             <path d={paused ? 'M4 2L14 8L4 14Z' : 'M3 2H6V14H3ZM10 2H13V14H10Z'} />
@@ -235,10 +253,32 @@ export function TaskOrbit({ members, selected, onSelect, done, total, title }: O
           {paused ? t('Resume animation', '继续动画') : t('Pause animation', '暂停动画')}
         </button>
       </div>
+      <dl className="orbit-stats">
+        <div>
+          <dt>
+            {assignmentCount
+              ? t('Assignments completed', '分工完成进度')
+              : t('Members finished', '成员完成进度')}
+          </dt>
+          <dd>{total ? done + ' / ' + total : '—'}</dd>
+        </div>
+        <div>
+          <dt>{t('Members', '成员')}</dt>
+          <dd>{members.length}</dd>
+        </div>
+        <div>
+          <dt>{t('Active members', '活跃成员')}</dt>
+          <dd>{members.filter((m) => working(m.status)).length}</dd>
+        </div>
+        <div>
+          <dt>{t('Deadline', '截止时间')}</dt>
+          <dd>{deadline ? deadline.replace('T', ' ') : '—'}</dd>
+        </div>
+      </dl>
       <div className="orbit-grid">
         <div className="orbit-sky">
           <canvas ref={canvas} aria-hidden="true" />
-          <span className="orbit-caption">SATURN　/　ORBIT</span>
+          <span className="orbit-caption">ORBIT　/　{paused ? 'PAUSED' : 'LIVE'}</span>
           {moons.map((m) => (
             <button
               key={m.id}
@@ -290,10 +330,10 @@ export function TaskOrbit({ members, selected, onSelect, done, total, title }: O
           </div>
           {members.length > 0 && (
             <p>
-              {t(
-                'Select a satellite or member to focus. Drag the planet to adjust its tilt.',
-                '点选卫星或成员切换焦点，左右拖动可调整土星倾角。',
-              )}
+              <span className="task-eyebrow">SELECTED　/　{selected}</span>
+              <button type="button" onClick={() => onSelect(selected)}>
+                {t('View conversation', '查看对话')} ↗
+              </button>
             </p>
           )}
         </div>
