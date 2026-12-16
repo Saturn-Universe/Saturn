@@ -1,17 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { FormEvent, ReactNode } from 'react';
+import type { ReactNode } from 'react';
+import { Composer, ComposerDrafts } from './composer.js';
+import { Welcome } from './welcome.js';
+import { Library } from './library.js';
+import { AgentTree, MetricsPanel } from './inspector.js';
 import Markdown from 'react-markdown';
 import { follow, request, rpc, working } from './api.js';
-import type {
-  Agent,
-  Auth,
-  HistoryMessage,
-  HostInfo,
-  Metrics,
-  Progress,
-  Session,
-  SessionDetails,
-} from './api.js';
+import type { Approval, Auth, HistoryMessage, HostInfo, Progress, Session, SessionDetails } from './api.js';
 import { useUI } from './store.js';
 import { useLocale } from './locale.js';
 import { Shell } from './shell.js';
@@ -19,7 +14,7 @@ import { Dialog, Menu, SearchSelect, Tabs } from './controls.js';
 import { NavigationItem } from './sidebar.js';
 
 type Profile = { name: string; modelId: string; ready?: boolean };
-type TeamMember = { id: string; parent: string | null; status: string };
+type TeamMember = { agentSessionId?: string; id: string; parent: string | null; status: string };
 type History = { messages: HistoryMessage[]; nextBefore?: string };
 
 export function Brand() {
@@ -51,7 +46,7 @@ export function ThemeButton() {
     </button>
   );
 }
-function Message({ message }: { message: HistoryMessage }) {
+function Message({ message, author = 'Saturn' }: { message: HistoryMessage; author?: string | undefined }) {
   const { t } = useLocale();
   if (message.role === 'thinking')
     return (
@@ -73,7 +68,7 @@ function Message({ message }: { message: HistoryMessage }) {
     );
   return (
     <article className={'message ' + message.role}>
-      <div className="message-author">{message.role === 'user' ? t('You', '你') : 'Saturn'}</div>
+      <div className="message-author">{message.role === 'user' ? t('You', '你') : author}</div>
       <div className="markdown">
         <Markdown
           skipHtml
@@ -90,6 +85,106 @@ function Message({ message }: { message: HistoryMessage }) {
         </Markdown>
       </div>
     </article>
+  );
+}
+
+function ApprovalCard({
+  approval,
+  send,
+  runId,
+}: {
+  approval: Approval;
+  send: (input: { type: string; [key: string]: unknown }) => Promise<void>;
+  runId: string;
+}) {
+  const { t } = useLocale();
+  const [answer, setAnswer] = useState('');
+  const [sent, setSent] = useState(false);
+  const { operator, approvalId, toolCallId } = approval;
+  const submit = async (input: { type: string; [key: string]: unknown }) => {
+    setSent(true);
+    try {
+      await send(input);
+    } catch {
+      setSent(false);
+    }
+  };
+  const respond = (response: object) =>
+    void submit({ type: 'operator.respond', runId, requestId: approvalId, response });
+  return (
+    <section className="tool-card approval" aria-live="polite">
+      <strong>
+        {approval.memberId && approval.memberId + ' · '}
+        {operator?.prompt ?? t('Allow this tool?', '是否允许调用工具？') + ' ' + approval.toolName}
+      </strong>
+      {approval.reason && <p>{approval.reason}</p>}
+      {approval.resources?.map((r, i) => (
+        <code key={i}>{r}</code>
+      ))}
+      <fieldset disabled={sent}>
+        {operator ? (
+          <>
+            {operator.kind === 'text' && (
+              <>
+                <textarea
+                  value={answer}
+                  maxLength={8192}
+                  aria-label={t('Answer', '回复')}
+                  onChange={(e) => setAnswer(e.target.value)}
+                />
+                <button
+                  className="secondary"
+                  disabled={!answer.trim()}
+                  onClick={() => respond({ kind: 'text', text: answer.trim() })}
+                >
+                  {t('Reply', '回复')}
+                </button>
+              </>
+            )}
+            {operator.options?.map((o) => (
+              <button
+                key={o.id}
+                className="secondary"
+                onClick={() => respond({ kind: 'choice', optionId: o.id })}
+              >
+                {o.label}
+              </button>
+            ))}
+            {operator.kind === 'external' && (
+              <button className="secondary" onClick={() => respond({ kind: 'external_complete' })}>
+                {t('Mark complete', '标为完成')}
+              </button>
+            )}
+            <button className="secondary" onClick={() => respond({ kind: 'cancel' })}>
+              {t('Cancel', '取消')}
+            </button>
+          </>
+        ) : (
+          [false, true].map((approved) => (
+            <button
+              className="secondary"
+              key={String(approved)}
+              onClick={() =>
+                void submit({
+                  type: 'tool.approval.resolve',
+                  resume: true,
+                  decision: {
+                    approvalId,
+                    toolCallId,
+                    approved,
+                    decidedBy: 'web-owner',
+                    decidedAt: new Date().toISOString(),
+                    reason: approved ? 'Approved in WebUI' : 'Denied in WebUI',
+                  },
+                })
+              }
+            >
+              {approved ? t('Allow', '允许') : t('Deny', '拒绝')}
+            </button>
+          ))
+        )}
+      </fieldset>
+    </section>
   );
 }
 
@@ -118,14 +213,26 @@ export function Workspace({
   const admin = member?.role === 'org_admin';
   const viewer = member?.role === 'viewer';
   const roots = auth.mode === 'org' ? member?.allowedWorkspaces : auth.workspaces;
-  const [root, setRoot] = useState(roots?.[0] ?? '');
+  const identity = member?.id ?? 'local';
+  const savedWorkspace = 'saturn.root.' + identity;
+  const [root, setRoot] = useState(() => {
+    try {
+      const saved = sessionStorage.getItem(savedWorkspace);
+      if (saved && roots?.includes(saved)) return saved;
+    } catch {
+      /* Tab storage may be disabled. */
+    }
+    return roots?.[0] ?? '';
+  });
   const [sessions, setSessions] = useState<Session[]>([]);
   const [id, setId] = useState('');
   const [host, setHost] = useState<HostInfo>({});
   const [hostError, setHostError] = useState('');
   const [details, setDetails] = useState<SessionDetails>();
   const [history, setHistory] = useState<History>({ messages: [] });
+  const olderLoaded = useRef(false);
   const [older, setOlder] = useState<HistoryMessage[]>([]);
+  const [expanded, setExpanded] = useState<Map<string, HistoryMessage>>(() => new Map());
   const [olderCursor, setOlderCursor] = useState<string>();
   const [progress, setProgress] = useState<Progress>();
   const [runId, setRunId] = useState('');
@@ -134,11 +241,39 @@ export function Workspace({
   const [profile, setProfile] = useState('');
   const [mode, setMode] = useState('');
   const [online, setOnline] = useState(false);
-  const [prompt, setPrompt] = useState('');
+  const [drafts] = useState(() => new ComposerDrafts());
+  const suggestionSequence = useRef(0);
+  const [suggestion, setSuggestion] = useState<{ text: string; key: string }>();
+  const [chosen, setChosen] = useState<Session>();
+  const [worker, setWorker] = useState<TeamMember>();
+  const agentSession = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (roots && !roots.includes(root)) switchRoot(roots[0] ?? '');
+    if (member && provider && !member.providers?.some((p) => p.id === provider)) setProvider('');
+  }, [roots, root, provider, member]);
+  const scope = JSON.stringify([identity, root]);
+  const currentRoot = useRef(root);
+  currentRoot.current = root;
+  const refreshTicket = useRef(0);
+  const syncTicket = useRef(0);
+  const restored = useRef('');
+  const anchor = 'saturn.last.' + scope;
+  useEffect(() => {
+    if (restored.current === scope || !sessions.length) return;
+    restored.current = scope;
+    if (currentSession.current) return;
+    try {
+      const saved = sessionStorage.getItem(anchor);
+      const session = sessions.find((s) => s.id === saved);
+      if (session) select(session.id, session, true);
+    } catch {
+      /* optional tab memory */
+    }
+  }, [sessions, scope, anchor]);
   const [error, setError] = useState('');
   const [warning, setWarning] = useState('');
   const [busy, setBusy] = useState(false);
-  const [extraSessions, setExtraSessions] = useState(false);
+
   const [personal, setPersonal] = useState<Record<string, unknown>>();
   const cursor = useRef('0');
   const tail = useRef<HTMLDivElement>(null);
@@ -156,42 +291,87 @@ export function Workspace({
     setError(failure instanceof Error ? failure.message : t('Request failed', '请求失败'));
 
   const refresh = useCallback(async () => {
-    const version = generation.current;
+    const ticket = ++refreshTicket.current;
+    if (!auth.authenticated || (member && !root)) return;
     await Promise.all([
       command<HostInfo>({ type: 'host.status' }).then(
         ({ result }) => {
-          if (version !== generation.current) return;
-          setHost(result);
-          setHostError('');
+          if (ticket === refreshTicket.current) {
+            setHost(result);
+            setHostError('');
+          }
         },
         (reason: Error) => {
-          if (version === generation.current) setHostError(reason.message);
+          if (ticket === refreshTicket.current) setHostError(reason.message);
         },
       ),
-      command<Session[]>({ type: 'session.list', limit: 30 }).then(
+      command<Session[]>({ type: 'session.list', folder: 'active', limit: 30 }).then(
         ({ result }) => {
-          if (version !== generation.current) return;
-          if (!extraSessions) setSessions(result);
+          if (ticket === refreshTicket.current) setSessions(result);
         },
-        () => {},
+        (reason: Error) => {
+          if (ticket === refreshTicket.current) setError(reason.message);
+        },
       ),
     ]);
-  }, [command, extraSessions]);
+  }, [command, auth.authenticated, member, root]);
 
   const syncSession = useCallback(
     async (sessionId: string, version: number) => {
       if (!sessionId) return;
+      const ticket = ++syncTicket.current;
       await Promise.all([
-        command<History>({ type: 'session.history', sessionId, limit: 24 }).then(({ result }) => {
-          if (version === generation.current && currentSession.current === sessionId) setHistory(result);
+        command<History>({
+          type: 'session.history',
+          sessionId,
+          agentSessionId: agentSession.current,
+          limit: 24,
+        }).then(({ result }) => {
+          if (
+            ticket === syncTicket.current &&
+            version === generation.current &&
+            currentSession.current === sessionId
+          )
+            setHistory((previous) => {
+              if (!olderLoaded.current || !previous.messages.length) return result;
+              const overlap = previous.messages.findIndex((m) => m.id === result.messages[0]?.id);
+              if (overlap <= 0) return result;
+              return { ...result, messages: [...previous.messages.slice(0, overlap), ...result.messages] };
+            });
         }),
         command<SessionDetails>({ type: 'session.query', sessionId }).then(({ result }) => {
-          if (version !== generation.current || currentSession.current !== sessionId) return;
+          if (
+            ticket !== syncTicket.current ||
+            version !== generation.current ||
+            currentSession.current !== sessionId
+          )
+            return;
           setDetails(result);
-          if (result.latestRun?.id && !currentRun.current) setRunId(result.latestRun.id);
+          if (result.latestRun?.id && result.latestRun.id !== currentRun.current) {
+            if (agentSession.current) {
+              agentSession.current = undefined;
+              setWorker(undefined);
+              setHistory({ messages: [] });
+              setOlder([]);
+              setOlderCursor(undefined);
+              setExpanded(new Map());
+              olderLoaded.current = false;
+              generation.current++;
+            }
+            currentRun.current = result.latestRun.id;
+            cursor.current = '0';
+            setProgress(undefined);
+            setTeam([]);
+            setRunId(result.latestRun.id);
+          }
         }),
       ]).catch((reason: Error) => {
-        if (version === generation.current && currentSession.current === sessionId) setError(reason.message);
+        if (
+          ticket === syncTicket.current &&
+          version === generation.current &&
+          currentSession.current === sessionId
+        )
+          setError(reason.message);
       });
     },
     [command],
@@ -223,15 +403,16 @@ export function Workspace({
     let counter = 0;
     const synchronize = () => {
       if (!active) return;
-      clearTimeout(timer);
+      if (timer !== undefined) return;
       timer = setTimeout(() => {
+        timer = undefined;
         const version = generation.current;
         if (++counter % 4 === 1) void refresh();
         void syncSession(currentSession.current, version);
         if (runId)
           void command<{ members: TeamMember[] }>({ type: 'team.query', runId }).then(
             ({ result }) => {
-              if (active) setTeam(result.members);
+              if (active && currentRun.current === runId) setTeam(result.members);
             },
             () => {},
           );
@@ -247,6 +428,7 @@ export function Workspace({
         if (!connected && member) window.dispatchEvent(new Event('saturn-session'));
       },
       (updates) => {
+        if (!active || currentRun.current !== runId) return;
         for (const update of updates) {
           if (update.type === 'run.progress' && update.runId === runId) {
             const next = update.result as Progress;
@@ -274,35 +456,84 @@ export function Workspace({
   }, [history, progress?.draft?.text, id]);
 
   const action = async (fn: () => Promise<void>) => {
+    const version = generation.current;
     setError('');
     setWarning('');
     setBusy(true);
     try {
       await fn();
     } catch (reason) {
-      notice(reason);
+      if (version === generation.current) notice(reason);
     } finally {
       setBusy(false);
     }
   };
-  function select(sessionId: string, suppliedRun = '') {
+  function select(sessionId: string, session?: Session, restoring = false) {
+    try {
+      if (sessionId) sessionStorage.setItem(anchor, sessionId);
+      else if (currentSession.current && !restoring) sessionStorage.removeItem(anchor);
+    } catch {
+      /* optional tab memory */
+    }
+    setChosen(session);
+    setWarning('');
+    setSuggestion(undefined);
+    setWorker(undefined);
+    agentSession.current = undefined;
+    currentRun.current = '';
     generation.current++;
     currentSession.current = sessionId;
     stickToBottom.current = true;
     setId(sessionId);
     setDetails(undefined);
+    olderLoaded.current = false;
     setOlder([]);
+    setExpanded(new Map());
     setOlderCursor(undefined);
     setHistory({ messages: [] });
     setProgress(undefined);
     setTeam([]);
-    setRunId(suppliedRun);
+    setRunId('');
     cursor.current = '0';
-    setMenu(false);
+    if (!restoring) setMenu(false);
     setError('');
     if (sessionId) void syncSession(sessionId, generation.current);
   }
-  async function create(title: string) {
+  function switchRoot(next: string) {
+    if (next === root) return;
+    select('', undefined, true);
+    try {
+      sessionStorage.setItem(savedWorkspace, next);
+    } catch {
+      /* optional tab memory */
+    }
+    currentRoot.current = next;
+    restored.current = '';
+    setRoot(next);
+    setSessions([]);
+    setHost({});
+    setHostError('');
+    setMode('');
+    setProfile('');
+  }
+  function switchAgent(agentId: string) {
+    const next = agentId === 'main' ? undefined : team.find((a) => a.id === agentId);
+    if (agentId === (worker?.id ?? 'main')) return;
+    if (agentId !== 'main' && !next?.agentSessionId) return;
+    agentSession.current = next?.agentSessionId;
+    setWorker(next);
+    olderLoaded.current = false;
+    setOlder([]);
+    setExpanded(new Map());
+    setOlderCursor(undefined);
+    setHistory({ messages: [] });
+    setError('');
+    stickToBottom.current = true;
+    void syncSession(id, ++generation.current);
+    if (window.matchMedia('(max-width: 860px)').matches) setPanel(undefined);
+  }
+  async function create(title: string, transferDraft = false) {
+    const version = generation.current;
     const { result: workspaces } = await command<{ id: string }[]>({ type: 'workspace.query' });
     const workspaceId =
       workspaces[0]?.id ??
@@ -315,23 +546,32 @@ export function Workspace({
     );
     if (!member && selected && selected !== host.activeMode?.ref)
       await command({ type: 'session.mode.select', sessionId: result.sessionId, modeRef: selected });
-    select(result.sessionId);
-    await refresh();
+    if (version === generation.current && transferDraft)
+      drafts.move(
+        JSON.stringify([identity, root, '', 'main']),
+        JSON.stringify([identity, root, result.sessionId, 'main']),
+      );
+    if (version === generation.current)
+      select(result.sessionId, { id: result.sessionId, workspaceId, title, updatedAt: '', runCount: 0 });
+    if (currentRoot.current === root) void refresh();
     return { workspaceId, sessionId: result.sessionId };
   }
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    const text = prompt.trim();
-    if (!text) return;
-    await action(async () => {
-      let sessionId = id;
-      let workspaceId = sessions.find((session) => session.id === id)?.workspaceId;
-      if (!sessionId) ({ workspaceId, sessionId } = await create(text.slice(0, 72)));
-      if (!workspaceId) {
-        const workspaces = await command<{ id: string }[]>({ type: 'workspace.query' });
-        workspaceId = workspaces.result[0]?.id;
+  async function submit(text: string, effort?: string) {
+    if (currentSession.current !== id || currentRoot.current !== root || agentSession.current) return false;
+    let sessionId = id;
+    let workspaceId = chosen?.workspaceId ?? details?.workspaceId;
+    let version = generation.current;
+    setError('');
+    setWarning('');
+    try {
+      if (!sessionId) {
+        const created = await create(text.split('\n')[0]?.slice(0, 72) || t('New session', '新建对话'), true);
+        sessionId = created.sessionId;
+        workspaceId = created.workspaceId;
+        if (currentSession.current !== sessionId) return false;
+        version = generation.current;
       }
-      if (!workspaceId) throw new Error(t('Workspace is unavailable', '工作区不可用'));
+      if (!workspaceId) throw Error(t('Workspace is unavailable', '工作区不可用'));
       const providerId = provider || member?.providers?.[0]?.id;
       const reply = await command<{ runId: string }>(
         {
@@ -340,32 +580,101 @@ export function Workspace({
             workspaceId,
             sessionId,
             content: [{ type: 'text', text }],
-            ...(!member && profile ? { profile } : {}),
+            ...(!member
+              ? {
+                  ...(profile ? { profile } : {}),
+                  config: {
+                    streamText: true,
+                    ...(effort ? { responses: { storage: 'local_stateless', reasoning: { effort } } } : {}),
+                  },
+                }
+              : {}),
           },
         },
         providerId ? { providerId } : {},
       );
-      if (reply.warnings?.length) setWarning('Budget warning · ' + reply.warnings.join(', '));
+      if (version !== generation.current) return true;
+      if (reply.warnings?.length)
+        setWarning(t('Budget warning', '预算预警') + ' · ' + reply.warnings.join(', '));
       stickToBottom.current = true;
-      setPrompt('');
       setTeam([]);
       setProgress(undefined);
       cursor.current = '0';
+      currentRun.current = reply.result.runId;
       setRunId(reply.result.runId);
-      void syncSession(sessionId, generation.current);
-    });
+      void syncSession(sessionId, version);
+      return true;
+    } catch (reason) {
+      if (version === generation.current) notice(reason);
+      return false;
+    }
   }
 
-  const currentTitle = sessions.find((item) => item.id === id)?.title ?? t('Workspace', '工作区');
+  const currentTitle =
+    sessions.find((item) => item.id === id)?.title ?? chosen?.title ?? t('Workspace', '工作区');
   const modes = host.availableModes ?? [];
   const selectedMode = details?.modeRef || mode || host.activeMode?.ref || modes[0]?.ref;
-  const active = working(progress?.status ?? details?.latestRun?.status);
-  const metrics = progress?.telemetry?.main ?? progress?.liveAgents?.main;
-  const canSubmit = Boolean(!viewer && auth.authenticated && (!member || (root && member.providers?.length)));
+  const active =
+    !!runId &&
+    (progress
+      ? working(progress.status)
+      : runId !== details?.latestRun?.id || working(details?.latestRun?.status));
+  const agentId = worker?.id ?? 'main';
+  const canSteer =
+    !!worker?.agentSessionId &&
+    !member &&
+    active &&
+    team.some((a) => a.agentSessionId === worker.agentSessionId && a.status === 'running');
+  async function steer(content: string) {
+    if (
+      !canSteer ||
+      currentRun.current !== runId ||
+      !worker?.agentSessionId ||
+      worker.agentSessionId !== agentSession.current
+    )
+      return false;
+    await command({ type: 'run.steer', runId, agentSessionId: worker.agentSessionId, content });
+    return true;
+  }
+  const metrics = progress?.telemetry?.[agentId] ?? progress?.liveAgents?.[agentId];
+  const models = member
+    ? (member.providers?.map((item) => ({ value: item.id, label: item.label + ' · ' + item.modelId })) ?? [])
+    : [
+        { value: '', label: host.modelId || t('Default profile', '默认配置') },
+        ...(host.profiles ?? []).map((item) => ({
+          value: item.name,
+          label: item.name + ' · ' + item.modelId,
+          disabled: item.ready === false,
+        })),
+      ];
+  const efforts = profile
+    ? host.profiles?.find((p) => p.name === profile)?.reasoningEfforts
+    : host.reasoningEfforts;
+  const canSubmit = Boolean(
+    !viewer && !hostError && auth.authenticated && (!member || (root && member.providers?.length)),
+  );
+  async function readMore(message: HistoryMessage) {
+    const version = generation.current;
+    const { result } = await command<HistoryMessage>({
+      type: 'session.history.message',
+      sessionId: id,
+      agentSessionId: agentSession.current,
+      position: message.position,
+      offset: message.nextOffset,
+    });
+    if (version !== generation.current || result.id !== message.id) return;
+    setExpanded((m) =>
+      new Map(m).set(message.id, {
+        ...message,
+        text: message.text + result.text,
+        nextOffset: result.nextOffset,
+      }),
+    );
+  }
   const messages = [
     ...older,
     ...history.messages.filter((message) => !older.some((old) => old.id === message.id)),
-  ];
+  ].map((m) => expanded.get(m.id) ?? m);
   return (
     <Shell
       modeRef={selectedMode}
@@ -390,59 +699,33 @@ export function Workspace({
                 />
               )}
             </nav>
-            <div className="sidebar-title">
-              <h2>{t('Sessions', '对话')}</h2>
-              {!viewer && (
-                <button
-                  className="icon-button"
-                  aria-label={t('New session', '新建对话')}
-                  title={t('New session', '新建对话')}
-                  disabled={busy || Boolean(hostError) || !auth.authenticated}
-                  onClick={() => {
-                    setPage('workspace');
-                    void action(async () => {
-                      await create(t('New session', '新建对话'));
-                    });
-                  }}
-                >
-                  +
-                </button>
-              )}
-            </div>
-            <nav className="sessions" aria-label={t('Sessions', '对话')}>
-              {sessions.map((session) => (
-                <NavigationItem
-                  key={session.id}
-                  current={page === 'workspace' && session.id === id}
-                  label={session.title || t('Untitled session', '未命名对话')}
-                  onSelect={() => {
-                    if (session.id !== id) select(session.id);
-                    setPage('workspace');
-                  }}
-                />
-              ))}
-              {sessions.length === 0 && <p className="muted">{t('No sessions', '暂无对话')}</p>}
-              {sessions.length >= 30 && sessions.length % 30 === 0 && (
-                <button
-                  onClick={() =>
-                    void action(async () => {
-                      const { result } = await command<Session[]>({
-                        type: 'session.list',
-                        limit: 30,
-                        offset: sessions.length,
-                      });
-                      setExtraSessions(true);
-                      setSessions((list) => [
-                        ...list,
-                        ...result.filter((item) => !list.some((old) => old.id === item.id)),
-                      ]);
-                    })
-                  }
-                >
-                  {t('More sessions', '更多对话')}
-                </button>
-              )}
-            </nav>
+            <Library
+              key={scope}
+              identity={identity}
+              root={root}
+              roots={roots ?? []}
+              id={page === 'workspace' ? id : ''}
+              viewer={viewer}
+              busy={busy || !!hostError || !auth.authenticated}
+              sessions={sessions}
+              onRoot={switchRoot}
+              onSelect={(session) => {
+                if (session.id !== id) select(session.id, session);
+                setPage('workspace');
+              }}
+              onCreate={async () => {
+                setPage('workspace');
+                return (await create(t('New session', '新建对话'))).sessionId;
+              }}
+              onUpdate={(changed, title) => {
+                if (currentRoot.current !== root) return;
+                if (changed === currentSession.current) {
+                  if (title === undefined) select('');
+                  else setChosen((old) => (old ? { ...old, title } : old));
+                }
+                void refresh();
+              }}
+            />
           </>
         ),
         content:
@@ -457,10 +740,16 @@ export function Workspace({
                   stickToBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < 100;
                 }}
               >
-                {!messages.length && !progress?.draft && (
+                {!messages.length && (!id || details) && !worker && !active && (
                   <div className="empty-state">
-                    <img src="/saturn.svg" alt="" />
-                    <h1>{t('What are we working on?', '今天想做点什么？')}</h1>
+                    <Welcome
+                      root={root}
+                      suggest={
+                        canSubmit
+                          ? (text) => setSuggestion({ text, key: String(++suggestionSequence.current) })
+                          : undefined
+                      }
+                    />
                     {!auth.authenticated && (
                       <p>
                         {t('Run saturn web to open a new login link.', '运行 saturn web 获取新的登录链接。')}
@@ -485,62 +774,59 @@ export function Workspace({
                             type: 'session.history',
                             sessionId: id,
                             limit: 24,
+                            agentSessionId: agentSession.current,
                             before: olderCursor ?? history.nextBefore,
                           });
                           if (generation.current !== version) return;
+                          olderLoaded.current = true;
                           setOlder((current) => [...result.messages, ...current]);
                           setOlderCursor(result.nextBefore);
                         })
                       }
                     >
-                      Earlier messages
+                      {t('Earlier messages', '更早的消息')}
                     </button>
                   )}
                   {messages.map((item) => (
-                    <Message key={item.id} message={item} />
+                    <div key={item.id} className="message-block">
+                      <Message message={item} author={worker?.id} />
+                      {item.nextOffset !== undefined && (
+                        <button
+                          className="secondary"
+                          disabled={busy}
+                          onClick={() => void action(() => readMore(item))}
+                        >
+                          {t('Read more', '展开更多')}
+                        </button>
+                      )}
+                    </div>
                   ))}
-                  {progress?.draft?.text && working(progress.status) && (
+                  {!worker && progress?.draft?.text && working(progress.status) && (
                     <Message message={{ id: 'stream', role: 'assistant', text: progress.draft.text }} />
                   )}
                   {!member &&
-                    progress?.pendingApprovals
-                      ?.filter((approval) => !approval.operator)
-                      .map((approval) => (
-                        <div className="tool-card approval" key={approval.approvalId}>
-                          <span>
-                            {t('Approve ', '是否允许 ')}
-                            {approval.toolName}
-                            {t('?', '？')}
-                          </span>
-                          {[true, false].map((approved) => (
-                            <button
-                              key={String(approved)}
-                              onClick={() =>
-                                void action(async () => {
-                                  await command({
-                                    type: 'tool.approval.resolve',
-                                    resume: true,
-                                    decision: {
-                                      approvalId: approval.approvalId,
-                                      toolCallId: approval.toolCallId,
-                                      approved,
-                                      decidedBy: 'web-owner',
-                                      decidedAt: new Date().toISOString(),
-                                      reason: approved ? 'Approved in WebUI' : 'Denied in WebUI',
-                                    },
-                                  });
-                                })
-                              }
-                            >
-                              {approved ? t('Allow', '允许') : t('Deny', '拒绝')}
-                            </button>
-                          ))}
-                        </div>
-                      ))}
+                    !worker &&
+                    progress?.pendingApprovals?.map((approval) => (
+                      <ApprovalCard
+                        key={approval.approvalId}
+                        approval={approval}
+                        runId={runId}
+                        send={async (input) => {
+                          const version = generation.current;
+                          setError('');
+                          try {
+                            await command(input);
+                          } catch (e) {
+                            if (version === generation.current) notice(e);
+                            throw e;
+                          }
+                        }}
+                      />
+                    ))}
                   <div ref={tail} />
                 </div>
               </div>
-              <div className="composer-wrap">
+              <>
                 {error && (
                   <p className="form-error" role="alert">
                     {error}
@@ -551,77 +837,44 @@ export function Workspace({
                     {warning}
                   </p>
                 )}
-                {viewer ? (
+                {worker ? (
+                  <div className="worker-note">
+                    {worker.id} ·{' '}
+                    {canSteer
+                      ? t('Message this agent', '给此成员发送消息')
+                      : t('Read-only history', '只读记录')}{' '}
+                    <button className="secondary" onClick={() => switchAgent('main')}>
+                      {t('Back to main', '返回主代理')}
+                    </button>
+                  </div>
+                ) : null}
+                {worker && !canSteer ? null : viewer ? (
                   <p className="muted">{t('Read-only access', '仅可查看')}</p>
                 ) : (
-                  <form className="composer" onSubmit={(event) => void submit(event)}>
-                    <textarea
-                      aria-label={t('Message', '消息')}
-                      rows={2}
-                      placeholder={t('Describe a task or ask a question…', '给 Saturn 发消息…')}
-                      value={prompt}
-                      disabled={!canSubmit}
-                      onChange={(event) => setPrompt(event.target.value)}
-                      onKeyDown={(event) => {
-                        if (
-                          event.key === 'Enter' &&
-                          !event.shiftKey &&
-                          !event.nativeEvent.isComposing &&
-                          !busy &&
-                          !active &&
-                          canSubmit
-                        ) {
-                          event.preventDefault();
-                          event.currentTarget.form?.requestSubmit();
-                        }
-                      }}
-                    />
-                    <div className="composer-actions">
-                      {member ? (
-                        <SearchSelect
-                          label={t('Provider', '服务商')}
-                          value={provider || member.providers?.[0]?.id || ''}
-                          onChange={setProvider}
-                          options={
-                            member.providers?.map((item) => ({
-                              value: item.id,
-                              label: item.label + ' · ' + item.modelId,
-                            })) ?? []
-                          }
-                        />
-                      ) : (
-                        <ProfileSelect
-                          profiles={host.profiles ?? []}
-                          profile={profile}
-                          onChange={setProfile}
-                        />
-                      )}
-                      {active && runId ? (
-                        <button
-                          type="button"
-                          className="secondary"
-                          disabled={busy}
-                          onClick={() =>
-                            void action(async () => {
-                              await command({ type: 'run.cancel', runId, reason: 'Stopped in WebUI' });
-                            })
-                          }
-                        >
-                          {t('Stop', '停止')}
-                        </button>
-                      ) : (
-                        <button
-                          type="submit"
-                          className="primary"
-                          disabled={busy || !canSubmit || !prompt.trim()}
-                        >
-                          {t('Send', '发送')} <span aria-hidden="true">↑</span>
-                        </button>
-                      )}
-                    </div>
-                  </form>
+                  <Composer
+                    drafts={drafts}
+                    draftKey={JSON.stringify([identity, root, id, worker?.agentSessionId ?? 'main'])}
+                    sessionId={worker ? '' : id}
+                    recipient={worker?.id}
+                    workspaceRoot={root}
+                    active={!worker && active}
+                    busy={busy}
+                    canSubmit={canSubmit}
+                    org={!!member}
+                    models={models}
+                    model={member ? provider || member.providers?.[0]?.id || '' : profile}
+                    onModelChange={member ? setProvider : setProfile}
+                    efforts={efforts}
+                    suggestion={worker ? undefined : suggestion}
+                    onSubmit={worker ? steer : submit}
+                    onStop={() =>
+                      void action(async () => {
+                        await command({ type: 'run.cancel', runId, reason: 'Stopped in WebUI' });
+                      })
+                    }
+                  />
                 )}
-              </div>
+              </>
             </>
           ),
         inspector: panel === 'context' && page === 'workspace' && (
@@ -643,6 +896,8 @@ export function Workspace({
                   <h3>{t('Agent Tree', '协作成员')}</h3>
                   <AgentTree
                     members={team}
+                    selected={agentId}
+                    onSelect={switchAgent}
                     agents={progress?.liveAgents}
                     status={progress?.status ?? details?.latestRun?.status}
                   />
@@ -823,25 +1078,7 @@ export function Workspace({
                           options={roots.map((value) => ({ value, label: value }))}
                           label={t('Workspace directory', '工作区目录')}
                           value={root}
-                          onChange={(next) => {
-                            if (next === root) return;
-                            currentSession.current = '';
-                            generation.current++;
-                            setRoot(next);
-                            setSessions([]);
-                            setHost({});
-                            setId('');
-                            setDetails(undefined);
-                            setHistory({ messages: [] });
-                            setOlder([]);
-                            setOlderCursor(undefined);
-                            setRunId('');
-                            setProgress(undefined);
-                            setTeam([]);
-                            setMode('');
-                            setExtraSessions(false);
-                            cursor.current = '0';
-                          }}
+                          onChange={switchRoot}
                         />
                       </section>
                     )}
@@ -915,75 +1152,6 @@ function ProfileSelect({
       ]}
     />
   );
-}
-function MetricsPanel({ metrics }: { metrics?: Metrics | undefined }) {
-  const { t } = useLocale();
-  const n = (value?: number) => (typeof value === 'number' ? new Intl.NumberFormat().format(value) : '—');
-  return (
-    <section className="metric-grid" aria-label={t('Live metrics', '实时用量')}>
-      <div className="context-meter">
-        <div>
-          <span>CTX</span>
-          <strong>
-            {n(metrics?.windowInputTokens)} / {n(metrics?.contextWindow)}
-          </strong>
-        </div>
-        <progress
-          aria-label={t('Context usage', '上下文用量')}
-          max={metrics?.contextWindow || 1}
-          value={metrics?.windowInputTokens || 0}
-        />
-      </div>
-      <div>
-        <span>Tokens</span>
-        <strong>
-          {n(metrics?.lastInputTokens)} / {n(metrics?.lastOutputTokens)}
-        </strong>
-      </div>
-      <div>
-        <span>Cache</span>
-        <strong>{n(metrics?.lastCachedInputTokens)}</strong>
-      </div>
-      <div>
-        <span>TPS</span>
-        <strong>{metrics?.outputTokensPerSec?.toFixed(1) ?? '—'}</strong>
-      </div>
-    </section>
-  );
-}
-function AgentTree({
-  members,
-  agents,
-  status,
-}: {
-  members: TeamMember[];
-  agents?: Record<string, Agent> | undefined;
-  status?: string | undefined;
-}) {
-  const { t } = useLocale();
-  if (!members.length && !status)
-    return <p className="muted">{t('No active execution', '当前没有运行中的任务')}</p>;
-  const nodes = members.length ? members : [{ id: 'main', parent: null, status: status ?? 'idle' }];
-  function branch(parent: string | null, visited: readonly string[]): ReactNode {
-    const children = nodes.filter((node) => node.parent === parent && !visited.includes(node.id));
-    return (
-      children.length > 0 && (
-        <ul className="agent-tree">
-          {children.map((node) => (
-            <li key={node.id}>
-              <div>
-                <span>{node.id === 'main' ? t('Main agent', '主代理') : node.id}</span>
-                <small>{agents?.[node.id]?.phase ?? node.status}</small>
-              </div>
-              {agents?.[node.id]?.currentTool && <small>{agents[node.id]?.currentTool}</small>}
-              {branch(node.id, [...visited, node.id])}
-            </li>
-          ))}
-        </ul>
-      )
-    );
-  }
-  return branch(null, []);
 }
 function PersonalBudget({ data }: { data: Record<string, unknown> }) {
   const { t } = useLocale();

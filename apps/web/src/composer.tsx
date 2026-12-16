@@ -8,6 +8,7 @@ import './composer.css';
 export interface ComposerProps {
   drafts?: ComposerDrafts;
   draftKey: string;
+  recipient?: string | undefined;
   sessionId: string;
   workspaceRoot: string;
   active: boolean;
@@ -52,6 +53,12 @@ function newDraft() {
 // Owned by one signed-in workspace shell. Drafts stay in memory across tab changes.
 export class ComposerDrafts {
   private readonly entries = new Map<string, ReturnType<typeof newDraft>>();
+  move(from: string, to: string) {
+    const draft = this.entries.get(from);
+    if (!draft || this.entries.has(to)) return;
+    this.entries.set(to, draft);
+    this.entries.delete(from);
+  }
   get(key: string) {
     let draft = this.entries.get(key);
     if (!draft) this.entries.set(key, (draft = newDraft()));
@@ -192,7 +199,11 @@ export function Composer(props: ComposerProps) {
       }
     });
   }
-  const label = active ? t('Queue message', '加入队列') : t('Send', '发送');
+  const label = props.recipient
+    ? t('Send to ', '发送给 ') + props.recipient
+    : active
+      ? t('Queue message', '加入队列')
+      : t('Send', '发送');
   const attachLabel = t(
     'Attach text inline · up to 5 files, 64 KiB total',
     '添加文本附件，内容随消息发送 · 最多 5 个，共 64 KiB',
@@ -318,9 +329,11 @@ export function Composer(props: ComposerProps) {
           rows={2}
           value={draft.text}
           placeholder={
-            active
-              ? t('Write a follow-up to queue…', '写下下一条待发消息…')
-              : t('Message Saturn or drop a text file…', '给 Saturn 发消息，或拖入文本文件…')
+            props.recipient
+              ? t('Message ', '发送消息给 ') + props.recipient + '…'
+              : active
+                ? t('Write a follow-up to queue…', '写下下一条待发消息…')
+                : t('Message Saturn or drop a text file…', '给 Saturn 发消息，或拖入文本文件…')
           }
           readOnly={draft.pending || !canSubmit}
           onPaste={(e) => {
@@ -374,15 +387,17 @@ export function Composer(props: ComposerProps) {
               <path d="M20 11 11 20a6 6 0 0 1-8-9l9-9a4 4 0 0 1 6 6l-9 9a2 2 0 0 1-3-3l8-8" />
             </svg>
           </button>
-          <SearchSelect
-            className="compose-model"
-            label={org ? t('Provider', '服务商') : t('Model profile', '模型配置')}
-            value={model}
-            options={props.models}
-            onChange={props.onModelChange}
-            disabled={locked || !props.models.length}
-          />
-          {!!efforts.length && (
+          {!props.recipient && (
+            <SearchSelect
+              className="compose-model"
+              label={org ? t('Provider', '服务商') : t('Model profile', '模型配置')}
+              value={model}
+              options={props.models}
+              onChange={props.onModelChange}
+              disabled={locked || !props.models.length}
+            />
+          )}
+          {!props.recipient && !!efforts.length && (
             <SearchSelect
               className="compose-effort"
               searchable={false}

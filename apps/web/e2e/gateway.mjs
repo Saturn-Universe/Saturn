@@ -1,3 +1,4 @@
+import { exerciseLibrary } from './library.mjs';
 // Run after pnpm build. Exercise the packaged web assets through an isolated CLI and Host.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -170,13 +171,23 @@ permission_mode = "strict"
   };
   const first = await send('Please say hello.');
   await page.getByText('Streaming from loopback', { exact: true }).waitFor();
+  const button = (name) => page.getByRole('button', { name, exact: true });
+  await message.fill('Review progress');
+  await button('Queue message').click();
+  await button('Edit').click();
+  await page.getByLabel('Edit queued message').fill('Review after reload');
+  await button('Save').click();
+  await page.getByText('Review after reload', { exact: true }).waitFor();
   gate.resolve();
   assert.equal((await cli('wait', first, '--timeout-ms', '15000')).status, 'completed');
   const answer = page.getByText('Streaming from loopback complete.', { exact: true });
   await answer.first().waitFor();
   await page.reload();
-  await page.locator('.sessions .navigation-item').first().click();
+
   await answer.first().waitFor();
+  await page.getByText('Review after reload', { exact: true }).waitFor();
+  await button('Remove').click();
+  await button('Remove').waitFor({ state: 'hidden' });
   const second = await send('Please say goodbye.');
   await page.getByText('Waiting for cancellation', { exact: true }).waitFor();
   await page.getByRole('button', { name: 'Stop', exact: true }).click();
@@ -187,6 +198,7 @@ permission_mode = "strict"
   await approval.getByRole('button', { name: 'Deny', exact: true }).click();
   assert.equal((await cli('wait', third, '--timeout-ms', '15000')).status, 'completed');
   await assert.rejects(stat(path.join(root, approvalFile)), { code: 'ENOENT' });
+  await exerciseLibrary(page);
   assert.deepEqual(errors, []);
   console.log(
     'Web gateway passed: local login, streamed drafts, completion, reload, cancellation and denied file write.',

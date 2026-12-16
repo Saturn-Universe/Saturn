@@ -3,6 +3,9 @@
   "version": "0.1.5-dev.9",
   "private": true,
   "scripts": {
+    "test:gateway": "node e2e/gateway.mjs",
+    "test:identity": "node e2e/identity.mjs",
+    "test:composer": "node e2e/composer.mjs",
     "test:navigation": "vite build && node e2e/navigation.mjs"
   },
   "type": "module",

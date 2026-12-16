@@ -1831,6 +1831,7 @@ async function assembleRuntime(
               config: {
                 modeRef: webProvider.modeRef,
                 policyVersion: 'web-org-v1',
+                streamText: true,
                 limits: { maxTotalTokens: webProvider.maxTotalTokens },
                 responses: { storage: 'local_stateless' },
               },

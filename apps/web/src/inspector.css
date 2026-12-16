@@ -162,7 +162,7 @@
   background: var(--danger);
 }
 @media (prefers-reduced-motion: no-preference) {
-  .inspector-agent,
+  .inspector-agent:hover:not([aria-pressed='true']),
   .usage-mesh i {
     transition:
       background-color 120ms linear,

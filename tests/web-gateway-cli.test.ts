@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { expect, it, vi } from 'vitest';
 import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
-import { modelFixture, nativeResponse } from './fixtures/responses-fixtures.js';
+import { modelFixture, nativeResponse, sseResponse } from './fixtures/responses-fixtures.js';
 
 const execute = promisify(execFile);
 
@@ -275,7 +275,7 @@ it('hosts the Web build and isolates concurrent organization Runs across session
   });
   const provider = await modelFixture(async (_body, index) => {
     if (index === 0) await hold;
-    return { response: nativeResponse() };
+    return { sse: true, text: sseResponse(nativeResponse()) };
   });
   try {
     const { webOrgInit } = await cli('web', 'org', 'init', '--org', 'Engineering', '--admin', 'admin');
@@ -453,6 +453,7 @@ allowed_tools = []
       warnings: ['member'],
     });
     await vi.waitFor(() => expect(provider.requests).toHaveLength(2), { timeout: 10_000 });
+    expect(provider.requests.map((r) => r.body.stream)).toEqual([true, true]);
     expect(provider.requests[0]?.body.instructions).not.toContain('ORG_REVIEW_MARKER');
     expect(provider.requests[1]?.body.instructions).toContain('ORG_REVIEW_MARKER');
     expect(await rpc(first.cookie, { type: 'run.query', runId: run2.body.result.runId })).toMatchObject({

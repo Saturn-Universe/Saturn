@@ -141,3 +141,8 @@
   padding: 8px;
   font-size: 13px;
 }
+
+/* Clear the old selection on the same frame. Only the incoming row animates. */
+.sidebar .library-row:not(:hover, :has([aria-expanded='true'])) > .navigation-item:not([aria-current]) {
+  transition: none;
+}

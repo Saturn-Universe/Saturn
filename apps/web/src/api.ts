@@ -70,12 +70,15 @@ export interface Session {
   runCount: number;
 }
 export interface SessionDetails {
+  workspaceId?: string;
   id: string;
   modeRef?: string;
   latestRun?: { id: string; status: string };
 }
 export interface HistoryMessage {
   id: string;
+  position?: string;
+  nextOffset?: number | undefined;
   role: 'user' | 'assistant' | 'tool' | 'thinking';
   text: string;
   toolName?: string;
@@ -91,7 +94,9 @@ export interface HostInfo {
   activeMode?: Mode;
   availableModes?: Mode[];
   modelId?: string;
-  profiles?: { name: string; modelId: string; ready?: boolean }[];
+  selectedProfile?: string;
+  reasoningEfforts?: string[];
+  profiles?: { reasoningEfforts?: string[]; name: string; modelId: string; ready?: boolean }[];
 }
 export interface Metrics {
   contextWindow?: number;
@@ -110,7 +115,14 @@ export interface Approval {
   approvalId: string;
   toolCallId: string;
   toolName: string;
-  operator?: { kind: string; prompt?: string };
+  resources?: string[];
+  reason?: string;
+  memberId?: string;
+  operator?: {
+    kind: 'text' | 'choice' | 'external';
+    prompt: string;
+    options?: { id: string; label: string }[];
+  };
 }
 export interface Progress {
   status: string;

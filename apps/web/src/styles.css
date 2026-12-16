@@ -218,8 +218,7 @@ progress {
 .sessions .muted {
   padding: 5px 9px;
 }
-.sidebar .navigation-item,
-.sessions button {
+.sidebar .navigation-item {
   position: relative;
   display: block;
   width: 100%;
@@ -233,12 +232,8 @@ progress {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.sessions button + button {
-  margin-top: 2px;
-}
 @media (hover: hover) and (pointer: fine) {
-  .sidebar .navigation-item:not([aria-current]):hover,
-  .sessions button:not([aria-current]):hover {
+  .sidebar .navigation-item:not([aria-current]):hover {
     background: var(--hover);
     color: var(--text);
   }
@@ -348,12 +343,26 @@ progress {
 }
 .empty-state {
   display: grid;
-  justify-items: center;
+  place-items: center;
+  align-content: center;
   text-align: center;
-  gap: 12px;
-  padding: min(17vh, 116px) 16px 35px;
+  gap: 10px;
+  padding: 16px;
+  min-height: 100%;
 }
-.empty-state img,
+.empty-state canvas {
+  width: min(100%, 320px);
+  height: auto;
+  max-height: 18dvh;
+  object-fit: contain;
+}
+.empty-state small {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.thread:has(.empty-state) .messages:not(:has(.approval)) {
+  display: none;
+}
 .access-card > img {
   width: 64px;
   height: 64px;
@@ -465,10 +474,38 @@ td pre {
 .tool-card pre {
   margin-top: 8px;
 }
+
+.messages > .secondary {
+  justify-self: center;
+  font-size: 13px;
+  color: var(--muted);
+  border-radius: 16px;
+}
+.messages > .secondary:hover {
+  color: var(--text);
+  background: var(--panel);
+}
+.message-block {
+  display: contents;
+}
 .approval {
+  display: grid;
+  gap: 10px;
+  overflow-wrap: anywhere;
+  padding: 16px;
+  background: var(--panel);
+}
+.approval strong {
+  color: var(--text);
+}
+.approval fieldset {
   display: flex;
-  align-items: center;
-  gap: 12px;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.approval textarea {
+  width: 100%;
 }
 .approval button {
   color: var(--accent);
@@ -1004,4 +1041,46 @@ dialog > :is(label, p, button) {
   .access-top .brand {
     font-size: 19px;
   }
+}
+
+.worker-note {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+}
+.starters {
+  display: grid;
+  width: min(100%, 345px);
+  gap: 9px;
+  margin-top: 9px;
+}
+.starters span {
+  margin-left: auto;
+  color: var(--muted);
+}
+.starters svg {
+  color: var(--accent);
+}
+.empty-state .starters button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  padding: 11px 14px;
+  color: var(--text);
+  font-size: 13px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.empty-state .starters button:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.worker-note {
+  color: var(--muted);
+  border-top: 1px solid var(--line);
 }
