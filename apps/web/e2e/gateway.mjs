@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { chromium } from 'playwright';
 
-const entry = fileURLToPath(new URL('../../cli/dist/index.js', import.meta.url));
+const entry = process.argv[2] ? path.resolve(process.argv[2]) : fileURLToPath(new URL('../../cli/dist/index.js', import.meta.url));
 const root = await realpath(await mkdtemp(path.join(tmpdir(), 'saturn-browser-')));
 const home = path.join(root, 'home');
 const env = Object.fromEntries(
