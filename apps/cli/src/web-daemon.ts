@@ -85,7 +85,19 @@ const providers: LocalProviders = {
 const artifacts: ArtifactSource = {
   list: (root, signal, session) => listDeliveries(workspaceDataDir(root), () => {}, signal, session),
   receipt: (root, id, session) => readDelivery(workspaceDataDir(root), id, session),
+  async putImage(root, bytes, type) {
+    const data = workspaceDataDir(root);
+    const { createArtifactStore } = await import('@saturn-universe/storage');
+    const store = createArtifactStore(path.join(data, 'artifacts'));
+    await sandboxDirectoryExists(data, store.objectsRoot);
+    return store.put(bytes, type);
+  },
   async bytes(root, ref) {
+    const blocks: Buffer[] = [];
+    for await (const chunk of this.chunks!(root, ref)) blocks.push(chunk);
+    return Buffer.concat(blocks);
+  },
+  async *chunks(root, ref) {
     const data = workspaceDataDir(root);
     const { createArtifactStore } = await import('@saturn-universe/storage');
     const store = createArtifactStore(path.join(data, 'artifacts'));
@@ -97,14 +109,18 @@ const artifacts: ArtifactSource = {
     try {
       const unchanged = async () => fingerprint(info) === fingerprint(await handle.stat());
       if (!(await unchanged())) throw new Error('Changed object');
-      const buffer = Buffer.alloc(ref.byteLength);
-      for (let offset = 0; offset < buffer.length; ) {
-        const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
-        if (!bytesRead) throw new Error('Incomplete object');
-        offset += bytesRead;
+      for (let offset = 0; offset < ref.byteLength; ) {
+        const chunk = Buffer.alloc(Math.min(256 * 1024, ref.byteLength - offset));
+        let read = 0;
+        while (read < chunk.length) {
+          const { bytesRead } = await handle.read(chunk, read, chunk.length - read, offset + read);
+          if (!bytesRead) throw new Error('Incomplete object');
+          read += bytesRead;
+        }
+        if (!(await unchanged())) throw new Error('Changed object');
+        offset += read;
+        yield chunk;
       }
-      if (!(await unchanged())) throw new Error('Changed object');
-      return buffer;
     } finally {
       await handle.close();
     }

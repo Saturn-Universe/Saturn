@@ -32,6 +32,7 @@ export const pluginCommandSchema = z.strictObject({
 export type PluginCommandSummary = z.infer<typeof pluginCommandSchema>;
 
 interface HostModelDisplay extends Partial<ModelDisplay> {
+  readonly images?: boolean;
   readonly reasoningModel?: boolean;
   readonly reasoningEfforts?: readonly string[];
   readonly contextWindow?: number;
@@ -95,6 +96,7 @@ export type HostStatusSnapshot = HostStatusFields & Readonly<Record<string, unkn
 const strings = z.array(z.string());
 const modelDisplay = {
   ...modelDisplaySchema.partial({ modelId: true }).shape,
+  images: z.boolean().optional(),
   reasoningModel: z.boolean().optional(),
   reasoningEfforts: strings.optional(),
   contextWindow: z.number().optional(),

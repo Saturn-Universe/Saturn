@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { request, RequestError } from './api.js';
 import { useLocale } from './locale.js';
-import { Dialog } from './controls.js';
+import { FilePreview, isRaster, imageLimit, type Preview } from './file-preview.js';
 import './resources.css';
 
 interface Artifact {
@@ -20,6 +20,7 @@ interface Artifact {
 }
 type Page = { items: Artifact[]; nextCursor?: string };
 type Scope = { root: string; sessionIds?: string[]; sessionId?: string; runId?: string };
+const streamThreshold = 4 * 1024 * 1024;
 const plain = (item: Artifact) =>
   /^(text\/|application\/(json|xml|yaml|toml)\b)/i.test(item.mediaType) ||
   /\.(txt|md|json|log|csv|toml|yaml)$/i.test(item.name);
@@ -49,7 +50,9 @@ function Shelf({ root, sessionId, sessionIds, runId }: Scope) {
   const [version, update] = useState(0);
   const [page, setPage] = useState<Page>();
   const [error, fail] = useState(false);
-  const [preview, show] = useState<{ name: string; text: string }>();
+  const [preview, show] = useState<Preview>();
+  const transfer = useRef<AbortController | null>(null);
+  const [progress, setProgress] = useState(0);
   const [reading, setReading] = useState<Artifact>();
   const [problem, report] = useState('');
   const ticket = useRef(0);
@@ -81,30 +84,74 @@ function Shelf({ root, sessionId, sessionIds, runId }: Scope) {
     );
     return () => {
       ticket.current++;
+      transfer.current?.abort();
     };
   }, [root, sessionId, runId, ids, author, pages, version]);
   async function read(item: Artifact, download: boolean) {
     const id = ticket.current;
+    const controller = new AbortController();
+    transfer.current = controller;
+    setProgress(0);
     setReading(item);
     report('');
     try {
       const { sessionId, runId, position, part } = item;
-      const data = await request<{ base64: string }>('/api/artifacts/read', 'POST', {
-        workspaceRoot: root,
-        sessionId,
-        runId,
-        position,
-        part,
+      const query = { workspaceRoot: root, sessionId, runId, position, part };
+      if (item.byteLength > 64 * 1024 * 1024) throw Error();
+      const large = item.byteLength > streamThreshold;
+      const reply = await fetch(large ? '/api/artifacts/stream' : '/api/artifacts/read', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'X-Saturn-CSRF': '1', 'Content-Type': 'application/json' },
+        body: JSON.stringify(query),
+        signal: controller.signal,
       });
-      if (ticket.current !== id) return;
-      const bytes = Uint8Array.from(atob(data.base64), (v) => v.charCodeAt(0));
+      if (!reply.ok) {
+        if (reply.status === 401 || reply.status === 403) window.dispatchEvent(new Event('saturn-session'));
+        throw new RequestError(reply.status, 'ARTIFACT_UNAVAILABLE');
+      }
+      let bytes: Uint8Array<ArrayBuffer>;
+      if (large) {
+        const reader = reply.body?.getReader();
+        if (!reader || Number(reply.headers.get('content-length')) !== item.byteLength) throw Error();
+        bytes = new Uint8Array(item.byteLength);
+        let offset = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          controller.signal.throwIfAborted();
+          bytes.set(value, offset);
+          offset += value.length;
+          setProgress(Math.floor((100 * offset) / item.byteLength));
+        }
+        if (offset !== item.byteLength) throw Error();
+      } else {
+        const data = (await reply.json()) as { base64: string };
+        bytes = Uint8Array.from(atob(data.base64), (v) => v.charCodeAt(0));
+      }
       if (bytes.length !== item.byteLength) throw Error();
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+      if (Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('') !== item.sha256) throw Error();
+      if (ticket.current !== id || controller.signal.aborted) return;
+      if (!download && isRaster(item.mediaType)) {
+        show({ name: item.name, image: new Blob([bytes], { type: item.mediaType }) });
+        return;
+      }
       if (!download) {
         const preview = bytes.subarray(0, 65536);
+        let contents = new TextDecoder().decode(preview);
+        if (item.mediaType === 'application/json' && preview.length === bytes.length) {
+          try {
+            const formatted = JSON.stringify(JSON.parse(contents), null, 2);
+            if (formatted.length <= 65536) contents = formatted;
+          } catch {
+            /* Invalid JSON is still readable as plain text. */
+          }
+        }
         show({
           name: item.name,
           text:
-            new TextDecoder().decode(preview) +
+            contents +
             (preview.length < bytes.length
               ? t('\n… Preview limited to 64 KiB.', '\n… 仅预览前 64 KiB。')
               : ''),
@@ -118,14 +165,18 @@ function Shelf({ root, sessionId, sessionIds, runId }: Scope) {
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 10000);
     } catch (e) {
-      if (ticket.current === id)
+      if (ticket.current === id && !controller.signal.aborted)
         report(
           e instanceof RequestError && e.status === 403
             ? t('Access denied. Refresh to check permissions.', '当前无权访问，请刷新确认权限。')
             : t('File unavailable. Refresh and try again.', '文件不可用，请刷新重试。'),
         );
     } finally {
-      if (ticket.current === id) setReading(undefined);
+      controller.abort();
+      if (ticket.current === id) {
+        setReading(undefined);
+        transfer.current = null;
+      }
     }
   }
   return (
@@ -198,6 +249,16 @@ function Shelf({ root, sessionId, sessionIds, runId }: Scope) {
           ↻ {t('Refresh files', '刷新文件')}
         </button>
       </form>
+      {reading && (
+        <div className="file-transfer" role="status">
+          <span>{reading.name}</span>
+          <progress aria-label={t('File transfer', '文件传输')} max={100} value={progress} />
+          <small>{progress}%</small>
+          <button type="button" className="secondary" onClick={() => transfer.current?.abort()}>
+            {t('Cancel', '取消')}
+          </button>
+        </div>
+      )}
       {problem && <p role="alert">{problem}</p>}
       {error ? (
         <p className="resource-empty" role="alert">
@@ -244,7 +305,7 @@ function Shelf({ root, sessionId, sessionIds, runId }: Scope) {
             </div>
             {item.readable ? (
               <div className="resource-tools">
-                {plain(item) && (
+                {(plain(item) || (item.byteLength <= imageLimit && isRaster(item.mediaType))) && (
                   <button className="secondary" disabled={!!reading} onClick={() => void read(item, false)}>
                     {t('Preview', '预览')}
                   </button>
@@ -255,7 +316,7 @@ function Shelf({ root, sessionId, sessionIds, runId }: Scope) {
               </div>
             ) : (
               <small>
-                {item.reason === 'TOO_LARGE' ? t('Over 4 MiB', '超过 4 MiB') : t('Unavailable', '暂无文件')}
+                {item.reason === 'TOO_LARGE' ? t('Over 64 MiB', '超过 64 MiB') : t('Unavailable', '暂无文件')}
               </small>
             )}
           </div>
@@ -282,11 +343,7 @@ function Shelf({ root, sessionId, sessionIds, runId }: Scope) {
           </button>
         </div>
       )}
-      {preview && (
-        <Dialog title={preview.name} close={() => show(undefined)}>
-          <pre className="resource-preview">{preview.text}</pre>
-        </Dialog>
-      )}
+      {preview && <FilePreview file={preview} close={() => show(undefined)} />}
     </section>
   );
 }

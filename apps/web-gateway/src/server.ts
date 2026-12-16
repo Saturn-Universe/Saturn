@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -5,7 +6,7 @@ import type { Socket } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { maxFrameBytes, parseHostStatusResult, providerIdSchema } from '@saturn-universe/protocol';
 import { Authorizer } from './auth.js';
-import { artifactRequest, type ArtifactSource } from './artifacts.js';
+import { artifactRequest, withImages, type ArtifactSource } from './artifacts.js';
 import type { AuthContext } from './auth.js';
 import { orgRpc } from './org-rpc.js';
 import { organizationRoutes, publicProviders } from './org-routes.js';
@@ -502,7 +503,8 @@ export async function startGateway(options: Options) {
         json(response, status ?? 200, data);
         return;
       }
-      const artifacts = pathname === '/api/artifacts/list' || pathname === '/api/artifacts/read';
+      const stream = pathname === '/api/artifacts/stream';
+      const artifacts = stream || pathname === '/api/artifacts/list' || pathname === '/api/artifacts/read';
       if ((!artifacts && pathname !== '/api/rpc') || method !== 'POST') {
         response.writeHead(pathname === '/api/ws' ? 426 : 404).end();
         return;
@@ -536,17 +538,36 @@ export async function startGateway(options: Options) {
           };
           check();
           const result = await artifactRequest(
-            pathname === '/api/artifacts/read',
+            stream || pathname === '/api/artifacts/read',
             body,
             options.artifacts,
             root,
             context.mode === 'org' ? { store: org!, memberId: context.member.id } : undefined,
             check,
             signal,
+            stream
+              ? async (chunk, total) => {
+                  if (!response.headersSent)
+                    response.writeHead(200, {
+                      'Content-Type': 'application/octet-stream',
+                      'Content-Length': total,
+                      'Content-Disposition': 'attachment',
+                    });
+                  if (!response.write(chunk)) await once(response, 'drain', { signal });
+                }
+              : undefined,
           );
           check();
-          json(response, 200, result);
+          if (stream) response.end();
+          else json(response, 200, result);
           return;
+        }
+        let localCommand = command;
+        if (body.images !== undefined) {
+          if (context.mode !== 'local' || !root) throw new OrgError(403, 'IMAGES_FORBIDDEN');
+          localCommand = await withImages(root, command, body.images, options.artifacts, signal, () => {
+            if (!auth.valid(context)) throw new OrgError(401, 'AUTH_REQUIRED');
+          });
         }
         const reply = !root
           ? failure(requestId, 'WORKSPACE_UNAVAILABLE', 'Workspace directory is unavailable')
@@ -569,7 +590,7 @@ export async function startGateway(options: Options) {
                   'type' in command &&
                   command.type === 'workspace.create'
                   ? { type: 'workspace.create', rootUri: pathToFileURL(root).href }
-                  : command,
+                  : localCommand,
                 signal,
                 requestId,
               );

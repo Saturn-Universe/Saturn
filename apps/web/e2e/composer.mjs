@@ -56,7 +56,7 @@ try {
     await import('/src/styles.css');
     const root = createRoot(document.getElementById('app'));
     window.sent = [];
-    window.render = (id, active = false) =>
+    window.render = (id, active = false, images = false, org = false) =>
       root.render(
         createElement(Composer, {
           draftKey: id,
@@ -65,7 +65,8 @@ try {
           active,
           busy: false,
           canSubmit: true,
-          org: false,
+          org,
+          images,
           model: 'test',
           efforts: ['high'],
           models: [{ value: 'test', label: 'Demo model' }],
@@ -124,6 +125,30 @@ try {
   await page.getByText(/64 KiB total/).waitFor();
   await page.setViewportSize({ width: 390, height: 810 });
   assert.ok(await page.evaluate(() => document.body.scrollWidth <= innerWidth));
+  await page.evaluate(() => window.render('photo', false, true));
+  const drop = () =>
+    page.locator('.composer').evaluate(async (form) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 32;
+      canvas.height = 24;
+      const jpg = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg'));
+      const dataTransfer = new DataTransfer();
+      dataTransfer.items.add(new File([jpg], 'snapshot.jpg', { type: 'image/jpeg' }));
+      form.dispatchEvent(new DragEvent('drop', { dataTransfer, bubbles: true, cancelable: true }));
+    });
+  await page.locator('input[accept*="image/png"]').waitFor({ state: 'attached' });
+  await drop();
+  await button('Preview snapshot.jpg').click();
+  await page.locator('dialog canvas[width="32"]').waitFor();
+  await page.keyboard.press('Escape');
+  await page.evaluate(() => window.render('photo'));
+  await page.getByText(/Choose a model with image input/).waitFor();
+  assert.ok(await button('Send').isDisabled());
+  await button('Remove snapshot.jpg').click();
+  await page.evaluate(() => window.render('org', false, false, true));
+  await drop();
+  await page.getByText('Organization messages accept text files only.').waitFor();
+  assert.equal(await page.locator('.file-chip').count(), 0);
   assert.deepEqual(errors, []);
   console.log('Composer passed');
 } finally {

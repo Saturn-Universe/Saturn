@@ -226,6 +226,7 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
       defaultReasoningEffort:
         resolveRunDefaults(model, undefined, options).responses.reasoning?.effort ?? null,
       contextWindow: capabilities.contextWindow,
+      ...(capabilities.images ? { images: true } : {}),
       reasoningModel: capabilities.responses.reasoningModel,
       reasoningEfforts: [...capabilities.responses.reasoningEfforts],
     };
