@@ -1,5 +1,6 @@
+import { Notebook, type Capture } from './notebook.js';
 import { isTaskMode } from './task-workspace.js';
-import { useState, useEffect } from 'react';
+import { useRef, useState, useEffect } from 'react';
 import { rpc, type HostInfo, type Session, type HistoryMessage, type SessionDetails } from './api.js';
 import { useLocale } from './locale.js';
 import { Dialog, Tabs, SearchSelect } from './controls.js';
@@ -21,6 +22,7 @@ interface CenterProps {
 
 export function ResourceCenter({ root, scope, sessions, current, host, org, close, open }: CenterProps) {
   const { t } = useLocale();
+  const notebook = useRef<Capture>(null);
   const [tab, change] = useState('files');
   const [extra, extend] = useState<Session[]>([]);
   const [busy, setBusy] = useState(false);
@@ -131,10 +133,21 @@ export function ResourceCenter({ root, scope, sessions, current, host, org, clos
                   {t('Could not load older sessions. Try again.', '无法加载更早的会话，请重试。')}
                 </p>
               )}
+              {tab === 'knowledge' && (
+                <Notebook
+                  ref={notebook}
+                  key={scope}
+                  scope={scope}
+                  sessions={all}
+                  current={session?.id ?? ''}
+                  choose={choose}
+                />
+              )}
               {files ? (
                 <ArtifactShelf root={root} {...(task ? { sessionIds: task.sessions } : {})} />
               ) : session ? (
                 <SessionResources
+                  capture={(title, body) => notebook.current?.add(title, body)}
                   key={session.id}
                   session={session}
                   root={root}
@@ -159,11 +172,13 @@ type Usage = {
 };
 type History = { messages: HistoryMessage[]; nextBefore?: string; through?: string };
 function SessionResources({
+  capture,
   session,
   root,
   activity,
   org,
 }: {
+  capture: Capture['add'];
   session: Session;
   root: string;
   activity: boolean;
@@ -275,6 +290,7 @@ function SessionResources({
             )}
           </p>
           <TaskEvidence
+            capture={capture}
             kind="facts"
             root={root}
             org={org}

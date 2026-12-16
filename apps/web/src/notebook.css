@@ -1,0 +1,117 @@
+.notebook,
+.note-form,
+.note-form > label,
+.note-graph > div {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+}
+.notebook {
+  padding-block: 12px 20px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.notebook .sc-tabs {
+  margin: 0;
+}
+.notebook small {
+  display: block;
+  color: var(--muted);
+  line-height: 1.6;
+}
+.notebook article {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 16px;
+}
+.notebook article p {
+  white-space: pre-wrap;
+  max-height: 160px;
+  overflow: auto;
+  margin: 12px 0;
+}
+.note-graph {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 26px;
+  align-items: center;
+  padding: 14px 0;
+}
+.note-node,
+.note-source {
+  border: 1px solid var(--line);
+  background: var(--sidebar);
+  border-radius: 10px;
+  text-align: start;
+  padding: 9px 12px;
+}
+.note-node,
+.note-source[aria-pressed='true'],
+.note-source:hover {
+  color: var(--accent);
+  border-color: currentColor;
+}
+.note-node {
+  position: relative;
+  text-align: center;
+  font-weight: 600;
+}
+.note-node:before,
+.note-node:after {
+  content: '';
+  position: absolute;
+  width: 26px;
+  height: 1px;
+  top: 50%;
+  background: var(--line);
+}
+.note-node:before {
+  right: 100%;
+}
+.note-node:after {
+  left: 100%;
+}
+.notebook input:not([type='checkbox']),
+.note-form textarea {
+  width: 100%;
+  min-width: 0;
+  background: var(--sidebar);
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--text);
+  font: inherit;
+}
+.note-links {
+  max-height: 140px;
+  overflow: auto;
+}
+.note-links label {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px;
+}
+.note-links input {
+  width: 18px;
+  accent-color: var(--accent);
+}
+@media (max-width: 650px) {
+  .note-graph {
+    grid-template-columns: 1fr;
+    gap: 14px;
+  }
+  .note-node:before,
+  .note-node:after {
+    left: 50%;
+    width: 1px;
+    height: 14px;
+  }
+  .note-node:before {
+    top: -14px;
+  }
+  .note-node:after {
+    top: 100%;
+  }
+}
