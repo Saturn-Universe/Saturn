@@ -100,16 +100,18 @@ export function TaskTrace({
   return (
     <section className="task-trace" aria-label={heading}>
       <div className="trace-actions">
-        <Tabs<Filter>
-          label={t('Event type', '事件类型')}
+        <Tabs
+          label={t('Trace scale', '轨迹视图')}
           items={[
-            { value: 'all', label: t('All', '全部') },
-            ...lanes.map((value) => ({ value, label: labels[value] })),
+            { value: 'order', label: t('Order', '顺序') },
+            { value: 'time', label: t('Duration', '时长') },
+            { value: 'turn', label: t('Rounds', '轮次') },
+            { value: 'calls', label: t('Call tree', '调用层级') },
           ]}
-          value={filter}
-          onChange={(val) => {
+          value={view}
+          onChange={(v) => {
+            setView(v);
             reset();
-            setFilter(val);
           }}
         />
         <div className="trace-search">
@@ -144,21 +146,7 @@ export function TaskTrace({
           />
         </div>
       </div>
-      <div className="trace-actions trace-scale">
-        <Tabs
-          label={t('Trace scale', '轨迹视图')}
-          items={[
-            { value: 'order', label: t('Order', '顺序') },
-            { value: 'time', label: t('Duration', '时长') },
-            { value: 'turn', label: t('Rounds', '轮次') },
-            { value: 'calls', label: t('Call tree', '调用层级') },
-          ]}
-          value={view}
-          onChange={(v) => {
-            setView(v);
-            reset();
-          }}
-        />
+      <div className="trace-info">
         {view !== 'order' && (
           <button
             type="button"
@@ -175,9 +163,18 @@ export function TaskTrace({
                   : t('Refresh', '刷新')}
           </button>
         )}
-      </div>
-      <div className="trace-info">
         <strong>{agent}</strong>
+        {filter !== 'all' && (
+          <button
+            className="secondary"
+            onClick={() => {
+              reset();
+              setFilter('all');
+            }}
+          >
+            {labels[filter]} ×
+          </button>
+        )}
         <span aria-live="polite">
           {rows.length} / {messages.length} {t('loaded events', '条已加载事件')}
         </span>
@@ -208,11 +205,21 @@ export function TaskTrace({
       {shown.length ? (
         <>
           <div className="trace-plot">
-            <div aria-hidden="true">
+            <div className="trace-lanes">
               {lanes.map((kind) => (
-                <span key={kind} data-lane={kind}>
+                <button
+                  type="button"
+                  key={kind}
+                  data-lane={kind}
+                  aria-pressed={filter === kind}
+                  title={t('Filter by type', '按类型筛选')}
+                  onClick={() => {
+                    reset();
+                    setFilter(filter === kind ? 'all' : kind);
+                  }}
+                >
                   {labels[kind]}
-                </span>
+                </button>
               ))}
             </div>
             <div className="trace-bars" data-timed={scaled}>

@@ -151,6 +151,9 @@ try {
   await tab('Duration');
   await detail.locator('.trace-bars[data-timed="true"]').waitFor();
   assert.equal(await detail.getByText('250 ms', { exact: true }).count(), 2);
+  await detail.locator('.trace-lanes [data-lane=tool]').click();
+  assert.equal(await detail.locator('[data-trace-row]').count(), 1);
+  await detail.locator('.trace-lanes [data-lane=tool]').click();
   await tab('Rounds');
   assert.equal(await detail.getByText('R1', { exact: true }).count(), 2);
   await tab('Call tree');

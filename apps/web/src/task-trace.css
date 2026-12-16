@@ -78,7 +78,7 @@
   background: var(--sidebar);
   border-radius: 12px;
 }
-.trace-plot span {
+.trace-lanes button {
   display: block;
   height: 24px;
   line-height: 24px;
@@ -250,9 +250,18 @@
   }
 }
 
-.trace-scale {
-  margin-block: 8px;
-  min-height: 40px;
+.trace-lanes button {
+  padding-inline: 6px;
+  border-radius: 5px;
+  text-align: start;
+  width: 100%;
+}
+.trace-lanes button:is(:hover, [aria-pressed='true']) {
+  background: color-mix(in srgb, var(--trace-ink) 16%, transparent);
+}
+.trace-info .secondary {
+  font-size: 12px;
+  padding: 4px 8px;
 }
 .trace-value {
   display: inline-block;
