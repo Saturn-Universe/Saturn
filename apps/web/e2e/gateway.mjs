@@ -279,7 +279,11 @@ permission_mode = "strict"
     'base64',
   );
   const upload = { name: 'tile.png', mimeType: 'image/png', buffer: png };
-  await page.locator('.composer input[type=file]').setInputFiles(upload);
+  const [chooser] = await Promise.all([
+    page.waitForEvent('filechooser'),
+    page.locator('.composer button.clip').click(),
+  ]);
+  await chooser.setFiles(upload);
   await button('Preview tile.png').click();
   await page.locator('dialog canvas.file-image[width="32"]').waitFor();
   await page.keyboard.press('Escape');
