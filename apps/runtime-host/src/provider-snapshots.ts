@@ -70,7 +70,9 @@ async function prepare(
   }
   for (const p of profiles) registry.resolve(profileModel(p));
   const defaultModel =
-    catalog && profiles.length && (!entryProfile || profiles.some((p) => p.name === entryProfile))
+    catalog &&
+    (profiles.length || entryProfile || options.taskProfile) &&
+    (!strict || !entryProfile || profiles.some((p) => p.name === entryProfile))
       ? profileModel(
           selectProfile(catalog, {
             ...(entryProfile ? { entryProfile } : {}),
