@@ -689,7 +689,7 @@ allowed_tools = []
       status: 403,
       body: { error: 'MODE_FORBIDDEN' },
     });
-    const submit = (cookie: string, sessionId: string, selector?: string) =>
+    const submit = (cookie: string, sessionId: string, selector?: string, workerProfile?: string) =>
       rpc(
         cookie,
         {
@@ -699,6 +699,7 @@ allowed_tools = []
             sessionId,
             content: [{ type: 'text', text: 'Summarize the task.' }],
             ...(selector ? { config: { modeRef: selector } } : {}),
+            ...(workerProfile ? { workerProfile } : {}),
           },
         },
         { providerId },
@@ -706,6 +707,10 @@ allowed_tools = []
     expect(await submit(first.cookie, one, 'review@1')).toMatchObject({
       status: 403,
       body: { error: 'MODE_FORBIDDEN' },
+    });
+    expect(await submit(first.cookie, one, undefined, 'local')).toMatchObject({
+      status: 403,
+      body: { error: 'PROVIDER_FORBIDDEN' },
     });
     const run1 = await submit(first.cookie, one);
     expect(run1.body).toMatchObject({ ok: true, result: { runId: expect.any(String) } });

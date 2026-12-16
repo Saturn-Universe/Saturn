@@ -331,6 +331,8 @@ export interface RunConfig {
   readonly toolSetVersion: string;
   readonly streamText?: boolean;
   readonly workerReasoningEffort?: string;
+  /** Local worker default bound to the same Provider catalog as the main model. */
+  readonly workerModel?: ModelRef;
   readonly workerReasoningDefaults?: {
     readonly reasoning: NonNullable<ResponsesRequestOptions['reasoning']> | null;
     readonly modeEffort?: string;
@@ -2406,6 +2408,7 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
       | 'pluginBindings'
       | 'checkpoint'
       | 'workerReasoningDefaults'
+      | 'workerModel'
       | 'workerLimits'
       | 'limits'
       | 'retry'
@@ -2419,6 +2422,7 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
   readonly skillRefs?: readonly string[];
   readonly model?: Omit<ModelRef, 'providerSnapshot' | 'providerDefault'>;
   readonly profile?: string;
+  readonly workerProfile?: string;
   readonly taskProfile?: string;
   readonly planner?: PlannerConfig;
   readonly teamHint?: TeamHintConfig;

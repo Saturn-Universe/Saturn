@@ -25,10 +25,17 @@ export function TaskDefaults({
   const active = models.find((m) => m.value === value.profile && !m.disabled);
   const efforts =
     active && !org ? (host.profiles?.find((p) => p.name === active.value)?.reasoningEfforts ?? []) : [];
-  const { profile, effort, workerEffort, ...limits } = value;
+  const { profile, effort, workerEffort, workerProfile, ...limits } = value;
+  const worker = workerProfile ? models.find((m) => m.value === workerProfile && !m.disabled) : active;
+  const workerEfforts = workerProfile
+    ? (host.profiles?.find((p) => p.name === worker?.value)?.reasoningEfforts ?? [])
+    : efforts;
   const [open, setOpen] = useState(!!profile || !!limits.maxTotalTokens || !!limits.maxTurns);
   function reasoning(key: 'effort' | 'workerEffort', label: string) {
-    const choices = ['', ...efforts].map((v) => ({ value: v, label: v || t('Mode default', '沿用 Mode') }));
+    const choices = ['', ...(key === 'workerEffort' ? workerEfforts : efforts)].map((v) => ({
+      value: v,
+      label: v || t('Mode default', '沿用 Mode'),
+    }));
     return (
       <div>
         <span>{label}</span>
@@ -107,15 +114,47 @@ export function TaskDefaults({
           ) : (
             <>
               <p className="muted">
-                {t(
-                  'Workers inherit the main model. Choose a model to see supported reasoning levels.',
-                  '子代理继承主代理模型。选择模型后可设置其支持的推理强度。',
-                )}
+                {profile
+                  ? t(
+                      'An explicit model for an individual member takes precedence.',
+                      '已为单个成员指定模型时，优先使用该成员的设置。',
+                    )
+                  : t(
+                      'Select a main model to configure Workers separately.',
+                      '选择主代理模型后，可单独指定子代理模型。',
+                    )}
               </p>
-              {!!efforts.length && (
+              {profile && (
+                <div>
+                  <span>{t('Worker model', '子代理模型')}</span>
+                  <SearchSelect
+                    label={t('Worker model', '子代理模型')}
+                    value={workerProfile ?? ''}
+                    options={[
+                      { value: '', label: t('Mode default or main model', 'Mode 默认或主代理模型') },
+                      ...models.filter((m) => m.value),
+                    ]}
+                    onChange={(v) =>
+                      change({
+                        ...limits,
+                        profile,
+                        ...(effort ? { effort } : {}),
+                        ...(v ? { workerProfile: v } : {}),
+                      })
+                    }
+                  />
+                </div>
+              )}
+              {workerProfile && !worker && (
+                <p role="alert">
+                  {t('Worker model unavailable. Select a replacement.', '子代理模型不可用，请重新选择。')}
+                </p>
+              )}
+              {(!!efforts.length || !!workerEfforts.length) && (
                 <div className="task-pair">
-                  {reasoning('effort', t('Main reasoning', '主代理推理强度'))}
-                  {reasoning('workerEffort', t('Worker reasoning', '子代理推理强度'))}
+                  {!!efforts.length && reasoning('effort', t('Main reasoning', '主代理推理强度'))}
+                  {!!workerEfforts.length &&
+                    reasoning('workerEffort', t('Worker reasoning', '子代理推理强度'))}
                 </div>
               )}
             </>

@@ -435,6 +435,7 @@ const commandSchema = z.discriminatedUnion('type', [
       config: config.partial().optional(),
       model: model.optional(),
       profile: id.optional(),
+      workerProfile: id.optional(),
       taskProfile: id.optional(),
       skillRefs: z.array(z.string().regex(contextExtensionRefPattern)).max(16).optional(),
       workingDirectoryUri: z.string().optional(),

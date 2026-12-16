@@ -727,6 +727,7 @@ export function Workspace({
             ...(!member
               ? {
                   ...(model ? { profile: model } : {}),
+                  ...(task?.workerProfile ? { workerProfile: task.workerProfile } : {}),
                   config: {
                     streamText: true,
                     ...(task?.workerEffort ? { workerReasoningEffort: task.workerEffort } : {}),
@@ -773,7 +774,16 @@ export function Workspace({
   const effort = task?.profile ? (task.effort ?? '') : prefs.current.effort;
   const modelMissing = task?.profile
     ? !models.some((m) => m.value === model && !m.disabled) ||
-      [task.effort, task.workerEffort].some((v) => v && !efforts.includes(v))
+      !!(task.workerProfile && !models.some((m) => m.value === task.workerProfile && !m.disabled)) ||
+      !!(task.effort && !efforts.includes(task.effort)) ||
+      !!(
+        task.workerEffort &&
+        !(
+          task.workerProfile
+            ? host.profiles?.find((p) => p.name === task.workerProfile)?.reasoningEfforts
+            : efforts
+        )?.includes(task.workerEffort)
+      )
     : prefs.current.missing;
   const taskEntry = taskMode ?? modes.find((m) => isTaskMode(m.ref));
   function openTasks() {
