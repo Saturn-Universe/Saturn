@@ -63,6 +63,9 @@ export type Auth =
   | { mode: 'org'; authenticated: true; member: Identity };
 
 export interface Session {
+  modeRef?: string;
+  latestRunId?: string;
+  latestRunStatus?: string;
   id: string;
   workspaceId: string;
   title: string;
@@ -76,6 +79,8 @@ export interface SessionDetails {
   latestRun?: { id: string; status: string };
 }
 export interface HistoryMessage {
+  runId?: string;
+  toolCallId?: string;
   id: string;
   position?: string;
   nextOffset?: number | undefined;
@@ -115,6 +120,12 @@ export interface Metrics {
   lastOutputTokens?: number;
   lastCachedInputTokens?: number;
   outputTokensPerSec?: number;
+}
+export interface Assignment {
+  memberId: string;
+  task: string;
+  status: string;
+  turnId?: string;
 }
 export interface Agent extends Metrics {
   memberId?: string;

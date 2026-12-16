@@ -148,6 +148,9 @@ models = ["fixed", "large"]
 [providers.local.model_overrides.large]
 reasoning_model = true
 reasoning_efforts = ["medium", "high"]
+[modes."ctf@1"]
+instructions = "Organize event notes."
+allowed_tools = []
 [modes."review@1"]
 instructions = "WEB_REVIEW_MARKER"
 web = {version=1,views=[{id="log",label="Review activity",component="activity"},{id="future",label="Future",component="future"}]}
@@ -236,6 +239,37 @@ permission_mode = "strict"
   await page.locator('.composer textarea').waitFor();
   await page.reload();
   await log.waitFor();
+  const originalMode = await page.locator('.mode-launch').innerText();
+  await button('Tasks').click();
+  assert.equal(await page.locator('.mode-launch').innerText(), originalMode);
+  await page.locator('[data-task-home]').waitFor();
+  await page.getByRole('button', { name: /New competition/ }).click();
+  await page.getByLabel('Task name').fill('Winter workshop');
+  await button('Create task').click();
+  const detail = page.locator('[data-task-detail]');
+  await detail.waitFor();
+  const taskId = await detail.getAttribute('data-task-id');
+  assert.ok(taskId && !taskId.startsWith('legacy:'));
+  await button('Add session').click();
+  await page.getByLabel('Session title').fill('Team notes');
+  await button('Create session').click();
+  await detail.getByRole('button', { name: 'Session · Team notes' }).waitFor();
+  assert.equal(await detail.getAttribute('data-task-id'), taskId);
+  await page.reload();
+  await detail.waitFor();
+  assert.equal(await detail.getAttribute('data-task-id'), taskId);
+  await detail.getByRole('tab', { name: 'Settings' }).click();
+  await detail.getByLabel('Task name').fill('Winter finals');
+  await button('Save changes').click();
+  await detail.locator('[data-task-back]').click();
+  const group = page.locator('[data-task-home] article').filter({ hasText: 'Winter finals' });
+  await group.waitFor();
+  assert.equal(await group.locator('[data-task-session]').count(), 2);
+  await page.getByRole('tab', { name: 'Other tasks' }).click();
+  assert.equal(await group.count(), 0);
+  await page.getByRole('tab', { name: 'Competitions' }).click();
+  await group.waitFor();
+  assert.equal(await page.locator('.mode-launch').innerText(), originalMode);
 
   assert.deepEqual(errors, []);
   console.log(

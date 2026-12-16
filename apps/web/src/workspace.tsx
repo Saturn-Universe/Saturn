@@ -1,3 +1,4 @@
+import { TaskWorkspace, isTaskMode } from './task-workspace.js';
 import { ModeSurface } from './mode-surface.js';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
@@ -7,7 +8,16 @@ import { Library } from './library.js';
 import { AgentTree, MetricsPanel } from './inspector.js';
 import Markdown from 'react-markdown';
 import { follow, request, rpc, working } from './api.js';
-import type { Approval, Auth, HistoryMessage, HostInfo, Progress, Session, SessionDetails } from './api.js';
+import type {
+  Assignment,
+  Approval,
+  Auth,
+  HistoryMessage,
+  HostInfo,
+  Progress,
+  Session,
+  SessionDetails,
+} from './api.js';
 import { useUI } from './store.js';
 import { useLocale } from './locale.js';
 import { Shell } from './shell.js';
@@ -230,6 +240,7 @@ export function Workspace({
     }
     return roots?.[0] ?? '';
   });
+  const [directoryMode, setDirectoryMode] = useState<string>();
   const [sessions, setSessions] = useState<Session[]>([]);
   const [id, setId] = useState('');
   const [host, setHost] = useState<HostInfo>({});
@@ -242,7 +253,10 @@ export function Workspace({
   const [olderCursor, setOlderCursor] = useState<string>();
   const [progress, setProgress] = useState<Progress>();
   const [runId, setRunId] = useState('');
-  const [team, setTeam] = useState<TeamMember[]>([]);
+  const [{ members: team, tasks: assignments }, setTeam] = useState<{
+    members: TeamMember[];
+    tasks: Assignment[];
+  }>({ members: [], tasks: [] });
   const [hostLoaded, setHostLoaded] = useState(false);
   const [online, setOnline] = useState(false);
   const [drafts] = useState(() => new ComposerDrafts());
@@ -368,7 +382,7 @@ export function Workspace({
             currentRun.current = result.latestRun.id;
             cursor.current = '0';
             setProgress(undefined);
-            setTeam([]);
+            setTeam({ members: [], tasks: [] });
             setRunId(result.latestRun.id);
           }
         }),
@@ -417,14 +431,27 @@ export function Workspace({
         if (++counter % 4 === 1) void refresh();
         void syncSession(currentSession.current, version);
         if (runId)
-          void command<{ members: TeamMember[] }>({ type: 'team.query', runId }).then(
+          void command<{ members: TeamMember[]; tasks?: Assignment[]; runId?: string; sessionId?: string }>({
+            type: 'team.query',
+            runId,
+          }).then(
             ({ result }) => {
-              if (active && currentRun.current === runId) setTeam(result.members);
+              if (
+                active &&
+                currentRun.current === runId &&
+                (!result.runId || result.runId === runId) &&
+                (!result.sessionId || result.sessionId === currentSession.current)
+              )
+                setTeam({ members: result.members, tasks: result.tasks ?? [] });
             },
             () => {},
           );
       }, 160);
     };
+    if (runId) {
+      // A restored Run may have no fresh events after the browser reconnects.
+      synchronize();
+    }
     const stop = follow(
       () => [
         { subscriptionId: 'workspace', ...base },
@@ -482,6 +509,7 @@ export function Workspace({
     } catch {
       /* optional tab memory */
     }
+    setDirectoryMode(undefined);
     setChosen(session);
     setWarning('');
     setSuggestion(undefined);
@@ -499,7 +527,7 @@ export function Workspace({
     setOlderCursor(undefined);
     setHistory({ messages: [] });
     setProgress(undefined);
-    setTeam([]);
+    setTeam({ members: [], tasks: [] });
     setRunId('');
     cursor.current = '0';
     if (!restoring) setMenu(false);
@@ -539,14 +567,13 @@ export function Workspace({
     void syncSession(id, ++generation.current);
     if (window.matchMedia('(max-width: 860px)').matches) setPanel(undefined);
   }
-  async function create(title: string, transferDraft = false) {
+  async function create(title: string, transferDraft = false, selected = mode) {
     const version = generation.current;
     const { result: workspaces } = await command<{ id: string }[]>({ type: 'workspace.query' });
     const workspaceId =
       workspaces[0]?.id ??
       (await command<{ workspaceId: string }>({ type: 'workspace.create', rootUri: 'file:///' })).result
         .workspaceId;
-    const selected = mode;
     const { result } = await command<{ sessionId: string }>(
       { type: 'session.create', workspaceId, title },
       selected && member ? { modeRef: selected } : {},
@@ -560,7 +587,14 @@ export function Workspace({
         JSON.stringify([identity, root, result.sessionId, 'main']),
       );
     if (version === generation.current)
-      select(result.sessionId, { id: result.sessionId, workspaceId, title, updatedAt: '', runCount: 0 });
+      select(result.sessionId, {
+        id: result.sessionId,
+        workspaceId,
+        modeRef: selected,
+        title,
+        updatedAt: '',
+        runCount: 0,
+      });
     if (currentRoot.current === root) void refresh();
     return { workspaceId, sessionId: result.sessionId };
   }
@@ -606,7 +640,7 @@ export function Workspace({
       if (reply.warnings?.length)
         setWarning(t('Budget warning', '预算预警') + ' · ' + reply.warnings.join(', '));
       stickToBottom.current = true;
-      setTeam([]);
+      setTeam({ members: [], tasks: [] });
       setProgress(undefined);
       cursor.current = '0';
       currentRun.current = reply.result.runId;
@@ -621,7 +655,17 @@ export function Workspace({
 
   const currentTitle =
     sessions.find((item) => item.id === id)?.title ?? chosen?.title ?? t('Workspace', '工作区');
-  const selectedMode = id ? (details?.modeRef ?? host.activeMode?.ref) : mode;
+  const selectedMode = id
+    ? (details?.modeRef ?? (!details ? chosen?.modeRef : undefined) ?? host.activeMode?.ref)
+    : (modes.find((m) => m.ref === directoryMode)?.ref ?? mode);
+  const taskMode = modes.find((m) => m.ref === selectedMode && isTaskMode(m.ref));
+  const taskEntry = taskMode ?? modes.find((m) => isTaskMode(m.ref));
+  function openTasks() {
+    if (!taskEntry) return;
+    select('');
+    setDirectoryMode(taskEntry.ref);
+    setPage('workspace');
+  }
   const hostLoading = !hostLoaded && !hostError && auth.authenticated && (!member || !!root);
   const modeControls = {
     scope,
@@ -631,7 +675,10 @@ export function Workspace({
     loading: hostLoading,
     error: hostError,
     onRetry: () => void refresh(),
-    onChange: prefs.chooseMode,
+    onChange: (ref: string) => {
+      prefs.chooseMode(ref);
+      setDirectoryMode(undefined);
+    },
     onManage: () => {
       setMenu(false);
       setSection('modes');
@@ -712,8 +759,18 @@ export function Workspace({
               {admin && (
                 <NavigationItem
                   label={t('Workspace', '工作区')}
-                  current={page === 'workspace' && !id}
-                  onSelect={() => setPage('workspace')}
+                  current={page === 'workspace' && !id && !taskMode}
+                  onSelect={() => {
+                    setDirectoryMode(undefined);
+                    setPage('workspace');
+                  }}
+                />
+              )}
+              {taskEntry && (
+                <NavigationItem
+                  current={page === 'workspace' && !!taskMode && !id}
+                  label={t('Tasks', '任务空间')}
+                  onSelect={openTasks}
                 />
               )}
             </nav>
@@ -750,181 +807,214 @@ export function Workspace({
           page === 'organization' && admin ? (
             organization(manageProviders)
           ) : (
-            <ModeSurface
-              session={id}
-              stickToBottom={stickToBottom}
-              mode={hostError || (id && !details) ? undefined : modes.find((m) => m.ref === selectedMode)}
+            <TaskWorkspace
+              key={scope}
+              mode={taskMode?.ref}
               scope={scope}
+              root={root}
+              org={!!member}
+              viewer={viewer}
+              sessionId={id}
+              runId={runId}
+              sessions={sessions}
               title={currentTitle}
-              messages={messages}
-              agent={agentId}
               status={progress?.status ?? details?.latestRun?.status}
-              pending={!member && !worker ? (progress?.pendingApprovals?.length ?? 0) : 0}
-              attention={!!error || !!warning || !!worker}
+              agent={agentId}
+              team={team}
+              assignments={assignments}
+              switchAgent={switchAgent}
+              messages={messages}
+              back={openTasks}
+              open={(s) => select(s.id, s)}
+              create={async (title) => (await create(title, false, taskMode?.ref)).sessionId}
+              busy={busy || !!hostError || !auth.authenticated}
+              pending={progress?.pendingApprovals?.length ?? 0}
+              alert={error || warning || hostError}
+              stickToBottom={stickToBottom}
             >
-              <div
-                className="thread"
-                onScroll={(event) => {
-                  const node = event.currentTarget;
-                  stickToBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < 100;
-                }}
+              <ModeSurface
+                session={id}
+                stickToBottom={stickToBottom}
+                mode={
+                  taskMode || hostError || (id && !details)
+                    ? undefined
+                    : modes.find((m) => m.ref === selectedMode)
+                }
+                scope={scope}
+                title={currentTitle}
+                messages={messages}
+                agent={agentId}
+                status={progress?.status ?? details?.latestRun?.status}
+                pending={!member && !worker ? (progress?.pendingApprovals?.length ?? 0) : 0}
+                attention={!!error || !!warning || !!worker}
               >
-                {!messages.length && (!id || details) && !worker && !active && (
-                  <div className="empty-state">
-                    <Welcome
-                      root={root}
-                      suggest={
-                        canSubmit
-                          ? (text) => setSuggestion({ text, key: String(++suggestionSequence.current) })
-                          : undefined
-                      }
-                    />
-                    {!auth.authenticated && (
-                      <p>
-                        {t('Run saturn web to open a new login link.', '运行 saturn web 获取新的登录链接。')}
-                      </p>
-                    )}
-                    {auth.authenticated && hostError && (
-                      <p>
-                        {hostError} <button onClick={() => void refresh()}>{t('Retry', '重试')}</button>
-                      </p>
-                    )}
-                    {member && !roots?.length && <p>{t('No workspaces assigned.', '尚未分配工作区。')}</p>}
-                  </div>
-                )}
-                <div className="messages">
-                  {(olderCursor || (!older.length && history.nextBefore)) && (
-                    <button
-                      className="secondary"
-                      onClick={() =>
-                        void action(async () => {
-                          const version = generation.current;
-                          const { result } = await command<History>({
-                            type: 'session.history',
-                            sessionId: id,
-                            limit: 24,
-                            agentSessionId: agentSession.current,
-                            before: olderCursor ?? history.nextBefore,
-                          });
-                          if (generation.current !== version) return;
-                          olderLoaded.current = true;
-                          setOlder((current) => [...result.messages, ...current]);
-                          setOlderCursor(result.nextBefore);
-                        })
-                      }
-                    >
-                      {t('Earlier messages', '更早的消息')}
-                    </button>
-                  )}
-                  {messages.map((item) => (
-                    <div key={item.id} className="message-block">
-                      <Message message={item} author={worker?.id} />
-                      {item.nextOffset !== undefined && (
-                        <button
-                          className="secondary"
-                          disabled={busy}
-                          onClick={() => void action(() => readMore(item))}
-                        >
-                          {t('Read more', '展开更多')}
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                  {!worker && progress?.draft?.text && working(progress.status) && (
-                    <Message message={{ id: 'stream', role: 'assistant', text: progress.draft.text }} />
-                  )}
-                  {!member &&
-                    !worker &&
-                    progress?.pendingApprovals?.map((approval) => (
-                      <ApprovalCard
-                        key={approval.approvalId}
-                        approval={approval}
-                        runId={runId}
-                        send={async (input) => {
-                          const version = generation.current;
-                          setError('');
-                          try {
-                            await command(input);
-                          } catch (e) {
-                            if (version === generation.current) notice(e);
-                            throw e;
-                          }
-                        }}
+                <div
+                  className="thread"
+                  onScroll={(event) => {
+                    const node = event.currentTarget;
+                    stickToBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < 100;
+                  }}
+                >
+                  {!messages.length && (!id || details) && !worker && !active && (
+                    <div className="empty-state">
+                      <Welcome
+                        root={root}
+                        suggest={
+                          canSubmit
+                            ? (text) => setSuggestion({ text, key: String(++suggestionSequence.current) })
+                            : undefined
+                        }
                       />
-                    ))}
-                  <div ref={tail} />
-                </div>
-              </div>
-              <>
-                {error && (
-                  <p className="form-error" role="alert">
-                    {error}
-                  </p>
-                )}
-                {warning && (
-                  <p className="form-warning" role="status">
-                    {warning}
-                  </p>
-                )}
-                {!worker &&
-                  !viewer &&
-                  !hostLoading &&
-                  !hostError &&
-                  prefs.current.missing &&
-                  models.length > 0 && (
-                    <div className="worker-note" role="alert">
-                      {t(
-                        'Your saved model is unavailable. Select a model before sending.',
-                        '原模型已不可用，请重新选择后再发送。',
+                      {!auth.authenticated && (
+                        <p>
+                          {t(
+                            'Run saturn web to open a new login link.',
+                            '运行 saturn web 获取新的登录链接。',
+                          )}
+                        </p>
                       )}
-                      <button className="secondary" onClick={() => prefs.chooseModel(model)}>
-                        {t('Use ', '使用 ') + models.find((item) => item.value === model)?.label}
+                      {auth.authenticated && hostError && (
+                        <p>
+                          {hostError} <button onClick={() => void refresh()}>{t('Retry', '重试')}</button>
+                        </p>
+                      )}
+                      {member && !roots?.length && <p>{t('No workspaces assigned.', '尚未分配工作区。')}</p>}
+                    </div>
+                  )}
+                  <div className="messages">
+                    {(olderCursor || (!older.length && history.nextBefore)) && (
+                      <button
+                        className="secondary"
+                        onClick={() =>
+                          void action(async () => {
+                            const version = generation.current;
+                            const { result } = await command<History>({
+                              type: 'session.history',
+                              sessionId: id,
+                              limit: 24,
+                              agentSessionId: agentSession.current,
+                              before: olderCursor ?? history.nextBefore,
+                            });
+                            if (generation.current !== version) return;
+                            olderLoaded.current = true;
+                            setOlder((current) => [...result.messages, ...current]);
+                            setOlderCursor(result.nextBefore);
+                          })
+                        }
+                      >
+                        {t('Earlier messages', '更早的消息')}
+                      </button>
+                    )}
+                    {messages.map((item) => (
+                      <div key={item.id} className="message-block">
+                        <Message message={item} author={worker?.id} />
+                        {item.nextOffset !== undefined && (
+                          <button
+                            className="secondary"
+                            disabled={busy}
+                            onClick={() => void action(() => readMore(item))}
+                          >
+                            {t('Read more', '展开更多')}
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                    {!worker && progress?.draft?.text && working(progress.status) && (
+                      <Message message={{ id: 'stream', role: 'assistant', text: progress.draft.text }} />
+                    )}
+                    {!member &&
+                      !worker &&
+                      progress?.pendingApprovals?.map((approval) => (
+                        <ApprovalCard
+                          key={approval.approvalId}
+                          approval={approval}
+                          runId={runId}
+                          send={async (input) => {
+                            const version = generation.current;
+                            setError('');
+                            try {
+                              await command(input);
+                            } catch (e) {
+                              if (version === generation.current) notice(e);
+                              throw e;
+                            }
+                          }}
+                        />
+                      ))}
+                    <div ref={tail} />
+                  </div>
+                </div>
+                <>
+                  {error && (
+                    <p className="form-error" role="alert">
+                      {error}
+                    </p>
+                  )}
+                  {warning && (
+                    <p className="form-warning" role="status">
+                      {warning}
+                    </p>
+                  )}
+                  {!worker &&
+                    !viewer &&
+                    !hostLoading &&
+                    !hostError &&
+                    prefs.current.missing &&
+                    models.length > 0 && (
+                      <div className="worker-note" role="alert">
+                        {t(
+                          'Your saved model is unavailable. Select a model before sending.',
+                          '原模型已不可用，请重新选择后再发送。',
+                        )}
+                        <button className="secondary" onClick={() => prefs.chooseModel(model)}>
+                          {t('Use ', '使用 ') + models.find((item) => item.value === model)?.label}
+                        </button>
+                      </div>
+                    )}
+                  {worker ? (
+                    <div className="worker-note">
+                      {worker.id} ·{' '}
+                      {canSteer
+                        ? t('Message this agent', '给此成员发送消息')
+                        : t('Read-only history', '只读记录')}{' '}
+                      <button className="secondary" onClick={() => switchAgent('main')}>
+                        {t('Back to main', '返回主代理')}
                       </button>
                     </div>
+                  ) : null}
+                  {worker && !canSteer ? null : viewer ? (
+                    <p className="muted">{t('Read-only access', '仅可查看')}</p>
+                  ) : (
+                    <Composer
+                      drafts={drafts}
+                      draftKey={JSON.stringify([identity, root, id, worker?.agentSessionId ?? 'main'])}
+                      sessionId={worker ? '' : id}
+                      recipient={worker?.id}
+                      workspaceRoot={root}
+                      active={!worker && active}
+                      busy={busy}
+                      canSubmit={canSubmit}
+                      org={!!member}
+                      models={models}
+                      model={model}
+                      effort={effort}
+                      onEffortChange={(value) => prefs.chooseEffort(value)}
+                      onModelChange={(value) => prefs.chooseModel(value)}
+                      efforts={efforts}
+                      suggestion={worker ? undefined : suggestion}
+                      onSubmit={worker ? steer : submit}
+                      onStop={() =>
+                        void action(async () => {
+                          await command({ type: 'run.cancel', runId, reason: 'Stopped in WebUI' });
+                        })
+                      }
+                    />
                   )}
-                {worker ? (
-                  <div className="worker-note">
-                    {worker.id} ·{' '}
-                    {canSteer
-                      ? t('Message this agent', '给此成员发送消息')
-                      : t('Read-only history', '只读记录')}{' '}
-                    <button className="secondary" onClick={() => switchAgent('main')}>
-                      {t('Back to main', '返回主代理')}
-                    </button>
-                  </div>
-                ) : null}
-                {worker && !canSteer ? null : viewer ? (
-                  <p className="muted">{t('Read-only access', '仅可查看')}</p>
-                ) : (
-                  <Composer
-                    drafts={drafts}
-                    draftKey={JSON.stringify([identity, root, id, worker?.agentSessionId ?? 'main'])}
-                    sessionId={worker ? '' : id}
-                    recipient={worker?.id}
-                    workspaceRoot={root}
-                    active={!worker && active}
-                    busy={busy}
-                    canSubmit={canSubmit}
-                    org={!!member}
-                    models={models}
-                    model={model}
-                    effort={effort}
-                    onEffortChange={(value) => prefs.chooseEffort(value)}
-                    onModelChange={(value) => prefs.chooseModel(value)}
-                    efforts={efforts}
-                    suggestion={worker ? undefined : suggestion}
-                    onSubmit={worker ? steer : submit}
-                    onStop={() =>
-                      void action(async () => {
-                        await command({ type: 'run.cancel', runId, reason: 'Stopped in WebUI' });
-                      })
-                    }
-                  />
-                )}
-              </>
-            </ModeSurface>
+                </>
+              </ModeSurface>
+            </TaskWorkspace>
           ),
-        inspector: panel === 'context' && page === 'workspace' && (
+        inspector: panel === 'context' && page === 'workspace' && (!taskMode || !!id) && (
           <aside className="inspection" aria-label={t('Context', '运行概览')}>
             <header className="inspection-title">
               <h2>{t('Context', '运行概览')}</h2>
@@ -1004,7 +1094,7 @@ export function Workspace({
       }
       actions={
         <>
-          {page === 'workspace' && (
+          {page === 'workspace' && (!taskMode || !!id) && (
             <button
               className="icon-button context-button"
               aria-label={t('Toggle context', '切换运行概览')}
