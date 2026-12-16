@@ -212,6 +212,29 @@ permission_mode = "strict"
   assert.equal((await cli('wait', third, '--timeout-ms', '15000')).status, 'completed');
   await assert.rejects(stat(path.join(root, approvalFile)), { code: 'ENOENT' });
   await exerciseLibrary(page);
+  await button('Resources').click();
+  for (const [label, manage, add] of [
+    ['Skills', 'Manage skills', 'Add skill'],
+    ['MCP', 'Manage MCP', 'Add server'],
+  ]) {
+    await page.getByRole('tab', { name: label, exact: true }).click();
+    await button(manage).click();
+    await button(add).click();
+    await page.getByLabel('Name', { exact: true }).fill('demo-entry');
+    for (let i = 0; i < 2; i++) {
+      if (i) await button('Replace').click();
+      if (label === 'Skills') {
+        await page.getByLabel('Description', { exact: true }).fill('Review notes');
+        await page.getByLabel('Instructions (Markdown)').fill('Summarize a page ' + i);
+      } else await page.getByLabel('Service endpoint').fill('https://example.com/mcp/' + i);
+      await button('Save').click();
+      await button('Remove').waitFor();
+    }
+    await button('Remove').click();
+    await button('Confirm removal').click();
+    await page.getByText('No matching user settings').waitFor();
+  }
+  await button('Close dialog').click();
   await button('Settings').click();
   await page.getByRole('tab', { name: 'Model services' }).click();
   const dialog = page.getByRole('dialog');

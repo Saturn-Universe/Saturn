@@ -1,4 +1,5 @@
 import { Notebook, type Capture } from './notebook.js';
+import { LocalExtensions } from './local-extensions.js';
 import { isTaskMode } from './task-workspace.js';
 import { useRef, useState, useEffect } from 'react';
 import { rpc, type HostInfo, type Session, type HistoryMessage, type SessionDetails } from './api.js';
@@ -341,6 +342,7 @@ function Inventory({ host, skills, org }: { host: HostInfo; skills: boolean; org
   const index = Math.min(page, Math.max(0, Math.ceil(matches.length / 12) - 1));
   return (
     <>
+      {!org && <LocalExtensions key={skills ? 'skills' : 'mcp'} skills={skills} />}
       <div className="resource-tools">
         <input
           type="search"
