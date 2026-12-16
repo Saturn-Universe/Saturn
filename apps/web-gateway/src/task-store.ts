@@ -36,6 +36,11 @@ const fields = new Set([
   'maxTotalTokens',
   'maxTurns',
 ]);
+function validDeadline(value: string) {
+  if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(value)) return false;
+  const date = new Date(value + 'Z');
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 16) === value;
+}
 function validate(value: unknown): Task {
   const t = value as Task;
   if (
@@ -51,8 +56,7 @@ function validate(value: unknown): Task {
     /[\p{Cc}\p{Cf}]/u.test(t.name) ||
     !['competition', 'other'].includes(t.kind) ||
     typeof t.deadline !== 'string' ||
-    (t.deadline !== '' &&
-      (!/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(t.deadline) || !Number.isFinite(Date.parse(t.deadline + 'Z')))) ||
+    (t.deadline !== '' && !validDeadline(t.deadline)) ||
     !Array.isArray(t.sessions) ||
     !t.sessions.length ||
     t.sessions.length > 256 ||

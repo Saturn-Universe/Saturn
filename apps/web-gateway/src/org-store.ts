@@ -656,10 +656,12 @@ export class OrgStore {
   ) {
     return this.transaction(() => {
       const orgBudget = this.organization().budget;
-      const rate = Math.max(provider.inputPerMillion, provider.outputPerMillion) / 1e6;
+      // Keep prices per million until the final division. Converting to a
+      // per-token rate first can round an exact whole-token budget down by one.
+      const rate = Math.max(provider.inputPerMillion, provider.outputPerMillion);
       const cap = member.perTaskBudgetCapUsd;
       const tokens =
-        cap === null ? requested : Math.min(requested, rate ? Math.floor(cap / rate) : requested);
+        cap === null ? requested : Math.min(requested, rate ? Math.floor((cap * 1e6) / rate) : requested);
       if (tokens <= 0 || (cap === 0 && rate > 0)) throw new OrgError(429, 'BUDGET_EXCEEDED');
       let admittedTokens = tokens;
       const warnings: string[] = [];
@@ -695,7 +697,7 @@ export class OrgStore {
           provider.modelId,
           modeRef,
           admittedTokens,
-          admittedTokens * rate,
+          (admittedTokens * rate) / 1e6,
           provider.inputPerMillion,
           provider.outputPerMillion,
         );
@@ -704,7 +706,7 @@ export class OrgStore {
     });
   }
   private costRemaining(limit: number, used: number, rate: number) {
-    return used >= limit ? 0 : rate === 0 ? Infinity : (limit - used) / rate;
+    return used >= limit ? 0 : rate === 0 ? Infinity : (limit * 1e6 - used * 1e6) / rate;
   }
   attachRun(dispatchId: string, runId: string) {
     this.transaction(() => {
