@@ -144,43 +144,25 @@ export function createBuiltinAgentToolsPlugin(
           versions: sets.spawnTeamV2Versions,
           priority: 0,
         },
-        {
-          binding: createSpawnTeamTool({
+        // Keep historical definitions resolvable for pending calls and replay.
+        ...[true, false].flatMap((legacyTaskSchema) => {
+          const common = {
+            legacyTaskSchema,
             includeSandboxProfile: true,
             includeWorkSubpath: true,
             ...(resolveCaller ? { resolveCaller } : {}),
-          }),
-          versions: [],
-          priority: 0,
-        },
-        ...(resolveWorkerModeRef
-          ? [true, false].map((legacyLimits) => ({
-              binding: createSpawnTeamTool({
-                legacyLimits,
-                includeSandboxProfile: true,
-                includeWorkSubpath: true,
-                resolveModeRef: resolveWorkerModeRef,
-                ...(resolveCaller ? { resolveCaller } : {}),
-              }),
-              versions: [],
-              priority: 0,
-            }))
-          : []),
-        ...(resolveWorkerModeRef
-          ? [
-              {
-                binding: createSpawnTeamTool({
-                  includeSandboxProfile: true,
-                  includeWorkSubpath: true,
-                  includeWorkerExecution: true,
-                  resolveModeRef: resolveWorkerModeRef,
-                  ...(resolveCaller ? { resolveCaller } : {}),
-                }),
-                versions: [],
-                priority: 0,
-              },
-            ]
-          : []),
+          };
+          const variants = [createSpawnTeamTool(common)];
+          if (resolveWorkerModeRef) {
+            const routed = { ...common, resolveModeRef: resolveWorkerModeRef };
+            if (legacyTaskSchema) variants.push(createSpawnTeamTool({ ...routed, legacyLimits: true }));
+            variants.push(
+              createSpawnTeamTool(routed),
+              createSpawnTeamTool({ ...routed, includeWorkerExecution: true }),
+            );
+          }
+          return variants.map((binding) => ({ binding, versions: [], priority: 0 }));
+        }),
         {
           binding: createTodoWriteTool(),
           versions: [...sets.defaultVersions, dataReviewToolSet],
@@ -243,14 +225,17 @@ export function createBuiltinAgentToolsPlugin(
         }),
       );
       if (spawnWorkerChildren && resolveWorkerModeRef && resolveCaller && resolveNotifyCaller && store) {
-        const asyncSpawn = createSpawnTeamTool({
-          includeSandboxProfile: true,
-          includeWorkSubpath: true,
-          includeWorkerExecution: true,
-          resolveModeRef: resolveWorkerModeRef,
-          resolveCaller,
-          spawnWorkerChildren,
-        });
+        const asyncSpawn = [true, false].map((legacyTaskSchema) =>
+          createSpawnTeamTool({
+            legacyTaskSchema,
+            includeSandboxProfile: true,
+            includeWorkSubpath: true,
+            includeWorkerExecution: true,
+            resolveModeRef: resolveWorkerModeRef,
+            resolveCaller,
+            spawnWorkerChildren,
+          }),
+        );
         const asyncNotify = createTeamNotifyParentTool({
           resolveCaller: resolveNotifyCaller,
           asyncWorkers: true,
@@ -262,7 +247,7 @@ export function createBuiltinAgentToolsPlugin(
           const team = await store.stateReader.team?.(context.runId);
           return (team?.members ?? []).filter(({ parent }) => parent === caller.memberId).map(({ id }) => id);
         });
-        for (const { definition, handler } of [asyncSpawn, asyncNotify, wait])
+        for (const { definition, handler } of [...asyncSpawn, asyncNotify, wait])
           ctx.effect(() =>
             tools.registry.register(definition, handler, [], { order: { tier: 'tail', priority: 5 } }),
           );

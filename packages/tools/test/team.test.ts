@@ -36,6 +36,26 @@ it('validates team_steer_member input and returns the runtime acceptance status'
 });
 
 describe('spawn_team tool', () => {
+  it('accepts long assignments without a reason and preserves the frozen schema', async () => {
+    const registry = new Registry('1');
+    const current = createSpawnTeamTool({ includeWorkSubpath: true });
+    const frozen = createSpawnTeamTool({ includeWorkSubpath: true, legacyTaskSchema: true });
+    for (const { definition, handler } of [current, frozen]) registry.register(definition, handler);
+    const task = 'Review '.repeat(1500) + 'end';
+    const input = { members: [{ id: 'review', task }] };
+    expect(registry.validateInput(spawnTeamToolName, '5', { ...input, reason: 'Review' })).toBe(false);
+    expect(registry.validateInput(spawnTeamToolName, '9', input)).toBe(true);
+    await expect(current.handler.invoke(input, dummyContext)).resolves.toMatchObject({
+      outcome: {
+        status: 'success',
+        data: {
+          reason: 'Delegate to 1 worker(s) from main',
+          team: { members: [{ id: 'review', parent: 'main', task }] },
+        },
+      },
+    });
+  });
+
   it('accepts v1 schema input without workSubpath for a coordinator', async () => {
     const { definition, handler } = createSpawnTeamTool({
       legacyLimits: true,

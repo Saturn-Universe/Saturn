@@ -730,7 +730,8 @@ function createToolsService(
     }
     const spawnVersion = legacyTeamTools
       ? '3'
-      : (['7', '6', '5'].find((version) => registry.isActive(spawnTeamToolName, version)) ?? '5');
+      : (['11', '10', '9', '7', '6', '5'].find((version) => registry.isActive(spawnTeamToolName, version)) ??
+        '5');
     if (
       admission &&
       (!legacyTeamTools || runConfig.teamDefaultConcurrency !== undefined) &&
@@ -932,8 +933,9 @@ function createToolsService(
           const { definition } = await registry.resolve(name, version);
           definitions = definitions.map((tool) => (tool.name === name ? definition : tool));
         };
-        if (allowSpawnTeam && definitions.some(({ name }) => name === spawnTeamToolName)) {
-          await replace(spawnTeamToolName, '8');
+        const spawn = definitions.find(({ name }) => name === spawnTeamToolName);
+        if (allowSpawnTeam && spawn) {
+          await replace(spawnTeamToolName, Number(spawn.version) >= 9 ? '12' : '8');
           if (
             (!allowedTools || allowedTools.includes(teamWaitToolName)) &&
             !deniedTools?.includes(teamWaitToolName) &&
