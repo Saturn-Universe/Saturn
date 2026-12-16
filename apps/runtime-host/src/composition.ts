@@ -2451,6 +2451,9 @@ async function assembleRuntime(
           } satisfies HostCommandResults['tool.reconcile'];
         });
       }
+      case 'session.update':
+        if (actor) throw new RuntimeError('REMOTE_FORBIDDEN', 'Session organization is local only');
+        return store.sessionUpdate(command);
       case 'session.queue':
         if (actor) throw new RuntimeError('REMOTE_FORBIDDEN', 'Queue is local only');
         return sessionQueue(root, command);

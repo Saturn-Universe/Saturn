@@ -383,6 +383,29 @@ allowed_tools = []
     const one = (await create(first.cookie)).body.result.sessionId;
     const two = (await create(second.cookie)).body.result.sessionId;
     expect(one).not.toBe(two);
+    const update = { type: 'session.update', sessionId: one, title: 'Planned work', folder: 'archived' };
+    const queue = { type: 'session.queue', sessionId: one };
+    const replace = {
+      revision: 'empty',
+      items: [{ id: 'bf115f8a-b73a-4a72-be9f-80881524c933', text: 'Follow up' }],
+    };
+    for (const command of [update, queue, { ...queue, replace }]) {
+      expect(await rpc(second.cookie, command)).toMatchObject({
+        status: 403,
+        body: { error: 'SESSION_FORBIDDEN' },
+      });
+    }
+    expect((await rpc(first.cookie, update)).body.result).toMatchObject({
+      sessionId: one,
+      folder: 'archived',
+      title: update.title,
+    });
+    const archived = { type: 'session.list', folder: 'archived', search: 'planned' };
+    expect((await rpc(second.cookie, archived)).body.result).toEqual([]);
+    expect((await rpc(first.cookie, archived)).body.result).toMatchObject([{ id: one, title: update.title }]);
+    expect((await rpc(first.cookie, { ...update, folder: 'active' })).body.result.folder).toBe('active');
+    expect((await rpc(first.cookie, { ...queue, replace })).body.result.applied).toBe(true);
+    expect((await rpc(first.cookie, queue)).body.result.items).toEqual(replace.items);
     expect(
       (await rpc(first.cookie, { type: 'session.list' })).body.result.map((row: { id: string }) => row.id),
     ).toEqual([one]);
@@ -452,6 +475,11 @@ allowed_tools = []
       status: 429,
       body: { error: 'BUDGET_EXCEEDED' },
     });
+    expect((await api('org/members/' + first.id, { role: 'viewer' }, admin, 'PATCH')).status).toBe(200);
+    expect((await rpc(first.cookie, queue)).body.result.items).toEqual(replace.items);
+    for (const command of [update, { ...queue, replace }]) {
+      expect(await rpc(first.cookie, command)).toMatchObject({ status: 403, body: { error: 'FORBIDDEN' } });
+    }
   } finally {
     releaseFirst();
     await cli('shutdown', 'web').catch(() => {});

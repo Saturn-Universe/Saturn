@@ -167,6 +167,43 @@ async function fixture(withArtifact = false, prompt = 'audit') {
   return { root, filename, store, handler, task, route, runScope, artifact };
 }
 
+it('restores session library edits independently of Run progress after restarting storage', async () => {
+  const f = await fixture();
+  const sessionId = f.runScope.sessionId;
+  const request = { type: 'session.update', sessionId } as const;
+  const list = { type: 'session.list' } as const;
+  const head = await f.store.head();
+  await expect(f.store.sessionList({ ...list, folder: 'active' })).resolves.toMatchObject([
+    { folder: 'active' },
+  ]);
+  await f.store.sessionUpdate({ ...request, title: 'Design_50% 计划' });
+  await f.store.sessionUpdate({ ...request, folder: 'archived' });
+  await expect(f.store.sessionList({ ...list, folder: 'active' })).resolves.toEqual([]);
+  await expect(
+    f.store.sessionList({ ...list, folder: 'archived', search: 'design_50%' }),
+  ).resolves.toMatchObject([{ id: sessionId, title: 'Design_50% 计划' }]);
+  await expect(f.store.sessionList({ ...list, folder: 'all', search: 'd%' })).resolves.toEqual([]);
+  await f.store.sessionUpdate({ ...request, folder: 'removed' });
+  await f.store.close();
+  stores.delete(f.store);
+  const reopened = await openSqliteStore({ filename: f.filename, instanceId: 'reopen-library' });
+  stores.add(reopened);
+  await expect(reopened.sessionList({ ...list, folder: 'removed', search: '计划' })).resolves.toMatchObject([
+    { id: sessionId, folder: 'removed' },
+  ]);
+  await expect(reopened.sessionDetails(sessionId)).resolves.toMatchObject({ title: 'Design_50% 计划' });
+  await expect(reopened.sessionList(list)).resolves.toMatchObject([{ id: sessionId }]);
+  await expect(reopened.sessionUpdate({ ...request, folder: 'active' })).resolves.toEqual({
+    sessionId,
+    title: 'Design_50% 计划',
+    folder: 'active',
+  });
+  await expect(reopened.head()).resolves.toBe(head);
+  await expect(
+    reopened.sessionUpdate({ ...request, sessionId: 'missing' as SessionId, title: 'New' }),
+  ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+});
+
 it('seeks by session for the first user message in the session list', async () => {
   const f = await fixture();
   const snapshot = await f.store.snapshot();
