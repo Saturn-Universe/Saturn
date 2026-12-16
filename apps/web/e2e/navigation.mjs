@@ -144,6 +144,13 @@ try {
   await page.getByText('Connected', { exact: true }).waitFor();
   // Let the connection's initial session sync finish before counting reads.
   await initialSync;
+  await page.keyboard.press('Control+k');
+  const quick = page.getByRole('combobox', { name: 'Find actions or sessions' });
+  await quick.fill('Shortcuts');
+  await quick.press('Enter');
+  await page.getByText('Ctrl / ⌘ + K').waitFor();
+  await page.keyboard.press('Escape');
+  await page.locator('dialog[open]').waitFor({ state: 'detached' });
   assert.equal(await page.locator('link[rel=icon]').getAttribute('href'), '/saturn-universe.png');
   await page.locator('.brand img').evaluate((img) => img.decode());
   for (const variant of ['dark', 'light']) {
