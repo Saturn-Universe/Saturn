@@ -51,6 +51,8 @@ saturn
 
 > 这个项目怎么跑起来？请查一下启动脚本和示例配置，给我一份最短的操作步骤。先不要改文件。
 
+想用浏览器继续工作？在项目目录运行 `saturn init --start-host`，再运行 `saturn web --open`。团队部署和反向代理示例见 [Web 网关指南](docs/web-gateway.md)。
+
 ### 其他安装方式
 
 <details>

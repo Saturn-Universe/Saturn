@@ -285,7 +285,7 @@ it.runIf(process.platform !== 'win32')(
   15_000,
 );
 
-it('leaves an in-flight Run and its Host alive when the web daemon stops', async () => {
+it('keeps a Run alive across gateway shutdown and replays the same history after Host restart', async () => {
   const { home, cli, remove } = await testWorkspace();
   let releaseProvider!: () => void;
   const gate = new Promise<void>((resolve) => {
@@ -331,6 +331,54 @@ models = ["fixed"]
     expect((await cli('query', runId)).status).toBe('running');
     releaseProvider();
     expect((await cli('wait', runId, '--timeout-ms', '15000')).status).toBe('completed');
+    const calls = provider.requests.length;
+    const restarted = (await cli('web')).webLogin;
+    const resumed = await fetch(restarted.url, { redirect: 'manual' });
+    const renewed = resumed.headers.get('set-cookie')!.split(';')[0]!;
+    const endpoint = new URL(restarted.url).origin;
+    const rpc = async (command: object) => {
+      const result = await fetch(endpoint + '/api/rpc', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: endpoint,
+          Cookie: renewed,
+          'X-Saturn-CSRF': '1',
+        },
+        body: JSON.stringify({ command }),
+      });
+      return result.json();
+    };
+    const listed = await rpc({ type: 'session.list', limit: 1 });
+    const sessionId = listed.result[0].id;
+    const history = { type: 'session.history', sessionId, limit: 24 };
+    const before = await rpc(history);
+    expect(before.result.messages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ role: 'user', text: 'Show the connection works.' }),
+        expect.objectContaining({ role: 'assistant' }),
+      ]),
+    );
+    await cli('shutdown');
+    await vi.waitFor(
+      async () => {
+        expect(await rpc({ type: 'host.status' })).toMatchObject({
+          ok: false,
+          error: { code: 'HOST_UNAVAILABLE' },
+        });
+      },
+      { timeout: 5000 },
+    );
+    await cli('init', '--start-host');
+    const after = await rpc({ type: 'host.status' });
+    expect(after.ok).toBe(true);
+    expect(after.result.epoch).not.toBe(status.epoch);
+    expect((await rpc(history)).result.messages).toEqual(before.result.messages);
+    expect((await rpc({ type: 'session.query', sessionId })).result.latestRun).toMatchObject({
+      id: runId,
+      status: 'completed',
+    });
+    expect(provider.requests).toHaveLength(calls);
   } finally {
     releaseProvider();
     await cli('shutdown', 'web').catch(() => {});

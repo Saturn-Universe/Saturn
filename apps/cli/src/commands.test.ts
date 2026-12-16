@@ -484,5 +484,14 @@ it('keeps the primary workspace separate from additional Web roots', () => {
 it('keeps Web gateway help visible alongside host management', () => {
   expect(help).toMatch(/\bweb\b/);
   expect(requestedHelp(['web', '--org-mode', '--open', '--help'])).toContain('saturn web org init');
+  const web = requestedHelp(['web', '--help']);
+  expect(requestedHelp(['help', 'web'])).toEqual(web);
+  for (const note of [
+    'saturn init --start-host',
+    '--workspace DIR',
+    '--public-origin',
+    'saturn shutdown web',
+  ])
+    expect(web).toContain(note);
   expect(requestedHelp(['shutdown', 'web', '--help'])).toContain('saturn shutdown web');
 });
