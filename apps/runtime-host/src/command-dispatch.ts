@@ -52,7 +52,7 @@ export function createCommandDispatch({
 }: {
   execute(request: HostProtocolRequest, signal?: AbortSignal): Promise<JsonValue>;
   epoch: number;
-  status(): HostStatusSnapshot;
+  status(): HostStatusSnapshot | Promise<HostStatusSnapshot>;
   prepareIdleShutdown(stillIdle?: () => boolean): Promise<void>;
   shutdown(): void;
 }) {
@@ -147,7 +147,7 @@ export function createCommandDispatch({
       }
       stop.signal.throwIfAborted();
       if (command.type === 'host.status') {
-        const snapshot = status();
+        const snapshot = await status();
         if (command.tui) {
           if (shutdownScheduled) throw new RuntimeError('HOST_CLOSING', 'Host is shutting down');
           terminal(command.tui, connection, snapshot.exitPolicy);

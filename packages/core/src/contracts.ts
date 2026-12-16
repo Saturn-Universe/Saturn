@@ -331,6 +331,8 @@ export interface RunConfig {
   readonly toolSetVersion: string;
   readonly streamText?: boolean;
   readonly workerReasoningEffort?: string;
+  /** Local worker default bound to the same Provider catalog as the main model. */
+  readonly workerModel?: ModelRef;
   readonly workerReasoningDefaults?: {
     readonly reasoning: NonNullable<ResponsesRequestOptions['reasoning']> | null;
     readonly modeEffort?: string;
@@ -1437,6 +1439,10 @@ export interface ProviderBinding {
   readonly capabilityDigest: string;
 }
 export interface ModelRef {
+  /** Opaque local catalog identity. Only the Host may supply it. */
+  readonly providerSnapshot?: string;
+  /** Frozen tie breaker for Worker routing, independent of later default changes. */
+  readonly providerDefault?: string;
   readonly providerId: string;
   readonly modelId: string;
   readonly profileRef: string;
@@ -2392,6 +2398,7 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
   readonly config?: Partial<
     Omit<
       RunConfig,
+      | 'model'
       | 'executionPolicy'
       | 'remoteInitiated'
       | 'nonInteractive'
@@ -2401,18 +2408,21 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
       | 'pluginBindings'
       | 'checkpoint'
       | 'workerReasoningDefaults'
+      | 'workerModel'
       | 'workerLimits'
       | 'limits'
       | 'retry'
       | 'runtimeOverrides'
     >
   > & {
+    readonly model?: Omit<ModelRef, 'providerSnapshot' | 'providerDefault'>;
     readonly limits?: Partial<RuntimeLimits>;
     readonly retry?: Partial<RetryPolicy>;
   };
   readonly skillRefs?: readonly string[];
-  readonly model?: ModelRef;
+  readonly model?: Omit<ModelRef, 'providerSnapshot' | 'providerDefault'>;
   readonly profile?: string;
+  readonly workerProfile?: string;
   readonly taskProfile?: string;
   readonly planner?: PlannerConfig;
   readonly teamHint?: TeamHintConfig;

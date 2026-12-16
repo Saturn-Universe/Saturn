@@ -86,7 +86,9 @@ try {
   }
   async function save(method, button) {
     const [result, list] = await Promise.all([response(method), response('GET'), click(button)]);
-    assert.equal(result.restartRequired, true);
+    assert.equal(result.saved, true);
+    assert.equal(result.restartRequired, false);
+    assert.equal(result.workspaces[0].state, 'applied');
     await manager.locator('form').waitFor({ state: 'detached' });
     expectNoKey(await manager.innerHTML());
     return list.providers;

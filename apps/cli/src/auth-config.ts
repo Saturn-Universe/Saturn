@@ -1,4 +1,6 @@
 import { readFile, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import { parse, stringify, type TomlTable } from 'smol-toml';
 import {
   credentialRefSchema,
@@ -13,6 +15,7 @@ import {
   providerPresets,
   subscriptionGateway,
   resolveCredentialMap,
+  saturnHomeDir,
   userAuthCredentialsPath,
   userConfigPath,
   workspaceEnvPath,
@@ -446,6 +449,7 @@ export async function removeProviderLogin(
   keepConfig: boolean,
   env: NodeJS.ProcessEnv,
   requireExisting = false,
+  deactivate = false,
 ): Promise<void> {
   await withUserConfigLock({ env, timeoutError: authConfigBusy }, async () => {
     const config = await readConfig(env);
@@ -487,6 +491,18 @@ export async function removeProviderLogin(
     }
     if (key) await commitAuthUpdate(env, key, undefined, config);
     else await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
+    if (deactivate) {
+      const file = path.join(saturnHomeDir(env), '.provider-deactivations.json');
+      const previous = await readFile(file, 'utf8').catch((e: NodeJS.ErrnoException) => {
+        if (e.code === 'ENOENT') return '{}';
+        throw e;
+      });
+      await atomicWriteText(
+        file,
+        JSON.stringify({ ...JSON.parse(previous), [providerId]: randomUUID() }),
+        0o600,
+      );
+    }
   });
 }
 

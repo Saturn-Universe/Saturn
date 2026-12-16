@@ -58,6 +58,7 @@ export interface HostMcpServerSummary {
 }
 
 export interface HostStatusFields extends HostModelDisplay {
+  readonly providerReload?: { readonly state: 'applied' | 'failed'; readonly generation: number };
   readonly epoch: number;
   readonly cursor: string;
   readonly configSource?: string;
@@ -165,6 +166,9 @@ const hostStatus = z.object({
   workspaceTools: z.boolean().optional(),
   defaultProfile: z.string().optional(),
   selectedProfile: z.string().optional(),
+  providerReload: z
+    .strictObject({ state: z.enum(['applied', 'failed']), generation: z.number().int().positive() })
+    .optional(),
   taskProfiles: z.record(z.string(), z.string()).optional(),
   ...modelDisplay,
   profiles: z
