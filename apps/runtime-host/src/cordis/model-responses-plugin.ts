@@ -58,7 +58,7 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
   const resolveRaw = providers.resolve.bind(providers);
   if (snapshots)
     providers.resolve = (model) => {
-      const snapshot = snapshots.snapshot(model.providerSnapshot);
+      const snapshot = snapshots.snapshot(model.providerSnapshot, model.profileRef);
       if (
         !model.providerSnapshot &&
         (providers.isActive(model.profileRef) || !snapshot.registry.isActive(model.profileRef))
@@ -138,7 +138,8 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
   const gateway = createModelGateway(providers, vault);
 
   function requireActive(model: ModelRef) {
-    if (snapshots?.snapshot(model.providerSnapshot).registry.isActive(model.profileRef)) return;
+    if (snapshots?.snapshot(model.providerSnapshot, model.profileRef).registry.isActive(model.profileRef))
+      return;
     if (!providers.isActive(model.profileRef))
       throw new RuntimeError('PLUGIN_INACTIVE', `Model profile ${model.profileRef} is inactive`);
   }
@@ -192,7 +193,7 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
   }
 
   function selectWorkerModel(fallback: ModelRef, providerId?: string, modelId?: string) {
-    const { catalog } = snapshots?.snapshot(fallback.providerSnapshot) ?? options;
+    const { catalog } = snapshots?.snapshot(fallback.providerSnapshot, fallback.profileRef) ?? options;
     const workerDefault = fallback.providerDefault ?? catalog?.defaultProfile;
     const provider = providerId ?? fallback.providerId;
     if (provider === fallback.providerId && (modelId === undefined || modelId === fallback.modelId)) return;
