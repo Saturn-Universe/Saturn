@@ -132,10 +132,15 @@ def verify(archive, node, scenarios, web_browser=False):
             raise RuntimeError('Packaged Web gateway did not remove daemon state')
 
         if web_browser:
-            # Exercise the same UI workflow using the extracted CLI, Host and embedded assets.
-            suite = Path(__file__).resolve().parents[1] / 'apps/web/e2e/gateway.mjs'
-            subprocess.run([node, str(suite), str(package / 'saturn.mjs')], cwd=root,
-                           env=env, check=True, timeout=300)
+            web_dir = Path(__file__).resolve().parents[1] / 'apps/web'
+            for suite in ('gateway', 'providers'):
+                subprocess.run([node, str(web_dir / f'e2e/{suite}.mjs'), str(package / 'saturn.mjs')],
+                               cwd=root, env=env, check=True, timeout=300)
+            # Feed deterministic API fixtures to the shipped UI, never the checkout's dist.
+            ui = package / 'node_modules/@saturn-universe/web-gateway/dist/ui'
+            for suite in ('navigation', 'settings', 'identity', 'workspace', 'tasks', 'resources', 'recovery'):
+                subprocess.run([node, f'e2e/{suite}.mjs'], cwd=web_dir,
+                               env={**env, 'SATURN_TEST_WEB_UI': str(ui)}, check=True, timeout=180)
 
         def with_host(workspace, check, *args, cwd=root):
             with subprocess.Popen([*launcher, 'host', *map(str, args)], cwd=cwd, env=env, stdout=subprocess.PIPE,
@@ -231,7 +236,7 @@ if __name__ == '__main__':
     parser.add_argument('archive', type=Path)
     parser.add_argument('--node', default='node')
     parser.add_argument('--web-browser', action='store_true',
-                        help='Run the Playwright gateway workflow against the unpacked archive')
+                        help='Run the Playwright gateway, provider and UI workflows against the unpacked archive')
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument('--core-only', action='store_true',
                         help='Exercise the launcher, default Host, CLI, backup, restore and database compatibility')
