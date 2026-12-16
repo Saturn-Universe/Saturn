@@ -111,6 +111,78 @@ if (!$acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityR
   }
 }, 30_000);
 
+it('manages local providers through the CLI configuration writer without returning credentials', async () => {
+  const { cli, home, remove } = await testWorkspace();
+  try {
+    const login = (await cli('web')).webLogin;
+    const { origin } = new URL(login.url);
+    const cookie = (await fetch(login.url, { redirect: 'manual' })).headers.get('set-cookie')!.split(';')[0]!;
+    const endpoint = origin + '/api/local/providers';
+    const headers = { origin, cookie, 'X-Saturn-CSRF': '1', 'Content-Type': 'application/json' };
+    const key = 'test-secret-for-provider';
+    async function call(method = 'GET', body?: object, suffix = '') {
+      const response = await fetch(endpoint + suffix, {
+        method,
+        headers,
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      const raw = await response.text();
+      expect(raw).not.toContain(key);
+      expect(raw).not.toContain('credential_ref');
+      return { status: response.status, data: JSON.parse(raw) };
+    }
+    expect((await fetch(endpoint)).status).toBe(403);
+    expect((await fetch(endpoint, { method: 'POST', headers: { cookie, origin } })).status).toBe(403);
+    expect((await call()).data.providers).toEqual([]);
+    const service = {
+      id: 'my-service',
+      models: ['one', 'two'],
+      baseURL: 'https://example.org/v1',
+      protocol: 'openai-chat',
+      apiKey: key,
+      defaultModel: 'two',
+    };
+    for (const baseURL of [
+      'https://a:p@example.org',
+      'https://example.org?q=1',
+      'https://example.org/#fragment',
+      'http://example.org',
+      'https://example.org/' + key,
+    ]) {
+      expect((await call('POST', { ...service, baseURL })).status).toBe(400);
+    }
+    expect((await call('POST', { ...service, apiKey: '' })).status).toBe(400);
+    expect(await call('POST', service)).toEqual({ status: 201, data: { restartRequired: true } });
+    expect((await call('POST', service)).status).toBe(409);
+    expect((await call()).data.providers).toEqual([
+      {
+        id: service.id,
+        models: service.models,
+        protocol: service.protocol,
+        configured: true,
+        baseURL: service.baseURL,
+        defaultModel: 'two',
+      },
+    ]);
+    expect(await readFile(path.join(home, 'config.toml'), 'utf8')).not.toContain(key);
+    expect(await readFile(path.join(home, 'credentials.env'), 'utf8')).toContain(key);
+    expect(
+      (await call('PUT', { ...service, apiKey: key + '-rotated', models: ['two'] }, '/my-service')).status,
+    ).toBe(200);
+    expect(await readFile(path.join(home, 'credentials.env'), 'utf8')).toContain(key + '-rotated');
+    expect((await call()).data.providers[0].models).toEqual(['two']);
+    expect((await call('DELETE', undefined, '/my-service')).status).toBe(200);
+    expect(await readFile(path.join(home, 'credentials.env'), 'utf8')).not.toContain(key);
+    expect((await call('POST', { ...service, apiKey: '', baseURL: 'http://127.0.0.1:1234/v1' })).status).toBe(
+      201,
+    );
+    expect(await readFile(login.logPath, 'utf8')).not.toContain(key);
+  } finally {
+    await cli('shutdown', 'web').catch(() => {});
+    await remove();
+  }
+}, 30000);
+
 it('reports an occupied TCP port and leaves no daemon state', async () => {
   const { cli, state, remove } = await testWorkspace();
   const server = createServer();
@@ -329,6 +401,8 @@ allowed_tools = []
       return change.cookie!;
     }
     const admin = await authenticate('admin', webOrgInit.password);
+    expect((await api('local/providers', undefined, admin)).status).toBe(403);
+    expect((await api('local/providers', {}, admin)).status).toBe(403);
     const registered = await api(
       'org/providers',
       {

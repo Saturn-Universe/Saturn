@@ -203,6 +203,9 @@ async function mockHost(root: string, position: number, seen: string[]) {
             cursor,
             activeMode: mode,
             availableModes: [mode],
+            profiles: [
+              { name: 'safe', modelId: 'example', baseURL: 'https://private.example', apiKey: 'hidden' },
+            ],
             extension: 'preserved',
           };
           break;
@@ -270,7 +273,9 @@ it('bridges framed RPC and batches Run and workspace events, resumes after Host 
     ok: false,
     error: { code: 'HOST_UNAVAILABLE', retryable: true },
   });
-  expect(await (await g.rpc({ type: 'host.status' }, headers, 'selected')).json()).toMatchObject({
+  const status = await (await g.rpc({ type: 'host.status' }, headers, 'selected')).json();
+  expect(status.result.profiles).toEqual([{ name: 'safe', modelId: 'example' }]);
+  expect(status).toMatchObject({
     ok: true,
     result: { cursor: '1', extension: 'preserved' },
   });

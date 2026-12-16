@@ -445,11 +445,13 @@ export async function removeProviderLogin(
   providerId: string,
   keepConfig: boolean,
   env: NodeJS.ProcessEnv,
+  requireExisting = false,
 ): Promise<void> {
   await withUserConfigLock({ env, timeoutError: authConfigBusy }, async () => {
     const config = await readConfig(env);
     const providers = table(config.providers);
     const exists = Object.hasOwn(providers, providerId);
+    if (requireExisting && !exists) throw new AuthError('Provider no longer exists.');
     const ref = table(own(providers, providerId)).credential_ref;
     const key =
       typeof ref === 'string' && /^env:SATURN_PROVIDER_[A-Z0-9_]+_API_KEY$/.test(ref)
@@ -492,6 +494,45 @@ function hasCredential(ref: string, values: ReadonlyMap<string, string>) {
   return ref === NO_PROVIDER_CREDENTIAL || Boolean(values.get(ref.slice(4))?.trim());
 }
 
+/** Return user-layer settings only. No credential values or references leave this module. */
+export async function userProviderSettings(env: NodeJS.ProcessEnv, root: string) {
+  const config = await readConfig(env);
+  const profiles = configuredProfiles(config);
+  const { values } = await resolveCredentialMap(root, env);
+  const secrets = new Set(
+    profiles
+      .map((p) =>
+        p.credentialRef === NO_PROVIDER_CREDENTIAL ? undefined : values.get(p.credentialRef.slice(4)),
+      )
+      .filter((secret): secret is string => !!secret),
+  );
+  type Entry = {
+    id: string;
+    protocol: ProviderProtocol;
+    baseURL: string;
+    models: string[];
+    configured: boolean;
+    defaultModel?: string;
+  };
+  const providers = new Map<string, Entry>();
+  for (const p of profiles) {
+    if (!p.layered) continue;
+    const fields = [p.providerId, p.modelId, p.baseUrl, decodeURIComponent(p.baseUrl)];
+    if ([...secrets].some((secret) => fields.some((s) => s.includes(secret))))
+      throw new AuthError('Provider details cannot be displayed.');
+    const provider: Entry = providers.get(p.providerId) ?? {
+      id: p.providerId,
+      protocol: p.protocol,
+      baseURL: p.baseUrl,
+      models: [],
+      configured: hasCredential(p.credentialRef, values),
+    };
+    providers.set(p.providerId, provider);
+    provider.models.push(p.modelId);
+    if (config.default_profile === p.name) provider.defaultModel = p.modelId;
+  }
+  return [...providers.values()];
+}
 export async function listProviderLogins(env: NodeJS.ProcessEnv, root: string, configFile?: string) {
   const { loadProviderConfiguration } = await import('@saturn-universe/runtime-host');
   const { catalog, environmentProfile, userProfileNames } = await loadProviderConfiguration(
