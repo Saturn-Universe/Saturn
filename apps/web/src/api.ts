@@ -80,6 +80,7 @@ export interface SessionDetails {
   latestRun?: { id: string; status: string };
 }
 export interface HistoryMessage {
+  requestId?: string;
   runId?: string;
   toolCallId?: string;
   id: string;
