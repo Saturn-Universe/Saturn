@@ -105,7 +105,37 @@ export class FailedLogins {
   }
 }
 
-function rateLimited(response: ServerResponse, limiter: FailedLogins, key: string): boolean {
+// Behind a reverse proxy the socket peer is shared. Keep a separate, higher
+// process-wide ceiling for the password verifier without trusting forwarded IPs.
+export class OrganizationFailures {
+  private readonly accounts: FailedLogins;
+  private readonly global: FailedLogins;
+
+  constructor(now = Date.now) {
+    this.accounts = new FailedLogins(now);
+    this.global = new FailedLogins(now, 60_000, 128);
+  }
+
+  key(peer: string | undefined, username: unknown): string {
+    const account = typeof username === 'string' && username.length <= 64 ? username.toLowerCase() : '';
+    return JSON.stringify([addressKey(peer), account]);
+  }
+
+  retryAfter(key: string): number {
+    return Math.max(this.accounts.retryAfter(key), this.global.retryAfter('all'));
+  }
+
+  fail(key: string): void {
+    this.accounts.fail(key);
+    this.global.fail('all');
+  }
+}
+
+function rateLimited(
+  response: ServerResponse,
+  limiter: Pick<FailedLogins, 'retryAfter'>,
+  key: string,
+): boolean {
   const retry = limiter.retryAfter(key);
   if (!retry) return false;
   response.setHeader('Retry-After', retry);
@@ -184,6 +214,7 @@ export async function startGateway(options: Options) {
     return workspacePath(value, roots[0] ?? defaultRoot, roots, true);
   }
   const limiter = new FailedLogins();
+  const orgFailures = new OrganizationFailures();
   const ws = gatewayWebSockets(defaultRoot, workspaceRoots);
   const shutdown = new AbortController();
   const sockets = new Set<Socket>();
@@ -364,8 +395,6 @@ export async function startGateway(options: Options) {
         return;
       }
       if (pathname === '/api/auth/login' && method === 'POST' && org) {
-        const key = addressKey(request.socket.remoteAddress) ?? 'unknown';
-        if (rateLimited(response, limiter, key)) return;
         if (pendingLogins >= 4) {
           response.setHeader('Retry-After', '1');
           json(response, 429, { error: 'LOGIN_RATE_LIMITED' });
@@ -374,9 +403,11 @@ export async function startGateway(options: Options) {
         pendingLogins++;
         try {
           const { username, password } = await jsonBody(request, 4096);
+          const key = orgFailures.key(request.socket.remoteAddress, username);
+          if (rateLimited(response, orgFailures, key)) return;
           const token = await org.login(username, password);
           if (!token) {
-            limiter.fail(key);
+            orgFailures.fail(key);
             json(response, 401, { error: 'INVALID_CREDENTIALS' });
             return;
           }
@@ -430,6 +461,8 @@ export async function startGateway(options: Options) {
         return;
       }
       if (pathname === '/api/auth/change-password' && method === 'POST' && context.mode === 'org' && org) {
+        const key = orgFailures.key(request.socket.remoteAddress, context.member.username);
+        if (rateLimited(response, orgFailures, key)) return;
         if (pendingLogins >= 4) throw new OrgError(429, 'LOGIN_RATE_LIMITED');
         pendingLogins++;
         try {
@@ -438,6 +471,9 @@ export async function startGateway(options: Options) {
           disconnectMember(context.member.id);
           response.setHeader('Set-Cookie', auth.cookie(token));
           json(response, 200, { authenticated: true });
+        } catch (error) {
+          if (error instanceof OrgError && error.code === 'INVALID_CREDENTIALS') orgFailures.fail(key);
+          throw error;
         } finally {
           pendingLogins--;
         }
