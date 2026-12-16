@@ -197,6 +197,9 @@ export async function providerSnapshots(root: string, options: Options, secrets:
       return { state: failed ? ('failed' as const) : ('applied' as const), generation };
     },
     snapshot,
+    catalogFor(model: ModelRef) {
+      return (model.providerSnapshot ? snapshots.get(model.providerSnapshot) : current)?.catalog;
+    },
     pin(runId: RunId, model: ModelRef) {
       if (!model.providerSnapshot) return;
       let user = users.get(runId);
@@ -235,6 +238,9 @@ export async function providerSnapshots(root: string, options: Options, secrets:
             const next = await prepare(root, options, key, changes, true);
             if (start !== (await stamp())) throw new Error('Configuration changed');
             if (next.signature !== current.signature) {
+              // A default-only edit or a rollback can reuse an existing revision.
+              // Pinned runs resolve by ID and use the equivalent replacement map.
+              snapshots.get(next.id)?.credentials.clear();
               current = next;
               snapshots.set(next.id, next);
               remember(next);

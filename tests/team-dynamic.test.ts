@@ -124,6 +124,7 @@ async function setupTeamHost(
     profiles: {
       main: {
         provider_id: 'main-provider',
+        ...(options.workerProfiles ? { pricing: { input_per_million: 21, output_per_million: 22 } } : {}),
         revision: '1',
         codec_version: 1,
         base_url: fixture.baseURL,
@@ -268,9 +269,14 @@ it.each([false, true])(
       const config = path.join(f.root, '.saturn', 'config.toml');
       const initial = await readFile(config, 'utf8');
       vi.stubEnv('SATURN_V01_TEAM_KEY', 'synthetic-replacement-key');
-      await writeFile(config, initial.replaceAll('light', 'new-light'));
+      await writeFile(
+        config,
+        initial.replaceAll('light', 'new-light').replace('input_per_million = 21', 'input_per_million = 99'),
+      );
       await f.host.refreshProviders();
       expect(f.host.status.providerReload).toEqual({ state: 'applied', generation: 2 });
+      const usage = () => f.send({ type: 'session.usage', sessionId: f.sessionId });
+      expect(await usage()).toMatchObject({ pricing: { inputPerMillion: 21 } });
       gate.resolve();
       await expect
         .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 10000 })
@@ -279,10 +285,12 @@ it.each([false, true])(
       expect(
         f.fixture.requests.every((r) => r.headers.authorization === 'Bearer synthetic-v01-team-key'),
       ).toBe(true);
+      await expect.poll(usage).not.toHaveProperty('pricing');
       const next = await submit();
       await expect
         .poll(async () => (await f.store.stateReader.run(next.runId)).status, { timeout: 10000 })
         .toBe('completed');
+      expect(await usage()).toMatchObject({ pricing: { inputPerMillion: 99 } });
       expect(f.fixture.requests.at(-1)?.headers.authorization).toBe('Bearer synthetic-replacement-key');
       expect(JSON.stringify(await f.send({ type: 'session.export', sessionId: f.sessionId }))).not.toContain(
         'synthetic-',

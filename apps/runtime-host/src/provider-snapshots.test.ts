@@ -68,6 +68,18 @@ models = ["${model}"]
     await writeFile(config, catalog('c'));
     await reload();
     expect(service.status).toEqual({ generation: 3, state: 'applied' });
+    const old = service.current;
+    const frozen = { ...old.defaultModel!, providerSnapshot: old.id };
+    service.pin(a, frozen);
+    await writeFile(local, catalog('newer'));
+    await reload();
+    expect(old.credentials.size).toBe(1);
+    await writeFile(local, catalog('override'));
+    await reload();
+    expect(service.current.id).toBe(old.id);
+    expect(old.credentials.size).toBe(0);
+    expect(service.snapshot(old.id).credentials.get('env:SATURN_DOCS_FIXTURE')).toBe('second');
+    service.release(a);
     service.close();
   } finally {
     vi.unstubAllEnvs();

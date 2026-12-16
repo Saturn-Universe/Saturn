@@ -276,7 +276,8 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
   }
 
   function pricingForModel(model: ModelRef) {
-    const { catalog } = snapshots?.current ?? options;
+    // Never apply a newer price to a retired revision.
+    const catalog = snapshots ? snapshots.catalogFor(model) : options.catalog;
     const profile = catalog?.profiles.find((p) => {
       const ref = profileModel(p);
       return (
