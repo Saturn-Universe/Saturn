@@ -2,15 +2,15 @@
 
 :root {
   color-scheme: dark;
-  --background: #16171b;
-  --sidebar: #101115;
-  --panel: #202127;
+  --background: #151516;
+  --sidebar: #101011;
+  --panel: #1e1e20;
   --elevated: #262727;
   --text: #f1efea;
   --muted: #aca8a0;
-  --line: #303239;
-  --hover: #202126;
-  --accent: #ffb47e;
+  --line: #303033;
+  --hover: #1e1e20;
+  --accent: #ffac74;
   --accent-ink: #231911;
   --selected: #2b2320;
   --danger: #ffaaa0;
@@ -23,14 +23,14 @@
 }
 :root[data-theme='ivory'] {
   color-scheme: light;
-  --background: #fffcf7;
-  --sidebar: #f5efe5;
+  --background: #fffcf6;
+  --sidebar: #f5f1e9;
   --panel: #faf4e9;
   --elevated: #f1e9db;
   --text: #2c2722;
   --muted: #695f55;
   --line: #e0d6c9;
-  --hover: #eae7e1;
+  --hover: #ece7de;
   --accent: #9a4d29;
   --accent-ink: #fffaf2;
   --selected: #f1dfcf;
@@ -179,9 +179,39 @@ progress {
   padding-inline: 5px;
   margin-bottom: 17px;
 }
-.sidebar > :not(.sessions) {
+.sidebar > :not(.rail-navigation),
+.rail-navigation > :not(.sessions) {
   flex-shrink: 0;
 }
+.rail-navigation {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--muted) 35%, transparent) transparent;
+  overflow-anchor: none;
+}
+.rail-navigation .sessions {
+  scroll-padding-block: 6px;
+  overflow-anchor: none;
+}
+.sidebar .navigation .navigation-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  padding-inline: 9px;
+}
+.navigation .navigation-item svg {
+  flex: none;
+  color: var(--muted);
+}
+.navigation .navigation-item[aria-current] svg {
+  color: inherit;
+}
+
 .sessions,
 .thread,
 .inspection,
@@ -234,7 +264,7 @@ progress {
   white-space: nowrap;
 }
 @media (hover: hover) and (pointer: fine) {
-  .sidebar .navigation-item:not([aria-current]):hover {
+  .navigation .navigation-item:not([aria-current]):hover {
     background: var(--hover);
     color: var(--text);
   }
@@ -252,7 +282,8 @@ progress {
   background: currentColor;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .sidebar button {
+  .sidebar button:not(.navigation-item),
+  .navigation .navigation-item {
     transition:
       background-color 110ms linear,
       color 110ms linear;
@@ -818,7 +849,7 @@ dialog > :is(label, p, button) {
 }
 @media (max-width: 1080px) {
   .sidebar {
-    width: 190px;
+    width: 206px;
   }
   .inspection {
     width: 235px;
@@ -879,15 +910,13 @@ dialog > :is(label, p, button) {
   .toolbar-actions {
     gap: 0;
   }
-  .empty-state {
-    padding-top: 12vh;
-  }
+
   .access-card {
     padding: 22px;
   }
 }
 @media (max-width: 860px) {
-  .inspection[aria-label='Context'] {
+  .inspection {
     bottom: auto;
     max-height: 56vh;
     border-bottom: 1px solid var(--line);
@@ -980,11 +1009,11 @@ dialog > :is(label, p, button) {
   border-radius: 8px;
   margin-bottom: 9px;
   overflow: hidden;
-  background: linear-gradient(to right, #101115 26%, #16171b 26%);
+  background: linear-gradient(to right, #101011 26%, #151516 26%);
   color: #dad8d5;
 }
 .swatch.ivory {
-  background: linear-gradient(to right, #f5efe5 26%, #fffcf7 26%);
+  background: linear-gradient(to right, #f5f1e9 26%, #fffcf6 26%);
   color: #504641;
 }
 .swatch i {
@@ -1084,4 +1113,96 @@ dialog > :is(label, p, button) {
 .worker-note {
   color: var(--muted);
   border-top: 1px solid var(--line);
+}
+
+/* Keep one scroll surface for short windows. Preferences stay reachable even
+   when account navigation and a long session history are both present. */
+@media (max-height: 740px) {
+  .rail-navigation .sessions {
+    flex: none;
+    overflow: visible;
+    scrollbar-gutter: auto;
+  }
+  .sidebar .brand {
+    margin-bottom: 9px;
+  }
+  .sidebar .navigation:not(:empty) {
+    margin-bottom: 8px;
+  }
+  .sidebar .rail-navigation {
+    scrollbar-gutter: stable;
+  }
+  .sidebar .mode-switch > small {
+    display: none;
+  }
+  .sidebar .library-tools {
+    gap: 5px;
+  }
+  .sidebar .library-label {
+    padding-top: 9px;
+  }
+  .sidebar .library-tools .sc-tabs {
+    margin-bottom: 0;
+  }
+}
+@media (max-height: 660px) {
+  .empty-state {
+    padding-block: 10px;
+    gap: 6px;
+  }
+  .empty-state .saturn-wordmark {
+    max-height: 15dvh;
+  }
+  .empty-state .starters {
+    gap: 6px;
+    margin-top: 5px;
+  }
+  .empty-state .starters button {
+    padding-block: 8px;
+    min-height: 42px;
+  }
+  .composer-wrap {
+    padding-bottom: max(10px, env(safe-area-inset-bottom));
+  }
+}
+@media (max-width: 620px) {
+  .app-shell .toolbar .icon-button,
+  .app-shell .toolbar .sc-menu {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .sidebar {
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
+  }
+  .empty-state h1 {
+    font-size: clamp(21px, 6vw, 25px);
+  }
+  .empty-state .starters {
+    margin-inline: auto;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .empty-state .starters button,
+  .task-agents button,
+  .toolbar button,
+  .sc-tabs button {
+    transition:
+      color 120ms linear,
+      background-color 120ms linear,
+      border-color 120ms linear;
+  }
+  .settings-content,
+  .task-body,
+  .tasks-home,
+  .org-view {
+    animation: surface-enter 150ms ease-out;
+  }
+}
+@keyframes surface-enter {
+  from {
+    opacity: 0.88;
+  }
+  to {
+    opacity: 1;
+  }
 }

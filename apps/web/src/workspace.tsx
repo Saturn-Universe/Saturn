@@ -768,6 +768,7 @@ export function Workspace({
             <nav className="navigation" aria-label={t('Main', '主导航')}>
               {member && (
                 <NavigationItem
+                  icon="organization"
                   label={accountTitle}
                   current={page === 'organization'}
                   onSelect={() => {
@@ -778,6 +779,7 @@ export function Workspace({
               )}
               {member && (
                 <NavigationItem
+                  icon="workspace"
                   label={t('Workspace', '工作区')}
                   current={page === 'workspace' && !id && !taskMode}
                   onSelect={() => {
@@ -788,6 +790,7 @@ export function Workspace({
               )}
               {taskEntry && (
                 <NavigationItem
+                  icon="tasks"
                   current={page === 'workspace' && !!taskMode && !id}
                   label={t('Tasks', '任务空间')}
                   onSelect={openTasks}
@@ -795,6 +798,7 @@ export function Workspace({
               )}
               {root && auth.authenticated && (
                 <NavigationItem
+                  icon="resources"
                   label={t('Resources', '资源中心')}
                   current={resources}
                   onSelect={() => {

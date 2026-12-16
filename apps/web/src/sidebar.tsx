@@ -54,11 +54,20 @@ export function Sidebar({ children }: { children: ReactNode }) {
   );
 }
 
+const symbols = {
+  tasks: 'M4 4h12v12H4z M7 10l2 2 4-5',
+  resources: 'M2.5 6 10 2l7.5 4L10 10z M2.5 10 10 14l7.5-4 M2.5 14 10 18l7.5-4',
+  organization:
+    'M2 17v-1a5 5 0 0110 0v1 M10 6a3 3 0 11-6 0 3 3 0 016 0 M13 3a3 3 0 010 6 M14 11a5 5 0 014 5v1',
+  workspace: 'M2.5 3.5h15v13h-15z M7 4v12 M7 8h10',
+};
 export function NavigationItem({
+  icon,
   current,
   label,
   onSelect,
 }: {
+  icon?: keyof typeof symbols;
   current: boolean;
   label: string;
   onSelect: () => void;
@@ -71,6 +80,21 @@ export function NavigationItem({
       title={label}
       onClick={onSelect}
     >
+      {icon && (
+        <svg
+          width="16"
+          height="16"
+          viewBox="0 0 20 20"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.4"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d={symbols[icon]} />
+        </svg>
+      )}
       {label}
     </button>
   );

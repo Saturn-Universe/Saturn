@@ -31,7 +31,7 @@ export function Shell({
     <div className="app-shell" data-mode={modeRef}>
       <Sidebar>
         {brand}
-        {workspace.navigation}
+        <div className="rail-navigation">{workspace.navigation}</div>
         {footer}
       </Sidebar>
       <main className="main">

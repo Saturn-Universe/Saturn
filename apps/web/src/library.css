@@ -79,6 +79,7 @@
 }
 .sidebar .sessions .library-row > .navigation-item {
   padding-right: 36px;
+  font-size: 13px;
 }
 .sidebar .sessions .library-row > .sc-menu {
   position: absolute;
@@ -107,16 +108,39 @@
   background: var(--selected);
   color: var(--accent);
 }
+/* A single hover surface includes the menu hit area. Selection is painted
+   directly on the title button, so the old accent disappears in one frame. */
 @media (hover: hover) and (pointer: fine) {
-  .sidebar
-    .sessions
-    .library-row:is(:hover, :has([aria-expanded='true']))
-    > .navigation-item:not([aria-current]) {
+  .library-row::before {
+    content: '';
+    position: absolute;
+    inset: 0;
     background: var(--hover);
-    color: var(--text);
+    opacity: 0;
+    border-radius: 8px;
+    pointer-events: none;
+  }
+  .library-row:is(:hover, :focus-within):not(:has([aria-current]))::before {
+    opacity: 1;
+  }
+  .sidebar .sessions .library-row > .sc-menu {
+    opacity: 0.5;
+  }
+  .sidebar .sessions .library-row:is(:hover, :focus-within, :has([aria-current])) > .sc-menu {
+    opacity: 1;
   }
   .sidebar .sessions .library-row > .sc-menu:hover {
     color: var(--accent);
+  }
+}
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .library-row::before {
+    transition: opacity 110ms linear;
+  }
+  .sidebar .sessions .library-row > .sc-menu {
+    transition:
+      opacity 110ms linear,
+      color 110ms linear;
   }
 }
 @media (pointer: coarse) {
@@ -140,9 +164,4 @@
   overflow-wrap: anywhere;
   padding: 8px;
   font-size: 13px;
-}
-
-/* Clear the old selection on the same frame. Only the incoming row animates. */
-.sidebar .library-row:not(:hover, :has([aria-expanded='true'])) > .navigation-item:not([aria-current]) {
-  transition: none;
 }
