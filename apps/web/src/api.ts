@@ -116,7 +116,14 @@ export interface HostInfo {
   modelId?: string;
   selectedProfile?: string;
   reasoningEfforts?: string[];
-  profiles?: { reasoningEfforts?: string[]; name: string; modelId: string; ready?: boolean }[];
+  images?: boolean;
+  profiles?: {
+    images?: boolean;
+    reasoningEfforts?: string[];
+    name: string;
+    modelId: string;
+    ready?: boolean;
+  }[];
 }
 export interface Metrics {
   contextWindow?: number;

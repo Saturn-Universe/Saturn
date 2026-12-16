@@ -1,9 +1,11 @@
+import { saveDeliverables } from '@saturn-universe/storage/deliverables';
+import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { exerciseLibrary } from './library.mjs';
 // Run after pnpm build. Exercise the packaged web assets through an isolated CLI and Host.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { readFile, mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -43,12 +45,14 @@ async function cli(...args) {
 
 let calls = 0;
 const seen = [];
+let receivedImage = false;
 const approvalFile = 'approval-check.txt';
 const gate = Promise.withResolvers();
 const provider = createServer(async (req, res) => {
   const chunks = [];
   for await (const data of req) chunks.push(data);
   const body = JSON.parse(Buffer.concat(chunks).toString());
+  if (JSON.stringify(body).includes('data:image/png;base64,')) receivedImage = true;
   const review = JSON.stringify(body).includes('You are a strict completion verifier');
   if (!review)
     seen.push({ model: body.model, effort: body.reasoning?.effort, instructions: body.instructions });
@@ -146,6 +150,7 @@ base_url = "http://127.0.0.1:${provider.address().port}/custom/v1"
 credential_ref = "none"
 models = ["fixed", "large"]
 [providers.local.model_overrides.large]
+images = true
 reasoning_model = true
 reasoning_efforts = ["medium", "high"]
 [modes."ctf@1"]
@@ -172,13 +177,16 @@ permission_mode = "strict"
   await page.goto(webLogin.url);
   assert.equal(page.url(), new URL(webLogin.url).origin + '/');
   const message = page.locator('.composer textarea');
+  let submittedSession;
   const send = async (text) => {
     await message.fill(text);
     const submitted = page.waitForResponse(
       (r) => r.url().endsWith('/api/rpc') && r.request().postDataJSON()?.command?.type === 'run.submit',
     );
     await message.press('Enter');
-    const reply = await (await submitted).json();
+    const response = await submitted;
+    submittedSession = response.request().postDataJSON().command.input.sessionId;
+    const reply = await response.json();
     assert.equal(reply.ok, true);
     return reply.result.runId;
   };
@@ -248,8 +256,36 @@ permission_mode = "strict"
   assert.doesNotMatch(await page.locator('.compose-model').innerText(), /large/);
   await page.getByLabel('New session', { exact: true }).click();
   await page.locator('.compose-model').filter({ hasText: 'large' }).waitFor();
+  const png = Buffer.from(
+    await page.evaluate(() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 32;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#a56';
+      ctx.fillRect(0, 0, 32, 32);
+      return canvas.toDataURL().split(',')[1];
+    }),
+    'base64',
+  );
+  const upload = { name: 'tile.png', mimeType: 'image/png', buffer: png };
+  await page.locator('.composer input[type=file]').setInputFiles(upload);
+  await button('Preview tile.png').click();
+  await page.locator('dialog canvas.file-image[width="32"]').waitFor();
+  await page.keyboard.press('Escape');
+  await button('Remove tile.png').click();
+  await message.evaluate((field, data) => {
+    const transfer = new DataTransfer();
+    transfer.items.add(
+      new File([Uint8Array.from(atob(data), (x) => x.charCodeAt(0))], 'tile.png', { type: 'image/png' }),
+    );
+    field.dispatchEvent(
+      new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: transfer }),
+    );
+  }, png.toString('base64'));
+  await button('Preview tile.png').waitFor();
   const configured = await send('Please review the fixture.');
   assert.equal((await cli('wait', configured, '--timeout-ms', '15000')).status, 'completed');
+  assert.ok(receivedImage, 'The local fixture receives the normalized image');
   assert.equal(seen.at(-1).model, 'large');
   assert.equal(seen.at(-1).effort, 'high');
   assert.match(seen.at(-1).instructions, /WEB_REVIEW_MARKER/);
@@ -262,6 +298,28 @@ permission_mode = "strict"
   await page.locator('.composer textarea').waitFor();
   await page.reload();
   await log.waitFor();
+  const report = Buffer.alloc(5 * 1024 * 1024 + 23, 65);
+  await writeFile(path.join(root, 'large.txt'), report);
+  await writeFile(path.join(root, 'tile.png'), png);
+  await saveDeliverables(
+    workspaceDataDir(root, env),
+    root,
+    { sessionId: submittedSession, runId: configured, agentSessionId: 'main', memberId: 'main' },
+    'completed',
+    ['large.txt', 'tile.png'],
+  );
+  await button('Resources').click();
+  const row = (name) => page.locator('.resource-row').filter({ hasText: name });
+  await row('tile.png').getByRole('button', { name: 'Preview' }).click();
+  await page.locator('dialog canvas.file-image[width="32"]').waitFor();
+  await page.keyboard.press('Escape');
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    row('large.txt').getByRole('button', { name: 'Download ↓' }).click(),
+  ]);
+  assert.equal(download.suggestedFilename(), 'large.txt');
+  assert.ok((await readFile(await download.path())).equals(report));
+  await button('Close dialog').click();
   const originalMode = await page.locator('.mode-launch').innerText();
   await button('Tasks').click();
   assert.equal(await page.locator('.mode-launch').innerText(), originalMode);
@@ -296,7 +354,7 @@ permission_mode = "strict"
 
   assert.deepEqual(errors, []);
   console.log(
-    'Web gateway passed: local login, streamed drafts, completion, reload, cancellation and denied file write.',
+    'Web gateway passed: login, streaming, reload, cancellation, denied write, images and verified large download.',
   );
 } finally {
   gate.resolve();

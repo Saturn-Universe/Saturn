@@ -4,6 +4,15 @@ import { rpc } from './api.js';
 import { SearchSelect } from './controls.js';
 import { useLocale } from './locale.js';
 import './composer.css';
+import {
+  FilePreview,
+  Raster,
+  staticPng,
+  base64,
+  isRaster,
+  imageLimit,
+  type Preview,
+} from './file-preview.js';
 
 export interface ComposerProps {
   drafts?: ComposerDrafts;
@@ -22,11 +31,12 @@ export interface ComposerProps {
   onEffortChange: (effort: string) => void;
   efforts?: readonly string[] | undefined;
   suggestion?: { text: string; key: string } | undefined;
-  onSubmit: (text: string, effort?: string) => Promise<boolean>;
+  images?: boolean;
+  onSubmit: (text: string, effort?: string, images?: { name: string; base64: string }[]) => Promise<boolean>;
   onStop: () => void;
 }
 
-type Attachment = { name: string; text: string; size: number };
+type Attachment = Preview & { size: number };
 type Item = { id: string; text: string };
 type Queue = { revision: string; items: Item[]; applied: boolean };
 interface Draft {
@@ -125,16 +135,52 @@ export function Composer(props: ComposerProps) {
     }
   }
 
+  const [preview, show] = useState<Attachment>();
+  useEffect(() => show(undefined), [store]);
+  const imageProblem = org
+    ? t('Organization messages accept text files only.', '组织会话仅支持文本附件。')
+    : props.recipient || active
+      ? t('Images need a new main-agent message after this run.', '请等运行结束后在主代理会话发送图片。')
+      : !props.images
+        ? t(
+            'Choose a model with image input or attach text instead.',
+            '请选择支持图片输入的模型，或改用文本附件。',
+          )
+        : '';
+  const imageFiles = draft.files.filter((f) => f.image);
+  const imageWarning = imageFiles.length ? imageProblem : '';
+  const canSend = !!(draft.text.trim() || draft.files.length) && !imageWarning;
   function attach(files: File[]) {
     if (!files.length) return;
     void perform(async () => {
-      if (
-        files.length + draft.files.length > 5 ||
-        [...draft.files, ...files].reduce((n, f) => n + f.size, 0) > limit
-      )
-        throw Error(t('Up to 5 text files, 64 KiB total.', '最多 5 个文本文件，合计不超过 64 KiB。'));
+      if (files.length + draft.files.length > 5)
+        throw Error(t('Up to 5 attachments.', '最多添加 5 个附件。'));
+      let textSize = draft.files.filter((f) => !f.image).reduce((n, f) => n + f.size, 0);
+      let imageSize = imageFiles.reduce((n, f) => n + f.size, 0);
       const added: Attachment[] = [];
       for (const file of files) {
+        if (isRaster(file.type)) {
+          if (imageProblem) throw Error(imageProblem);
+          const tooLarge = t(
+            'Images must fit 4 MiB total after conversion to PNG.',
+            '图片转为 PNG 后合计不得超过 4 MiB。',
+          );
+          if (file.size > imageLimit) throw Error(tooLarge);
+          const image = await staticPng(file).catch(() => {
+            throw Error(
+              t(
+                'Use a valid PNG, JPEG or WebP up to 12 MP.',
+                '请选择有效的 PNG、JPEG 或 WebP，不超过 1200 万像素。',
+              ),
+            );
+          });
+          imageSize += image.size;
+          if (imageSize > imageLimit) throw Error(tooLarge);
+          added.push({ name: file.name, image, size: image.size });
+          continue;
+        }
+        textSize += file.size;
+        if (textSize > limit) throw Error(t('Text files: 64 KiB total.', '文本文件合计不超过 64 KiB。'));
         let text = '';
         if (extensions.split(',').some((ext) => file.name.toLowerCase().endsWith(ext))) {
           try {
@@ -181,15 +227,24 @@ export function Composer(props: ComposerProps) {
     return true;
   }
 
-  const text = [draft.text.trim(), ...draft.files.map((file) => '[' + file.name + ']\n' + file.text)]
+  const text = [
+    draft.text.trim(),
+    ...draft.files.filter((f) => !f.image).map((file) => '[' + file.name + ']\n' + file.text),
+  ]
     .filter(Boolean)
     .join('\n\n');
   function send() {
-    if (!text || (active && (!queue || unavailable))) return;
+    if (!canSend || (active && (!queue || unavailable))) return;
     void perform(async () => {
       const sent = active
         ? await replace([...items, { id: crypto.randomUUID(), text }])
-        : await props.onSubmit(text, effort || undefined);
+        : await props.onSubmit(
+            text,
+            effort || undefined,
+            await Promise.all(
+              imageFiles.map(async (f) => ({ name: f.name, base64: await base64(f.image!) })),
+            ),
+          );
       if (sent) patch({ text: '', files: [] });
     });
   }
@@ -206,10 +261,15 @@ export function Composer(props: ComposerProps) {
     : active
       ? t('Queue message', '加入队列')
       : t('Send', '发送');
-  const attachLabel = t(
-    'Attach text inline · up to 5 files, 64 KiB total',
-    '添加文本附件，内容随消息发送 · 最多 5 个，共 64 KiB',
-  );
+  const attachLabel = !imageProblem
+    ? t(
+        'Attach up to 5 files · text 64 KiB · images 4 MiB as PNG',
+        '最多 5 个附件 · 文本 64 KiB · 图片转 PNG 后 4 MiB',
+      )
+    : t(
+        'Attach text inline · up to 5 files, 64 KiB total',
+        '添加文本附件，内容随消息发送 · 最多 5 个，共 64 KiB',
+      );
   return (
     <div className="composer-wrap saturn-compose">
       {(unavailable || !!items.length || draft.edit) && (
@@ -230,7 +290,7 @@ export function Composer(props: ComposerProps) {
               {!active && i === 0 && (
                 <button
                   type="button"
-                  disabled={locked || !!text || !!draft.edit || unavailable}
+                  disabled={locked || !!text || !!imageFiles.length || !!draft.edit || unavailable}
                   onClick={() => take(item)}
                 >
                   {t('Send next', '发送下一条')}
@@ -313,15 +373,20 @@ export function Composer(props: ComposerProps) {
         {draft.files.length > 0 && (
           <div className="inline-files">
             {draft.files.map((f, i) => (
-              <button
-                type="button"
-                key={i}
-                title={t('Remove', '移除') + ' ' + f.name}
-                disabled={locked}
-                onClick={() => patch({ files: draft.files.filter((_, j) => i !== j) })}
-              >
-                <span>{f.name}</span> {Math.ceil(f.size / 1024)} KB ×
-              </button>
+              <div key={i} className="file-chip">
+                <button type="button" onClick={() => show(f)} aria-label={t('Preview ', '预览 ') + f.name}>
+                  {f.image && <Raster image={f.image} thumbnail name={f.name} />}
+                  <span>{f.name}</span> {Math.ceil(f.size / 1024)} KiB
+                </button>
+                <button
+                  type="button"
+                  aria-label={t('Remove ', '移除 ') + f.name}
+                  disabled={draft.pending}
+                  onClick={() => patch({ files: draft.files.filter((_, j) => i !== j), error: '' })}
+                >
+                  ×
+                </button>
+              </div>
             ))}
           </div>
         )}
@@ -335,7 +400,9 @@ export function Composer(props: ComposerProps) {
               ? t('Message ', '发送消息给 ') + props.recipient + '…'
               : active
                 ? t('Write a follow-up to queue…', '写下下一条待发消息…')
-                : t('Message Saturn or drop a text file…', '给 Saturn 发消息，或拖入文本文件…')
+                : !imageProblem
+                  ? t('Message Saturn or drop images and text…', '给 Saturn 发消息，或拖入图片和文本…')
+                  : t('Message Saturn or drop a text file…', '给 Saturn 发消息，或拖入文本文件…')
           }
           readOnly={draft.pending || !canSubmit}
           onPaste={(e) => {
@@ -362,7 +429,7 @@ export function Composer(props: ComposerProps) {
             hidden
             multiple
             type="file"
-            accept={extensions}
+            accept={imageProblem ? extensions : extensions + ',image/png,image/jpeg,image/webp'}
             ref={picker}
             onChange={(e) => {
               attach(Array.from(e.target.files ?? []));
@@ -424,7 +491,7 @@ export function Composer(props: ComposerProps) {
               className="primary"
               aria-label={label}
               title={label}
-              disabled={locked || !text || (active && (!queue || unavailable))}
+              disabled={locked || !canSend || (active && (!queue || unavailable))}
             >
               <svg
                 width="18"
@@ -441,12 +508,20 @@ export function Composer(props: ComposerProps) {
             </button>
           </div>
         </div>
+        {imageWarning && (
+          <div role="alert" className="form-error">
+            {imageWarning}
+          </div>
+        )}
         {draft.error && (
           <div className="form-error" role="alert">
             {draft.error}
           </div>
         )}
       </form>
+      {preview && draft.files.includes(preview) && (
+        <FilePreview file={preview} close={() => show(undefined)} />
+      )}
     </div>
   );
 }

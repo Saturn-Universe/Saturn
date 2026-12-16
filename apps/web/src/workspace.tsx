@@ -616,7 +616,7 @@ export function Workspace({
     if (currentRoot.current === root) void refresh();
     return { workspaceId, sessionId: result.sessionId };
   }
-  async function submit(text: string, effort?: string) {
+  async function submit(text: string, effort?: string, images?: { name: string; base64: string }[]) {
     if (currentSession.current !== id || currentRoot.current !== root || agentSession.current) return false;
     if (prefs.current.missing) return false;
     let sessionId = id;
@@ -640,7 +640,7 @@ export function Workspace({
           input: {
             workspaceId,
             sessionId,
-            content: [{ type: 'text', text }],
+            content: text ? [{ type: 'text', text }] : [],
             ...(!member
               ? {
                   ...(model ? { profile: model } : {}),
@@ -652,7 +652,7 @@ export function Workspace({
               : {}),
           },
         },
-        providerId ? { providerId } : {},
+        providerId ? { providerId } : images?.length ? { images } : {},
       );
       if (version !== generation.current) return true;
       if (reply.warnings?.length)
@@ -1049,6 +1049,7 @@ export function Workspace({
                       onModelChange={(value) => prefs.chooseModel(value)}
                       efforts={efforts}
                       suggestion={worker ? undefined : suggestion}
+                      images={!!(model ? host.profiles?.find((p) => p.name === model)?.images : host.images)}
                       onSubmit={worker ? steer : submit}
                       onStop={() =>
                         void action(async () => {

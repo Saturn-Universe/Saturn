@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright';
@@ -31,7 +32,7 @@ try {
     author: 'main',
     byteLength: Buffer.byteLength(contents),
     readable: true,
-    sha256: 'a'.repeat(64),
+    sha256: createHash('sha256').update(contents).digest('hex'),
   };
   let deny = false;
   await page.addInitScript(() =>
