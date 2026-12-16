@@ -208,6 +208,7 @@ const sessionList = z
       id,
       workspaceId: id,
       title: z.string(),
+      folder: z.enum(['active', 'archived', 'removed']).optional(),
       status: z.string(),
       createdAt: z.string(),
       updatedAt: z.string(),

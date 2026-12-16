@@ -304,8 +304,24 @@ const commandSchema = z.discriminatedUnion('type', [
     summary: z.string().trim().min(1).max(4096).optional(),
   }),
   z.strictObject({ type: z.literal('session.usage'), sessionId: brandedId<'session'>() }),
+  z
+    .strictObject({
+      type: z.literal('session.update'),
+      sessionId: brandedId<'session'>(),
+      title: z
+        .string()
+        .trim()
+        .min(1)
+        .max(256)
+        .regex(/^[^\x00-\x1f\x7f]+$/)
+        .optional(),
+      folder: z.enum(['active', 'archived', 'removed']).optional(),
+    })
+    .refine(({ title, folder }) => title !== undefined || folder !== undefined),
   z.strictObject({
     type: z.literal('session.list'),
+    folder: z.enum(['active', 'archived', 'removed', 'all']).optional(),
+    search: z.string().trim().max(256).optional(),
     workspaceId: brandedId<'workspace'>().optional(),
     limit: z.number().int().min(1).max(MAX_SESSION_LIST_LIMIT).optional(),
     offset: z.number().int().nonnegative().optional(),

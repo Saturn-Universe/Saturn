@@ -2493,7 +2493,15 @@ export type HostCommand =
     }
   | { readonly type: 'session.usage'; readonly sessionId: SessionId }
   | {
+      readonly type: 'session.update';
+      readonly sessionId: SessionId;
+      readonly title?: string;
+      readonly folder?: SessionFolder;
+    }
+  | {
       readonly type: 'session.list';
+      readonly folder?: SessionFolder | 'all';
+      readonly search?: string;
       readonly workspaceId?: WorkspaceId;
       readonly limit?: number;
       readonly offset?: number;
@@ -2558,7 +2566,9 @@ export interface SessionDetails extends Session {
   readonly todos: readonly TodoItem[];
 }
 
+export type SessionFolder = 'active' | 'archived' | 'removed';
 export interface SessionListItem {
+  readonly folder?: SessionFolder | undefined;
   readonly id: string;
   readonly workspaceId: string;
   readonly title: string;

@@ -118,6 +118,21 @@ export function orgRpc(store: OrgStore) {
       case 'workspace.create':
         write();
         return call({ type: 'workspace.create', rootUri: pathToFileURL(root).href }, true);
+      case 'session.queue':
+        session(command.sessionId);
+        if (command.replace) write();
+        return call(command, !!command.replace);
+      case 'session.update': {
+        write();
+        session(command.sessionId);
+        const reply = await call(command, true);
+        if (reply.ok)
+          store.audit('session', member.id, 'session.update', command.sessionId, {
+            renamed: command.title !== undefined,
+            folder: command.folder,
+          });
+        return reply;
+      }
       case 'session.list': {
         const owned = new Set(store.sessions(root, member.id));
         const selected = [];
