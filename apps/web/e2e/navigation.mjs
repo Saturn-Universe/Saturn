@@ -161,9 +161,36 @@ try {
     assert.ok((await mark.getAttribute('src')).includes('saturn-wordmark-' + variant));
     await button('Toggle theme').click();
   }
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.locator('.inspection').waitFor({ state: 'detached' });
+  const starter = await page.locator('.starters button').last().boundingBox();
+  const composer = await page.locator('.composer').boundingBox();
+  assert.ok(starter.y + starter.height <= composer.y);
+  assert.ok(composer.y + composer.height <= 568);
+  await page.setViewportSize({ width: 1366, height: 768 });
+  await button('Toggle context').click();
+  await page.locator('.inspection').waitFor();
   await page.locator('.starters button').first().click();
   assert.equal(await page.locator('.composer textarea').inputValue(), 'Summarize this week’s changes');
   await page.locator('.composer textarea').fill('');
+  assert.ok(
+    await page
+      .locator('.navigation .navigation-item')
+      .first()
+      .evaluate((el) => {
+        const icon = el.querySelector('svg').getBoundingClientRect();
+        const button = el.getBoundingClientRect();
+        return Math.abs(icon.y + icon.height / 2 - button.y - button.height / 2) < 1;
+      }),
+  );
+  const row = second.locator('..');
+  const menu = row.locator('.sc-menu');
+  const hover = () =>
+    row.evaluate(async (el) => {
+      await Promise.allSettled(el.getAnimations({ subtree: true }).map((a) => a.finished));
+      const ink = getComputedStyle(el, '::before');
+      return [ink.opacity, ink.width, ink.height, getComputedStyle(el.querySelector('.sc-menu')).opacity];
+    });
   for (const theme of ['obsidian', 'ivory']) {
     if (theme === 'ivory') await button('Toggle theme').click();
     await first.click();
@@ -172,11 +199,18 @@ try {
     const reads = historyReads;
     await first.click();
     await second.hover();
+    const full = await hover();
+    assert.equal(full[0], '1');
+    assert.equal(full[3], '1');
+    await menu.hover();
+    assert.deepEqual(await hover(), full);
+    assert.equal(await menu.evaluate((el) => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)');
     assert.notEqual((await style(second)).background, active.background);
     assert.deepEqual(await style(first), active);
     assert.equal(historyReads, reads);
     assert.equal(active.indicator, '2px');
     await second.click();
+    assert.equal((await hover())[0], '0');
     assert.equal(await first.evaluate((el) => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)');
     await page.getByText('Message id1', { exact: true }).waitFor();
     assert.deepEqual(await style(second), active);
@@ -236,11 +270,29 @@ try {
     await tabs.evaluate((el) => getComputedStyle(el, '::after').transitionTimingFunction.split(',')[0]),
     'linear',
   );
+  const track = await tabs.evaluate(async (el) => {
+    await Promise.allSettled(el.getAnimations({ subtree: true }).map((a) => a.finished));
+    const css = getComputedStyle(el, '::after');
+    const matrix = new DOMMatrix(css.transform);
+    const current = el.querySelector('[aria-selected=true]');
+    return [
+      css.transitionProperty,
+      Math.abs(matrix.e - current.offsetLeft),
+      Math.abs(matrix.a * parseFloat(css.width) - current.offsetWidth),
+    ];
+  });
+  assert.equal(track[0], 'transform');
+  assert.ok(track[1] < 1 && track[2] < 1);
   await page.getByRole('tab', { name: '外观' }).click();
   await select('语言').click();
+  await page.keyboard.press('Escape');
+  assert.ok(await select('语言').evaluate((el) => el === document.activeElement));
+  await select('语言').click();
   await page.getByRole('option', { name: 'English' }).click();
-  await button('Close dialog').click();
   await page.emulateMedia({ reducedMotion: 'reduce' });
+  assert.equal(await tabs.evaluate((el) => getComputedStyle(el, '::after').transitionDuration), '0s');
+  await button('Close dialog').click();
+  assert.equal(await row.evaluate((el) => getComputedStyle(el, '::before').transitionDuration), '0s');
   assert.equal(await first.evaluate((el) => getComputedStyle(el).transitionDuration), '0s');
   await page.setViewportSize({ width: 800, height: 760 });
   await page.locator('.inspection').waitFor({ state: 'detached' });
@@ -269,6 +321,14 @@ try {
     await page.locator('dialog').waitFor({ state: 'hidden' });
   }
   await button('Open navigation').click();
+  await page.setViewportSize({ width: 320, height: 568 });
+  const footer = page.locator('.sidebar-footer');
+  const baseline = await footer.boundingBox();
+  const rail = page.locator('.rail-navigation');
+  await rail.evaluate((el) => (el.scrollTop = el.scrollHeight));
+  assert.ok(await rail.evaluate((el) => el.scrollTop > 0));
+  assert.deepEqual(await footer.boundingBox(), baseline);
+  assert.ok(baseline.y + baseline.height <= 568);
   await page.setViewportSize({ width: 1440, height: 860 });
   await first.waitFor();
   await page.locator('dialog').waitFor({ state: 'detached' });

@@ -138,6 +138,8 @@ try {
   await detail.waitFor();
   await visible('Notes revision 1');
   await page.locator('[data-task-agent="atlas"]').waitFor();
+  const top = detail.locator('.task-top');
+  const anchor = await top.boundingBox();
   revision++;
   socket.send(
     JSON.stringify({ type: 'events', events: [{ type: 'workspace.events', result: { records: [] } }] }),
@@ -157,6 +159,7 @@ try {
   await tab('Call tree');
   await visible('↳ #2');
   await tab('Order');
+  assert.deepEqual(await top.boundingBox(), anchor);
   const search = detail.locator('[data-trace-search]');
   await search.fill('notes.md');
   assert.equal(await detail.locator('[data-trace-row]').count(), 1);
@@ -166,14 +169,18 @@ try {
   await detail.locator('.trace-empty button').click();
   assert.equal(await detail.locator('[data-trace-row]').count(), 3);
   await tab('Facts');
+  assert.deepEqual(await top.boundingBox(), anchor);
   await visible('First note');
   await tab('Outputs');
+  assert.deepEqual(await top.boundingBox(), anchor);
   await visible('notes.md');
   await detail.getByRole('button', { name: 'Load event details' }).click();
   await detail.getByRole('button', { name: 'Refresh details' }).waitFor();
   await visible('notes.md');
   await tab('Settings');
+  assert.deepEqual(await top.boundingBox(), anchor);
   await tab('Orbit');
+  assert.deepEqual(await top.boundingBox(), anchor);
   await detail.getByRole('button', { name: 'Resume animation' }).click();
   await detail.getByRole('button', { name: 'Pause animation' }).click();
   await visible('Summarize meeting notes');
@@ -181,6 +188,7 @@ try {
   await visible('Atlas report r1');
   await page.locator('[data-task-agent="main"]').click();
   await tab('Cockpit');
+  assert.deepEqual(await top.boundingBox(), anchor);
   await tab('Conversation');
   await visible('Notes revision 2');
   await back();

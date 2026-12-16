@@ -142,3 +142,12 @@
     transition: none;
   }
 }
+
+@container (max-width:520px) {
+  .saturn-compose .compose-model:not(:has(+ .compose-effort)) {
+    max-width: calc(100% - 96px);
+  }
+  .saturn-compose .composer-actions:has(.stop-run) .compose-model:not(:has(+ .compose-effort)) {
+    max-width: calc(100% - 150px);
+  }
+}

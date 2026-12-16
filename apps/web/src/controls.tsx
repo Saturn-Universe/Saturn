@@ -320,16 +320,24 @@ export function Tabs<T extends string>({
   onChange: (value: T) => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
+  // Fresh item arrays from streaming updates should not reset a user's horizontal scroll.
+  const layout = JSON.stringify(items.map(({ value, label }) => [value, label]));
   useLayoutEffect(() => {
     const el = root.current!;
     const tab = el.querySelector<HTMLElement>('[aria-selected=true]');
     if (!tab) return;
+    const edges = () => {
+      el.toggleAttribute('data-before', el.scrollLeft > 1);
+      el.toggleAttribute('data-after', el.scrollWidth - el.scrollLeft - el.clientWidth > 1);
+    };
     const align = () => {
+      if (!tab.offsetWidth) return;
       el.style.setProperty('--sc-x', tab.offsetLeft + 'px');
-      el.style.setProperty('--sc-w', tab.offsetWidth + 'px');
-      if (tab.offsetLeft < el.scrollLeft) el.scrollLeft = tab.offsetLeft;
-      else if (tab.offsetLeft + tab.offsetWidth > el.scrollLeft + el.clientWidth)
-        el.scrollLeft = tab.offsetLeft + tab.offsetWidth - el.clientWidth;
+      el.style.setProperty('--sc-w', String(tab.offsetWidth));
+      if (tab.offsetLeft < el.scrollLeft + 10) el.scrollLeft = tab.offsetLeft - 10;
+      else if (tab.offsetLeft + tab.offsetWidth > el.scrollLeft + el.clientWidth - 10)
+        el.scrollLeft = tab.offsetLeft + tab.offsetWidth - el.clientWidth + 10;
+      edges();
 
       // A nested dialog may first render hidden. Animate only after the first visible measurement.
       if (tab.offsetWidth && !el.dataset.ready) {
@@ -341,8 +349,12 @@ export function Tabs<T extends string>({
     const observer = new ResizeObserver(align);
     observer.observe(el);
     el.querySelectorAll('button').forEach((b) => observer.observe(b));
-    return () => observer.disconnect();
-  }, [items, value]);
+    el.addEventListener('scroll', edges, { passive: true });
+    return () => {
+      observer.disconnect();
+      el.removeEventListener('scroll', edges);
+    };
+  }, [layout, value]);
   return (
     <div className="sc-tabs" role="tablist" aria-label={label} ref={root}>
       {items.map((item, i) => (
