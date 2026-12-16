@@ -4,6 +4,7 @@ import { useLocale } from './locale.js';
 import './task-evidence.css';
 
 interface Props {
+  capture?: (title: string, body: string) => void;
   kind: 'facts' | 'outputs';
   messages: HistoryMessage[];
   sessionId: string;
@@ -132,7 +133,7 @@ export function TaskEvidence(props: Props) {
   );
 }
 
-function EvidencePanel({ messages, kind, sessionId, runId, root }: Props) {
+function EvidencePanel({ capture, messages, kind, sessionId, runId, root }: Props) {
   const { t } = useLocale();
   const isFacts = kind === 'facts';
   const [selection, select] = useState('');
@@ -365,6 +366,25 @@ function EvidencePanel({ messages, kind, sessionId, runId, root }: Props) {
                   {fact.id} · {confidence(fact.confidence)}
                 </small>
                 <h4>{fact.summary}</h4>
+                {capture && (
+                  <button
+                    className="secondary"
+                    onClick={() =>
+                      capture(
+                        fact.summary.slice(0, 120),
+                        [
+                          fact.summary,
+                          fact.evidence,
+                          'Run ' + runId + ' · ' + fact.id + ' · ' + fact.source.id,
+                        ]
+                          .filter(Boolean)
+                          .join('\n\n'),
+                      )
+                    }
+                  >
+                    {t('Create note from fact', '从事实创建笔记')}
+                  </button>
+                )}
                 {fact.evidence && (
                   <>
                     <small>{t('Evidence', '证据')}</small>
