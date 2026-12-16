@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
-import type { FormEvent, ReactNode } from 'react';
+import { useEffect, useState } from 'react';
+import type { FormEvent } from 'react';
+import { Dialog, SearchSelect, Tabs } from './controls.js';
+import { useLocale } from './locale.js';
 import { request } from './api.js';
 import type { ProviderChoice, Role } from './api.js';
 
@@ -49,36 +51,13 @@ type AuditPage = { entries: Audit[]; nextBefore?: number };
 type Tab = 'Members' | 'Providers' | 'Budgets' | 'Operations audit' | 'Session audit';
 
 const budgetFields = [
-  ['dailyTokenLimit', 'Daily token limit'],
-  ['monthlyTokenLimit', 'Monthly token limit'],
-  ['dailyCostLimitUsd', 'Daily cost limit (USD)'],
-  ['monthlyCostLimitUsd', 'Monthly cost limit (USD)'],
-  ['perTaskBudgetCapUsd', 'Per-task cap (USD)'],
+  ['dailyTokenLimit', 'Daily token limit', '每日词元上限'],
+  ['monthlyTokenLimit', 'Monthly token limit', '每月词元上限'],
+  ['dailyCostLimitUsd', 'Daily cost limit (USD)', '每日费用上限（美元）'],
+  ['monthlyCostLimitUsd', 'Monthly cost limit (USD)', '每月费用上限（美元）'],
+  ['perTaskBudgetCapUsd', 'Per-task cap (USD)', '单任务费用上限（美元）'],
 ] as const;
 
-function Dialog({ title, children, close }: { title: string; children: ReactNode; close: () => void }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    ref.current?.showModal();
-  }, []);
-  return (
-    <dialog
-      ref={ref}
-      onCancel={(event) => {
-        event.preventDefault();
-        close();
-      }}
-    >
-      <header>
-        <h2>{title}</h2>
-        <button className="icon-button" aria-label="Close dialog" onClick={close}>
-          ×
-        </button>
-      </header>
-      {children}
-    </dialog>
-  );
-}
 function Field({
   label,
   name,
@@ -108,27 +87,33 @@ function Field({
   );
 }
 function BudgetFields({ value, task = true }: { value: Budget; task?: boolean }) {
+  const { t } = useLocale();
   return (
     <div className="field-grid">
       {budgetFields
         .filter(([name]) => task || name !== 'perTaskBudgetCapUsd')
-        .map(([name, label]) => (
+        .map(([name, label, cn]) => (
           <Field
             key={name}
             name={name}
-            label={label}
+            label={t(label, cn)}
             type="number"
             value={value[name]}
             step={name.endsWith('TokenLimit') ? '1' : 'any'}
           />
         ))}
-      <label>
-        When over budget
-        <select name="budgetPolicy" defaultValue={value.budgetPolicy ?? 'block'}>
-          <option value="block">Block execution</option>
-          <option value="alert">Warn and continue</option>
-        </select>
-      </label>
+      <div className="sc-field">
+        <span>{t('When over budget', '超出预算时')}</span>
+        <SearchSelect
+          label={t('When over budget', '超出预算时')}
+          name="budgetPolicy"
+          defaultValue={value.budgetPolicy ?? 'block'}
+          options={[
+            { value: 'block', label: t('Block execution', '阻止运行') },
+            { value: 'alert', label: t('Warn and continue', '提醒并继续') },
+          ]}
+        />
+      </div>
     </div>
   );
 }
@@ -141,19 +126,20 @@ function budgetValues(form: FormData) {
   ]);
 }
 function PolicyFields({ value, providers }: { value: Policy; providers: Provider[] }) {
+  const { t } = useLocale();
   return (
     <>
       <label>
-        Workspace directories{' '}
+        {t('Workspace directories', '工作区目录')}
         <textarea
           name="allowedWorkspaces"
           rows={2}
           defaultValue={value.allowedWorkspaces?.join('\n')}
-          placeholder="One absolute path per line"
+          placeholder={t('One absolute path per line', '每行填写一个绝对路径')}
         />
       </label>
       <label>
-        Allowed Modes{' '}
+        {t('Allowed Modes', '可用 Mode')}
         <textarea
           name="allowedModes"
           rows={2}
@@ -162,7 +148,7 @@ function PolicyFields({ value, providers }: { value: Policy; providers: Provider
         />
       </label>
       <fieldset>
-        <legend>Allowed Providers</legend>
+        <legend>{t('Allowed Providers', '可用模型服务')}</legend>
         {providers
           .filter((item) => !item.ownerId)
           .map((provider) => (
@@ -176,11 +162,13 @@ function PolicyFields({ value, providers }: { value: Policy; providers: Provider
               {provider.label} · {provider.modelId}
             </label>
           ))}
-        {!providers.some((item) => !item.ownerId) && <p className="muted">No organization Providers</p>}
+        {!providers.some((item) => !item.ownerId) && (
+          <p className="muted">{t('No organization Providers', '暂无组织模型服务')}</p>
+        )}
       </fieldset>
       <label className="check-row">
         <input type="checkbox" name="allowCustomProvider" defaultChecked={value.allowCustomProvider} />
-        Allow member-managed Providers
+        {t('Allow member-managed Providers', '允许成员自行管理模型服务')}
       </label>
     </>
   );
@@ -199,14 +187,19 @@ function policyValues(form: FormData) {
   };
 }
 function Spend({ usage }: { usage?: Usage | undefined }) {
+  const { t } = useLocale();
   if (!usage) return null;
   return (
     <div className="cost-pair">
       {(['daily', 'monthly'] as const).map((key) => (
         <div key={key}>
-          <span>{key === 'daily' ? 'Today (UTC)' : 'This month (UTC)'}</span>
+          <span>
+            {key === 'daily' ? t('Today (UTC)', '今日 (UTC)') : t('This month (UTC)', '本月 (UTC)')}
+          </span>
           <strong>${usage[key].cost.toFixed(4)}</strong>
-          <small>{usage[key].tokens.toLocaleString()} tokens</small>
+          <small>
+            {usage[key].tokens.toLocaleString()} {t('tokens', '词元')}
+          </small>
         </div>
       ))}
     </div>
@@ -214,6 +207,17 @@ function Spend({ usage }: { usage?: Usage | undefined }) {
 }
 
 export function Organization({ onPolicyChange }: { onPolicyChange: () => void }) {
+  const { t } = useLocale();
+
+  const roles = [
+    { value: 'member', label: t('Member', '成员') },
+    { value: 'viewer', label: t('Viewer', '只读成员') },
+    { value: 'org_admin', label: t('Administrator', '管理员') },
+  ];
+  const statuses = [
+    { value: 'active', label: t('Active', '启用') },
+    { value: 'disabled', label: t('Disabled', '已停用') },
+  ];
   const [tab, setTab] = useState<Tab>('Members');
   const [members, setMembers] = useState<Member[]>([]);
   const [providers, setProviders] = useState<Provider[]>([]);
@@ -277,7 +281,7 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
         onPolicyChange();
       }
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Request failed');
+      setError(reason instanceof Error ? reason.message : t('Request failed', '请求失败'));
     } finally {
       setBusy(false);
     }
@@ -298,46 +302,47 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
     <div className="org-view">
       <div className="org-heading">
         <div>
-          <h1>{settings?.name ?? 'Organization'}</h1>
+          <h1>{settings?.name ?? t('Organization', '组织')}</h1>
         </div>
         <button className="secondary" onClick={() => setRevision((value) => value + 1)}>
-          Refresh
+          {t('Refresh', '刷新')}
         </button>
       </div>
-      <nav className="tab-list" aria-label="Organization">
-        {(['Members', 'Providers', 'Budgets', 'Operations audit', 'Session audit'] as const).map((item) => (
-          <button
-            key={item}
-            aria-current={tab === item ? 'page' : undefined}
-            onClick={() => {
-              setTab(item);
-              setError('');
-              setAudit({ entries: [] });
-              setFilter('');
-            }}
-          >
-            {item}
-          </button>
-        ))}
-      </nav>
+      <Tabs<Tab>
+        label={t('Organization', '组织管理')}
+        items={[
+          { value: 'Members', label: t('Members', '成员') },
+          { value: 'Providers', label: t('Providers', '模型服务') },
+          { value: 'Budgets', label: t('Budgets', '预算') },
+          { value: 'Operations audit', label: t('Operations audit', '操作审计') },
+          { value: 'Session audit', label: t('Session audit', '会话审计') },
+        ]}
+        value={tab}
+        onChange={(item) => {
+          setTab(item);
+          setError('');
+          setAudit({ entries: [] });
+          setFilter('');
+        }}
+      />
       {!member && !provider && !reset && errorBox}
       {tab === 'Members' && (
         <>
           <div className="section-heading">
-            <h2>Members</h2>
+            <h2>{t('Members', '成员')}</h2>
             <button className="primary" onClick={() => setMember('new')}>
-              Add member
+              {t('Add member', '添加成员')}
             </button>
           </div>
           <div className="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Account</th>
-                  <th>Role</th>
-                  <th>Status</th>
-                  <th>Daily usage</th>
-                  <th>Actions</th>
+                  <th>{t('Account', '账号')}</th>
+                  <th>{t('Role', '角色')}</th>
+                  <th>{t('Status', '状态')}</th>
+                  <th>{t('Daily usage', '今日用量')}</th>
+                  <th>{t('Actions', '管理')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -347,15 +352,17 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
                       <strong>{item.displayName}</strong>
                       <small>{item.username}</small>
                     </td>
-                    <td>{item.role}</td>
+                    <td>{roles.find((role) => role.value === item.role)?.label ?? item.role}</td>
                     <td>
-                      {item.status}
-                      {item.mustChangePassword && item.status === 'active' ? ' · Initial password' : ''}
+                      {statuses.find((status) => status.value === item.status)?.label ?? item.status}
+                      {item.mustChangePassword && item.status === 'active'
+                        ? t(' · Initial password', ' · 待改密')
+                        : ''}
                     </td>
                     <td>
                       {item.usage
                         ? item.usage.daily.tokens.toLocaleString() +
-                          ' tokens · $' +
+                          t(' tokens · $', ' 词元 · $') +
                           item.usage.daily.cost.toFixed(4)
                         : '—'}
                     </td>
@@ -366,7 +373,7 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
                           setMember(item);
                         }}
                       >
-                        Edit
+                        {t('Edit', '编辑')}
                       </button>
                       <button
                         onClick={() => {
@@ -374,7 +381,7 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
                           setReset(item);
                         }}
                       >
-                        Reset password
+                        {t('Reset password', '重置密码')}
                       </button>
                     </td>
                   </tr>
@@ -387,19 +394,19 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
       {tab === 'Providers' && (
         <>
           <div className="section-heading">
-            <h2>Providers</h2>
+            <h2>{t('Providers', '模型服务')}</h2>
             <button className="primary" onClick={() => setProvider('new')}>
-              Add Provider
+              {t('Add Provider', '添加服务')}
             </button>
           </div>
           <div className="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Provider</th>
-                  <th>Model</th>
-                  <th>Endpoint</th>
-                  <th>Actions</th>
+                  <th>{t('Provider', '服务商')}</th>
+                  <th>{t('Model', '模型')}</th>
+                  <th>{t('Endpoint', '服务地址')}</th>
+                  <th>{t('Actions', '管理')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -407,7 +414,9 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
                   <tr key={item.id}>
                     <td>
                       <strong>{item.label}</strong>
-                      <small>{item.ownerId ? 'Member-managed' : 'Organization'}</small>
+                      <small>
+                        {item.ownerId ? t('Member-managed', '成员管理') : t('Organization', '组织')}
+                      </small>
                     </td>
                     <td>{item.modelId}</td>
                     <td>{item.baseURL}</td>
@@ -418,7 +427,7 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
                           setProvider(item);
                         }}
                       >
-                        Edit
+                        {t('Edit', '编辑')}
                       </button>
                     </td>
                   </tr>
@@ -439,10 +448,10 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
               })
             }
           >
-            <h2>Organization limits</h2>
+            <h2>{t('Organization limits', '组织预算上限')}</h2>
             <BudgetFields value={settings.budget} task={false} />
             <button className="primary" disabled={busy}>
-              Save limits
+              {t('Save limits', '保存上限')}
             </button>
           </form>
           <form
@@ -455,11 +464,11 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
               })
             }
           >
-            <h2>Defaults for new members</h2>
+            <h2>{t('Defaults for new members', '新成员默认策略')}</h2>
             <PolicyFields value={settings.defaults} providers={providers} />
             <BudgetFields value={settings.defaults} />
             <button className="primary" disabled={busy}>
-              Save defaults
+              {t('Save defaults', '保存默认策略')}
             </button>
           </form>
         </>
@@ -480,34 +489,34 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
               setRevision((value) => value + 1);
             }}
           >
-            <Field label="Action" name="action" />
-            <Field label="Target" name="target" />
-            <label>
-              Member
-              <select name="memberId">
-                <option value="">All members</option>
-                {members.map((item) => (
-                  <option value={item.id} key={item.id}>
-                    {item.username}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <Field label="From (UTC)" name="from" type="date" />
-            <Field label="Through (UTC)" name="through" type="date" />
+            <Field label={t('Action', '操作')} name="action" />
+            <Field label={t('Target', '对象')} name="target" />
+            <div className="sc-field">
+              <span>{t('Member', '成员')}</span>
+              <SearchSelect
+                label={t('Member', '成员')}
+                name="memberId"
+                options={[
+                  { value: '', label: t('All members', '所有成员') },
+                  ...members.map((item) => ({ value: item.id, label: item.username })),
+                ]}
+              />
+            </div>
+            <Field label={t('From (UTC)', '开始日期 (UTC)')} name="from" type="date" />
+            <Field label={t('Through (UTC)', '结束日期 (UTC)')} name="through" type="date" />
             <button type="submit" className="secondary">
-              Filter
+              {t('Filter', '筛选')}
             </button>
           </form>
           <div className="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Time</th>
-                  <th>Member</th>
-                  <th>Action</th>
-                  <th>Target</th>
-                  <th>Details</th>
+                  <th>{t('Time', '时间')}</th>
+                  <th>{t('Member', '成员')}</th>
+                  <th>{t('Action', '操作')}</th>
+                  <th>{t('Target', '对象')}</th>
+                  <th>{t('Details', '详情')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -522,7 +531,7 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
                     <td>
                       {Object.keys(entry.detail).length > 0 && (
                         <details>
-                          <summary>View</summary>
+                          <summary>{t('View', '查看')}</summary>
                           <pre>{JSON.stringify(entry.detail, null, 2)}</pre>
                         </details>
                       )}
@@ -532,7 +541,7 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
               </tbody>
             </table>
           </div>
-          {!audit.entries.length && <p className="muted">No audit entries</p>}
+          {!audit.entries.length && <p className="muted">{t('No audit entries', '暂无审计记录')}</p>}
           {audit.nextBefore && (
             <button
               className="secondary"
@@ -546,13 +555,16 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
                 }, false)
               }
             >
-              Older entries
+              {t('Older entries', '加载更早的记录')}
             </button>
           )}
         </>
       )}
       {member && (
-        <Dialog title={selected ? 'Edit member' : 'Add member'} close={() => setMember(undefined)}>
+        <Dialog
+          title={selected ? t('Edit member', '编辑成员') : t('Add member', '添加成员')}
+          close={() => setMember(undefined)}
+        >
           <form
             className="management-form"
             onSubmit={(event) =>
@@ -573,38 +585,46 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
           >
             {errorBox}
             <div className="field-grid">
-              {!selected && <Field label="Username" name="username" required />}
-              <Field label="Display name" name="displayName" required value={selected?.displayName} />
-              <label>
-                Role
-                <select name="role" defaultValue={selected?.role ?? 'member'}>
-                  <option value="member">Member</option>
-                  <option value="viewer">Viewer</option>
-                  <option value="org_admin">Administrator</option>
-                </select>
-              </label>
+              {!selected && <Field label={t('Username', '用户名')} name="username" required />}
+              <Field
+                label={t('Display name', '显示名称')}
+                name="displayName"
+                required
+                value={selected?.displayName}
+              />
+              <div className="sc-field">
+                <span>{t('Role', '角色')}</span>
+                <SearchSelect
+                  label={t('Role', '角色')}
+                  name="role"
+                  defaultValue={selected?.role ?? 'member'}
+                  options={roles}
+                />
+              </div>
               {selected && (
-                <label>
-                  Status
-                  <select name="status" defaultValue={selected.status}>
-                    <option value="active">Active</option>
-                    <option value="disabled">Disabled</option>
-                  </select>
-                </label>
+                <div className="sc-field">
+                  <span>{t('Status', '状态')}</span>
+                  <SearchSelect
+                    label={t('Status', '状态')}
+                    name="status"
+                    defaultValue={selected.status}
+                    options={statuses}
+                  />
+                </div>
               )}
             </div>
             <PolicyFields value={selected ?? settings?.defaults ?? {}} providers={providers} />
             {selected && <Spend usage={selected.usage} />}
             <BudgetFields value={selected ?? settings?.defaults ?? {}} />
             <button className="primary" disabled={busy}>
-              {selected ? 'Save member' : 'Create member'}
+              {selected ? t('Save member', '保存成员') : t('Create member', '创建成员')}
             </button>
           </form>
         </Dialog>
       )}
       {provider && (
         <Dialog
-          title={selectedProvider ? 'Edit Provider' : 'Add Provider'}
+          title={selectedProvider ? t('Edit Provider', '编辑服务') : t('Add Provider', '添加服务')}
           close={() => setProvider(undefined)}
         >
           <form
@@ -634,25 +654,40 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
           >
             {errorBox}
             <div className="field-grid">
-              <Field label="Name" name="label" value={selectedProvider?.label} required />
-              <Field label="Model ID" name="modelId" value={selectedProvider?.modelId} required />
-              <label>
-                Protocol
-                <select name="protocol" defaultValue={selectedProvider?.protocol ?? 'openai-responses'}>
-                  {['openai-responses', 'openai-chat', 'anthropic', 'gemini'].map((value) => (
-                    <option key={value}>{value}</option>
-                  ))}
-                </select>
-              </label>
-              <Field label="Base URL" name="baseURL" type="url" value={selectedProvider?.baseURL} required />
+              <Field label={t('Name', '名称')} name="label" value={selectedProvider?.label} required />
               <Field
-                label={selectedProvider ? 'Replace API key' : 'API key'}
+                label={t('Model ID', '模型 ID')}
+                name="modelId"
+                value={selectedProvider?.modelId}
+                required
+              />
+              <div className="sc-field">
+                <span>{t('Protocol', '协议')}</span>
+                <SearchSelect
+                  label={t('Protocol', '协议')}
+                  name="protocol"
+                  defaultValue={selectedProvider?.protocol ?? 'openai-responses'}
+                  options={['openai-responses', 'openai-chat', 'anthropic', 'gemini'].map((value) => ({
+                    value,
+                    label: value,
+                  }))}
+                />
+              </div>
+              <Field
+                label={t('Base URL', '服务地址')}
+                name="baseURL"
+                type="url"
+                value={selectedProvider?.baseURL}
+                required
+              />
+              <Field
+                label={selectedProvider ? t('Replace API key', '替换 API 密钥') : t('API key', 'API 密钥')}
                 name="apiKey"
                 type="password"
                 required={!selectedProvider}
               />
               <Field
-                label="Context window"
+                label={t('Context window', '上下文窗口')}
                 name="contextWindow"
                 type="number"
                 required
@@ -660,7 +695,7 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
                 value={selectedProvider?.contextWindow ?? 128000}
               />
               <Field
-                label="Max output tokens"
+                label={t('Max output tokens', '最大输出词元数')}
                 name="maxOutputTokens"
                 type="number"
                 required
@@ -668,14 +703,14 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
                 value={selectedProvider?.maxOutputTokens ?? 16384}
               />
               <Field
-                label="Input USD / million"
+                label={t('Input USD / million', '输入价格（美元 / 百万词元）')}
                 name="inputPerMillion"
                 type="number"
                 required
                 value={selectedProvider?.inputPerMillion}
               />
               <Field
-                label="Output USD / million"
+                label={t('Output USD / million', '输出价格（美元 / 百万词元）')}
                 name="outputPerMillion"
                 type="number"
                 required
@@ -683,15 +718,20 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
               />
             </div>
             <button className="primary" disabled={busy}>
-              Save Provider
+              {t('Save Provider', '保存服务')}
             </button>
           </form>
         </Dialog>
       )}
       {reset && (
-        <Dialog title="Reset password" close={() => setReset(undefined)}>
+        <Dialog title={t('Reset password', '重置密码')} close={() => setReset(undefined)}>
           {errorBox}
-          <p>All active sessions for {reset.displayName} will be signed out.</p>
+          <p>
+            {t(
+              `All active sessions for ${reset.displayName} will be signed out.`,
+              `将退出 ${reset.displayName} 的全部活跃会话。`,
+            )}
+          </p>
           <button
             className="primary"
             disabled={busy}
@@ -708,14 +748,14 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
               })
             }
           >
-            Generate temporary password
+            {t('Generate temporary password', '生成临时密码')}
           </button>
         </Dialog>
       )}
       {password && (
-        <Dialog title="One-time password" close={() => setPassword('')}>
+        <Dialog title={t('One-time password', '一次性密码')} close={() => setPassword('')}>
           <label>
-            Temporary password
+            {t('Temporary password', '临时密码')}
             <input readOnly value={password} onFocus={(event) => event.target.select()} />
           </label>
           <button
@@ -727,7 +767,7 @@ export function Organization({ onPolicyChange }: { onPolicyChange: () => void })
               );
             }}
           >
-            {copy ? 'Copied' : 'Copy password'}
+            {copy ? t('Copied', '已复制') : t('Copy password', '复制密码')}
           </button>
         </Dialog>
       )}

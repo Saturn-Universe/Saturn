@@ -1,3 +1,4 @@
+import { useLocale } from './locale.js';
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -18,6 +19,7 @@ function AccessForm({
   logout: () => void;
 }) {
   const [error, setError] = useState('');
+  const { t, language, change: choose } = useLocale();
   const [pending, setPending] = useState(false);
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -39,20 +41,23 @@ function AccessForm({
     <main className="access">
       <div className="access-top">
         <Brand />
+        <button className="secondary" onClick={() => choose(language === 'en' ? 'zh-CN' : 'en')}>
+          {language === 'en' ? '中文' : 'English'}
+        </button>
         <ThemeButton />
       </div>
       <div className="access-card">
         <img src="/saturn.svg" alt="" />
-        <h1>{change ? 'Choose a new password' : 'Sign in to Saturn'}</h1>
+        <h1>{change ? t('Choose a new password', '设置新密码') : t('Sign in to Saturn', '登录 Saturn')}</h1>
         <form onSubmit={(event) => void submit(event)}>
           {!change && (
             <label>
-              Username
+              {t('Username', '用户名')}
               <input name="username" autoComplete="username" required />
             </label>
           )}
           <label>
-            {change ? 'Temporary password' : 'Password'}
+            {change ? t('Temporary password', '临时密码') : t('Password', '密码')}
             <input
               name={change ? 'currentPassword' : 'password'}
               type="password"
@@ -62,14 +67,14 @@ function AccessForm({
           </label>
           {change && (
             <label>
-              New password
+              {t('New password', '新密码')}
               <input
                 name="newPassword"
                 type="password"
                 autoComplete="new-password"
                 minLength={12}
                 required
-                placeholder="At least 12 characters"
+                placeholder={t('At least 12 characters', '至少 12 个字符')}
               />
             </label>
           )}
@@ -79,11 +84,11 @@ function AccessForm({
             </p>
           )}
           <button className="primary" disabled={pending}>
-            {change ? 'Change password' : 'Sign in'}
+            {change ? t('Change password', '修改密码') : t('Sign in', '登录')}
           </button>
           {change && (
             <button className="secondary" type="button" onClick={logout}>
-              Sign out
+              {t('Sign out', '退出登录')}
             </button>
           )}
         </form>
@@ -93,6 +98,10 @@ function AccessForm({
 }
 
 function App() {
+  const { t, language, change: choose } = useLocale();
+  useEffect(() => {
+    document.documentElement.lang = language;
+  }, [language]);
   const theme = useUI((ui) => ui.theme);
   const setPage = useUI((ui) => ui.setPage);
   const [auth, setAuth] = useState<Auth>();
@@ -135,13 +144,16 @@ function App() {
       <main className="access">
         <div className="access-top">
           <Brand />
+          <button className="secondary" onClick={() => choose(language === 'en' ? 'zh-CN' : 'en')}>
+            {language === 'en' ? '中文' : 'English'}
+          </button>
           <ThemeButton />
         </div>
         <div className="access-card">
-          <p role="status">{error || 'Connecting…'}</p>
+          <p role="status">{error || t('Connecting…', '连接中…')}</p>
           {error && (
             <button className="secondary" onClick={() => void synchronize()}>
-              Reconnect
+              {t('Reconnect', '重新连接')}
             </button>
           )}
         </div>

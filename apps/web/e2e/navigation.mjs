@@ -6,7 +6,7 @@ const browser = await chromium.launch({
   channel: process.env.SATURN_TEST_BROWSER || (process.platform === 'win32' ? 'msedge' : 'chromium'),
 });
 try {
-  const page = await browser.newPage({ viewport: { width: 1366, height: 768 } });
+  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1366, height: 768 } });
   page.setDefaultTimeout(5000);
   const errors = [];
   let historyReads = 0;
@@ -24,7 +24,12 @@ try {
     let result;
     switch (command.type) {
       case 'host.status':
-        result = {};
+        result = {
+          availableModes: [
+            { ref: 'default@1', displayName: 'Default' },
+            { ref: 'research@1', displayName: 'Research' },
+          ],
+        };
         break;
       case 'session.list':
         result = Array.from({ length: 30 }, (_, i) => ({
@@ -89,6 +94,28 @@ try {
     assert.equal(await page.locator('.sessions [aria-current]').count(), 1);
     assert.ok(await page.locator('.sessions').evaluate((el) => el.scrollWidth <= el.clientWidth));
   }
+  const select = (label) => page.getByRole('button', { name: new RegExp('^' + label + ' ·') });
+  await select('Session mode').click();
+  await page.getByRole('combobox').fill('Research');
+  assert.equal(await page.getByRole('option').count(), 1);
+  await page.keyboard.press('Escape');
+  await button('Workspace menu').click();
+  await page.getByRole('menuitem', { name: 'Keyboard shortcuts' }).click();
+  const tabs = page.getByRole('tablist');
+  await page.getByRole('tab', { name: 'Shortcuts' }).focus();
+  await page.keyboard.press('Home');
+  await select('Language').click();
+  await page.getByRole('option', { name: '简体中文' }).click();
+  await page.getByRole('tab', { name: '工作区' }).click();
+  assert.equal(await tabs.locator('[aria-selected=true]').count(), 1);
+  assert.equal(
+    await tabs.evaluate((el) => getComputedStyle(el, '::after').transitionTimingFunction.split(',')[0]),
+    'linear',
+  );
+  await page.getByRole('tab', { name: '外观' }).click();
+  await select('语言').click();
+  await page.getByRole('option', { name: 'English' }).click();
+  await button('Close dialog').click();
   await page.emulateMedia({ reducedMotion: 'reduce' });
   assert.equal(await first.evaluate((el) => getComputedStyle(el).transitionDuration), '0s');
   await page.setViewportSize({ width: 800, height: 760 });

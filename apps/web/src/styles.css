@@ -856,3 +856,152 @@ dialog > :is(label, p, button) {
     border-radius: 0 0 0 12px;
   }
 }
+.mode-switch {
+  padding: 9px 0 6px;
+}
+.mode-switch .sc-choice {
+  width: 100%;
+  background: var(--panel);
+  border: 0;
+  min-height: 42px;
+}
+.rail-settings {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding-top: 5px;
+  border-top: 1px solid var(--line);
+}
+.rail-settings button:first-child {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 9px;
+  border-radius: 9px;
+}
+.rail-settings button:first-child:hover {
+  background: var(--hover);
+}
+.sidebar-footer {
+  margin: 0;
+  border: 0;
+  padding: 4px 9px 0;
+}
+.connection {
+  font-size: 11px;
+}
+.toolbar-actions {
+  align-items: center;
+  flex: none;
+}
+.toolbar-actions .sc-menu {
+  font-size: 12px;
+  letter-spacing: 2px;
+}
+.preferences {
+  min-height: min(315px, 60dvh);
+  padding-bottom: 10px;
+}
+.preferences h3 {
+  margin: 16px 0 9px;
+  font-weight: 600;
+}
+.preferences .sc-choice {
+  width: 100%;
+}
+.preferences .budget-summary {
+  margin-block: 20px;
+  align-items: center;
+  row-gap: 16px;
+}
+.preferences .budget-summary dd {
+  font-size: 13px;
+  color: var(--muted);
+}
+.theme-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.theme-grid button {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  text-align: left;
+  padding: 9px;
+  font-size: 13px;
+}
+.theme-grid button[aria-pressed='true'] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.swatch {
+  position: relative;
+  display: block;
+  height: 90px;
+  border-radius: 8px;
+  margin-bottom: 9px;
+  overflow: hidden;
+  background: linear-gradient(to right, #101115 26%, #16171b 26%);
+  color: #dad8d5;
+}
+.swatch.ivory {
+  background: linear-gradient(to right, #f5efe5 26%, #fffcf7 26%);
+  color: #504641;
+}
+.swatch i {
+  position: absolute;
+  top: 24%;
+  left: 34%;
+  width: 42%;
+  height: 5px;
+  background: currentColor;
+  opacity: 0.35;
+  border-radius: 6px;
+}
+.swatch i:nth-child(2) {
+  top: 40%;
+  width: 32%;
+}
+.swatch i:last-child {
+  left: 5%;
+  width: 16%;
+  height: 10px;
+  background: #e59261;
+  opacity: 0.8;
+}
+.access-top {
+  gap: 12px;
+}
+.access-top .brand {
+  margin-right: auto;
+}
+.thread,
+.inspection,
+.org-view {
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
+}
+.messages {
+  grid-template-columns: minmax(0, 1fr);
+}
+.message.user {
+  min-width: 0;
+}
+.toolbar {
+  flex: none;
+}
+@media (max-width: 620px) {
+  .theme-grid {
+    gap: 5px;
+  }
+  .theme-grid button {
+    font-size: 12px;
+  }
+  .swatch {
+    height: 62px;
+  }
+  .access-top .brand {
+    font-size: 19px;
+  }
+}

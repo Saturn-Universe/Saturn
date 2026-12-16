@@ -10,11 +10,11 @@ function savedTheme(): Theme {
 }
 export const useUI = create<{
   theme: Theme;
-  panel: 'context' | 'settings' | undefined;
+  panel: 'context' | undefined;
   menu: boolean;
   page: 'workspace' | 'organization';
   toggleTheme: () => void;
-  setPanel: (panel: 'context' | 'settings' | undefined) => void;
+  setPanel: (panel: 'context' | undefined) => void;
   setMenu: (menu: boolean) => void;
   setPage: (page: 'workspace' | 'organization') => void;
 }>((set) => ({
