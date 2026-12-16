@@ -228,6 +228,7 @@ export function Workspace({
   const member = auth.mode === 'org' ? auth.member : undefined;
   const admin = member?.role === 'org_admin';
   const viewer = member?.role === 'viewer';
+  const accountTitle = admin ? t('Organization', '组织管理') : t('My access', '我的权限');
   const roots = auth.mode === 'org' ? member?.allowedWorkspaces : auth.workspaces;
   const identity = member?.id ?? 'local';
   const savedWorkspace = 'saturn.root.' + identity;
@@ -402,18 +403,19 @@ export function Workspace({
     void refresh();
   }, [refresh]);
   useEffect(() => {
-    if (!member || !settingsOpen) return;
+    if (!member || !settingsOpen || section !== 'workspace') return;
+    setPersonal(undefined);
     let active = true;
     void request<Record<string, unknown>>('/api/org/me').then(
       (data) => {
-        if (active) setPersonal(data);
+        if (active && data.id === member.id && data.role === member.role) setPersonal(data);
       },
       () => {},
     );
     return () => {
       active = false;
     };
-  }, [member, settingsOpen]);
+  }, [member, settingsOpen, section]);
 
   useEffect(() => {
     if (!auth.authenticated || (member && !root)) return;
@@ -708,8 +710,10 @@ export function Workspace({
     return true;
   }
   const metrics = progress?.telemetry?.[agentId] ?? progress?.liveAgents?.[agentId];
+  const modeDenied = !!member?.allowedModes && (!selectedMode || !member.allowedModes.includes(selectedMode));
   const canSubmit = Boolean(
-    !viewer &&
+    !modeDenied &&
+      !viewer &&
       !hostLoading &&
       !hostError &&
       auth.authenticated &&
@@ -741,14 +745,14 @@ export function Workspace({
     <Shell
       modeRef={selectedMode}
       brand={<Brand />}
-      title={page === 'organization' && admin ? t('Organization', '组织管理') : currentTitle}
+      title={page === 'organization' && member ? accountTitle : currentTitle}
       workspace={{
         navigation: (
           <>
             <nav className="navigation" aria-label={t('Main', '主导航')}>
-              {admin && (
+              {member && (
                 <NavigationItem
-                  label={t('Organization', '组织管理')}
+                  label={accountTitle}
                   current={page === 'organization'}
                   onSelect={() => {
                     setManageProviders(false);
@@ -756,7 +760,7 @@ export function Workspace({
                   }}
                 />
               )}
-              {admin && (
+              {member && (
                 <NavigationItem
                   label={t('Workspace', '工作区')}
                   current={page === 'workspace' && !id && !taskMode}
@@ -782,6 +786,7 @@ export function Workspace({
               id={page === 'workspace' ? id : ''}
               viewer={viewer}
               busy={busy || !!hostError || !auth.authenticated}
+              canCreate={!member || (!!root && !!mode)}
               sessions={sessions}
               onRoot={switchRoot}
               onSelect={(session) => {
@@ -804,7 +809,7 @@ export function Workspace({
           </>
         ),
         content:
-          page === 'organization' && admin ? (
+          page === 'organization' && member ? (
             organization(manageProviders)
           ) : (
             <TaskWorkspace
@@ -982,6 +987,22 @@ export function Workspace({
                       </button>
                     </div>
                   ) : null}
+                  {member && !viewer && !hostLoading && root && (modeDenied || !member.providers?.length) && (
+                    <p className="muted">
+                      {modeDenied
+                        ? t('This Mode is not assigned.', '未获此 Mode 的使用权限。')
+                        : t('No provider assigned.', '尚未分配模型服务。')}{' '}
+                      <button
+                        className="secondary"
+                        onClick={() => {
+                          setManageProviders(!modeDenied);
+                          setPage('organization');
+                        }}
+                      >
+                        {accountTitle}
+                      </button>
+                    </p>
+                  )}
                   {worker && !canSteer ? null : viewer ? (
                     <p className="muted">{t('Read-only access', '仅可查看')}</p>
                   ) : (

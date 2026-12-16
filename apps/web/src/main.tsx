@@ -1,5 +1,5 @@
 import { useLocale } from './locale.js';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, useRef } from 'react';
 import type { FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { request } from './api.js';
@@ -106,15 +106,31 @@ function App() {
   const setPage = useUI((ui) => ui.setPage);
   const [auth, setAuth] = useState<Auth>();
   const [error, setError] = useState('');
+  // A slower response from an earlier focus event must not restore an old role.
+  const sequence = useRef(0);
   const synchronize = useCallback(async () => {
+    const ticket = ++sequence.current;
     try {
       const state = await request<Auth>('/api/auth/me');
+      if (ticket !== sequence.current) return;
+      if (state.mode === 'local' || !state.authenticated) {
+        if (useUI.getState().page === 'organization') setPage('workspace');
+      }
       setAuth((current) => (JSON.stringify(current) === JSON.stringify(state) ? current : state));
       setError('');
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Gateway unavailable');
+      if (ticket === sequence.current)
+        setError(reason instanceof Error ? reason.message : 'Gateway unavailable');
     }
-  }, []);
+  }, [setPage]);
+  useEffect(() => {
+    // Provider changes and accounts without a workspace may have no socket notification.
+    if (auth?.mode !== 'org' || !auth.authenticated) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void synchronize();
+    }, 30000);
+    return () => clearInterval(timer);
+  }, [auth, synchronize]);
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
@@ -168,16 +184,26 @@ function App() {
         logout={logout}
       />
     );
-  const admin = auth.mode === 'org' && auth.member.role === 'org_admin';
-  const key = auth.mode === 'org' ? auth.member.id : 'owner';
+  const member = auth.mode === 'org' ? auth.member : undefined;
+  // Rebuild scoped state when grants change, including the open project and dialogs.
+  const key = member
+    ? JSON.stringify([
+        member.id,
+        member.role,
+        member.allowedWorkspaces,
+        member.allowedModes,
+        member.allowCustomProvider,
+      ])
+    : 'owner';
   return (
     <Workspace
       key={key}
       auth={auth}
       logout={logout}
       organization={(providers) =>
-        admin ? (
+        member ? (
           <Organization
+            identity={member}
             key={String(providers)}
             providersFirst={providers}
             onPolicyChange={() => void synchronize()}

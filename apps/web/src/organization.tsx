@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useRef } from 'react';
 import type { FormEvent } from 'react';
 import { Dialog, SearchSelect, Tabs } from './controls.js';
 import { useLocale } from './locale.js';
 import { request } from './api.js';
-import type { ProviderChoice, Role } from './api.js';
+import './organization.css';
+import type { Identity, ProviderChoice, Role } from './api.js';
 
 type Usage = { daily: { tokens: number; cost: number }; monthly: { tokens: number; cost: number } };
 type Budget = {
@@ -48,7 +49,7 @@ type Audit = {
   detail: object;
 };
 type AuditPage = { entries: Audit[]; nextBefore?: number };
-type Tab = 'Members' | 'Providers' | 'Budgets' | 'Operations audit' | 'Session audit';
+type Tab = 'Access' | 'Members' | 'Providers' | 'Budgets' | 'Operations audit' | 'Session audit';
 
 const budgetFields = [
   ['dailyTokenLimit', 'Daily token limit', '每日词元上限'],
@@ -401,10 +402,97 @@ function ReservationReview({
   );
 }
 
+function Access({ identity, profile }: { identity: Identity; profile: Member | undefined }) {
+  const { t } = useLocale();
+  const unlimited = t('Unlimited', '不限');
+  const cap = (n: number | null | undefined, price = false) =>
+    typeof n === 'number'
+      ? (price ? '$' : '') + n.toLocaleString(undefined, { maximumFractionDigits: 8 })
+      : unlimited;
+  return (
+    <section className="org-access">
+      {identity.role === 'viewer' && (
+        <p>
+          {t(
+            'Read-only access. You can review your sessions and usage.',
+            '只读权限。你可以查看自己的会话和用量。',
+          )}
+        </p>
+      )}
+      <h2>{t('Personal budget', '个人预算')}</h2>
+      {profile?.usage && (
+        <>
+          <div className="org-grids">
+            {(['daily', 'monthly'] as const).map((k) => {
+              const used = profile.usage![k];
+              const tokens = k === 'daily' ? profile.dailyTokenLimit : profile.monthlyTokenLimit;
+              const price = k === 'daily' ? profile.dailyCostLimitUsd : profile.monthlyCostLimitUsd;
+              return (
+                <section key={k}>
+                  <h3>
+                    {k === 'daily' ? t('Today (UTC)', '今日 (UTC)') : t('This month (UTC)', '本月 (UTC)')}
+                  </h3>
+                  <strong>{used.tokens.toLocaleString()}</strong> / {cap(tokens)} {t('tokens', '词元')}
+                  {!!tokens && (
+                    <progress
+                      aria-label={t('Tokens', '词元')}
+                      value={Math.min(tokens, used.tokens)}
+                      max={tokens}
+                    />
+                  )}
+                  <p>
+                    ${used.cost.toFixed(4)} / {cap(price, true)}
+                  </p>
+                  {!!price && (
+                    <progress aria-label={t('Cost', '费用')} value={Math.min(price, used.cost)} max={price} />
+                  )}
+                </section>
+              );
+            })}
+          </div>
+          <p className="muted">
+            {t('Per-task cap', '单任务费用上限')} · {cap(profile.perTaskBudgetCapUsd, true)} ·{' '}
+            {profile.budgetPolicy === 'alert'
+              ? t('Alert on limit', '超限告警')
+              : t('Block on limit', '超限拦截')}
+          </p>
+        </>
+      )}
+      <h2>{t('Assigned resources', '授权资源')}</h2>
+      <div className="org-grids">
+        {[
+          { label: t('Workspaces', '工作区'), items: identity.allowedWorkspaces },
+          { label: t('Allowed Modes', '可用 Mode'), items: identity.allowedModes },
+          {
+            label: t('Providers', '模型服务'),
+            items: identity.providers?.map((p) => p.label + ' · ' + p.modelId),
+          },
+        ].map(({ label, items }) => (
+          <section key={label}>
+            <h3>{label}</h3>
+            {items?.length ? (
+              items.map((item, i) => <p key={i}>{item}</p>)
+            ) : (
+              <span className="muted">{t('None assigned', '尚未分配')}</span>
+            )}
+          </section>
+        ))}
+      </div>
+      <p className="muted">
+        {t(
+          'Mode access controls which Modes you can select. It does not describe their file or network permissions.',
+          '此处仅列出可选择的 Mode，不代表其文件或网络权限。',
+        )}
+      </p>
+    </section>
+  );
+}
 export function Organization({
+  identity,
   onPolicyChange,
   providersFirst,
 }: {
+  identity: Identity;
   onPolicyChange: () => void;
   providersFirst: boolean;
 }) {
@@ -419,7 +507,28 @@ export function Organization({
     { value: 'active', label: t('Active', '启用') },
     { value: 'disabled', label: t('Disabled', '已停用') },
   ];
-  const [tab, setTab] = useState<Tab>(providersFirst ? 'Providers' : 'Members');
+  const admin = identity.role === 'org_admin';
+  const manageProviders = admin || (identity.role === 'member' && !!identity.allowCustomProvider);
+  const [profile, setProfile] = useState<Member>();
+  const [query, setQuery] = useState('');
+  const [tab, setTab] = useState<Tab>(providersFirst ? 'Providers' : admin ? 'Members' : 'Access');
+  const title = admin ? t('Organization', '组织管理') : t('My access', '我的权限');
+  const tabs: { value: Tab; label: string }[] = [
+    admin
+      ? { value: 'Members', label: t('Members', '成员') }
+      : { value: 'Access', label: t('Access & usage', '权限与用量') },
+    { value: 'Providers', label: t('Providers', '模型服务') },
+  ];
+  if (admin)
+    tabs.push(
+      { value: 'Budgets', label: t('Budgets', '预算') },
+      { value: 'Operations audit', label: t('Operations audit', '操作审计') },
+    );
+  tabs.push({
+    value: 'Session audit',
+    label: admin ? t('Session audit', '会话审计') : t('My session history', '我的会话记录'),
+  });
+  const auditTicket = useRef(0);
   const [members, setMembers] = useState<Member[]>([]);
   const [providers, setProviders] = useState<Provider[]>([]);
   const [settings, setSettings] = useState<Settings>();
@@ -433,9 +542,38 @@ export function Organization({
   const [revision, setRevision] = useState(0);
   const [audit, setAudit] = useState<AuditPage>({ entries: [] });
   const [filter, setFilter] = useState('');
+  const matchingMembers = members.filter((m) =>
+    (m.username + ' ' + m.displayName).toLowerCase().includes(query.trim().toLowerCase()),
+  );
+  const visibleEntries = audit.entries.filter((entry) => admin || entry.memberId === identity.id);
   const auditTrack = tab === 'Operations audit' ? 'operations' : tab === 'Session audit' ? 'sessions' : '';
   useEffect(() => {
     let active = true;
+    if (!admin) {
+      const load = () =>
+        void request<Member & { providers: Provider[] }>('/api/org/me').then(
+          (person) => {
+            if (!active) return;
+            if (person.id !== identity.id || person.role !== identity.role) {
+              window.dispatchEvent(new Event('saturn-session'));
+              return;
+            }
+            setProfile(person);
+            setProviders(person.providers ?? []);
+          },
+          (reason: Error) => {
+            if (active) setError(reason.message);
+          },
+        );
+      load();
+      const timer = setInterval(() => {
+        if (!document.hidden) load();
+      }, 30000);
+      return () => {
+        active = false;
+        clearInterval(timer);
+      };
+    }
     void Promise.all([
       request<Member[]>('/api/org/members'),
       request<Provider[]>('/api/org/providers'),
@@ -455,8 +593,9 @@ export function Organization({
     return () => {
       active = false;
     };
-  }, [revision]);
+  }, [revision, admin, identity]);
   useEffect(() => {
+    auditTicket.current++;
     if (!auditTrack) return;
     let active = true;
     void request<AuditPage>('/api/org/audit/' + auditTrack + '?' + filter).then(
@@ -500,24 +639,28 @@ export function Organization({
     </p>
   );
   return (
-    <div className="org-view">
+    <div className="org-view" data-role={identity.role}>
       <div className="org-heading">
         <div>
-          <h1>{settings?.name ?? t('Organization', '组织')}</h1>
+          <small>
+            {roles.find((r) => r.value === identity.role)?.label} · {identity.username}
+          </small>
+          <h1>{admin ? (settings?.name ?? title) : identity.displayName}</h1>
         </div>
-        <button className="secondary" onClick={() => setRevision((value) => value + 1)}>
+        <button
+          className="secondary"
+          onClick={() => {
+            setError('');
+            setRevision((value) => value + 1);
+            onPolicyChange();
+          }}
+        >
           {t('Refresh', '刷新')}
         </button>
       </div>
       <Tabs<Tab>
-        label={t('Organization', '组织管理')}
-        items={[
-          { value: 'Members', label: t('Members', '成员') },
-          { value: 'Providers', label: t('Providers', '模型服务') },
-          { value: 'Budgets', label: t('Budgets', '预算') },
-          { value: 'Operations audit', label: t('Operations audit', '操作审计') },
-          { value: 'Session audit', label: t('Session audit', '会话审计') },
-        ]}
+        label={title}
+        items={tabs}
         value={tab}
         onChange={(item) => {
           setTab(item);
@@ -527,10 +670,20 @@ export function Organization({
         }}
       />
       {!member && !provider && !reset && errorBox}
-      {tab === 'Members' && (
+      {tab === 'Access' && !admin && <Access identity={identity} profile={profile} />}
+      {admin && tab === 'Members' && (
         <>
           <div className="section-heading">
-            <h2>{t('Members', '成员')}</h2>
+            <h2>
+              {t('Members', '成员')} · {members.length}
+            </h2>
+            <input
+              type="search"
+              aria-label={t('Search members', '搜索成员')}
+              placeholder={t('Search members', '搜索成员')}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
             <button className="primary" onClick={() => setMember('new')}>
               {t('Add member', '添加成员')}
             </button>
@@ -547,7 +700,7 @@ export function Organization({
                 </tr>
               </thead>
               <tbody>
-                {members.map((item) => (
+                {matchingMembers.map((item) => (
                   <tr key={item.id}>
                     <td>
                       <strong>{item.displayName}</strong>
@@ -592,22 +745,41 @@ export function Organization({
           </div>
         </>
       )}
+      {tab === 'Members' && settings && !matchingMembers.length && (
+        <p className="muted">{t('No members match your search.', '未找到匹配的成员。')}</p>
+      )}
       {tab === 'Providers' && (
         <>
           <div className="section-heading">
             <h2>{t('Providers', '模型服务')}</h2>
-            <button className="primary" onClick={() => setProvider('new')}>
-              {t('Add Provider', '添加服务')}
-            </button>
+            {manageProviders && (
+              <button className="primary" onClick={() => setProvider('new')}>
+                {t('Add Provider', '添加服务')}
+              </button>
+            )}
           </div>
+          {!admin && (
+            <p className="muted">
+              {manageProviders
+                ? t(
+                    'Use the exact route and pricing approved by your administrator.',
+                    '请使用管理员批准的完整服务地址和费率。',
+                  )
+                : t('Managed by your organization', '由组织管理')}
+            </p>
+          )}
           <div className="table-wrap">
             <table>
               <thead>
                 <tr>
                   <th>{t('Provider', '服务商')}</th>
                   <th>{t('Model', '模型')}</th>
-                  <th>{t('Endpoint', '服务地址')}</th>
-                  <th>{t('Actions', '管理')}</th>
+                  {manageProviders && (
+                    <>
+                      <th>{t('Endpoint', '服务地址')}</th>
+                      <th>{t('Actions', '管理')}</th>
+                    </>
+                  )}
                 </tr>
               </thead>
               <tbody>
@@ -620,17 +792,25 @@ export function Organization({
                       </small>
                     </td>
                     <td>{item.modelId}</td>
-                    <td>{item.baseURL}</td>
-                    <td>
-                      <button
-                        onClick={() => {
-                          setError('');
-                          setProvider(item);
-                        }}
-                      >
-                        {t('Edit', '编辑')}
-                      </button>
-                    </td>
+                    {manageProviders && (
+                      <>
+                        <td>{item.baseURL ?? '—'}</td>
+                        <td>
+                          {admin || item.ownerId === identity.id ? (
+                            <button
+                              onClick={() => {
+                                setError('');
+                                setProvider(item);
+                              }}
+                            >
+                              {t('Edit', '编辑')}
+                            </button>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                      </>
+                    )}
                   </tr>
                 ))}
               </tbody>
@@ -638,7 +818,10 @@ export function Organization({
           </div>
         </>
       )}
-      {tab === 'Budgets' && settings && (
+      {tab === 'Providers' && (settings || profile) && !providers.length && (
+        <p className="muted">{t('No providers available.', '暂无可用服务。')}</p>
+      )}
+      {admin && tab === 'Budgets' && settings && (
         <>
           <Spend usage={settings.usage} />
           <ReservationReview
@@ -647,6 +830,7 @@ export function Organization({
             refresh={() => setRevision((v) => v + 1)}
           />
           <form
+            key={JSON.stringify(settings.budget)}
             className="management-form"
             onSubmit={(event) =>
               submit(event, async (data) => {
@@ -661,6 +845,7 @@ export function Organization({
             </button>
           </form>
           <form
+            key={JSON.stringify(settings.defaults)}
             className="management-form"
             onSubmit={(event) =>
               submit(event, async (data) => {
@@ -690,24 +875,27 @@ export function Organization({
               setAudit({ entries: [] });
               const next = new URLSearchParams();
               for (const [key, value] of values)
-                if (String(value).trim()) next.set(key, String(value).trim());
+                if (String(value).trim())
+                  next.set(key, String(value).trim() + (key === 'through' ? 'T23:59:59.999Z' : ''));
               setFilter(next.toString());
               setRevision((value) => value + 1);
             }}
           >
             <Field label={t('Action', '操作')} name="action" />
             <Field label={t('Target', '对象')} name="target" />
-            <div className="sc-field">
-              <span>{t('Member', '成员')}</span>
-              <SearchSelect
-                label={t('Member', '成员')}
-                name="memberId"
-                options={[
-                  { value: '', label: t('All members', '所有成员') },
-                  ...members.map((item) => ({ value: item.id, label: item.username })),
-                ]}
-              />
-            </div>
+            {admin && (
+              <div className="sc-field">
+                <span>{t('Member', '成员')}</span>
+                <SearchSelect
+                  label={t('Member', '成员')}
+                  name="memberId"
+                  options={[
+                    { value: '', label: t('All members', '所有成员') },
+                    ...members.map((item) => ({ value: item.id, label: item.username })),
+                  ]}
+                />
+              </div>
+            )}
             <Field label={t('From (UTC)', '开始日期 (UTC)')} name="from" type="date" />
             <Field label={t('Through (UTC)', '结束日期 (UTC)')} name="through" type="date" />
             <button type="submit" className="secondary">
@@ -726,12 +914,16 @@ export function Organization({
                 </tr>
               </thead>
               <tbody>
-                {audit.entries.map((entry) => (
+                {visibleEntries.map((entry) => (
                   <tr key={entry.id}>
                     <td>
                       <time dateTime={entry.occurredAt}>{new Date(entry.occurredAt).toLocaleString()}</time>
                     </td>
-                    <td>{members.find((item) => item.id === entry.memberId)?.username ?? '—'}</td>
+                    <td>
+                      {admin
+                        ? (members.find((item) => item.id === entry.memberId)?.username ?? '—')
+                        : identity.username}
+                    </td>
                     <td>{entry.action}</td>
                     <td>{entry.target ?? '—'}</td>
                     <td>
@@ -747,7 +939,7 @@ export function Organization({
               </tbody>
             </table>
           </div>
-          {!audit.entries.length && <p className="muted">{t('No audit entries', '暂无审计记录')}</p>}
+          {!visibleEntries.length && <p className="muted">{t('No audit entries', '暂无审计记录')}</p>}
           {audit.nextBefore && (
             <button
               className="secondary"
@@ -756,8 +948,10 @@ export function Organization({
                 void act(async () => {
                   const query = new URLSearchParams(filter);
                   query.set('before', String(audit.nextBefore));
+                  const ticket = auditTicket.current;
                   const next = await request<AuditPage>('/api/org/audit/' + auditTrack + '?' + query);
-                  setAudit({ ...next, entries: [...audit.entries, ...next.entries] });
+                  if (ticket === auditTicket.current)
+                    setAudit({ ...next, entries: [...audit.entries, ...next.entries] });
                 }, false)
               }
             >
@@ -828,7 +1022,7 @@ export function Organization({
           </form>
         </Dialog>
       )}
-      {provider && (
+      {manageProviders && provider && (
         <Dialog
           title={selectedProvider ? t('Edit Provider', '编辑服务') : t('Add Provider', '添加服务')}
           close={() => setProvider(undefined)}
