@@ -2573,15 +2573,6 @@ async function assembleRuntime(
       case 'session.usage': {
         const usage = await store.sessionUsage(command.sessionId);
         const session = await store.sessionDetails(command.sessionId);
-        const targetModel = usage.model ?? saturnModel.defaultModel;
-        let contextWindow: number | undefined;
-        if (targetModel) {
-          try {
-            contextWindow = saturnModel.providers.resolve(targetModel).capabilities.contextWindow;
-          } catch {
-            // Model may no longer be registered; omit contextWindow cleanly.
-          }
-        }
         const env = session.latestRun
           ? await store.environmentReader
               .load(
@@ -2590,6 +2581,15 @@ async function assembleRuntime(
               )
               .catch(() => undefined)
           : undefined;
+        const targetModel = usage.model ?? env?.config.model ?? saturnModel.defaultModel;
+        let contextWindow: number | undefined;
+        if (targetModel) {
+          try {
+            contextWindow = saturnModel.providers.resolve(targetModel).capabilities.contextWindow;
+          } catch {
+            // Model may no longer be registered; omit contextWindow cleanly.
+          }
+        }
         const sessionMode =
           resolveModeSelector(session.modeRef ?? activeMode.ref, availableModes) ?? activeMode;
         const policy = resolveAutoCompactionOptions(env ? env.config.compaction : sessionMode.compaction);
