@@ -8,6 +8,7 @@ import type {
   HostSandboxStatus,
   ModelPricing,
   ModeSummary,
+  ModeWebWorkspace,
   PermissionMode,
   ProviderProtocol,
 } from '@saturn-universe/core';
@@ -98,7 +99,49 @@ const modelDisplay = {
   reasoningEfforts: strings.optional(),
   contextWindow: z.number().optional(),
 };
+const viewId = z.string().regex(/^[a-z][a-z0-9_-]{0,47}$/);
+const components = z.enum(['conversation', 'activity', 'overview']);
+export const modeWebWorkspaceSchema = z.strictObject({
+  version: z.literal(1),
+  views: z
+    .array(
+      z.strictObject({
+        id: viewId,
+        label: z
+          .string()
+          .max(64)
+          .regex(/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+$/u)
+          .trim()
+          .min(1),
+        component: viewId,
+      }),
+    )
+    .min(1)
+    .max(12)
+    .refine((views) => new Set(views.map((view) => view.id)).size === views.length),
+  settings: z.strictObject({ defaultView: viewId.optional(), compact: z.boolean().optional() }).optional(),
+});
+
+// A newer Mode may use components this Host cannot render. Keep only known
+// components and never send a default pointing at an unavailable view.
+export function parseModeWebWorkspace(value: unknown): ModeWebWorkspace | undefined {
+  const result = modeWebWorkspaceSchema.safeParse(value);
+  if (!result.success) return undefined;
+  const views = result.data.views.flatMap(({ id, label, component }) => {
+    const known = components.safeParse(component);
+    return known.success ? [{ id, label, component: known.data }] : [];
+  });
+  if (!views.length) return undefined;
+  const { defaultView, compact } = result.data.settings ?? {};
+  const settings = {
+    ...(defaultView && views.some((view) => view.id === defaultView) ? { defaultView } : {}),
+    ...(compact !== undefined ? { compact } : {}),
+  };
+  return { version: 1, views, ...(Object.keys(settings).length ? { settings } : {}) };
+}
+
 export const modeSummary = z.object({
+  webWorkspace: z.unknown().transform(parseModeWebWorkspace).optional(),
   remoteWrite: z.boolean().optional(),
   diffSidebar: z.boolean().optional(),
   ref: z.string().regex(contextExtensionRefPattern),
@@ -214,5 +257,5 @@ export function parseHostStatusResult(value: unknown): HostStatusSnapshot | unde
   )
     return undefined;
   // Retain extension fields for callers that consume the full status object.
-  return value as HostStatusSnapshot;
+  return { ...(value as HostStatusSnapshot), activeMode, availableModes } as HostStatusSnapshot;
 }

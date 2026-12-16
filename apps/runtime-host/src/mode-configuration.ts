@@ -205,9 +205,10 @@ export async function loadModeConfiguration(env: NodeJS.ProcessEnv, configured: 
 }
 
 function mergeModes(base: RawModeDefinition, override: RawModeDefinition): RawModeDefinition {
-  const { instructions, allowed_tools, denied_tools, ...rest } = override;
+  const { instructions, allowed_tools, denied_tools, web, ...rest } = override;
   const normalized = {
     ...rest,
+    ...(web ? { web } : {}),
     prompts: { ...override.prompts, ...(instructions === undefined ? {} : { instructions }) },
     tools: {
       ...override.tools,

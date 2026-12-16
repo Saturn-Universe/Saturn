@@ -252,7 +252,21 @@ export interface WorkerExecutionConfig {
   readonly limits?: WorkerLimits;
 }
 
+export type ModeWebWorkspace = {
+  readonly version: 1;
+  readonly views: readonly {
+    readonly id: string;
+    readonly label: string;
+    readonly component: 'conversation' | 'activity' | 'overview';
+  }[];
+  readonly settings?: {
+    readonly defaultView?: string;
+    readonly compact?: boolean;
+  };
+};
+
 export interface ModeDefinition {
+  readonly webWorkspace?: ModeWebWorkspace;
   readonly remoteWrite?: boolean;
   readonly diffSidebar?: boolean;
   readonly ref: string;
@@ -272,6 +286,7 @@ export interface ModeDefinition {
 }
 
 export interface ModeSummary {
+  readonly webWorkspace?: ModeWebWorkspace;
   readonly remoteWrite?: boolean;
   readonly diffSidebar?: boolean;
   readonly ref: string;
