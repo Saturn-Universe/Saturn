@@ -21,7 +21,7 @@ export async function exerciseTaskSync({ browser, page, cli, taskId, send, seen 
   await stale.fill('Stale edit');
   await open(page);
   await detail(page).getByLabel('Task name').fill('Final report');
-  await page.getByRole('button', { name: /Advanced settings/ }).click();
+  await page.getByRole('button', { name: /Model roles/ }).click();
   async function choose(label, name) {
     await detail(page)
       .getByRole('button', { name: new RegExp('^' + label + ' ·') })
@@ -32,6 +32,7 @@ export async function exerciseTaskSync({ browser, page, cli, taskId, send, seen 
   await choose('Main reasoning', /medium/);
   await choose('Worker model', /secondary\/worker/);
   await choose('Worker reasoning', /high/);
+  await button(page, 'Advanced settings').click();
   await page.getByLabel('Token limit per run').fill('100000');
   await page.getByLabel('Turn limit per run').fill('12');
   const saving = page.waitForResponse(
@@ -42,6 +43,7 @@ export async function exerciseTaskSync({ browser, page, cli, taskId, send, seen 
   await button(other, 'Save changes').click();
   await button(other, 'Reload tasks').click();
   await other.waitForFunction(() => document.querySelector('.task-form input')?.value === 'Final report');
+  await button(other, 'Model roles').click();
   await detail(other)
     .getByRole('button', { name: /Worker reasoning · high/ })
     .waitFor();

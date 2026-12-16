@@ -375,6 +375,10 @@ function TaskForm({
   const [kind, setKind] = useState(task?.kind ?? 'competition');
   const [deadline, setDeadline] = useState(task?.deadline ?? '');
   const [section, setSection] = useState(0);
+  const form = useRef<HTMLFormElement>(null);
+  function goTo(index: number) {
+    if (form.current?.reportValidity()) setSection(index);
+  }
   const [notice, setNotice] = useState('');
   const [defaults, change] = useState<TaskOptions>(() => {
     if (!task) return {};
@@ -392,6 +396,7 @@ function TaskForm({
   return (
     <form
       className="task-form"
+      ref={form}
       onInvalid={(event) => setSection((event.target as HTMLInputElement).type === 'number' ? 2 : 0)}
       onChange={() => setNotice('')}
       onSubmit={async (e) => {
@@ -420,7 +425,7 @@ function TaskForm({
               aria-pressed={section === i}
               type="button"
               disabled={i !== 0 && !name.trim()}
-              onClick={() => setSection(i)}
+              onClick={() => goTo(i)}
             >
               <span aria-hidden="true">{i + 1}</span>
               {label}
@@ -471,7 +476,7 @@ function TaskForm({
       <p className="muted">{hint}</p>
       <div className="task-save">
         {section > 0 && (
-          <button type="button" onClick={() => setSection(section - 1)}>
+          <button type="button" onClick={() => goTo(section - 1)}>
             ← {t('Previous', '上一步')}
           </button>
         )}
@@ -480,7 +485,7 @@ function TaskForm({
             type="button"
             className="secondary"
             disabled={!name.trim()}
-            onClick={() => setSection(section + 1)}
+            onClick={() => goTo(section + 1)}
           >
             {t('Next', '下一步')}
           </button>
