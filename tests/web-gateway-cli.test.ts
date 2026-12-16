@@ -23,8 +23,9 @@ async function testWorkspace() {
     : path.resolve('apps/cli/dist/index.js');
   const state = path.join(home, 'web-gateway.json');
 
-  async function cli(...args: string[]) {
-    const { stdout } = await execute(process.execPath, [entry, '-C', root, ...args, '--json'], {
+  const cli = (...args: string[]) => inWorkspace(root, ...args);
+  async function inWorkspace(workspace: string, ...args: string[]) {
+    const { stdout } = await execute(process.execPath, [entry, '-C', workspace, ...args, '--json'], {
       env,
       windowsHide: true,
       timeout: 35_000,
@@ -38,8 +39,150 @@ async function testWorkspace() {
     return result.result;
   }
 
-  return { home, root, env, cli, state, remove: () => rm(root, { recursive: true, force: true }) };
+  return {
+    home,
+    root,
+    env,
+    cli,
+    inWorkspace,
+    state,
+    remove: () => rm(root, { recursive: true, force: true }),
+  };
 }
+
+it('applies local Provider revisions independently across two live Hosts and retries a failed workspace', async () => {
+  const { root, cli, inWorkspace, remove } = await testWorkspace();
+  const secondary = path.join(root, 'second');
+  const config = path.join(secondary, '.saturn', 'config.toml');
+  await mkdir(path.dirname(config), { recursive: true });
+  function deferred() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+  const gate = deferred();
+  const cancelGate = deferred();
+  const fixture = await modelFixture(async (_body, index) => {
+    const text = sseResponse(nativeResponse());
+    if (index !== 0 && index !== 2)
+      return _body.stream ? { sse: true, text } : { response: nativeResponse() };
+    if (!_body.stream) {
+      await (index === 0 ? gate : cancelGate).promise;
+      return { response: nativeResponse() };
+    }
+    const split = text.indexOf('\n\n') + 2;
+    async function* chunks() {
+      yield text.slice(0, split);
+      await (index === 0 ? gate : cancelGate).promise;
+      yield text.slice(split);
+    }
+    return { sse: true, chunks: chunks(), text: '' };
+  });
+  try {
+    const [{ workspaceId }] = await Promise.all([
+      cli('init', '--start-host'),
+      inWorkspace(secondary, 'init', '--start-host'),
+    ]);
+    const { webLogin } = await cli('web', '--workspace', secondary);
+    const { origin } = new URL(webLogin.url);
+    const cookie = (await fetch(webLogin.url, { redirect: 'manual' })).headers
+      .get('set-cookie')!
+      .split(';')[0]!;
+    async function send(path: string, body: object, method = 'POST') {
+      const response = await fetch(origin + '/api/' + path, {
+        method,
+        headers: { cookie, origin, 'X-Saturn-CSRF': '1', 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const raw = await response.text();
+      expect(raw).not.toContain('temporary-api-');
+      expect(response.status).toBeLessThan(300);
+      return JSON.parse(raw);
+    }
+    const status = async (workspaceRoot: string) =>
+      (await send('rpc', { workspaceRoot, command: { type: 'host.status' } })).result;
+    const firstEpoch = (await status(root)).epoch;
+    const api = 'local/providers';
+    const service = {
+      id: 'fixture',
+      models: ['fixed'],
+      protocol: 'openai-responses',
+      baseURL: fixture.baseURL,
+      apiKey: 'temporary-api-first',
+    };
+    expect((await send(api, service)).workspaces).toMatchObject([{ state: 'applied' }, { state: 'applied' }]);
+    async function stream(title: string) {
+      const { sessionId } = (await send('rpc', { command: { type: 'session.create', workspaceId, title } }))
+        .result;
+      return (
+        await send('rpc', {
+          command: {
+            type: 'run.submit',
+            input: {
+              workspaceId,
+              sessionId,
+              config: { streamText: true },
+              content: [{ type: 'text', text: title }],
+            },
+          },
+        })
+      ).result;
+    }
+    const { runId } = await stream('First');
+    await vi.waitFor(() => expect(fixture.requests).toHaveLength(1), { timeout: 10000 });
+    await writeFile(config, 'invalid TOML');
+    const rotated = { ...service, models: ['fixed', 'extra'], apiKey: 'temporary-api-rotated' };
+    expect(await send(api + '/fixture', rotated, 'PUT')).toMatchObject({
+      saved: true,
+      workspaces: [{ state: 'applied' }, { state: 'failed' }],
+    });
+    expect((await status(secondary)).profiles).toHaveLength(1);
+    const current = await status(root);
+    expect(current.profiles).toHaveLength(2);
+    expect(current.epoch).toBe(firstEpoch);
+    await rm(config);
+    const retry = await send(api + '/reload', {});
+    expect(retry.workspaces).toMatchObject([
+      { state: 'applied', generation: current.providerReload.generation },
+      { state: 'applied' },
+    ]);
+    const next = await inWorkspace(secondary, 'submit', '--text', 'Second');
+    await vi.waitFor(
+      async () => expect((await inWorkspace(secondary, 'query', next.runId)).status).toBe('completed'),
+      { timeout: 4000 },
+    );
+    expect(fixture.requests[0]?.body.stream).toBe(true);
+    expect(fixture.requests.map((r) => r.headers.authorization)).toEqual([
+      'Bearer temporary-api-first',
+      'Bearer temporary-api-rotated',
+    ]);
+    await send(api + '/fixture', {}, 'DELETE');
+    expect((await status(root)).profiles ?? []).toEqual([]);
+    gate.resolve();
+    expect((await cli('wait', runId, '--timeout-ms', '12000')).status).toBe('completed');
+    await send(api, rotated);
+    const active = await stream('Third');
+    await vi.waitFor(() => expect(fixture.requests).toHaveLength(3), { timeout: 10000 });
+    await send(api + '/fixture?deactivate=confirm', {}, 'DELETE');
+    await vi.waitFor(
+      async () =>
+        expect(
+          (await send('rpc', { command: { type: 'run.query', runId: active.runId } })).result.status,
+        ).toBe('cancelled'),
+      { timeout: 10000 },
+    );
+    expect((await status(root)).profiles ?? []).toEqual([]);
+  } finally {
+    gate.resolve();
+    cancelGate.resolve();
+    await cli('shutdown', 'web').catch(() => {});
+    await Promise.all([cli('shutdown').catch(() => {}), inWorkspace(secondary, 'shutdown').catch(() => {})]);
+    await fixture.close();
+    await remove();
+  }
+}, 65000);
 
 it('shares one detached daemon across simultaneous starts, issues fresh links, and recovers from stale state', async () => {
   const { cli, state, home, remove } = await testWorkspace();
@@ -154,7 +297,10 @@ it('manages local providers through the CLI configuration writer without returni
       expect((await call('POST', { ...service, baseURL })).status).toBe(400);
     }
     expect((await call('POST', { ...service, apiKey: '' })).status).toBe(400);
-    expect(await call('POST', service)).toEqual({ status: 201, data: { restartRequired: true } });
+    expect(await call('POST', service)).toMatchObject({
+      status: 201,
+      data: { saved: true, restartRequired: false, workspaces: [{ state: 'unavailable' }] },
+    });
     expect((await call('POST', service)).status).toBe(409);
     expect((await call()).data.providers).toEqual([
       {

@@ -22,9 +22,9 @@ const providers: LocalProviders = {
     const { userProviderSettings } = await import('./auth-config.js');
     return userProviderSettings(process.env, root);
   },
-  async remove(id) {
+  async remove(id, deactivate) {
     const { removeProviderLogin } = await import('./auth-config.js');
-    await removeProviderLogin(id, false, process.env, true);
+    await removeProviderLogin(id, false, process.env, true, deactivate);
   },
   async save(root, id, body, edit) {
     const { apiKey, models, defaultModel, baseURL } = body;

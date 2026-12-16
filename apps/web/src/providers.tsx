@@ -67,13 +67,35 @@ export function ProviderManager({ member, root, onAdmin, onRefresh }: Props) {
 }
 
 type Change = { mode: 'add' } | { mode: 'edit' | 'delete'; provider: Provider };
+type Applied = {
+  workspaces: Array<{
+    root: string;
+    state: 'applied' | 'unavailable' | 'restart' | 'failed';
+    generation?: number;
+  }>;
+};
 function LocalProviders({ onRefresh }: Pick<Props, 'onRefresh'>) {
   const { t } = useLocale();
   const [providers, setProviders] = useState<Provider[]>();
   const [change, setChange] = useState<Change>();
   const [failed, setFailed] = useState(false);
   const [revision, reload] = useState(0);
-  const [restart, setRestart] = useState(false);
+  const [result, setResult] = useState<Applied>();
+  const [retrying, setRetrying] = useState(false);
+  const [retryFailed, setRetryFailed] = useState(false);
+  async function retry() {
+    setRetrying(true);
+    setRetryFailed(false);
+    try {
+      const applied = await request<Applied>(endpoint + '/reload', 'POST', {});
+      setResult(applied);
+      onRefresh();
+    } catch {
+      setRetryFailed(true);
+    } finally {
+      setRetrying(false);
+    }
+  }
   const addButton = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -93,9 +115,10 @@ function LocalProviders({ onRefresh }: Pick<Props, 'onRefresh'>) {
     };
   }, [revision]);
 
-  function finish(saved = false) {
+  function finish(saved?: Applied) {
     if (saved) {
-      setRestart(true);
+      setResult(saved);
+      setRetryFailed(false);
       reload((n) => n + 1);
       onRefresh();
     }
@@ -122,13 +145,32 @@ function LocalProviders({ onRefresh }: Pick<Props, 'onRefresh'>) {
           </button>
         )}
       </div>
-      {restart && (
-        <p className="pm-surface pm-notice" role="status">
-          {t(
-            'Saved. Restart the Host after active runs finish to apply these changes.',
-            '配置已保存。请等待运行中的任务结束后重启 Host，使新配置生效。',
+      {result && !change && (
+        <div className="pm-surface pm-notice" role="status">
+          <strong>{t('Provider settings saved', '模型服务配置已保存')}</strong>
+          {result.workspaces.map((w) => (
+            <div className="pm-row" key={w.root}>
+              <span className="pm-main" title={w.root}>
+                {w.root}
+              </span>
+              <span className={w.state === 'applied' ? 'pm-tag' : 'pm-meta'}>
+                {w.state === 'applied'
+                  ? t('Applied for new runs', '已应用至新任务')
+                  : w.state === 'failed'
+                    ? t('Reload failed · previous settings retained', '加载失败，已保留上次配置')
+                    : w.state === 'restart'
+                      ? t('Older Host · restart required', '旧版 Host 需要重启')
+                      : t('Host unavailable', 'Host 暂不可用')}
+              </span>
+            </div>
+          ))}
+          {retryFailed && <p role="alert">{t('Could not refresh status', '刷新状态失败')}</p>}
+          {result.workspaces.some((w) => w.state !== 'applied') && (
+            <button type="button" className="secondary" disabled={retrying} onClick={() => void retry()}>
+              {retrying ? t('Applying…', '正在应用…') : t('Retry without saving again', '重试应用')}
+            </button>
           )}
-        </p>
+        </div>
       )}
       {failed ? (
         <div className="pm-row">
@@ -202,10 +244,13 @@ function LocalProviders({ onRefresh }: Pick<Props, 'onRefresh'>) {
   );
 }
 
-function ProviderForm({ change, finish }: { change: Change; finish: (saved?: boolean) => void }) {
+function ProviderForm({ change, finish }: { change: Change; finish: (saved?: Applied) => void }) {
   const { t } = useLocale();
   const existing = change.mode === 'add' ? undefined : change.provider;
   const removing = change.mode === 'delete';
+  const [deactivate, setDeactivate] = useState(false);
+  const [modelList, setModelList] = useState(existing?.models.join('\n') ?? '');
+  const [defaultModel, setDefaultModel] = useState('');
   const [protocol, setProtocol] = useState(existing?.protocol ?? 'openai-responses');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -264,12 +309,23 @@ function ProviderForm({ change, finish }: { change: Change; finish: (saved?: boo
         );
       if (!local && !apiKey)
         return setError(t('An API key is required for a remote provider.', '远程服务需要填写 API Key。'));
-      payload = { ...(!existing ? { id } : {}), baseURL, protocol, models, apiKey };
+      payload = {
+        ...(!existing ? { id } : {}),
+        baseURL,
+        protocol,
+        models,
+        apiKey,
+        ...(defaultModel && models.includes(defaultModel) ? { defaultModel } : {}),
+      };
     }
     setBusy(true);
     try {
-      await request(target, removing ? 'DELETE' : existing ? 'PUT' : 'POST', payload);
-      finish(true);
+      const result = await request<Applied>(
+        target + (removing && deactivate ? '?deactivate=confirm' : ''),
+        removing ? 'DELETE' : existing ? 'PUT' : 'POST',
+        payload,
+      );
+      finish(result);
     } catch (e) {
       const code = e instanceof RequestError ? e.code : '';
       setError(
@@ -312,6 +368,18 @@ function ProviderForm({ change, finish }: { change: Change; finish: (saved?: boo
             '确定从本地设置中移除此服务及其所有模型选项吗？',
           )}{' '}
           <strong>{existing?.id}</strong>
+          <label className="pm-stop">
+            <input
+              type="checkbox"
+              checked={deactivate}
+              onChange={(e) => setDeactivate(e.target.checked)}
+              disabled={busy}
+            />
+            {t(
+              'Also cancel active runs using this provider across workspaces',
+              '同时取消各工作区正在使用此服务的任务',
+            )}
+          </label>
         </p>
       ) : (
         <fieldset className="pm-fields" disabled={busy}>
@@ -354,11 +422,32 @@ function ProviderForm({ change, finish }: { change: Change; finish: (saved?: boo
               name="models"
               required
               rows={2}
-              defaultValue={existing?.models.join('\n')}
+              value={modelList}
+              onChange={(e) => {
+                setModelList(e.target.value);
+                setDefaultModel('');
+              }}
               placeholder={t('One per line or separated by commas', '每行一个，也可以用逗号分隔')}
               spellCheck={false}
             />
           </label>
+          <SearchSelect
+            label={t('Host default', 'Host 默认模型')}
+            options={[
+              { value: '', label: t('Keep current default when available', '优先沿用当前默认模型') },
+              ...Array.from(
+                new Set(
+                  modelList
+                    .split(/[,，\n]/)
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                ),
+                (value) => ({ value, label: value }),
+              ),
+            ]}
+            value={defaultModel}
+            onChange={setDefaultModel}
+          />
           <label>
             API Key
             <input
@@ -390,7 +479,13 @@ function ProviderForm({ change, finish }: { change: Change; finish: (saved?: boo
           {t('Cancel', '取消')}
         </button>
         <button className={removing ? 'pm-confirm' : 'primary'} type="submit" disabled={busy}>
-          {busy ? t('Saving…', '保存中…') : change.mode === 'edit' ? t('Save changes', '保存修改') : title}
+          {busy
+            ? t('Saving…', '保存中…')
+            : change.mode === 'edit'
+              ? t('Save changes', '保存修改')
+              : deactivate
+                ? t('Delete and cancel runs', '删除并取消任务')
+                : title}
         </button>
       </div>
     </form>

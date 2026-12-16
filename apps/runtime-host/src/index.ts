@@ -198,8 +198,9 @@ async function main(): Promise<void> {
         await authorizeMemberScope(store!, request);
         return runtime.handle(request, signal);
       },
-      status() {
+      async status() {
         if (store!.failure) throw store!.failure;
+        await runtime.refreshProviders();
         return statusSnapshot();
       },
       prepareIdleShutdown: runtime.prepareIdleShutdown,

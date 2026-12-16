@@ -20,6 +20,7 @@ import {
 import type { ProviderCatalog, ProviderProfileConfig } from '../provider-catalog.js';
 import { defaultCapabilities } from '../configuration.js';
 import { registerPluginContribution } from './plugin-contributions.js';
+import type { ProviderSnapshots } from '../provider-snapshots.js';
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -28,6 +29,7 @@ declare module '@deepseek-ai/cordis' {
 }
 
 export interface ModelResponsesOptions {
+  readonly snapshots?: ProviderSnapshots;
   readonly catalog: ProviderCatalog | undefined;
   readonly entryProfile: string | undefined;
   readonly profile: string | undefined;
@@ -51,15 +53,37 @@ export function createModelResponsesPlugin(options: ModelResponsesOptions) {
 }
 
 function createModelService(ctx: Context, options: ModelResponsesOptions) {
-  const { catalog, entryProfile, taskProfile, credential, hash } = options;
+  const { taskProfile, credential, hash, snapshots } = options;
   const providers = new ProviderRegistry();
+  const resolveRaw = providers.resolve.bind(providers);
+  if (snapshots)
+    providers.resolve = (model) => {
+      const snapshot = snapshots.snapshot(model.providerSnapshot);
+      if (
+        !model.providerSnapshot &&
+        (providers.isActive(model.profileRef) || !snapshot.registry.isActive(model.profileRef))
+      )
+        return resolveRaw(model);
+      if (model.providerSnapshot && snapshot.disabled.has(model.providerId))
+        throw new RuntimeError('PLUGIN_VERSION_UNAVAILABLE', 'Provider was deactivated');
+      const resolved = snapshot.registry.resolve(model);
+      const ref = resolved.profile.apiKeyRef;
+      if (ref === NO_PROVIDER_CREDENTIAL) return resolved;
+      return {
+        ...resolved,
+        profile: { ...resolved.profile, apiKeyRef: 'snapshot:' + snapshot.id + ':' + ref },
+      };
+    };
   const registerRaw = providers.register.bind(providers);
   const contributed = new Set<string>();
   const retired = new Set<string>();
   const register = (profile: ProviderProfile): (() => void) => ctx.effect(() => registerRaw(profile));
-  if (catalog) for (const profile of catalogRegistrations(catalog)) register(profile);
-  const defaultModel: ModelRef | undefined =
-    catalog && (catalog.profiles.length || entryProfile || taskProfile)
+  if (!snapshots && options.catalog)
+    for (const profile of catalogRegistrations(options.catalog)) register(profile);
+  function initialModel() {
+    if (snapshots) return snapshots.current.defaultModel;
+    const { catalog, entryProfile } = options;
+    return catalog && (catalog.profiles.length || entryProfile || taskProfile)
       ? profileModel(
           selectProfile(catalog, {
             ...(entryProfile ? { entryProfile } : {}),
@@ -67,6 +91,7 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
           }),
         )
       : undefined;
+  }
 
   // Local IPC carries managed credentials. They are kept in this mount's vault
   // and excluded from the Run command, journal, Host status and client replies.
@@ -101,7 +126,7 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
 
   function requireCredential(ref: string): string {
     if (ref === NO_PROVIDER_CREDENTIAL) return '';
-    const value = managedCredentials.get(ref) ?? credential(ref);
+    const value = managedCredentials.get(ref) ?? snapshots?.credential(ref) ?? credential(ref);
     if (!value?.trim()) throw new RuntimeError('CREDENTIAL_UNAVAILABLE', 'Credential reference unavailable');
     return value;
   }
@@ -113,11 +138,14 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
   const gateway = createModelGateway(providers, vault);
 
   function requireActive(model: ModelRef) {
+    if (snapshots?.snapshot(model.providerSnapshot).registry.isActive(model.profileRef)) return;
     if (!providers.isActive(model.profileRef))
       throw new RuntimeError('PLUGIN_INACTIVE', `Model profile ${model.profileRef} is inactive`);
   }
 
-  function selectRunModel(input: RunModelInput) {
+  function selectRunModel(input: RunModelInput, snapshotId?: string) {
+    const selectedSnapshot = snapshots?.snapshot(snapshotId);
+    const { catalog, entryProfile } = selectedSnapshot ?? options;
     if (
       input.model &&
       input.config?.model &&
@@ -138,33 +166,46 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
         ? selectProfile(catalog, {
             ...(explicitModel ? { model: explicitModel } : {}),
             ...(input.profile ? { profile: input.profile } : {}),
-            ...(entryProfile ? { entryProfile } : {}),
+            ...(entryProfile && !input.profile && !explicitModel && !requestTaskProfile
+              ? { entryProfile }
+              : {}),
             ...(requestTaskProfile ? { taskProfile: requestTaskProfile } : {}),
           })
         : undefined;
-    const model = selected ? profileModel(selected) : (explicitModel ?? defaultModel);
+    const model = selected
+      ? {
+          ...profileModel(selected),
+          ...(selectedSnapshot
+            ? {
+                providerSnapshot: selectedSnapshot.id,
+                ...(catalog?.defaultProfile ? { providerDefault: catalog.defaultProfile } : {}),
+              }
+            : {}),
+        }
+      : (explicitModel ?? initialModel());
     if (!model || (!isContribution && !catalog))
       throw new RuntimeError('INVALID_CONFIG', 'Run model does not match configured Provider');
-    if (selected) requireCredential(selected.credentialRef);
     requireActive(model);
     const resolvedModel = providers.resolve(model);
-    if (isContribution) requireCredential(resolvedModel.profile.apiKeyRef);
+    if (selected || isContribution) requireCredential(resolvedModel.profile.apiKeyRef);
     return { model, resolvedModel, profileReasoningEffort: selected?.defaultReasoningEffort };
   }
 
   function selectWorkerModel(fallback: ModelRef, providerId?: string, modelId?: string) {
+    const { catalog } = snapshots?.snapshot(fallback.providerSnapshot) ?? options;
+    const workerDefault = fallback.providerDefault ?? catalog?.defaultProfile;
     const provider = providerId ?? fallback.providerId;
     if (provider === fallback.providerId && (modelId === undefined || modelId === fallback.modelId)) return;
     const profiles = catalog?.profiles.filter((profile) => profile.providerId === provider) ?? [];
     const matching = profiles.filter((profile) => profile.modelId === (modelId ?? fallback.modelId));
     const selected =
-      matching.find(({ name }) => name === catalog?.defaultProfile) ??
+      matching.find(({ name }) => name === workerDefault) ??
       (matching.length === 1 ? matching[0] : undefined) ??
       (modelId === undefined
-        ? (profiles.find(({ name }) => name === catalog?.defaultProfile) ??
+        ? (profiles.find(({ name }) => name === workerDefault) ??
           (profiles.length === 1 ? profiles[0] : undefined))
         : undefined);
-    if (selected) return selectRunModel({ model: profileModel(selected) });
+    if (selected) return selectRunModel({ model: profileModel(selected) }, fallback.providerSnapshot);
     const ambiguous = matching.length > 1 || (modelId === undefined && profiles.length > 1);
     throw new RuntimeError(
       'INVALID_TEAM_CONFIG',
@@ -215,16 +256,17 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
   }
 
   function defaultModelDisplay(model: ModelRef, profileReasoningEffort?: string) {
+    const { catalog } = snapshots?.current ?? options;
     const { capabilities } = providers.resolve(model);
-    const options = {
+    const defaults = {
       capabilities,
       ...(profileReasoningEffort ? { profileReasoningEffort } : {}),
     };
-    const reasoning = resolveRunDefaults(model, catalog?.runDefaults, options).responses.reasoning;
+    const reasoning = resolveRunDefaults(model, catalog?.runDefaults, defaults).responses.reasoning;
     return {
       ...modelDisplay(model, reasoning?.effort),
       defaultReasoningEffort:
-        resolveRunDefaults(model, undefined, options).responses.reasoning?.effort ?? null,
+        resolveRunDefaults(model, undefined, defaults).responses.reasoning?.effort ?? null,
       contextWindow: capabilities.contextWindow,
       ...(capabilities.images ? { images: true } : {}),
       reasoningModel: capabilities.responses.reasoningModel,
@@ -233,6 +275,7 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
   }
 
   function pricingForModel(model: ModelRef) {
+    const { catalog } = snapshots?.current ?? options;
     const profile = catalog?.profiles.find((p) => {
       const ref = profileModel(p);
       return (
@@ -274,7 +317,9 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
   return {
     providers,
     gateway,
-    defaultModel,
+    get defaultModel() {
+      return initialModel();
+    },
     registerProfile: (profile: ProviderProfile) => registerProfile(profile, true),
     releaseProfile(profileRef: string): void {
       contributed.delete(profileRef);
@@ -292,6 +337,8 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
     defaultModelDisplay,
     pricingForModel,
     statusSummary() {
+      const { catalog } = snapshots?.current ?? options;
+      const defaultModel = initialModel();
       return {
         configuredProfiles: catalog?.profiles.length ?? 0,
         ...(catalog
@@ -318,8 +365,14 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
                   capabilityDigest: binding.capabilityDigest,
                   ...profilePricing(p),
                   ready:
-                    p.credentialRef === NO_PROVIDER_CREDENTIAL ||
-                    Boolean(credential(p.credentialRef)?.trim()),
+                    !snapshots?.current.disabled.has(p.providerId) &&
+                    (p.credentialRef === NO_PROVIDER_CREDENTIAL ||
+                      Boolean(
+                        (snapshots
+                          ? snapshots.current.credentials.get(p.credentialRef)
+                          : credential(p.credentialRef)
+                        )?.trim(),
+                      )),
                 };
               }),
             }

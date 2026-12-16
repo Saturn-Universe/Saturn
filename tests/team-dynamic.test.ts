@@ -224,6 +224,62 @@ async function setupTeamHost(
   };
 }
 
+it('keeps the original catalog and credential for a Worker spawned after a reload', async () => {
+  const gate = deferred();
+  const f = await setupTeamHost(
+    async (_body, index) => {
+      if (!index) {
+        await gate.promise;
+        return call(
+          'spawn_team',
+          { reason: 'Delegate', members: [{ id: 'helper', task: 'WORK_ITEM' }] },
+          'spawn_late',
+        );
+      }
+      return final('Done', 'item' + index);
+    },
+    { workspaceTools: true, workerRouting: true },
+  );
+  const submit = async () =>
+    (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        content: [{ type: 'text', text: 'Organize a review.' }],
+      },
+    })) as { runId: RunId };
+  try {
+    const { runId } = await submit();
+    await expect.poll(() => f.fixture.requests.length, { timeout: 5000 }).toBe(1);
+    const config = path.join(f.root, '.saturn', 'config.toml');
+    const initial = await readFile(config, 'utf8');
+    vi.stubEnv('SATURN_V01_TEAM_KEY', 'synthetic-replacement-key');
+    await writeFile(config, initial.replaceAll('light', 'new-light'));
+    await f.host.refreshProviders();
+    expect(f.host.status.providerReload).toEqual({ state: 'applied', generation: 2 });
+    gate.resolve();
+    await expect
+      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 10000 })
+      .toBe('completed');
+    expect(f.fixture.requests.some((r) => r.body.model === 'light')).toBe(true);
+    expect(f.fixture.requests.every((r) => r.headers.authorization === 'Bearer synthetic-v01-team-key')).toBe(
+      true,
+    );
+    const next = await submit();
+    await expect
+      .poll(async () => (await f.store.stateReader.run(next.runId)).status, { timeout: 10000 })
+      .toBe('completed');
+    expect(f.fixture.requests.at(-1)?.headers.authorization).toBe('Bearer synthetic-replacement-key');
+    expect(JSON.stringify(await f.send({ type: 'session.export', sessionId: f.sessionId }))).not.toContain(
+      'synthetic-',
+    );
+  } finally {
+    gate.resolve();
+    await f.close();
+  }
+}, 30000);
+
 it('preserves main roles across dynamic planning and previews only complete graphemes', async () => {
   const first = 'x'.repeat(118) + '👩🏽‍💻abc';
   const f = await setupTeamHost(
@@ -555,7 +611,7 @@ it.each([
   },
 );
 
-it('restores a Worker operator request and resumes its Turn after a scoped external confirmation', async () => {
+async function restoreWorker(rotated: boolean) {
   let spawned = false;
   let workerSawConfirmation = false;
   const f = await setupTeamHost(
@@ -634,7 +690,21 @@ it('restores a Worker operator request and resumes its Turn after a scoped exter
         expect.objectContaining({ type: 'operator.requested', agentSessionId: waiting!.agentSessionId }),
       ]),
     });
+    if (rotated) vi.stubEnv('SATURN_V01_TEAM_KEY', 'synthetic-rotated-on-restart');
     await f.reopen();
+    if (rotated) {
+      await expect
+        .poll(async () => (await f.store.stateReader.run(runId)).pluginBlock, { timeout: 8000 })
+        .toBeDefined();
+      await expect(f.send({ type: 'run.resume', runId })).rejects.toMatchObject({
+        code: 'PLUGIN_VERSION_UNAVAILABLE',
+      });
+      // The coordinator may finish one last request while SQLite is copied.
+      expect(
+        f.fixture.requests.every((r) => r.headers.authorization === 'Bearer synthetic-v01-team-key'),
+      ).toBe(true);
+      return;
+    }
     expect(await f.store.pendingApprovals(runId)).toMatchObject([
       {
         agentSessionId: waiting!.agentSessionId,
@@ -656,7 +726,12 @@ it('restores a Worker operator request and resumes its Turn after a scoped exter
       }),
     ).rejects.toMatchObject({ code: 'OPERATOR_RESPONSE_REQUIRED' });
     await expect(
-      f.send({ type: 'operator.respond', runId, requestId, response: { kind: 'text', text: 'wrong kind' } }),
+      f.send({
+        type: 'operator.respond',
+        runId,
+        requestId,
+        response: { kind: 'text', text: 'wrong kind' },
+      }),
     ).rejects.toMatchObject({ code: 'OPERATOR_RESPONSE_INVALID' });
     const lead: MemberActor = {
       kind: 'user',
@@ -724,7 +799,12 @@ it('restores a Worker operator request and resumes its Turn after a scoped exter
   } finally {
     await f.close();
   }
-}, 25000);
+}
+it.each([false, true])(
+  'restores paused Workers with original credentials (rotated: %s)',
+  restoreWorker,
+  25000,
+);
 
 it.each(['cancel', 'expire'] as const)(
   'settles an operator choice request when it expires or is cancelled (%s)',

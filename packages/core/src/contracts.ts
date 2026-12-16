@@ -1437,6 +1437,10 @@ export interface ProviderBinding {
   readonly capabilityDigest: string;
 }
 export interface ModelRef {
+  /** Opaque local catalog identity. Only the Host may supply it. */
+  readonly providerSnapshot?: string;
+  /** Frozen tie breaker for Worker routing, independent of later default changes. */
+  readonly providerDefault?: string;
   readonly providerId: string;
   readonly modelId: string;
   readonly profileRef: string;
@@ -2392,6 +2396,7 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
   readonly config?: Partial<
     Omit<
       RunConfig,
+      | 'model'
       | 'executionPolicy'
       | 'remoteInitiated'
       | 'nonInteractive'
@@ -2407,11 +2412,12 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
       | 'runtimeOverrides'
     >
   > & {
+    readonly model?: Omit<ModelRef, 'providerSnapshot' | 'providerDefault'>;
     readonly limits?: Partial<RuntimeLimits>;
     readonly retry?: Partial<RetryPolicy>;
   };
   readonly skillRefs?: readonly string[];
-  readonly model?: ModelRef;
+  readonly model?: Omit<ModelRef, 'providerSnapshot' | 'providerDefault'>;
   readonly profile?: string;
   readonly taskProfile?: string;
   readonly planner?: PlannerConfig;

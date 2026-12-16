@@ -1139,7 +1139,12 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         prevSandbox?.image !== nextSandbox?.image ||
         prevSandbox?.reason !== nextSandbox?.reason;
       const boardUrlChanged = prevBoardUrl !== nextStatus.boardUrl;
-      if (sandboxChanged || boardUrlChanged) syncTuiTelemetry();
+      if (
+        sandboxChanged ||
+        boardUrlChanged ||
+        refreshed.previous.status.providerReload?.generation !== nextStatus.providerReload?.generation
+      )
+        syncTuiTelemetry();
     } catch {
       // A later poll can recover sandbox telemetry after a transient disconnect.
     } finally {
@@ -1355,7 +1360,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   };
   const gatewayTimer = setInterval(() => {
     void refreshGatewayPresence();
-    if (state.host?.status.boardPending) void refreshHostStatus(sessionToken.signal);
+    if (state.host?.status.boardPending || state.host?.status.providerReload)
+      void refreshHostStatus(sessionToken.signal);
   }, 4_000);
   gatewayTimer.unref();
   void refreshGatewayPresence();
@@ -2797,19 +2803,21 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
             tui.appendEntry(!result.saved || result.reloadState === 'failed' ? 'error' : 'system', message);
         },
         onSavedReload: async ({ defaultProfile }) => {
-          if (followingRun) return 'deferred';
+          if (followingRun && !state.host?.status.providerReload) return 'deferred';
           const { loadProviderConfiguration } = await import('@saturn-universe/runtime-host');
           const { userProfileNames } = await loadProviderConfiguration(state.workdir, hostOptions.config);
           if (!userProfileNames.has(defaultProfile)) return 'shadowed';
           try {
-            await replaceConnection(
-              () => {
-                if (followingRun) throw new CliError('HOST_ACTIVE_RUNS');
-                return connection.reloadProvider(defaultProfile);
-              },
-              '正在重新加载模型配置...',
-              true,
-            );
+            if (state.host?.status.providerReload) await connection.reloadProvider(defaultProfile);
+            else
+              await replaceConnection(
+                () => {
+                  if (followingRun) throw new CliError('HOST_ACTIVE_RUNS');
+                  return connection.reloadProvider(defaultProfile);
+                },
+                '正在重新加载模型配置...',
+                true,
+              );
           } catch (error) {
             if (error instanceof CliError && error.code === 'HOST_ACTIVE_RUNS') return 'deferred';
             throw error;
