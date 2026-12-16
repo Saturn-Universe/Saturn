@@ -19,6 +19,7 @@ import type { GatewayState } from './state.js';
 import { gatewayWebSockets } from './subscriptions.js';
 
 export interface LocalProviders {
+  extensions?(body: Record<string, unknown>): Promise<unknown>;
   list(root: string): Promise<
     readonly {
       id: string;
@@ -433,6 +434,18 @@ export async function startGateway(options: Options) {
       }
       if (!context) {
         json(response, org ? 401 : 403, { error: org ? 'AUTH_REQUIRED' : 'FORBIDDEN' });
+        return;
+      }
+      if (pathname === '/api/local/extensions' && method === 'POST') {
+        if (org || context.mode !== 'local' || !options.localProviders?.extensions)
+          throw new OrgError(403, 'FORBIDDEN');
+        const input = await jsonBody(request, 96 * 1024);
+        if (!auth.valid(context)) throw new OrgError(403, 'FORBIDDEN');
+        const result = await options.localProviders.extensions(input).catch(() => {
+          throw new OrgError(400, 'INVALID_EXTENSION');
+        });
+        if (!auth.valid(context)) throw new OrgError(403, 'FORBIDDEN');
+        json(response, 200, result);
         return;
       }
       if (pathname === '/api/local/providers' || pathname.startsWith('/api/local/providers/')) {

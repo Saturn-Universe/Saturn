@@ -168,3 +168,52 @@ dialog.sc-dialog:has(> .resource-center) > header {
     min-width: 130px;
   }
 }
+
+.local-extensions,
+.ext-form,
+.ext-form label {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.local-extensions {
+  margin-bottom: 18px;
+}
+.local-extensions > button {
+  justify-self: start;
+}
+.local-extensions .resource-tools,
+.ext-form .resource-tools {
+  justify-content: space-between;
+}
+.ext-form {
+  gap: 20px;
+}
+.ext-form small,
+.local-extensions small {
+  color: var(--muted);
+  line-height: 1.65;
+}
+.ext-form input,
+.ext-form textarea,
+.local-extensions input {
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  width: 100%;
+  min-width: 0;
+  padding: 10px;
+  background: var(--sidebar);
+  color: var(--text);
+  font: inherit;
+}
+.ext-form textarea {
+  resize: vertical;
+}
+.local-extensions .primary,
+.ext-form .primary {
+  padding: 9px 14px;
+  border-radius: 10px;
+  background: var(--accent);
+  color: var(--sidebar);
+  font-weight: 600;
+}

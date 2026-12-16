@@ -15,6 +15,9 @@ import {
 // The browser cannot choose a credential ref or configuration path. Use the
 // same atomic, locked writer as the terminal without probing external services.
 const providers: LocalProviders = {
+  async extensions(body) {
+    return (await import('./web-extensions.js')).webExtensions(body);
+  },
   async list(root) {
     const { userProviderSettings } = await import('./auth-config.js');
     return userProviderSettings(process.env, root);
