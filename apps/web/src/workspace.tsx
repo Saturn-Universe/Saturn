@@ -13,6 +13,7 @@ import type {
   SessionDetails,
 } from './api.js';
 import { useUI } from './store.js';
+import { NavigationItem, Sidebar } from './sidebar.js';
 
 type Profile = { name: string; modelId: string; ready?: boolean };
 type TeamMember = { id: string; parent: string | null; status: string };
@@ -93,6 +94,14 @@ export function Workspace({
   organization: ReactNode;
 }) {
   const { page, panel, menu, setPage, setPanel, setMenu } = useUI();
+  useEffect(() => {
+    const narrow = window.matchMedia('(max-width: 860px)');
+    const collapse = () => {
+      if (narrow.matches && useUI.getState().panel === 'context') setPanel(undefined);
+    };
+    narrow.addEventListener('change', collapse);
+    return () => narrow.removeEventListener('change', collapse);
+  }, [setPanel]);
   const member = auth.mode === 'org' ? auth.member : undefined;
   const admin = member?.role === 'org_admin';
   const viewer = member?.role === 'viewer';
@@ -347,24 +356,22 @@ export function Workspace({
   ];
   return (
     <div className="app-shell">
-      {menu && (
-        <button className="mobile-backdrop" aria-label="Close navigation" onClick={() => setMenu(false)} />
-      )}
-      <aside className={'sidebar ' + (menu ? 'menu-open' : '')}>
+      <Sidebar>
         <Brand />
         <nav className="navigation" aria-label="Main">
           {admin && (
-            <button
-              className={page === 'organization' ? 'active' : ''}
-              onClick={() => setPage('organization')}
-            >
-              Organization
-            </button>
+            <NavigationItem
+              label="Organization"
+              current={page === 'organization'}
+              onSelect={() => setPage('organization')}
+            />
           )}
           {admin && (
-            <button className={page === 'workspace' ? 'active' : ''} onClick={() => setPage('workspace')}>
-              Workspace
-            </button>
+            <NavigationItem
+              label="Workspace"
+              current={page === 'workspace' && !id}
+              onSelect={() => setPage('workspace')}
+            />
           )}
         </nav>
         <div className="sidebar-title">
@@ -388,17 +395,15 @@ export function Workspace({
         </div>
         <nav className="sessions" aria-label="Sessions">
           {sessions.map((session) => (
-            <button
+            <NavigationItem
               key={session.id}
-              className={session.id === id ? 'active' : ''}
-              title={session.title}
-              onClick={() => {
-                select(session.id);
+              current={page === 'workspace' && session.id === id}
+              label={session.title || 'Untitled session'}
+              onSelect={() => {
+                if (session.id !== id) select(session.id);
                 setPage('workspace');
               }}
-            >
-              {session.title}
-            </button>
+            />
           ))}
           {sessions.length === 0 && <p className="muted">No sessions</p>}
           {sessions.length >= 30 && sessions.length % 30 === 0 && (
@@ -434,12 +439,14 @@ export function Workspace({
             </div>
           )}
         </div>
-      </aside>
+      </Sidebar>
       <main className="main">
         <header className="toolbar">
           <button
             className="icon-button mobile-menu"
             aria-label="Open navigation"
+            aria-haspopup="dialog"
+            aria-expanded={menu}
             onClick={() => setMenu(!menu)}
           >
             ☰
@@ -471,14 +478,17 @@ export function Workspace({
           )}
           <div className="toolbar-actions">
             <ThemeButton />
-            <button
-              className="icon-button"
-              aria-label="Toggle context"
-              title="Context"
-              onClick={() => setPanel(panel === 'context' ? undefined : 'context')}
-            >
-              ◫
-            </button>
+            {page === 'workspace' && (
+              <button
+                className="icon-button"
+                aria-label="Toggle context"
+                aria-expanded={panel === 'context'}
+                title="Context"
+                onClick={() => setPanel(panel === 'context' ? undefined : 'context')}
+              >
+                ◫
+              </button>
+            )}
             <button
               className="icon-button"
               aria-label="Settings"
@@ -661,7 +671,7 @@ export function Workspace({
           </>
         )}
       </main>
-      {panel && (
+      {panel && (page === 'workspace' || panel === 'settings') && (
         <aside className="inspection" aria-label={panel === 'context' ? 'Context' : 'Settings'}>
           <header className="inspection-title">
             <h2>{panel === 'context' ? 'Context' : 'Settings'}</h2>

@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright';
+
+// Exercise the production bundle with deterministic sessions, without a Host or a Provider.
+const browser = await chromium.launch({
+  channel: process.env.SATURN_TEST_BROWSER || (process.platform === 'win32' ? 'msedge' : 'chromium'),
+});
+try {
+  const page = await browser.newPage({ viewport: { width: 1366, height: 768 } });
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  let historyReads = 0;
+  page.on('pageerror', (error) => errors.push(error.message));
+  await page.routeWebSocket('**/api/ws', (ws) => ws.onMessage(() => {}));
+  await page.route('**/*', async (route) => {
+    const url = new URL(route.request().url());
+    const path = url.pathname;
+    if (url.origin !== 'http://saturn.test') return route.abort();
+    if (!path.startsWith('/api/'))
+      return route.fulfill({ path: 'dist' + (path === '/' ? '/index.html' : path) });
+    if (path === '/api/auth/me')
+      return route.fulfill({ json: { mode: 'local', authenticated: true, workspaces: ['demo'] } });
+    const { command } = route.request().postDataJSON();
+    let result;
+    switch (command.type) {
+      case 'host.status':
+        result = {};
+        break;
+      case 'session.list':
+        result = Array.from({ length: 30 }, (_, i) => ({
+          id: 'id' + i,
+          workspaceId: 'demo',
+          title: ['整理本周更新', '整理组件文档', '会话'.repeat(80)][i] ?? 'Session ' + i,
+        }));
+        break;
+      case 'session.query':
+        result = { id: command.sessionId };
+        break;
+      case 'session.history':
+        historyReads++;
+        result = { messages: [{ role: 'assistant', id: '1', text: 'Message ' + command.sessionId }] };
+        break;
+      default:
+        throw new Error('Unexpected command ' + command.type);
+    }
+    await route.fulfill({ json: { ok: true, result } });
+  });
+  const button = (name) => page.getByRole('button', { name, exact: true });
+  const first = page.locator('.sessions button').first();
+  const second = page.locator('.sessions button').nth(1);
+  const style = (item) =>
+    item.evaluate(async (el) => {
+      await Promise.all(el.getAnimations().map((a) => a.finished));
+      const css = getComputedStyle(el);
+      return {
+        width: el.offsetWidth,
+        height: el.offsetHeight,
+        background: css.backgroundColor,
+        color: css.color,
+        indicator: getComputedStyle(el, '::before').width,
+      };
+    });
+  let lists = 0;
+  const initialSync = page.waitForResponse(
+    (response) =>
+      response.url().endsWith('/api/rpc') &&
+      response.request().postDataJSON().command.type === 'session.list' &&
+      ++lists === 2,
+  );
+  await page.goto('http://saturn.test/');
+  await page.getByText('Connected', { exact: true }).waitFor();
+  // Let the connection's initial session sync finish before counting reads.
+  await initialSync;
+  for (const theme of ['obsidian', 'ivory']) {
+    if (theme === 'ivory') await button('Toggle theme').click();
+    await first.click();
+    await page.getByText('Message id0', { exact: true }).waitFor();
+    const active = await style(first);
+    const reads = historyReads;
+    await first.click();
+    await second.hover();
+    assert.notEqual((await style(second)).background, active.background);
+    assert.deepEqual(await style(first), active);
+    assert.equal(historyReads, reads);
+    assert.equal(active.indicator, '2px');
+    await second.click();
+    await page.getByText('Message id1', { exact: true }).waitFor();
+    assert.deepEqual(await style(second), active);
+    assert.equal(await page.locator('.sessions [aria-current]').count(), 1);
+    assert.ok(await page.locator('.sessions').evaluate((el) => el.scrollWidth <= el.clientWidth));
+  }
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  assert.equal(await first.evaluate((el) => getComputedStyle(el).transitionDuration), '0s');
+  await page.setViewportSize({ width: 800, height: 760 });
+  await page.locator('.inspection').waitFor({ state: 'detached' });
+  await button('Toggle context').click();
+  await page.locator('.inspection').waitFor();
+  await button('Close panel').click();
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 760 });
+    await page.reload();
+    const open = button('Open navigation');
+    await open.click();
+    await page.locator('dialog[open]').waitFor();
+    assert.ok(await page.locator('dialog').evaluate((el) => el.contains(document.activeElement)));
+    await page.keyboard.press('Escape');
+    await page.locator('dialog').waitFor({ state: 'hidden' });
+    assert.ok(await open.evaluate((el) => el === document.activeElement));
+    await open.click();
+    await second.click();
+    await page.getByText('Message id1', { exact: true }).waitFor();
+    assert.equal(await page.locator('dialog[open]').count(), 0);
+    assert.equal(await page.locator('.inspection').count(), 0);
+    await open.click();
+    await page.locator('dialog[open]').waitFor();
+    await page.mouse.click(width - 4, 80);
+    await page.locator('dialog').waitFor({ state: 'hidden' });
+  }
+  await button('Open navigation').click();
+  await page.setViewportSize({ width: 1440, height: 860 });
+  await first.waitFor();
+  await page.locator('dialog').waitFor({ state: 'detached' });
+  assert.deepEqual(errors, []);
+  console.log('Web navigation passed');
+} finally {
+  await browser.close();
+}

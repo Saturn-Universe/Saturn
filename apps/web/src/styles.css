@@ -2,17 +2,17 @@
 
 :root {
   color-scheme: dark;
-  --background: #161717;
-  --sidebar: #1a1b1b;
-  --panel: #202121;
+  --background: #16171b;
+  --sidebar: #101115;
+  --panel: #202127;
   --elevated: #262727;
   --text: #f1efea;
   --muted: #aca8a0;
-  --line: #343533;
-  --hover: #2d2d2b;
-  --accent: #e8a477;
+  --line: #303239;
+  --hover: #202126;
+  --accent: #ffb47e;
   --accent-ink: #231911;
-  --selected: #342b25;
+  --selected: #2b2320;
   --danger: #ffaaa0;
   --online: #9ac4a8;
   font-family:
@@ -23,14 +23,14 @@
 }
 :root[data-theme='ivory'] {
   color-scheme: light;
-  --background: #fffaf1;
+  --background: #fffcf7;
   --sidebar: #f5efe5;
   --panel: #faf4e9;
   --elevated: #f1e9db;
   --text: #2c2722;
   --muted: #695f55;
   --line: #e0d6c9;
-  --hover: #eee4d5;
+  --hover: #eae7e1;
   --accent: #9a4d29;
   --accent-ink: #fffaf2;
   --selected: #f1dfcf;
@@ -165,7 +165,9 @@ progress {
 }
 .sidebar {
   flex: none;
-  width: 228px;
+  width: clamp(216px, 16vw, 264px);
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   padding: 17px 14px 15px;
@@ -175,6 +177,18 @@ progress {
 .sidebar .brand {
   padding-inline: 5px;
   margin-bottom: 17px;
+}
+.sidebar > :not(.sessions) {
+  flex-shrink: 0;
+}
+.sessions,
+.thread,
+.inspection,
+.org-view {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--muted) 42%, transparent) transparent;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
 }
 .navigation:not(:empty) {
   display: grid;
@@ -198,30 +212,66 @@ progress {
 }
 .sessions {
   flex: 1;
+  min-height: 72px;
   overflow: auto;
 }
 .sessions .muted {
   padding: 5px 9px;
 }
-.sessions button,
-.navigation button {
+.sidebar .navigation-item,
+.sessions button {
+  position: relative;
   display: block;
   width: 100%;
   text-align: left;
-  padding: 9px;
-  border-radius: 7px;
+  min-height: 38px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  color: color-mix(in srgb, var(--text) 80%, var(--muted));
+  outline-offset: -2px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.sessions button:hover,
-.navigation button:hover {
-  background: var(--hover);
+.sessions button + button {
+  margin-top: 2px;
 }
-.sessions button.active,
-.navigation button.active {
+@media (hover: hover) and (pointer: fine) {
+  .sidebar .navigation-item:not([aria-current]):hover,
+  .sessions button:not([aria-current]):hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+}
+.sidebar .navigation-item[aria-current] {
   background: var(--selected);
   color: var(--accent);
+}
+.sidebar .navigation-item[aria-current]::before {
+  content: '';
+  position: absolute;
+  inset: 10px auto 10px 0;
+  width: 2px;
+  border-radius: 2px;
+  background: currentColor;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sidebar button {
+    transition:
+      background-color 110ms linear,
+      color 110ms linear;
+  }
+  .navigation-drawer[open] {
+    animation: reveal-navigation 170ms ease-out;
+  }
+}
+@keyframes reveal-navigation {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(0);
+  }
 }
 .sidebar-footer {
   border-top: 1px solid var(--line);
@@ -725,8 +775,7 @@ dialog header {
 dialog > :is(label, p, button) {
   margin-block: 10px;
 }
-.mobile-menu,
-.mobile-backdrop {
+.mobile-menu {
   display: none;
 }
 @media (max-width: 1080px) {
@@ -752,25 +801,35 @@ dialog > :is(label, p, button) {
   }
 }
 @media (max-width: 620px) {
-  .mobile-menu,
-  .mobile-backdrop {
+  .mobile-menu {
     display: block;
   }
-  .mobile-backdrop {
-    position: fixed;
-    z-index: 4;
-    inset: 0;
-    background: #0008;
+  .navigation-drawer {
+    width: min(84vw, 300px);
+    height: 100dvh;
+    max-height: none;
+    padding: 0;
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    background: var(--sidebar);
   }
-  .sidebar {
-    display: none;
-    position: fixed;
-    z-index: 5;
-    inset: 0 auto 0 0;
-    width: min(78vw, 260px);
+  .navigation-drawer .sidebar {
+    height: 100%;
+    width: 100%;
   }
-  .sidebar.menu-open {
-    display: flex;
+  .navigation-drawer .close-navigation {
+    position: absolute;
+    right: 12px;
+    top: 12px;
+    margin: 0;
+  }
+  .sidebar .navigation-item,
+  .sidebar button,
+  .mobile-menu,
+  .close-navigation {
+    min-height: 44px;
+    min-width: 44px;
   }
   .toolbar {
     gap: 4px;
