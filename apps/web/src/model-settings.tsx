@@ -36,13 +36,6 @@ export function ModelSettings({
   return (
     <>
       <section className="model-defaults">
-        <h3>{t('New conversations', '新对话默认设置')}</h3>
-        <p className="muted">
-          {t(
-            'These preferences apply to new chats in this workspace on this browser.',
-            '仅对当前浏览器、当前工作区的新对话生效。',
-          )}
-        </p>
         {loading ? (
           <p role="status">{t('Loading models…', '正在加载模型…')}</p>
         ) : error ? (
@@ -70,7 +63,12 @@ export function ModelSettings({
               </p>
             )}
             <div className="preference-line">
-              <b>{t('Default model', '默认模型')}</b>
+              <div>
+                <b>{t('Default model', '默认模型')}</b>
+                <small>
+                  {t('For new chats in this workspace on this browser', '用于当前浏览器、当前工作区的新对话')}
+                </small>
+              </div>
               <SearchSelect
                 label={t('Default model', '默认模型')}
                 searchable
@@ -81,7 +79,10 @@ export function ModelSettings({
               />
             </div>
             <div className="preference-line">
-              <b>{t('Reasoning effort', '推理强度')}</b>
+              <div>
+                <b>{t('Reasoning effort', '推理强度')}</b>
+                <small>{t('Override in the composer', '可在消息输入框临时切换')}</small>
+              </div>
               {defaults.efforts.length ? (
                 <SearchSelect
                   label={t('Reasoning effort', '推理强度')}

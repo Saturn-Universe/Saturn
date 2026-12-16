@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useLocale } from './locale.js';
+import { useReading } from './reading.js';
 import './task-orbit.css';
 
 type Member = { id: string; status: string };
@@ -198,14 +199,18 @@ export function TaskOrbit({ members, selected, onSelect, done, total, title }: O
   const { t, zh } = useLocale();
   const canvas = useRef<HTMLCanvasElement>(null);
   const clock = useRef({ time: 0, tilt: -0.32 });
-  const [paused, setPaused] = useState(() => matchMedia('(prefers-reduced-motion: reduce)').matches);
+  const reduced = useReading((s) => s.reduced);
+  const [paused, setPaused] = useState(
+    () => reduced || matchMedia('(prefers-reduced-motion: reduce)').matches,
+  );
   const [holding, setHolding] = useState<string>();
   useEffect(() => {
     const preference = matchMedia('(prefers-reduced-motion: reduce)');
-    const changed = () => setPaused(preference.matches);
+    const changed = () => setPaused(reduced || preference.matches);
+    changed();
     preference.addEventListener('change', changed);
     return () => preference.removeEventListener('change', changed);
-  }, []);
+  }, [reduced]);
   const page = Math.floor(
     Math.max(
       0,

@@ -24,7 +24,8 @@ import type {
 import { useUI } from './store.js';
 import { useLocale } from './locale.js';
 import { Shell } from './shell.js';
-import { Dialog, Menu, SearchSelect, Tabs } from './controls.js';
+import { Appearance, SettingsFrame } from './settings-frame.js';
+import { Dialog, Menu, SearchSelect } from './controls.js';
 import { NavigationItem } from './sidebar.js';
 
 import { usePreferences } from './preferences.js';
@@ -1388,75 +1389,48 @@ export function Workspace({
           )}
           {settingsOpen && (
             <Dialog title={t('Settings', '设置')} close={() => setSettingsOpen(false)}>
-              <div className="preferences">
-                <Tabs
-                  label={t('Preferences', '偏好设置')}
-                  value={section}
-                  onChange={setSection}
-                  items={[
-                    { value: 'general', label: t('Appearance', '外观') },
-                    { value: 'models', label: t('Model services', '模型服务') },
-                    { value: 'modes', label: t('Modes', 'Mode 区') },
-                    { value: 'workspace', label: t('Workspace', '工作区') },
-                    { value: 'keys', label: t('Shortcuts', '快捷键') },
-                  ]}
-                />
-                <div className="settings-content" key={section}>
-                  {section === 'models' ? (
-                    <ModelSettings
-                      key={scope}
-                      prefs={prefs}
-                      root={root}
-                      member={member}
-                      loading={hostLoading}
-                      error={hostError}
-                      onRetry={() => void refresh()}
-                      onAdmin={() => {
-                        setSettingsOpen(false);
-                        setManageProviders(true);
-                        setPage('organization');
-                      }}
-                    />
-                  ) : section === 'modes' ? (
-                    <ModeManager key={scope} {...modeControls} />
-                  ) : section === 'keys' ? (
-                    <dl className="budget-summary">
-                      <dt>{t('Send', '发送')}</dt>
-                      <dd>Enter</dd>
-                      <dt>{t('New line', '换行')}</dt>
-                      <dd>Shift + Enter</dd>
-                      <dt>{t('Quick switch', '快速切换')}</dt>
-                      <dd>Ctrl / ⌘ + K</dd>
-                      <dt>{t('Close overlay', '关闭浮层')}</dt>
-                      <dd>Esc</dd>
-                      <dt>{t('Next control', '下一个控件')}</dt>
-                      <dd>Tab</dd>
-                    </dl>
-                  ) : section === 'general' ? (
-                    <>
-                      <section>
-                        <h3>{t('Theme', '主题')}</h3>
-                        <div className="theme-grid">
-                          {(['obsidian', 'ivory'] as const).map((name) => (
-                            <button
-                              key={name}
-                              type="button"
-                              aria-pressed={theme === name}
-                              onClick={() => {
-                                if (theme !== name) toggleTheme();
-                              }}
-                            >
-                              <span className={'swatch ' + name} aria-hidden="true">
-                                <i />
-                                <i />
-                                <i />
-                              </span>
-                              {name === 'ivory' ? t('Warm Ivory', '暖象牙') : t('Obsidian', '黑曜石')}{' '}
-                              {theme === name ? '✓' : ''}
-                            </button>
-                          ))}
-                        </div>
-                        <h3>{t('Language', '语言')}</h3>{' '}
+              <SettingsFrame
+                section={section}
+                setSection={setSection}
+                brand={<Brand />}
+                close={() => setSettingsOpen(false)}
+              >
+                {section === 'models' ? (
+                  <ModelSettings
+                    key={scope}
+                    prefs={prefs}
+                    root={root}
+                    member={member}
+                    loading={hostLoading}
+                    error={hostError}
+                    onRetry={() => void refresh()}
+                    onAdmin={() => {
+                      setSettingsOpen(false);
+                      setManageProviders(true);
+                      setPage('organization');
+                    }}
+                  />
+                ) : section === 'modes' ? (
+                  <ModeManager key={scope} {...modeControls} />
+                ) : section === 'keys' ? (
+                  <dl className="budget-summary">
+                    <dt>{t('Send', '发送')}</dt>
+                    <dd>Enter</dd>
+                    <dt>{t('New line', '换行')}</dt>
+                    <dd>Shift + Enter</dd>
+                    <dt>{t('Quick switch', '快速切换')}</dt>
+                    <dd>Ctrl / ⌘ + K</dd>
+                    <dt>{t('Close overlay', '关闭浮层')}</dt>
+                    <dd>Esc</dd>
+                    <dt>{t('Next control', '下一个控件')}</dt>
+                    <dd>Tab</dd>
+                  </dl>
+                ) : section === 'general' ? (
+                  <>
+                    <section>
+                      <Appearance theme={theme} toggleTheme={toggleTheme} />
+                      <div className="preference-line">
+                        <b>{t('Language', '语言')}</b>
                         <SearchSelect
                           label={t('Language', '语言')}
                           value={language}
@@ -1466,36 +1440,36 @@ export function Workspace({
                           ]}
                           onChange={(v) => change(v === 'en' ? 'en' : 'zh-CN')}
                         />
+                      </div>
+                    </section>
+                  </>
+                ) : (
+                  <>
+                    {' '}
+                    {roots && roots.length > 0 && (
+                      <section>
+                        <h3>{t('Workspace', '工作区')}</h3>
+                        <SearchSelect
+                          searchable
+                          options={roots.map((value) => ({ value, label: value }))}
+                          label={t('Workspace directory', '工作区目录')}
+                          value={root}
+                          onChange={switchRoot}
+                        />
                       </section>
-                    </>
-                  ) : (
-                    <>
-                      {' '}
-                      {roots && roots.length > 0 && (
-                        <section>
-                          <h3>{t('Workspace', '工作区')}</h3>
-                          <SearchSelect
-                            searchable
-                            options={roots.map((value) => ({ value, label: value }))}
-                            label={t('Workspace directory', '工作区目录')}
-                            value={root}
-                            onChange={switchRoot}
-                          />
-                        </section>
-                      )}
-                      {!roots?.length && (
-                        <p className="muted">{t('No workspace assigned.', '尚未分配工作区。')}</p>
-                      )}
-                      {member && personal && (
-                        <section>
-                          <h3>{t('Personal budget', '个人预算')}</h3>
-                          <PersonalBudget data={personal} />
-                        </section>
-                      )}
-                    </>
-                  )}
-                </div>
-              </div>
+                    )}
+                    {!roots?.length && (
+                      <p className="muted">{t('No workspace assigned.', '尚未分配工作区。')}</p>
+                    )}
+                    {member && personal && (
+                      <section>
+                        <h3>{t('Personal budget', '个人预算')}</h3>
+                        <PersonalBudget data={personal} />
+                      </section>
+                    )}
+                  </>
+                )}
+              </SettingsFrame>
             </Dialog>
           )}
         </>
