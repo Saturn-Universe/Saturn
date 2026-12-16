@@ -1,0 +1,167 @@
+// Run after pnpm build. Exercise the packaged web assets through an isolated CLI and Host.
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { chromium } from 'playwright';
+
+const entry = fileURLToPath(new URL('../../cli/dist/index.js', import.meta.url));
+const root = await realpath(await mkdtemp(path.join(tmpdir(), 'saturn-browser-')));
+const home = path.join(root, 'home');
+const env = Object.fromEntries(
+  Object.entries(process.env).filter(([key]) =>
+    /^(path|pathext|systemroot|windir|comspec|tmp|temp|tmpdir|lang|lc_all)$/i.test(key),
+  ),
+);
+Object.assign(env, {
+  SATURN_HOME: home,
+  HOME: home,
+  USERPROFILE: home,
+  SATURN_ENABLE_REAL_PROVIDER_SMOKE: '0',
+});
+async function cli(...args) {
+  const { stdout } = await promisify(execFile)(process.execPath, [entry, '-C', root, ...args, '--json'], {
+    cwd: root,
+    env,
+    windowsHide: true,
+    timeout: 35000,
+  }).catch((error) => {
+    // The CLI uses a non-zero process status for a successfully observed cancellation.
+    if (args[0] === 'wait' && error.code === 5 && error.stdout) return { stdout: error.stdout };
+    throw error;
+  });
+  const reply = JSON.parse(stdout);
+  assert.equal(reply.ok, true);
+  return reply.result;
+}
+
+let calls = 0;
+const gate = Promise.withResolvers();
+const provider = createServer(async (req, res) => {
+  const chunks = [];
+  for await (const data of req) chunks.push(data);
+  const body = JSON.parse(Buffer.concat(chunks).toString());
+  const review = JSON.stringify(body).includes('You are a strict completion verifier');
+  const index = review ? 'review' : ++calls;
+  const fragment = index === 1 ? 'Streaming from loopback' : 'Waiting for cancellation';
+  const text = review
+    ? JSON.stringify({
+        goalAchieved: true,
+        isGenuineExternalBlocker: false,
+        missingCriteria: [],
+        nextConcreteAction: '',
+      })
+    : fragment + ' complete.';
+  const item = {
+    type: 'message',
+    role: 'assistant',
+    id: 'msg_' + index,
+    phase: 'final_answer',
+    status: 'completed',
+    content: [{ type: 'output_text', text, annotations: [] }],
+  };
+  const response = {
+    id: 'resp_' + index,
+    object: 'response',
+    model: 'fixed',
+    created_at: 1,
+    status: 'completed',
+    output: [item],
+    usage: {
+      input_tokens: 20,
+      output_tokens: 10,
+      total_tokens: 30,
+      input_tokens_details: { cached_tokens: 0 },
+      output_tokens_details: { reasoning_tokens: 0 },
+    },
+  };
+  if (!body.stream) {
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(response));
+    return;
+  }
+  res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+  const event = (type, data) => res.write('data: ' + JSON.stringify({ type, ...data }) + '\n\n');
+  const part = { output_index: 0, content_index: 0, item_id: item.id };
+  event('response.created', { response: { id: response.id, model: response.model, created_at: 1 } });
+  event('response.output_item.added', { output_index: 0, item: { ...item, content: [] } });
+  event('response.content_part.added', { ...part, part: { type: 'output_text', text: '', annotations: [] } });
+  event('response.output_text.delta', { ...part, delta: review ? text : fragment });
+  // Do not send a final answer until the browser actually displays the unfinished draft.
+  if (!review) {
+    if (index !== 1) return; // Hold the second response open until cancellation.
+    await gate.promise;
+    event('response.output_text.delta', { ...part, delta: ' complete.' });
+  }
+  event('response.output_item.done', { output_index: 0, item });
+  event('response.completed', { response });
+  res.end();
+});
+
+let browser;
+try {
+  provider.listen(0, '127.0.0.1');
+  await once(provider, 'listening');
+  await mkdir(home);
+  await writeFile(
+    path.join(home, 'config.toml'),
+    `version = 1
+default_profile = "local/fixed"
+
+[providers.local]
+protocol = "openai-responses"
+base_url = "http://127.0.0.1:${provider.address().port}/custom/v1"
+credential_ref = "none"
+models = ["fixed"]
+`,
+  );
+  await cli('init', '--start-host');
+  const { webLogin } = await cli('web', '--port', '0');
+  browser = await chromium.launch({
+    channel: process.env.SATURN_TEST_BROWSER || (process.platform === 'win32' ? 'msedge' : 'chromium'),
+  });
+  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1366, height: 900 } });
+  page.setDefaultTimeout(15000);
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto(webLogin.url);
+  assert.equal(page.url(), new URL(webLogin.url).origin + '/');
+  const message = page.locator('.composer textarea');
+  const send = async (text) => {
+    await message.fill(text);
+    const submitted = page.waitForResponse(
+      (r) => r.url().endsWith('/api/rpc') && r.request().postDataJSON()?.command?.type === 'run.submit',
+    );
+    await message.press('Enter');
+    const reply = await (await submitted).json();
+    assert.equal(reply.ok, true);
+    return reply.result.runId;
+  };
+  const first = await send('Please say hello.');
+  await page.getByText('Streaming from loopback', { exact: true }).waitFor();
+  gate.resolve();
+  assert.equal((await cli('wait', first, '--timeout-ms', '15000')).status, 'completed');
+  const answer = page.getByText('Streaming from loopback complete.', { exact: true });
+  await answer.first().waitFor();
+  await page.reload();
+  await page.locator('.sessions .navigation-item').first().click();
+  await answer.first().waitFor();
+  const second = await send('Please say goodbye.');
+  await page.getByText('Waiting for cancellation', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Stop', exact: true }).click();
+  assert.equal((await cli('wait', second, '--timeout-ms', '15000')).status, 'cancelled');
+  assert.deepEqual(errors, []);
+  console.log('Web gateway passed: local login, streamed drafts, completion, reload and cancellation.');
+} finally {
+  gate.resolve();
+  provider.closeAllConnections();
+  provider.close();
+  await browser?.close();
+  await cli('shutdown', 'web').catch(() => {});
+  await cli('shutdown').catch(() => {});
+  await rm(root, { recursive: true, force: true, maxRetries: 3 });
+}
