@@ -17,18 +17,20 @@ export function Shell({
   actions,
   workspace,
   modeRef,
+  taskDesk,
 }: {
   brand: ReactNode;
   footer: ReactNode;
   title: ReactNode;
   actions: ReactNode;
   workspace: ModeWorkspace;
+  taskDesk: boolean;
   modeRef: string | undefined;
 }) {
   const { t } = useLocale();
   const { menu, setMenu } = useUI();
   return (
-    <div className="app-shell" data-mode={modeRef}>
+    <div className="app-shell" data-mode={modeRef} data-task-desk={taskDesk}>
       <Sidebar>
         {brand}
         <div className="rail-navigation">{workspace.navigation}</div>

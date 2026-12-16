@@ -55,6 +55,13 @@ export function Sidebar({ children }: { children: ReactNode }) {
 }
 
 const symbols = {
+  knowledge: 'M2 4Q6 2 10 5Q14 2 18 4V16Q14 14 10 17Q6 14 2 16Z M10 5V17',
+  skills: 'M3 3H9V9H3Z M12 3H17V8H12Z M3 12H8V17H3Z M11 11H17V17H11Z',
+  mcp: 'M5 7H15V10A5 5 0 0 1 5 10Z M7 3V7 M13 3V7 M10 15V18',
+  queue: 'M2 10H6L9 3L12 17L15 10H18',
+  files: 'M2 5H8L10 7H18V16H2Z',
+  usage: 'M3 17V10 M9 17V4 M15 17V7',
+
   tasks: 'M4 4h12v12H4z M7 10l2 2 4-5',
   resources: 'M2.5 6 10 2l7.5 4L10 10z M2.5 10 10 14l7.5-4 M2.5 14 10 18l7.5-4',
   organization:

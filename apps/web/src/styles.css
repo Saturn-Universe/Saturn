@@ -2,15 +2,15 @@
 
 :root {
   color-scheme: dark;
-  --background: #151516;
-  --sidebar: #101011;
-  --panel: #1e1e20;
-  --elevated: #262727;
+  --background: #16171b;
+  --sidebar: #101115;
+  --panel: #23252c;
+  --elevated: #23252c;
   --text: #f1efea;
   --muted: #aca8a0;
-  --line: #303033;
+  --line: #303239;
   --hover: #1e1e20;
-  --accent: #ffac74;
+  --accent: #ffb47c;
   --accent-ink: #231911;
   --selected: #2b2320;
   --danger: #ffaaa0;
@@ -19,6 +19,7 @@
     system-ui,
     -apple-system,
     'Segoe UI',
+    'Microsoft YaHei UI',
     sans-serif;
 }
 :root[data-theme='ivory'] {
@@ -1204,5 +1205,180 @@ dialog > :is(label, p, button) {
   }
   to {
     opacity: 1;
+  }
+}
+
+.workspace-surface:not([hidden]) {
+  display: contents;
+}
+.start-chat {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 43px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--background);
+  font-size: 13px;
+  font-weight: 600;
+}
+.start-chat:hover,
+.session-rail summary:hover,
+.activity-queue button:hover {
+  background: var(--hover);
+}
+.start-chat span {
+  font-size: 16px;
+  line-height: 1;
+  color: var(--accent);
+}
+.app-shell[data-task-desk='false'] .rail-navigation > .navigation {
+  order: 2;
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin: 8px 0;
+}
+.app-shell[data-task-desk='false'] .rail-navigation > .navigation:empty {
+  display: none;
+}
+.app-shell[data-task-desk='false'] .navigation .navigation-item {
+  flex: 1 1 auto;
+  width: auto;
+  justify-content: center;
+  font-size: 12px;
+  gap: 5px;
+  padding-inline: 4px;
+}
+.app-shell[data-task-desk='true'] .sidebar .navigation-item {
+  min-height: 43px;
+  gap: 12px;
+  border-radius: 10px;
+}
+
+.app-shell[data-task-desk='true'] .sidebar .brand {
+  margin-bottom: 30px;
+}
+.session-rail {
+  margin-top: auto;
+  min-width: 0;
+}
+.session-rail summary {
+  padding: 10px;
+  cursor: pointer;
+  color: var(--muted);
+  border-radius: 8px;
+  font-size: 13px;
+}
+.session-rail[open] .library-tools {
+  margin-top: 6px;
+}
+.app-shell .main > .resource-center {
+  --resource-gap: clamp(14px, 3vw, 44px);
+  min-width: 0;
+}
+.main > .resource-center .resource-scroll {
+  width: min(100%, 1500px);
+  margin-inline: auto;
+  flex: 1;
+}
+.main > .resource-center .resource-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  justify-content: space-between;
+}
+.main > .resource-center .resource-head h3 {
+  flex-basis: 100%;
+}
+.activity-queue button {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 16px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+  padding: 18px 8px;
+}
+.activity-queue small {
+  margin-left: auto;
+}
+.activity-queue strong {
+  min-width: 0;
+}
+.inspector-summary p {
+  overflow-wrap: anywhere;
+}
+.inspection .inspection-title,
+.inspection section:not(:last-child) {
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 18px;
+}
+.inspection .inspection-title {
+  padding-top: 2px;
+}
+.message.user {
+  border-radius: 16px 16px 4px 16px;
+  background: var(--elevated);
+}
+.message.user .message-author {
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+.message.assistant .message-author {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
+  font-size: 13px;
+  margin-bottom: 10px;
+}
+.message.assistant .message-author::before {
+  content: '';
+  background: url('/saturn-universe.png') center / contain no-repeat;
+  width: 25px;
+  height: 25px;
+  border-radius: 6px;
+}
+@media (min-width: 861px) {
+  .app-shell[data-task-desk='false'] .toolbar-title::before {
+    content: 'Saturn　/　';
+    color: var(--muted);
+    font-weight: 400;
+  }
+  .toolbar-title {
+    font-size: 13px;
+  }
+  .app-shell .inspection {
+    width: clamp(248px, 19.4vw, 320px);
+    background: var(--background);
+  }
+}
+@media (min-width: 621px) {
+  .app-shell[data-task-desk='true'] .toolbar {
+    position: absolute;
+    top: 16px;
+    left: calc(clamp(216px, 16vw, 264px) - 58px);
+    min-height: 0;
+    border: 0;
+    padding: 0;
+    z-index: 2;
+  }
+  .app-shell[data-task-desk='true'] .toolbar-title {
+    display: none;
+  }
+}
+
+@media (min-width: 621px) and (max-width: 1080px) {
+  .app-shell[data-task-desk='true'] .toolbar {
+    left: 148px;
   }
 }

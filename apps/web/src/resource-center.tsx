@@ -1,3 +1,4 @@
+import { taskStatus } from './task-orbit.js';
 import { Notebook, type Capture } from './notebook.js';
 import { LocalExtensions } from './local-extensions.js';
 import { isTaskMode } from './task-workspace.js';
@@ -10,7 +11,9 @@ import { TaskEvidence } from './task-evidence.js';
 import { ArtifactShelf } from './artifact-shelf.js';
 import { TaskTrace } from './task-trace.js';
 
+export type ResourceView = 'knowledge' | 'skills' | 'mcp' | 'queue' | 'files' | 'usage';
 interface CenterProps {
+  view?: ResourceView;
   root: string;
   scope: string;
   sessions: Session[];
@@ -21,10 +24,21 @@ interface CenterProps {
   open: (s: Session) => void;
 }
 
-export function ResourceCenter({ root, scope, sessions, current, host, org, close, open }: CenterProps) {
-  const { t } = useLocale();
+export function ResourceCenter({
+  view,
+  root,
+  scope,
+  sessions,
+  current,
+  host,
+  org,
+  close,
+  open,
+}: CenterProps) {
+  const { t, zh } = useLocale();
   const notebook = useRef<Capture>(null);
-  const [tab, change] = useState('files');
+  const [selectedTab, change] = useState('files');
+  const tab = view ?? selectedTab;
   const [extra, extend] = useState<Session[]>([]);
   const [busy, setBusy] = useState(false);
   const [more, setMore] = useState(true);
@@ -36,7 +50,13 @@ export function ResourceCenter({ root, scope, sessions, current, host, org, clos
     { value: 'knowledge', label: t('Knowledge', '知识库') },
     { value: 'activity', label: t('Activity & usage', '活动与用量') },
     { value: 'skills', label: t('Skills', '技能') },
-    { value: 'mcp', label: 'MCP' },
+    { value: 'mcp', label: view ? t('MCP services', 'MCP 服务') : 'MCP' },
+    ...(view
+      ? [
+          { value: 'queue', label: t('Activity queue', '活动队列') },
+          { value: 'usage', label: t('Usage', '用量统计') },
+        ]
+      : []),
   ];
   const all = [...new Map([...sessions, ...extra].map((s) => [s.id, s])).values()];
   const modes = host.availableModes ?? [];
@@ -103,93 +123,125 @@ export function ResourceCenter({ root, scope, sessions, current, host, org, clos
   }
   const files = tab === 'files';
   const inventory = tab === 'skills' || tab === 'mcp';
-  return (
-    <Dialog title={t('Resources', '资源中心')} close={close}>
-      <div className="resource-center">
+  const body = (
+    <div className="resource-center">
+      {!view && (
         <div className="resource-nav">
           <Tabs label={t('Resource views', '资源视图')} items={items} value={tab} onChange={change} />
         </div>
-        <div
-          className="resource-scroll"
-          key={tab}
-          role="tabpanel"
-          aria-label={items.find((i) => i.value === tab)?.label}
-        >
-          <div className="resource-head">
-            <small title={root}>
-              {t('Workspace', '工作区')}　/　{root.split(/[\\/]/).filter(Boolean).at(-1) || root}
-            </small>
-            <h3>{items.find((i) => i.value === tab)?.label}</h3>
-          </div>
-          {inventory ? (
-            <Inventory root={root} host={host} skills={tab === 'skills'} org={org} />
-          ) : (
-            <>
-              <div className="resource-tools">
-                {files ? (
-                  <SearchSelect
-                    label={t('Scope', '范围')}
-                    value={task?.id ?? ''}
-                    onChange={pick}
-                    options={[
-                      { value: '', label: t('Entire workspace', '整个工作区') },
-                      ...groups.map((g) => ({ value: g.id, label: g.name })),
-                    ]}
-                  />
-                ) : (
-                  session && (
-                    <SearchSelect
-                      label={t('Session', '会话')}
-                      value={session.id}
-                      onChange={choose}
-                      options={all.map((s) => ({ value: s.id, label: s.title || s.id }))}
-                    />
-                  )
-                )}
-                {more && sessions.length === 30 && (
-                  <button className="secondary" disabled={busy} onClick={() => void older()}>
-                    {t('Load older sessions', '加载更多会话')}
-                  </button>
-                )}
-                {!files && session && (
-                  <button className="resource-refresh" onClick={() => open(session)}>
-                    {t('Open conversation', '打开对话')} ↗
-                  </button>
-                )}
-              </div>
-              {error && (
-                <p role="alert">
-                  {t('Could not load older sessions. Try again.', '无法加载更早的会话，请重试。')}
-                </p>
-              )}
-              {tab === 'knowledge' && (
-                <Notebook
-                  ref={notebook}
-                  key={scope}
-                  scope={scope}
-                  sessions={all}
-                  current={session?.id ?? ''}
-                  choose={choose}
-                />
-              )}
+      )}
+      <div
+        className="resource-scroll"
+        key={tab}
+        role={view ? 'region' : 'tabpanel'}
+        aria-label={items.find((i) => i.value === tab)?.label}
+      >
+        <div className="resource-head">
+          <small title={root}>
+            {t('Workspace', '工作区')}　/　{root.split(/[\\/]/).filter(Boolean).at(-1) || root}
+          </small>
+          {view && (
+            <button className="secondary" onClick={close}>
+              {t('Back to task view', '返回任务视图')}
+            </button>
+          )}
+          <h3>{items.find((i) => i.value === tab)?.label}</h3>
+        </div>
+        {tab === 'queue' ? (
+          <section className="activity-queue">
+            {all.length === 0 && <p className="muted">{t('No active sessions.', '暂无活跃会话。')}</p>}
+            {all.map((row) => (
+              <button key={row.id} onClick={() => open(row)}>
+                <strong>{row.title || row.id}</strong>
+                <small>
+                  {row.latestRunStatus ? taskStatus(row.latestRunStatus, zh) : t('No runs', '未运行')}
+                </small>
+                <span>↗</span>
+              </button>
+            ))}
+            {more && sessions.length === 30 && (
+              <button disabled={busy} onClick={() => void older()}>
+                {t('Load older sessions', '加载更多会话')}
+              </button>
+            )}
+            {error && <p role="alert">{t('Could not load sessions.', '无法加载会话。')}</p>}
+          </section>
+        ) : inventory ? (
+          <Inventory root={root} host={host} skills={tab === 'skills'} org={org} />
+        ) : (
+          <>
+            <div className="resource-tools">
               {files ? (
-                <ArtifactShelf root={root} {...(task ? { sessionIds: task.sessions } : {})} />
-              ) : session ? (
-                <SessionResources
-                  capture={(title, body) => notebook.current?.add(title, body)}
-                  key={session.id}
-                  session={session}
-                  root={root}
-                  org={org}
-                  activity={tab === 'activity'}
+                <SearchSelect
+                  label={t('Scope', '范围')}
+                  value={task?.id ?? ''}
+                  onChange={pick}
+                  options={[
+                    { value: '', label: t('Entire workspace', '整个工作区') },
+                    ...groups.map((g) => ({ value: g.id, label: g.name })),
+                  ]}
                 />
               ) : (
-                <p className="resource-empty">{t('No active sessions.', '暂无活跃会话。')}</p>
+                session && (
+                  <SearchSelect
+                    label={t('Session', '会话')}
+                    value={session.id}
+                    onChange={choose}
+                    options={all.map((s) => ({ value: s.id, label: s.title || s.id }))}
+                  />
+                )
               )}
-            </>
-          )}
-        </div>
+              {more && sessions.length === 30 && (
+                <button className="secondary" disabled={busy} onClick={() => void older()}>
+                  {t('Load older sessions', '加载更多会话')}
+                </button>
+              )}
+              {!files && session && (
+                <button className="resource-refresh" onClick={() => open(session)}>
+                  {t('Open conversation', '打开对话')} ↗
+                </button>
+              )}
+            </div>
+            {error && (
+              <p role="alert">
+                {t('Could not load older sessions. Try again.', '无法加载更早的会话，请重试。')}
+              </p>
+            )}
+            {tab === 'knowledge' && (
+              <Notebook
+                ref={notebook}
+                key={scope}
+                scope={scope}
+                sessions={all}
+                current={session?.id ?? ''}
+                choose={choose}
+              />
+            )}
+            {files ? (
+              <ArtifactShelf root={root} {...(task ? { sessionIds: task.sessions } : {})} />
+            ) : session ? (
+              <SessionResources
+                capture={(title, body) => notebook.current?.add(title, body)}
+                key={session.id}
+                session={session}
+                root={root}
+                org={org}
+                activity={tab === 'activity' || tab === 'usage'}
+                usageOnly={tab === 'usage'}
+              />
+            ) : (
+              <p className="resource-empty">{t('No active sessions.', '暂无活跃会话。')}</p>
+            )}
+          </>
+        )}
       </div>
+    </div>
+  );
+  return view ? (
+    body
+  ) : (
+    <Dialog title={t('Resources', '资源中心')} close={close}>
+      {body}
     </Dialog>
   );
 }
@@ -205,12 +257,14 @@ function SessionResources({
   session,
   root,
   activity,
+  usageOnly,
   org,
 }: {
   capture: Capture['add'];
   session: Session;
   root: string;
   activity: boolean;
+  usageOnly: boolean;
   org: boolean;
 }) {
   const { t } = useLocale();
@@ -303,12 +357,12 @@ function SessionResources({
           ))}
         </div>
       )}
-      {history.nextBefore && (
+      {!usageOnly && history.nextBefore && (
         <button className="secondary" disabled={loading} onClick={() => void earlier()}>
           {t('Load earlier messages', '加载更早的消息')}
         </button>
       )}
-      {activity ? (
+      {usageOnly ? null : activity ? (
         <TaskTrace
           root={root}
           sessionId={session.id}
