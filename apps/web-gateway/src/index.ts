@@ -4,7 +4,8 @@ import { parseArgs } from 'node:util';
 import { saturnHomeDir } from '@saturn-universe/protocol';
 import { OrgStore } from './org-store.js';
 import { rotatingLog } from './log.js';
-import { startGateway } from './server.js';
+import { startGateway, type LocalProviders } from './server.js';
+export type { LocalProviders } from './server.js';
 import {
   clearGatewayState,
   gatewayAlreadyOwned,
@@ -16,7 +17,7 @@ import {
   tryGatewayLock,
 } from './state.js';
 
-async function main() {
+export async function main(localProviders?: LocalProviders) {
   if (process.platform !== 'win32') process.umask(0o077);
   const home = saturnHomeDir();
   const unlock = tryGatewayLock(home);
@@ -83,7 +84,7 @@ async function main() {
     gateway = await startGateway({
       host,
       port,
-      ...(org ? { org } : {}),
+      ...(org ? { org } : localProviders ? { localProviders } : {}),
       defaultRoot,
       version,
       logPath,
@@ -120,7 +121,8 @@ async function main() {
   }
 }
 
-main().catch((error: unknown) => {
-  console.error('Web gateway failed', error);
-  process.exitCode = 1;
-});
+if (import.meta.main)
+  main().catch((error: unknown) => {
+    console.error('Web gateway failed', error);
+    process.exitCode = 1;
+  });

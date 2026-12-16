@@ -3,7 +3,7 @@ import http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import { pathToFileURL } from 'node:url';
-import { maxFrameBytes } from '@saturn-universe/protocol';
+import { maxFrameBytes, providerIdSchema } from '@saturn-universe/protocol';
 import { Authorizer } from './auth.js';
 import type { AuthContext } from './auth.js';
 import { orgRpc } from './org-rpc.js';
@@ -17,7 +17,22 @@ import { gatewayUrl, newToken, normalizeGatewayHost, normalizePublicOrigin } fro
 import type { GatewayState } from './state.js';
 import { gatewayWebSockets } from './subscriptions.js';
 
+export interface LocalProviders {
+  list(root: string): Promise<
+    readonly {
+      id: string;
+      models: string[];
+      baseURL: string;
+      protocol: string;
+      configured: boolean;
+      defaultModel?: string;
+    }[]
+  >;
+  save(root: string, id: string, body: Record<string, unknown>, edit: boolean): Promise<void>;
+  remove(id: string): Promise<void>;
+}
 interface Options {
+  localProviders?: LocalProviders;
   host: string;
   port: number;
   publicOrigin?: string;
@@ -380,6 +395,34 @@ export async function startGateway(options: Options) {
         json(response, org ? 401 : 403, { error: org ? 'AUTH_REQUIRED' : 'FORBIDDEN' });
         return;
       }
+      if (pathname === '/api/local/providers' || pathname.startsWith('/api/local/providers/')) {
+        if (org || context.mode !== 'local' || !options.localProviders) throw new OrgError(403, 'FORBIDDEN');
+        const provider = options.localProviders;
+        const pathId =
+          pathname === '/api/local/providers' ? undefined : pathname.slice('/api/local/providers/'.length);
+        const input = method === 'POST' || method === 'PUT' ? await jsonBody(request, 64 * 1024) : {};
+        if (!auth.valid(context)) throw new OrgError(403, 'FORBIDDEN');
+        try {
+          if (method === 'GET' && pathId === undefined) {
+            const providers = await provider.list(defaultRoot);
+            if (!auth.valid(context)) throw new OrgError(403, 'FORBIDDEN');
+            json(response, 200, { providers });
+            return;
+          }
+          const id = providerIdSchema.safeParse(pathId ?? input.id);
+          if (!id.success) throw new OrgError(400, 'INVALID_PROVIDER');
+          if (method === 'DELETE' && pathId) await provider.remove(id.data);
+          else if ((method === 'POST' && pathId === undefined) || (method === 'PUT' && pathId))
+            await provider.save(defaultRoot, id.data, input, method === 'PUT');
+          else throw new OrgError(404, 'NOT_FOUND');
+          json(response, method === 'POST' ? 201 : 200, { restartRequired: true });
+        } catch (error) {
+          if (error instanceof OrgError) throw error;
+          // Config and TOML diagnostics may contain local paths or credential material.
+          throw new OrgError(409, 'PROVIDER_CONFIG_ERROR');
+        }
+        return;
+      }
       if (pathname === '/api/auth/logout' && method === 'POST') {
         response.setHeader('Set-Cookie', auth.logout(context));
         if (context.mode === 'org') disconnectMember(context.member.id);
@@ -463,7 +506,22 @@ export async function startGateway(options: Options) {
                 requestId,
               );
         if (!auth.valid(context)) throw new OrgError(401, 'AUTH_REQUIRED');
-        if (!signal.aborted) json(response, 200, reply);
+        if (
+          context.mode === 'local' &&
+          command &&
+          typeof command === 'object' &&
+          'type' in command &&
+          command.type === 'host.status' &&
+          reply.ok
+        ) {
+          const result = JSON.parse(
+            JSON.stringify(reply.result, (key, value) =>
+              /url$|endpoint$|credential|api[_-]?key|authorization/i.test(key) ? undefined : value,
+            ),
+          );
+          if (!signal.aborted) json(response, 200, { ...reply, result });
+          else response.destroy();
+        } else if (!signal.aborted) json(response, 200, reply);
         else response.destroy();
       } finally {
         pendingRpc--;

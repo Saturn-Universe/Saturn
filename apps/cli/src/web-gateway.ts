@@ -164,7 +164,7 @@ export async function launchWebGateway(
     const result = await login(existing, host, port, publicOrigin, orgMode, requiredRoots);
     if (result) return { ...result, reused: true };
   }
-  const entry = fileURLToPath(import.meta.resolve('@saturn-universe/web-gateway/daemon'));
+  const entry = fileURLToPath(new URL('./web-daemon.js', import.meta.url));
   const child = spawn(
     process.execPath,
     [

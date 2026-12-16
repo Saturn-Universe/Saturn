@@ -1,0 +1,82 @@
+import { main, type LocalProviders } from '@saturn-universe/web-gateway/daemon';
+import { OrgError } from '@saturn-universe/web-gateway/org';
+import {
+  isLoopbackProviderEndpoint,
+  NO_PROVIDER_CREDENTIAL,
+  normalizeProviderBaseUrl,
+  normalizeProviderProtocol,
+} from '@saturn-universe/protocol';
+
+// The browser cannot choose a credential ref or configuration path. Use the
+// same atomic, locked writer as the terminal without probing external services.
+const providers: LocalProviders = {
+  async list(root) {
+    const { userProviderSettings } = await import('./auth-config.js');
+    return userProviderSettings(process.env, root);
+  },
+  async remove(id) {
+    const { removeProviderLogin } = await import('./auth-config.js');
+    await removeProviderLogin(id, false, process.env, true);
+  },
+  async save(root, id, body, edit) {
+    const { apiKey, models, defaultModel, baseURL } = body;
+    const invalid = new OrgError(400, 'INVALID_PROVIDER');
+    if (
+      Object.keys(body).some(
+        (k) => !['id', 'apiKey', 'models', 'defaultModel', 'protocol', 'baseURL'].includes(k),
+      ) ||
+      (body.id !== undefined && body.id !== id) ||
+      typeof baseURL !== 'string' ||
+      baseURL.length > 2048 ||
+      /[?#\x00-\x20\x7f]/.test(baseURL) ||
+      typeof body.protocol !== 'string' ||
+      typeof apiKey !== 'string' ||
+      apiKey.length > 8192 ||
+      !Array.isArray(models) ||
+      models.length > 128 ||
+      new Set(models).size !== models.length ||
+      models.some((m) => typeof m !== 'string' || m.trim() !== m) ||
+      (defaultModel !== undefined && (typeof defaultModel !== 'string' || !models.includes(defaultModel)))
+    )
+      throw invalid;
+    const baseUrl = normalizeProviderBaseUrl(baseURL);
+    const protocol = normalizeProviderProtocol(body.protocol);
+    if (!baseUrl || !protocol) throw invalid;
+    const local = isLoopbackProviderEndpoint(baseUrl);
+    if (!local && (!baseUrl.startsWith('https:') || !apiKey)) throw invalid;
+    const { validateProviderApiKey, validateProviderModels } = await import('./provider.js');
+    if (
+      (apiKey &&
+        (validateProviderApiKey(apiKey, id, baseUrl) ||
+          id.includes(apiKey) ||
+          baseURL.includes(apiKey) ||
+          decodeURIComponent(baseUrl).includes(apiKey))) ||
+      validateProviderModels(id, models, protocol, [], apiKey)
+    )
+      throw invalid;
+    const { layeredProviderNames, saveProviderLogin } = await import('./auth-config.js');
+    if ((await layeredProviderNames(process.env)).has(id) !== edit)
+      throw new OrgError(409, 'PROVIDER_CONFLICT');
+    await saveProviderLogin(
+      {
+        providerId: id,
+        baseUrl,
+        protocol,
+        explicitProtocol: protocol,
+        apiKey,
+        models,
+        expectedExisting: edit,
+        discovered: [],
+        ...(defaultModel ? { defaultModel } : {}),
+        ...(!apiKey ? { credentialRef: NO_PROVIDER_CREDENTIAL } : {}),
+      },
+      process.env,
+      root,
+    );
+  },
+};
+
+main(providers).catch(() => {
+  console.error('Web gateway failed');
+  process.exitCode = 1;
+});
