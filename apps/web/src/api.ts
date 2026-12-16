@@ -86,7 +86,17 @@ export interface HistoryMessage {
   toolOutput?: string;
   toolStatus?: string;
 }
+export interface WorkspaceView {
+  id: string;
+  label: string;
+  component: 'conversation' | 'activity' | 'overview';
+}
 export interface Mode {
+  webWorkspace?: {
+    version: 1;
+    views: WorkspaceView[];
+    settings?: { defaultView?: string; compact?: boolean };
+  };
   ref: string;
   displayName: string;
 }

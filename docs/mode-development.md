@@ -358,6 +358,29 @@ For an existing Mode that still needs the previous tool schemas, set `tool_set_v
 
 ---
 
+### Declarative Web workspace (v1)
+
+Add an optional table to the Mode's `mode.toml` or to its configuration in Saturn. Use the exact installed Mode ref.
+
+```toml
+[modes."review@1".web]
+version = 1
+views = [
+  { id = "summary", label = "Overview", component = "overview" },
+  { id = "chat", label = "Discussion", component = "conversation" },
+  { id = "log", label = "Activity", component = "activity" },
+]
+settings = { default_view = "summary", compact = false }
+```
+
+The Host validates 1–12 ordered entries. Each ID must be unique and match `^[a-z][a-z0-9_-]{0,47}$`. Use plain text labels of 1–64 characters. The browser supplies a conversation tab if omitted. Overview shows the current agent, latest Run and loaded message count. Activity shows up to 50 recent entries from the selected conversation's loaded history.
+
+Settings inherit through the Mode configuration layers. For example, a workspace can override only `compact` under `[modes."review@1".web.settings]`. The view settings dialog overrides those defaults for the current browser, identity, workspace and Mode. Reset restores the effective Mode defaults. These display preferences leave Run configuration unchanged.
+
+Unknown fields invalidate the affected Web declaration. Unsupported components are skipped. Without a usable v1 declaration the standard conversation remains available. A missing opening view falls back to the Mode default or conversation. Older Modes need no changes.
+
+The shell owns settings, identity, Mode switching, approvals and all actions. The declaration cannot supply executable code, HTML, remote content or new RPC methods. Organization users receive only permitted Modes. Terminal contributions remain independent.
+
 ## 3. `@saturn-universe/plugin-sdk` v1 API (`Apache-2.0`)
 
 `packages/plugin-sdk/src/index.ts` defines the versioned plugin contract (`Apache-2.0` licensed, usable for proprietary or open-source plugins):

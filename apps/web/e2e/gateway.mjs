@@ -150,6 +150,7 @@ reasoning_model = true
 reasoning_efforts = ["medium", "high"]
 [modes."review@1"]
 instructions = "WEB_REVIEW_MARKER"
+web = {version=1,views=[{id="log",label="Review activity",component="activity"},{id="future",label="Future",component="future"}]}
 allowed_tools = []
 
 [run_defaults]
@@ -226,6 +227,15 @@ permission_mode = "strict"
   assert.equal(seen.at(-1).model, 'large');
   assert.equal(seen.at(-1).effort, 'high');
   assert.match(seen.at(-1).instructions, /WEB_REVIEW_MARKER/);
+  const log = page.getByRole('tab', { name: 'Review activity' });
+  await log.click();
+  const activity = page.locator('[data-mode-panel="activity"]');
+  await activity.getByText('Please review the fixture.', { exact: true }).waitFor();
+  assert.equal(await page.locator('[data-mode-view="future"]').count(), 0);
+  await page.keyboard.press('Home');
+  await page.locator('.composer textarea').waitFor();
+  await page.reload();
+  await log.waitFor();
 
   assert.deepEqual(errors, []);
   console.log(

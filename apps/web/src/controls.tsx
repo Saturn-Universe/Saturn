@@ -313,7 +313,7 @@ export function Tabs<T extends string>({
   value,
   onChange,
 }: {
-  items: readonly { value: T; label: string }[];
+  items: readonly { value: T; label: string; modeView?: string }[];
   label: string;
   value: T;
   onChange: (value: T) => void;
@@ -348,6 +348,7 @@ export function Tabs<T extends string>({
         <button
           type="button"
           role="tab"
+          data-mode-view={item.modeView}
           key={item.value}
           tabIndex={value === item.value ? 0 : -1}
           aria-selected={value === item.value}

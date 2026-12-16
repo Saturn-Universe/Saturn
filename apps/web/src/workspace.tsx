@@ -1,3 +1,4 @@
+import { ModeSurface } from './mode-surface.js';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Composer, ComposerDrafts } from './composer.js';
@@ -749,7 +750,18 @@ export function Workspace({
           page === 'organization' && admin ? (
             organization(manageProviders)
           ) : (
-            <>
+            <ModeSurface
+              session={id}
+              stickToBottom={stickToBottom}
+              mode={hostError || (id && !details) ? undefined : modes.find((m) => m.ref === selectedMode)}
+              scope={scope}
+              title={currentTitle}
+              messages={messages}
+              agent={agentId}
+              status={progress?.status ?? details?.latestRun?.status}
+              pending={!member && !worker ? (progress?.pendingApprovals?.length ?? 0) : 0}
+              attention={!!error || !!warning || !!worker}
+            >
               <div
                 className="thread"
                 onScroll={(event) => {
@@ -910,7 +922,7 @@ export function Workspace({
                   />
                 )}
               </>
-            </>
+            </ModeSurface>
           ),
         inspector: panel === 'context' && page === 'workspace' && (
           <aside className="inspection" aria-label={t('Context', '运行概览')}>

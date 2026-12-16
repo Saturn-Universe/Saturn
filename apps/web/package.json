@@ -3,6 +3,7 @@
   "version": "0.1.5-dev.9",
   "private": true,
   "scripts": {
+    "test:workspace": "node e2e/workspace.mjs",
     "test:gateway": "node e2e/gateway.mjs",
     "test:settings": "node e2e/settings.mjs",
     "test:providers": "node e2e/providers.mjs",
