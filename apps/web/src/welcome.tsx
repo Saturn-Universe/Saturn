@@ -1,5 +1,3 @@
-import dark from '../../../docs/assets/saturn-wordmark-dark.png';
-import light from '../../../docs/assets/saturn-wordmark-light.png';
 import { useLocale } from './locale.js';
 import { useUI } from './store.js';
 
@@ -22,7 +20,7 @@ export function Welcome({ root, suggest }: { root: string; suggest: ((text: stri
         className="saturn-wordmark"
         width="840"
         height="588"
-        src={theme === 'ivory' ? light : dark}
+        src={theme === 'ivory' ? '/saturn-wordmark-light.png' : '/saturn-wordmark-dark.png'}
         alt="Saturn"
       />
       <h1>{t('What are we working on?', '今天想做点什么？')}</h1>

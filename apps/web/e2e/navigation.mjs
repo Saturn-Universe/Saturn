@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 
@@ -146,6 +147,8 @@ try {
   assert.equal(await page.locator('link[rel=icon]').getAttribute('href'), '/saturn-universe.png');
   await page.locator('.brand img').evaluate((img) => img.decode());
   for (const variant of ['dark', 'light']) {
+    const file = 'saturn-wordmark-' + variant + '.png';
+    assert.deepEqual(await readFile('dist/' + file), await readFile('../../docs/assets/' + file));
     const mark = page.locator('.saturn-wordmark');
     await mark.evaluate((img) => img.decode());
     assert.ok((await mark.getAttribute('src')).includes('saturn-wordmark-' + variant));
