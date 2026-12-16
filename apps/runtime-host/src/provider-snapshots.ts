@@ -27,10 +27,10 @@ import { catalogRegistrations, profileModel, selectProfile } from './provider-ca
 
 type Options = { configFile?: string; profile?: string; taskProfile?: string };
 type Snapshot = Awaited<ReturnType<typeof prepare>>;
-const unavailable = () =>
+const unavailable = (profileRef?: string) =>
   new RuntimeError(
     'PLUGIN_VERSION_UNAVAILABLE',
-    'The original Provider revision is unavailable. Restore its configuration and credentials before resuming.',
+    `The original Provider revision${profileRef ? ' for ' + profileRef : ''} is unavailable. Restore its configuration and credentials before resuming.`,
   );
 
 async function prepare(
@@ -182,9 +182,9 @@ export async function providerSnapshots(root: string, options: Options, secrets:
       snapshot.credentials.clear();
     }
   }
-  function snapshot(id?: string) {
+  function snapshot(id?: string, profileRef?: string) {
     const selected = id ? snapshots.get(id) : current;
-    if (!selected) throw unavailable();
+    if (!selected) throw unavailable(profileRef);
     return selected;
   }
   return {
