@@ -169,6 +169,11 @@ export function organizationRoutes(
       throw new OrgError(404, 'NOT_FOUND');
     }
     admin();
+    if (tail === 'reservations' && method === 'GET')
+      return { data: store.reviewReservations(actor.id, url.searchParams) };
+    const release = /^reservations\/([a-f0-9-]{36})\/release$/.exec(tail);
+    if (release && method === 'POST')
+      return { data: store.releaseReservation(actor.id, release[1]!, await checkedBody()) };
     if (tail === 'settings' && method === 'GET')
       return { data: { ...store.organization(), usage: store.usage() } };
     if (tail === 'settings' && method === 'PATCH') {

@@ -8,6 +8,7 @@ try {
   const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1280, height: 768 } });
   page.setDefaultTimeout(5500);
   let identity = null;
+  let released = false;
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await page.routeWebSocket('**/api/ws', (ws) => ws.onMessage(() => {}));
@@ -38,6 +39,28 @@ try {
     }
     if (path === '/api/auth/logout') {
       identity = null;
+      return reply({});
+    }
+    if (path === '/api/org/reservations')
+      return reply({
+        entries: released
+          ? []
+          : [
+              {
+                dispatchId: 'example',
+                memberId: 'owner',
+                workspace: 'Project A',
+                sessionId: 'test',
+                modelId: 'Demo',
+                admitted: 1,
+                tokens: 120,
+                cost: 0.1,
+              },
+            ],
+      });
+    if (path === '/api/org/reservations/example/release') {
+      assert.deepEqual(request.postDataJSON(), { confirmedNoRun: true, reason: 'No Run found' });
+      released = true;
       return reply({});
     }
     if (path === '/api/org/settings') return reply({ name: 'Test group', defaults: {}, budget: {} });
@@ -80,6 +103,18 @@ try {
   await button('Close dialog').click();
   for (const name of ['Providers', 'Budgets', 'Operations audit', 'Session audit', 'Members']) {
     await page.getByRole('tab', { name, exact: true }).click();
+    if (name === 'Budgets') {
+      await button('Review').click();
+      await button('Keep reservation').click();
+      assert.equal(released, false);
+      await button('Review').click();
+      const review = page.getByRole('dialog', { name: 'Review reservation' });
+      await review.getByLabel('Reason').fill('No Run found');
+      await review.getByRole('checkbox').check();
+      await button('Release reservation').click();
+      await page.getByText('No reservations need review.').waitFor();
+      assert.equal(released, true);
+    }
     if (name === 'Providers') {
       await button('Add Provider').click();
       await button('Close dialog').click();

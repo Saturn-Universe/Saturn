@@ -206,6 +206,201 @@ function Spend({ usage }: { usage?: Usage | undefined }) {
   );
 }
 
+type Hold = {
+  dispatchId: string;
+  memberId: string;
+  workspace: string;
+  sessionId: string;
+  modelId: string;
+  admitted: number;
+  tokens: number;
+  cost: number;
+};
+type Holds = { entries: Hold[]; nextBefore?: number };
+
+function ReservationReview({
+  members,
+  revision,
+  refresh,
+}: {
+  members: Member[];
+  revision: number;
+  refresh: () => void;
+}) {
+  const { t } = useLocale();
+  const [page, setPage] = useState<Holds>();
+  const [before, setBefore] = useState<number>();
+  const [selected, select] = useState<Hold>();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [receipt, setReceipt] = useState('');
+  useEffect(() => {
+    let active = true;
+    setPage(undefined);
+    setError('');
+    void request<Holds>('/api/org/reservations' + (before ? '?before=' + before : '')).then(
+      (result) => {
+        if (active) setPage(result);
+      },
+      () => {
+        if (active)
+          setError(t('Could not load reservations. Refresh to retry.', '无法加载预占记录，请刷新重试。'));
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [before, revision]);
+  async function release(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!selected || saving) return;
+    const data = new FormData(event.currentTarget);
+    const reason = String(data.get('reason') ?? '').trim();
+    if (!reason || !data.has('confirmed')) {
+      setError(t('Confirm the Host check and enter a reason.', '请核对 Host 记录，勾选确认并填写原因。'));
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      await request('/api/org/reservations/' + encodeURIComponent(selected.dispatchId) + '/release', 'POST', {
+        confirmedNoRun: true,
+        reason,
+      });
+      setReceipt(t('Released reservation ', '已释放预占记录 ') + selected.dispatchId + '.');
+      select(undefined);
+      setBefore(undefined);
+      refresh();
+    } catch {
+      setError(
+        t(
+          'Release was not confirmed. Refresh and check the Run before retrying.',
+          '未确认释放结果，请刷新并核对运行记录后再试。',
+        ),
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+  const memberName = (id: string) => members.find((m) => m.id === id)?.username ?? id;
+  const close = () => {
+    if (!saving) {
+      select(undefined);
+      setError('');
+    }
+  };
+  return (
+    <section className="management-form" aria-label={t('Reservation review', '预占审核')}>
+      <h2>{t('Pending reservations', '待审核的预占记录')}</h2>
+      <p className="muted">
+        {t(
+          'Submissions without a Run ID appear after 15 minutes. Keep the hold if the outcome is uncertain.',
+          '提交 15 分钟后仍未关联 Run ID 的记录会显示在这里。若无法确认运行结果，请保留预占额度。',
+        )}
+      </p>
+      {receipt && (
+        <p role="status" style={{ overflowWrap: 'anywhere' }}>
+          {receipt}
+        </p>
+      )}
+      {!selected && error && (
+        <p role="alert" className="form-error">
+          {error}
+        </p>
+      )}
+      {!page && !error && <p role="status">{t('Loading reservations…', '正在加载预占记录…')}</p>}
+      {page?.entries.length === 0 && (
+        <p>
+          {before
+            ? t('No older reservations.', '没有更早的预占记录。')
+            : t('No reservations need review.', '暂无需要审核的预占记录。')}
+        </p>
+      )}
+      {page?.entries.map((row) => (
+        <div key={row.dispatchId} className="section-heading">
+          <div style={{ overflowWrap: 'anywhere' }}>
+            <strong>
+              {memberName(row.memberId)} · {row.modelId}
+            </strong>
+            <p>
+              {row.tokens.toLocaleString()} tokens · ${row.cost.toFixed(4)} USD
+            </p>
+            <small>
+              {new Date(row.admitted).toLocaleString()} · {row.sessionId}
+            </small>
+          </div>
+          <button
+            className="secondary"
+            onClick={() => {
+              setReceipt('');
+              select(row);
+            }}
+          >
+            {t('Review', '审核')}
+          </button>
+        </div>
+      ))}
+      {before && (
+        <button className="secondary" onClick={() => setBefore(undefined)}>
+          {t('Newest reservations', '最新记录')}
+        </button>
+      )}
+      {page?.nextBefore && (
+        <button className="secondary" onClick={() => setBefore(page.nextBefore)}>
+          {t('Older reservations', '更早的记录')}
+        </button>
+      )}
+      {selected && (
+        <Dialog title={t('Review reservation', '审核预占记录')} close={close}>
+          <form className="management-form" onSubmit={release} style={{ overflowWrap: 'anywhere' }}>
+            <p>
+              {memberName(selected.memberId)} · {new Date(selected.admitted).toLocaleString()}
+            </p>
+            <p>
+              {t('Workspace · ', '工作区 · ')}
+              {selected.workspace}
+            </p>
+            <p>
+              {t('Session · ', '会话 · ')}
+              {selected.sessionId}
+            </p>
+            <p>
+              {t('Dispatch · ', '派发编号 · ')}
+              {selected.dispatchId}
+            </p>
+            <p>
+              {t('Release to budget', '释放至预算')} · {selected.tokens.toLocaleString()} tokens ·{' '}
+              {selected.cost.toFixed(4)} USD · {t('This action is audited.', '此次操作会记入审计日志。')}
+            </p>
+            <label>
+              {t('Reason', '释放原因')}
+              <input name="reason" maxLength={256} required disabled={saving} />
+            </label>
+            <label>
+              <input type="checkbox" name="confirmed" required disabled={saving} />{' '}
+              {t(
+                'I checked the Host and confirmed no Run was created.',
+                '我已核对 Host 记录，确认未创建 Run。',
+              )}
+            </label>
+            {error && (
+              <p className="form-error" role="alert">
+                {error}
+              </p>
+            )}
+            <button className="primary" disabled={saving}>
+              {saving ? t('Releasing…', '正在释放…') : t('Release reservation', '释放预占额度')}
+            </button>
+            <button type="button" className="secondary" disabled={saving} onClick={close}>
+              {t('Keep reservation', '保留预占额度')}
+            </button>
+          </form>
+        </Dialog>
+      )}
+    </section>
+  );
+}
+
 export function Organization({
   onPolicyChange,
   providersFirst,
@@ -446,6 +641,11 @@ export function Organization({
       {tab === 'Budgets' && settings && (
         <>
           <Spend usage={settings.usage} />
+          <ReservationReview
+            members={members}
+            revision={revision}
+            refresh={() => setRevision((v) => v + 1)}
+          />
           <form
             className="management-form"
             onSubmit={(event) =>

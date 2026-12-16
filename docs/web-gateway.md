@@ -52,3 +52,14 @@ saturn web --org-mode --port 7440
 - 内部引导、健康检查和关闭接口只接受直接回环控制请求，必须附带 `X-Saturn-Control-Token`。带浏览器 Origin 或代理转发头的请求会被拒绝。
 
 网关优先托管 Web 构建产物。仅在缺少产物时显示连接检查页。
+
+## 处理待核对预算
+
+组织管理员打开 **Organization → Budgets → Pending reservations**。网关提交后如果没有收到 Run ID，预占会保留，满 15 分钟后才会出现在列表中。等待时间本身不能证明任务没有启动。
+
+1. 点击 **Review**，核对成员、提交时间、工作区和会话。打开对应 Host 的会话历史，确认提交是否生成了 Run。
+2. 若已有 Run 或无法确认，选择 **Keep reservation**，保留额度并继续对账。
+3. 只有确认没有创建 Run 时，才填写核对依据，勾选确认并选择 **Release reservation**。不要在原因中填写密钥或消息正文。
+4. 刷新用量并查看操作审计和会话审计中的 `budget.release`。重复确认同一笔已释放的预占不会再次扣减用量。
+
+待核对列表通过 `GET /api/org/reservations` 分页返回，每页最多 50 项。使用返回的 `nextBefore` 作为下一次请求的 `before`。释放接口为 `POST /api/org/reservations/{dispatchId}/release`，需要 `confirmedNoRun: true` 以及 1 至 256 字符的 `reason`。

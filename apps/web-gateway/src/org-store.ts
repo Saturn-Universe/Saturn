@@ -16,6 +16,8 @@ import { newToken, validToken, writePrivateFile } from './state.js';
 
 const derive = promisify(scrypt);
 const sessionMs = 12 * 60 * 60_000;
+// A lost IPC response can hide a committed Run. Age only enables review, never automatic release.
+const reservationReviewDelayMs = 15 * 60_000;
 const digest = (token: string) => createHash('sha256').update(token).digest('hex');
 const temporaryPassword = () => randomBytes(24).toString('base64url');
 
@@ -707,7 +709,9 @@ export class OrgStore {
   attachRun(dispatchId: string, runId: string) {
     this.transaction(() => {
       const row = this.db
-        .prepare('UPDATE org_runs SET run_id=? WHERE dispatch_id=? RETURNING *')
+        .prepare(
+          'UPDATE org_runs SET run_id=? WHERE dispatch_id=? AND run_id IS NULL AND settled IS NULL RETURNING *',
+        )
         .get(runId, dispatchId);
       if (row)
         this.audit('session', String(row.member_id), 'run.start', runId, {
@@ -719,7 +723,50 @@ export class OrgStore {
     });
   }
   rejectRun(dispatchId: string) {
-    this.db.prepare('DELETE FROM org_runs WHERE dispatch_id=? AND run_id IS NULL').run(dispatchId);
+    this.db
+      .prepare('DELETE FROM org_runs WHERE dispatch_id=? AND run_id IS NULL AND settled IS NULL')
+      .run(dispatchId);
+  }
+  reviewReservations(actor: string, filters: URLSearchParams) {
+    this.requireAdmin(actor);
+    const before = Number(filters.get('before') ?? Number.MAX_SAFE_INTEGER);
+    if (!Number.isSafeInteger(before) || before < 1) throw new OrgError(400, 'INVALID_PAGE');
+    const rows = this.db
+      .prepare(
+        `SELECT rowid AS id,dispatch_id AS dispatchId,member_id AS memberId,session_id AS sessionId,
+                workspace,admitted,provider_id AS providerId,model_id AS modelId,mode_ref AS modeRef,tokens,cost
+         FROM org_runs WHERE rowid<? AND run_id IS NULL AND settled IS NULL AND admitted<=?
+         ORDER BY rowid DESC LIMIT 51`,
+      )
+      .all(before, Date.now() - reservationReviewDelayMs);
+    const entries = rows.slice(0, 50);
+    return { entries, nextBefore: rows.length > 50 ? entries.at(-1)?.id : undefined };
+  }
+  releaseReservation(actor: string, dispatchId: string, review: Record<string, unknown>) {
+    return this.transaction(() => {
+      this.requireAdmin(actor);
+      if (review.confirmedNoRun !== true) throw new OrgError(400, 'REVIEW_REQUIRED');
+      const reason = checkedText(review.reason, 256);
+      const row = this.db.prepare('SELECT * FROM org_runs WHERE dispatch_id=?').get(dispatchId);
+      if (!row) throw new OrgError(404, 'RESERVATION_NOT_FOUND');
+      if (row.run_id !== null) throw new OrgError(409, 'RUN_ALREADY_BOUND');
+      // Keep the settled, unbound row as a receipt for retries after a lost response.
+      if (row.settled !== null) return { released: true };
+      const now = Date.now();
+      if (Number(row.admitted) > now - reservationReviewDelayMs)
+        throw new OrgError(409, 'RESERVATION_TOO_RECENT');
+      this.db
+        .prepare('UPDATE org_runs SET settled=?,tokens=0,cost=0 WHERE dispatch_id=?')
+        .run(now, dispatchId);
+      const detail = { sessionId: row.session_id, tokens: row.tokens, cost: row.cost };
+      this.audit('admin', actor, 'budget.release', dispatchId, {
+        ...detail,
+        memberId: row.member_id,
+        reason,
+      });
+      this.audit('session', String(row.member_id), 'budget.release', dispatchId, detail);
+      return { released: true };
+    });
   }
   pendingRuns(limit = 64) {
     return this.db
@@ -734,7 +781,7 @@ export class OrgStore {
   settleRun(dispatchId: string, input: number, output: number, status: string) {
     this.transaction(() => {
       const row = this.db
-        .prepare('SELECT * FROM org_runs WHERE dispatch_id=? AND settled IS NULL')
+        .prepare('SELECT * FROM org_runs WHERE dispatch_id=? AND settled IS NULL AND run_id IS NOT NULL')
         .get(dispatchId);
       if (!row) return;
       const tokens = input + output;
