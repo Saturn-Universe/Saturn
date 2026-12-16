@@ -151,7 +151,22 @@ try {
   const button = (name) => page.getByRole('button', { name, exact: true });
   const tab = (name) => page.getByRole('tab', { name, exact: true }).click();
   const text = (name) => page.getByText(name, { exact: true }).first().waitFor();
-  await button('Resources').click();
+  async function openResources() {
+    await page.keyboard.press('Control+k');
+    const quick = page.getByRole('combobox', { name: 'Find actions or sessions' });
+    await quick.fill('Resources');
+    await quick.press('Enter');
+  }
+  await button('Tasks').waitFor();
+  for (const name of ['Knowledge', 'Skills', 'MCP services', 'Activity queue', 'Usage', 'Artifacts']) {
+    await button(name).click();
+    await page.getByRole('region', { name, exact: true }).waitFor();
+    assert.equal(await page.locator('.navigation [aria-current]').count(), 1);
+    if (name === 'Usage') await text('450');
+    if (name === 'Activity queue') await page.locator('.activity-queue button').first().waitFor();
+  }
+  await button('Back to task view').click();
+  await openResources();
   await text('summary.md');
   await button('Preview').click();
   await text(contents);
@@ -212,8 +227,11 @@ try {
   await button('Toggle theme').click();
   await page.locator('[data-task-session="s0"]').click();
   await tab('Outputs');
+  await button('Knowledge').click();
+  await button('Back to task view').click();
+  assert.equal(await page.getByRole('tab', { name: 'Outputs' }).getAttribute('aria-selected'), 'true');
   await text('summary.md');
-  await button('Resources').click();
+  await openResources();
   await page.setViewportSize({ width: 360, height: 720 });
   for (const name of ['Knowledge', 'Activity & usage', 'Skills', 'MCP', 'Artifacts']) {
     await page.locator('.resource-nav').getByRole('tab', { name, exact: true }).click();

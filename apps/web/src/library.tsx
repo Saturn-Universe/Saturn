@@ -277,6 +277,19 @@ function SessionLibrary({
   return (
     <>
       <div className="library-tools">
+        {!viewer && canCreate && (
+          <button
+            className="start-chat"
+            aria-label={t('New session', '新建对话')}
+            title={t('New session', '新建对话')}
+            disabled={locked}
+            onClick={() => create(false)}
+          >
+            <span aria-hidden="true">＋</span>
+            {t('New chat', '新建对话')}
+          </button>
+        )}
+
         <div className="library-line">
           <input
             type="search"
@@ -289,17 +302,6 @@ function SessionLibrary({
               reset();
             }}
           />
-          {!viewer && canCreate && (
-            <button
-              className="icon-button"
-              aria-label={t('New session', '新建对话')}
-              title={t('New session', '新建对话')}
-              disabled={locked}
-              onClick={() => create(false)}
-            >
-              ＋
-            </button>
-          )}
         </div>
         <Tabs<Folder>
           label={t('Session folder', '对话分类')}
