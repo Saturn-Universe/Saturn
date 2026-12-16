@@ -1,4 +1,5 @@
 import { sessionQueue } from './session-queue.js';
+import { providerSnapshots, type ProviderSnapshots } from './provider-snapshots.js';
 import { localAccess } from '@saturn-universe/storage/local-access';
 import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { realpath, stat } from 'node:fs/promises';
@@ -169,6 +170,7 @@ export async function composeRuntime(
     rootUri: pathToFileURL(root).href,
   };
   const shared: SharedHostServices = {
+    snapshots: await providerSnapshots(root, options, secrets),
     hostConfiguration,
     dependencies,
     journal: createRuntimeJournal(dependencies),
@@ -183,6 +185,7 @@ export async function composeRuntime(
     },
   };
   return createSessionModeRuntime({
+    snapshots: shared.snapshots,
     store,
     activeMode,
     availableModes,
@@ -194,6 +197,7 @@ export async function composeRuntime(
 }
 
 type SharedHostServices = {
+  snapshots: ProviderSnapshots;
   hostConfiguration: Awaited<ReturnType<typeof loadHostConfiguration>>;
   dependencies: Parameters<typeof createCommandHandler>[0];
   journal: ReturnType<typeof createRuntimeJournal>;
@@ -247,10 +251,13 @@ async function assembleRuntime(
   const hostConfiguration = shared.hostConfiguration;
   const { catalog, configSource, trustedMcp, mcpServers, mcpServerMeta, mcpJsonError } = hostConfiguration;
   const credentialMap = await resolveCredentialMap(root);
+  const otherValues = new Map(credentialMap.values);
   const entryProfile =
     options.profile ?? hostConfiguration.environmentProfile ?? process.env.SATURN_PROVIDER_PROFILE;
   const credential = (ref: string) =>
-    ref.startsWith('env:') ? credentialMap.values.get(ref.slice(4)) : undefined;
+    ref.startsWith('env:')
+      ? (shared.snapshots.current.credentials.get(ref) ?? otherValues.get(ref.slice(4)))
+      : undefined;
   const environmentProvider = catalog?.profiles.find(
     ({ name }) => name === hostConfiguration.environmentProfile,
   );
@@ -262,11 +269,15 @@ async function assembleRuntime(
     throw new RuntimeError('CREDENTIAL_UNAVAILABLE', 'Environment Provider credential reference unavailable');
   const webSearch = hostConfiguration.webSearch;
   const webSearchKey = resolveWebSearchKey(webSearch, credentialMap.values);
-  const secrets = [
+  const initialSecrets = [
     ...credentialMap.secrets,
     ...(webSearchKey ? [webSearchKey] : []),
     ...(catalog?.profiles.map((p) => credentialMap.values.get(p.credentialRef.slice(4)) ?? '') ?? []),
   ];
+  const secrets = shared.secrets;
+  // Model credentials live in revision vaults. Mode services that also use
+  // those environment variables resolve the current value on demand.
+  for (const ref of shared.snapshots.current.credentials.keys()) otherValues.delete(ref.slice(4));
   const logger = createHostLogger(secrets, diagnosticDestination);
   const { activeMode, availableModes, modeBudget, pluginToolGrants } = resolveActiveMode(
     catalog,
@@ -278,7 +289,7 @@ async function assembleRuntime(
       activeMode.prompts?.roles?.[role]?.some((section) => section.mode === 'replace'),
     ),
   );
-  for (const secret of secrets) if (!shared.secrets.includes(secret)) shared.secrets.push(secret);
+  for (const secret of initialSecrets) if (secret && !secrets.includes(secret)) secrets.push(secret);
   const importStarted = performance.now();
   const pluginCommands = commandCatalog(availableModes, hostConfiguration);
   const externalPlugins = plugins ?? (await loadModePlugins(activeMode, hostConfiguration, logger));
@@ -417,7 +428,6 @@ async function assembleRuntime(
     pluginHostServices: {
       registerSecret(value) {
         if (value.trim() && !secrets.includes(value)) secrets.push(value);
-        if (value.trim() && !shared.secrets.includes(value)) shared.secrets.push(value);
       },
       redactValue(value) {
         return redactExportValue(value, secrets) as JsonValue;
@@ -486,6 +496,7 @@ async function assembleRuntime(
       },
     },
     model: {
+      snapshots: shared.snapshots,
       catalog,
       entryProfile,
       profile: options.profile,
@@ -498,7 +509,7 @@ async function assembleRuntime(
         ...catalog,
         ...(mcpServers ? { mcpServers } : {}),
         ...(mcpServerMeta ? { mcpServerMeta } : {}),
-        mcpEnvLookup: (name) => credentialMap.values.get(name) ?? process.env[name],
+        mcpEnvLookup: (name) => credential('env:' + name) ?? process.env[name],
         mcpSecrets: secrets,
         workspaceTools: toolLayers.workspaceTools,
         processManager: toolLayers.processManager,
@@ -766,6 +777,7 @@ async function assembleRuntime(
     const team = await store.stateReader.team?.(runId);
     for (const agentSessionId of others) {
       const { config } = await environment.load(runId, agentSessionId);
+      shared.snapshots.pin(runId, config.model);
       const member = team?.members.find((member) => member.agentSessionId === agentSessionId);
       if (
         config.modeRef !== activeMode.ref &&
@@ -1124,7 +1136,9 @@ async function assembleRuntime(
       staticAdmission || (parent.agentDepth ?? 0) === 0 ? parent : (await environment.load(runId)).config;
     const runtime = await workerRuntime(runId, agentSessionId, selectedMode.ref);
     try {
-      return await runtime.freeze(parent, team, agentSessionId, member, depth, runConfig);
+      const frozen = await runtime.freeze(parent, team, agentSessionId, member, depth, runConfig);
+      shared.snapshots.pin(runId, frozen.model);
+      return frozen;
     } catch (error) {
       await workers.release(runId, agentSessionId);
       if (error instanceof RuntimeError && error.code === 'INVALID_TEAM_CONFIG')
@@ -1224,6 +1238,7 @@ async function assembleRuntime(
   let closing = false;
   let closeTask: Promise<void> | undefined;
   async function cleanupRunProcesses(runId: string, terminalStatus?: string) {
+    shared.snapshots.release(runId as RunId);
     executor.clearRun(runId as RunId);
     await workers.release(runId as RunId);
     const processes = await processManager?.stopRun(runId);
@@ -1514,7 +1529,8 @@ async function assembleRuntime(
     }
     schedule(runId);
   }
-  function recoverRun(runId: RunId, onPrepared?: () => void) {
+  async function recoverRun(runId: RunId, onPrepared?: () => void) {
+    shared.snapshots.pin(runId, (await environment.load(runId)).config.model);
     return recoverRuntime(
       {
         reader: store,
@@ -1589,7 +1605,8 @@ async function assembleRuntime(
       )?.boardUrl;
       return {
         ...saturnModel.statusSummary(),
-        configSource,
+        configSource: shared.snapshots.current.configSource,
+        providerReload: shared.snapshots.status,
         ...(catalog?.exitPolicy && catalog.exitPolicy !== 'keep_alive'
           ? { exitPolicy: catalog.exitPolicy }
           : {}),
@@ -1640,7 +1657,9 @@ async function assembleRuntime(
             }
           : {}),
         driverFailures: failures,
-        ...(catalog?.taskProfiles ? { taskProfiles: catalog.taskProfiles } : {}),
+        ...(shared.snapshots.current.catalog?.taskProfiles
+          ? { taskProfiles: shared.snapshots.current.catalog.taskProfiles }
+          : {}),
         ...(catalog?.runDefaults
           ? {
               runDefaults: {
@@ -2098,10 +2117,16 @@ async function assembleRuntime(
               },
             )
             .catch(async (error: unknown) => {
-              if (admittingRunId) await workers.release(admittingRunId);
+              if (admittingRunId) {
+                shared.snapshots.release(admittingRunId);
+                await workers.release(admittingRunId);
+              }
               throw error;
             })) as Pick<HostCommandResults['run.submit'], 'runId' | 'turnId'>;
-          if (!previous) schedule(result.runId);
+          if (!previous) {
+            shared.snapshots.pin(result.runId, model);
+            schedule(result.runId);
+          }
           return { runId: result.runId, turnId: result.turnId };
         });
       }
@@ -2337,6 +2362,7 @@ async function assembleRuntime(
                   : config,
               actor,
             )) as Pick<HostCommandResults['run.submit'], 'runId'>;
+            shared.snapshots.pin(result.runId, original.model);
             schedule(result.runId);
             return { runId: result.runId, cursor: await store.head() };
           }

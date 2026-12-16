@@ -51,6 +51,8 @@ Follow the prompts or type `/provider` to connect a model. Then try this first t
 
 > How do I run this project? Check the startup scripts and sample configuration, then give me the shortest set of steps. Leave the files unchanged.
 
+Save local provider changes in `/provider` or Web settings to apply them to new runs. Active runs and workers they start later keep their original configuration. Workspace settings take precedence over user providers with the same ID.
+
 To continue in your browser, run `saturn init --start-host` in your project directory, then run `saturn web --open`. See the [Web gateway guide](docs/web-gateway.md) for team setup and reverse proxy examples.
 
 ### Other installation options

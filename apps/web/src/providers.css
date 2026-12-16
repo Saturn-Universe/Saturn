@@ -4,6 +4,19 @@
   color: var(--text);
   overflow-wrap: anywhere;
 }
+.provider-manager .pm-stop {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 16px;
+  color: var(--text);
+  cursor: pointer;
+}
+.provider-manager .pm-stop input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+}
 .provider-manager :is(.pm-head, .pm-row, .pm-actions) {
   display: flex;
   gap: 10px;

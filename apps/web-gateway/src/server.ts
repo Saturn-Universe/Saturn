@@ -30,7 +30,7 @@ export interface LocalProviders {
     }[]
   >;
   save(root: string, id: string, body: Record<string, unknown>, edit: boolean): Promise<void>;
-  remove(id: string): Promise<void>;
+  remove(id: string, deactivate?: boolean): Promise<void>;
 }
 interface Options {
   artifacts?: ArtifactSource;
@@ -438,11 +438,38 @@ export async function startGateway(options: Options) {
       if (pathname === '/api/local/providers' || pathname.startsWith('/api/local/providers/')) {
         if (org || context.mode !== 'local' || !options.localProviders) throw new OrgError(403, 'FORBIDDEN');
         const provider = options.localProviders;
+        const applied = async () => {
+          const workspaces = await Promise.all(
+            [...new Set(workspaceRoots)].map(async (root) => {
+              try {
+                await workspacePath(root, defaultRoot, workspaceRoots, true);
+                const reply = await exchangeHostCommand(
+                  root,
+                  { type: 'host.status' },
+                  shutdown.signal,
+                  randomUUID(),
+                  5000,
+                );
+                const status = reply.ok ? parseHostStatusResult(reply.result) : undefined;
+                if (status?.providerReload) return { root, ...status.providerReload };
+                return { root, state: status ? 'restart' : 'unavailable' };
+              } catch {
+                return { root, state: 'unavailable' };
+              }
+            }),
+          );
+          if (!auth.valid(context)) throw new OrgError(403, 'FORBIDDEN');
+          return { workspaces, restartRequired: workspaces.some((w) => w.state === 'restart') };
+        };
         const pathId =
           pathname === '/api/local/providers' ? undefined : pathname.slice('/api/local/providers/'.length);
         const input = method === 'POST' || method === 'PUT' ? await jsonBody(request, 64 * 1024) : {};
         if (!auth.valid(context)) throw new OrgError(403, 'FORBIDDEN');
         try {
+          if (method === 'POST' && pathId === 'reload') {
+            json(response, 200, await applied());
+            return;
+          }
           if (method === 'GET' && pathId === undefined) {
             const providers = await provider.list(defaultRoot);
             if (!auth.valid(context)) throw new OrgError(403, 'FORBIDDEN');
@@ -451,11 +478,12 @@ export async function startGateway(options: Options) {
           }
           const id = providerIdSchema.safeParse(pathId ?? input.id);
           if (!id.success) throw new OrgError(400, 'INVALID_PROVIDER');
-          if (method === 'DELETE' && pathId) await provider.remove(id.data);
+          if (method === 'DELETE' && pathId)
+            await provider.remove(id.data, url.searchParams.get('deactivate') === 'confirm');
           else if ((method === 'POST' && pathId === undefined) || (method === 'PUT' && pathId))
             await provider.save(defaultRoot, id.data, input, method === 'PUT');
           else throw new OrgError(404, 'NOT_FOUND');
-          json(response, method === 'POST' ? 201 : 200, { restartRequired: true });
+          json(response, method === 'POST' ? 201 : 200, { saved: true, ...(await applied()) });
         } catch (error) {
           if (error instanceof OrgError) throw error;
           // Config and TOML diagnostics may contain local paths or credential material.

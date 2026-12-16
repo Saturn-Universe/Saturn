@@ -107,6 +107,7 @@ export interface Mode {
   displayName: string;
 }
 export interface HostInfo {
+  providerReload?: { generation: number; state: 'applied' | 'failed' };
   skills?: string[];
   discoveredSkills?: { name: string; ref?: string; description: string; scope: string }[];
   mcpServers?: { id: string; discovery: string; toolCount: number; transport?: string; scope?: string }[];

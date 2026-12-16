@@ -410,6 +410,39 @@ export function Workspace({
     void refresh();
   }, [refresh]);
   useEffect(() => {
+    if (member || !auth.authenticated || !host.providerReload) return;
+    let active = true;
+    let inflight = false;
+    const poll = () => {
+      if (document.hidden || inflight) return;
+      const ticket = refreshTicket.current;
+      inflight = true;
+      void command<HostInfo>({ type: 'host.status' })
+        .then(
+          ({ result }) => {
+            if (!active || ticket !== refreshTicket.current) return;
+            setHost((previous) =>
+              previous.providerReload?.generation === result.providerReload?.generation &&
+              previous.providerReload?.state === result.providerReload?.state
+                ? previous
+                : result,
+            );
+          },
+          () => {},
+        )
+        .finally(() => {
+          inflight = false;
+        });
+    };
+    const timer = setInterval(poll, 4000);
+    document.addEventListener('visibilitychange', poll);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', poll);
+    };
+  }, [auth.authenticated, member, command, host.providerReload]);
+  useEffect(() => {
     if (!member || !settingsOpen || section !== 'workspace') return;
     setPersonal(undefined);
     let active = true;

@@ -60,7 +60,10 @@ export function createReplHostConnection(
     if (!isCurrent() || !status) return undefined;
     const current = accept(
       previous.status.epoch === status.epoch
-        ? { ...previous, status: merge ? { ...previous.status, ...status } : status }
+        ? {
+            ...previous,
+            status: merge && !status.providerReload ? { ...previous.status, ...status } : status,
+          }
         : { owned: false, status },
     );
     return { previous, current };
@@ -105,7 +108,11 @@ export function createReplHostConnection(
       const { taskProfile: _taskProfile, ...previousOptions } = launchOptions;
       const nextOptions = { ...previousOptions, profile };
       latestStatusRequest++;
-      const host = accept(await restartProviderHost(state.workdir, state.host, nextOptions));
+      const host = state.host?.status.providerReload
+        ? (await refreshStatus())?.current
+        : accept(await restartProviderHost(state.workdir, state.host, nextOptions));
+      if (!host || host.status.providerReload?.state === 'failed')
+        throw new Error('已保存，Host 未能加载新的模型配置。');
       // The Host was launched with this profile. Its status may name another profile with the same model binding.
       if (!host.status.profiles?.some((entry) => entry.name === profile && entry.ready === true)) {
         throw new Error('新模型在当前 Host 中尚未就绪。');
