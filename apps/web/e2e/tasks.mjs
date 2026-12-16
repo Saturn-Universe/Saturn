@@ -235,6 +235,8 @@ try {
   await fits();
   await task('s1').click();
   await detail.waitFor();
+  assert.equal(await page.locator('.toolbar-title').innerText(), 'CTF');
+  assert.equal(await detail.locator('.task-path strong').innerText(), 'Orbit Invitational');
   for (const name of ['Settings', 'Outputs', 'Orbit', 'Cockpit', 'Timeline', 'Facts', 'Conversation']) {
     await tab(name);
     await fits();

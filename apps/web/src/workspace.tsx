@@ -890,8 +890,8 @@ export function Workspace({
       modeRef={selectedMode}
       brand={<Brand />}
       title={
-        sectionView
-          ? shortcuts.find(([key]) => key === sectionView)?.[1]
+        taskDesk
+          ? taskMode.displayName || taskMode.ref
           : page === 'organization' && member
             ? accountTitle
             : currentTitle
