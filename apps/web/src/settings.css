@@ -141,3 +141,41 @@ dialog.sc-dialog:has(> .preferences) > header h2 {
     max-height: clamp(150px, calc(100dvh - 475px), 420px);
   }
 }
+
+.quick-query {
+  width: 100%;
+  padding: 12px 14px;
+  background: var(--sidebar);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--text);
+}
+.quick-results {
+  max-height: min(48dvh, 440px);
+  overflow-y: auto;
+  margin-top: 12px;
+  scrollbar-gutter: stable;
+}
+.quick-results button {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  text-align: left;
+}
+.quick-results span,
+.quick-results small {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.quick-results small {
+  color: var(--muted);
+}
+.quick-results button[aria-selected='true'] {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+}

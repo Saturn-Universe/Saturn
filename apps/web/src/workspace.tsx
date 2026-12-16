@@ -1,3 +1,4 @@
+import { QuickSwitch } from './quick-switch.js';
 import { ResourceCenter } from './resource-center.js';
 import { TaskWorkspace, isTaskMode } from './task-workspace.js';
 import { ModeSurface } from './mode-surface.js';
@@ -218,6 +219,25 @@ export function Workspace({
   organization: (providers: boolean) => ReactNode;
 }) {
   const { t, language, change } = useLocale();
+  const [switching, quick] = useState(false);
+  useEffect(() => {
+    function shortcut(e: KeyboardEvent) {
+      if (
+        e.defaultPrevented ||
+        e.isComposing ||
+        e.altKey ||
+        e.shiftKey ||
+        (!e.ctrlKey && !e.metaKey) ||
+        e.key.toLowerCase() !== 'k' ||
+        document.querySelector('dialog[open]')
+      )
+        return;
+      e.preventDefault();
+      quick(true);
+    }
+    document.addEventListener('keydown', shortcut);
+    return () => document.removeEventListener('keydown', shortcut);
+  }, []);
   const [resources, setResources] = useState(false);
   const [manageProviders, setManageProviders] = useState(false);
   const [editingMode, setEditingMode] = useState(false);
@@ -1182,6 +1202,7 @@ export function Workspace({
                     },
                   ]
                 : []),
+              { label: t('Quick switch', '快速切换'), onSelect: () => quick(true) },
               { label: t('Settings', '设置'), onSelect: () => setSettingsOpen(true) },
               {
                 label: t('Keyboard shortcuts', '快捷键'),
@@ -1192,6 +1213,40 @@ export function Workspace({
               },
             ]}
           />
+          {switching && (
+            <QuickSwitch
+              close={() => quick(false)}
+              actions={[
+                ...[
+                  [t('Model services', '模型服务'), 'models'],
+                  [t('Modes', 'Mode 区'), 'modes'],
+                  [t('Appearance', '外观'), 'general'],
+                  [t('Workspace', '工作区'), 'workspace'],
+                  [t('Shortcuts', '快捷键'), 'keys'],
+                ].map(([title, target]) => ({
+                  title: title!,
+                  hint: t('Settings', '设置'),
+                  run: () => {
+                    setSection(target!);
+                    setSettingsOpen(true);
+                  },
+                })),
+                ...(root && auth.authenticated
+                  ? [{ title: t('Resources', '资源中心'), run: () => setResources(true) }]
+                  : []),
+                ...(taskEntry ? [{ title: t('Tasks', '任务空间'), run: openTasks }] : []),
+                ...sessions.map((s) => ({
+                  title: s.title || s.id,
+                  hint: s.modeRef ?? t('Session', '会话'),
+                  run: () => {
+                    if (s.id !== id) select(s.id, s);
+                    setPage('workspace');
+                    setMenu(false);
+                  },
+                })),
+              ]}
+            />
+          )}
           {resources && root && auth.authenticated && (
             <ResourceCenter
               key={scope}
@@ -1264,6 +1319,8 @@ export function Workspace({
                       <dd>Enter</dd>
                       <dt>{t('New line', '换行')}</dt>
                       <dd>Shift + Enter</dd>
+                      <dt>{t('Quick switch', '快速切换')}</dt>
+                      <dd>Ctrl / ⌘ + K</dd>
                       <dt>{t('Close overlay', '关闭浮层')}</dt>
                       <dd>Esc</dd>
                       <dt>{t('Next control', '下一个控件')}</dt>
