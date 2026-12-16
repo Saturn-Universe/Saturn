@@ -11,6 +11,7 @@ import { orgRpc } from './org-rpc.js';
 import { organizationRoutes, publicProviders } from './org-routes.js';
 import { OrgError } from './org-store.js';
 import type { OrgStore } from './org-store.js';
+import type { TaskStore } from './task-store.js';
 import type { WebSocket } from 'ws';
 import { canonicalWorkspacePath, exchangeHostCommand, failure, workspacePath } from './ipc.js';
 import { bundledAssets, decodePath, serveStatic } from './static.js';
@@ -33,6 +34,7 @@ export interface LocalProviders {
   remove(id: string): Promise<void>;
 }
 interface Options {
+  tasks?: TaskStore;
   artifacts?: ArtifactSource;
   localProviders?: LocalProviders;
   host: string;
@@ -503,7 +505,8 @@ export async function startGateway(options: Options) {
         return;
       }
       const artifacts = pathname === '/api/artifacts/list' || pathname === '/api/artifacts/read';
-      if ((!artifacts && pathname !== '/api/rpc') || method !== 'POST') {
+      const tasks = pathname === '/api/tasks' ? options.tasks : undefined;
+      if ((!artifacts && !tasks && pathname !== '/api/rpc') || method !== 'POST') {
         response.writeHead(pathname === '/api/ws' ? 426 : 404).end();
         return;
       }
@@ -522,11 +525,38 @@ export async function startGateway(options: Options) {
       pendingRpc++;
       try {
         const requestId = randomUUID();
-        const body = await jsonBody(request, artifacts ? 64 * 1024 : maxFrameBytes);
+        const body = await jsonBody(request, artifacts || tasks ? 64 * 1024 : maxFrameBytes);
         const { workspaceRoot, command, providerId, modeRef } = body;
         const root = await rootFor(workspaceRoot, context).catch(() => undefined);
         if (!auth.valid(context)) throw new OrgError(401, 'AUTH_REQUIRED');
         if (!root && context.mode === 'org') throw new OrgError(403, 'WORKSPACE_UNAVAILABLE');
+        if (tasks) {
+          if (!root) throw new OrgError(403, 'WORKSPACE_UNAVAILABLE');
+          const result = await tasks.request(
+            root,
+            context.mode === 'org' ? 'org:' + context.member.id : 'local',
+            modeRef,
+            body,
+            signal,
+            () => {
+              if (!auth.valid(context)) throw new OrgError(401, 'AUTH_REQUIRED');
+              if (context.mode === 'local') return { viewer: false, owns: () => true };
+              const user = org?.session(context.token);
+              if (!user || user.id !== context.member.id || user.mustChangePassword)
+                throw new OrgError(401, 'AUTH_REQUIRED');
+              if (!user.allowedWorkspaces.includes(root)) throw new OrgError(403, 'WORKSPACE_UNAVAILABLE');
+              if (typeof modeRef !== 'string' || !user.allowedModes.includes(modeRef))
+                throw new OrgError(403, 'MODE_FORBIDDEN');
+              return {
+                viewer: user.role === 'viewer',
+                owns: (id: string) => org!.ownsSession(root, id, user.id),
+                provider: (id: string) => org!.providers(user).some((p) => p.id === id),
+              };
+            },
+          );
+          json(response, 200, result);
+          return;
+        }
         if (artifacts) {
           if (!root) throw new OrgError(403, 'WORKSPACE_UNAVAILABLE');
           const check = () => {

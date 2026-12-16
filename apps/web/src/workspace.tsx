@@ -1,5 +1,6 @@
 import { ResourceCenter } from './resource-center.js';
 import { TaskWorkspace, isTaskMode } from './task-workspace.js';
+import { useTaskGroups, listTasks } from './task-groups.js';
 import { ModeSurface } from './mode-surface.js';
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
@@ -279,7 +280,6 @@ export function Workspace({
   const scope = JSON.stringify([identity, root]);
   const prefs = usePreferences(scope, id, host, member);
   const { modes, mode, models } = prefs;
-  const { model, efforts, effort } = prefs.current;
   const currentRoot = useRef(root);
   currentRoot.current = root;
   const refreshTicket = useRef(0);
@@ -585,7 +585,12 @@ export function Workspace({
     void syncSession(id, ++generation.current);
     if (window.matchMedia('(max-width: 860px)').matches) setPanel(undefined);
   }
-  async function create(title: string, transferDraft = false, selected = mode) {
+  async function create(
+    title: string,
+    transferDraft = false,
+    selected = mode,
+    bind?: (id: string) => Promise<void>,
+  ) {
     const version = generation.current;
     const { result: workspaces } = await command<{ id: string }[]>({ type: 'workspace.query' });
     const workspaceId =
@@ -599,6 +604,14 @@ export function Workspace({
     prefs.initialize(result.sessionId);
     if (!member && selected && selected !== host.activeMode?.ref)
       await command({ type: 'session.mode.select', sessionId: result.sessionId, modeRef: selected });
+    if (bind) {
+      try {
+        await bind(result.sessionId);
+      } catch (error) {
+        if (currentRoot.current === root) void refresh();
+        throw error;
+      }
+    }
     if (version === generation.current && transferDraft)
       drafts.move(
         JSON.stringify([identity, root, '', 'main']),
@@ -618,7 +631,7 @@ export function Workspace({
   }
   async function submit(text: string, effort?: string) {
     if (currentSession.current !== id || currentRoot.current !== root || agentSession.current) return false;
-    if (prefs.current.missing) return false;
+    if (modelMissing || !directory.ready) return false;
     let sessionId = id;
     let workspaceId = chosen?.workspaceId ?? details?.workspaceId;
     let version = generation.current;
@@ -633,6 +646,23 @@ export function Workspace({
         version = generation.current;
       }
       if (!workspaceId) throw Error(t('Workspace is unavailable', '工作区不可用'));
+      if (taskMode && id) {
+        const latest = (await listTasks(root, taskMode.ref)).find((t) => t.sessions.includes(sessionId));
+        if (version !== generation.current) return false;
+        if (latest?.revision !== task?.revision) {
+          await directory.read();
+          throw Error(
+            t(
+              'Task settings changed. Review them before sending again.',
+              '任务设置已变更，请核对后重新发送。',
+            ),
+          );
+        }
+      }
+      const limits = {
+        ...(task?.maxTotalTokens ? { maxTotalTokens: task.maxTotalTokens } : {}),
+        ...(!member && task?.maxTurns ? { maxTurns: task.maxTurns } : {}),
+      };
       const providerId = member ? model : undefined;
       const reply = await command<{ runId: string }>(
         {
@@ -646,10 +676,14 @@ export function Workspace({
                   ...(model ? { profile: model } : {}),
                   config: {
                     streamText: true,
+                    ...(task?.workerEffort ? { workerReasoningEffort: task.workerEffort } : {}),
+                    ...(Object.keys(limits).length ? { limits } : {}),
                     ...(effort ? { responses: { storage: 'local_stateless', reasoning: { effort } } } : {}),
                   },
                 }
-              : {}),
+              : task?.maxTotalTokens
+                ? { config: { limits } }
+                : {}),
           },
         },
         providerId ? { providerId } : {},
@@ -677,9 +711,21 @@ export function Workspace({
     ? (details?.modeRef ?? (!details ? chosen?.modeRef : undefined) ?? host.activeMode?.ref)
     : (modes.find((m) => m.ref === directoryMode)?.ref ?? mode);
   const taskMode = modes.find((m) => m.ref === selectedMode && isTaskMode(m.ref));
+  const directory = useTaskGroups(scope, root, taskMode?.ref, viewer);
+  const task = taskMode ? directory.tasks.find((task) => task.sessions.includes(id)) : undefined;
+  const model = task?.profile ?? prefs.current.model;
+  const efforts = task?.profile
+    ? (host.profiles?.find((p) => p.name === model)?.reasoningEfforts ?? [])
+    : prefs.current.efforts;
+  const effort = task?.profile ? (task.effort ?? '') : prefs.current.effort;
+  const modelMissing = task?.profile
+    ? !models.some((m) => m.value === model && !m.disabled) ||
+      [task.effort, task.workerEffort].some((v) => v && !efforts.includes(v))
+    : prefs.current.missing;
   const taskEntry = taskMode ?? modes.find((m) => isTaskMode(m.ref));
   function openTasks() {
     if (!taskEntry) return;
+    if (taskMode) void directory.read();
     select('');
     setDirectoryMode(taskEntry.ref);
     setPage('workspace');
@@ -729,6 +775,8 @@ export function Workspace({
   const modeDenied = !!member?.allowedModes && (!selectedMode || !member.allowedModes.includes(selectedMode));
   const canSubmit = Boolean(
     !modeDenied &&
+      directory.ready &&
+      !(task?.profile && modelMissing) &&
       !viewer &&
       !hostLoading &&
       !hostError &&
@@ -840,6 +888,8 @@ export function Workspace({
           ) : (
             <TaskWorkspace
               key={scope}
+              directory={directory}
+              options={{ org: !!member, host, models }}
               mode={taskMode?.ref}
               scope={scope}
               root={root}
@@ -857,7 +907,7 @@ export function Workspace({
               messages={messages}
               back={openTasks}
               open={(s) => select(s.id, s)}
-              create={async (title) => (await create(title, false, taskMode?.ref)).sessionId}
+              create={async (title, bind) => (await create(title, false, taskMode?.ref, bind)).sessionId}
               busy={busy || !!hostError || !auth.authenticated}
               pending={progress?.pendingApprovals?.length ?? 0}
               alert={error || warning || hostError}
@@ -990,6 +1040,7 @@ export function Workspace({
                     !viewer &&
                     !hostLoading &&
                     !hostError &&
+                    !task?.profile &&
                     prefs.current.missing &&
                     models.length > 0 && (
                       <div className="worker-note" role="alert">
@@ -1002,6 +1053,13 @@ export function Workspace({
                         </button>
                       </div>
                     )}
+                  {task?.profile && !worker && (
+                    <div className="worker-note">
+                      {modelMissing
+                        ? t('Model unavailable. Update task settings.', '模型不可用，请修改任务设置。')
+                        : t('Model set in task settings', '模型由任务设置指定')}
+                    </div>
+                  )}
                   {worker ? (
                     <div className="worker-note">
                       {worker.id} ·{' '}
@@ -1043,6 +1101,7 @@ export function Workspace({
                       canSubmit={canSubmit}
                       org={!!member}
                       models={models}
+                      taskModel={!!task?.profile}
                       model={model}
                       effort={effort}
                       onEffortChange={(value) => prefs.chooseEffort(value)}

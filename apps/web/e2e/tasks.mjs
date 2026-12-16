@@ -62,6 +62,7 @@ try {
       return route.fulfill({ path: 'dist' + (pathname === '/' ? '/index.html' : pathname) });
     if (pathname === '/api/auth/me')
       return route.fulfill({ json: { mode: 'local', authenticated: true, workspaces: ['Demo'] } });
+    if (pathname === '/api/tasks') return route.fulfill({ json: { tasks: [] } });
     if (pathname === '/api/artifacts/list') {
       assert.equal(route.request().postDataJSON().sessionIds.length, 1);
       return route.fulfill({ json: { items: [] } });

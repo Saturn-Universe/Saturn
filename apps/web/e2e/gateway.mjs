@@ -1,4 +1,5 @@
 import { exerciseLibrary } from './library.mjs';
+import { exerciseTaskSync } from './task-sync.mjs';
 // Run after pnpm build. Exercise the packaged web assets through an isolated CLI and Host.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -271,6 +272,7 @@ permission_mode = "strict"
   await group.waitFor();
   assert.equal(await page.locator('.mode-launch').innerText(), originalMode);
 
+  await exerciseTaskSync({ browser, page, cli, taskId, send, seen });
   assert.deepEqual(errors, []);
   console.log(
     'Web gateway passed: local login, streamed drafts, completion, reload, cancellation and denied file write.',

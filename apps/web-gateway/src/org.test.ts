@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import { OrgStore } from './org-store.js';
+import { TaskStore } from './task-store.js';
 import { startGateway } from './server.js';
 import { gatewayUrl } from './state.js';
 
@@ -14,7 +15,7 @@ afterEach(async () => {
   for (const fn of cleanup.splice(0).reverse()) await fn();
 });
 
-async function fixture() {
+async function fixture(withTasks = false) {
   const folder = await realpath(await mkdtemp(path.join(tmpdir(), 'saturn-org-')));
   cleanup.push(() => rm(folder, { force: true, recursive: true }));
   const root = path.join(folder, 'workspace');
@@ -22,7 +23,10 @@ async function fixture() {
   const store = await OrgStore.open(folder, true);
   cleanup.push(() => store.close());
   const initial = await store.initialize('Saturn Team', 'admin', root);
+  const tasks = withTasks ? await TaskStore.open(path.join(folder, 'web-tasks.sqlite')) : undefined;
+  if (tasks) cleanup.push(() => tasks.close());
   const gw = await startGateway({
+    ...(tasks ? { tasks } : {}),
     host: '127.0.0.1',
     port: 0,
     defaultRoot: root,
@@ -69,6 +73,33 @@ async function fixture() {
   };
   return { folder, root, store, initial, origin, api, login, change, ws, gw };
 }
+
+it('requires a granted workspace and mode for task groups and rejects foreign and viewer writes', async () => {
+  const f = await fixture(true);
+  const initial = await f.login('admin', f.initial.password);
+  const cookie = await f.change(initial, f.initial.password, 'admin-very-strong-test');
+  for (const role of ['viewer', 'member']) {
+    const { password, member } = await (
+      await f.api('org/members', {
+        cookie,
+        body: { username: role + '1', role, allowedModes: ['ctf@1'], allowedWorkspaces: [f.root] },
+      })
+    ).json();
+    const account = await f.login(member.username, password);
+    const body = { workspaceRoot: f.root, modeRef: 'ctf@1' };
+    expect((await f.api('tasks', { cookie: account, body })).status).toBe(403);
+    const session = await f.change(account, password, 'new-pass-for-testing');
+    const call = (patch: object) => f.api('tasks', { cookie: session, body: { ...body, ...patch } });
+    expect(await (await call({})).json()).toEqual({ tasks: [] });
+    expect((await call({ modeRef: 'ctf@2' })).status).toBe(403);
+    expect((await call({ workspaceRoot: f.folder })).status).toBe(403);
+    const response = await call({
+      task: { id: 'demo', name: 'Test', deadline: '', kind: 'other', sessions: ['foreign'] },
+    });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: role === 'viewer' ? 'FORBIDDEN' : 'SESSION_FORBIDDEN' });
+  }
+});
 
 it('forces password changes, stores verifiers, and revokes every session and socket on reset, disable and logout', async () => {
   const f = await fixture();
