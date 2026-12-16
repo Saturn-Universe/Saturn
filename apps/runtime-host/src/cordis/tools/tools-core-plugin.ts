@@ -571,7 +571,9 @@ function createToolsService(
               resource.startsWith(outsideWorkspacePrefix) ||
               resource
                 .split(/[\\/]/)
-                .some((part) => /^(?:\.env(?:\.|$)|web-org\.(?:key|sqlite(?:[-.]|$)))/i.test(part)),
+                .some((part) =>
+                  /^(?:\.env(?:\.|$)|web-org\.key|web-(?:org|tasks)\.sqlite(?:[-.]|$))/i.test(part),
+                ),
           )
         )
           return deny;

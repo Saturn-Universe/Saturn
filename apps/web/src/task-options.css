@@ -1,0 +1,50 @@
+.task-defaults {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--sidebar);
+}
+.task-defaults > button {
+  display: flex;
+  gap: 15px;
+  justify-content: space-between;
+  padding: 15px;
+  width: 100%;
+}
+.task-defaults > button strong {
+  flex: none;
+}
+.task-defaults > button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--accent);
+}
+.task-options {
+  display: grid;
+  min-width: 0;
+  gap: 14px;
+  padding: 15px;
+  border-top: 1px solid var(--line);
+}
+.task-options p {
+  font-size: 13px;
+  line-height: 1.6;
+}
+.task-pair {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+}
+.task-options > div:not(.task-pair),
+.task-pair > div {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.task-options [role='alert'] {
+  color: var(--danger);
+}
+.task-options button {
+  max-width: 100%;
+}

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { saturnHomeDir } from '@saturn-universe/protocol';
 import { OrgStore } from './org-store.js';
+import { TaskStore } from './task-store.js';
 import { rotatingLog } from './log.js';
 import { startGateway, type LocalProviders } from './server.js';
 import type { ArtifactSource } from './artifacts.js';
@@ -61,6 +62,7 @@ export async function main(localProviders?: LocalProviders, artifacts?: Artifact
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
   let org: OrgStore | undefined;
+  let tasks: TaskStore | undefined;
   try {
     await clearGatewayState(home);
     const { values, positionals } = parseArgs({
@@ -82,8 +84,10 @@ export async function main(localProviders?: LocalProviders, artifacts?: Artifact
       version: string;
     };
     if (values['org-mode']) org = await OrgStore.open(home);
+    tasks = await TaskStore.open(path.join(home, 'web-tasks.sqlite'));
     if (closing) return;
     gateway = await startGateway({
+      tasks,
       host,
       port,
       ...(org ? { org } : localProviders ? { localProviders } : {}),
@@ -113,6 +117,7 @@ export async function main(localProviders?: LocalProviders, artifacts?: Artifact
       : 1;
     await gateway?.stop();
   } finally {
+    tasks?.close();
     org?.close();
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);

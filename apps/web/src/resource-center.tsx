@@ -5,7 +5,7 @@ import { useRef, useState, useEffect } from 'react';
 import { rpc, type HostInfo, type Session, type HistoryMessage, type SessionDetails } from './api.js';
 import { useLocale } from './locale.js';
 import { Dialog, Tabs, SearchSelect } from './controls.js';
-import { load, taskStorage } from './task-groups.js';
+import { listTasks, load, taskStorage, type Task } from './task-groups.js';
 import { TaskEvidence } from './task-evidence.js';
 import { ArtifactShelf } from './artifact-shelf.js';
 import { TaskTrace } from './task-trace.js';
@@ -40,20 +40,48 @@ export function ResourceCenter({ root, scope, sessions, current, host, org, clos
   ];
   const all = [...new Map([...sessions, ...extra].map((s) => [s.id, s])).values()];
   const modes = host.availableModes ?? [];
+  const [synced, setSynced] = useState(new Map<string, Task[]>());
+  const refs = JSON.stringify([
+    ...new Set(
+      all
+        .map((s) => s.modeRef)
+        .filter((r): r is string => !!r && isTaskMode(r) && modes.some((m) => m.ref === r)),
+    ),
+  ]);
+  useEffect(() => {
+    let active = true;
+    async function read() {
+      for (const ref of JSON.parse(refs) as string[]) {
+        if (!active) return;
+        try {
+          const tasks = await listTasks(root, ref);
+          if (active) setSynced((previous) => new Map(previous).set(ref, tasks));
+        } catch {
+          if (active) fail(true);
+        }
+      }
+    }
+    void read();
+    return () => {
+      active = false;
+    };
+  }, [root, refs]);
   const groups = modes
     .filter((m) => isTaskMode(m.ref))
     .flatMap((m) => {
       const rows = all.filter((s) => s.modeRef === m.ref);
       if (!rows.length) return [];
       const ids = new Set(rows.map((s) => s.id));
-      const saved = load(taskStorage(scope, m.ref)).filter((task) => task.sessions.some((id) => ids.has(id)));
+      const saved = (synced.get(m.ref) ?? load(taskStorage(scope, m.ref))).filter((task) =>
+        task.sessions.some((id) => ids.has(id)),
+      );
       const known = new Set(saved.flatMap((g) => g.sessions));
       return [
         ...saved,
         ...rows
           .filter((s) => !known.has(s.id))
           .map((s) => ({ id: 'legacy:' + s.id, name: s.title || s.id, sessions: [s.id] })),
-      ];
+      ].map((task) => ({ ...task, id: JSON.stringify([m.ref, task.id]) }));
     });
   const task = groups.find((g) => g.id === group);
   const session = all.find((s) => s.id === selected) ?? all[0];

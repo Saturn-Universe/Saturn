@@ -1,6 +1,8 @@
 import { ArtifactShelf } from './artifact-shelf.js';
-import { load, taskStorage, type Task } from './task-groups.js';
-import { useState, useEffect, useLayoutEffect, useRef, type ReactNode } from 'react';
+import { taskStorage, type Task, type TaskGroups, type TaskOptions } from './task-groups.js';
+import type { TaskModels } from './task-options.js';
+import { RequestError } from './api.js';
+import { lazy, Suspense, useState, useLayoutEffect, useRef, useEffect, type ReactNode } from 'react';
 import { rpc, working, type Assignment, type Session, type HistoryMessage } from './api.js';
 import { useLocale } from './locale.js';
 import { Dialog, Tabs, SearchSelect } from './controls.js';
@@ -8,11 +10,14 @@ import { TaskOrbit, SkyPreview, taskStatus } from './task-orbit.js';
 import { TaskTrace } from './task-trace.js';
 import { TaskEvidence } from './task-evidence.js';
 import './task-workspace.css';
+const TaskDefaults = lazy(() => import('./task-options.js').then((m) => ({ default: m.TaskDefaults })));
 
 export const isTaskMode = (ref: string) => /^ctf@\d+$/.test(ref);
 
 interface Props {
   mode: string | undefined;
+  directory: TaskGroups;
+  options: TaskModels;
   scope: string;
   root: string;
   org: boolean;
@@ -29,7 +34,7 @@ interface Props {
   messages: HistoryMessage[];
   back: () => void;
   open: (s: Session) => void;
-  create: (title: string) => Promise<string>;
+  create: (title: string, bind: (session: string) => Promise<void>) => Promise<string>;
   busy: boolean;
   pending: number;
   alert: string;
@@ -39,13 +44,12 @@ interface Props {
 export function TaskWorkspace(props: Props) {
   if (!props.mode) return props.children;
   const storage = taskStorage(props.scope, props.mode);
-  return <Directory key={storage} {...props} storage={storage} />;
+  return <Directory key={storage} {...props} />;
 }
 
-function Directory(p: Props & { storage: string }) {
+function Directory(p: Props) {
   const { t, zh } = useLocale();
-  const [tasks, setTasks] = useState(() => load(p.storage));
-  const [temporary, setTemporary] = useState(false);
+  const { tasks, ready, save, read, warning: syncWarning } = p.directory;
   const [extra, setExtra] = useState<Session[]>([]);
   const [more, setMore] = useState(true);
   const [loading, setLoading] = useState(false);
@@ -54,23 +58,13 @@ function Directory(p: Props & { storage: string }) {
   const [filter, choose] = useState('all');
   const [creating, setCreating] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [reloaded, markReloaded] = useState(0);
   useEffect(() => {
-    function update(e: StorageEvent) {
-      if (e.key === p.storage) setTasks(load(p.storage));
-    }
-    window.addEventListener('storage', update);
-    return () => window.removeEventListener('storage', update);
-  }, [p.storage]);
-  function save(task: Task) {
-    const next = [task, ...(temporary ? tasks : load(p.storage)).filter((old) => old.id !== task.id)];
-    setTasks(next);
-    try {
-      localStorage.setItem(p.storage, JSON.stringify(next));
-      setTemporary(false);
-    } catch {
-      setTemporary(true);
-    }
-  }
+    if (p.sessionId || creating || saving || !ready) return;
+    const sync = () => void read();
+    window.addEventListener('focus', sync);
+    return () => window.removeEventListener('focus', sync);
+  }, [p.sessionId, creating, saving, ready, read]);
   const rows = Array.from(new Map([...extra, ...p.sessions].map((s) => [s.id, s])).values()).filter(
     (s) => s.modeRef === p.mode,
   );
@@ -118,22 +112,44 @@ function Directory(p: Props & { storage: string }) {
     if (saving) return;
     setSaving(true);
     try {
-      const id = await p.create(title);
-      save({ ...task, sessions: [...task.sessions, id] });
+      await p.create(title, async (id) => {
+        try {
+          await save({ ...task, sessions: [...task.sessions, id] });
+        } catch (error) {
+          setFailure(
+            t(
+              'The session was created but not grouped. Look under Other tasks.',
+              '会话已创建但未能分组，可在「其他任务」中找到。',
+            ),
+          );
+          setCreating(false);
+          throw error;
+        }
+      });
       setCreating(false);
     } finally {
       setSaving(false);
     }
   }
-  const warning = temporary ? (
-    <p role="status">
-      {t('Browser storage unavailable. Grouping is temporary.', '浏览器存储不可用，分组仅临时生效。')}
+  const warning = syncWarning ? (
+    <p role="alert">
+      {syncWarning}{' '}
+      <button
+        type="button"
+        className="secondary"
+        onClick={async () => {
+          await read();
+          markReloaded((v) => v + 1);
+        }}
+      >
+        {t('Reload tasks', '重新加载任务')}
+      </button>
     </p>
+  ) : p.sessionId && failure ? (
+    <p role="alert">{failure}</p>
   ) : null;
-  const hint = t(
-    'Groups and dates are saved in this browser for this workspace.',
-    '分组和日期仅保存在此浏览器的当前工作区。',
-  );
+  const hint = t('Saved to this workspace for your account and Mode.', '仅对当前账号、工作区和 Mode 生效。');
+  if (!ready && !warning) return <p className="muted">{t('Loading tasks…', '正在加载任务…')}</p>;
   if (p.sessionId) {
     const task = taskFor(p.sessionId, p.title);
     return (
@@ -141,12 +157,20 @@ function Directory(p: Props & { storage: string }) {
         key={p.sessionId}
         {...p}
         task={task}
+        reloaded={reloaded}
         siblings={rows.filter((s) => task.sessions.includes(s.id))}
-        save={save}
+        save={async (task) => {
+          setSaving(true);
+          try {
+            await save(task);
+          } finally {
+            setSaving(false);
+          }
+        }}
         hint={hint}
         warning={warning}
         start={start}
-        saving={saving}
+        saving={saving || !ready}
       />
     );
   }
@@ -161,7 +185,7 @@ function Directory(p: Props & { storage: string }) {
             <h1>{t('Task space', '任务空间')}</h1>
           </div>
           {!p.viewer && (
-            <button className="primary" disabled={p.busy} onClick={() => setCreating(true)}>
+            <button className="primary" disabled={p.busy || !ready} onClick={() => setCreating(true)}>
               ＋ {t('New competition', '新建比赛')}
             </button>
           )}
@@ -246,6 +270,7 @@ function Directory(p: Props & { storage: string }) {
           }}
         >
           <TaskForm
+            options={p.options}
             hint={hint}
             saving={saving}
             submit={async (draft) => start({ ...draft, id: crypto.randomUUID(), sessions: [] }, draft.name)}
@@ -257,21 +282,36 @@ function Directory(p: Props & { storage: string }) {
 }
 
 function TaskForm({
+  options,
   task,
   hint,
   saving,
   submit,
 }: {
+  options: TaskModels;
   task?: Task;
   hint: string;
   saving: boolean;
-  submit: (t: Pick<Task, 'name' | 'kind' | 'deadline'>) => Promise<void>;
+  submit: (t: Pick<Task, 'name' | 'kind' | 'deadline'> & TaskOptions) => Promise<void>;
 }) {
   const { t } = useLocale();
   const [name, setName] = useState(task?.name ?? '');
   const [kind, setKind] = useState(task?.kind ?? 'competition');
   const [deadline, setDeadline] = useState(task?.deadline ?? '');
   const [notice, setNotice] = useState('');
+  const [defaults, change] = useState<TaskOptions>(() => {
+    if (!task) return {};
+    const {
+      id: _id,
+      name: _name,
+      deadline: _deadline,
+      kind: _kind,
+      sessions: _sessions,
+      revision: _revision,
+      ...rest
+    } = task;
+    return rest;
+  });
   return (
     <form
       className="task-form"
@@ -280,14 +320,16 @@ function TaskForm({
         e.preventDefault();
         if (!name.trim() || saving) return;
         try {
-          await submit({ name: name.trim(), kind, deadline });
+          await submit({ name: name.trim(), kind, deadline, ...defaults });
           if (task) setNotice(t('Saved', '已保存'));
-        } catch {
+        } catch (error) {
           setNotice(
-            t(
-              'Could not create the session. Check access and try again.',
-              '无法创建会话，请检查权限后再试。',
-            ),
+            error instanceof RequestError && error.code === 'TASK_CONFLICT'
+              ? t(
+                  'Task changed elsewhere. Reload tasks before editing again.',
+                  '任务在别处已更新，请重新加载后再编辑。',
+                )
+              : t('Could not save. Check model availability and access.', '保存失败，请检查模型和权限。'),
           );
         }
       }}
@@ -319,6 +361,16 @@ function TaskForm({
         {t('Deadline (optional, local time)', '截止时间（可选，本地时间）')}
         <input type="datetime-local" value={deadline} onChange={(e) => setDeadline(e.target.value)} />
       </label>
+      <Suspense fallback={<p>{t('Loading settings…', '正在加载设置…')}</p>}>
+        <TaskDefaults
+          options={options}
+          value={defaults}
+          change={(v) => {
+            change(v);
+            setNotice('');
+          }}
+        />
+      </Suspense>
       <p className="muted">{hint}</p>
       <div>
         <button className="primary" disabled={saving || !name.trim()}>
@@ -333,8 +385,9 @@ function TaskForm({
 function Detail(
   p: Props & {
     task: Task;
+    reloaded: number;
     siblings: Session[];
-    save: (task: Task) => void;
+    save: (task: Task) => Promise<void>;
     hint: string;
     warning: ReactNode;
     start: (task: Task, title: string) => Promise<void>;
@@ -499,10 +552,19 @@ function Detail(
                   <p>{t('Read-only access', '仅可查看')}</p>
                 ) : (
                   <TaskForm
+                    key={p.task.id + ':' + p.reloaded}
+                    options={p.options}
                     task={p.task}
                     saving={p.saving}
                     hint={p.hint}
-                    submit={async (values) => p.save({ ...p.task, ...values })}
+                    submit={async (values) =>
+                      p.save({
+                        id: p.task.id,
+                        sessions: p.task.sessions,
+                        ...(p.task.revision ? { revision: p.task.revision } : {}),
+                        ...values,
+                      })
+                    }
                   />
                 )}
                 <dl className="task-ids">

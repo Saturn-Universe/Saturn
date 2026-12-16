@@ -1,6 +1,7 @@
 import { saveDeliverables } from '@saturn-universe/storage/deliverables';
 import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { exerciseLibrary } from './library.mjs';
+import { exerciseTaskSync } from './task-sync.mjs';
 // Run after pnpm build. Exercise the packaged web assets through an isolated CLI and Host.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -352,6 +353,7 @@ permission_mode = "strict"
   await group.waitFor();
   assert.equal(await page.locator('.mode-launch').innerText(), originalMode);
 
+  await exerciseTaskSync({ browser, page, cli, taskId, send, seen });
   assert.deepEqual(errors, []);
   console.log(
     'Web gateway passed: login, streaming, reload, cancellation, denied write, images and verified large download.',

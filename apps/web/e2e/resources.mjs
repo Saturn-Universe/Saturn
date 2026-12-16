@@ -60,6 +60,19 @@ try {
     if (pathname === '/api/auth/me')
       return send({ mode: 'local', authenticated: true, workspaces: ['Demo'] });
     const body = request.postDataJSON();
+    if (pathname === '/api/tasks')
+      return send({
+        tasks: [
+          {
+            id: 'winter',
+            kind: 'competition',
+            name: 'Winter camp',
+            sessions: Array.from({ length: 101 }, (_, i) => (i ? 'older' + i : 's0')),
+            deadline: '',
+            revision: 'v1',
+          },
+        ],
+      });
     if (pathname === '/api/artifacts/list') {
       assert.equal(body.workspaceRoot, 'Demo');
       if (body.author) return send({ items: [] });

@@ -15,6 +15,7 @@ import {
 } from './file-preview.js';
 
 export interface ComposerProps {
+  taskModel?: boolean;
   drafts?: ComposerDrafts;
   draftKey: string;
   recipient?: string | undefined;
@@ -463,7 +464,7 @@ export function Composer(props: ComposerProps) {
               value={model}
               options={props.models}
               onChange={props.onModelChange}
-              disabled={locked || !props.models.length}
+              disabled={locked || props.taskModel || !props.models.length}
             />
           )}
           {!props.recipient && !!efforts.length && (
@@ -472,7 +473,7 @@ export function Composer(props: ComposerProps) {
               searchable={false}
               label={t('Reasoning effort', '推理强度')}
               value={effort}
-              disabled={locked}
+              disabled={locked || !!props.taskModel}
               options={['', ...efforts].map((v) => ({
                 value: v,
                 label: t('Reasoning', '推理') + ' · ' + (v || t('Default', '默认')),
