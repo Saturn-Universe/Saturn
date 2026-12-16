@@ -41,8 +41,13 @@ const topics: Readonly<Record<string, HelpTopic>> = {
     summary: '启动本地或组织 Web 网关',
     options:
       '[--port N] [--host ADDRESS] [--workspace DIR] [--org-mode] [--public-origin HTTPS_ORIGIN] [--open] [--json]',
-    notes:
-      '默认监听 127.0.0.1 并自动分配端口。本地链接 5 分钟内有效。可重复指定 --workspace DIR 添加授权目录。组织管理员使用 saturn web org init --org NAME --admin USER 初始化。',
+    notes: [
+      '在项目目录运行 saturn init --start-host，再用 saturn web --open 打开一次性登录链接（5 分钟内有效）。',
+      '默认监听 127.0.0.1 并自动分配端口。可重复指定 --workspace DIR 添加授权目录。',
+      '组织管理员先运行 saturn web org init --org NAME --admin USER，再用 saturn web --org-mode 启动。',
+      '使用反向代理时，指定固定端口和 --public-origin https://saturn.example.com，配置见 docs/web-gateway.md。',
+      '用 saturn status 查看状态。saturn shutdown web 只关闭网关，Host 和正在执行的任务继续运行。',
+    ].join('\n'),
   },
   status: { summary: '查看 Host 和网关状态', options: '[--json]' },
   shutdown: {

@@ -1,7 +1,7 @@
 import { ResourceCenter } from './resource-center.js';
 import { TaskWorkspace, isTaskMode } from './task-workspace.js';
 import { ModeSurface } from './mode-surface.js';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Composer, ComposerDrafts } from './composer.js';
 import { Welcome } from './welcome.js';
@@ -59,7 +59,14 @@ export function ThemeButton() {
     </button>
   );
 }
-function Message({ message, author = 'Saturn' }: { message: HistoryMessage; author?: string | undefined }) {
+// Streaming updates should not reparse the Markdown of older pages.
+const Message = memo(function Message({
+  message,
+  author = 'Saturn',
+}: {
+  message: HistoryMessage;
+  author?: string | undefined;
+}) {
   const { t } = useLocale();
   if (message.role === 'thinking')
     return (
@@ -99,7 +106,7 @@ function Message({ message, author = 'Saturn' }: { message: HistoryMessage; auth
       </div>
     </article>
   );
-}
+});
 
 function ApprovalCard({
   approval,
@@ -468,6 +475,15 @@ export function Workspace({
         for (const update of updates) {
           if (update.type === 'run.progress' && update.runId === runId) {
             const next = update.result as Progress;
+            // A replay may repeat a snapshot or deliver older progress. Equal
+            // cursors may carry newer telemetry. Never round journal positions.
+            if (
+              typeof next?.cursor !== 'string' ||
+              !/^(0|[1-9]\d{0,18})$/.test(next.cursor) ||
+              BigInt(next.cursor) > 9223372036854775807n ||
+              BigInt(next.cursor) < BigInt(cursor.current)
+            )
+              continue;
             cursor.current = next.cursor;
             setProgress(next);
             // The snapshot completes after its journal events.

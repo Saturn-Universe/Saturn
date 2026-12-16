@@ -51,6 +51,8 @@ Follow the prompts or type `/provider` to connect a model. Then try this first t
 
 > How do I run this project? Check the startup scripts and sample configuration, then give me the shortest set of steps. Leave the files unchanged.
 
+To continue in your browser, run `saturn init --start-host` in your project directory, then run `saturn web --open`. See the [Web gateway guide](docs/web-gateway.md) for team setup and reverse proxy examples.
+
 ### Other installation options
 
 <details>

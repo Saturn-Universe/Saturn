@@ -48,7 +48,77 @@ saturn web --org-mode --port 7440
 
 ## 公网代理
 
-网关只监听 `127.0.0.1` 或 `::1`。公网部署由前置反向代理使用 TLS 1.3 终止 HTTPS。固定使用 `--public-origin https://saturn.example.com`，代理保留客户端的公网 Host 和 WebSocket Origin，并转发 WebSocket Upgrade。请在代理层屏蔽 `/internal` 和 `/internal/` 下的所有路径。此配置会为会话 Cookie 启用 Secure。若使用本地模式的一次性链接，请关闭代理 URL 查询参数日志或遮蔽 `token`。登录限流使用网关看到的连接端地址，同一反向代理后的请求共用失败计数，建议在代理层加客户端限流。
+组织部署示例假定代理和网关在同一台主机，域名为 `saturn.example.com`，网关使用固定回环端口。请把所有示例域名替换成你的实际域名，确保域名解析到前置代理。仅对外开放代理所需端口；网关只监听 `127.0.0.1` 或 `::1`。
+
+新环境先按「组织模式」初始化一次。使用与初始化相同的系统账号、`SATURN_HOME` 和工作区目录。若之前已运行其他模式的网关，先关闭它。
+
+```sh
+saturn shutdown web
+saturn init --start-host
+saturn web --org-mode --port 7440 --public-origin https://saturn.example.com
+saturn status
+```
+
+浏览器使用公网 HTTPS 根地址。公网来源不能包含子路径、查询参数或片段。代理须保留浏览器的 Host 和 Origin，并允许 WebSocket 升级。不要把 Origin 改写为固定值。使用非标准 HTTPS 端口时，监听端口、浏览器地址和 `--public-origin` 应保持一致。公网模式的登录 Cookie 需要 HTTPS。以下示例限制 TLS 1.3。
+
+### Nginx
+
+将下面两段放入 Nginx 的 `http` 上下文，换成实际证书和私钥路径。示例假定独占 HTTPS 监听地址。多个站点共用监听地址时，握手可能使用默认站点的协议设置，请核对默认站点或为 Saturn 分配独立监听地址。用 `nginx -t` 验证配置，成功后按服务管理方式重载。参考 [Nginx WebSocket 代理](https://nginx.org/en/docs/http/websocket.html) 和 [TLS 配置](https://nginx.org/en/docs/http/ngx_http_ssl_module.html#ssl_protocols)。
+
+```nginx
+map $http_upgrade $saturn_connection {
+    default upgrade;
+    '' close;
+}
+
+server {
+    listen 443 ssl;
+    server_name saturn.example.com;
+    ssl_protocols TLSv1.3;
+    ssl_certificate /etc/nginx/tls/fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/privkey.pem;
+
+    location = /internal { return 404; }
+    location ^~ /internal/ { return 404; }
+
+    location / {
+        proxy_pass http://127.0.0.1:7440;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $saturn_connection;
+        proxy_read_timeout 1h;
+        proxy_buffering off;
+    }
+}
+```
+
+### Caddy
+
+将以下站点放入 Caddyfile。使用自动 HTTPS 时，先确认域名解析和证书签发条件。运行 `caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile` 验证后重载。Caddy 的 HTTP 上游代理默认保留原始 Host，并支持 WebSocket。参考 [Caddy reverse_proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy) 和 [TLS 配置](https://caddyserver.com/docs/caddyfile/directives/tls)。
+
+```caddyfile
+saturn.example.com {
+    tls {
+        protocols tls1.3 tls1.3
+    }
+    @internal path /internal /internal/*
+    handle @internal {
+        respond 404
+    }
+    handle {
+        reverse_proxy 127.0.0.1:7440
+    }
+}
+```
+
+### 上线检查与恢复
+
+- 从浏览器打开 HTTPS 根地址，确认登录页和样式完整。登录后在浏览器开发者工具中确认 `/api/ws` 建立连接，并打开一条已有会话。代理应直接拒绝 `/internal` 和 `/internal/` 下的请求。
+- 若静态页面可用而 API 返回 403，检查访问地址、Host、Origin 和 Cookie。若 WebSocket 周期性断开，检查代理升级配置和空闲超时。遇到 429 时遵循 `Retry-After`，登录失败按连接端地址与账号计数，另有全局限制。可在可信代理层增加按客户端限流。日志中不要记录登录令牌、Cookie 和请求正文。
+- 仅网络中断时，页面会自动尝试重新订阅并刷新会话。若网关进程已退出，用原启动参数重新启动；本地模式使用新的一次性链接，组织模式按登录提示操作。任务可能仍在执行，先查历史再决定是否重试。
+- 网关在线但提示 Host 不可用时，在原工作区执行 `saturn status`。确认 Host 已停止后，执行 `saturn init --start-host`，刷新页面并打开原会话。切换网关配置不要求停止 Host。需要维护 Host 时先等待任务结束。
+- 备份组织配置前，先停止网关，按 SQLite 一致性备份要求保存数据库及对应主密钥。恢复后使用原服务账号启动，核对组织、工作区和历史会话。工作区数据需另行备份。
 
 ## 浏览器协议
 

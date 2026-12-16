@@ -2,6 +2,7 @@
 import argparse
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,47 @@ import tempfile
 from urllib.parse import urljoin
 from urllib.request import build_opener, ProxyHandler
 from zipfile import ZipFile
+
+
+class WebAssets(HTMLParser):
+    """Follow the generated entry points, including Vite's content hashes."""
+    def __init__(self):
+        super().__init__()
+        self.assets = []
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if tag == 'script' and attributes.get('src'):
+            self.assets.append(('script', attributes['src']))
+        if tag == 'link' and attributes.get('rel') in ('stylesheet', 'icon', 'modulepreload'):
+            self.assets.append((attributes['rel'], attributes['href']))
+
+
+def check_web_assets(opener, base):
+    with opener.open(base, timeout=5) as response:
+        page = response.read().decode('utf-8')
+    if 'Saturn Workspace' not in page:
+        raise RuntimeError('Packaged Web gateway did not serve the built UI')
+    parser = WebAssets()
+    parser.feed(page)
+    if not {'script', 'stylesheet', 'icon'} <= {kind for kind, _ in parser.assets}:
+        raise RuntimeError('WebUI entry point is missing a script, stylesheet or icon')
+    # Theme-specific artwork is selected by React, not the HTML entry point.
+    artwork = [('wordmark', f'/saturn-wordmark-{theme}.png') for theme in ('light', 'dark')]
+    valid = {'script': ('text/javascript', 'application/javascript'),
+             'modulepreload': ('text/javascript', 'application/javascript'),
+             'icon': ('image/png',), 'wordmark': ('image/png',), 'stylesheet': ('text/css',)}
+    for kind, asset in parser.assets + artwork:
+        url = urljoin(base, asset)
+        if not url.startswith(base):
+            raise RuntimeError('WebUI assets must be served by the gateway')
+        with opener.open(url, timeout=5) as response:
+            mime = response.headers.get_content_type()
+            content = response.read()
+            if mime not in valid[kind] or not content:
+                raise RuntimeError(f'Invalid packaged WebUI {kind}: {asset}')
+            if mime == 'image/png' and not content.startswith(b'\x89PNG\r\n\x1a\n'):
+                raise RuntimeError(f'Invalid packaged WebUI PNG: {asset}')
 
 
 def verify(archive, node, scenarios):
@@ -65,6 +107,13 @@ def verify(archive, node, scenarios):
             raise RuntimeError('Packaged MCP add help aliases disagree')
         if 'saturn mcp add' not in command('mcp', 'add', '--help'):
             raise RuntimeError('Packaged MCP add help is missing its usage')
+        web_help = command('web', '--help')
+        if web_help != command('help', 'web') or not all(note in web_help for note in (
+                'saturn web org init', '--org-mode', '--public-origin', 'saturn shutdown web')):
+            raise RuntimeError('Packaged Web gateway help is missing setup instructions')
+        guide = (package / 'docs/web-gateway.md').read_text(encoding='utf-8')
+        if not all(example in guide for example in ('saturn web --open', 'nginx -t', 'caddy validate')):
+            raise RuntimeError('Packaged Web guide is missing setup or proxy examples')
 
         def cli(workspace, *args):
             return json.loads(command('cli', workspace, *args, '--json'))['result']
@@ -76,12 +125,7 @@ def verify(archive, node, scenarios):
                     or not login['url'].startswith(web['url'] + '?token=')):
                 raise RuntimeError('Packaged Web gateway did not report readiness')
             opener = build_opener(ProxyHandler({}))
-            with opener.open(web['url'], timeout=5) as response:
-                if b'Saturn Workspace' not in response.read():
-                    raise RuntimeError('Packaged Web gateway did not serve the built UI')
-            with opener.open(urljoin(web['url'], '/saturn-universe.png'), timeout=5) as response:
-                if response.headers.get_content_type() != 'image/png' or response.read(8) != b'\x89PNG\r\n\x1a\n':
-                    raise RuntimeError('Packaged Web gateway did not serve the static assets')
+            check_web_assets(opener, web['url'])
         finally:
             command('shutdown', 'web', '--json')
         if (saturn_home / 'web-gateway.json').exists():
