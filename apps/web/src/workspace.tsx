@@ -1,3 +1,4 @@
+import { ResourceCenter } from './resource-center.js';
 import { TaskWorkspace, isTaskMode } from './task-workspace.js';
 import { ModeSurface } from './mode-surface.js';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -210,6 +211,7 @@ export function Workspace({
   organization: (providers: boolean) => ReactNode;
 }) {
   const { t, language, change } = useLocale();
+  const [resources, setResources] = useState(false);
   const [manageProviders, setManageProviders] = useState(false);
   const [editingMode, setEditingMode] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -771,6 +773,16 @@ export function Workspace({
                   onSelect={openTasks}
                 />
               )}
+              {root && auth.authenticated && (
+                <NavigationItem
+                  label={t('Resources', '资源中心')}
+                  current={resources}
+                  onSelect={() => {
+                    setMenu(false);
+                    setResources(true);
+                  }}
+                />
+              )}
             </nav>
             <Library
               key={scope}
@@ -1142,6 +1154,23 @@ export function Workspace({
               },
             ]}
           />
+          {resources && root && auth.authenticated && (
+            <ResourceCenter
+              key={scope}
+              root={root}
+              scope={scope}
+              sessions={sessions}
+              current={id}
+              host={hostError ? {} : host}
+              org={!!member}
+              close={() => setResources(false)}
+              open={(session) => {
+                setResources(false);
+                select(session.id, session);
+                setPage('workspace');
+              }}
+            />
+          )}
           {editingMode && id && (
             <SessionModeDialog
               key={id}

@@ -287,6 +287,7 @@ export function Dialog({
       className="sc-dialog"
       aria-labelledby={id}
       onCancel={(event) => {
+        event.stopPropagation();
         event.preventDefault();
         close();
       }}

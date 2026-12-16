@@ -1,3 +1,5 @@
+import { ArtifactShelf } from './artifact-shelf.js';
+import { load, taskStorage, type Task } from './task-groups.js';
 import { useState, useEffect, useLayoutEffect, useRef, type ReactNode } from 'react';
 import { rpc, working, type Assignment, type Session, type HistoryMessage } from './api.js';
 import { useLocale } from './locale.js';
@@ -34,31 +36,9 @@ interface Props {
   children: ReactNode;
   stickToBottom: { current: boolean };
 }
-type Task = { id: string; name: string; kind: 'competition' | 'other'; deadline: string; sessions: string[] };
-
-function load(key: string): Task[] {
-  try {
-    const raw = JSON.parse(localStorage.getItem(key) ?? '[]');
-    return Array.isArray(raw)
-      ? raw.filter(
-          (t) =>
-            t &&
-            typeof t.id === 'string' &&
-            typeof t.name === 'string' &&
-            typeof t.deadline === 'string' &&
-            ['competition', 'other'].includes(t.kind) &&
-            Array.isArray(t.sessions) &&
-            t.sessions.every((s: unknown) => typeof s === 'string'),
-        )
-      : [];
-  } catch {
-    return [];
-  }
-}
-
 export function TaskWorkspace(props: Props) {
   if (!props.mode) return props.children;
-  const storage = 'saturn.tasks.v1.' + JSON.stringify([props.scope, props.mode]);
+  const storage = taskStorage(props.scope, props.mode);
   return <Directory key={storage} {...props} storage={storage} />;
 }
 
@@ -539,15 +519,18 @@ function Detail(
                 </dl>
               </>
             ) : tab === 'outputs' || pane === 'facts' ? (
-              <TaskEvidence
-                key={viewKey}
-                kind={tab === 'outputs' ? 'outputs' : 'facts'}
-                messages={p.messages}
-                sessionId={p.sessionId}
-                runId={p.runId}
-                root={p.root}
-                org={p.org}
-              />
+              <>
+                {tab === 'outputs' && <ArtifactShelf root={p.root} sessionIds={p.task.sessions} />}
+                <TaskEvidence
+                  key={viewKey}
+                  kind={tab === 'outputs' ? 'outputs' : 'facts'}
+                  messages={p.messages}
+                  sessionId={p.sessionId}
+                  runId={p.runId}
+                  root={p.root}
+                  org={p.org}
+                />
+              </>
             ) : (
               <TaskTrace key={viewKey} messages={p.messages} agent={p.agent} />
             )}

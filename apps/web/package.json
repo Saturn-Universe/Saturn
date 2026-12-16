@@ -3,6 +3,7 @@
   "version": "0.1.5-dev.9",
   "private": true,
   "scripts": {
+    "test:resources": "node e2e/resources.mjs",
     "test:tasks": "node e2e/tasks.mjs",
     "test:workspace": "node e2e/workspace.mjs",
     "test:gateway": "node e2e/gateway.mjs",

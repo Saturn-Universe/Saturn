@@ -106,6 +106,9 @@ export interface Mode {
   displayName: string;
 }
 export interface HostInfo {
+  skills?: string[];
+  discoveredSkills?: { name: string; ref?: string; description: string; scope: string }[];
+  mcpServers?: { id: string; discovery: string; toolCount: number; transport?: string; scope?: string }[];
   activeMode?: Mode;
   availableModes?: Mode[];
   modelId?: string;
