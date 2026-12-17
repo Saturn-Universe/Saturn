@@ -51,6 +51,8 @@ Follow the prompts or type `/provider` to connect a model. Then try this first t
 
 > How do I run this project? Check the startup scripts and sample configuration, then give me the shortest set of steps. Leave the files unchanged.
 
+When you save a local model configuration with `/provider`, the Host reloads it automatically. New runs can use the updated configuration. Active runs and any workers they start keep the configuration from the start of the run. Workspace settings take precedence for profiles with the same name.
+
 ### Other installation options
 
 <details>

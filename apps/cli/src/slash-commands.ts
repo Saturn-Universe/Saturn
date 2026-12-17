@@ -870,7 +870,7 @@ export function formatProviderWizardResult(result: ProviderWizardResult | undefi
   const status = {
     active: '当前模型已切换。',
     deferred: '任务结束后可重新加载配置。',
-    failed: 'Host 重新加载失败。重新启动 Host 后可选择此模型。',
+    failed: 'Host 重新加载失败。请检查当前工作区配置，修复后再试。',
     shadowed: '当前 Host 配置优先，请检查同名 Provider 或显式配置文件。',
     reloading: '',
     saved: '',

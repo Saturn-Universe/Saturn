@@ -358,7 +358,7 @@ it('accepts legacy full model and new missing-model/profile commands at protocol
   }
 });
 
-it('freezes Host selection at startup, persists actual binding and changes defaults only after restart without editing .env', async () => {
+it('reloads defaults for new Runs without changing the original binding or editing .env', async () => {
   const fixture = await modelFixture();
   const root = await mkdtemp(path.resolve('.tmp/m4-c-host-'));
   const data = path.join(root, '.saturn');
@@ -420,7 +420,8 @@ it('freezes Host selection at startup, persists actual binding and changes defau
     expect(first.providerBinding).toMatchObject({ profileRevision: '1', codecVersion: 1, modelId: 'fixed' });
     expect(first.providerBinding?.capabilityDigest).toBeTruthy();
     await writeFile(file, formatProviderCatalog({ ...c, defaultProfile: 'two' }));
-    expect((await submit(workspace.workspaceId)).model.providerId).toBe('fixture');
+    expect((await submit(workspace.workspaceId)).model.providerId).toBe('second');
+    expect(first.model.providerId).toBe('fixture');
     expect((await submit(workspace.workspaceId, 'two')).model.providerId).toBe('second');
     await host.close();
     host = await composeRuntime(store, root);

@@ -29,6 +29,7 @@ import type { ProcessManager, createToolExecutor } from '@saturn-universe/tools'
 import type { createAgentLoop, createRunLoop } from '@saturn-universe/runtime';
 import type { PluginLifecycle } from './cordis/plugin-lifecycle.js';
 import type { LoadedHostPlugin } from './cordis/plugin-loader.js';
+import type { ProviderSnapshots } from './provider-snapshots.js';
 
 type PluginStatus = ReturnType<PluginLifecycle['status']>;
 
@@ -90,6 +91,7 @@ type Mount = {
 };
 
 export async function createSessionModeRuntime({
+  snapshots,
   store,
   activeMode,
   availableModes,
@@ -97,6 +99,7 @@ export async function createSessionModeRuntime({
   logger,
   mount,
 }: {
+  snapshots?: ProviderSnapshots;
   store: SqliteStore;
   activeMode: ModeDefinition;
   availableModes: readonly ModeDefinition[];
@@ -370,6 +373,28 @@ export async function createSessionModeRuntime({
     }
   }
 
+  async function reconcile() {
+    await snapshots?.refresh(async (runId) => {
+      if (isTerminalRunStatus((await store.stateReader.run(runId)).status)) return;
+      const runtime = await runRuntime(runId);
+      await runtime.handle({
+        protocolVersion: 1,
+        requestId: randomUUID(),
+        commandId: randomUUID() as HostProtocolRequest['commandId'],
+        command: { type: 'run.cancel', runId, reason: 'Local provider deactivated' },
+      });
+    });
+  }
+  let refreshing: Promise<void> | undefined;
+  const refreshProviders = () =>
+    (refreshing ??= serialize(reconcile).finally(() => {
+      refreshing = undefined;
+    }));
+  const timer = snapshots
+    ? setInterval(() => {
+        if (!closing) void refreshProviders().catch(() => {});
+      }, 1500).unref()
+    : undefined;
   function handle(request: HostProtocolRequest, signal?: AbortSignal) {
     const { command, commandId } = request;
     switch (command.type) {
@@ -377,6 +402,7 @@ export async function createSessionModeRuntime({
         return serialize(() => serializeMount(() => select(commandId, command)));
       case 'run.submit':
         return serialize(async () => {
+          await reconcile();
           const runtime = await sessionRuntime(command.input.sessionId);
           return runtime.handle(request, signal);
         });
@@ -422,6 +448,7 @@ export async function createSessionModeRuntime({
   }
 
   return {
+    refreshProviders,
     logger,
     get hasActiveWork() {
       return [...mounts.values()].some(({ runtime }) => runtime.hasActiveWork);
@@ -433,8 +460,29 @@ export async function createSessionModeRuntime({
         ...[...mounts.values()].flatMap(({ runtime }) => runtime.status.driverFailures),
       ];
       if (defaultStatus) return { ...defaultStatus, driverFailures };
-      const { sandbox: _sandbox, boardUrl: _board, ...status } = initialStatus;
-      return { ...status, plugins: [], driverFailures };
+      const {
+        sandbox: _sandbox,
+        boardUrl: _board,
+        profiles: _profiles,
+        defaultProfile: _profile,
+        selectedProfile: _selected,
+        taskProfiles: _tasks,
+        providerReload: _reload,
+        ...status
+      } = initialStatus;
+      const { profiles, defaultProfile, selectedProfile, taskProfiles, providerReload, configuredProfiles } =
+        mounts.values().next().value?.runtime.status ?? initialStatus;
+      return {
+        ...status,
+        profiles: profiles ?? [],
+        ...(defaultProfile ? { defaultProfile } : {}),
+        ...(selectedProfile ? { selectedProfile } : {}),
+        ...(taskProfiles ? { taskProfiles } : {}),
+        ...(providerReload ? { providerReload } : {}),
+        configuredProfiles,
+        plugins: [],
+        driverFailures,
+      };
     },
     recover: () =>
       serialize(async () => {
@@ -507,6 +555,7 @@ export async function createSessionModeRuntime({
         }),
       ),
     close() {
+      clearInterval(timer);
       closing = true;
       for (const { timer } of approvalTimers.values()) clearTimeout(timer);
       approvalTimers.clear();
@@ -524,6 +573,7 @@ export async function createSessionModeRuntime({
           const failed = [...stopped, ...results].find((result) => result.status === 'rejected');
           if (failed) throw failed.reason;
         } finally {
+          snapshots?.close();
           await processManager.close();
         }
       })());
