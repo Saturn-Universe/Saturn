@@ -42,7 +42,7 @@ const topics: Readonly<Record<string, HelpTopic>> = {
     options:
       '[--port N] [--host ADDRESS] [--workspace DIR] [--org-mode] [--public-origin HTTPS_ORIGIN] [--open] [--json]',
     notes: [
-      'WebUI 单独分发。请在同一 npm 安装目录安装与 CLI 同版本的 @saturn-universe/web。',
+      'WebUI 单独分发。请在同一 npm 安装目录安装与 CLI 配套的 @saturn-universe/web。',
       '在项目目录运行 saturn init --start-host，再用 saturn web --open 打开一次性登录链接（5 分钟内有效）。',
       '默认监听 127.0.0.1 并自动分配端口。可重复指定 --workspace DIR 添加授权目录。',
       '本地模型服务配置保存后自动用于新任务，运行中的任务继续使用原配置。',

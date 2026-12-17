@@ -1,6 +1,6 @@
 {
   "name": "@saturn-universe/web",
-  "version": "0.1.5-dev.10",
+  "version": "0.1.0-dev.1",
   "scripts": {
     "test:resources": "node e2e/resources.mjs",
     "test:recovery": "node e2e/recovery.mjs",
@@ -47,5 +47,6 @@
     "dist/index.js",
     "dist/web-service.js",
     "dist/web-daemon.js"
-  ]
+  ],
+  "saturnRuntimeVersion": "0.1.5-dev.11"
 }

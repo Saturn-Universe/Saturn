@@ -40,7 +40,9 @@ def main():
         with tarfile.open(web) as package:
             spec = json.load(package.extractfile("package/package.json"))
             if ('@saturn-universe/cli' in spec['dependencies'] or spec.get('private')
-                    or spec['version'] != expected['version'] or
+                    or spec['version'] != manifest['saturnWebVersion']
+                    or spec['saturnRuntimeVersion'] != expected['version']
+                    or spec['dependencies']['@saturn-universe/runtime-host'] != expected['version'] or
                     spec['bin']['saturn-web'].removeprefix('./') != 'dist/index.js'):
                 raise ValueError("Expected independent Web launcher")
             for item in ('index.js', 'web-service.js', 'web-daemon.js', 'ui/index.html'):

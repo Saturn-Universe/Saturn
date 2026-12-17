@@ -53,7 +53,7 @@ Follow the prompts or type `/provider` to connect a model. Then try this first t
 
 Save local provider changes in `/provider` or Web settings to apply them to new runs. Active runs and workers they start later keep their original configuration. Workspace settings take precedence over user providers with the same ID.
 
-For browser-only use, run `npm install -g @saturn-universe/web`, then `saturn-web --open` in your project. It starts or reuses the workspace Host. CLI and Web install independently. With matching versions in the same global npm prefix, you can also run `saturn init --start-host` followed by `saturn web --open`. See the [Web gateway guide](docs/web-gateway.md) for team setup and reverse proxy examples.
+For browser-only use, run `npm install -g @saturn-universe/web@dev`, then `saturn-web --open` in your project. It starts or reuses the workspace Host. CLI and Web install independently. Web has its own version number. With both packages from the same release in the same global npm prefix, you can also run `saturn init --start-host` followed by `saturn web --open`. See the [Web gateway guide](docs/web-gateway.md) for team setup and reverse proxy examples.
 
 ### Other installation options
 

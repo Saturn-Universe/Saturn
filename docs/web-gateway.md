@@ -5,7 +5,7 @@
 使用 Node.js 26 或更高版本。只用浏览器时，在受信任的项目目录运行以下命令。
 
 ```sh
-npm install -g @saturn-universe/web
+npm install -g @saturn-universe/web@dev
 saturn-web --open
 saturn-web status
 ```
@@ -16,7 +16,7 @@ CLI 和 Web 分别使用 `npm uninstall -g @saturn-universe/cli` 和 `npm uninst
 
 ## 通过 CLI 启动
 
-此入口需要在同一个 npm 全局目录安装匹配版本的两个包。版本不同时仍可直接使用独立的 `saturn-web` 命令。
+Web 独立编号。此入口需要在同一个 npm 全局目录安装同次发布的 CLI 和 Web。可用 `npm view @saturn-universe/cli@dev saturnWebVersion` 查询开发版 CLI 配套的 Web 版本。两个包不配套时仍可直接使用独立的 `saturn-web` 命令。
 
 `saturn web` 默认在 `127.0.0.1` 的空闲端口启动后台网关，打印有效期为 5 分钟的一次性登录链接。带 `--open` 时，CLI 会尝试用默认浏览器打开链接。首次启动目录是默认授权根目录。可重复指定 `--workspace DIR` 授权其他本地根目录。更改运行模式、监听地址、固定端口、公网来源或授权目录前，先运行 `saturn shutdown web`。
 

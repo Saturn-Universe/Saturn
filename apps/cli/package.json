@@ -1,6 +1,6 @@
 {
   "name": "@saturn-universe/cli",
-  "version": "0.1.5-dev.10",
+  "version": "0.1.5-dev.11",
   "saturnLatestPrereleases": [
     "0.1.5-dev.1"
   ],
@@ -32,5 +32,6 @@
   "devDependencies": {
     "@types/semver": "7.8.0",
     "@saturn-universe/web-gateway": "workspace:*"
-  }
+  },
+  "saturnWebVersion": "0.1.0-dev.1"
 }
