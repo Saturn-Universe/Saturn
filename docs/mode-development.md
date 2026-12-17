@@ -342,6 +342,8 @@ For a new Run, the built-in `spawn_team` tool accepts `{"members":[{"id":"docs",
 
 Each `config.team` or `spawn_team` member can set `providerId`, `modelId`, and `limits` with `maxTotalTokens` and `maxTurns`. A TOML preset member uses the same field names as the `worker` table above. Member values override the worker's Mode field by field. With no route override, the worker uses the Run's configured Provider and model. A model-only selection stays with the effective Provider. A Provider-only selection uses the Run's model when available, otherwise the Provider's configured default or its only model. An unknown or ambiguous route returns an admission error.
 
+Local clients can set `run.submit.input.workerProfile` to a configured profile name. Saturn validates the profile and its credential before starting the Run and freezes it alongside the main model. This selection replaces the Mode's default worker route for static and dynamically spawned members that specify neither `providerId` nor `modelId`. Members specifying either field follow the route rules above. Tool permissions and limits still apply. Remote and organization submissions cannot select a local worker profile.
+
 Saturn freezes each worker's route, Provider binding, and limits at admission. It restores them and the worker's recorded usage when the Host restarts. Worker limits apply independently. Set an individual limit to `0` to remove that worker cap. Run-wide limits such as `max_total_tokens` and `max_turns` still apply across all members.
 
 When async coordination uses a per-run-and-worker container sandbox, the coordinator snapshots the session’s assets directory. Each depth-one worker supplies its own `workSubpath`, which a depth-two worker can inherit.
@@ -359,6 +361,29 @@ For an existing Mode that still needs the previous tool schemas, set `tool_set_v
 - **Read-only mount prefix**: Every `sandbox.readonly_mounts[].container_path` must normalize under `/readonly/`.
 
 ---
+
+### Declarative Web workspace (v1)
+
+Add an optional table to the Mode's `mode.toml` or to its configuration in Saturn. Use the exact installed Mode ref.
+
+```toml
+[modes."review@1".web]
+version = 1
+views = [
+  { id = "summary", label = "Overview", component = "overview" },
+  { id = "chat", label = "Discussion", component = "conversation" },
+  { id = "log", label = "Activity", component = "activity" },
+]
+settings = { default_view = "summary", compact = false }
+```
+
+The Host validates 1–12 ordered entries. Each ID must be unique and match `^[a-z][a-z0-9_-]{0,47}$`. Use plain text labels of 1–64 characters. The browser supplies a conversation tab if omitted. Overview shows the current agent, latest Run and loaded message count. Activity shows up to 50 recent entries from the selected conversation's loaded history.
+
+Settings inherit through the Mode configuration layers. For example, a workspace can override only `compact` under `[modes."review@1".web.settings]`. The view settings dialog overrides those defaults for the current browser, identity, workspace and Mode. Reset restores the effective Mode defaults. These display preferences leave Run configuration unchanged.
+
+Unknown fields invalidate the affected Web declaration. Unsupported components are skipped. Without a usable v1 declaration the standard conversation remains available. A missing opening view falls back to the Mode default or conversation. Older Modes need no changes.
+
+The shell owns settings, identity, Mode switching, approvals and all actions. The declaration cannot supply executable code, HTML, remote content or new RPC methods. Organization users receive only permitted Modes. Terminal contributions remain independent.
 
 ## 3. `@saturn-universe/plugin-sdk` v1 API (`Apache-2.0`)
 

@@ -9,14 +9,21 @@ const baseConfig = 'tsconfig.base.json';
 const { config, error } = ts.readConfigFile(baseConfig, ts.sys.readFile);
 if (error) throw new Error(ts.flattenDiagnosticMessageText(error.messageText, '\n'));
 
-const memberPatterns = workspacePackageDirectories(root).map((directory) => `${directory}/**/*.ts`);
+const memberPatterns = workspacePackageDirectories(root).flatMap((directory) => [
+  `${directory}/**/*.ts`,
+  `${directory}/src/**/*.tsx`,
+]);
 const temporary = path.join(root, '.tmp');
 mkdirSync(temporary, { recursive: true });
 const directory = mkdtempSync(path.join(temporary, 'typecheck-'));
 const project = path.join(directory, 'tsconfig.json');
 try {
   const include = [...(config.include ?? []), ...memberPatterns].map((pattern) => `../../${pattern}`);
-  writeFileSync(project, JSON.stringify({ extends: `../../${baseConfig}`, include }), { flag: 'wx' });
+  writeFileSync(
+    project,
+    JSON.stringify({ extends: `../../${baseConfig}`, compilerOptions: { jsx: 'react-jsx' }, include }),
+    { flag: 'wx' },
+  );
   const result = spawnSync(
     process.execPath,
     ['node_modules/typescript/bin/tsc', '-p', project, '--noEmit', ...process.argv.slice(2)],

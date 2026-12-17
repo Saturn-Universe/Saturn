@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   contextExtensionRefPattern,
+  isLoopbackProviderEndpoint,
   MAX_RUN_PROGRESS_PAGE_SIZE,
   MAX_SESSION_EXPORT_LIMIT,
   MAX_SESSION_HISTORY_PAGE_SIZE,
@@ -34,7 +35,13 @@ export {
   restoreRunProgressActivities,
 } from './run-event-results.js';
 export type { RunQueryResult, ToolReconciliationPreview } from './run-query-result.js';
-export { parseHostStatusResult, pluginCommandSchema, type PluginCommandSummary } from './host-status.js';
+export {
+  parseHostStatusResult,
+  pluginCommandSchema,
+  type PluginCommandSummary,
+  modeWebWorkspaceSchema,
+  parseModeWebWorkspace,
+} from './host-status.js';
 export { validHostCommandResult, type HostCommandResults } from './host-results.js';
 export type { TeamInboxResult, TeamQueryResult } from './team-results.js';
 export type {
@@ -303,8 +310,24 @@ const commandSchema = z.discriminatedUnion('type', [
     summary: z.string().trim().min(1).max(4096).optional(),
   }),
   z.strictObject({ type: z.literal('session.usage'), sessionId: brandedId<'session'>() }),
+  z
+    .strictObject({
+      type: z.literal('session.update'),
+      sessionId: brandedId<'session'>(),
+      title: z
+        .string()
+        .trim()
+        .min(1)
+        .max(256)
+        .regex(/^[^\x00-\x1f\x7f]+$/)
+        .optional(),
+      folder: z.enum(['active', 'archived', 'removed']).optional(),
+    })
+    .refine(({ title, folder }) => title !== undefined || folder !== undefined),
   z.strictObject({
     type: z.literal('session.list'),
+    folder: z.enum(['active', 'archived', 'removed', 'all']).optional(),
+    search: z.string().trim().max(256).optional(),
     workspaceId: brandedId<'workspace'>().optional(),
     limit: z.number().int().min(1).max(MAX_SESSION_LIST_LIMIT).optional(),
     offset: z.number().int().nonnegative().optional(),
@@ -385,7 +408,11 @@ const commandSchema = z.discriminatedUnion('type', [
     offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
   }),
   z.strictObject({ type: z.literal('run.model'), runId: brandedId<'run'>() }),
-  z.strictObject({ type: z.literal('run.summary'), runId: brandedId<'run'>() }),
+  z.strictObject({
+    type: z.literal('run.summary'),
+    runId: brandedId<'run'>(),
+    usage: z.boolean().optional(),
+  }),
   z.strictObject({ type: z.literal('run.timeline'), runId: brandedId<'run'>(), after: position }),
   z.strictObject({ type: z.literal('run.query'), runId: brandedId<'run'>() }),
   z.strictObject({ type: z.literal('team.query'), runId: brandedId<'run'>() }),
@@ -408,6 +435,7 @@ const commandSchema = z.discriminatedUnion('type', [
       config: config.partial().optional(),
       model: model.optional(),
       profile: id.optional(),
+      workerProfile: id.optional(),
       taskProfile: id.optional(),
       skillRefs: z.array(z.string().regex(contextExtensionRefPattern)).max(16).optional(),
       workingDirectoryUri: z.string().optional(),
@@ -507,6 +535,32 @@ const requestSchema = z.strictObject({
   commandId: brandedId<'command'>(),
   command: commandSchema,
 });
+const requestWithWebProvider = requestSchema.extend({
+  webProvider: z
+    .strictObject({
+      id: z.string().regex(/^web-[a-f0-9-]{36}$/),
+      revision: z.string().uuid(),
+      modelId: id.max(128),
+      protocol: z.enum(['openai-responses', 'openai-chat', 'anthropic', 'gemini']),
+      baseURL: z.url().refine((value) => {
+        const url = new URL(value);
+        return (
+          (url.protocol === 'https:' || (url.protocol === 'http:' && isLoopbackProviderEndpoint(value))) &&
+          !url.username &&
+          !url.password &&
+          !url.search &&
+          !url.hash
+        );
+      }),
+      apiKey: z.string().min(1).max(8192),
+      contextWindow: z.number().int().min(256).max(10_000_000),
+      maxOutputTokens: z.number().int().min(1).max(1_000_000),
+      modeRef: z.string().min(1).max(129),
+      maxTotalTokens: z.number().int().min(1).max(10_000_000),
+    })
+    .optional(),
+});
+export type WebProviderInput = NonNullable<z.input<typeof requestWithWebProvider>['webProvider']>;
 const gatewayRequestSchema = requestSchema.extend({
   actor: memberActorSchema.optional(),
   memberScope: z
@@ -642,8 +696,10 @@ function parseCommand(text: string, gateway: boolean): HostProtocolRequest {
   } catch {
     throw new RuntimeError('INVALID_COMMAND', 'invalid JSON');
   }
-  const decoded = (gateway ? gatewayRequestSchema : requestSchema).safeParse(value);
+  const decoded = (gateway ? gatewayRequestSchema : requestWithWebProvider).safeParse(value);
   if (!decoded.success) throw new RuntimeError('INVALID_COMMAND', 'invalid protocol version or command');
+  if ('webProvider' in decoded.data && decoded.data.webProvider && decoded.data.command.type !== 'run.submit')
+    throw new RuntimeError('INVALID_COMMAND', 'Managed provider requires a Run submission');
   // JSON cannot contain undefined; Zod optional output types include it explicitly.
   // ProtocolSchemaMatchesCore checks equality of the normalized wire shapes.
   return decoded.data as HostProtocolRequest;
@@ -668,7 +724,10 @@ export function decodeReply(text: string): ProtocolReply {
 }
 export type ProtocolSchemaMatchesCore = [
   Assert<
-    Equal<Wire<z.output<typeof requestSchema>>, Wire<Omit<HostProtocolRequest, 'actor' | 'memberScope'>>>
+    Equal<
+      Wire<z.output<typeof requestWithWebProvider>>,
+      Wire<Omit<HostProtocolRequest, 'actor' | 'memberScope'>>
+    >
   >,
   Assert<Equal<Wire<z.output<typeof replySchema>>, Wire<ProtocolReply>>>,
 ];

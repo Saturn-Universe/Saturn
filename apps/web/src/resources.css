@@ -1,0 +1,219 @@
+dialog.sc-dialog:has(> .resource-center) {
+  width: min(1050px, 100vw - 26px);
+  height: min(810px, 92dvh);
+  padding: 0;
+  overflow: hidden;
+  scrollbar-gutter: auto;
+  --resource-gap: clamp(14px, 3vw, 36px);
+}
+dialog.sc-dialog[open]:has(> .resource-center) {
+  display: flex;
+  flex-direction: column;
+}
+dialog.sc-dialog:has(> .resource-center) > header {
+  padding: 18px var(--resource-gap) 10px;
+  margin: 0;
+  border: 0;
+}
+.resource-center {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  background: var(--background);
+}
+.resource-nav {
+  padding-inline: var(--resource-gap);
+  background: var(--panel);
+}
+.resource-nav .sc-tabs {
+  margin: 0;
+}
+.resource-scroll {
+  overflow: auto;
+  min-height: 0;
+  scrollbar-width: thin;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+  padding: var(--resource-gap);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  overflow-wrap: anywhere;
+}
+.resource-scroll > * {
+  flex-shrink: 0;
+  min-width: 0;
+}
+.resource-head small {
+  font:
+    11px ui-monospace,
+    monospace;
+  letter-spacing: 0.09em;
+  color: var(--muted);
+}
+.resource-head h3 {
+  font-size: clamp(23px, 3vw, 30px);
+  font-weight: 650;
+  margin-top: 6px;
+  letter-spacing: -0.035em;
+}
+.resource-shelf {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+.resource-tools,
+.resource-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.resource-row {
+  padding-block: 14px;
+  gap: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.resource-label {
+  flex: 1;
+  min-width: min(170px, 100%);
+  display: grid;
+  gap: 5px;
+  overflow-wrap: anywhere;
+}
+.resource-label strong {
+  font-size: 15px;
+  font-weight: 580;
+}
+.resource-label summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 12px;
+  width: fit-content;
+}
+.resource-label summary:hover,
+.resource-refresh {
+  color: var(--accent);
+}
+.resource-refresh {
+  margin-inline-start: auto;
+  padding: 8px 0;
+}
+.resource-tools input,
+.resource-tools .sc-choice {
+  max-width: min(100%, 420px);
+  flex: 1 1 175px;
+}
+.resource-file {
+  color: var(--accent);
+  background: var(--selected);
+  border-radius: 12px;
+  padding: 12px;
+}
+.resource-empty {
+  color: var(--muted);
+  text-align: center;
+  background: var(--panel);
+  padding: 36px 14px;
+  border-radius: 14px;
+  border: 1px dashed var(--line);
+}
+.resource-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  border-radius: 14px;
+  background: var(--panel);
+  padding: 20px;
+}
+.resource-metrics strong {
+  display: block;
+  font:
+    600 21px ui-monospace,
+    monospace;
+  margin-top: 4px;
+}
+.resource-preview {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 18px 0;
+  max-height: 62dvh;
+  overflow: auto;
+  user-select: text;
+}
+.sc-dialog:has(> .resource-preview) h2 {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 620px) {
+  .resource-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .resource-nav .sc-tabs {
+    gap: 9px;
+    font-size: 13px;
+  }
+  .resource-row .resource-tools {
+    width: 100%;
+  }
+  .resource-tools input {
+    flex-basis: 140px;
+  }
+  .resource-file {
+    padding: 8px;
+  }
+  .resource-label {
+    min-width: 130px;
+  }
+}
+
+.local-extensions,
+.ext-form,
+.ext-form label {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.local-extensions {
+  margin-bottom: 18px;
+}
+.local-extensions > button {
+  justify-self: start;
+}
+.local-extensions .resource-tools,
+.ext-form .resource-tools {
+  justify-content: space-between;
+}
+.ext-form {
+  gap: 20px;
+}
+.ext-form small,
+.local-extensions small {
+  color: var(--muted);
+  line-height: 1.65;
+}
+.ext-form input,
+.ext-form textarea,
+.local-extensions input {
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  width: 100%;
+  min-width: 0;
+  padding: 10px;
+  background: var(--sidebar);
+  color: var(--text);
+  font: inherit;
+}
+.ext-form textarea {
+  resize: vertical;
+}
+.local-extensions .primary,
+.ext-form .primary {
+  padding: 9px 14px;
+  border-radius: 10px;
+  background: var(--accent);
+  color: var(--sidebar);
+  font-weight: 600;
+}

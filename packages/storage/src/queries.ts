@@ -160,6 +160,7 @@ type ProgressMemberCache = {
 export function createProjectionReaders(
   db: Database,
   current: () => { state: ProjectionState; generation: number },
+  displayTitle?: (id: string) => string | undefined,
 ) {
   const progressMembers = new Map<RunId, ProgressMemberCache>();
   let progressRevision = 0;
@@ -654,6 +655,7 @@ export function createProjectionReaders(
         : undefined;
       return {
         ...session,
+        title: displayTitle?.(id) ?? session.title,
         runCount: Number(counts.runs),
         turnCount,
         stepCount: Number(counts.steps),
@@ -1211,15 +1213,24 @@ export function readSessionList(
   generation: number,
   command: Extract<HostCommand, { type: 'session.list' }>,
   sessionIds?: readonly string[],
+  library = false,
 ): readonly SessionListItem[] {
   const { workspaceId } = command;
   const limit = Math.max(1, Math.min(command.limit ?? DEFAULT_SESSION_LIST_LIMIT, MAX_SESSION_LIST_LIMIT));
   const workspaceFilter = workspaceId ? ' AND s.workspace_id = ?' : '';
   const sessionFilter = sessionIds ? ' AND s.session_id IN (SELECT value FROM json_each(?))' : '';
+  const join = library ? 'LEFT JOIN library.session_display d ON d.session_id=s.session_id' : '';
+  const title = library ? 'COALESCE(d.title,s.title)' : 's.title';
+  const folder = library ? "COALESCE(d.folder,'active')" : "'active'";
+  const target = command.folder === 'all' ? undefined : command.folder;
+  const folderFilter = target ? ' AND ' + folder + '=?' : '';
+  const searchFilter = command.search ? ' AND instr(lower(' + title + '),lower(?))>0' : '';
   const parameters = [
     generation,
     ...(workspaceId ? [workspaceId] : []),
     ...(sessionIds ? [JSON.stringify(sessionIds)] : []),
+    ...(target ? [target] : []),
+    ...(command.search ? [command.search] : []),
     limit,
     command.offset ?? 0,
   ];
@@ -1228,10 +1239,10 @@ export function readSessionList(
     : 'SELECT MAX(e.occurred_at) FROM events e WHERE e.session_id = s.session_id';
   const sessionRows = db
     .prepare(
-      `SELECT s.session_id, s.workspace_id, s.title, s.status, s.created_at,
+      `SELECT s.session_id, s.workspace_id, ${title} AS title, ${folder} AS folder, s.status, s.created_at,
          COALESCE((${updated}), s.created_at) AS updated_at
-       FROM sessions s
-       WHERE s.generation = ?${workspaceFilter}${sessionFilter}
+       FROM sessions s ${join}
+       WHERE s.generation = ?${workspaceFilter}${sessionFilter}${folderFilter}${searchFilter}
        ORDER BY updated_at DESC, s.rowid DESC
        LIMIT ? OFFSET ?`,
     )
@@ -1311,6 +1322,7 @@ export function readSessionList(
       id,
       workspaceId: String(row.workspace_id),
       title: String(row.title),
+      ...(command.folder ? { folder: row.folder as SessionListItem['folder'] } : {}),
       status: String(row.status),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),

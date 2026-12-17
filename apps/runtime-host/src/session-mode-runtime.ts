@@ -402,7 +402,7 @@ export async function createSessionModeRuntime({
         return serialize(() => serializeMount(() => select(commandId, command)));
       case 'run.submit':
         return serialize(async () => {
-          await reconcile();
+          if (!request.webProvider) await reconcile();
           const runtime = await sessionRuntime(command.input.sessionId);
           return runtime.handle(request, signal);
         });

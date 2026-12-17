@@ -252,7 +252,21 @@ export interface WorkerExecutionConfig {
   readonly limits?: WorkerLimits;
 }
 
+export type ModeWebWorkspace = {
+  readonly version: 1;
+  readonly views: readonly {
+    readonly id: string;
+    readonly label: string;
+    readonly component: 'conversation' | 'activity' | 'overview';
+  }[];
+  readonly settings?: {
+    readonly defaultView?: string;
+    readonly compact?: boolean;
+  };
+};
+
 export interface ModeDefinition {
+  readonly webWorkspace?: ModeWebWorkspace;
   readonly remoteWrite?: boolean;
   readonly diffSidebar?: boolean;
   readonly ref: string;
@@ -272,6 +286,7 @@ export interface ModeDefinition {
 }
 
 export interface ModeSummary {
+  readonly webWorkspace?: ModeWebWorkspace;
   readonly remoteWrite?: boolean;
   readonly diffSidebar?: boolean;
   readonly ref: string;
@@ -316,6 +331,8 @@ export interface RunConfig {
   readonly toolSetVersion: string;
   readonly streamText?: boolean;
   readonly workerReasoningEffort?: string;
+  /** Local worker default bound to the same Provider catalog as the main model. */
+  readonly workerModel?: ModelRef;
   readonly workerReasoningDefaults?: {
     readonly reasoning: NonNullable<ResponsesRequestOptions['reasoning']> | null;
     readonly modeEffort?: string;
@@ -2391,6 +2408,7 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
       | 'pluginBindings'
       | 'checkpoint'
       | 'workerReasoningDefaults'
+      | 'workerModel'
       | 'workerLimits'
       | 'limits'
       | 'retry'
@@ -2404,6 +2422,7 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
   readonly skillRefs?: readonly string[];
   readonly model?: Omit<ModelRef, 'providerSnapshot' | 'providerDefault'>;
   readonly profile?: string;
+  readonly workerProfile?: string;
   readonly taskProfile?: string;
   readonly planner?: PlannerConfig;
   readonly teamHint?: TeamHintConfig;
@@ -2474,7 +2493,7 @@ export type HostCommand =
       readonly offset: number;
     }
   | { readonly type: 'run.model'; readonly runId: RunId }
-  | { readonly type: 'run.summary'; readonly runId: RunId }
+  | { readonly type: 'run.summary'; readonly runId: RunId; readonly usage?: boolean }
   | { readonly type: 'run.timeline'; readonly runId: RunId; readonly after: EventPosition }
   | {
       readonly type: 'board.action';
@@ -2499,7 +2518,15 @@ export type HostCommand =
     }
   | { readonly type: 'session.usage'; readonly sessionId: SessionId }
   | {
+      readonly type: 'session.update';
+      readonly sessionId: SessionId;
+      readonly title?: string;
+      readonly folder?: SessionFolder;
+    }
+  | {
       readonly type: 'session.list';
+      readonly folder?: SessionFolder | 'all';
+      readonly search?: string;
       readonly workspaceId?: WorkspaceId;
       readonly limit?: number;
       readonly offset?: number;
@@ -2529,9 +2556,23 @@ export interface MemberScope {
   readonly agentTargets?: readonly string[];
 }
 
+export interface WebProviderBinding {
+  readonly id: string;
+  readonly revision: string;
+  readonly modelId: string;
+  readonly protocol: ProviderProtocol;
+  readonly baseURL: string;
+  readonly apiKey: string;
+  readonly contextWindow: number;
+  readonly maxOutputTokens: number;
+  readonly modeRef: string;
+  readonly maxTotalTokens: number;
+}
+
 export type HostProtocolRequest = Omit<ProtocolRequest, 'command'> & {
   readonly actor?: MemberActor;
   readonly memberScope?: MemberScope;
+  readonly webProvider?: WebProviderBinding;
   readonly command: HostCommand;
 };
 
@@ -2550,7 +2591,9 @@ export interface SessionDetails extends Session {
   readonly todos: readonly TodoItem[];
 }
 
+export type SessionFolder = 'active' | 'archived' | 'removed';
 export interface SessionListItem {
+  readonly folder?: SessionFolder | undefined;
   readonly id: string;
   readonly workspaceId: string;
   readonly title: string;

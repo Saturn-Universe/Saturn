@@ -38,7 +38,7 @@ function scan(dir) {
       files.add(name);
       continue;
     }
-    if (!/\.(?:ts|mts|cts|mjs|cjs)$/.test(name)) continue;
+    if (!/\.(?:ts|tsx|mts|cts|mjs|cjs)$/.test(name)) continue;
     const text = fs.readFileSync(name, 'utf8');
     if (text.startsWith('// Generated')) continue;
     files.add(name);

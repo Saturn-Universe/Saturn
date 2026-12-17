@@ -51,7 +51,8 @@ def package_files(source, extra_exclusions=(), root_exclusions=()):
 def release_source_files(workspace):
     files = {ROOT / name for name in (
         'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'tsconfig.base.json',
-        'README.md', 'docs/remote-access.md', 'scripts/release-entry.mjs', 'scripts/build.mjs', 'scripts/workspace-packages.mjs',
+        'README.md', 'docs/remote-access.md', 'docs/web-gateway.md',
+        'scripts/release-entry.mjs', 'scripts/build.mjs', 'scripts/workspace-packages.mjs',
         'scripts/verify-all.mjs', 'scripts/package-release.py', 'scripts/verify-release.py',
         'scripts/verify-release-compat.mjs',
     )}
@@ -144,7 +145,7 @@ console.log(JSON.stringify({
     return metadata
 
 
-def package(output, node, verify_workspace=False):
+def package(output, node, verify_workspace=False, product='both'):
     if os.path.dirname(node):
         node = os.path.abspath(node)
     runtime = json.loads(subprocess.check_output([node, '-p',
@@ -154,7 +155,25 @@ def package(output, node, verify_workspace=False):
     sources = release_source_files(workspace)
     source_sha = source_digest(sources)
     version = manifest(ROOT)['version']
-    target = output / f"saturn-{version}-{runtime['os']}-{runtime['arch']}.zip"
+    with tempfile.TemporaryDirectory(dir=output) as temp:
+        build_manifest = Path(temp) / 'build-outputs.json'
+        subprocess.run(
+            [node, 'scripts/verify-all.mjs', '--all' if verify_workspace else 'build'],
+            cwd=ROOT, stdout=sys.stderr, check=True,
+            env={**os.environ, 'SATURN_RELEASE_BUILD_MANIFEST': str(build_manifest)},
+        )
+        if source_digest(release_source_files(workspace_directories(node))) != source_sha:
+            raise RuntimeError('Release sources changed during build')
+        receipt = json.loads(build_manifest.read_text(encoding='utf-8'))
+        require_source_inputs(receipt['inputs'], sources)
+        build_outputs = receipt['outputs']
+        for name in (('cli', 'web') if product == 'both' else (product,)):
+            write_product(name, output, node, runtime, workspace, source_sha, version, build_outputs)
+
+
+def write_product(product, output, node, runtime, workspace, source_sha, version, build_outputs):
+    shim = 'saturn-web' if product == 'web' else 'saturn'
+    target = output / f"{shim}-{version}-{runtime['os']}-{runtime['arch']}.zip"
     if target.exists():
         raise FileExistsError(target)
     # Prefer a shared top-level copy; install a conflicting version at its requesting package.
@@ -178,21 +197,10 @@ def package(output, node, verify_workspace=False):
         installed[destination] = source
         pending.append((source, destination))
 
-    for directory in ('apps/cli', 'apps/runtime-host'):
+    for directory in (f'apps/{product}', 'apps/runtime-host'):
         source = ROOT / directory
         require(source, manifest(source)['name'])
     with tempfile.TemporaryDirectory(dir=output) as temp:
-        build_manifest = Path(temp) / 'build-outputs.json'
-        subprocess.run(
-            [node, 'scripts/verify-all.mjs', '--all' if verify_workspace else 'build'],
-            cwd=ROOT, stdout=sys.stderr, check=True,
-            env={**os.environ, 'SATURN_RELEASE_BUILD_MANIFEST': str(build_manifest)},
-        )
-        if source_digest(release_source_files(workspace_directories(node))) != source_sha:
-            raise RuntimeError('Release sources changed during build')
-        receipt = json.loads(build_manifest.read_text(encoding='utf-8'))
-        require_source_inputs(receipt['inputs'], sources)
-        build_outputs = receipt['outputs']
         staged = Path(temp) / target.name
         with ZipFile(staged, 'x', compression=ZIP_DEFLATED, compresslevel=5) as archive:
             while pending:
@@ -214,31 +222,40 @@ def package(output, node, verify_workspace=False):
                     elif name not in optional:
                         raise ValueError(f"{spec['name']} requires missing {name}")
             host = ROOT / 'apps/runtime-host'
+            if product == 'web':
+                archive.getinfo((top / '@saturn-universe/web/dist/ui/index.html').as_posix())
+                if top / '@saturn-universe/cli' in installed:
+                    raise ValueError('Web must not depend on CLI')
+            elif any(manifest(src)['name'] in ('@saturn-universe/web-gateway', '@saturn-universe/web')
+                     for src in installed.values()):
+                raise ValueError('CLI must not depend on Web')
             for source in (host / 'src/cordis').rglob('*.ts'):
                 if source.name.endswith(('.test.ts', '.d.ts')):
                     continue
                 built = source.relative_to(host / 'src').with_suffix('.js')
                 archive.getinfo((top / '@saturn-universe/runtime-host' / 'dist' / built).as_posix())
-            archive.write(ROOT / 'scripts/release-entry.mjs', 'saturn.mjs')
-            archive.writestr('saturn.cmd', '@echo off\r\nsetlocal\r\nnode "%~dp0saturn.mjs" %*\r\n')
+            archive.write(ROOT / 'scripts/release-entry.mjs', shim + '.mjs')
+            archive.writestr(shim + '.cmd', f'@echo off\r\nsetlocal\r\nnode "%~dp0{shim}.mjs" %*\r\n')
             archive.writestr(
-                'saturn.ps1',
-                "$ErrorActionPreference = 'Stop'\r\n& node (Join-Path $PSScriptRoot 'saturn.mjs') @args\r\nexit $LASTEXITCODE\r\n",
+                shim + '.ps1',
+                f"$ErrorActionPreference = 'Stop'\r\n& node (Join-Path $PSScriptRoot '{shim}.mjs') @args\r\nexit $LASTEXITCODE\r\n",
             )
-            unix_shim = ZipInfo('saturn')
+            unix_shim = ZipInfo(shim)
             unix_shim.create_system = 3
             unix_shim.external_attr = (0o100755 & 0xFFFF) << 16
             archive.writestr(
                 unix_shim,
-                '#!/usr/bin/env sh\nset -eu\nBASEDIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nexec node "$BASEDIR/saturn.mjs" "$@"\n',
+                f'#!/usr/bin/env sh\nset -eu\nBASEDIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nexec node "$BASEDIR/{shim}.mjs" "$@"\n',
                 compress_type=ZIP_DEFLATED,
             )
             archive.write(ROOT / 'README.md', 'README.md')
             archive.write(ROOT / 'docs/remote-access.md', 'docs/remote-access.md')
+            if product == 'web':
+                archive.write(ROOT / 'docs/web-gateway.md', 'docs/web-gateway.md')
         with ZipFile(staged, 'a', compression=ZIP_DEFLATED, compresslevel=5) as archive:
             metadata = plugin_runtime_metadata(archive, installed, node, Path(temp) / 'runtime')
             archive.writestr('release.json', json.dumps({
-                'version': version, 'sourceSha256': source_sha, **runtime, **metadata,
+                'product': product, 'version': version, 'sourceSha256': source_sha, **runtime, **metadata,
             }, indent=2))
         if source_digest(release_source_files(workspace_directories(node))) != source_sha:
             raise RuntimeError('Release sources changed during packaging')
@@ -254,5 +271,6 @@ if __name__ == '__main__':
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--node', default='node')
     parser.add_argument('--verify', action='store_true', help='Run the full workspace checks before packaging')
+    parser.add_argument('--product', choices=['cli', 'web', 'both'], default='both')
     args = parser.parse_args()
-    package(args.output.resolve(), args.node, args.verify)
+    package(args.output.resolve(), args.node, args.verify, args.product)

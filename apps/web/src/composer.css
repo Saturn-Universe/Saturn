@@ -1,0 +1,153 @@
+.composer-wrap.saturn-compose {
+  width: min(100%, 1020px);
+  min-width: 0;
+  container-type: inline-size;
+}
+.saturn-compose .composer {
+  padding: 12px 15px;
+  border-radius: 20px;
+  box-shadow: 0 5px 20px #00000009;
+  transition: border-color 150ms linear;
+}
+.saturn-compose .composer:focus-within,
+.saturn-compose .composer[data-over='true'] {
+  border-color: color-mix(in srgb, var(--accent) 68%, var(--line));
+}
+.saturn-compose .composer textarea {
+  field-sizing: content;
+  resize: none;
+  line-height: 1.6;
+  padding: 5px;
+  min-height: 64px;
+  max-height: min(200px, 26dvh);
+  font-size: 15px;
+  outline: none;
+}
+.saturn-compose .composer-actions {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.saturn-compose .compose-model,
+.saturn-compose .compose-effort {
+  min-width: 0;
+  max-width: min(35%, 275px);
+  font-size: 13px;
+}
+.saturn-compose :is(.clip, .primary) {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  min-height: 34px;
+  width: 34px;
+  border-radius: 50%;
+  flex: none;
+}
+.saturn-compose .clip {
+  background: var(--elevated);
+}
+.saturn-compose .compose-send {
+  margin-inline-start: auto;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.saturn-compose .stop-run {
+  font-size: 13px;
+  color: var(--danger);
+  padding: 6px;
+}
+.saturn-compose .clip:hover,
+.saturn-compose .follow-ups button:hover {
+  background: var(--selected);
+  color: var(--accent);
+}
+.saturn-compose .inline-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.saturn-compose .inline-files button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  background: var(--elevated);
+  padding: 5px 8px;
+  border-radius: 8px;
+  max-width: 100%;
+  white-space: nowrap;
+}
+.saturn-compose :is(.inline-files, .follow-item) span {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.saturn-compose .follow-ups {
+  padding: 6px 10px;
+  margin-bottom: 6px;
+  max-height: min(25dvh, 200px);
+  overflow: auto;
+  background: var(--sidebar);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  font-size: 13px;
+}
+.saturn-compose :is(.follow-item, .follow-head) {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.saturn-compose :is(.follow-item, .follow-head) > :first-child {
+  margin-inline-end: auto;
+}
+.saturn-compose .follow-ups button {
+  padding: 5px 8px;
+  white-space: nowrap;
+  border-radius: 7px;
+  color: var(--muted);
+}
+.saturn-compose .follow-ups textarea {
+  width: 100%;
+  display: block;
+  min-height: 60px;
+}
+@container (max-width:520px) {
+  .saturn-compose .composer {
+    padding: 8px;
+  }
+  .saturn-compose .composer textarea {
+    font-size: 16px;
+  }
+  .saturn-compose .composer-actions {
+    gap: 4px;
+  }
+  .saturn-compose .compose-model,
+  .saturn-compose .compose-effort {
+    max-width: calc(50% - 45px);
+    font-size: 12px;
+  }
+  .saturn-compose .clip,
+  .saturn-compose .primary {
+    width: 36px;
+    min-height: 36px;
+  }
+  .saturn-compose .composer-actions:has(.stop-run) :is(.compose-model, .compose-effort) {
+    max-width: calc(50% - 74px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .saturn-compose .composer {
+    transition: none;
+  }
+}
+
+@container (max-width:520px) {
+  .saturn-compose .compose-model:not(:has(+ .compose-effort)) {
+    max-width: calc(100% - 96px);
+  }
+  .saturn-compose .composer-actions:has(.stop-run) .compose-model:not(:has(+ .compose-effort)) {
+    max-width: calc(100% - 150px);
+  }
+}

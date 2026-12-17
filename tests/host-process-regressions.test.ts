@@ -279,6 +279,7 @@ describe('Host restart and recovery', () => {
       const status = snapshot as unknown as import('@saturn-universe/protocol').HostStatusSnapshot;
       await first.attach(status);
       await second.attach(status);
+      expect((await ipc(root, { type: 'host.status' })).result.terminalCount).toBe(2);
       first.close(true);
       await new Promise((resolve) => setTimeout(resolve, 350));
       expect((await ipc(root, { type: 'host.status' })).result.epoch).toBe(status.epoch);

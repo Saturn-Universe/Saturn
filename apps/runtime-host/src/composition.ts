@@ -846,11 +846,14 @@ async function assembleRuntime(
     async freeze(parent, team, agentSessionId, member, depth, runConfig) {
       const modeChanged = parent.modeRef !== activeMode.ref;
       const configured = activeMode.worker;
-      const selected = saturnModel.selectWorkerModel(
-        runConfig.model,
-        member.providerId?.trim() ?? configured?.providerId,
-        member.modelId?.trim() ?? configured?.modelId,
-      );
+      const selected =
+        runConfig.workerModel && member.providerId === undefined && member.modelId === undefined
+          ? saturnModel.selectRunModel({ model: runConfig.workerModel }, runConfig.model.providerSnapshot)
+          : saturnModel.selectWorkerModel(
+              runConfig.model,
+              member.providerId?.trim() ?? configured?.providerId,
+              member.modelId?.trim() ?? configured?.modelId,
+            );
       const routeChanged =
         selected !== undefined || canonicalJson(parent.model) !== canonicalJson(runConfig.model);
       const model = selected?.model ?? runConfig.model;
@@ -1118,6 +1121,8 @@ async function assembleRuntime(
       const ancestorParent = ancestor.parent;
       ancestor = team.members.find(({ id }) => id === ancestorParent);
     }
+    if (parent.policyVersion === 'web-org-v1')
+      throw new RuntimeError('MODE_FORBIDDEN', 'Managed web Runs cannot delegate to worker configurations');
     const selectedMode = resolveModeSelector(selector ?? parent.modeRef, availableModes);
     if (!selectedMode)
       throw new RuntimeError('INVALID_TEAM_CONFIG', `Unknown worker Mode: ${selector ?? parent.modeRef}`);
@@ -1528,7 +1533,9 @@ async function assembleRuntime(
     schedule(runId);
   }
   async function recoverRun(runId: RunId, onPrepared?: () => void) {
-    shared.snapshots.pin(runId, (await environment.load(runId)).config.model);
+    const { config } = await environment.load(runId);
+    shared.snapshots.pin(runId, config.model);
+    if (config.workerModel) shared.snapshots.pin(runId, config.workerModel);
     return recoverRuntime(
       {
         reader: store,
@@ -1617,17 +1624,21 @@ async function assembleRuntime(
           ref: activeMode.ref,
           ...(activeMode.remoteWrite ? { remoteWrite: true } : {}),
           ...(activeMode.diffSidebar !== undefined ? { diffSidebar: activeMode.diffSidebar } : {}),
+          ...(activeMode.webWorkspace ? { webWorkspace: activeMode.webWorkspace } : {}),
           displayName: activeMode.displayName,
           description: activeMode.description,
         },
         ...(pluginCommands.length ? { pluginCommands } : {}),
-        availableModes: availableModes.map(({ ref, displayName, description, remoteWrite, diffSidebar }) => ({
-          ...(diffSidebar !== undefined ? { diffSidebar } : {}),
-          ...(remoteWrite ? { remoteWrite } : {}),
-          ref,
-          displayName,
-          description,
-        })),
+        availableModes: availableModes.map(
+          ({ ref, displayName, description, remoteWrite, diffSidebar, webWorkspace }) => ({
+            ...(webWorkspace ? { webWorkspace } : {}),
+            ...(diffSidebar !== undefined ? { diffSidebar } : {}),
+            ...(remoteWrite ? { remoteWrite } : {}),
+            ref,
+            displayName,
+            description,
+          }),
+        ),
         modes: Object.keys(catalog?.modes ?? {}),
         skills: Object.keys(catalog?.skills ?? {}),
         discoveredSkills: skillService.summaries(),
@@ -1706,7 +1717,8 @@ async function assembleRuntime(
   return runtime;
 
   async function handle(request: HostProtocolRequest, requestSignal?: AbortSignal): Promise<JsonValue> {
-    const { command, actor } = request;
+    const { actor, webProvider } = request;
+    const { command } = request;
     const commandId = actor
       ? (('member:' + hash([actor.memberId, request.commandId])) as typeof request.commandId)
       : request.commandId;
@@ -1833,20 +1845,49 @@ async function assembleRuntime(
             const turn = previous.events.find((e) => e.type === 'turn.queued')!;
             return { runId: run.payload.runId, turnId: turn.payload.turnId };
           }
-          const input = command.input;
+          let input = command.input;
+          if ((webProvider || actor) && input.workerProfile !== undefined)
+            throw new RuntimeError('INVALID_CONFIG', 'A worker profile can only be selected locally');
+          if (webProvider) {
+            // The outer Host dispatch keeps Mode selection and submission serialized.
+            if (activeMode.ref !== webProvider.modeRef)
+              throw new RuntimeError('MODE_FORBIDDEN', 'Managed Run uses a different session Mode');
+            const { workspaceId, sessionId, content } = command.input;
+            input = {
+              workspaceId,
+              sessionId,
+              content,
+              model: saturnModel.registerWebProvider(webProvider),
+              config: {
+                modeRef: webProvider.modeRef,
+                policyVersion: 'web-org-v1',
+                streamText: true,
+                limits: { maxTotalTokens: webProvider.maxTotalTokens },
+                responses: { storage: 'local_stateless' },
+              },
+              nonInteractive: true,
+            };
+          }
           for (const [name, value] of [
             ['profile', input.profile],
+            ['workerProfile', input.workerProfile],
             ['taskProfile', input.taskProfile],
             ['teamPreset', input.teamPreset],
           ] as const)
             if (value !== undefined && !value.trim())
               throw new RuntimeError('INVALID_CONFIG', `${name} must not be empty`);
           const { model, resolvedModel, profileReasoningEffort } = saturnModel.selectRunModel(input);
+          if (input.workerProfile && !model.providerSnapshot)
+            throw new RuntimeError('INVALID_CONFIG', 'A worker profile requires a local Provider catalog');
+          const workerModel = input.workerProfile
+            ? saturnModel.selectRunModel({ profile: input.workerProfile }, model.providerSnapshot).model
+            : undefined;
           const defaults = catalog?.runDefaults;
           const defaultToolSet = tools.defaultVersion(resolvedModel.capabilities);
           let team: TeamConfig | undefined = input.config?.team;
-          const presetName =
-            input.teamPreset ?? (team === undefined ? activeMode.team?.defaultPreset : undefined);
+          const presetName = webProvider
+            ? undefined
+            : (input.teamPreset ?? (team === undefined ? activeMode.team?.defaultPreset : undefined));
           if (presetName !== undefined) {
             if (input.config?.team !== undefined)
               throw new RuntimeError('INVALID_CONFIG', 'teamPreset and config.team are mutually exclusive');
@@ -1914,8 +1955,9 @@ async function assembleRuntime(
             ...restInputConfig
           } = input.config ?? {};
           const timingOverrides = explicitTimingLimits(suppliedLimits);
-          const effectivePermissionMode =
-            input.permissionMode ?? toolLayers.permissionMode ?? defaults?.permission_mode;
+          const effectivePermissionMode = webProvider
+            ? undefined
+            : (input.permissionMode ?? toolLayers.permissionMode ?? defaults?.permission_mode);
           const runDefaults =
             defaultToolSet !== '1' ? { tool_set_version: defaultToolSet, ...defaults } : defaults;
           const defaultOptions = {
@@ -1930,6 +1972,9 @@ async function assembleRuntime(
             },
           };
           const defaultConfig = resolveRunDefaults(model, runDefaults, defaultOptions);
+          // Use the admitted ceiling even when the workspace configuration supplies its own defaults.
+          if (webProvider && defaultConfig.limits.maxTotalTokens > webProvider.maxTotalTokens)
+            throw new RuntimeError('INVALID_CONFIG', 'Managed Run token ceiling was overridden');
           const { mainEffort, workerEffort } = activeMode.reasoning ?? {};
           const { reasoning: _globalReasoning, ...responseDefaults } = defaultConfig.responses;
           const modeReasoning = mainEffort
@@ -1998,9 +2043,11 @@ async function assembleRuntime(
                     defaultTeamConcurrency,
                 }),
             model,
+            ...(workerModel ? { workerModel } : {}),
             ...(effectivePermissionMode
               ? { policyVersion: interactiveToolPolicies[effectivePermissionMode] }
               : {}),
+            ...(webProvider ? { continuation: { enabled: false }, search: { mode: 'off' } } : {}),
             ...(team ? { team } : {}),
             ...(teamHint ? { teamHint } : {}),
             providerBinding: resolvedModel.binding,
@@ -2092,6 +2139,7 @@ async function assembleRuntime(
             })) as Pick<HostCommandResults['run.submit'], 'runId' | 'turnId'>;
           if (!previous) {
             shared.snapshots.pin(result.runId, model);
+            if (workerModel) shared.snapshots.pin(result.runId, workerModel);
             schedule(result.runId);
           }
           return { runId: result.runId, turnId: result.turnId };
@@ -2330,6 +2378,7 @@ async function assembleRuntime(
               actor,
             )) as Pick<HostCommandResults['run.submit'], 'runId'>;
             shared.snapshots.pin(result.runId, original.model);
+            if (original.workerModel) shared.snapshots.pin(result.runId, original.workerModel);
             schedule(result.runId);
             return { runId: result.runId, cursor: await store.head() };
           }
@@ -2449,6 +2498,9 @@ async function assembleRuntime(
           } satisfies HostCommandResults['tool.reconcile'];
         });
       }
+      case 'session.update':
+        if (actor) throw new RuntimeError('REMOTE_FORBIDDEN', 'Session organization is local only');
+        return store.sessionUpdate(command);
       case 'session.queue':
         if (actor) throw new RuntimeError('REMOTE_FORBIDDEN', 'Queue is local only');
         return sessionQueue(root, command);
@@ -2595,8 +2647,19 @@ async function assembleRuntime(
         return saturnModel.modelDisplay(config.model, config.responses.reasoning?.effort);
       }
       case 'run.summary': {
-        const { runId, status } = await store.stateReader.run(command.runId);
-        return { runId, status } satisfies HostCommandResults['run.summary'];
+        const { runId, status, chargedUsage } = await store.stateReader.run(command.runId);
+        return {
+          runId,
+          status,
+          ...(command.usage
+            ? {
+                usage: {
+                  inputTokens: chargedUsage.inputTokens,
+                  outputTokens: chargedUsage.outputTokens,
+                },
+              }
+            : {}),
+        } satisfies HostCommandResults['run.summary'];
       }
       case 'run.query': {
         const details = await store.runDetails(command.runId);

@@ -71,6 +71,11 @@ export interface HostCommandResults {
   readonly 'session.history.message': SessionHistoryMessage;
   readonly 'session.export': SessionExportPage;
   readonly 'session.list': readonly SessionListItem[];
+  readonly 'session.update': {
+    sessionId: string;
+    title: string;
+    folder: NonNullable<SessionListItem['folder']>;
+  };
   readonly 'workspace.query': readonly Pick<Workspace, 'id'>[];
   readonly 'workspace.create': CreationReceipt & { readonly workspaceId: Workspace['id'] };
   readonly 'session.create': CreationReceipt & { readonly sessionId: Session['id'] };
@@ -93,6 +98,12 @@ const sessionModeSelection = sessionCreation.extend({ mode: modeSummary, cursor:
 const runId = z.custom<RunId>(hasIdentifier);
 const runSummary = z.strictObject({
   runId,
+  usage: z
+    .object({
+      inputTokens: z.number().int().nonnegative(),
+      outputTokens: z.number().int().nonnegative(),
+    })
+    .optional(),
   status: z.enum([...nonTerminalRunStatuses, ...terminalRunStatuses]),
 });
 const runSubmission = z.object({ runId, turnId: z.custom<TurnId>(hasIdentifier), cursor });
@@ -239,6 +250,14 @@ export function validHostCommandResult(command: HostCommand, result: unknown): b
       return validSessionHistoryResult(command, result);
     case 'session.export':
       return parseSessionExportResult(result, command) !== undefined;
+    case 'session.update':
+      return z
+        .strictObject({
+          sessionId: z.literal(command.sessionId),
+          title: z.string(),
+          folder: z.enum(['active', 'archived', 'removed']),
+        })
+        .safeParse(result).success;
     case 'session.list':
       return (
         parseSessionListResult(result, command.workspaceId, command.limit ?? DEFAULT_SESSION_LIST_LIMIT) !==

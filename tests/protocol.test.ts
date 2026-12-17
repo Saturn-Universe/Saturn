@@ -88,6 +88,8 @@ describe('protocol entry contracts', () => {
   const commands = [
     { type: 'workspace.create', rootUri: 'file:///workspace' },
     { type: 'session.create', workspaceId: 'w', title: 'title' },
+    { type: 'session.update', sessionId: 's', folder: 'removed', title: 'My chat' },
+    { type: 'session.list', folder: 'all', search: 'chat' },
     { type: 'workspace.query' },
     { type: 'session.query', sessionId: 's' },
     { type: 'run.query', runId: 'r' },
@@ -154,6 +156,9 @@ describe('protocol entry contracts', () => {
     for (const command of [
       { type: 'workspace.create', rootUri: '' },
       { type: 'session.create', workspaceId: '', title: 'x' },
+      { type: 'session.update', sessionId: 's' },
+      { type: 'session.update', sessionId: 's', folder: 'deleted' },
+      { type: 'session.update', sessionId: 's', title: '   ' },
       { type: 'session.query' },
       { type: 'run.query', runId: '' },
       { type: 'surface.query' },

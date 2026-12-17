@@ -51,7 +51,9 @@ saturn
 
 > 这个项目怎么跑起来？请查一下启动脚本和示例配置，给我一份最短的操作步骤。先不要改文件。
 
-用 `/provider` 保存本地模型配置后，Host 会自动重新加载配置。新任务可以使用更新后的配置，运行中的任务和它们后续创建的 Worker 继续使用任务启动时的配置。工作区内的同名配置优先。
+在 `/provider` 或 Web 设置中保存本地模型服务后，新任务会自动使用更新后的配置。运行中的任务和它之后创建的 Worker 继续使用原配置。工作区配置优先于同名的用户级服务。
+
+只用浏览器时，安装 `npm install -g @saturn-universe/web`，在项目目录运行 `saturn-web --open`。它会启动或复用该目录的 Host。CLI 和 Web 可独立安装。若在同一 npm 全局目录安装了同版本的两个包，也可运行 `saturn init --start-host`，再运行 `saturn web --open`。团队部署和反向代理示例见 [Web 网关指南](docs/web-gateway.md)。
 
 ### 其他安装方式
 

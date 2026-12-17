@@ -40,6 +40,8 @@ import {
 } from '@saturn-universe/core';
 import type {
   ArtifactRef,
+  HostCommand,
+  SessionFolder,
   CommitRequest,
   CommitReceipt,
   EventId,
@@ -229,12 +231,33 @@ function scheduleArchive() {
   });
 }
 
+// Display names and folders are workspace library metadata, independent of the
+// immutable journal and disposable projection images. Attach on demand so old
+// workspaces stay untouched until the first edit.
+const libraryFile = options.filename + '.library.sqlite';
+const libraries = new WeakSet<typeof db>();
+function library(create = false) {
+  if (libraries.has(db)) return true;
+  if (!create && !existsSync(libraryFile)) return false;
+  db.prepare('ATTACH DATABASE ? AS library').run(libraryFile);
+  db.exec(`CREATE TABLE IF NOT EXISTS library.session_display (
+    session_id TEXT PRIMARY KEY, title TEXT NOT NULL,
+    folder TEXT NOT NULL CHECK(folder IN ('active','archived','removed'))
+  )`);
+  libraries.add(db);
+  return true;
+}
+function displayTitle(id: string) {
+  if (!library()) return;
+  const row = db.prepare('SELECT title FROM library.session_display WHERE session_id=?').get(id);
+  return row ? String(row.title) : undefined;
+}
 function resetReaders() {
   journalStatements.clear();
   causalIndex.clearCache();
   Object.assign(
     commands,
-    createProjectionReaders(db, () => ({ state, generation })),
+    createProjectionReaders(db, () => ({ state, generation }), displayTitle),
   );
 }
 
@@ -496,6 +519,7 @@ async function drainRequests() {
       archiveSwitch &&
       (isWrite(request) ||
         request.method === 'rebuild' ||
+        request.method === 'sessionUpdate' ||
         request.method === 'backup' ||
         request.method === 'close' ||
         request.method === 'open')
@@ -533,7 +557,7 @@ async function drainRequests() {
   tryInstallArchive();
 }
 const commands = {
-  ...createProjectionReaders(db, () => ({ state, generation })),
+  ...createProjectionReaders(db, () => ({ state, generation }), displayTitle),
   open,
   head,
   readStream(stream: StreamRef, after: number, limit: number) {
@@ -559,7 +583,28 @@ const commands = {
   sessionHistory: (command: Parameters<typeof readSessionHistory>[3]) =>
     readSessionHistory(db, state, generation, command),
   sessionList: (command: Parameters<typeof readSessionList>[3], sessionIds?: readonly string[]) =>
-    readSessionList(db, state, generation, command, sessionIds),
+    readSessionList(db, state, generation, command, sessionIds, library()),
+  sessionUpdate(command: Extract<HostCommand, { type: 'session.update' }>) {
+    const { sessionId, title, folder } = command;
+    const session = state.sessions[sessionId];
+    if (!session || !Object.hasOwn(state.sessions, sessionId))
+      throw new RuntimeError('NOT_FOUND', 'Session not found');
+    library(true);
+    return db
+      .transaction(() => {
+        requireWriteLease();
+        const row = db
+          .prepare(
+            `INSERT INTO library.session_display(session_id,title,folder)
+          VALUES (?,?,?) ON CONFLICT(session_id) DO UPDATE SET
+            title=COALESCE(?,title), folder=COALESCE(?,folder)
+          RETURNING title,folder`,
+          )
+          .get(sessionId, title ?? session.title, folder ?? 'active', title ?? null, folder ?? null)!;
+        return { sessionId, title: String(row.title), folder: row.folder as SessionFolder };
+      })
+      .immediate();
+  },
   runSessionId: (id: RunId) => state.runs[id]?.sessionId,
   agentSessionOwner: (id: string) => state.agentSessions[id]?.owner,
   approvalResolution(runId: RunId, approvalId: string) {

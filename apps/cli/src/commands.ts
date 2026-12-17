@@ -1,4 +1,3 @@
-import { parseArgs } from 'node:util';
 import { randomUUID, createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import {
@@ -10,6 +9,7 @@ import {
 } from '@saturn-universe/protocol';
 import type { HostCommandInput, PermissionMode } from '@saturn-universe/protocol';
 import { CliError, UsageError } from './cli-diagnostics.js';
+import { LocalHostUnavailableError } from './client.js';
 import { compactionArguments, compactionOptions, compactRun } from './compaction-command.js';
 import {
   ensureHostWorkspace,
@@ -23,8 +23,9 @@ import type { RenderProgressEvent } from './renderer.js';
 import type { CliResult } from './results.js';
 import { help } from './cli-help.js';
 import { serializeCommandBody } from './client.js';
-import { subcommandOptions } from './subcommand-options.js';
+import { parseSubcommandArgs } from './subcommand-options.js';
 import { readSubmissionPrompt, submissionPromptUsage, submissionTooLarge } from './submission-prompt.js';
+import { withWeb, optionalWebStatus } from './optional-web.js';
 
 export const settingsSubcommands = new Set([
   'config',
@@ -55,26 +56,15 @@ export const knownSubcommands = new Set([
   'approval',
   'status',
   'doctor',
+  'web',
   'shutdown',
   'help',
 ]);
 
-function parseSubcommandArgs(args: string[]) {
-  try {
-    return parseArgs({
-      args,
-      allowPositionals: true,
-      strict: true,
-      options: subcommandOptions,
-    });
-  } catch {
-    throw new CliError('USAGE');
-  }
-}
-
 export function argumentsFor(args: string[]) {
   const parsed = parseSubcommandArgs(args);
   const [name, runId, ...extra] = parsed.positionals;
+  const orgInit = name === 'web' && runId === 'org' && extra.length === 1 && extra[0] === 'init';
   const submitOptions = [
     'text',
     'text-file',
@@ -120,22 +110,30 @@ export function argumentsFor(args: string[]) {
       'defer-resume',
     ],
     status: [],
+    web: orgInit ? ['org', 'admin'] : ['host', 'port', 'open', 'public-origin', 'workspace', 'org-mode'],
     shutdown: [],
     help: [],
   };
   if (
     !name ||
     !allowed[name] ||
-    extra.length ||
-    (['init', 'session', 'submit', 'exec', 'status', 'shutdown', 'help'].includes(name)
-      ? runId !== undefined
-      : !runId)
+    (!orgInit && extra.length > 0) ||
+    (!orgInit &&
+      (name === 'shutdown'
+        ? runId !== undefined && runId !== 'web'
+        : ['init', 'session', 'submit', 'exec', 'status', 'web', 'help'].includes(name)
+          ? runId !== undefined
+          : !runId))
   )
     throw new CliError('USAGE');
+  if (orgInit && (!parsed.values.org || !parsed.values.admin))
+    throw new UsageError('用法 saturn web org init --org NAME --admin USER');
   const globalAllowed =
-    name === 'help'
-      ? ['json', 'command-id']
-      : ['json', 'command-id', 'start-host', 'allow-unsafe-sandbox-fallback'];
+    name === 'web'
+      ? ['json']
+      : name === 'help'
+        ? ['json', 'command-id']
+        : ['json', 'command-id', 'start-host', 'allow-unsafe-sandbox-fallback'];
   for (const key of Object.keys(parsed.values))
     if (![...globalAllowed, ...allowed[name]!].includes(key)) throw new CliError('USAGE');
   const { config: configPaths, skill: skillRefs, ...options } = parsed.values;
@@ -362,9 +360,26 @@ export async function execute(
       if (!resolved) throw new CliError('INVALID_COMMAND');
       return resolved.receipt;
     }
-    case 'status':
-      return sendHostCommand(root, { type: 'host.status' }, options);
+    case 'status': {
+      const [host, webGateway] = await Promise.all([
+        sendHostCommand(root, { type: 'host.status' }, options).catch((error: unknown) => {
+          if (!(error instanceof LocalHostUnavailableError)) throw error;
+          return error;
+        }),
+        optionalWebStatus(),
+      ]);
+      if (host instanceof LocalHostUnavailableError) {
+        // Preserve the CLI's unavailable exit code when neither service is running.
+        if (webGateway?.status !== 'running') throw host;
+        return { host: { status: 'stopped' }, webGateway };
+      }
+      return { ...host, ...(webGateway && { webGateway }) };
+    }
+    case 'web':
+      return withWeb((service) => service.startWeb(root, args));
     case 'shutdown':
+      if (runId === 'web')
+        return withWeb(async (service) => ({ webShutdown: await service.shutdownWebGateway() }));
       return sendHostCommand(root, { type: 'host.shutdown' }, options);
     default:
       throw new CliError('USAGE');

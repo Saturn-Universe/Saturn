@@ -1,4 +1,5 @@
 import { DEFAULT_MODE_REF, resolveModeSelector, RuntimeError } from '@saturn-universe/core';
+import { parseModeWebWorkspace } from '@saturn-universe/protocol';
 import type {
   JsonValue,
   ModeDefinition,
@@ -324,10 +325,21 @@ function configureMode(ref: string, raw: RawModeDefinition, builtin?: Registered
   if (retry) resolveRetryPolicy(retry);
   const compaction = raw.compaction ? readModeCompaction(raw.compaction) : base?.compaction;
   const diffSidebar = raw.diff_sidebar ?? base?.diffSidebar;
+  const webWorkspace = raw.web
+    ? parseModeWebWorkspace({
+        version: raw.web.version ?? base?.webWorkspace?.version,
+        views: raw.web.views ?? base?.webWorkspace?.views,
+        settings: {
+          defaultView: raw.web.settings?.default_view ?? base?.webWorkspace?.settings?.defaultView,
+          compact: raw.web.settings?.compact ?? base?.webWorkspace?.settings?.compact,
+        },
+      })
+    : base?.webWorkspace;
   const definition: ModeDefinition = {
     ref,
     remoteWrite: raw.remote_write ?? base?.remoteWrite ?? false,
     ...(diffSidebar !== undefined ? { diffSidebar } : {}),
+    ...(webWorkspace ? { webWorkspace } : {}),
     displayName: raw.display_name ?? base?.displayName ?? ref,
     description:
       raw.description ??

@@ -26,6 +26,7 @@ const commandLanes = {
   'run.cancel': 'mutations',
   'run.resume': 'mutations',
   'session.queue': 'mutations',
+  'session.update': 'mutations',
   'run.withdraw': 'mutations',
   'run.steer': 'mutations',
   'board.action': 'mutations',

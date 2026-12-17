@@ -1,0 +1,112 @@
+.org-view[data-role] {
+  width: 100%;
+  max-width: 1320px;
+  margin-inline: auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+}
+.org-view .org-heading small {
+  color: var(--muted);
+  font-weight: 500;
+}
+.org-view .org-heading h1 {
+  margin-block: 4px 8px;
+}
+.org-view .org-heading button {
+  flex: none;
+}
+.org-view .section-heading {
+  margin-top: 24px;
+  flex-wrap: wrap;
+}
+.org-view .section-heading input {
+  max-width: 260px;
+  width: 45%;
+  margin-left: auto;
+}
+.org-view .section-heading button {
+  flex: none;
+}
+.org-view .table-wrap {
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.org-view table {
+  min-width: 600px;
+}
+.org-view th {
+  white-space: nowrap;
+}
+.org-view td {
+  padding-block: 15px;
+}
+.org-view tbody tr:hover {
+  background: var(--panel);
+}
+.org-view .management-form {
+  max-width: 840px;
+  margin: 1.5rem 0;
+}
+.org-view .management-form + .management-form {
+  padding-top: 28px;
+  border-top: 1px solid var(--line);
+}
+.org-access h2 {
+  font-weight: 630;
+  font-size: 18px;
+  margin-block: 26px 14px;
+}
+.org-access h3 {
+  font-weight: 560;
+  color: var(--muted);
+  margin: 0 0 12px;
+}
+.org-access strong {
+  font-size: 24px;
+  letter-spacing: -0.025em;
+}
+.org-access p,
+.org-view p.muted {
+  line-height: 1.6;
+  margin: 10px 0 16px;
+}
+.org-grids {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr));
+  gap: 14px;
+}
+.org-grids section {
+  min-width: 0;
+  padding: 18px 20px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  border-radius: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.org-grids progress {
+  display: block;
+  width: 100%;
+  height: 7px;
+  accent-color: var(--accent);
+  margin-top: 8px;
+}
+.org-grids p {
+  margin: 8px 0 0;
+}
+@media (max-width: 640px) {
+  .org-view .section-heading input {
+    order: 3;
+    width: 100%;
+    max-width: none;
+  }
+  .org-view .audit-filter {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .org-view .org-heading h1 {
+    font-size: 22px;
+  }
+  .org-view .cost-pair {
+    grid-template-columns: 1fr;
+  }
+}

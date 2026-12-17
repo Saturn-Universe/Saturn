@@ -51,7 +51,9 @@ Follow the prompts or type `/provider` to connect a model. Then try this first t
 
 > How do I run this project? Check the startup scripts and sample configuration, then give me the shortest set of steps. Leave the files unchanged.
 
-When you save a local model configuration with `/provider`, the Host reloads it automatically. New runs can use the updated configuration. Active runs and any workers they start keep the configuration from the start of the run. Workspace settings take precedence for profiles with the same name.
+Save local provider changes in `/provider` or Web settings to apply them to new runs. Active runs and workers they start later keep their original configuration. Workspace settings take precedence over user providers with the same ID.
+
+For browser-only use, run `npm install -g @saturn-universe/web`, then `saturn-web --open` in your project. It starts or reuses the workspace Host. CLI and Web install independently. With matching versions in the same global npm prefix, you can also run `saturn init --start-host` followed by `saturn web --open`. See the [Web gateway guide](docs/web-gateway.md) for team setup and reverse proxy examples.
 
 ### Other installation options
 

@@ -3,6 +3,7 @@ import { constants, type Stats } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { z } from 'zod';
 import { contextExtensionRefPattern, RuntimeError } from '@saturn-universe/core';
+import { modeWebWorkspaceSchema } from '@saturn-universe/protocol';
 import type { FrozenSkill, ModeDefinition, RunConfig } from '@saturn-universe/core';
 import { readFileWindow, relativePathWithin } from '@saturn-universe/tools';
 import {
@@ -233,7 +234,19 @@ const modeTeamSchema = z.strictObject({
 
 const modeLimitsSchema = z.strictObject(configuredRunBudgetShape());
 
+// Layers may override just a setting. Validate the full workspace after merging.
+const webSettings = modeWebWorkspaceSchema.shape.settings.unwrap().shape;
+const webLayer = modeWebWorkspaceSchema.partial().extend({
+  settings: z
+    .strictObject({
+      default_view: webSettings.defaultView,
+      compact: webSettings.compact,
+    })
+    .optional(),
+});
+
 const modeDefinitionShape = {
+  web: webLayer.optional().catch(undefined),
   tui: z.strictObject({ theme: z.string().regex(/^[a-z0-9][a-z0-9._-]*$/) }).optional(),
   remote_write: z.boolean().optional(),
   diff_sidebar: z.boolean().optional(),

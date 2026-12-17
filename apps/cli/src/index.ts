@@ -23,6 +23,7 @@ import {
   safeCode,
 } from './cli-diagnostics.js';
 import { argumentsFor, execute, integer, knownSubcommands, settingsSubcommands } from './commands.js';
+import { stripWorkspaceFlag } from './subcommand-options.js';
 import { helpTarget, requestedHelp, unknownCommand } from './cli-help.js';
 import { attach } from './attach.js';
 import { sendHostCommand } from './host-command.js';
@@ -44,6 +45,7 @@ import { inspectUserConfig } from './user-config.js';
 import { cliDisplay, cleanText, formatActivityList, formatHelp, formatStatus } from './cli-display.js';
 import { SATURN_CLI_VERSION } from './version.js';
 import { printUpdateNotice, scheduleUpdateCheck } from './update-notifier.js';
+import { openBoardUrl } from './board-url.js';
 
 const argv = process.argv.slice(2);
 const positionalSeparator = argv.indexOf('--');
@@ -183,31 +185,6 @@ async function runHostProcess(hostArgs: string[], workspace?: string): Promise<v
       resolve();
     });
   });
-}
-
-function stripWorkspaceFlag(args: readonly string[]): { workspace?: string; rest: string[] } {
-  const rest: string[] = [];
-  let workspace: string | undefined;
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
-    if (arg === '--') {
-      rest.push(...args.slice(i));
-      break;
-    }
-    if (arg === '--workspace' || arg === '-C') {
-      const value = args[++i];
-      if (!value || value.startsWith('-')) throw new UsageError('请在 -C 或 --workspace 后指定目录。');
-      workspace = value;
-      continue;
-    }
-    if (arg.startsWith('--workspace=')) {
-      workspace = arg.slice('--workspace='.length);
-      if (!workspace) throw new UsageError('请为 --workspace 指定目录。');
-      continue;
-    }
-    rest.push(arg);
-  }
-  return { ...(workspace !== undefined ? { workspace } : {}), rest };
 }
 
 async function listWorkspaceSessions(root: string) {
@@ -457,6 +434,13 @@ async function runSubcommand(root: string, subArgv: string[]): Promise<void> {
     return;
   }
   const args = argumentsFor(subArgv);
+  if (args.name === 'web' || (args.name === 'shutdown' && args.runId === 'web')) {
+    const result = await execute(root, args);
+    output({ ok: true, result });
+    if (args.values.open && result.webLogin && !(await openBoardUrl(result.webLogin.url)))
+      process.stderr.write('无法打开默认浏览器，请使用输出的登录链接。\n');
+    return;
+  }
   const launchOptions: HostLaunchOptions = {
     detach: true,
     ...(args.values.config ? { config: path.resolve(args.values.config) } : {}),
@@ -592,15 +576,41 @@ function output(value: CliOutput, destination: NodeJS.WritableStream = process.s
     return;
   }
   const result = value.result;
+  function writeGatewayStatus(web: NonNullable<CliResult['webGateway']>) {
+    destination.write(
+      'Web gateway ' +
+        web.status +
+        (web.status === 'running' ? ' ' + web.url + ' PID=' + web.pid : '') +
+        ' log=' +
+        web.logPath +
+        '\n',
+    );
+  }
   const tty = destination === process.stdout && !!process.stdout.isTTY;
   if (result.help) {
     destination.write((tty ? formatHelp(result.help) : result.help) + '\n');
     return;
   }
+  if (result.webOrgInit) {
+    destination.write(
+      '管理员 ' + result.webOrgInit.username + '\n一次性初始密码 ' + result.webOrgInit.password + '\n',
+    );
+    return;
+  }
+  if (result.webLogin) {
+    destination.write(result.webLogin.url + '\n');
+    return;
+  }
+  if (result.webShutdown) {
+    destination.write(result.webShutdown.alreadyStopped ? 'Web 网关未运行。\n' : 'Web 网关已关闭。\n');
+    return;
+  }
   if (tty && result.epoch && result.activeMode) {
-    const status = parseHostStatusResult(result);
+    const { webGateway, ...host } = result;
+    const status = parseHostStatusResult(host);
     if (status) {
       destination.write(formatStatus(status) + '\n');
+      if (webGateway) writeGatewayStatus(webGateway);
       return;
     }
   }
@@ -668,6 +678,8 @@ function output(value: CliOutput, destination: NodeJS.WritableStream = process.s
     if (event.error) process.stderr.write(formatDiagnosticReference(event.error) + '\n');
   }
   if (result.epoch) destination.write('Host epoch=' + result.epoch + '\n');
+  if (result.host?.status === 'stopped') destination.write('Host stopped\n');
+  if (result.webGateway) writeGatewayStatus(result.webGateway);
   if (result.stopping) field('Host', '正在停止', 'Host stopping');
 }
 

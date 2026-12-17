@@ -1,0 +1,167 @@
+.library-tools {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding-bottom: 6px;
+}
+.library-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.library-tools .library-line input[type='search'] {
+  width: 0;
+  flex: 1;
+  font-size: 13px;
+  min-height: 36px;
+  padding: 7px 10px;
+  background: var(--background);
+  border-radius: 10px;
+}
+.library-tools .sc-tabs {
+  display: flex;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+}
+.library-tools .sc-tabs button {
+  flex: 1 0 auto;
+  padding: 6px 7px;
+  font-size: 12px;
+}
+.library-label {
+  padding: 15px 9px 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.library-project {
+  flex: 1;
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+  align-items: center;
+  padding-inline: 9px;
+  min-height: 38px;
+  font-size: 13px;
+}
+.library-project svg {
+  flex: none;
+  color: var(--muted);
+}
+.library-project span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.library-project-items {
+  margin-left: 10px;
+}
+.sessions.library .library-line .icon-button {
+  width: 36px;
+  flex: none;
+  text-align: center;
+  padding: 0;
+  margin: 0;
+}
+.sessions.library .library-line .sc-choice {
+  min-width: 0;
+  display: flex;
+  flex: 1;
+  gap: 4px;
+  padding-inline: 7px;
+}
+.library-row {
+  position: relative;
+  isolation: isolate;
+  margin-top: 2px;
+}
+.sidebar .sessions .library-row > .navigation-item {
+  padding-right: 36px;
+  font-size: 13px;
+}
+.sidebar .sessions .library-row > .sc-menu {
+  position: absolute;
+  inset: 0 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  min-height: 0;
+  padding: 0 0 6px;
+  margin: 0;
+  background: transparent;
+  color: var(--muted);
+}
+.sidebar .library-row:has(.navigation-item[aria-current]) > .sc-menu,
+.sidebar .sessions .library-row > .sc-menu:is(:focus-visible, [aria-expanded='true']) {
+  color: var(--accent);
+}
+.sidebar .library-row .sc-options button {
+  display: flex;
+  padding: 7px 10px;
+  margin: 0;
+  font-size: 13px;
+}
+.sidebar .library-row .sc-options button[data-active='true'] {
+  background: var(--selected);
+  color: var(--accent);
+}
+/* A single hover surface includes the menu hit area. Selection is painted
+   directly on the title button, so the old accent disappears in one frame. */
+@media (hover: hover) and (pointer: fine) {
+  .library-row::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: var(--hover);
+    opacity: 0;
+    border-radius: 8px;
+    pointer-events: none;
+  }
+  .library-row:is(:hover, :focus-within):not(:has([aria-current]))::before {
+    opacity: 1;
+  }
+  .sidebar .sessions .library-row > .sc-menu {
+    opacity: 0.5;
+  }
+  .sidebar .sessions .library-row:is(:hover, :focus-within, :has([aria-current])) > .sc-menu {
+    opacity: 1;
+  }
+  .sidebar .sessions .library-row > .sc-menu:hover {
+    color: var(--accent);
+  }
+}
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .library-row::before {
+    transition: opacity 110ms linear;
+  }
+  .sidebar .sessions .library-row > .sc-menu {
+    transition:
+      opacity 110ms linear,
+      color 110ms linear;
+  }
+}
+@media (pointer: coarse) {
+  .sidebar .sessions .library-row > .sc-menu {
+    width: 44px;
+  }
+  .sidebar .sessions .library-row > .navigation-item {
+    padding-right: 45px;
+  }
+}
+.library-form {
+  display: grid;
+  gap: 18px;
+  padding-block: 12px;
+}
+.library-form button {
+  justify-self: end;
+}
+.library-error {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+  padding: 8px;
+  font-size: 13px;
+}

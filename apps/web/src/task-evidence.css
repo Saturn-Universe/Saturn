@@ -1,0 +1,242 @@
+.task-evidence {
+  container-type: inline-size;
+  width: min(100%, 1260px);
+  min-width: 0;
+  margin-inline: auto;
+  padding: clamp(14px, 2.6vw, 32px);
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+.task-evidence .te-heading {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin-bottom: 20px;
+}
+.task-evidence h3 {
+  font-size: 18px;
+  font-weight: 620;
+  letter-spacing: -0.02em;
+}
+.task-evidence h3 small {
+  margin-left: 7px;
+  font:
+    13px ui-monospace,
+    monospace;
+}
+.task-evidence .te-heading p,
+.task-evidence .te-empty p,
+.task-evidence [role='status'] {
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.7;
+  margin-top: 5px;
+}
+.task-evidence [role='alert'] {
+  color: var(--danger);
+  margin-block: 14px;
+}
+.task-evidence .te-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(210px, 27%);
+  align-items: start;
+  gap: 18px;
+}
+.task-evidence .te-list,
+.task-evidence .te-empty,
+.task-evidence .te-detail {
+  background: var(--sidebar);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 16px;
+  min-width: 0;
+}
+.task-evidence .te-list,
+.task-evidence .te-detail {
+  max-height: 56dvh;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.task-evidence .te-graph,
+.task-evidence .te-empty {
+  background-image: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--muted) 17%, transparent) 0.9px,
+    transparent 1px
+  );
+  background-size: 17px 17px;
+}
+.task-evidence .te-empty {
+  min-height: 260px;
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  text-align: center;
+  padding: 26px;
+}
+.task-evidence .te-empty svg {
+  color: var(--accent);
+  margin-bottom: 14px;
+}
+.task-evidence .te-chain,
+.task-evidence .te-file {
+  display: grid;
+  align-items: center;
+  width: 100%;
+  text-align: left;
+  border-radius: 10px;
+}
+.task-evidence .te-chain {
+  grid-template-columns: minmax(0, 1fr) 6% minmax(0, 1.45fr) 6% minmax(0, 1fr);
+  padding: 14px 0;
+}
+.task-evidence .te-node {
+  min-width: 0;
+  padding: 11px 10px;
+  line-height: 1.45;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 12px;
+  border-radius: 10px;
+}
+.task-evidence .te-origin {
+  font:
+    12px/1.45 ui-monospace,
+    monospace;
+  color: var(--muted);
+}
+.task-evidence .te-proof,
+.task-evidence .te-center span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+.task-evidence .te-center {
+  padding: 13px;
+  font-size: 13px;
+}
+.task-evidence .te-center b {
+  display: block;
+  font:
+    600 12px ui-monospace,
+    monospace;
+  color: var(--accent);
+  margin-bottom: 6px;
+}
+.task-evidence .te-edge {
+  height: 1px;
+  background: currentColor;
+  color: var(--muted);
+  position: relative;
+}
+.task-evidence .te-edge:after {
+  content: '';
+  position: absolute;
+  right: 2px;
+  top: -3px;
+  border-top: 1px solid;
+  border-right: 1px solid;
+  width: 7px;
+  height: 7px;
+  transform: rotate(45deg);
+}
+.task-evidence .te-chain:hover .te-center,
+.task-evidence .te-file:hover {
+  background: var(--hover);
+}
+.task-evidence .te-chain[aria-pressed='true'] .te-center {
+  background: var(--selected);
+  border-color: var(--accent);
+}
+.task-evidence .te-chain[aria-pressed='true'] .te-edge {
+  color: var(--accent);
+}
+.task-evidence .te-detail {
+  padding: 20px;
+}
+.task-evidence .te-detail small {
+  color: var(--muted);
+  display: block;
+  margin-top: 19px;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+.task-evidence .te-detail small:first-child {
+  margin-top: 0;
+  color: var(--accent);
+}
+.task-evidence .te-detail h4 {
+  font-size: 15px;
+  font-weight: 600;
+}
+.task-evidence .te-detail p,
+.task-evidence .te-detail code {
+  line-height: 1.65;
+  white-space: pre-wrap;
+  font-size: 13px;
+}
+.task-evidence .te-detail code {
+  font-size: 12px;
+}
+.task-evidence .te-file {
+  grid-template-columns: 20px 1fr auto;
+  gap: 12px;
+  padding: 14px 12px;
+}
+.task-evidence .te-file svg {
+  color: var(--accent);
+}
+.task-evidence .te-file[aria-pressed='true'] {
+  background: var(--selected);
+}
+.task-evidence .te-file strong {
+  font-weight: 550;
+}
+.task-evidence .te-file small {
+  display: block;
+  line-height: 1.7;
+  font-size: 12px;
+}
+@container (max-width:790px) {
+  .task-evidence .te-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .task-evidence .te-list {
+    max-height: 40dvh;
+  }
+}
+@container (max-width:500px) {
+  .task-evidence .te-chain {
+    grid-template-columns: 100%;
+    justify-items: center;
+  }
+  .task-evidence .te-edge {
+    height: 17px;
+    width: 1px;
+  }
+  .task-evidence .te-edge:after {
+    top: auto;
+    bottom: 2px;
+    right: -3px;
+    transform: rotate(135deg);
+  }
+  .task-evidence .te-node {
+    width: 100%;
+    text-align: center;
+    padding: 9px;
+  }
+  .task-evidence .te-list,
+  .task-evidence .te-detail {
+    padding: 12px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .task-evidence :is(.te-file, .te-node) {
+    transition:
+      background-color 0.14s linear,
+      border-color 0.14s linear;
+  }
+}
