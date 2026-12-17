@@ -1,4 +1,5 @@
-import { UsageError } from './cli-diagnostics.js';
+import { parseArgs } from 'node:util';
+import { CliError, UsageError } from './cli-diagnostics.js';
 import { compactionOptions } from './compaction-command.js';
 import { reconciliationOptions } from './reconcile-command.js';
 
@@ -76,4 +77,17 @@ export function stripWorkspaceFlag(args: readonly string[]): { workspace?: strin
     rest.push(arg);
   }
   return { ...(workspace !== undefined ? { workspace } : {}), rest };
+}
+
+export function parseSubcommandArgs(args: string[]) {
+  try {
+    return parseArgs({
+      args,
+      allowPositionals: true,
+      strict: true,
+      options: subcommandOptions,
+    });
+  } catch {
+    throw new CliError('USAGE');
+  }
 }

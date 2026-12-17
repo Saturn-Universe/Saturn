@@ -20,7 +20,7 @@ import {
   tryGatewayLock,
 } from './state.js';
 
-export async function main(localProviders?: LocalProviders, artifacts?: ArtifactSource) {
+export async function main(localProviders?: LocalProviders, artifacts?: ArtifactSource, assets?: URL) {
   if (process.platform !== 'win32') process.umask(0o077);
   const home = saturnHomeDir();
   const unlock = tryGatewayLock(home);
@@ -92,6 +92,7 @@ export async function main(localProviders?: LocalProviders, artifacts?: Artifact
       port,
       ...(org ? { org } : localProviders ? { localProviders } : {}),
       ...(artifacts ? { artifacts } : {}),
+      ...(assets ? { assets } : {}),
       defaultRoot,
       version,
       logPath,

@@ -127,7 +127,7 @@ async function login(
       'WEB_LISTEN_CONFLICT',
       'Web 网关已在 ' +
         gatewayUrl(state).origin +
-        ' 运行。请先执行 saturn shutdown web，再更改监听地址或端口。',
+        ' 运行。请先执行 saturn shutdown web（独立安装时用 saturn-web shutdown），再更改监听地址或端口。',
     );
   if (orgMode)
     return { url: new URL(publicOrigin ?? gatewayUrl(state)).href, pid: state.pid, logPath: state.logPath };

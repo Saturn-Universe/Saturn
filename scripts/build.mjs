@@ -42,7 +42,7 @@ const startupEntries = new Map([
   ['@saturn-universe/runtime-host', 'composition.js'],
 ]);
 
-async function bundleStartupEntry(directory, filename) {
+async function bundleStartupEntry(directory, filename, destination = filename) {
   const { build } = await import('vite');
   const result = await build({
     root: directory,
@@ -65,10 +65,11 @@ async function bundleStartupEntry(directory, filename) {
   const [entry] = result.output;
   if (result.output.length !== 1 || entry.type !== 'chunk' || !entry.isEntry)
     throw new Error(`Unexpected build output for ${filename}`);
-  writeFileSync(filename, entry.code);
+  writeFileSync(destination, entry.code);
+  return entry.imports;
 }
 
-function releaseFiles(dist) {
+function releaseFiles(dist, include = () => true) {
   const files = new Map();
   const directories = [dist];
   for (const directory of directories) {
@@ -78,7 +79,8 @@ function releaseFiles(dist) {
         directories.push(filename);
       } else if (entry.isFile() && !entry.name.startsWith('.env')) {
         const relative = path.relative(dist, filename).split(path.sep).join('/');
-        files.set(relative, createHash('sha256').update(readFileSync(filename)).digest('hex'));
+        if (include(relative))
+          files.set(relative, createHash('sha256').update(readFileSync(filename)).digest('hex'));
       }
     }
   }
@@ -108,6 +110,39 @@ for (const name of dependencyOrder(graph)) {
     });
     if (result.error) throw result.error;
     if (result.status !== 0) process.exit(result.status ?? 1);
+    // The two products share TypeScript sources, never an installed CLI.
+    // Keep Node entrypoints outside the static document root.
+    const cli = packages.get('@saturn-universe/cli').dir;
+    const dist = path.join(dir, 'dist');
+    for (const [source, target] of [
+      ['web-entry', 'index'],
+      ['web-service', 'web-service'],
+      ['web-daemon', 'web-daemon'],
+    ]) {
+      const imports = await bundleStartupEntry(
+        cli,
+        path.join(cli, 'dist', source + '.js'),
+        path.join(dist, target + '.js'),
+      );
+      for (const specifier of imports) {
+        if (specifier.startsWith('node:')) continue;
+        const dep = specifier
+          .split('/')
+          .slice(0, specifier.startsWith('@') ? 2 : 1)
+          .join('/');
+        if (!Object.hasOwn(packages.get(name).manifest.dependencies, dep))
+          throw new Error('Undeclared Web runtime import: ' + specifier);
+      }
+    }
+    if (releaseManifest) {
+      const allowed = packages.get(name).manifest.files;
+      releaseOutputs.set(
+        name,
+        releaseFiles(dist, (file) =>
+          allowed.some((entry) => 'dist/' + file === entry || ('dist/' + file).startsWith(entry + '/')),
+        ),
+      );
+    }
     continue;
   }
   const result = spawnSync(
@@ -161,9 +196,8 @@ for (const name of dependencyOrder(graph)) {
     cpSync(path.join(dir, 'src', 'builtin-skills'), target, { recursive: true });
   }
   if (name === '@saturn-universe/web-gateway') {
-    const ui = path.join(dist, 'ui');
-    rmSync(ui, { recursive: true, force: true });
-    cpSync(path.join(packages.get('@saturn-universe/web').dir, 'dist'), ui, { recursive: true });
+    // Older builds copied frontend assets into the gateway distribution.
+    rmSync(path.join(dist, 'ui'), { recursive: true, force: true });
   }
   if (name === '@saturn-universe/runtime-host') {
     // Remove assets left by builds from before plugins were distributed separately.
@@ -173,7 +207,10 @@ for (const name of dependencyOrder(graph)) {
   if (releaseManifest) {
     if (!builtDist) throw new Error(`Release build produced no compiler output for ${name}`);
     for (const file of emitted) compilerOutputs.add(file);
-    releaseOutputs.set(name, releaseFiles(dist));
+    releaseOutputs.set(
+      name,
+      releaseFiles(dist, (file) => name !== '@saturn-universe/cli' || !file.startsWith('web-')),
+    );
   }
 }
 if (releaseManifest) {

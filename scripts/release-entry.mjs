@@ -14,6 +14,10 @@ async function main() {
     release.abi !== process.versions.modules
   )
     throw new Error('Use the archive for this platform and the Node.js ABI listed in release.json');
+  if (release.product === 'web') {
+    await import(new URL('./node_modules/@saturn-universe/web/dist/index.js', entry));
+    return;
+  }
   const [action, ...args] = process.argv.slice(2);
   const archiveCommands = ['backup', 'restore', 'export-sqlite', 'compact'];
   const archiveTopic = action === 'help' ? args[0] : action;

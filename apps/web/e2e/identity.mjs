@@ -23,7 +23,7 @@ try {
     assert.equal(origin, 'http://saturn.test');
     if (!path.startsWith('/api/'))
       return route.fulfill({
-        path: (process.env.SATURN_TEST_WEB_UI ?? 'dist') + (path === '/' ? '/index.html' : path),
+        path: (process.env.SATURN_TEST_WEB_UI ?? 'dist/ui') + (path === '/' ? '/index.html' : path),
       });
     const reply = (json) => route.fulfill({ json });
     if (path === '/api/auth/me' && local)

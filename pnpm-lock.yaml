@@ -247,9 +247,6 @@ importers:
       '@saturn-universe/storage':
         specifier: workspace:*
         version: link:../../packages/storage
-      '@saturn-universe/web-gateway':
-        specifier: workspace:*
-        version: link:../web-gateway
       better-sqlite3:
         specifier: 13.0.3
         version: 13.0.3
@@ -269,6 +266,9 @@ importers:
         specifier: 1.9.1
         version: 1.9.1
     devDependencies:
+      '@saturn-universe/web-gateway':
+        specifier: workspace:*
+        version: link:../web-gateway
       '@types/semver':
         specifier: 7.8.0
         version: 7.8.0
@@ -324,19 +324,25 @@ importers:
 
   apps/web:
     dependencies:
-      react:
-        specifier: ^19.3.1
-        version: 19.3.1
-      react-dom:
-        specifier: ^19.3.1
-        version: 19.3.1(react@19.3.1)
-      react-markdown:
-        specifier: ^10.1.0
-        version: 10.1.0(@types/react@19.3.3)(react@19.3.1)
-      zustand:
-        specifier: ^5.0.0
-        version: 5.1.0(@types/react@19.3.3)(react@19.3.1)
+      '@saturn-universe/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      '@saturn-universe/runtime-host':
+        specifier: workspace:*
+        version: link:../runtime-host
+      '@saturn-universe/storage':
+        specifier: workspace:*
+        version: link:../../packages/storage
+      '@saturn-universe/web-gateway':
+        specifier: workspace:*
+        version: link:../web-gateway
+      smol-toml:
+        specifier: 1.9.1
+        version: 1.9.1
     devDependencies:
+      '@saturn-universe/cli':
+        specifier: workspace:*
+        version: link:../cli
       '@tailwindcss/vite':
         specifier: ^4.3.0
         version: 4.3.5(vite@8.4.2(@types/node@24.10.1)(jiti@2.7.0))
@@ -349,12 +355,24 @@ importers:
       playwright:
         specifier: 1.66.0
         version: 1.66.0
+      react:
+        specifier: ^19.3.1
+        version: 19.3.1
+      react-dom:
+        specifier: ^19.3.1
+        version: 19.3.1(react@19.3.1)
+      react-markdown:
+        specifier: ^10.1.0
+        version: 10.1.0(@types/react@19.3.3)(react@19.3.1)
       tailwindcss:
         specifier: ^4.3.0
         version: 4.3.5
       vite:
         specifier: ^8.4.0
         version: 8.4.2(@types/node@24.10.1)(jiti@2.7.0)
+      zustand:
+        specifier: ^5.0.0
+        version: 5.1.0(@types/react@19.3.3)(react@19.3.1)
 
   apps/web-gateway:
     dependencies:
@@ -365,9 +383,6 @@ importers:
         specifier: 8.23.2
         version: 8.23.2
     devDependencies:
-      '@saturn-universe/web':
-        specifier: workspace:*
-        version: link:../web
       '@types/ws':
         specifier: 8.18.2
         version: 8.18.2

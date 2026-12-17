@@ -6,7 +6,7 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
 export const bundledAssets = new URL('./ui/', import.meta.url);
-const workspaceAssets = new URL('../../web/dist/', import.meta.url);
+const workspaceAssets = new URL('../../web/dist/ui/', import.meta.url);
 
 const placeholderScript = `
 const state = document.querySelector('#connection');

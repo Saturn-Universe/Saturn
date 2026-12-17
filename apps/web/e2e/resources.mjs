@@ -56,7 +56,7 @@ try {
     assert.equal(origin, 'https://saturn.test');
     if (!pathname.startsWith('/api/'))
       return route.fulfill({
-        path: (process.env.SATURN_TEST_WEB_UI ?? 'dist') + (pathname === '/' ? '/index.html' : pathname),
+        path: (process.env.SATURN_TEST_WEB_UI ?? 'dist/ui') + (pathname === '/' ? '/index.html' : pathname),
       });
     const send = (json) => route.fulfill({ json });
     if (pathname === '/api/auth/me')

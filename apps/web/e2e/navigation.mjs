@@ -49,7 +49,7 @@ try {
     if (url.origin !== 'http://saturn.test') return route.abort();
     if (!path.startsWith('/api/'))
       return route.fulfill({
-        path: (process.env.SATURN_TEST_WEB_UI ?? 'dist') + (path === '/' ? '/index.html' : path),
+        path: (process.env.SATURN_TEST_WEB_UI ?? 'dist/ui') + (path === '/' ? '/index.html' : path),
       });
     if (path === '/api/auth/me')
       return route.fulfill({ json: { mode: 'local', authenticated: true, workspaces: ['demo'] } });
@@ -158,7 +158,7 @@ try {
   for (const variant of ['dark', 'light']) {
     const file = 'saturn-wordmark-' + variant + '.png';
     assert.deepEqual(
-      await readFile((process.env.SATURN_TEST_WEB_UI ?? 'dist') + '/' + file),
+      await readFile((process.env.SATURN_TEST_WEB_UI ?? 'dist/ui') + '/' + file),
       await readFile('../../docs/assets/' + file),
     );
     const mark = page.locator('.saturn-wordmark');

@@ -52,7 +52,7 @@ const providers: LocalProviders = {
     if (!baseUrl || !protocol) throw invalid;
     const local = isLoopbackProviderEndpoint(baseUrl);
     if (!local && (!baseUrl.startsWith('https:') || !apiKey)) throw invalid;
-    const { validateProviderApiKey, validateProviderModels } = await import('./provider.js');
+    const { validateProviderApiKey, validateProviderModels } = await import('./provider-validation.js');
     if (
       (apiKey &&
         (validateProviderApiKey(apiKey, id, baseUrl) ||
@@ -130,7 +130,7 @@ const artifacts: ArtifactSource = {
   },
 };
 
-main(providers, artifacts).catch(() => {
+main(providers, artifacts, new URL('./ui/', import.meta.url)).catch(() => {
   console.error('Web gateway failed');
   process.exitCode = 1;
 });
