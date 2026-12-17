@@ -438,6 +438,7 @@ it.each(['model', 'context'] as const)(
 type WireTools = {
   name: string;
   parameters?: {
+    required?: string[];
     properties?: {
       args?: { maxItems: number };
       wait_ms?: { maximum: number };
@@ -449,7 +450,7 @@ type WireTools = {
         items?: {
           required?: string[];
           properties?: {
-            task?: { maxLength: number };
+            task?: { maxLength?: number; description?: string };
             providerId?: unknown;
             modelId?: unknown;
             limits?: unknown;
@@ -526,7 +527,7 @@ const hasOutput = (body: Record<string, unknown>, id: string) =>
 const coreInstructions = '523e365918bc3a9e312a0607a0ef26574952ed5cd6d0f3a760ff2717b8a5c8f9';
 const workerInstructions = '41b18b8b79c3334e675fb4f1971c060a43259a50e8e1fb87bf1b317ca897b250';
 // The workspace tool set includes the current spawn_team schema at admission.
-const workspaceTools = '5e30f90d0e45f77f4869eb465760fe57085c2b80b96cfa30dcbcb7c1466a0b71';
+const workspaceTools = '6e7fb65d65bed5c429e332e2ae5530ac7f346a5089784e74919f8e2ec506d891';
 const workerTools = '80a6568cc5c4dddc1bbfddf5403e69e87a07511f5cd9ed24ceee9a02b5121abd';
 const normalizedV6Tools = {
   main: '3e172f64f473c882e09bb986701be62865de85fe40024a3eaa1e2cf74d78c7f9',
@@ -542,7 +543,8 @@ const toolTurn = [
 ];
 
 function restoreLegacyTeamSchema(tools: WireTools, name: 'spawn_team' | 'submit_plan') {
-  const properties = tools.find((tool) => tool.name === name)!.parameters!.properties!;
+  const parameters = tools.find((tool) => tool.name === name)!.parameters!;
+  const properties = parameters.properties!;
   const { concurrency, members } = properties;
   expect(concurrency).toBeDefined();
   expect(members).toBeDefined();
@@ -550,6 +552,12 @@ function restoreLegacyTeamSchema(tools: WireTools, name: 'spawn_team' | 'submit_
   expect(members).not.toHaveProperty('maxItems');
   if (name === 'spawn_team') {
     const member = members!.items!;
+    expect(parameters.required).toEqual(['members']);
+    parameters.required = ['reason', 'members'];
+    const task = member.properties!.task!;
+    expect(task).not.toHaveProperty('maxLength');
+    delete task.description;
+    task.maxLength = 8000;
     const { providerId, modelId, limits } = member.properties!;
     expect(providerId).toMatchObject({ type: 'string', minLength: 1, maxLength: 200 });
     expect(modelId).toMatchObject({ type: 'string', minLength: 1, maxLength: 200 });
@@ -778,7 +786,7 @@ it.each(['single', 'team', 'planner', 'mcp'] as const)(
           const task = currentTools.find(({ name }) => name === 'spawn_team')!.parameters!.properties!
             .members!.items!.properties!.task!;
           expect(wait.maximum).toBe(30000);
-          expect(task.maxLength).toBe(8000);
+          expect(task).not.toHaveProperty('maxLength');
           expect(currentTools.find(({ name }) => name === 'shell')?.parameters?.properties?.yield_ms).toEqual(
             { type: 'integer', minimum: 0 },
           );

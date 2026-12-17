@@ -338,6 +338,8 @@ max_total_tokens = 12000
 max_turns = 2
 ```
 
+For a new Run, the built-in `spawn_team` tool accepts `{"members":[{"id":"docs","task":"Check the examples against the CLI help."}]}`. The caller becomes the parent. If `reason` is omitted, Saturn records the caller and worker count. The tool accepts long assignments without a fixed character limit on `task`. Model and Run budgets still apply. Check the frozen tool schema for older Runs. Mode policies and sandbox requirements may require additional fields.
+
 Each `config.team` or `spawn_team` member can set `providerId`, `modelId`, and `limits` with `maxTotalTokens` and `maxTurns`. A TOML preset member uses the same field names as the `worker` table above. Member values override the worker's Mode field by field. With no route override, the worker uses the Run's configured Provider and model. A model-only selection stays with the effective Provider. A Provider-only selection uses the Run's model when available, otherwise the Provider's configured default or its only model. An unknown or ambiguous route returns an admission error.
 
 Local clients can set `run.submit.input.workerProfile` to a configured profile name. Saturn validates the profile and its credential before starting the Run and freezes it alongside the main model. This selection replaces the Mode's default worker route for static and dynamically spawned members that specify neither `providerId` nor `modelId`. Members specifying either field follow the route rules above. Tool permissions and limits still apply. Remote and organization submissions cannot select a local worker profile.

@@ -461,6 +461,9 @@ it.each([
     let childStarted = false;
     let sawParentWork = false;
     let sawLiveChildUpdate = false;
+    const assignment = restart
+      ? 'ASYNC_CHILD_ASSIGNMENT ' + 'unit test '.repeat(900) + 'END_MARK'
+      : 'ASYNC_CHILD_ASSIGNMENT';
     const f = await setupTeamHost(
       async (body) => {
         const input = body.input as { type: string; call_id?: string }[];
@@ -469,6 +472,7 @@ it.each([
         const output = (id: string) =>
           input.some((item) => item.type === 'function_call_output' && item.call_id === id);
         if (first.includes('ASYNC_CHILD_ASSIGNMENT')) {
+          expect(first).toContain(assignment);
           childStarted = true;
           if (concurrency > 1 && !output('async_helper_progress'))
             return call('team_notify_parent', { message: 'ASYNC_CHILD_PROGRESS' }, 'async_helper_progress');
@@ -493,8 +497,7 @@ it.each([
           return call(
             'spawn_team',
             {
-              reason: 'Let the child verify an independent result',
-              members: [{ id: 'helper', task: 'ASYNC_CHILD_ASSIGNMENT' }],
+              members: [{ id: 'helper', task: assignment }],
             },
             'async_child_spawn',
           );
@@ -513,7 +516,6 @@ it.each([
         return call(
           'spawn_team',
           {
-            reason: 'Delegate a component',
             members: [{ id: 'parent', task: 'ASYNC_PARENT_ASSIGNMENT' }],
           },
           'async_parent_spawn',

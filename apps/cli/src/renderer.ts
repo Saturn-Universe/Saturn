@@ -776,7 +776,20 @@ function toolErrorSummary(error: RenderProgressEvent['error']): string {
   if (!error) return '工具调用失败';
   if (error.code === 'APPROVAL_DENIED') return '用户拒绝了审批';
   if (error.code === 'APPROVAL_EXPIRED') return '审批已过期';
-  if (error.code === 'PERMISSION_DENIED' || error.code === 'POLICY_DENIED') return '权限策略拒绝了这项操作';
+  if (error.code === 'PERMISSION_DENIED' || error.code === 'POLICY_DENIED') {
+    const fallback = '权限策略拒绝了这项操作';
+    const line = stripAnsi(error.message ?? '').split(/[\r\n]/, 1)[0] ?? '';
+    if (
+      /[{}]|\b(?:bearer|authorization|password|secret|token|api[_-]?key)\s*[:=\s]|(?:sk-|ghp_)\w+/i.test(line)
+    )
+      return fallback;
+    const reason = sanitizeToolErrorText(line.replace(/[\p{Cc}\p{Cf}]/gu, ' '));
+    return /^(?:工具调用失败|权限策略拒绝了这项操作|(?:permission|policy|access)[ _]denied[.!]?)$/i.test(
+      reason,
+    )
+      ? fallback
+      : '策略拒绝 · ' + reason;
+  }
   if (error.code === 'TOOL_TIMEOUT' || error.code === 'TIMEOUT') return '工具执行超时';
   if (error.code === 'PROGRAM_INVALID') return '不支持直接运行该程序格式';
   if (error.code === 'TOOL_NOT_FOUND' || error.code === 'UNKNOWN_TOOL' || error.code === 'UNRESOLVED_TOOL')

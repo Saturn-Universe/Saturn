@@ -292,7 +292,17 @@ it('preserves historical snapshot bytes across all six tool plugin mount orders'
         expect.arrayContaining(['apply_patch', 'edit_file']),
       );
       const spawn = admitted.toolSnapshot?.definitions.find(({ name }) => name === 'spawn_team');
-      expect(spawn).toMatchObject({ version: '5' });
+      expect(spawn).toMatchObject({ version: '9', inputSchema: { required: ['members'] } });
+      expect(spawn?.inputSchema).not.toHaveProperty('properties.members.items.properties.task.maxLength');
+      const old = await tools.registry.resolve('spawn_team', '5');
+      expect(old.definition.inputSchema).toHaveProperty(
+        'properties.members.items.properties.task.maxLength',
+        8000,
+      );
+      await expect(tools.registry.resolveFrozen(old.definition)).resolves.toHaveProperty(
+        'definition',
+        old.definition,
+      );
       expect(spawn?.inputSchema).not.toHaveProperty('properties.members.maxItems');
       expect(spawn?.inputSchema).not.toHaveProperty('properties.concurrency.maximum');
       await expect(tools.registry.resolveFrozen(spawn!)).resolves.toHaveProperty('definition', spawn);

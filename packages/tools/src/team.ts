@@ -46,6 +46,8 @@ export interface SpawnTeamCallerContext {
 
 export interface CreateSpawnTeamToolOptions {
   readonly legacyLimits?: boolean;
+  /** Preserve the task and reason schema of frozen v5-v8 calls. */
+  readonly legacyTaskSchema?: boolean;
   readonly includeSandboxProfile?: boolean;
   readonly includeWorkSubpath?: boolean;
   readonly includeWorkerExecution?: boolean;
@@ -55,7 +57,7 @@ export interface CreateSpawnTeamToolOptions {
 }
 
 interface SpawnTeamInput {
-  readonly reason: string;
+  readonly reason?: string;
   readonly concurrency?: number;
   readonly members: readonly {
     readonly id: string;
@@ -79,12 +81,13 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
   const resolveModeRef = options?.resolveModeRef;
   const extended = includeSandboxProfile || includeWorkSubpath;
   const legacyLimits = options?.legacyLimits === true;
+  const simplified = extended && !legacyLimits && !options?.legacyTaskSchema;
   const dispatch = options?.spawnWorkerChildren;
   const version = dispatch ? 8 : includeWorkerExecution ? 7 : resolveModeRef ? 6 : extended ? 5 : 4;
   return {
     definition: {
       name: spawnTeamToolName,
-      version: String(legacyLimits ? version - 3 : version),
+      version: String(legacyLimits ? version - 3 : simplified ? version + 4 : version),
       description: dispatch
         ? 'Delegate independent parts of your task to background child workers. Give each child a focused task and an ID. Continue your own work immediately. Use team_wait when you need a result before proceeding.'
         : extended
@@ -112,7 +115,14 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
                         "Optional parent member ID. Omit to default to the current caller ('main' for the main coordinator, or your own member ID for a Depth-1 worker). For the main coordinator, 'coordinator', 'root', and 'self' normalize to 'main'.",
                     }
                   : { type: 'string', minLength: 1, maxLength: 64 },
-                task: { type: 'string', minLength: 1, maxLength: extended ? 8000 : 4000 },
+                task: simplified
+                  ? {
+                      type: 'string',
+                      minLength: 1,
+                      description:
+                        'Give a focused assignment. Provide just id and task per worker to use the current caller as parent and runtime defaults for execution.',
+                    }
+                  : { type: 'string', minLength: 1, maxLength: extended ? 8000 : 4000 },
                 ...(resolveModeRef
                   ? {
                       modeRef: {
@@ -168,7 +178,7 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
             },
           },
         },
-        required: ['reason', 'members'],
+        required: simplified ? ['members'] : ['reason', 'members'],
         additionalProperties: false,
       },
       source: { kind: 'builtin' },
@@ -197,7 +207,12 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
           };
         }
         const parsed = input as unknown as SpawnTeamInput;
-        const reason = typeof parsed?.reason === 'string' ? parsed.reason.trim() : '';
+        const reason =
+          simplified && parsed?.reason === undefined && Array.isArray(parsed?.members)
+            ? `Delegate to ${parsed.members.length} worker(s) from ${caller.memberId}`
+            : typeof parsed?.reason === 'string'
+              ? parsed.reason.trim()
+              : '';
         if (!reason) return invalidTeam('reason must not be empty');
         if (!Array.isArray(parsed.members) || parsed.members.length === 0) {
           return invalidTeam('members must contain at least one worker');

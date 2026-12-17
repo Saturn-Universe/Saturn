@@ -1660,6 +1660,23 @@ it('deduplicates toolCallId to a single slot and distinguishes non-zero command 
   expect(trueError?.text).not.toContain('{"raw":"json"}');
   expect(trueError?.detail).toContain('POLICY_DENIED');
 
+  for (const code of ['PERMISSION_DENIED', 'POLICY_DENIED']) {
+    const denied = (message: string) =>
+      renderConversationEvent({
+        type: 'tool.call.settled',
+        position: '12',
+        toolCallId: 'tc-denied',
+        toolName: 'spawn_team',
+        toolStatus: 'denied',
+        error: { code, diagnosticId: 'diag-hidden', message },
+      })?.text;
+    expect(denied('\x1b[31mWorker quota reached (4/4)\x1b[0m diagnosticId=hidden\nstack')).toBe(
+      '✕ spawn_team · 策略拒绝 · Worker quota reached (4/4)',
+    );
+    for (const message of ['', 'Permission denied', 'Authorization: Bearer example', 'api_key=test'])
+      expect(denied(message)).toBe('✕ spawn_team · 权限策略拒绝了这项操作');
+  }
+
   // Integration check in startRepl: failed + settled for the same toolCallId overwrite one slot
   submissions = ['task', null];
   mocks.attach.mockImplementationOnce(async (_root, _args, output) => {
