@@ -1,9 +1,9 @@
 import { readFile } from 'node:fs/promises';
 import { CommandError } from './cli-diagnostics.js';
-import { SATURN_CLI_VERSION } from './version.js';
+import { SATURN_CLI_VERSION, SATURN_WEB_VERSION } from './version.js';
 
 type Service = typeof import('./web-service.js');
-const install = 'npm install -g @saturn-universe/web@' + SATURN_CLI_VERSION;
+const install = 'npm install -g @saturn-universe/web@' + SATURN_WEB_VERSION;
 
 // Resolve only a sibling in the same install prefix. Never execute a web
 // command from PATH, the working directory, or a parent project's modules.
@@ -17,9 +17,16 @@ async function findWeb(): Promise<Service | undefined> {
     throw error;
   }
   try {
-    const { name, version } = JSON.parse(manifest);
-    if (name !== '@saturn-universe/web' || version !== SATURN_CLI_VERSION)
-      throw new CommandError('WEB_VERSION_MISMATCH', 'WebUI 与 CLI 版本不一致。请运行 ' + install);
+    const { name, version, saturnRuntimeVersion } = JSON.parse(manifest);
+    if (
+      name !== '@saturn-universe/web' ||
+      version !== SATURN_WEB_VERSION ||
+      saturnRuntimeVersion !== SATURN_CLI_VERSION
+    )
+      throw new CommandError(
+        'WEB_VERSION_MISMATCH',
+        'WebUI 依赖的运行时与 CLI 版本不一致。请运行 ' + install,
+      );
     return await import(new URL('dist/web-service.js', base).href);
   } catch (error) {
     if (error instanceof CommandError) throw error;

@@ -11,8 +11,13 @@ assert.equal(semver.valid(version), version, 'Invalid release version');
 if (process.env.GITHUB_REF_TYPE === 'tag')
   assert.equal(process.env.GITHUB_REF_NAME, 'v' + version, 'Tag must match the package version');
 const packages = readWorkspacePackages(root);
+const web = packages.get('@saturn-universe/web').manifest;
+assert.equal(semver.valid(web.version), web.version);
+assert.equal(web.saturnRuntimeVersion, version);
+assert.equal(packages.get('@saturn-universe/cli').manifest.saturnWebVersion, web.version);
+assert.equal(Boolean(semver.prerelease(web.version)), Boolean(semver.prerelease(version)));
 for (const [name, { manifest }] of packages)
-  assert.equal(manifest.version, version, name + ' has a different version');
+  assert.equal(manifest.version, manifest === web ? web.version : version, name + ' has a different version');
 assert.equal(
   packages.get('@saturn-universe/cli')?.manifest.engines?.node,
   engines.node,

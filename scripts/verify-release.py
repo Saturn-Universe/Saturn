@@ -96,6 +96,9 @@ def verify(archive, node, scenarios, web_browser=False, web_archive=None):
             return proc.stdout
 
         scope = package / 'node_modules/@saturn-universe'
+        release = json.loads((package / 'release.json').read_text(encoding='utf-8'))
+        if command('--version').strip() != release['version']:
+            raise RuntimeError('Launcher version does not match product version')
         if standalone:
             if (scope / 'web-gateway/dist/ui').exists():
                 raise RuntimeError('Web assets duplicated in gateway')
@@ -128,7 +131,9 @@ def verify(archive, node, scenarios, web_browser=False, web_archive=None):
             sibling = scope / 'web'
             sibling.mkdir()
             metadata = sibling / 'package.json'
-            metadata.write_text('{"name":"@saturn-universe/web","version":"0.0.0-mismatch"}', encoding='utf-8')
+            cli_spec = json.loads((scope / 'cli/package.json').read_text(encoding='utf-8'))
+            metadata.write_text(json.dumps({'name': '@saturn-universe/web', 'version': cli_spec['saturnWebVersion'],
+                                            'saturnRuntimeVersion': '0.0.0-mismatch'}), encoding='utf-8')
             mismatch = subprocess.run([*launcher, 'web'], cwd=work, env=env, capture_output=True,
                                       timeout=30, encoding='utf-8')
             if mismatch.returncode == 0 or '版本不一致' not in mismatch.stderr:
@@ -139,7 +144,7 @@ def verify(archive, node, scenarios, web_browser=False, web_archive=None):
                 info = json.loads(web_zip.read('release.json'))
                 cli_info = json.loads((package / 'release.json').read_text(encoding='utf-8'))
                 if info.get('product') != 'web' or any(info[k] != cli_info[k] for k in
-                                                       ('version', 'os', 'arch', 'abi', 'sourceSha256')):
+                                                       ('runtimeVersion', 'os', 'arch', 'abi', 'sourceSha256')):
                     raise RuntimeError('Web and CLI archives must be from the same build')
                 # Exercise a side-by-side install without replacing the CLI or its dependencies.
                 for entry in web_zip.namelist():

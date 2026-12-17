@@ -173,7 +173,8 @@ def package(output, node, verify_workspace=False, product='both'):
 
 def write_product(product, output, node, runtime, workspace, source_sha, version, build_outputs):
     shim = 'saturn-web' if product == 'web' else 'saturn'
-    target = output / f"{shim}-{version}-{runtime['os']}-{runtime['arch']}.zip"
+    product_version = manifest(ROOT / 'apps' / product)['version']
+    target = output / f"{shim}-{product_version}-{runtime['os']}-{runtime['arch']}.zip"
     if target.exists():
         raise FileExistsError(target)
     # Prefer a shared top-level copy; install a conflicting version at its requesting package.
@@ -255,7 +256,7 @@ def write_product(product, output, node, runtime, workspace, source_sha, version
         with ZipFile(staged, 'a', compression=ZIP_DEFLATED, compresslevel=5) as archive:
             metadata = plugin_runtime_metadata(archive, installed, node, Path(temp) / 'runtime')
             archive.writestr('release.json', json.dumps({
-                'product': product, 'version': version, 'sourceSha256': source_sha, **runtime, **metadata,
+                'product': product, 'version': product_version, 'runtimeVersion': version, 'sourceSha256': source_sha, **runtime, **metadata,
             }, indent=2))
         if source_digest(release_source_files(workspace_directories(node))) != source_sha:
             raise RuntimeError('Release sources changed during packaging')

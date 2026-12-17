@@ -4,7 +4,7 @@ import { workspaceRoot } from './client.js';
 import { ensureHost } from './host-launcher.js';
 import { ensureHostWorkspace, sendHostCommand } from './host-command.js';
 import { openBoardUrl } from './board-url.js';
-import { SATURN_CLI_VERSION } from './version.js';
+import { SATURN_WEB_VERSION } from './version.js';
 import { CliError, CommandError, UsageError } from './cli-diagnostics.js';
 import { startWeb, shutdownWebGateway, webGatewayStatus } from './web-service.js';
 
@@ -23,7 +23,7 @@ async function run() {
   const command = argv.filter((a) => a !== '--json').join(' ');
   if (argv.includes('--help') || command === 'help' || command === '-h') return output({ help }, help);
   if (command === '--version' || command === '-v')
-    return output({ version: SATURN_CLI_VERSION }, SATURN_CLI_VERSION);
+    return output({ version: SATURN_WEB_VERSION }, SATURN_WEB_VERSION);
   if (command === 'status') {
     const webGateway = await webGatewayStatus();
     return output({ webGateway }, webGateway.status === 'running' ? webGateway.url : 'Web 网关未运行。');
