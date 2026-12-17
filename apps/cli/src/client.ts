@@ -45,6 +45,7 @@ export class LocalHostUnavailableError extends CliError {
 // An exit frame can only affect the Host that owns this connection.
 export function terminalLease(root: string) {
   let socket: ReturnType<typeof connect> | undefined;
+  let opened: Promise<void> | undefined;
   let epoch: number | undefined;
   let closed = false;
   const frame = (tui: 'open' | 'exit') =>
@@ -67,13 +68,36 @@ export function terminalLease(root: string) {
       if (closed) return;
       socket?.destroy();
       epoch = status.epoch;
-      socket = connect(endpoint);
-      socket.on('error', () => {
-        /* Host restart. The next status refresh renews the lease. */
+      const lease = connect(endpoint);
+      socket = lease;
+      lease.on('error', () => lease.destroy());
+      lease.setEncoding('utf8');
+      const reader = new IpcFrameReader(maxReplyBodyBytes);
+      // Host status is asynchronous. Wait for registration before sending an
+      // explicit exit, and keep the socket alive until that reply arrives.
+      opened = new Promise<void>((resolve) => {
+        let registered = false;
+        const timeout = setTimeout(() => lease.destroy(), 5000).unref();
+        lease.once('close', () => {
+          clearTimeout(timeout);
+          resolve();
+        });
+        lease.on('data', (chunk) => {
+          reader.append(String(chunk));
+          const reply = reader.take();
+          if (reply === undefined) return;
+          if (reply === null || registered) {
+            lease.destroy();
+            return;
+          }
+          clearTimeout(timeout);
+          registered = true;
+          resolve();
+        });
       });
-      socket.resume();
-      socket.write(frame('open'));
-      socket.unref();
+      lease.write(frame('open'));
+      lease.unref();
+      return opened;
     },
     close(exit: boolean) {
       closed = true;
@@ -82,9 +106,13 @@ export function terminalLease(root: string) {
         socket.destroy();
         return;
       }
-      socket.ref();
-      socket.setTimeout(300, () => socket?.destroy());
-      socket.end(frame('exit'));
+      const lease = socket;
+      lease.ref();
+      const deadline = setTimeout(() => lease.destroy(), 1500).unref();
+      lease.once('close', () => clearTimeout(deadline));
+      void opened?.then(() => {
+        if (!lease.destroyed) lease.write(frame('exit'));
+      });
     },
   };
 }

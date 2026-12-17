@@ -46,7 +46,8 @@ async function testWorkspace() {
     cli,
     inWorkspace,
     state,
-    remove: () => rm(root, { recursive: true, force: true }),
+    // Shutdown acknowledges the request before Windows releases the SQLite handles.
+    remove: () => rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }),
   };
 }
 
