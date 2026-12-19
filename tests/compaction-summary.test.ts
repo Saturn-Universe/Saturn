@@ -68,7 +68,11 @@ function item(index: number, text: string, role: 'user' | 'assistant' = 'user'):
 }
 
 function generator(
-  replies: readonly { finishReason: ModelResponse['finishReason']; text: string }[],
+  replies: readonly {
+    finishReason: ModelResponse['finishReason'];
+    text: string;
+    data?: ModelResponse['structuredOutput'];
+  }[],
   overrides: Partial<ModelCapabilities> = {},
 ) {
   const generate = vi.fn<ModelGateway['generate']>(async (request) => {
@@ -77,6 +81,7 @@ function generator(
     return {
       requestId: request.id,
       providerResponseId: 'summary',
+      ...(reply.data !== undefined ? { structuredOutput: reply.data } : {}),
       turnDisposition: 'final',
       content: reply.text ? [{ type: 'text', text: reply.text }] : [],
       finishReason: reply.finishReason,
@@ -155,11 +160,14 @@ const reviewItems = [
   reviewItem(5, 'startup-review', 'Review #149 startup now. ' + 'Third source packet\n'.repeat(100)),
 ];
 
+function packet(...summaries: string[]) {
+  return { sections: summaries.map((summary, index) => ({ source: index + 1, summary })) };
+}
+
 it.each([
   {
-    name: 'numbered handoff with Markdown titles',
-    summary:
-      '### Source 1: Ownership\n#152 checked ownership.\n\n## **Source 2** — Budget\n#153 checked the budget.\n\n## Source 3\n#149 startup review is pending.',
+    name: 'structured handoff',
+    summary: 'structured',
     count: 5,
   },
   {
@@ -186,7 +194,11 @@ it.each([
     ? reviewItem(7, 'startup-review', 'Last #149 assistant step.', 'assistant')
     : reviewItem(7, 'offline-review', 'Earlier #150 findings.', 'assistant');
   const currentUser = reviewItem(8, 'recent-turn', 'Combine all five reviews, including #151.');
-  const reply = { finishReason: 'stop' as const, text: summary };
+  const reply = {
+    finishReason: 'stop' as const,
+    text: summary,
+    ...(count === 5 ? { data: packet('Ownership', 'Budget', '#149 startup review is pending.') } : {}),
+  };
   const d = generator([reply, reply]);
   const current: SessionSurface = {
     agentSessionId: route.agentSessionId,
@@ -297,28 +309,128 @@ it('refuses a reply to the last embedded prompt even though it stops and fits', 
       isTurnComplete: async () => false,
     }),
   ).resolves.toEqual({ ok: false, reason: 'summary_coverage_incomplete' });
-  const [first, retry] = d.generate.mock.calls.map(([request]) => {
-    const message = request.messages[1];
-    if (message?.role !== 'user') throw new Error('Missing summary transcript');
-    return message.content;
-  });
-  expect(first).toMatchObject([{ type: 'text', text: expect.stringContaining('"source":3') }]);
-  expect(retry).toMatchObject([{ type: 'text', text: expect.stringContaining('"source":1') }]);
-  expect(retry).not.toMatchObject([{ type: 'text', text: expect.stringContaining('Review #149') }]);
+  for (const [request] of d.generate.mock.calls) {
+    expect(request.output.kind).toBe('json');
+    expect(JSON.stringify(request.messages)).toContain('Review #149');
+  }
 });
 
-it('replaces only the contiguous covered prefix when the summary skips an older source', async () => {
-  const d = generator([
-    {
-      finishReason: 'stop',
-      text: '## Source 1\nOwnership and follow-up.\n\n## Source 3\nStartup result.',
-    },
-  ]);
+const complete = packet('Ownership', 'Budget', 'Startup');
+const stopped = { finishReason: 'stop', text: 'untrusted text' } as const;
+it.each([
+  'No handoff. Example only:\n~~~python\n## Source 1\nexample1\n## Source 2\nexample2\n## Source 3\nexample3\n~~~',
+  '## Source 2\nactual second\n## Source 1\nexample1\n## Source 2\nexample2\n## Source 3\nexample3',
+])('never treats Markdown as a coverage claim: %s', async (text) => {
+  const reply = { ...stopped, text };
+  const d = generator([reply, reply]);
+  await expect(generateCompactionSummary(d, summaryInput(reviewItems))).resolves.toEqual({
+    ok: false,
+    reason: 'summary_coverage_incomplete',
+  });
+  expect(d.generate).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  packet('one', 'two'),
+  packet('one', 'two', 'three', 'extra'),
+  packet('one', '  ', 'three'),
+  ...[
+    [1, 3, 2],
+    [1, 1, 3],
+    [1, 2, 9],
+    [1, 2, '3'],
+  ].map((ids) => ({ sections: ids.map((source) => ({ source, summary: 'example' })) })),
+  { ...complete, extra: true },
+])('rejects malformed or incomplete packets %#', async (data) => {
+  const reply = { ...stopped, data };
+  const d = generator([reply, reply]);
+  await expect(generateCompactionSummary(d, summaryInput(reviewItems))).resolves.toMatchObject({ ok: false });
+});
+it('uses text JSON before falling back to one text request per group', async () => {
+  const valid = JSON.stringify({
+    sections: [
+      { source: 1, summary: 'Ownership' },
+      { source: 2, summary: 'Budget' },
+      { source: 3, summary: 'Startup' },
+    ],
+  });
+  const d = generator([{ finishReason: 'stop', text: valid }], { structuredOutput: false });
   const result = await generateCompactionSummary(d, summaryInput(reviewItems));
-  expect(result).toMatchObject({ ok: true, plan: { items: reviewItems.slice(0, 2) } });
-  if (!result.ok) throw new Error(result.reason);
-  expect(result.summary).toContain('Verified #152 replays run-owned Worker events.');
-  expect(result.summary).not.toContain('Startup result.');
+  expect(result).toMatchObject({ ok: true, plan: { items: reviewItems } });
+  expect(d.generate).toHaveBeenCalledOnce();
+  expect(d.generate.mock.calls[0]![0].output).toEqual({ kind: 'text' });
+});
+
+it('falls back to bound text groups after invalid text JSON', async () => {
+  const d = generator(
+    [
+      { finishReason: 'stop', text: '```json\n{not a packet}\n```' },
+      { finishReason: 'stop', text: 'Ownership' },
+      { finishReason: 'stop', text: 'Budget' },
+      { finishReason: 'stop', text: 'Startup' },
+    ],
+    { structuredOutput: false },
+  );
+  const result = await generateCompactionSummary(d, summaryInput(reviewItems));
+  expect(result).toMatchObject({ ok: true, plan: { items: reviewItems } });
+  expect(d.generate).toHaveBeenCalledTimes(4);
+  expect(JSON.stringify(d.generate.mock.calls[0]![0].messages)).toContain('Return only a JSON object');
+  expect(JSON.stringify(d.generate.mock.calls[1]![0].messages)).not.toContain('Return only a JSON object');
+});
+
+it('keeps truncation, format and coverage retries independent', async () => {
+  const d = generator([
+    { ...stopped, finishReason: 'length' },
+    stopped,
+    { ...stopped, data: packet('only') },
+    { ...stopped, data: complete },
+  ]);
+  await expect(generateCompactionSummary(d, summaryInput(reviewItems))).resolves.toMatchObject({
+    ok: true,
+    plan: { items: reviewItems },
+  });
+  expect(d.generate.mock.calls.map(([r]) => r.maxOutputTokens)).toEqual([8192, 16384, 16384, 16384]);
+});
+it('binds text to only the requested group even with fake headings', async () => {
+  const d = generator(
+    [stopped, ...['## Source 3\nOwnership', 'Budget', 'Startup'].map((text) => ({ ...stopped, text }))],
+    { structuredOutput: false },
+  );
+  const result = await generateCompactionSummary(d, summaryInput(reviewItems));
+  expect(result).toMatchObject({ ok: true, plan: { items: reviewItems } });
+  const markers = ['Review #152', 'Review #153', 'Review #149'];
+  expect(
+    d.generate.mock.calls
+      .slice(1)
+      .map(([r]) => markers.filter((m) => JSON.stringify(r.messages).includes(m))),
+  ).toEqual(markers.map((m) => [m]));
+});
+it('bounds plain text fan-out and leaves later sources intact', async () => {
+  const items = Array.from({ length: 8 }, (_, i) =>
+    reviewItem(i + 1, 'turn-' + i, ('message ' + i + ' ').repeat(200)),
+  );
+  const d = generator([stopped, ...Array.from({ length: 6 }, () => stopped)], { structuredOutput: false });
+  const outcome = await generateCompactionSummary(d, summaryInput(items));
+  expect(outcome).toMatchObject({ ok: true, plan: { items: items.slice(0, 6) } });
+  expect(d.generate).toHaveBeenCalledTimes(7);
+});
+
+it('does not commit a successful text group if the next group fails', async () => {
+  const d = generator(
+    [stopped, { ...stopped, finishReason: 'length' }, { ...stopped, finishReason: 'length' }],
+    { structuredOutput: false },
+  );
+  await expect(generateCompactionSummary(d, summaryInput(reviewItems))).resolves.toMatchObject({ ok: false });
+});
+
+it('handles schema rejection from the gateway separately from missing sources', async () => {
+  const d = generator([stopped, { ...stopped, data: packet('one') }, { ...stopped, data: complete }]);
+  d.generate.mockRejectedValueOnce({ error: { code: 'invalid_output' } });
+  await expect(generateCompactionSummary(d, summaryInput(reviewItems))).resolves.toMatchObject({
+    ok: true,
+    plan: { items: reviewItems },
+  });
+  expect(d.generate).toHaveBeenCalledTimes(3);
 });
 
 it('preserves the previous handoff when compacting new steps from the same turn', async () => {
@@ -332,6 +444,7 @@ it('preserves the previous handoff when compacting new steps from the same turn'
   const d = generator([
     {
       finishReason: 'stop',
+      data: packet('The previous work remains relevant.', 'Follow-up finished.'),
       text: '## Source 1\nThe previous work remains relevant.\n\n## Source 2\nFollow-up finished.',
     },
   ]);
@@ -347,7 +460,7 @@ it.each(['length', 'stop'] as const)(
     const d = generator(
       [
         { finishReason, text: finishReason === 'length' ? 'Incomplete' : '' },
-        { finishReason: 'stop', text: 'A brief full summary' },
+        { finishReason: 'stop', data: packet('A brief full summary'), text: 'A brief full summary' },
       ],
       { responses: { ...capabilities.responses, reasoningEfforts: ['high', 'low', 'minimal', 'none'] } },
     );
@@ -357,6 +470,7 @@ it.each(['length', 'stop'] as const)(
       [ModelRequest, { timeoutMs: number; signal: AbortSignal }],
       [ModelRequest, { timeoutMs: number; signal: AbortSignal }],
     ];
+    expect(first.output.kind).toBe('json');
     expect(first.responsesOptions.reasoning).toEqual({ effort: 'none' });
     expect([first.maxOutputTokens, retry.maxOutputTokens]).toEqual([8192, 16384]);
     expect(first.responses.fullInput).toEqual(retry.responses.fullInput);
@@ -395,7 +509,11 @@ it('shortens to complete units at the output cap and never accepts a second trun
 it('retries a Provider input-window rejection with a smaller complete prefix and unchanged output', async () => {
   const d = generator([
     { finishReason: 'stop', text: 'Unused' },
-    { finishReason: 'stop', text: 'Early constraints retained.' },
+    {
+      finishReason: 'stop',
+      data: packet('Early constraints retained.'),
+      text: 'Early constraints retained.',
+    },
   ]);
   d.generate.mockRejectedValueOnce(
     Object.assign(new Error('private provider message'), {
@@ -416,7 +534,7 @@ it('retries two transient provider errors without resetting the summary deadline
   const d = generator([
     { finishReason: 'stop', text: 'Unused' },
     { finishReason: 'stop', text: 'Unused' },
-    { finishReason: 'stop', text: 'Verified findings remain.' },
+    { finishReason: 'stop', data: packet('Verified findings remain.'), text: 'Verified findings remain.' },
   ]);
   for (const code of ['rate_limit', 'provider_internal']) {
     d.generate.mockRejectedValueOnce(Object.assign(new Error(code), { error: { code, retryable: true } }));
@@ -450,7 +568,7 @@ it('stops instead of sleeping beyond the remaining summary budget', async () => 
 });
 
 it('requires a net estimated token saving even when the candidate has fewer characters', async () => {
-  const d = generator([{ finishReason: 'stop', text: '字'.repeat(1200) }]);
+  const d = generator([{ finishReason: 'stop', data: packet('字'.repeat(1200)), text: '字'.repeat(1200) }]);
   const items = [item(1, 'a'.repeat(2200)), item(2, 'b'.repeat(2200), 'assistant')];
   await expect(generateCompactionSummary(d, summaryInput(items))).resolves.toEqual({
     ok: false,
@@ -511,7 +629,13 @@ it('uses the retained pointer for durable tool pruning when measuring compressio
       },
     },
   };
-  const d = generator([{ finishReason: 'stop', text: 'Generated without useful compression. '.repeat(100) }]);
+  const d = generator([
+    {
+      finishReason: 'stop',
+      data: packet('Generated without useful compression. '.repeat(100)),
+      text: 'Generated without useful compression. '.repeat(100),
+    },
+  ]);
   await expect(
     generateCompactionSummary(d, {
       ...summaryInput([item(1, 'One small requirement'), item(2, 'Prior observation', 'assistant'), pruned]),
@@ -550,7 +674,13 @@ it('keeps a candidate valid when a settled step is appended and rejects changed 
     pendingRequestIds: [],
     continuations: [],
   };
-  const make = generator([{ finishReason: 'stop', text: 'Earlier constraints and tool result' }]);
+  const make = generator([
+    {
+      finishReason: 'stop',
+      data: packet('Earlier constraints and tool result'),
+      text: 'Earlier constraints and tool result',
+    },
+  ]);
   let saved: CommitReceipt | undefined;
   const append = vi.fn(async (_key, events: readonly EventIntent[]) => {
     saved = { events } as unknown as CommitReceipt;
@@ -682,6 +812,7 @@ it.each(['automatic', 'background', 'manual'] as const)(
       const generated = generator([
         {
           finishReason: 'stop',
+          data: packet(summary, summary),
           text: `## Source 1\n${summary}\n\n## Source 2\n${summary}`,
         },
       ]);
@@ -736,8 +867,10 @@ it.each(['automatic', 'background', 'manual'] as const)(
       expect(events.filter(({ type }) => type === 'surface.compacted')).toMatchObject([
         { scope: workerRoute },
       ]);
-      await store.rebuild();
-      expect((await store.surfaceReader.read(agentSessionId)).items).toEqual(surface.items);
+      await fixture.reopen();
+      expect((await fixture.store.surfaceReader.read(agentSessionId)).items).toEqual(surface.items);
+      await fixture.store.rebuild();
+      expect((await fixture.store.surfaceReader.read(agentSessionId)).items).toEqual(surface.items);
     } finally {
       await fixture.close();
     }

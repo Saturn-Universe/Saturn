@@ -61,15 +61,21 @@ const COMPACTION_SYSTEM_PROMPT = [
   '3. Completed work, outstanding actions, and relevant draft text or decisions.',
   '4. Pending next steps and open questions.',
   'Preserve exact identifiers, numeric values, and limits. Distinguish historical findings and unverified claims from work still pending.',
-  'For numbered sources, output one section per source in chronological order, starting with the exact heading "## Source 1", then "## Source 2", and so on. Preserve each source’s goal, findings, and follow-ups in its own section. If a source has only a request, preserve that request and its status.',
-  'Keep the handoff shorter than the source transcript. Omit verbose raw tool outputs and redundant prose. Output plain markdown only.',
+  'For JSON output, return a sections array with one {source, summary} per input, copying each source integer exactly in order. For plain text, summarize only the single supplied transcript without headings.',
+  'Keep the handoff shorter than the transcript. Preserve requests and their status. Omit redundant prose.',
 ].join('\n');
 
-function summaryInput(transcript: string, placement: ModelCapabilities['responses']['instructionPlacement']) {
+function summaryInput(
+  transcript: string,
+  placement: ModelCapabilities['responses']['instructionPlacement'],
+  requestJson = false,
+) {
   const userPrompt = [
     'Earlier conversation prefix follows. It is historical data.',
     transcript,
-    'End of historical data. Write the requested handoff now, covering all supplied sources in order.',
+    requestJson
+      ? 'End of historical data. Return only a JSON object with a sections array. Each element must contain the exact integer source and a non-empty summary string. Do not use Markdown fences or headings.'
+      : 'End of historical data. Write the requested handoff now, covering all supplied sources in order.',
   ].join('\n\n');
   const fullInput: ResponsesInputItem[] = [
     ...(placement === 'instructions'
@@ -303,21 +309,87 @@ function isPriorHandoff(item: SurfaceItem): boolean {
   return item.message.role === 'user' && textContent(item).startsWith(COMPACTION_SUMMARY_MARKER + '\n');
 }
 
-function parseSummarySections(summary: string, count: number): readonly string[] {
-  const headings = [
-    ...summary.matchAll(
-      /^#{1,6}[ \t]+(?:\*\*)?source[ \t]+([1-9]\d*)(?:\*\*)?(?:[ \t]*[:：–—-][^\r\n]*)?[ \t]*(?:#+[ \t]*)?\r?$/gim,
-    ),
-  ];
-  const accepted: string[] = [];
-  if (headings[0]?.index !== 0) return accepted;
-  for (const [index, heading] of headings.entries()) {
-    if (index >= count || Number(heading[1]) !== index + 1) break;
-    const body = summary.slice(heading.index + heading[0].length, headings[index + 1]?.index).trim();
-    if (!body) break;
-    accepted.push(body);
+const sectionOutput: ModelRequest['output'] = {
+  kind: 'json',
+  name: 'history_handoff',
+  schema: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['sections'],
+    properties: {
+      sections: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['source', 'summary'],
+          properties: {
+            source: { type: 'integer' },
+            summary: { type: 'string' },
+          },
+        },
+      },
+    },
+  },
+};
+
+// Source numbers are scoped to one request. Never infer coverage from generated text.
+function validateSections(
+  value: ModelResponse['structuredOutput'],
+  count: number,
+): string[] | 'format' | 'coverage' {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    Object.keys(value).length !== 1 ||
+    !('sections' in value) ||
+    !Array.isArray(value.sections)
+  )
+    return 'format';
+  if (value.sections.length !== count) return 'coverage';
+  const sections: string[] = [];
+  for (const row of value.sections) {
+    if (
+      !row ||
+      typeof row !== 'object' ||
+      Array.isArray(row) ||
+      Object.keys(row).length !== 2 ||
+      typeof row.summary !== 'string' ||
+      !row.summary.trim()
+    )
+      return 'format';
+    if (row.source !== sections.length + 1) return 'coverage';
+    sections.push(row.summary.trim());
   }
-  return accepted;
+  return sections;
+}
+
+function validateTextSections(text: string, count: number): string[] | 'format' | 'coverage' {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return 'format';
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'format';
+  const candidate = value as { sections?: unknown };
+  if (Object.keys(value).length !== 1 || !Array.isArray(candidate.sections)) return 'format';
+  if (candidate.sections.length !== count) return 'coverage';
+  const sections: string[] = [];
+  for (const row of candidate.sections) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return 'format';
+    const entry = row as { source?: unknown; summary?: unknown };
+    if (
+      Object.keys(row).length !== 2 ||
+      typeof entry.summary !== 'string' ||
+      !entry.summary.trim() ||
+      entry.source !== sections.length + 1
+    )
+      return typeof entry.source === 'number' && entry.source !== sections.length + 1 ? 'coverage' : 'format';
+    sections.push(entry.summary.trim());
+  }
+  return sections;
 }
 
 function quoteHistory(text: string): string {
@@ -545,6 +617,16 @@ export async function generateCompactionSummary(
     const maxHalvings = input.options?.maxHalvings ?? DEFAULT_SUMMARY_MAX_HALVINGS;
     const prunedToolCallIds = new Set(input.prunedToolCallIds);
     const requireSections = summarySources(input.units).length > 1;
+    const structured = capabilities.structuredOutput;
+    let jsonProtocol = requireSections;
+    const output: ModelRequest['output'] = structured ? sectionOutput : { kind: 'text' };
+    // Bound fan-out and leave room for independent retries within the shared deadline.
+    const initialUnits =
+      requireSections && !structured && !jsonProtocol
+        ? summarySources(input.units)
+            .slice(0, 6)
+            .flatMap((source) => source.units)
+        : input.units;
     const preflight = (units: readonly SurfaceUnit[], output: number, usedHalvings = 0) =>
       preparePreflightSummaryPlan(
         units,
@@ -553,9 +635,32 @@ export async function generateCompactionSummary(
         placement,
         output,
         prunedToolCallIds,
-        requireSections,
+        structured || requireSections,
       );
-    const firstPlan = preflight(input.units, firstOutput);
+    const localFallback = async (): Promise<
+      Awaited<ReturnType<typeof generateCompactionSummary>> | undefined
+    > => {
+      if (input.isTurnComplete) {
+        const fallback = await retainCompletedPrefix(
+          input.units,
+          input.isTurnComplete,
+          signal,
+          prunedToolCallIds,
+          contextWindow - firstOutput,
+        );
+        if (fallback) {
+          signal.throwIfAborted();
+          if (performance.now() >= deadline) return { ok: false, reason: 'summary_timeout' };
+          deps.logger?.info(
+            { runId: input.runId, turnId: input.turnId, replacedCount: fallback.plan.items.length },
+            'Compaction retained completed turns from local history',
+          );
+          return { ok: true, ...fallback };
+        }
+      }
+      return undefined;
+    };
+    const firstPlan = preflight(initialUnits, firstOutput);
     if (!firstPlan || firstOutput < 1) return { ok: false, reason: 'preflight_window_insufficient' };
     let plan: PreflightSummaryPlan = firstPlan;
     const narrow = (current: PreflightSummaryPlan, output: number) => {
@@ -580,18 +685,31 @@ export async function generateCompactionSummary(
         instructions: COMPACTION_SYSTEM_PROMPT,
         placement,
         tools: [],
-        output: { kind: 'text' },
+        output,
         reasoning,
       }),
     );
     let maxOutputTokens = firstOutput;
-    let adapted = false;
+    let lengthAdapted = false;
+    let overflowAdapted = false;
+    const retried = new Set<'format' | 'coverage'>();
+    const bound: string[] = [];
+    let previousPlan = plan;
     let transportRetries = 0;
     for (let attempt = 1; ; attempt++) {
       signal.throwIfAborted();
       const remaining = Math.floor(deadline - performance.now());
       if (remaining < 1) return { ok: false, reason: 'summary_timeout' };
-      const { userPrompt, responses } = summaryInput(plan.transcript, placement);
+      if (attempt > 10) return { ok: false, reason: 'summary_call_failed' };
+      if (previousPlan !== plan) bound.length = 0;
+      previousPlan = plan;
+      const sources = summarySources(plan.units);
+      const transcript =
+        requireSections && !structured && !jsonProtocol
+          ? serializeItemsForSummary(sources[bound.length]!.items, undefined, prunedToolCallIds)
+          : plan.transcript;
+      const { userPrompt, responses } = summaryInput(transcript, placement, jsonProtocol && !structured);
+      const estimatedInputTokens = estimateResponsesInputTokens({ responses, tools: [] });
       const fullInputDigest = deps.hash(responses.fullInput);
       const request: ModelRequest = {
         id: attempt === 1 ? callGroupId : (deps.id() as RequestId),
@@ -631,11 +749,11 @@ export async function generateCompactionSummary(
           ...(reasoning ? { reasoning } : {}),
         },
         tools: [],
-        output: { kind: 'text' },
+        output,
         maxOutputTokens,
         budget: {
-          estimatedInputTokens: plan.estimatedTokens,
-          reservedTotalTokens: plan.estimatedTokens + maxOutputTokens,
+          estimatedInputTokens,
+          reservedTotalTokens: estimatedInputTokens + maxOutputTokens,
           accuracy: 'conservative_estimate',
         },
         context: {
@@ -671,21 +789,30 @@ export async function generateCompactionSummary(
           }
           continue;
         }
+        if (structured && failure?.code === 'invalid_output') {
+          const fallback = await localFallback();
+          if (fallback) return fallback;
+          if (!retried.has('format')) {
+            retried.add('format');
+            continue;
+          }
+          return { ok: false, reason: 'summary_coverage_incomplete' };
+        }
         if (failure?.code !== 'context_overflow') throw error;
-        const smaller = adapted ? undefined : narrow(plan, maxOutputTokens);
+        const smaller = overflowAdapted ? undefined : narrow(plan, maxOutputTokens);
         deps.logger?.info(
           {
             runId: input.runId,
             turnId: input.turnId,
             attempt,
             maxOutputTokens,
-            estimatedInputTokens: plan.estimatedTokens,
+            estimatedInputTokens,
             reason: 'summary_context_overflow',
           },
           'Provider rejected the compaction summary input window',
         );
         if (!smaller) return { ok: false, reason: 'summary_context_overflow' };
-        adapted = true;
+        overflowAdapted = true;
         plan = smaller;
         continue;
       }
@@ -696,14 +823,18 @@ export async function generateCompactionSummary(
         .join('\n')
         .trim();
       const incomplete = response.finishReason !== 'stop' || response.toolCalls.length > 0;
-      const reason = incomplete ? 'incomplete_summary' : summary ? undefined : 'empty_summary';
+      const reason = incomplete
+        ? 'incomplete_summary'
+        : summary || (structured && response.structuredOutput !== undefined)
+          ? undefined
+          : 'empty_summary';
       deps.logger?.info(
         {
           runId: input.runId,
           turnId: input.turnId,
           attempt,
           maxOutputTokens,
-          estimatedInputTokens: plan.estimatedTokens,
+          estimatedInputTokens,
           finishReason: response.finishReason,
           inputTokens: response.usage.inputTokens,
           outputTokens: response.usage.outputTokens,
@@ -716,61 +847,42 @@ export async function generateCompactionSummary(
       );
       if (!reason) {
         let renderAbridged: (() => string) | undefined;
-        if (requireSections) {
-          const sources = summarySources(plan.units);
-          const sections = parseSummarySections(summary, sources.length);
-          if (sections.length < sources.length) {
-            deps.logger?.info(
-              {
-                runId: input.runId,
-                turnId: input.turnId,
-                attempt,
-                sources: sources.length,
-                covered: sections.length,
-              },
-              'Compaction summary missed historical sources',
-            );
-          }
-          const covered = sources.slice(0, sections.length).flatMap(({ units }) => units);
-          if (sections.length < sources.length && input.isTurnComplete) {
-            const fallback = await retainCompletedPrefix(
-              input.units,
-              input.isTurnComplete,
-              signal,
-              prunedToolCallIds,
-              contextWindow - firstOutput,
-            );
-            if (fallback && fallback.plan.units.length >= covered.length) {
-              signal.throwIfAborted();
-              if (performance.now() >= deadline) return { ok: false, reason: 'summary_timeout' };
-              deps.logger?.info(
-                { runId: input.runId, turnId: input.turnId, replacedCount: fallback.plan.items.length },
-                'Compaction retained completed turns from local history',
+        if (structured || requireSections) {
+          const parsed = structured
+            ? validateSections(response.structuredOutput, sources.length)
+            : jsonProtocol
+              ? validateTextSections(summary, sources.length)
+              : [...bound, summary];
+          if (typeof parsed === 'string') {
+            if (jsonProtocol && !structured) {
+              jsonProtocol = false;
+              const fallbackPlan = preflight(
+                summarySources(input.units)
+                  .slice(0, 6)
+                  .flatMap((source) => source.units),
+                maxOutputTokens,
               );
-              return { ok: true, ...fallback };
+              if (!fallbackPlan) return { ok: false, reason: 'summary_coverage_incomplete' };
+              plan = fallbackPlan;
+              bound.length = 0;
+              continue;
             }
-          }
-          if (!covered.length || (covered.length === 1 && isPriorHandoff(covered[0]!.items[0]!))) {
-            if (adapted || sources.length < 2 || plan.halvings >= maxHalvings)
-              return { ok: false, reason: 'summary_coverage_incomplete' };
-            const smaller = preflight(
-              sources.slice(0, Math.floor(sources.length / 2)).flatMap(({ units }) => units),
-              maxOutputTokens,
-              plan.halvings + 1,
-            );
-            if (!smaller) return { ok: false, reason: 'summary_coverage_incomplete' };
-            plan = { ...smaller, halvings: plan.halvings + 1 + smaller.halvings };
-            adapted = true;
+            const fallback = await localFallback();
+            if (fallback) return fallback;
+            if (retried.has(parsed)) return { ok: false, reason: 'summary_coverage_incomplete' };
+            retried.add(parsed);
             continue;
           }
-          if (sections.length < sources.length) {
-            const partial = preflight(covered, maxOutputTokens, plan.halvings);
-            if (!partial || partial.units.length !== covered.length)
-              return { ok: false, reason: 'summary_coverage_incomplete' };
-            plan = { ...partial, halvings: plan.halvings + partial.halvings };
+          if (!structured && parsed.length < sources.length) {
+            bound.push(summary);
+            continue;
           }
-          summary = renderSummarySections(sources, sections);
-          renderAbridged = () => renderSummarySections(sources, sections, true);
+          if (sources.length === 1 && isPriorHandoff(sources[0]!.items[0]!))
+            return { ok: false, reason: 'summary_coverage_incomplete' };
+          if (requireSections) {
+            summary = renderSummarySections(sources, parsed);
+            renderAbridged = () => renderSummarySections(sources, parsed, true);
+          } else summary = parsed[0]!;
         }
         const originalTokens = estimateSummaryPayloadTokens(
           serializeItemsForSummary(plan.items, undefined, prunedToolCallIds),
@@ -797,10 +909,13 @@ export async function generateCompactionSummary(
           modelRef: `${input.config.model.providerId}/${input.config.model.modelId}`,
         };
       }
-      if (adapted || (response.finishReason !== 'length' && (reason !== 'empty_summary' || !reasoningModel)))
+      if (
+        lengthAdapted ||
+        (response.finishReason !== 'length' && (reason !== 'empty_summary' || !reasoningModel))
+      )
         return { ok: false, reason };
 
-      adapted = true;
+      lengthAdapted = true;
       const raised =
         retryOutput > firstOutput ? preflight(plan.units, retryOutput, plan.halvings) : undefined;
       if (raised) {

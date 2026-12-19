@@ -1348,7 +1348,12 @@ describe('Durable model and tool execution', () => {
           return {
             response: nativeResponse([
               textItem(
-                `## Source 1\nUser constraint to retain: ${constraint}\n\n## Source 2\nEarlier task request.`,
+                JSON.stringify({
+                  sections: [
+                    { source: 1, summary: `User constraint to retain: ${constraint}` },
+                    { source: 2, summary: 'Earlier task request.' },
+                  ],
+                }),
               ),
             ]),
           };
