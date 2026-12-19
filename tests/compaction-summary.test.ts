@@ -321,6 +321,67 @@ it('replaces only the contiguous covered prefix when the summary skips an older 
   expect(result.summary).not.toContain('Startup result.');
 });
 
+it.each([
+  {
+    name: 'preamble',
+    summary:
+      'Here is the handoff for the next assistant:\n\n## Source 1\nOwnership.\n\n## Source 2\nBudget.\n\n## Source 3\nStartup.',
+  },
+  {
+    name: 'title',
+    summary:
+      '# Conversation Handoff\n\n## Source 1\nOwnership.\n\n## Source 2\nBudget.\n\n## Source 3\nStartup.',
+  },
+  {
+    name: 'preamble and surrounding markdown fence',
+    summary:
+      'Here is the handoff:\n\n```markdown\n## Source 1\nOwnership.\n\n## Source 2\nBudget.\n\n## Source 3\nStartup.\n```',
+  },
+  {
+    name: 'fully fenced response',
+    summary: '```markdown\n## Source 1\nOwnership.\n\n## Source 2\nBudget.\n\n## Source 3\nStartup.\n```',
+  },
+  {
+    name: 'source-like heading inside a code block',
+    summary:
+      '## Source 1\nOwnership.\nExample output:\n```\n## Source 2\nsample\n```\n\n## Source 2\nBudget.\n\n## Source 3\nStartup.',
+  },
+])('accepts numbered sections with a $name', async ({ summary }) => {
+  const d = generator([{ finishReason: 'stop', text: summary }]);
+  const result = await generateCompactionSummary(d, summaryInput(reviewItems));
+  expect(result).toMatchObject({ ok: true, plan: { items: reviewItems } });
+  if (!result.ok) throw new Error(result.reason);
+  expect(result.summary).toContain('## Source 1');
+  expect(result.summary).toContain('Ownership.');
+  expect(result.summary).toContain('Budget.');
+  expect(result.summary).toContain('Startup.');
+  expect(d.generate).toHaveBeenCalledOnce();
+});
+
+it('retries format coverage even after a truncation retry', async () => {
+  const d = generator([
+    { finishReason: 'length', text: 'Partial' },
+    { finishReason: 'stop', text: 'Plain handoff without numbered sections.' },
+    { finishReason: 'stop', text: '## Source 1\nOwnership and follow-up.' },
+  ]);
+  const result = await generateCompactionSummary(d, summaryInput(reviewItems));
+  expect(result).toMatchObject({ ok: true, plan: { items: reviewItems.slice(0, 2) } });
+  expect(d.generate.mock.calls.map(([request]) => request.maxOutputTokens)).toEqual([8192, 16384, 16384]);
+  expect(d.generate).toHaveBeenCalledTimes(3);
+});
+
+it('retries truncation even after a coverage retry', async () => {
+  const d = generator([
+    { finishReason: 'stop', text: 'Plain handoff without numbered sections.' },
+    { finishReason: 'length', text: 'Partial' },
+    { finishReason: 'stop', text: '## Source 1\nOwnership and follow-up.' },
+  ]);
+  const result = await generateCompactionSummary(d, summaryInput(reviewItems));
+  expect(result).toMatchObject({ ok: true, plan: { items: reviewItems.slice(0, 2) } });
+  expect(d.generate.mock.calls.map(([request]) => request.maxOutputTokens)).toEqual([8192, 8192, 16384]);
+  expect(d.generate).toHaveBeenCalledTimes(3);
+});
+
 it('preserves the previous handoff when compacting new steps from the same turn', async () => {
   const previous = reviewItem(
     1,

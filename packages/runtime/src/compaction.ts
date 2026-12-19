@@ -61,7 +61,7 @@ const COMPACTION_SYSTEM_PROMPT = [
   '3. Completed work, outstanding actions, and relevant draft text or decisions.',
   '4. Pending next steps and open questions.',
   'Preserve exact identifiers, numeric values, and limits. Distinguish historical findings and unverified claims from work still pending.',
-  'For numbered sources, output one section per source in chronological order, starting with the exact heading "## Source 1", then "## Source 2", and so on. Preserve each source’s goal, findings, and follow-ups in its own section. If a source has only a request, preserve that request and its status.',
+  'For numbered sources, output one section per source in chronological order, starting with the exact heading "## Source 1", then "## Source 2", and so on. Begin your response immediately with the "## Source 1" heading; do not add a title, preamble, or surrounding code fence. Preserve each source’s goal, findings, and follow-ups in its own section. If a source has only a request, preserve that request and its status.',
   'Keep the handoff shorter than the source transcript. Omit verbose raw tool outputs and redundant prose. Output plain markdown only.',
 ].join('\n');
 
@@ -303,17 +303,87 @@ function isPriorHandoff(item: SurfaceItem): boolean {
   return item.message.role === 'user' && textContent(item).startsWith(COMPACTION_SUMMARY_MARKER + '\n');
 }
 
+const summarySectionHeading =
+  /^#{1,6}[ \t]+(?:\*\*)?source[ \t]+([1-9]\d*)(?:\*\*)?(?:[ \t]*[:：.–—-][^\r\n]*)?[ \t]*(?:#+[ \t]*)?\r?$/i;
+
+interface SummarySectionHeading {
+  readonly index: number;
+  readonly length: number;
+  readonly number: number;
+}
+
+function fenceMarker(line: string, closing: boolean): string | undefined {
+  const match = closing ? /^[ \t]*(`{3,}|~{3,})[ \t]*\r?$/.exec(line) : /^[ \t]*(`{3,}|~{3,})/.exec(line);
+  return match?.[1];
+}
+
+function summarySectionHeadings(text: string): readonly SummarySectionHeading[] {
+  const headings: SummarySectionHeading[] = [];
+  let offset = 0;
+  let fence: { readonly char: string; readonly length: number } | undefined;
+  for (const line of text.split('\n')) {
+    const marker = fence ? fenceMarker(line, true) : fenceMarker(line, false);
+    if (fence) {
+      if (marker?.[0] === fence.char && marker.length >= fence.length) fence = undefined;
+      offset += line.length + 1;
+      continue;
+    }
+    if (marker) {
+      fence = { char: marker[0]!, length: marker.length };
+      offset += line.length + 1;
+      continue;
+    }
+    const match = summarySectionHeading.exec(line);
+    if (match) headings.push({ index: offset, length: line.length, number: Number(match[1]) });
+    offset += line.length + 1;
+  }
+  return headings;
+}
+
+function fencedSummaryBlocks(text: string): readonly string[] {
+  const blocks: string[] = [];
+  let fence: { readonly char: string; readonly length: number; readonly lines: string[] } | undefined;
+  for (const line of text.split('\n')) {
+    if (!fence) {
+      const marker = fenceMarker(line, false);
+      if (marker) fence = { char: marker[0]!, length: marker.length, lines: [] };
+      continue;
+    }
+    const marker = fenceMarker(line, true);
+    if (marker?.[0] === fence.char && marker.length >= fence.length) {
+      blocks.push(fence.lines.join('\n'));
+      fence = undefined;
+      continue;
+    }
+    fence.lines.push(line);
+  }
+  return blocks;
+}
+
 function parseSummarySections(summary: string, count: number): readonly string[] {
-  const headings = [
-    ...summary.matchAll(
-      /^#{1,6}[ \t]+(?:\*\*)?source[ \t]+([1-9]\d*)(?:\*\*)?(?:[ \t]*[:：–—-][^\r\n]*)?[ \t]*(?:#+[ \t]*)?\r?$/gim,
-    ),
-  ];
+  // Keep section boundaries even when a model adds a title, preamble, or wraps the handoff in a
+  // markdown fence, while ignoring source-like headings inside fenced code samples.
+  const text = summary.trim();
+  let content = text;
+  let headings = summarySectionHeadings(text);
+  if (!headings.some(({ number }) => number === 1)) {
+    for (const block of fencedSummaryBlocks(text)) {
+      const blockHeadings = summarySectionHeadings(block);
+      if (blockHeadings.some(({ number }) => number === 1)) {
+        content = block;
+        headings = blockHeadings;
+        break;
+      }
+    }
+  }
+  const first = headings.findIndex(({ number }) => number === 1);
+  if (first < 0) return [];
+  const sequence = headings.slice(first);
   const accepted: string[] = [];
-  if (headings[0]?.index !== 0) return accepted;
-  for (const [index, heading] of headings.entries()) {
-    if (index >= count || Number(heading[1]) !== index + 1) break;
-    const body = summary.slice(heading.index + heading[0].length, headings[index + 1]?.index).trim();
+  for (const [index, heading] of sequence.entries()) {
+    if (index >= count || heading.number !== index + 1) break;
+    const next = sequence[index + 1];
+    const body = content.slice(heading.index + heading.length, next?.index).trim();
     if (!body) break;
     accepted.push(body);
   }
@@ -585,7 +655,9 @@ export async function generateCompactionSummary(
       }),
     );
     let maxOutputTokens = firstOutput;
-    let adapted = false;
+    let lengthAdapted = false;
+    let coverageAdapted = false;
+    let overflowAdapted = false;
     let transportRetries = 0;
     for (let attempt = 1; ; attempt++) {
       signal.throwIfAborted();
@@ -672,7 +744,7 @@ export async function generateCompactionSummary(
           continue;
         }
         if (failure?.code !== 'context_overflow') throw error;
-        const smaller = adapted ? undefined : narrow(plan, maxOutputTokens);
+        const smaller = overflowAdapted ? undefined : narrow(plan, maxOutputTokens);
         deps.logger?.info(
           {
             runId: input.runId,
@@ -685,7 +757,7 @@ export async function generateCompactionSummary(
           'Provider rejected the compaction summary input window',
         );
         if (!smaller) return { ok: false, reason: 'summary_context_overflow' };
-        adapted = true;
+        overflowAdapted = true;
         plan = smaller;
         continue;
       }
@@ -751,7 +823,7 @@ export async function generateCompactionSummary(
             }
           }
           if (!covered.length || (covered.length === 1 && isPriorHandoff(covered[0]!.items[0]!))) {
-            if (adapted || sources.length < 2 || plan.halvings >= maxHalvings)
+            if (coverageAdapted || sources.length < 2 || plan.halvings >= maxHalvings)
               return { ok: false, reason: 'summary_coverage_incomplete' };
             const smaller = preflight(
               sources.slice(0, Math.floor(sources.length / 2)).flatMap(({ units }) => units),
@@ -760,7 +832,7 @@ export async function generateCompactionSummary(
             );
             if (!smaller) return { ok: false, reason: 'summary_coverage_incomplete' };
             plan = { ...smaller, halvings: plan.halvings + 1 + smaller.halvings };
-            adapted = true;
+            coverageAdapted = true;
             continue;
           }
           if (sections.length < sources.length) {
@@ -797,10 +869,13 @@ export async function generateCompactionSummary(
           modelRef: `${input.config.model.providerId}/${input.config.model.modelId}`,
         };
       }
-      if (adapted || (response.finishReason !== 'length' && (reason !== 'empty_summary' || !reasoningModel)))
+      if (
+        lengthAdapted ||
+        (response.finishReason !== 'length' && (reason !== 'empty_summary' || !reasoningModel))
+      )
         return { ok: false, reason };
 
-      adapted = true;
+      lengthAdapted = true;
       const raised =
         retryOutput > firstOutput ? preflight(plan.units, retryOutput, plan.halvings) : undefined;
       if (raised) {
