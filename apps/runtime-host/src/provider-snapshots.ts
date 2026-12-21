@@ -228,6 +228,14 @@ export async function providerSnapshots(root: string, options: Options, secrets:
       pending.delete(runId);
       prune();
     },
+    // Status can still be read while the Host is closing. Keep execution
+    // strict, but never resolve a retired snapshot just to report readiness.
+    hasCredential(ref: string) {
+      return (
+        ref.startsWith('snapshot:') &&
+        !!snapshots.get(ref.slice(9, 73))?.credentials.get(ref.slice(74))?.trim()
+      );
+    },
     credential(ref: string) {
       if (!ref.startsWith('snapshot:')) return;
       const selected = snapshot(ref.slice(9, 73));

@@ -152,7 +152,11 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
       ? snapshots?.credential(ref)
       : (managedCredentials.get(ref) ?? credential(ref));
   }
-  const available = (ref: string) => ref === NO_PROVIDER_CREDENTIAL || Boolean(lookupCredential(ref)?.trim());
+  const available = (ref: string) =>
+    ref === NO_PROVIDER_CREDENTIAL ||
+    (ref.startsWith('snapshot:')
+      ? snapshots?.hasCredential(ref) === true
+      : Boolean(lookupCredential(ref)?.trim()));
   function requireCredential(ref: string): string {
     if (ref === NO_PROVIDER_CREDENTIAL) return '';
     const value = lookupCredential(ref);

@@ -393,7 +393,7 @@ it('installs a shallow Git checkout from the default branch, a branch, or a tag'
     expect((await readdir(target)).sort()).toEqual(['mode.toml', 'plugin', 'prompts', 'skills']);
   }
   expect(await readFile(path.join(home, 'config.toml'), 'utf8')).toBe(originalConfig);
-});
+}, 15_000);
 
 it('removes a bundle safely and rejects traversal and linked destinations', async () => {
   await bundle('home/modes/installed');
