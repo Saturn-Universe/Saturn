@@ -545,15 +545,15 @@ export async function removeProviderLogin(
           ? undefined
           : providerCredentialKey(providerId);
     const profiles = configuredProfiles(config);
-    if (
-      key &&
+    // Unlinking a provider must not revoke a credential still used by another route.
+    const shared =
+      key !== undefined &&
       profiles.some(
         (p) => !(p.layered && p.providerId === providerId) && p.credentialRefs.includes(`env:${key}`),
-      )
-    )
-      throw new AuthError('The credential name is used by another provider.');
+      );
 
     if (keepConfig || !exists) {
+      if (shared) throw new AuthError('其他服务仍在使用此密钥，无法单独移除密钥。');
       if (key) await commitAuthUpdate(env, key, undefined);
       return;
     }
@@ -572,7 +572,7 @@ export async function removeProviderLogin(
     for (const [name, profile] of Object.entries(tasks)) {
       if (typeof profile === 'string' && removed.has(profile.trim())) delete tasks[name];
     }
-    if (key) await commitAuthUpdate(env, key, undefined, config);
+    if (key && !shared) await commitAuthUpdate(env, key, undefined, config);
     else await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
     if (deactivate) {
       const file = path.join(saturnHomeDir(env), '.provider-deactivations.json');
