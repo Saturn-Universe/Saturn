@@ -1407,7 +1407,20 @@ export type ProviderHeader =
 export const providerProtocols = ['openai-responses', 'openai-chat', 'anthropic', 'gemini'] as const;
 export type ProviderProtocol = (typeof providerProtocols)[number];
 
+export interface ProviderPool {
+  readonly strategy: 'priority' | 'round-robin' | 'least-in-flight' | 'weighted';
+  readonly stickyPerSession: boolean;
+  readonly members: readonly {
+    readonly providerId: string;
+    readonly modelId: string;
+    readonly baseURL: string;
+    readonly apiKeyRef: string;
+    readonly weight: number;
+    readonly connectTimeoutMs?: number;
+  }[];
+}
 export interface ProviderProfile {
+  readonly pool?: ProviderPool;
   readonly id: string;
   readonly revision: string;
   readonly protocol: ProviderProtocol;
@@ -1423,7 +1436,7 @@ export interface ProviderProfile {
   readonly modelRoutes?: Readonly<
     Record<
       string,
-      Partial<Pick<ProviderProfile, 'protocol' | 'baseURL' | 'connectTimeoutMs' | 'promptCache'>>
+      Partial<Pick<ProviderProfile, 'protocol' | 'baseURL' | 'connectTimeoutMs' | 'promptCache' | 'pool'>>
     >
   >;
 }
@@ -1454,6 +1467,8 @@ export interface ResponsesCapabilities {
   readonly assistantPhase: 'supported' | 'not_emitted';
   readonly reasoningModel: boolean;
   readonly reasoningEfforts: readonly string[];
+  readonly reasoningTieBreak?: 'higher' | 'lower';
+  readonly thinkingBudgets?: Readonly<Record<string, number>>;
   readonly reasoningSummary: boolean;
   readonly reasoningContexts: readonly string[];
   readonly instructionPlacement: 'instructions' | 'developer_item' | 'system_item';
@@ -1590,6 +1605,7 @@ export interface ModelToolCall {
   readonly arguments: ToolCall['arguments'];
 }
 export interface ModelResponse {
+  readonly poolMember?: number;
   readonly requestId: RequestId;
   readonly providerResponseId: string;
   readonly content: readonly ContentPart[];
@@ -1622,6 +1638,12 @@ export type ModelErrorCode =
   | 'MODEL_STREAM_INCOMPLETE'
   | 'profile_mismatch';
 export interface ModelError {
+  readonly pool?: {
+    readonly member: number;
+    readonly alternateAvailable: boolean;
+    readonly partialOutput: boolean;
+    readonly retryAtMs?: number;
+  };
   readonly code: ModelErrorCode;
   readonly message: string;
   readonly retryable: boolean;
@@ -1670,6 +1692,8 @@ export type ModelStreamEvent =
   | { readonly type: 'finished'; readonly requestId: RequestId; readonly response: ModelResponse }
   | { readonly type: 'failed'; readonly requestId: RequestId; readonly error: ModelError };
 export interface ModelInvocationOptions {
+  readonly previousPoolMember?: number;
+  readonly failedPoolMember?: number;
   readonly signal: AbortSignal;
   readonly timeoutMs: number;
   /** Reuse the prompt cache without forwarding or updating provider conversation state. */

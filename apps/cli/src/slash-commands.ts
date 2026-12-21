@@ -69,6 +69,7 @@ import {
   setWorkspaceMcpTrust,
 } from './mcp-cli.js';
 import { exportSessionToJsonl, formatByteSize } from './export.js';
+import { subscriptionUsage } from './subscription-usage.js';
 import type { ProviderWizardResult } from './tui-provider-wizard.js';
 import { formatTokenCompact } from './usage.js';
 import { operatorCommand } from './operator-command.js';
@@ -94,6 +95,7 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
         current: profile.name === ctx.profileName,
       })),
       { value: 'default', summary: '恢复使用 Host 默认模型' },
+      { value: '--info', summary: '模型能力、推理预算与订阅额度' },
     ],
   },
   {
@@ -727,10 +729,41 @@ function supportsReasoning(profile: HostProfileSummary): boolean {
   return Boolean(profile.reasoningModel || profile.reasoningEfforts?.length);
 }
 
+function modelDetails(profile: HostProfileSummary) {
+  const source = (key: keyof NonNullable<HostProfileSummary['metadataSources']>) =>
+    profile.metadataSources ? ' (' + profile.metadataSources[key] + ')' : '';
+  return [
+    profile.name,
+    profile.contextWindow && '上下文 ' + profile.contextWindow + source('contextWindow'),
+    profile.maxOutputTokens && '最大输出 ' + profile.maxOutputTokens + source('maxOutputTokens'),
+    '视觉 ' + (profile.images ? '支持' : '未启用') + source('images'),
+    '推理 ' + (supportsReasoning(profile) ? '支持' : '未启用') + source('reasoningModel'),
+    profile.reasoningEfforts?.length &&
+      '可用档位 ' + profile.reasoningEfforts.join(', ') + source('reasoningEfforts'),
+    profile.reasoningEffort &&
+      '默认强度 ' +
+        (profile.requestedEffort ? profile.requestedEffort + ' → ' : '') +
+        profile.reasoningEffort,
+    profile.thinkingBudget && '默认推理预算 ' + profile.thinkingBudget + ' tokens',
+    profile.pool &&
+      '模型池 ' +
+        profile.pool.active +
+        '/' +
+        profile.pool.total +
+        ' 可用 · 已切换 ' +
+        profile.pool.failovers +
+        ' 次',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 function profileSummary(profile: HostProfileSummary): string {
   return [
     profile.modelId !== profile.name ? profile.modelId : undefined,
     profile.contextWindow ? `${formatTokenCompact(profile.contextWindow)} 上下文` : undefined,
+    profile.maxOutputTokens ? formatTokenCompact(profile.maxOutputTokens) + ' 输出' : undefined,
+    profile.pool ? '池 ' + profile.pool.active + '/' + profile.pool.total : undefined,
     profile.ready === false ? '缺少凭证' : undefined,
     supportsReasoning(profile) ? '支持思考' : '无思考',
   ]
@@ -1705,18 +1738,27 @@ export async function handleSlashCommand(
 
     case '/model': {
       const { args: cleanArgs, save } = extractSaveFlag(args);
-      if (cleanArgs.length > 1) throw new UsageError(`Usage: ${cmd} [profile] [--save]`);
+      if (cleanArgs.length > 1) throw new UsageError(`Usage: ${cmd} [profile | --info] [--save]`);
       await hooks.waitForProviderTransition?.();
       let target = cleanArgs[0];
       let effort: string | null | undefined;
       let profileDefault: string | null | undefined;
-      if (!target) {
+      if (!target || target === '--info') {
         const host = state.host ?? (await hooks.ensureConnected().catch(() => undefined));
         const status = host?.status;
         const active = resolveActiveProfileStatus(state, status);
+        if (target === '--info')
+          return presentReadOnly(hooks, '模型详情', async (signal) => {
+            if (!active) return '尚未选择模型。';
+            return [modelDetails(active), await subscriptionUsage(active, state.workdir, signal)]
+              .filter(Boolean)
+              .join('\n');
+          });
+        const quota = await subscriptionUsage(active, state.workdir, hooks.signal);
         const profiles = status?.profiles ?? [];
         if (!hooks.promptChoice) {
           hooks.writeLine(`Active profile: ${active?.name ?? state.profile ?? '(host default)'}`);
+          if (quota) hooks.writeLine(quota);
           if (profiles.length)
             hooks.writeLine(
               `Available: ${profiles.map((p) => `${p.name} (${profileSummary(p)})`).join(', ')}`,
@@ -1740,6 +1782,7 @@ export async function handleSlashCommand(
         }
         const selected = await hooks.promptChoice({
           title: '选择模型',
+          ...(quota ? { subtitle: quota } : {}),
           options: [
             ...available.map((profile) => ({
               id: profile.name,
@@ -1767,9 +1810,13 @@ export async function handleSlashCommand(
             (profile.name === active?.name
               ? (state.reasoningEffort ?? state.profileDefaultReasoningEffort ?? profile.reasoningEffort)
               : profileDefault) ?? undefined;
+          const selectedQuota =
+            profile.name === active?.name
+              ? quota
+              : await subscriptionUsage(profile, state.workdir, hooks.signal);
           const chosenEffort = await hooks.promptChoice({
             title: '选择思考强度',
-            subtitle: profile.name,
+            subtitle: selectedQuota ?? profile.name,
             options: [
               ...levels.map((level) => ({
                 id: level,

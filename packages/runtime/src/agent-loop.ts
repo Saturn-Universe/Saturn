@@ -563,6 +563,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           deadlineAt,
           limitWallTimeMs,
           steering,
+          attempts,
         );
         if (result) return result;
       } finally {
@@ -1131,19 +1132,27 @@ export function createAgentLoop(d: AgentLoopDependencies) {
             item.message.role === 'user',
         );
       if (retryPrevious) {
+        const exhaustedPool =
+          last.error.pool &&
+          (last.error.pool.partialOutput ||
+            (['auth', 'rate_limit', 'transport', 'timeout', 'provider_internal'].includes(last.error.code) &&
+              (!last.error.retryable || last.request.attempt >= config.retry.modelMaxAttemptsPerCall)));
         if (
           mayPauseForTransport &&
-          config.retry.toolOutcomePolicy !== 'agent_first' &&
-          last.error.code === 'transport' &&
-          last.error.retryAfterMs === undefined &&
-          last.error.retryable &&
-          last.request.attempt >= config.retry.modelMaxAttemptsPerCall &&
-          attempts
-            .filter(({ request }) => request.callGroupId === last.request.callGroupId)
-            .every(
-              (attempt) =>
-                attempt.status === 'failed' && attempt.error.code === 'transport' && attempt.error.retryable,
-            )
+          (exhaustedPool ||
+            (config.retry.toolOutcomePolicy !== 'agent_first' &&
+              last.error.code === 'transport' &&
+              last.error.retryAfterMs === undefined &&
+              last.error.retryable &&
+              last.request.attempt >= config.retry.modelMaxAttemptsPerCall &&
+              attempts
+                .filter(({ request }) => request.callGroupId === last.request.callGroupId)
+                .every(
+                  (attempt) =>
+                    attempt.status === 'failed' &&
+                    attempt.error.code === 'transport' &&
+                    attempt.error.retryable,
+                )))
         ) {
           await d.journal.append(`transport:${last.request.id}:pause`, [
             d.journal.event('turn.paused', route, {
@@ -1151,6 +1160,20 @@ export function createAgentLoop(d: AgentLoopDependencies) {
               reason: 'recovery_review',
               transportRequestId: last.request.id,
             }),
+            ...((await d.state.team?.(input.runId))
+              ? []
+              : [
+                  d.journal.event(
+                    'run.paused',
+                    {
+                      kind: 'run',
+                      workspaceId: route.workspaceId,
+                      sessionId: route.sessionId,
+                      runId: input.runId,
+                    },
+                    { reason: 'recovery_review', blockedTurnId: input.turnId },
+                  ),
+                ]),
           ]);
           return { status: 'paused', turnId: input.turnId, reason: 'recovery_review' };
         }
@@ -1375,6 +1398,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     deadlineAt: string | undefined,
     limitWallTimeMs: number | undefined,
     steering: TurnSteering,
+    attempts: readonly ModelAttemptState[],
   ): Promise<AgentResult | undefined> {
     const { route, config } = env;
     const stepId = d.id() as StepId;
@@ -1488,7 +1512,26 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           Math.max(idleMs, limits.modelTimeoutMs),
           request.responsesOptions.reasoning?.effort,
         );
+      let previousPoolMember: number | undefined;
+      let failedPoolMember: number | undefined;
+      if (request.binding.credentialScopeRef.startsWith('pool:')) {
+        const last = attempts.at(-1);
+        if (last?.status === 'failed' && last.request.callGroupId === request.callGroupId)
+          failedPoolMember = last.error.pool?.member;
+        const latest = [...attempts].reverse().find((a) => a.status === 'responded');
+        if (latest?.status === 'responded') previousPoolMember = latest.response.poolMember;
+        else {
+          const surface = await d.surface.read(input.agentSessionId);
+          const prior = [...surface.continuations]
+            .reverse()
+            .find((c) => c.active && c.state.binding.compatibilityKey === request.binding.compatibilityKey);
+          const member = prior?.state.providerMetadata.poolMember;
+          if (typeof member === 'number') previousPoolMember = member;
+        }
+      }
       const invocation: ModelInvocationOptions = {
+        ...(previousPoolMember !== undefined ? { previousPoolMember } : {}),
+        ...(failedPoolMember !== undefined ? { failedPoolMember } : {}),
         signal: AbortSignal.any([signal, attempt.signal]),
         timeoutMs: limits.modelTimeoutMs,
         streamIdleTimeoutMs: idleMs,
@@ -1786,6 +1829,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     startedAt?: number,
   ): Promise<void> {
     const { route, config } = await d.environment.load(input.runId, input.agentSessionId);
+    if (error.pool?.partialOutput && error.retryable) error = { ...error, retryable: false };
     const { usage: errorUsage, ...failure } = error;
     const usage = errorUsage ?? observation?.usage;
     const unknownUsagePolicy =
@@ -1796,14 +1840,21 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         : undefined;
     let retryAt: string | undefined;
     if (error.retryable && attempt.request.attempt < config.retry.modelMaxAttemptsPerCall) {
-      const delay = modelRetryDelayMs(
-        config.retry,
-        attempt.request.attempt,
-        error.retryAfterMs,
-        d.random,
-        isTransientProviderFailure(error.code),
-      );
-      const retryTime = Date.parse(d.clock.now()) + delay;
+      const nowMs = Date.parse(d.clock.now());
+      // A member's Retry-After only applies to that member. Persist the pool's
+      // earliest safe retry so a restart cannot reset a pool-wide cooldown.
+      const delay = error.pool?.alternateAvailable
+        ? 0
+        : error.pool?.retryAtMs !== undefined
+          ? Math.max(0, error.pool.retryAtMs - nowMs)
+          : modelRetryDelayMs(
+              config.retry,
+              attempt.request.attempt,
+              error.retryAfterMs,
+              d.random,
+              isTransientProviderFailure(error.code),
+            );
+      const retryTime = nowMs + delay;
       retryAt = new Date(Math.min(8.64e15, retryTime)).toISOString();
     }
     const settlement = await d.journal.append(`recover:${attempt.request.id}:model-failed`, [

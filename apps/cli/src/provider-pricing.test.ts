@@ -1,6 +1,57 @@
 import { expect, it, vi } from 'vitest';
 import { saturnUserAgent } from './version.js';
-import { enrichPrices } from './provider-pricing.js';
+import { mkdtemp, readFile, rm, writeFile, utimes } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { cachedEnrichment, enrichPrices } from './provider-pricing.js';
+
+it('keeps the last valid public catalog on refresh failure and ignores corrupt offline caches', async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'saturn-catalog-'));
+  try {
+    const file = path.join(home, 'cache', 'models.dev.json');
+    const catalog = { vendor: { models: { fixture: { limit: { context: 12345 } } } } };
+    const request = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(catalog))
+      .mockRejectedValue(new Error('offline'));
+    const enrich = (mode: 'auto' | 'offline' | 'online') =>
+      cachedEnrichment({ SATURN_HOME: home }, mode)('https://relay.example/v1', [{ id: 'fixture' }], request);
+    const result = await enrich('auto');
+    expect(result[0]?.contextWindow).toBe(12345);
+    expect(JSON.parse(await readFile(file, 'utf8'))).toEqual(catalog);
+    expect(await enrich('auto')).toEqual(result);
+    expect(request).toHaveBeenCalledTimes(1);
+    await utimes(file, 0, 0);
+    expect(await enrich('auto')).toEqual(result);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(await enrich('offline')).toEqual(result);
+    await writeFile(file, '{');
+    expect(await enrich('offline')).toEqual([{ id: 'fixture' }]);
+    expect(request).toHaveBeenCalledTimes(2);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it('only fills missing limits from a unique, literal catalog key', async () => {
+  const entry = { limit: { context: 4096, output: 2000 }, reasoning: true };
+  const request = vi.fn<typeof fetch>().mockResolvedValue(
+    Response.json({
+      one: { models: { shared: entry, exact: entry, variant: entry } },
+      two: { models: { shared: entry } },
+    }),
+  );
+  const models = [
+    { id: 'shared' },
+    { id: 'variant-latest' },
+    { id: 'exact', contextWindow: 8888, reasoningModel: false },
+  ];
+  expect(await enrichPrices('https://relay.example/v1', models, request)).toEqual([
+    models[0],
+    models[1],
+    { ...models[2], maxOutputTokens: 2000, outputLimitSource: 'models.dev' },
+  ]);
+});
 
 it('matches by provider and exact model without changing discovery order', async () => {
   const request = vi.fn<typeof fetch>().mockResolvedValue(
@@ -128,14 +179,15 @@ it('enriches reasoning models even without pricing, including on a relay', async
   );
   const models = ['defaults', 'explicit', 'plain'].map((id) => ({ id: 'upstream/' + id }));
   expect(await enrichPrices('https://relay.example/v1', models, request)).toEqual([
-    { ...models[0], reasoningModel: true, reasoningEfforts: ['low', 'medium', 'high'] },
+    { ...models[0], reasoningModel: true, reasoningSource: 'models.dev' },
     {
       ...models[1],
       reasoningModel: true,
+      reasoningSource: 'models.dev',
       reasoningEfforts: ['low', 'high', 'max'],
       defaultReasoningEffort: 'high',
     },
-    { ...models[2], reasoningModel: false },
+    { ...models[2], reasoningModel: false, reasoningSource: 'models.dev' },
   ]);
   expect(request).toHaveBeenCalledOnce();
 });
@@ -177,7 +229,6 @@ it('matches an Ark endpoint before aliases and leaves ambiguous or distinct vari
     { id: ids[1] },
     {
       id: ids[2],
-      textOutput: true,
       referencePricing: { source: 'volcengine', pricing: { inputPerMillion: 0.3, outputPerMillion: 1.2 } },
     },
     { id: ids[3] },

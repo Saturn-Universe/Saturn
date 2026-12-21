@@ -22,7 +22,13 @@ import {
   type ProviderProtocol,
 } from '@saturn-universe/protocol';
 import { AuthError } from './cli-diagnostics.js';
-import { subscriptionProtocol, type DiscoveredModel } from './provider-discovery.js';
+import {
+  glmPlan,
+  glmModels,
+  withGlmDefaults,
+  subscriptionProtocol,
+  type DiscoveredModel,
+} from './provider-discovery.js';
 import { atomicWriteText } from './config-file.js';
 import { withUserConfigLock } from './config-lock.js';
 
@@ -46,6 +52,7 @@ interface ConfiguredProfile {
   readonly protocol: ProviderProtocol;
   readonly baseUrl: string;
   readonly credentialRef: string;
+  readonly credentialRefs: readonly string[];
   readonly revision: string;
   readonly codecVersion: number;
   readonly layered: boolean;
@@ -74,7 +81,15 @@ function configuredProfiles(config: TomlTable): ConfiguredProfile[] {
     } = entry;
     const baseUrl = typeof url === 'string' ? normalizeProviderBaseUrl(url) : undefined;
     const normalizedProtocol = typeof protocol === 'string' ? normalizeProviderProtocol(protocol) : undefined;
-    const credential = credentialRefSchema.safeParse(credentialRef);
+    const refs = Array.isArray(entry.credential_refs)
+      ? entry.credential_refs.map((ref) => {
+          const valid = credentialRefSchema.safeParse(ref);
+          if (!valid.success || valid.data === NO_PROVIDER_CREDENTIAL)
+            throw new AuthError('Invalid pool credential reference.');
+          return valid.data;
+        })
+      : undefined;
+    const credential = credentialRefSchema.safeParse(refs?.[0] ?? credentialRef);
     if (
       typeof providerId !== 'string' ||
       typeof modelId !== 'string' ||
@@ -92,6 +107,7 @@ function configuredProfiles(config: TomlTable): ConfiguredProfile[] {
       modelId: modelId.trim(),
       baseUrl,
       credentialRef: credential.data,
+      credentialRefs: refs ?? [credential.data],
       revision: revision.trim(),
       codecVersion,
       protocol: normalizedProtocol,
@@ -136,7 +152,7 @@ function credentialInUse(profiles: readonly ConfiguredProfile[], providerId: str
     profiles.some(
       (profile) =>
         profile.providerId !== providerId &&
-        profile.credentialRef === ref &&
+        profile.credentialRefs.includes(ref) &&
         !(sharesOpenCodeKey(providerId) && sharesOpenCodeKey(profile.providerId)),
     )
   );
@@ -165,7 +181,7 @@ export async function reusableProviderCredentialRefs(
 }
 
 function validateProfileBindings(config: TomlTable, profiles: readonly ConfiguredProfile[]) {
-  const names = new Set<string>();
+  const names = new Set(Object.keys(table(config.model_pools)).map((name) => 'pool/' + name));
   const identities = new Set<string>();
   const revisions = new Map<string, string>();
   for (const p of profiles) {
@@ -260,7 +276,8 @@ export async function saveProviderLogin(
   input: LoginConfig,
   env: NodeJS.ProcessEnv,
   root?: string,
-): Promise<void> {
+): Promise<string[]> {
+  const warnings: string[] = [];
   // The REPL imports this module for the wizard. Keep Host dependencies out
   // of ordinary sessions and load the validator before taking the write lock.
   const { parseProviderToml } = await import('@saturn-universe/runtime-host');
@@ -273,6 +290,8 @@ export async function saveProviderLogin(
     )
       throw new AuthError('The provider changed while setup was open. Run provider add again.');
     const previous = table(own(providers, input.providerId));
+    if (previous.credential_refs !== undefined)
+      throw new AuthError('该服务已配置多个密钥，请在 config.toml 中编辑，避免覆盖已有密钥池。');
     const priorOverrides = table(previous.model_overrides);
     const priorModels =
       previous.models !== undefined && !Array.isArray(previous.models) ? table(previous.models) : undefined;
@@ -305,6 +324,12 @@ export async function saveProviderLogin(
       throw new AuthError('The credential name is already used by another provider.');
 
     const discovered = new Map(input.discovered.map((model) => [model.id, model]));
+    const plan = glmPlan(input.baseUrl);
+    if (plan) {
+      const defaults = glmModels(plan);
+      for (const id of input.models)
+        discovered.set(id, withGlmDefaults(discovered.get(id) ?? { id }, defaults));
+    }
     // Manual IDs and --no-probe have no catalog route.
     const gateway = subscriptionGateway(input.baseUrl);
     if (gateway) {
@@ -333,6 +358,7 @@ export async function saveProviderLogin(
             : undefined;
         const values = {
           ...(model?.protocol === undefined ? {} : { protocol: model.protocol }),
+          ...(plan && model?.reasoningSource === 'builtin' ? { tie_break: 'higher' } : {}),
           ...(model?.baseUrl === undefined ? {} : { base_url: model.baseUrl }),
           ...(model?.tools === undefined ? {} : { tools: model.tools }),
           ...(model?.parallelToolCalls === undefined ? {} : { parallel_tool_calls: model.parallelToolCalls }),
@@ -352,13 +378,18 @@ export async function saveProviderLogin(
             metadata?.maxOutputTokens !== model.maxOutputTokens)
             ? { max_output_tokens: model.maxOutputTokens }
             : {}),
-          ...(model?.reasoningModel !== undefined ? { reasoning_model: model.reasoningModel } : {}),
-          ...(model?.reasoningModel !== false &&
+          ...(!previous.reasoning_efforts && model?.reasoningModel !== undefined
+            ? { reasoning_model: model.reasoningModel }
+            : {}),
+          ...(previous.reasoning_model !== false &&
+          model?.reasoningModel !== false &&
           model?.reasoningEfforts &&
           (model.protocol || model.reasoningEfforts.length)
             ? { reasoning_efforts: [...model.reasoningEfforts] }
             : {}),
-          ...(model?.defaultReasoningEffort
+          ...(previous.reasoning_model !== false &&
+          !previous.reasoning_efforts &&
+          model?.defaultReasoningEffort
             ? { default_reasoning_effort: model.defaultReasoningEffort }
             : {}),
           ...previous,
@@ -384,6 +415,34 @@ export async function saveProviderLogin(
               }
             : {}),
         };
+        const sources = { ...table(previous.metadata_sources) };
+        const recordSource = (field: string, source: string | undefined) => {
+          if (Object.hasOwn(previous, field) || !Object.hasOwn(values, field)) return;
+          sources[field] = source === 'codex-catalog' ? 'gateway' : (source ?? 'gateway');
+        };
+        recordSource('context_window', model?.contextSource);
+        recordSource('max_output_tokens', model?.outputLimitSource);
+        recordSource('images', model?.imagesSource);
+        recordSource('reasoning_model', model?.reasoningSource);
+        recordSource(
+          'reasoning_efforts',
+          model?.reasoningSource ??
+            (metadata?.reasoningEfforts === model?.reasoningEfforts ? 'builtin' : 'gateway'),
+        );
+        if (Object.keys(sources).length) Object.assign(values, { metadata_sources: sources });
+        if (!metadata) {
+          const missing = ['context_window', 'max_output_tokens', 'reasoning_model', 'images'].filter(
+            (key) =>
+              !Object.hasOwn(values, key) && !(key === 'reasoning_model' && values.reasoning_efforts?.length),
+          );
+          if (values.reasoning_model !== false && !values.reasoning_efforts)
+            missing.push('reasoning_efforts');
+          if (missing.length) {
+            const tableName = useModelTable ? 'models' : 'model_overrides';
+            const section = `[providers.${input.providerId}.${tableName}.${JSON.stringify(id)}]`;
+            warnings.push(`${id} 的 ${missing.join('、')} 未知，请按服务商说明在 ${section} 中配置。`);
+          }
+        }
         return Object.keys(values).length ? [[id, values]] : [];
       }),
     );
@@ -400,13 +459,18 @@ export async function saveProviderLogin(
     config.providers = { ...providers, [input.providerId]: entry };
     const profiles = configuredProfiles(config);
     validateProfileBindings(config, profiles);
-    if (input.defaultModel || !profiles.some((p) => p.name === config.default_profile)) {
+    if (
+      input.defaultModel ||
+      (!profiles.some((p) => p.name === config.default_profile) &&
+        !Object.keys(table(config.model_pools)).some((id) => 'pool/' + id === config.default_profile))
+    ) {
       config.default_profile = `${input.providerId}/${input.defaultModel ?? models[0]}`;
     }
     parseProviderToml(stringify(config));
     if (input.credentialRef) await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
     else await commitAuthUpdate(env, credentialKey, input.apiKey, config);
   });
+  return warnings;
 }
 
 export async function layeredProviderNames(
@@ -437,10 +501,20 @@ export async function renameProviderLogin(
         ? `${newId}/${ref.trim().slice(prefix.length)}`
         : ref;
     if (config.default_profile !== undefined) config.default_profile = rename(config.default_profile);
+    for (const member of poolMembers(config))
+      if (typeof member.profile === 'string') member.profile = rename(member.profile);
     const tasks = table(config.task_profiles);
     for (const [name, ref] of Object.entries(tasks)) tasks[name] = rename(ref);
     validateProfileBindings(config, configuredProfiles(config));
     await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
+  });
+}
+
+function poolMembers(config: TomlTable) {
+  return Object.values(table(config.model_pools)).flatMap((raw) => {
+    const members = table(raw).members;
+    if (!Array.isArray(members)) throw new AuthError('Invalid model pool.');
+    return members.map(table);
   });
 }
 
@@ -456,6 +530,13 @@ export async function removeProviderLogin(
     const providers = table(config.providers);
     const exists = Object.hasOwn(providers, providerId);
     if (requireExisting && !exists) throw new AuthError('Provider no longer exists.');
+    if (
+      !keepConfig &&
+      poolMembers(config).some(
+        (m) => typeof m.profile === 'string' && m.profile.trim().startsWith(providerId + '/'),
+      )
+    )
+      throw new AuthError('该服务仍被模型池使用，请先从模型池移除。');
     const ref = table(own(providers, providerId)).credential_ref;
     const key =
       typeof ref === 'string' && /^env:SATURN_PROVIDER_[A-Z0-9_]+_API_KEY$/.test(ref)
@@ -466,7 +547,9 @@ export async function removeProviderLogin(
     const profiles = configuredProfiles(config);
     if (
       key &&
-      profiles.some((p) => !(p.layered && p.providerId === providerId) && p.credentialRef === `env:${key}`)
+      profiles.some(
+        (p) => !(p.layered && p.providerId === providerId) && p.credentialRefs.includes(`env:${key}`),
+      )
     )
       throw new AuthError('The credential name is used by another provider.');
 
@@ -517,8 +600,10 @@ export async function userProviderSettings(env: NodeJS.ProcessEnv, root: string)
   const { values } = await resolveCredentialMap(root, env);
   const secrets = new Set(
     profiles
-      .map((p) =>
-        p.credentialRef === NO_PROVIDER_CREDENTIAL ? undefined : values.get(p.credentialRef.slice(4)),
+      .flatMap((p) =>
+        p.credentialRefs.map((ref) =>
+          ref === NO_PROVIDER_CREDENTIAL ? undefined : values.get(ref.slice(4)),
+        ),
       )
       .filter((secret): secret is string => !!secret),
   );
@@ -541,7 +626,7 @@ export async function userProviderSettings(env: NodeJS.ProcessEnv, root: string)
       protocol: p.protocol,
       baseURL: p.baseUrl,
       models: [],
-      configured: hasCredential(p.credentialRef, values),
+      configured: p.credentialRefs.some((ref) => hasCredential(ref, values)),
     };
     providers.set(p.providerId, provider);
     provider.models.push(p.modelId);
@@ -550,7 +635,7 @@ export async function userProviderSettings(env: NodeJS.ProcessEnv, root: string)
   return [...providers.values()];
 }
 export async function listProviderLogins(env: NodeJS.ProcessEnv, root: string, configFile?: string) {
-  const { loadProviderConfiguration } = await import('@saturn-universe/runtime-host');
+  const { loadProviderConfiguration, defaultCapabilities } = await import('@saturn-universe/runtime-host');
   const { catalog, environmentProfile, userProfileNames } = await loadProviderConfiguration(
     root,
     configFile,
@@ -560,30 +645,70 @@ export async function listProviderLogins(env: NodeJS.ProcessEnv, root: string, c
   if (!profiles.length) return [];
   const { values } = await resolveCredentialMap(root, env);
   const secrets = profiles
-    .filter(({ credentialRef }) => credentialRef !== NO_PROVIDER_CREDENTIAL)
-    .map((p) => values.get(p.credentialRef.slice(4)))
+    .flatMap((p) => p.pool?.members.map((m) => m.apiKeyRef) ?? [p.credentialRef])
+    .filter((ref) => ref !== NO_PROVIDER_CREDENTIAL)
+    .map((ref) => values.get(ref.slice(4)))
     .filter((key): key is string => !!key);
   const clean = (value: string) => {
     for (const secret of secrets) value = value.replaceAll(secret, '[redacted]');
     return value.replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
   };
-  return profiles.map((p) => ({
-    id: clean(p.providerId),
-    profile: clean(p.name),
-    model: clean(p.modelId),
-    configured: hasCredential(p.credentialRef, values),
-    supported: true,
-    selected: p.name === (environmentProfile ?? env.SATURN_PROVIDER_PROFILE ?? catalog?.defaultProfile),
-    removable: userProfileNames.has(p.name) && p.protocol !== undefined,
-  }));
+  return profiles.map((p) => {
+    const caps = p.capabilities ?? defaultCapabilities;
+    const source = p.capabilities ? 'override' : 'default';
+    return {
+      id: clean(p.providerId),
+      profile: clean(p.name),
+      model: clean(p.modelId),
+      contextWindow: caps.contextWindow,
+      maxOutputTokens: caps.maxOutputTokens,
+      reasoningModel: caps.responses.reasoningModel,
+      reasoningEfforts: caps.responses.reasoningEfforts.map(clean),
+      images: caps.images,
+      metadataSources:
+        p.metadataSources ??
+        (p.providerId === 'pool' && p.pool
+          ? undefined
+          : {
+              contextWindow: source,
+              maxOutputTokens: source,
+              reasoningModel: source,
+              reasoningEfforts: source,
+              images: source,
+            }),
+      configured:
+        p.pool?.members.some((m) => hasCredential(m.apiKeyRef, values)) ??
+        hasCredential(p.credentialRef, values),
+      ...(p.pool
+        ? {
+            pool: {
+              total: p.pool.members.length,
+              configured: p.pool.members.filter((m) => hasCredential(m.apiKeyRef, values)).length,
+            },
+          }
+        : {}),
+      supported: true,
+      selected: p.name === (environmentProfile ?? env.SATURN_PROVIDER_PROFILE ?? catalog?.defaultProfile),
+      removable:
+        userProfileNames.has(p.name) && p.protocol !== undefined && !(p.providerId === 'pool' && p.pool),
+    };
+  });
 }
 
 export async function chooseDefault(profile: string, root: string, env: NodeJS.ProcessEnv) {
   const { loadProviderConfiguration } = await import('@saturn-universe/runtime-host');
   await withUserConfigLock({ env, timeoutError: authConfigBusy }, async () => {
     const config = await readConfig(env);
-    const item = configuredProfiles(config).find((p) => p.name === profile);
-    if (!item || !hasCredential(item.credentialRef, (await resolveCredentialMap(root, env)).values))
+    const { parseProviderToml } = await import('@saturn-universe/runtime-host');
+    const item = parseProviderToml(stringify(config)).profiles.find((p) => p.name === profile);
+    const { values } = await resolveCredentialMap(root, env);
+    if (
+      !item ||
+      !(
+        item.pool?.members.some((m) => hasCredential(m.apiKeyRef, values)) ??
+        hasCredential(item.credentialRef, values)
+      )
+    )
       throw new AuthError('请从用户配置中选择可用的模型。');
     config.default_profile = profile;
     await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
@@ -610,15 +735,24 @@ export async function configuredEndpoint(
   const { catalog } = await loadProviderConfiguration(root, configFile, env, signal);
   const item = catalog?.profiles.find((p) => p.name === profile);
   if (!item) throw new AuthError('请选择支持对话的模型。');
-  const key =
+  const values =
     item.credentialRef === NO_PROVIDER_CREDENTIAL
-      ? ''
-      : (await resolveCredentialMap(root, env, signal)).values.get(item.credentialRef.slice(4));
+      ? undefined
+      : (await resolveCredentialMap(root, env, signal)).values;
+  const member = item.pool?.members.find((m) => values?.get(m.apiKeyRef.slice(4))?.trim());
+  const key = values?.get((member?.apiKeyRef ?? item.credentialRef).slice(4));
   if (item.credentialRef !== NO_PROVIDER_CREDENTIAL && !key?.trim())
     throw new AuthError('尚未填写这个服务的密钥。');
   return {
-    baseUrl: item.baseURL,
-    model: item.modelId,
+    baseUrl: member?.baseURL ?? item.baseURL,
+    model: member?.modelId ?? item.modelId,
+    limits: {
+      reasoningModel:
+        item.capabilities?.responses?.reasoningModel ??
+        lookupModelMetadata(item.modelId)?.reasoningModel ??
+        false,
+      ...(item.capabilities ? { maxOutputTokens: item.capabilities.maxOutputTokens } : {}),
+    },
     key: key ?? '',
     protocol: item.protocol ?? 'openai-responses',
   };

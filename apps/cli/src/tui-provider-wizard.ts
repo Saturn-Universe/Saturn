@@ -10,7 +10,7 @@ import {
 import { configuredEndpoint, saveProviderLogin } from './auth-config.js';
 import { CliError, formatDiagnosticReference } from './cli-diagnostics.js';
 import { prevCharOffset } from './composer.js';
-import type { DiscoveredModel } from './provider-discovery.js';
+import { glmPlan, type DiscoveredModel } from './provider-discovery.js';
 import {
   discoverProviderModels,
   formatDiscoveredModelCapabilities,
@@ -24,7 +24,7 @@ import {
   type ProviderPresetStatus,
 } from './provider.js';
 import { customProtocols } from './provider-wizard.js';
-import { enrichPrices } from './provider-pricing.js';
+import { cachedEnrichment, type enrichPrices } from './provider-pricing.js';
 import {
   padEndDisplay,
   segmentGraphemes,
@@ -67,7 +67,7 @@ export interface ProviderWizardDeps {
   readonly suggestName?: typeof suggestCustomProviderName;
   readonly discoverModels?: typeof discoverProviderModels;
   readonly enrichModels?: typeof enrichPrices;
-  readonly saveLogin?: typeof saveProviderLogin;
+  readonly saveLogin?: (...args: Parameters<typeof saveProviderLogin>) => Promise<void | string[]>;
   readonly resolveEndpoint?: typeof configuredEndpoint;
   readonly runModelTest?: typeof testModel;
   readonly now?: () => number;
@@ -118,6 +118,7 @@ export interface ProviderWizardView {
     readonly defaultProfile: string;
     readonly modelCount: number;
     readonly reloadState: ProviderReloadState;
+    readonly warnings?: string[];
   };
   readonly doneFocus: DoneButton;
   readonly testState:
@@ -511,6 +512,12 @@ export function renderProviderWizardOverlay(
         body.push(
           `${p.green('✓')} ${p.whiteBold(truncateMiddle(summary.defaultProfile, Math.max(4, innerWidth - 2)))}`,
         );
+        if (summary.warnings?.length)
+          body.push(
+            p.dim(
+              truncateDisplay('部分模型参数未知，请用 saturn provider list --json 查看默认值。', innerWidth),
+            ),
+          );
         const state = {
           saved: '',
           reloading: `${spin} 正在重新加载配置`,
@@ -700,6 +707,7 @@ export function createProviderWizardSession(
     notify();
 
     void discover({
+      prices: deps.enrichModels ?? cachedEnrichment(env),
       providerId: resolvedProviderId(),
       baseUrl: resolvedBaseUrl(),
       apiKey: key,
@@ -804,11 +812,11 @@ export function createProviderWizardSession(
     startTransition(async () => {
       const manual = models.filter((id) => !discovered.some((model) => model.id === id));
       let metadata: readonly DiscoveredModel[] = [];
-      if (!closed && manual.length && (protocol === 'anthropic' || protocol === 'openai-chat')) {
+      if (!closed && manual.length && glmPlan(resolvedBaseUrl()) !== 'coding') {
         const controller = new AbortController();
         activeAbort = controller;
         try {
-          const enriched = await (deps.enrichModels ?? enrichPrices)(
+          const enriched = await (deps.enrichModels ?? cachedEnrichment(env))(
             resolvedBaseUrl(),
             manual.map((id) => ({ id })),
             undefined,
@@ -822,7 +830,7 @@ export function createProviderWizardSession(
           if (activeAbort === controller) activeAbort = undefined;
         }
       }
-      await saveLogin(
+      const warnings = await saveLogin(
         {
           providerId: id,
           baseUrl: resolvedBaseUrl(),
@@ -845,6 +853,7 @@ export function createProviderWizardSession(
         defaultModel,
         defaultProfile,
         modelCount: models.length,
+        ...(warnings?.length ? { warnings } : {}),
         reloadState: 'saved',
       };
       doneFocus = 'finish';
@@ -866,7 +875,7 @@ export function createProviderWizardSession(
     void (async () => {
       const entry = await resolveEndpoint(profile, deps.workdir, env, deps.configFile, controller.signal);
       controller.signal.throwIfAborted();
-      await runTest(entry.baseUrl, entry.key, entry.model, entry.protocol, controller.signal);
+      await runTest(entry.baseUrl, entry.key, entry.model, entry.protocol, controller.signal, entry.limits);
       if (closed) return;
       testState = { kind: 'passed', elapsedMs: Math.max(1, Math.round(now() - started)) };
       doneFocus = 'finish';

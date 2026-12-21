@@ -50,6 +50,7 @@ export interface WireCapture {
   error?: GatewayError;
   usage?: Usage;
   sent: number;
+  toolStarted?: boolean;
 }
 interface WireLifecycle {
   readonly promptCacheOnly: boolean;
@@ -495,6 +496,8 @@ function captureSse(
     if (!decoded.success) throw new GatewayError('protocol');
     const event = decoded.data;
     if (terminal) throw new GatewayError('protocol');
+    if (event.item?.type === 'function_call' || event.type.startsWith('response.function_call_arguments.'))
+      capture.toolStarted = true;
     receivedFrame = true;
     lifecycle.onActivity('stream_idle');
     if (

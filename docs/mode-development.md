@@ -266,7 +266,7 @@ Saturn records resource provider identities with the Run. When a required resour
 
 The Mode-wide and role-specific allowlists are intersected. An omitted allowlist places no further restriction, while an empty allowlist permits zero tools. Either denylist can remove a tool. Plugin tools still require their existing Mode grants and invocation policies. At admission, Saturn pins each agent's available tools. A worker dispatched with `modeRef` uses the target Mode's worker filter.
 
-Use `main_effort` and `worker_effort` to set the default reasoning effort per role. Supported values are `off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. An explicitly submitted effort takes precedence over the Mode role default, then Saturn uses the existing global Run and Profile defaults. `off` and `none` disable reasoning. Unsupported efforts follow the model's existing capability handling. A worker with a different `modeRef` uses the target Mode's worker default.
+Use `main_effort` and `worker_effort` to set the default reasoning effort per role. Supported values are `off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. An explicitly submitted effort takes precedence over the Mode role default, then Saturn uses the existing global Run and Profile defaults. `off` and `none` disable reasoning. For unsupported levels, see [reasoning effort mapping and thinking budgets](reasoning.md). A worker with a different `modeRef` uses the target Mode's worker default.
 
 ### Runtime tuning
 

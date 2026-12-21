@@ -99,7 +99,12 @@ import type { WorkerModeMounts, WorkerModeRuntime } from './session-mode-runtime
 import { executionTarget, primaryRole } from './cordis/scoped-layers.js';
 import type { ContributionTarget } from './cordis/scoped-layers.js';
 import { resolveActiveMode, resolveModeToolLayers } from './modes.js';
-import { resolveDefaultReasoning, resolveRunDefaults, resolveWorkerReasoning } from './provider-catalog.js';
+import {
+  reasoningCapabilities,
+  resolveDefaultReasoning,
+  resolveRunDefaults,
+  resolveWorkerReasoning,
+} from './provider-catalog.js';
 import { explicitTimingLimits, hardLimits, readConfiguredWorker } from './run-budget.js';
 import { resolveWebSearchKey } from './user-config.js';
 
@@ -272,7 +277,11 @@ async function assembleRuntime(
   const initialSecrets = [
     ...credentialMap.secrets,
     ...(webSearchKey ? [webSearchKey] : []),
-    ...(catalog?.profiles.map((p) => credentialMap.values.get(p.credentialRef.slice(4)) ?? '') ?? []),
+    ...(catalog?.profiles.flatMap((p) =>
+      (p.pool?.members.map((m) => m.apiKeyRef) ?? [p.credentialRef]).map(
+        (ref) => credentialMap.values.get(ref.slice(4)) ?? '',
+      ),
+    ) ?? []),
   ];
   const secrets = shared.secrets;
   // Model credentials live in revision vaults. Mode services that also use
@@ -858,7 +867,8 @@ async function assembleRuntime(
         selected !== undefined || canonicalJson(parent.model) !== canonicalJson(runConfig.model);
       const model = selected?.model ?? runConfig.model;
       const resolved = selected?.resolvedModel ?? resolveFrozenModel(runConfig);
-      const { capabilities, binding } = resolved;
+      const { binding } = resolved;
+      const capabilities = reasoningCapabilities(resolved);
       const maxTotalTokens =
         member.limits?.maxTotalTokens ??
         configured?.limits?.maxTotalTokens ??
@@ -1961,7 +1971,7 @@ async function assembleRuntime(
           const runDefaults =
             defaultToolSet !== '1' ? { tool_set_version: defaultToolSet, ...defaults } : defaults;
           const defaultOptions = {
-            capabilities: resolvedModel.capabilities,
+            capabilities: reasoningCapabilities(resolvedModel),
             ...(profileReasoningEffort ? { profileReasoningEffort } : {}),
             modeBudget,
             modeRuntime: activeMode,
@@ -2089,7 +2099,9 @@ async function assembleRuntime(
             );
             const derived = role === 'worker' ? [] : freezeDerived(config, bindings, legacyTeamTools);
             return {
-              ...(role === 'worker' ? resolveWorkerReasoning(config, resolvedModel.capabilities) : config),
+              ...(role === 'worker'
+                ? resolveWorkerReasoning(config, reasoningCapabilities(resolvedModel))
+                : config),
               ...(toolSnapshot ? { toolSnapshot } : {}),
               pluginBindings: {
                 ...bindings,
@@ -2371,7 +2383,7 @@ async function assembleRuntime(
                   ? resolveWorkerReasoning(
                       configForDerivedAgent(config, role, agentSessionId),
                       config.workerReasoningEffort || config.workerReasoningDefaults
-                        ? resolveFrozenModel(config).capabilities
+                        ? reasoningCapabilities(resolveFrozenModel(config))
                         : undefined,
                     )
                   : config,

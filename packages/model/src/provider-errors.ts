@@ -154,6 +154,24 @@ export function providerFailure(
 ): GatewayError {
   const diagnostic = readDiagnostic(value);
   const code = errorCode(diagnostic, status);
+  // Keep pool-only signals separate from the single-credential retry policy.
+  const reason = [
+    diagnostic.code,
+    diagnostic.type,
+    diagnostic.status,
+    diagnostic.message?.slice(0, 512),
+  ].join(' ');
+  const poolFailure =
+    status === 402 ||
+    /\b(?:insufficient[_ ](?:quota|balance)|quota[_ ]exhausted|plan[_ ]expired|billing[_ ]hard[_ ]limit|expired[_ ](?:plan|api[_ ]key))\b/i.test(
+      reason,
+    )
+      ? 'quarantine'
+      : /\b(?:concurrency[_ ]limit(?:[_ ]exceeded)?|too[_ ]many[_ ]requests|rate[_ ]limit[_ ]exceeded)\b/i.test(
+            reason,
+          )
+        ? 'throttle'
+        : undefined;
   const is4xx = status !== undefined && status >= 400 && status < 500;
   let message: string | undefined;
   if (is4xx && (!diagnostic.plainText || code === 'context_overflow')) {
@@ -195,6 +213,8 @@ export function providerFailure(
     code === 'timeout',
     delay !== undefined && Number.isSafeInteger(Math.ceil(delay)) ? Math.ceil(delay) : undefined,
     message,
+    undefined,
+    poolFailure,
   );
 }
 

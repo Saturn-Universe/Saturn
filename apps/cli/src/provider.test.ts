@@ -48,6 +48,12 @@ details = { labels = ["one", "two"], active = true }
 `;
 
 beforeEach(async () => {
+  // Keep automatic catalog lookup hermetic, including manual IDs and wizard fallback.
+  const request = globalThis.fetch;
+  vi.stubGlobal('fetch', ((url, init) =>
+    String(url).startsWith('https://models.dev/')
+      ? Promise.resolve(Response.json({}))
+      : request(url, init)) as typeof fetch);
   home = await mkdtemp(path.join(os.tmpdir(), 'saturn-auth-'));
   root = path.join(home, 'workspace');
   await mkdir(root);
@@ -57,7 +63,52 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.unstubAllGlobals();
   await rm(home, { recursive: true, force: true });
+});
+
+it.each([
+  ['zhipu-coding', 'https://open.bigmodel.cn/api/coding/paas/v4', 512000],
+  ['zhipu', 'https://open.bigmodel.cn/api/paas/v4', 1000000],
+  ['zai-coding', 'https://api.z.ai/api/coding/paas/v4', 512000],
+  ['zai', 'https://api.z.ai/api/paas/v4', 1000000],
+] as const)('adds %s offline without any network calls', async (id, url, context) => {
+  const request = vi.fn<typeof fetch>();
+  vi.stubGlobal('fetch', request);
+  await run('add', id, '--offline', '--api-key', secret);
+  expect(request).not.toHaveBeenCalled();
+  const config = await readFile(configPath, 'utf8');
+  expect(config).not.toContain(secret);
+  expect(parse(config)).toMatchObject({
+    default_profile: id + '/glm-5.4',
+    providers: {
+      [id]: {
+        base_url: url,
+        protocol: 'openai-chat',
+        model_overrides: {
+          'glm-5.4': {
+            context_window: context,
+            max_output_tokens: 131072,
+            images: true,
+            reasoning_efforts: ['low', 'high', 'max'],
+            default_reasoning_effort: 'max',
+            tie_break: 'higher',
+            metadata_sources: { images: 'builtin' },
+          },
+        },
+      },
+    },
+  });
+  expect(parseProviderToml(config).profiles[0]?.capabilities?.responses.reasoningTieBreak).toBe('higher');
+  request.mockResolvedValueOnce(Response.json({ choices: [{ message: { content: 'OK' } }] }));
+  await run('test', id + '/glm-5.4');
+  expect(request).toHaveBeenCalledOnce();
+  expect(request.mock.calls[0]?.[0]).toBe(url + '/chat/completions');
+  expect(new Headers(request.mock.calls[0]?.[1]?.headers).get('Authorization')).toBe('Bearer ' + secret);
+  expect(JSON.parse(String(request.mock.calls[0]?.[1]?.body))).toMatchObject({
+    model: 'glm-5.4',
+    max_tokens: 4096,
+  });
 });
 
 function run(...args: string[]) {
@@ -66,6 +117,152 @@ function run(...args: string[]) {
     lines.join('\n'),
   );
 }
+
+it('uses exact cached metadata offline, surfaces missing keys, and respects overrides on the next test', async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () =>
+    Response.json({
+      vendor: {
+        models: {
+          'custom-thinking': {
+            limit: { context: 1048576, output: 131072 },
+            reasoning: true,
+            reasoning_efforts: ['low', 'high', 'max'],
+            modalities: { input: ['text', 'image'] },
+          },
+        },
+      },
+    }),
+  );
+  vi.stubGlobal('fetch', fetch);
+  try {
+    const add = (name: string, ...flags: string[]) =>
+      run(
+        'add',
+        name,
+        '--base-url',
+        'https://relay.example/v1',
+        '--api-key',
+        secret,
+        '--protocol',
+        'anthropic',
+        '--model',
+        'custom-thinking',
+        ...flags,
+      );
+    const warning = await add('first', '--no-probe');
+    expect(warning).toContain('[providers.first.model_overrides."custom-thinking"]');
+    expect(warning).toContain('context_window');
+    expect(fetch).not.toHaveBeenCalled();
+    await add('second', '--no-probe', '--online');
+    await add('third', '--offline');
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual(['https://models.dev/api.json']);
+    expect(JSON.stringify(fetch.mock.calls)).not.toContain(secret);
+    const entries = JSON.parse(await run('list', '--json')).result;
+    expect(entries).toContainEqual(
+      expect.objectContaining({
+        id: 'third',
+        contextWindow: 1048576,
+        maxOutputTokens: 131072,
+        reasoningModel: true,
+        reasoningEfforts: ['low', 'high', 'max'],
+        images: true,
+        metadataSources: expect.objectContaining({
+          contextWindow: 'models.dev',
+          reasoningModel: 'models.dev',
+        }),
+      }),
+    );
+    await writeFile(
+      configPath,
+      (await readFile(configPath, 'utf8')) +
+        '\n[providers.first.model_overrides."custom-thinking"]\nreasoning_model = true\nmax_output_tokens = 2048\n',
+    );
+    await add('first', '--no-probe');
+    fetch.mockResolvedValueOnce(Response.json({ content: [{ type: 'text', text: 'OK' }] }));
+    await run('test', 'first/custom-thinking');
+    expect(JSON.parse(String(fetch.mock.calls.at(-1)?.[1]?.body)).max_tokens).toBe(2048);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('limits reasoning-only retries to one and requires visible text', async () => {
+  const hidden = { content: [{ type: 'thinking', thinking: 'private' }], stop_reason: 'max_tokens' };
+  const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () => Response.json(hidden));
+  vi.stubGlobal('fetch', fetch);
+  try {
+    const test = () => testModel('https://fixture.invalid', secret, 'unknown', 'anthropic');
+    await expect(test()).rejects.toThrow('推理耗尽了 max_tokens');
+    expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).max_tokens)).toEqual([
+      128, 4096,
+    ]);
+    fetch.mockResolvedValueOnce(Response.json({ ...hidden, stop_reason: 'end_turn' }));
+    await expect(test()).rejects.toThrow('有效的对话响应');
+    expect(fetch).toHaveBeenCalledTimes(3);
+    fetch
+      .mockResolvedValueOnce(
+        Response.json({ choices: [{ finish_reason: 'length', message: { reasoning_content: 'private' } }] }),
+      )
+      .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: 'OK' } }] }));
+    await testModel('https://fixture.invalid', secret, 'unknown', 'openai-chat', undefined, {
+      reasoningModel: true,
+    });
+    expect(fetch.mock.calls.slice(-2).map(([, init]) => JSON.parse(String(init?.body)).max_tokens)).toEqual([
+      4096, 8192,
+    ]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('uses the first configured pool member without exposing credentials and protects references', async () => {
+  await writeFile(
+    configPath,
+    `version = 1
+default_profile = "primary/demo"
+[providers.primary]
+base_url = "https://primary.example/v1"
+credential_refs = ["env:EMPTY_KEY","env:WORKING_KEY"]
+models = ["demo"]
+[providers.backup]
+base_url = "https://backup.example/v1"
+credential_ref = "env:BACKUP_KEY"
+models = ["demo"]
+[model_pools.shared]
+members = [{profile = "primary/demo"}, {profile = "backup/demo"}]
+`,
+  );
+  env.WORKING_KEY = secret;
+  const output = await run('list', '--json');
+  expect(output).not.toMatch(/EMPTY_KEY|WORKING_KEY|BACKUP_KEY/);
+  expect(output).not.toContain(secret);
+  const rows = JSON.parse(output).result;
+  expect(rows).toContainEqual(
+    expect.objectContaining({ profile: 'primary/demo', configured: true, pool: { total: 2, configured: 1 } }),
+  );
+  expect(rows).toContainEqual(
+    expect.objectContaining({
+      profile: 'pool/shared',
+      configured: true,
+      removable: false,
+      pool: { total: 3, configured: 1 },
+    }),
+  );
+  await run('use', 'pool/shared');
+  const testModel = vi.fn();
+  await runProviderCommand(['test', 'pool/shared'], { env, root, testModel, writeLine: vi.fn() });
+  expect(testModel.mock.calls[0]?.slice(0, 3)).toEqual(['https://primary.example/v1', secret, 'demo']);
+  await run('rename', 'primary', 'updated');
+  const saved = await readFile(configPath, 'utf8');
+  expect(parse(saved)).toMatchObject({
+    default_profile: 'pool/shared',
+    model_pools: { shared: { members: [{ profile: 'updated/demo' }, { profile: 'backup/demo' }] } },
+  });
+  await expect(run('remove', 'updated')).rejects.toThrow('模型池');
+  expect(await readFile(configPath, 'utf8')).toBe(saved);
+  delete env.WORKING_KEY;
+  await expect(run('use', 'pool/shared')).rejects.toThrow('可用的模型');
+});
 
 function loginArgs(id: string, key = secret): string[] {
   return [
@@ -152,6 +349,18 @@ describe('saturn provider', () => {
     await run(...loginArgs('relay'), '--default', 'gpt-5.4');
     const output = await run('list');
     expect(output).toContain('old · 已配置');
+    expect(output).toContain('部分模型参数未知');
+    expect(JSON.parse(await run('list', '--json')).result).toContainEqual(
+      expect.objectContaining({
+        profile: 'old',
+        contextWindow: 128000,
+        maxOutputTokens: 16384,
+        reasoningModel: false,
+        reasoningEfforts: [],
+        images: false,
+        metadataSources: expect.objectContaining({ contextWindow: 'default' }),
+      }),
+    );
     expect(output).toContain('relay/gpt-5.4 · 当前默认 · 已配置');
     expect(output).not.toContain(secret);
     expect(output).not.toContain('legacy-secret');
@@ -272,7 +481,7 @@ describe('saturn provider', () => {
   it('saves only the chosen model using a hidden key', async () => {
     const question = vi
       .fn()
-      .mockResolvedValueOnce('11')
+      .mockResolvedValueOnce('15')
       .mockResolvedValueOnce('')
       .mockResolvedValueOnce('https://relay.example/v1')
       .mockResolvedValueOnce('')
@@ -314,7 +523,7 @@ describe('saturn provider', () => {
       ['API Key: ', true],
       [expect.stringContaining('搜索')],
     ]);
-    expect(writeLine.mock.calls.slice(0, 13).flat()).toEqual([
+    expect(writeLine.mock.calls.slice(0, 17).flat()).toEqual([
       'Provider',
       '  1. OpenAI',
       '  2. Anthropic',
@@ -326,7 +535,11 @@ describe('saturn provider', () => {
       '  8. OpenKodo Subscription',
       '  9. Command Code Subscription',
       '  10. OpenDesign Subscription',
-      '  11. Custom',
+      '  11. 智谱 GLM Coding Plan · 国内订阅',
+      '  12. 智谱 GLM · 国内按量',
+      '  13. Z.AI GLM Coding Plan · 海外订阅',
+      '  14. Z.AI GLM · 海外按量',
+      '  15. Custom',
       'Protocol',
     ]);
     expect(probe).toHaveBeenCalledWith('https://relay.example/v1', secret, {
@@ -406,7 +619,14 @@ protocol = "anthropic"
       testModel,
       writeLine: vi.fn(),
     });
-    expect(testModel).toHaveBeenCalledWith('https://messages.example/v1', secret, 'fast', 'anthropic');
+    expect(testModel).toHaveBeenCalledWith(
+      'https://messages.example/v1',
+      secret,
+      'fast',
+      'anthropic',
+      undefined,
+      expect.objectContaining({ reasoningModel: false }),
+    );
     const testVision = vi.fn<typeof testModelVision>().mockResolvedValue({ status: 'verified' });
     const writeLine = vi.fn();
     await runProviderCommand(['test', 'relay/fast', '--vision', '--json'], {
@@ -415,7 +635,13 @@ protocol = "anthropic"
       testVision,
       writeLine,
     });
-    expect(testVision).toHaveBeenCalledWith('https://messages.example/v1', secret, 'fast', 'anthropic');
+    expect(testVision).toHaveBeenCalledWith(
+      'https://messages.example/v1',
+      secret,
+      'fast',
+      'anthropic',
+      expect.objectContaining({ reasoningModel: false }),
+    );
     expect(JSON.parse(writeLine.mock.calls[0]![0])).toMatchObject({
       result: { vision: { status: 'verified' } },
     });
@@ -1233,6 +1459,10 @@ describe('provider add TTY wizard', () => {
         { label: 'OpenKodo Subscription' },
         { label: 'Command Code Subscription' },
         { label: 'OpenDesign Subscription' },
+        { label: '智谱 GLM Coding Plan · 国内订阅' },
+        { label: '智谱 GLM · 国内按量' },
+        { label: 'Z.AI GLM Coding Plan · 海外订阅' },
+        { label: 'Z.AI GLM · 海外按量' },
         { label: 'Custom' },
       ],
     });

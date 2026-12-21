@@ -1,4 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { providerFailure } from './provider-errors.js';
+import { PoolRouter } from './pool.js';
 import { modelConfiguration } from '@saturn-universe/core';
 import type { ModelRef, ModelRequest, ModelStreamEvent, ProviderProfile } from '@saturn-universe/core';
 import { createModelGateway, digest, GatewayError, ProviderRegistry } from './index.js';
@@ -98,12 +100,14 @@ const summary = (delta: string) =>
   });
 
 async function streamingFixture({
+  pool,
   codecVersion = 2,
   effort,
   waitForHeaders,
   fetchError,
   deadlineTimeoutMs,
 }: {
+  pool?: ProviderProfile['pool'];
   codecVersion?: 1 | 2;
   effort?: string;
   waitForHeaders?: boolean;
@@ -116,6 +120,7 @@ async function streamingFixture({
   const base = profile.models.fixed!;
   registry.register({
     ...profile,
+    ...(pool ? { pool } : {}),
     codecVersion,
     revision: '2',
     models: {
@@ -126,7 +131,9 @@ async function streamingFixture({
       },
     },
   });
-  const gateway = createModelGateway(registry, { resolve: async () => 'fixture-secret' });
+  const gateway = createModelGateway(registry, {
+    resolve: async (ref) => (ref === 'secondary' ? 'backup-private-key' : 'fixture-secret'),
+  });
   const { binding } = await gateway.describe(testModel);
   const reasoning = effort ? { effort } : undefined;
   const request: ModelRequest = {
@@ -214,6 +221,9 @@ async function streamingFixture({
   expect(headers.get('user-agent')).toMatch(/^saturn\//);
   expect(headers.has('x-opencode-session')).toBe(false);
   return {
+    gateway,
+    request,
+    fetch,
     events,
     completion,
     cancellation,
@@ -241,7 +251,7 @@ afterEach(() => {
 it.each([1, 2] as const)(
   'streams activity, both reasoning delta types, and text with tolerant Responses codec v%s',
   async (codecVersion) => {
-    const f = await streamingFixture({ codecVersion });
+    const f = await streamingFixture({ codecVersion, ...(codecVersion === 2 ? { pool } : {}) });
     const reasoning = {
       type: 'reasoning',
       id: 'rs_1',
@@ -313,6 +323,7 @@ it.each([1, 2] as const)(
     expect(await f.completion).toMatchObject({
       type: 'finished',
       response: {
+        ...(codecVersion === 2 ? { poolMember: 1 } : {}),
         content: [{ type: 'text', text: 'Done' }],
         finishReason: 'stop',
         continuation: { outputItems: [{ value: completedReasoning }, { value: answer }] },
@@ -472,4 +483,221 @@ it('uses a longer implicit total for max reasoning and clears both timers on cal
   f.cancellation.abort();
   await expect(f.completion).resolves.toMatchObject({ type: 'failed', error: { code: 'cancelled' } });
   expect(vi.getTimerCount()).toBe(0);
+});
+
+const pool: NonNullable<ProviderProfile['pool']> = {
+  strategy: 'priority',
+  stickyPerSession: true,
+  members: [
+    {
+      providerId: 'fixture',
+      modelId: 'fixed',
+      baseURL: profile.baseURL,
+      apiKeyRef: profile.apiKeyRef,
+      weight: 1,
+    },
+    {
+      providerId: 'backup',
+      modelId: 'remote',
+      baseURL: 'https://backup.example/v1',
+      apiKeyRef: 'secondary',
+      weight: 1,
+    },
+  ],
+};
+it('never switches after a partial stream and never leaks turn state across members', async () => {
+  const f = await streamingFixture({ pool, effort: 'high' });
+  f.send(created + summary('visible'));
+  await vi.advanceTimersByTimeAsync(110);
+  expect(await f.completion).toMatchObject({
+    type: 'failed',
+    error: { pool: { member: 1, alternateAvailable: false, partialOutput: true } },
+  });
+  expect(f.fetch).toHaveBeenCalledTimes(1);
+  const headers = new Headers(f.fetch.mock.calls[0]![1]!.headers);
+  expect(headers.has('session_id')).toBe(false);
+});
+it('sends exactly once per attempt, redacts inactive keys and stops when all routes cool down', async () => {
+  const f = await streamingFixture({ pool });
+  f.cancellation.abort();
+  await f.completion;
+  const options = { signal: new AbortController().signal, timeoutMs: 500 };
+  f.fetch.mockResolvedValueOnce(
+    Response.json(
+      { error: { message: 'throttled backup-private-key' } },
+      { status: 429, headers: { 'retry-after': '12' } },
+    ),
+  );
+  const failure = await f.gateway.execute(f.request, options).catch((e) => e);
+  expect(failure.error).toMatchObject({
+    code: 'rate_limit',
+    retryAfterMs: 12000,
+    pool: { member: 1, alternateAvailable: true },
+  });
+  expect(JSON.stringify(failure)).not.toContain('backup-private-key');
+  expect(f.fetch).toHaveBeenCalledTimes(2);
+  f.fetch.mockResolvedValueOnce(Response.json({ error: { message: 'invalid' } }, { status: 401 }));
+  await expect(f.gateway.execute(f.request, { ...options, failedPoolMember: 1 })).rejects.toMatchObject({
+    error: {
+      code: 'auth',
+      retryable: false,
+      pool: { member: 2, alternateAvailable: false, retryAtMs: expect.any(Number) },
+    },
+  });
+  const [url, init] = f.fetch.mock.calls[2]!;
+  expect(String(url)).toBe('https://backup.example/v1/responses');
+  expect(new Headers(init?.headers).get('authorization')).toBe('Bearer backup-private-key');
+  expect(JSON.parse(String(init?.body)).model).toBe('remote');
+  await expect(f.gateway.execute(f.request, options)).rejects.toMatchObject({
+    error: { code: 'rate_limit' },
+  });
+  expect(f.fetch).toHaveBeenCalledTimes(3);
+  expect(f.gateway.poolStatus(f.request.model)).toMatchObject({
+    active: 0,
+    total: 2,
+    failovers: 1,
+    members: [
+      { inFlight: 0, requests: 2 },
+      { inFlight: 0, requests: 1 },
+    ],
+  });
+});
+
+it.each([
+  ['round-robin', [1, 2, 1, 2, 1, 2]],
+  ['weighted', [1, 2, 1, 1, 2, 1]],
+  ['priority', [1, 1, 1, 1, 1, 1]],
+  ['least-in-flight', [1, 2, 1, 2, 1, 2]],
+] as const)('balances concurrent requests with %s', async (strategy, expected) => {
+  const fixture = await streamingFixture();
+  fixture.cancellation.abort();
+  await fixture.completion;
+  const router = new PoolRouter({
+    ...pool,
+    strategy,
+    stickyPerSession: false,
+    members: [{ ...pool.members[0]!, weight: 2 }, pool.members[1]!],
+  });
+  const leases = expected.map(() =>
+    router.acquire(fixture.request, { timeoutMs: 100, signal: new AbortController().signal }, () => true),
+  );
+  expect(leases.map((l) => l.member)).toEqual(expected);
+  for (const lease of leases) lease.finish({ inputTokens: 2, outputTokens: 1, accuracy: 'reported' });
+  expect(router.status(() => true).members.reduce((n, s) => n + s.tokens, 0)).toBe(18);
+});
+it('preserves signed replay, drops throttled affinity, and excludes missing credentials', async () => {
+  const fixture = await streamingFixture();
+  fixture.cancellation.abort();
+  await fixture.completion;
+  const router = new PoolRouter({ ...pool, strategy: 'round-robin' });
+  const options = { timeoutMs: 100, signal: new AbortController().signal };
+  const available = () => true;
+  const { request } = fixture;
+  router.acquire(request, options, available).finish();
+  const sticky = router.acquire(request, options, available);
+  expect(sticky.member).toBe(1);
+  const date = vi.spyOn(Date, 'now').mockReturnValue(1000);
+  try {
+    sticky.fail(new GatewayError('auth'), false);
+    expect(router.status(available).members[0]?.cooldownUntil).toBe(301000);
+    const signed = {
+      ...request,
+      responses: { ...request.responses, fullInput: [{ type: 'reasoning', encrypted_content: 'sealed' }] },
+    };
+    expect(() => router.acquire(signed, options, available)).toThrow(/continuation_unavailable/);
+    const text = {
+      ...request,
+      responses: {
+        ...request.responses,
+        fullInput: [
+          {
+            type: 'message',
+            content: [{ type: 'output_text', provider_options: { google: { thoughtSignature: 'signed' } } }],
+          },
+        ],
+      },
+    };
+    expect(() => router.acquire(text, options, available)).toThrow(/continuation_unavailable/);
+    expect(() => router.acquire(signed, { ...options, previousPoolMember: 1 }, available)).toThrow(
+      /rate_limit/,
+    );
+    const next = router.acquire(request, options, available);
+    expect(next.member).toBe(2);
+    next.finish();
+    date.mockReturnValue(301001);
+    expect(router.status(available).active).toBe(2);
+    expect(router.status((ref) => ref === 'secondary').active).toBe(1);
+    expect(router.acquire(request, options, (ref) => ref === 'secondary').member).toBe(2);
+  } finally {
+    date.mockRestore();
+  }
+});
+
+it('quarantines depleted accounts without changing the legacy error classification', async () => {
+  const fixture = await streamingFixture();
+  fixture.cancellation.abort();
+  await fixture.completion;
+  const router = new PoolRouter(pool);
+  const lease = router.acquire(
+    fixture.request,
+    { signal: new AbortController().signal, timeoutMs: 500 },
+    () => true,
+  );
+  const failure = providerFailure({ error: { type: 'insufficient_balance' } }, { status: 402 });
+  expect(failure.error.code).toBe('invalid_request');
+  const start = Date.now();
+  const error = lease.fail(failure.withObservation(undefined, undefined), false);
+  expect(error.error).toMatchObject({ code: 'rate_limit', pool: { alternateAvailable: true } });
+  expect(router.status(() => true).members[0]?.cooldownUntil).toBeGreaterThanOrEqual(start + 300000);
+});
+
+it('waits for the earliest healthy route after parallel throttle and server failures', async () => {
+  const f = await streamingFixture({
+    pool: { ...pool, strategy: 'least-in-flight', stickyPerSession: false },
+  });
+  const options = { signal: new AbortController().signal, timeoutMs: 500 };
+  const date = vi.spyOn(Date, 'now').mockReturnValue(1000);
+  try {
+    f.fetch.mockResolvedValueOnce(Response.json({ error: { message: 'busy' } }, { status: 503 }));
+    await expect(f.gateway.execute(f.request, options)).rejects.toMatchObject({
+      error: { code: 'provider_internal', pool: { member: 2, alternateAvailable: true } },
+    });
+    f.send(created + frame({ type: 'error', code: 'rate_limit_exceeded', message: 'busy' }));
+    f.finish();
+    expect(await f.completion).toMatchObject({
+      type: 'failed',
+      error: { code: 'rate_limit', pool: { member: 1, retryAtMs: 3000, alternateAvailable: false } },
+    });
+    await expect(f.gateway.execute(f.request, options)).rejects.toMatchObject({
+      error: { retryAfterMs: 2000 },
+    });
+    expect(f.fetch).toHaveBeenCalledTimes(2);
+    date.mockReturnValue(3000);
+    f.fetch.mockResolvedValueOnce(
+      Response.json({ error: { message: 'busy' } }, { status: 429, headers: { 'retry-after': '1' } }),
+    );
+    await expect(f.gateway.execute(f.request, options)).rejects.toMatchObject({
+      error: { pool: { member: 2, retryAtMs: 4000 } },
+    });
+    expect(f.fetch).toHaveBeenCalledTimes(3);
+  } finally {
+    date.mockRestore();
+  }
+});
+it('does not retry after a streamed function call has begun', async () => {
+  const f = await streamingFixture({ pool });
+  f.send(
+    created +
+      frame({
+        type: 'response.output_item.added',
+        output_index: 0,
+        item: { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'weather', arguments: '' },
+      }),
+  );
+  await vi.advanceTimersByTimeAsync(110);
+  expect(await f.completion).toMatchObject({
+    type: 'failed',
+    error: { retryable: false, pool: { member: 1, alternateAvailable: false, partialOutput: true } },
+  });
+  expect(f.fetch).toHaveBeenCalledTimes(1);
 });

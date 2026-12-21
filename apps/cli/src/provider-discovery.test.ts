@@ -3,6 +3,30 @@ import { saturnUserAgent } from './version.js';
 import { probeProviderEndpoint } from './provider-discovery.js';
 
 const key = 'fixture-key';
+
+it('keeps GLM discovery on the selected billing route and respects advertised model limits', async () => {
+  const base = 'https://open.bigmodel.cn/api/coding/paas/v4';
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(
+      Response.json({
+        data: [{ id: 'glm-5.4', context_window: 250000 }, { id: 'embedding-3' }],
+      }),
+    )
+    .mockResolvedValueOnce(new Response(null, { status: 404 }))
+    .mockResolvedValueOnce(new Response(null, { status: 401 }));
+  const probe = () => probeProviderEndpoint(base, key, { fetch: request });
+  expect(await probe()).toMatchObject({
+    protocol: 'openai-chat',
+    models: [{ id: 'glm-5.4', contextWindow: 250000, contextSource: 'gateway', images: true }],
+  });
+  const fallback = await probe();
+  expect(fallback.models.map(({ id }) => id)).toEqual(['glm-5.4', 'glm-5.3-flash', 'glm-5.3']);
+  expect(await probe()).toMatchObject({ authFailed: true, models: [] });
+  expect(request.mock.calls.map(([url]) => url)).toEqual(Array(3).fill(base + '/models'));
+  for (const [, init] of request.mock.calls)
+    expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer ' + key);
+});
 const json = (data: unknown) => Response.json(data);
 
 describe('provider endpoint discovery', () => {

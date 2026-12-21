@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { text } from 'node:stream/consumers';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { BACKGROUND_CONTEXT_PREFIX, modelConfiguration } from '@saturn-universe/core';
 import type {
   ModelRequest,
@@ -207,6 +207,7 @@ async function fixture(
   transport?: typeof fetch,
   modelId: string = modelIds[protocol],
   promptCache?: ProviderProfile['promptCache'],
+  policy: { reasoningTieBreak?: 'higher' | 'lower'; thinkingBudgets?: Record<string, number> } = {},
 ) {
   const model = { providerId: 'fixture', modelId, profileRef: 'fixture@1' };
   const registry = new ProviderRegistry();
@@ -224,7 +225,7 @@ async function fixture(
     models: {
       [model.modelId]: {
         contextWindow: 32768,
-        maxOutputTokens: 8192,
+        maxOutputTokens: 16384,
         tools: true,
         parallelToolCalls: false,
         structuredOutput: true,
@@ -238,6 +239,7 @@ async function fixture(
           assistantPhase: 'not_emitted',
           reasoningModel: true,
           reasoningEfforts: supportedEfforts,
+          ...policy,
           reasoningSummary: false,
           reasoningContexts: [],
           instructionPlacement: 'instructions',
@@ -343,6 +345,70 @@ it.each(['openai-chat', 'anthropic'] as const)(
       });
   },
 );
+
+it.each([
+  [{}, 'high', 8192, 12000],
+  [{ reasoningTieBreak: 'lower' }, 'low', 1024, 12000],
+  [{ thinkingBudgets: { high: 6144 } }, 'high', 6144, 12000],
+  [{ thinkingBudgets: { high: 6144 } }, 'high', 3840, 4096],
+  [{}, 'high', 1024, 1100],
+] as const)(
+  'maps an Anthropic gateway tie with %j to %s and sends %i thinking tokens',
+  async (policy, effort, budgetTokens, limit) => {
+    await using server = await mockServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(responses.anthropic.text));
+    });
+    const { gateway, makeRequest, options } = await fixture(
+      'anthropic',
+      server.baseURL,
+      ['low', 'high', 'max'],
+      'medium',
+      undefined,
+      'glm-5.3-flash',
+      undefined,
+      policy,
+    );
+    const request = makeRequest();
+    const result = await gateway.generate(
+      {
+        ...request,
+        maxOutputTokens: limit,
+        budget: { ...request.budget, reservedTotalTokens: limit + 12 },
+      },
+      options,
+    );
+    expect(server.requests[0]?.body).toMatchObject({
+      thinking: { type: 'enabled', budget_tokens: budgetTokens },
+      max_tokens: limit,
+    });
+    expect(result.continuation.providerMetadata.reasoning).toEqual({ effort, budgetTokens });
+  },
+);
+
+it('rejects a thinking budget without room for an answer before sending', async () => {
+  const transport = vi.fn<typeof fetch>();
+  const { gateway, makeRequest, options } = await fixture(
+    'anthropic',
+    'https://gateway.example/v1',
+    ['low', 'high', 'max'],
+    'medium',
+    transport,
+    'glm-5.3-flash',
+  );
+  const request = makeRequest();
+  await expect(
+    gateway.generate(
+      {
+        ...request,
+        maxOutputTokens: 1024,
+        budget: { ...request.budget, reservedTotalTokens: 1036 },
+      },
+      options,
+    ),
+  ).rejects.toMatchObject({ error: { code: 'unsupported_capability' } });
+  expect(transport).not.toHaveBeenCalled();
+});
 
 it('marks the final Anthropic message block for a discovered compatible endpoint', async () => {
   await using server = await mockServer((_request, response) => {

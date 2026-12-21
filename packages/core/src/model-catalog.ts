@@ -178,6 +178,7 @@ export interface ProviderPreset {
   readonly standardEnvKey?: string;
   readonly subscriptionGateway?: boolean;
   readonly openCodeModelsUrl?: string;
+  readonly glmPlan?: 'coding' | 'standard';
 }
 
 export const openCodeClientHeaders = { 'x-opencode-client': 'saturn' } as const;
@@ -264,6 +265,38 @@ export const providerPresets: readonly ProviderPreset[] = (
       standardEnvKey: 'OPENDESIGN_API_KEY',
       defaultEnvKey: 'COROUTER_API_KEY',
       subscriptionGateway: true,
+    },
+    {
+      id: 'zhipu-coding',
+      label: '智谱 GLM Coding Plan · 国内订阅',
+      defaultBaseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4',
+      defaultProtocol: 'openai-chat',
+      standardEnvKey: 'ZHIPU_CODING_API_KEY',
+      glmPlan: 'coding',
+    },
+    {
+      id: 'zhipu',
+      label: '智谱 GLM · 国内按量',
+      defaultBaseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+      defaultProtocol: 'openai-chat',
+      standardEnvKey: 'ZHIPUAI_API_KEY',
+      glmPlan: 'standard',
+    },
+    {
+      id: 'zai-coding',
+      label: 'Z.AI GLM Coding Plan · 海外订阅',
+      defaultBaseUrl: 'https://api.z.ai/api/coding/paas/v4',
+      defaultProtocol: 'openai-chat',
+      standardEnvKey: 'ZAI_CODING_API_KEY',
+      glmPlan: 'coding',
+    },
+    {
+      id: 'zai',
+      label: 'Z.AI GLM · 海外按量',
+      defaultBaseUrl: 'https://api.z.ai/api/paas/v4',
+      defaultProtocol: 'openai-chat',
+      standardEnvKey: 'ZAI_API_KEY',
+      glmPlan: 'standard',
     },
     { id: 'custom', label: 'Custom', defaultProtocol: 'openai-chat' },
   ] satisfies (Omit<ProviderPreset, 'defaultEnvKey'> & Partial<Pick<ProviderPreset, 'defaultEnvKey'>>)[]

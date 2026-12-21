@@ -1471,6 +1471,40 @@ export function renderHostStatus(status: HostStatusSnapshot): string {
       lines.push(
         `    - ${profile.name} [${readiness}]${profile.modelId ? ` model=${profile.modelId}` : ''}${profile.protocol ? ` protocol=${profile.protocol}` : ''}${profile.baseURL ? ` url=${profile.baseURL}` : ''}`,
       );
+      if (profile.pool) {
+        lines.push(
+          '      pool: ' +
+            profile.pool.active +
+            '/' +
+            profile.pool.total +
+            ' active, ' +
+            profile.pool.failovers +
+            ' failovers',
+        );
+        for (const m of profile.pool.members)
+          lines.push(
+            '      #' +
+              m.member +
+              ' in-flight=' +
+              m.inFlight +
+              ' requests=' +
+              m.requests +
+              ' tokens=' +
+              m.tokens +
+              (m.available === false
+                ? ' unavailable'
+                : m.cooldownUntil
+                  ? ' cooldown until ' + new Date(m.cooldownUntil).toLocaleString()
+                  : ''),
+          );
+      }
+      if (profile.requestedEffort || profile.thinkingBudget)
+        lines.push(
+          '      effort: ' +
+            (profile.requestedEffort ? profile.requestedEffort + ' → ' : '') +
+            (profile.reasoningEffort ?? 'auto') +
+            (profile.thinkingBudget ? ' (' + profile.thinkingBudget + ' thinking tokens)' : ''),
+        );
     }
   }
   if (status.modes?.length) lines.push(`  Modes:       ${status.modes.join(', ')}`);

@@ -41,6 +41,9 @@ export async function runtimeHarness(
     config?: RunConfig;
     clock?: RuntimeClock;
     gateway?: (gateway: ModelGateway) => ModelGateway;
+    providerGateway?: ModelGateway;
+    desiredOutputTokens?: number;
+    prompt?: string;
     hooks?: RuntimeHooks;
     tokenCounter?: TokenCounter;
     bindings?: readonly ToolBinding[];
@@ -91,7 +94,7 @@ export async function runtimeHarness(
     const journal = createRuntimeJournal(deps);
     const composer = createContextComposer({
       reader: store.contextReader,
-      describe: fixture.gateway,
+      describe: options.providerGateway ?? fixture.gateway,
       hash,
       builder: createHistoryBuilder({
         hash,
@@ -103,7 +106,7 @@ export async function runtimeHarness(
         },
       }),
       providers: createBuiltinProviders(contextTools),
-      desiredOutputTokens: 100,
+      desiredOutputTokens: options.desiredOutputTokens ?? 100,
     });
     const executor = createToolExecutor({
       logger: createHostLogger(['test-only-key', 'test-only-header']),
@@ -134,7 +137,7 @@ export async function runtimeHarness(
       clock,
       composer,
       ...(options.hooks && { hooks: () => options.hooks! }),
-      gateway: options.gateway?.(fixture.gateway) ?? fixture.gateway,
+      gateway: options.providerGateway ?? options.gateway?.(fixture.gateway) ?? fixture.gateway,
       executor,
       registry,
       hash,
@@ -167,7 +170,7 @@ export async function runtimeHarness(
       commandId: randomUUID() as CommandId,
       workspaceId: w.workspaceId,
       sessionId: s.sessionId,
-      content: [{ type: 'text', text: 'Run task' }],
+      content: [{ type: 'text', text: options.prompt ?? 'Run task' }],
       config: runConfig,
     });
   const task = await submit();

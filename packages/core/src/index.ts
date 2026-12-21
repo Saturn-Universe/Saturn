@@ -186,3 +186,4 @@ export function validateArtifactRef(value: unknown): ArtifactRef {
   };
 }
 export * from './model-catalog.js';
+export * from './reasoning.js';

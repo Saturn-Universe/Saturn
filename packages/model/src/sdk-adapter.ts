@@ -5,7 +5,13 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { generateText, jsonSchema, Output, stepCountIs } from 'ai';
 import type { ContentPart, FinishReason, LanguageModelUsage, TextStreamPart, ToolSet } from 'ai';
 import { z } from 'zod';
-import { geminiModelPath, subscriptionGateway } from '@saturn-universe/core';
+import {
+  geminiModelPath,
+  reasoningLevels,
+  resolveReasoningEffort,
+  resolveThinkingBudget,
+  subscriptionGateway,
+} from '@saturn-universe/core';
 import type {
   JsonValue,
   ModelCapabilities,
@@ -36,7 +42,8 @@ interface RequestLifecycle {
   details(): ModelFailureDetails;
   onActivity(phase?: ModelFailureDetails['phase']): void;
 }
-interface SdkCapture {
+export interface SdkCapture {
+  reasoning?: { effort: string; budgetTokens?: number };
   error?: GatewayError;
 }
 
@@ -110,21 +117,18 @@ function sdkFetch(
   };
 }
 
-const reasoningEfforts = z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
-function supportedReasoningEffort(effort: string | undefined, supported: readonly string[]) {
-  if (effort === undefined || !supported.length || supported.includes(effort)) return effort;
-  const rank = reasoningEfforts.options.findIndex((value) => value === effort);
-  const levels = supported.flatMap((level) => {
-    const index = reasoningEfforts.options.findIndex((value) => value === level);
-    return index < 0 ? [] : [{ level, index }];
-  });
-  if (rank < 0 || !levels.length) return supported[0];
-  // Prefer the lower effort when two supported levels are equally close.
-  return levels.sort((a, b) => Math.abs(a.index - rank) - Math.abs(b.index - rank) || a.index - b.index)[0]
-    ?.level;
-}
+const reasoningEfforts = z.enum(reasoningLevels);
 
-const thinkingBudgets = { minimal: 1024, low: 1024, medium: 4096, high: 8192, xhigh: 16384, max: 32768 };
+export function resolveAnthropicThinkingBudget(
+  modelId: string,
+  effort: string,
+  maxOutputTokens: number,
+  overrides?: Readonly<Record<string, number>>,
+): number | undefined {
+  const caps = anthropicCapabilities(modelId);
+  if (caps.supportsAdaptiveThinking || caps.rejectsBudgetThinking) return undefined;
+  return resolveThinkingBudget(effort, maxOutputTokens, overrides);
+}
 
 export function createSdkSettings(
   request: ModelRequest,
@@ -207,25 +211,34 @@ export function createSdkSettings(
       request.tools.length > 0,
     ),
   };
-  const effort = supportedReasoningEffort(
+  const effort = resolveReasoningEffort(
     request.responsesOptions.reasoning?.effort,
     capabilities.responses.reasoningEfforts,
+    capabilities.responses.reasoningTieBreak ?? (protocol === 'anthropic' ? 'higher' : 'lower'),
   );
+  if (request.responsesOptions.reasoning?.effort && effort === undefined)
+    throw unsupportedCapability('The SDK adapter cannot map the requested reasoning.effort.');
   const parallel = request.responsesOptions.parallelToolCalls;
   const mappedEffort = reasoningEfforts.safeParse(effort);
   if (effort !== undefined && protocol !== 'openai-chat' && !mappedEffort.success)
     throw unsupportedCapability('The SDK adapter cannot map the requested reasoning.effort.');
   let maxOutputTokens = request.maxOutputTokens;
   let thinking: AnthropicLanguageModelOptions['thinking'];
+  if (mappedEffort.success) capture.reasoning = { effort: mappedEffort.data };
   if (protocol === 'anthropic' && mappedEffort.success) {
-    const caps = anthropicCapabilities(modelId);
-    if (mappedEffort.data !== 'none' && !caps.supportsAdaptiveThinking && !caps.rejectsBudgetThinking) {
-      const budgetTokens = Math.min(thinkingBudgets[mappedEffort.data], maxOutputTokens - 1);
-      if (budgetTokens < 1024)
+    const budgetTokens = resolveAnthropicThinkingBudget(
+      modelId,
+      mappedEffort.data,
+      maxOutputTokens,
+      capabilities.responses.thinkingBudgets,
+    );
+    if (budgetTokens !== undefined) {
+      if (!Number.isSafeInteger(budgetTokens) || budgetTokens < 1024)
         throw unsupportedCapability(
           'maxOutputTokens is too low for the requested Anthropic reasoning.effort.',
         );
       thinking = { type: 'enabled', budgetTokens };
+      capture.reasoning = { effort: mappedEffort.data, budgetTokens };
       // The Anthropic adapter adds thinking tokens to the visible output limit.
       maxOutputTokens -= budgetTokens;
     }
@@ -336,6 +349,7 @@ export function acceptSdkResponse(
   protocol: SdkProtocol,
   sdk: SdkResponse,
   secrets: readonly string[],
+  capture: SdkCapture,
 ): ModelResponse {
   const id = sdk.response.id;
   checkSecrets(id, secrets);
@@ -486,7 +500,7 @@ export function acceptSdkResponse(
       configurationDigest: request.responses.configurationDigest,
       outputItems,
       outputDigest: digest(outputItems.map((item) => item.value)),
-      providerMetadata: { responseId: id },
+      providerMetadata: { responseId: id, ...(capture.reasoning ? { reasoning: capture.reasoning } : {}) },
       capture: { source: 'sdk', complete: true },
     },
   };

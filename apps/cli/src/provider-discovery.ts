@@ -25,9 +25,11 @@ export interface DiscoveredModel {
   readonly parallelToolCalls?: boolean;
   readonly displayName?: string;
   readonly contextWindow?: number;
-  readonly contextSource?: 'gateway' | 'codex-catalog' | 'builtin';
+  readonly reasoningSource?: 'models.dev' | 'builtin';
+  readonly imagesSource?: 'models.dev' | 'builtin';
+  readonly contextSource?: 'models.dev' | 'gateway' | 'codex-catalog' | 'builtin';
   readonly maxOutputTokens?: number;
-  readonly outputLimitSource?: 'gateway' | 'codex-catalog' | 'builtin';
+  readonly outputLimitSource?: 'models.dev' | 'gateway' | 'codex-catalog' | 'builtin';
   readonly reasoningModel?: boolean;
   readonly reasoningEfforts?: readonly string[];
   readonly defaultReasoningEffort?: string;
@@ -51,11 +53,68 @@ function modelListProtocol(protocol: ProviderProtocol): ModelListProtocol {
   return protocol === 'openai-responses' || protocol === 'openai-chat' ? 'openai' : protocol;
 }
 
+// The regional Coding Plan and pay-as-you-go endpoints have different keys
+// and entitlements. Never try a second route when the catalog is unavailable.
+export function glmPlan(baseUrl: string) {
+  const endpoint = normalizeProviderBaseUrl(baseUrl);
+  return providerPresets.find((preset) => preset.glmPlan && preset.defaultBaseUrl === endpoint)?.glmPlan;
+}
+
+// https://docs.bigmodel.cn/cn/coding-plan/latest-model
+// https://docs.z.ai/guides/llm/glm-5.4
+export function glmModels(plan: 'coding' | 'standard') {
+  const ids = ['glm-5.4', 'glm-5.3-flash', 'glm-5.3'];
+  if (plan === 'standard') ids.push('glm-5.3-flashx');
+  return ids.map(
+    (id) =>
+      ({
+        id,
+        contextWindow: plan === 'coding' ? 512000 : 1000000,
+        contextSource: 'builtin',
+        maxOutputTokens: 131072,
+        outputLimitSource: 'builtin',
+        images: id !== 'glm-5.3',
+        imagesSource: 'builtin',
+        reasoningModel: true,
+        reasoningSource: 'builtin',
+        reasoningEfforts: ['low', 'high', 'max'],
+        defaultReasoningEffort: 'max',
+        tools: true,
+      }) satisfies DiscoveredModel,
+  );
+}
+
+export function withGlmDefaults(
+  model: DiscoveredModel,
+  defaults: ReturnType<typeof glmModels>,
+): DiscoveredModel {
+  const builtin = defaults.find(({ id }) => id === model.id.toLowerCase());
+  if (!builtin) return model;
+  const {
+    images,
+    imagesSource,
+    reasoningModel,
+    reasoningEfforts,
+    reasoningSource,
+    defaultReasoningEffort,
+    ...limits
+  } = builtin;
+  return {
+    ...limits,
+    ...(model.images === undefined ? { images, imagesSource } : {}),
+    ...(model.reasoningModel === undefined && !model.reasoningEfforts
+      ? { reasoningModel, reasoningEfforts, reasoningSource, defaultReasoningEffort }
+      : {}),
+    ...model,
+  };
+}
+
 export function inferProviderProtocol(baseUrl: string): ProviderProtocol {
   const url = new URL(baseUrl);
   if (url.hostname === 'generativelanguage.googleapis.com' || /\/v1beta(?:\/|$)/.test(url.pathname))
     return 'gemini';
   if (url.hostname === 'api.anthropic.com') return 'anthropic';
+  if (glmPlan(baseUrl)) return 'openai-chat';
   if (url.hostname === 'api.deepseek.com') return 'openai-chat';
   return 'openai-responses';
 }
@@ -104,7 +163,7 @@ export function textOutputFromModalities(value: unknown): boolean | undefined {
   return undefined;
 }
 
-function imageInputFromModalities(value: unknown): boolean | undefined {
+export function imageInputFromModalities(value: unknown): boolean | undefined {
   if (!Array.isArray(value) || !value.length || !value.every((type) => typeof type === 'string'))
     return undefined;
   return value.some((type: string) => type === 'image' || type.startsWith('image/'));
@@ -214,6 +273,21 @@ function modelList(
     const architecture = record(row.architecture);
     const modalities = record(row.modalities);
     const capabilities = record(row.capabilities);
+    const reasoning = record(capabilities?.reasoning);
+    const reasoningModel = declaredBoolean(
+      row.reasoning_model,
+      row.reasoning,
+      reasoning?.supported,
+      capabilities?.reasoning,
+    );
+    const efforts = row.reasoning_efforts ?? reasoning?.effort;
+    const reasoningEfforts = Array.isArray(efforts)
+      ? [
+          ...new Set(
+            efforts.filter((v): v is string => typeof v === 'string' && /^[a-zA-Z0-9_-]{1,60}$/.test(v)),
+          ),
+        ]
+      : [];
     const images = declaredBoolean(
       record(capabilities?.image_input)?.supported,
       capabilities?.images,
@@ -241,7 +315,19 @@ function modelList(
       ...(maxOutputTokens === undefined
         ? {}
         : { maxOutputTokens, outputLimitSource: gatewayOutput === undefined ? 'builtin' : 'gateway' }),
-      ...(metadata ? { reasoningEfforts: metadata.reasoningEfforts, pricing: metadata.pricing } : {}),
+      ...(metadata ? { pricing: metadata.pricing } : {}),
+      ...(reasoningModel !== undefined
+        ? { reasoningModel }
+        : reasoningEfforts.length
+          ? { reasoningModel: true }
+          : {}),
+      ...(reasoningModel === false
+        ? {}
+        : reasoningEfforts.length
+          ? { reasoningEfforts }
+          : metadata
+            ? { reasoningEfforts: metadata.reasoningEfforts }
+            : {}),
       ...(pricing ? { pricing, priceSource: 'gateway' } : {}),
     });
   }
@@ -520,6 +606,28 @@ export async function probeProviderEndpoint(
       // Some providers lack a catalog. A failed supplement need not block a successful list.
     }
   };
+  const plan = glmPlan(endpoint);
+  if (plan) {
+    const data = await readList('/models', 'openai');
+    if (sawAuthError) return { ...unavailable, authFailed: true };
+    if (options.signal?.aborted) return unavailable;
+    const defaults = glmModels(plan);
+    const models = modelList(data, 'openai', apiKey)?.filter(
+      (model) => /^glm-/i.test(model.id) && supportsTextModel(model),
+    );
+    if (!models?.length)
+      return {
+        protocol: fallback,
+        confidence: 'inferred',
+        models: defaults,
+        warning: '使用内置 GLM 模型列表，请以账户实际权限为准。',
+      };
+    return {
+      protocol: fallback,
+      confidence: 'detected',
+      models: models.map((model) => withGlmDefaults(model, defaults)),
+    };
+  }
   if (gateway) {
     const data = await readList('/models', 'openai');
     const models = modelList(data, 'openai', apiKey, gateway.id);

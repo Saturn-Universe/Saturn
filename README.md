@@ -53,6 +53,10 @@ saturn
 
 在 `/provider` 或 Web 设置中保存本地模型服务后，新任务会自动使用更新后的配置。运行中的任务和它之后创建的 Worker 继续使用原配置。工作区配置优先于同名的用户级服务。
 
+使用智谱或 Z.AI 时，在 `/provider` 搜索 `GLM`，按账号地区选择 Coding Plan 或按量计费。国内套餐也可直接运行 `saturn provider add zhipu-coding`。[GLM 接入指南](docs/glm.md) 列出了四条线路。使用智谱、Z.AI 的 Coding Plan 或 OpenCode Go 官方单密钥端点时，`/model` 显示当前套餐的剩余额度，`/model --info` 查看明细。按量线路不显示套餐额度。
+
+手动添加模型时，`saturn provider add` 可从内置数据和 models.dev 的公开目录补全参数。`--offline` 或 `--no-probe` 只用本地数据，`--no-probe --online` 只联网更新目录。用 `saturn provider list --json` 核对参数和来源，再用 `saturn provider test 服务名/模型名` 发送真实请求。若推理用尽输出预算，文本测试最多重试一次。另见[推理档位和预算](docs/reasoning.md)与[多密钥和模型池](docs/model-pools.md)。
+
 只用浏览器时，安装 `npm install -g @saturn-universe/web@dev`，在项目目录运行 `saturn-web --open`。它会启动或复用该目录的 Host。CLI 和 Web 可独立安装。Web 使用独立版本号。若在同一 npm 全局目录安装了同次发布的两个包，也可运行 `saturn init --start-host`，再运行 `saturn web --open`。团队部署和反向代理示例见 [Web 网关指南](docs/web-gateway.md)。
 
 ### 其他安装方式
