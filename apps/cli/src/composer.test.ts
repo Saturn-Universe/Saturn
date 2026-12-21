@@ -9,6 +9,39 @@ import {
 } from './composer.js';
 import { SLASH_COMMAND_HINTS } from './slash-commands.js';
 
+it.each([
+  '/mode ',
+  '/effort ',
+  '/effort worker ',
+  '/permission ',
+  '/skill disable ',
+  '/skill toggle ',
+  '/mcp auth ',
+  '/hosts prune ',
+  '/config i',
+  '/mcp tr',
+])('does not accept a suggestion on plain Enter for %s', (line) => {
+  const palette = resolvePaletteState(line, SLASH_COMMAND_HINTS, {
+    skillRefs: [],
+    discoveredSkills: [
+      { name: 'sample', scope: 'user', description: 'demo', source: 'sample', resources: [] },
+    ],
+    mcpServers: [{ id: 'tools', transport: 'http', discovery: 'ready', toolCount: 1 }],
+    availableModes: [{ ref: 'demo@1', displayName: 'Demo', description: '' }],
+  })!;
+  expect(palette.kind === 'args' && palette.options.length).toBeTruthy();
+  expect(resolvePaletteAction(palette, 0, 'enter', false)).toBeUndefined();
+  expect(resolvePaletteAction(palette, 0, 'tab', false)?.kind).toBe('edit');
+});
+
+it('opens the highlighted picker from the slash list without a second Enter', () => {
+  const palette = resolvePaletteState('/', SLASH_COMMAND_HINTS, { skillRefs: [] })!;
+  for (const command of ['/mode', '/effort', '/permission', '/skill', '/team', '/hosts', '/config', '/mcp']) {
+    const index = SLASH_COMMAND_HINTS.findIndex((h) => h.command === command);
+    expect(resolvePaletteAction(palette, index, 'enter', true)).toEqual({ kind: 'submit', text: command });
+  }
+});
+
 it('prefers the exact command on Enter until the user explicitly navigates', () => {
   const palette = resolvePaletteState('/mode', SLASH_COMMAND_HINTS, { skillRefs: [] })!;
   expect(resolvePaletteAction(palette, 0, 'enter', false)).toEqual({ kind: 'submit', text: '/mode' });

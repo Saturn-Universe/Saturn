@@ -136,7 +136,7 @@ saturn mode install https://github.com/Saturn-Universe/knowledge-wiki
 saturn --mode wiki-build@1
 ```
 
-建库完成后，在当前会话输入 `/mode wiki-query@1`，就可以提问并核对原文。
+建库完成后，在当前会话输入 `/mode` 并按 Enter，选择 `wiki-query@1`，就可以提问并核对原文。也可以直接输入 `/mode wiki-query@1`。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-mode-bundle-lifecycle-dark.svg">

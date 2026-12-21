@@ -4004,7 +4004,9 @@ it.skipIf(!process.env.SATURN_NAV_BENCH)(
             target = id;
             stamp = 'HISTORY-' + id + '.';
             first = history = 0;
-            const row = [...screenRows].find(([, line]) => /[├└]─/.test(line) && line.includes(id))?.[0] ?? 0;
+            // The compact sidebar marks thinking workers with ◌ instead of a tree branch.
+            const row =
+              [...screenRows].find(([, line]) => /[├└]─|◌/.test(line) && line.includes(id))?.[0] ?? 0;
             expect(row, 'visible satellite ' + id).toBeGreaterThan(0);
             started = performance.now();
             process.stdin.emit('data', `\x1b[<0;120;${row}M\x1b[<0;120;${row}m`);

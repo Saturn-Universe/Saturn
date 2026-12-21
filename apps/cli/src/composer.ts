@@ -280,18 +280,26 @@ export function resolvePaletteAction(
     }
     const selected = state.hasSpace ? undefined : state.items[selectedIndex];
     if (!selected) return undefined;
-    if (key === 'enter' && selected.submitWithoutArgs && selected.command === state.token.toLowerCase())
+    if (
+      key === 'enter' &&
+      selected.submitWithoutArgs &&
+      (navigated || selected.command === state.token.toLowerCase())
+    )
       return { kind: 'submit', text: selected.command };
+    if (
+      key === 'enter' &&
+      !navigated &&
+      selected.command !== state.token.toLowerCase() &&
+      ['/shutdown', '/exit', '/clear', '/update', '/checkpoint', '/theme'].includes(selected.command)
+    )
+      return { kind: 'edit', text: selected.command };
     if (selected.takesArgs) return { kind: 'edit', text: `${selected.command} ` };
     return { kind: key === 'tab' ? 'edit' : 'submit', text: selected.command };
   }
 
-  if (
-    key === 'enter' &&
-    !navigated &&
-    (!state.hasSpace || (state.submitWithoutArgs && !state.partial && !state.prefixArgs.length))
-  )
-    return undefined;
+  // Enter submits what was typed. Only explicit navigation accepts a suggestion.
+  // In particular a trailing space must never select a value or append --yes.
+  if (key === 'enter' && !navigated) return undefined;
   const option = state.options[selectedIndex];
   if (!option) {
     return key === 'tab' && !state.hasSpace ? { kind: 'edit', text: `${state.command} ` } : undefined;
