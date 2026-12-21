@@ -411,6 +411,66 @@ describe('saturn provider', () => {
     });
   });
 
+  it.each(['zhipu', 'zhipu-public'])(
+    'removes %s without breaking another provider sharing its credential',
+    async (id) => {
+      const other = id === 'zhipu' ? 'zhipu-public' : 'zhipu';
+      const managed = 'SATURN_PROVIDER_ZHIPU_API_KEY';
+      const credential = managed + '=' + secret + '\n';
+      await writeFile(credentialPath, credential);
+      await writeFile(
+        configPath,
+        `version = 1
+default_profile = "zhipu/glm-5.3-flash"
+[providers.zhipu]
+protocol = "openai-chat"
+base_url = "https://open.bigmodel.cn/api/coding/paas/v4"
+credential_ref = "env:${managed}"
+models = ["glm-5.3-flash", "glm-5.4"]
+[providers.zhipu-public]
+protocol = "openai-chat"
+base_url = "https://open.bigmodel.cn/api/paas/v4"
+credential_ref = "env:${managed}"
+models = ["glm-5.3-flash"]
+[task_profiles]
+work = "${id}/glm-5.3-flash"
+review = "${other}/glm-5.3-flash"
+`,
+      );
+      await expect(run('remove', id, '--keep-config')).rejects.toThrow();
+      expect(await run('remove', id)).toContain('已删除服务');
+      const saved = parse(await readFile(configPath, 'utf8'));
+      expect(saved.providers).not.toHaveProperty(id);
+      expect(saved.default_profile).toBe(other + '/glm-5.3-flash');
+      expect(saved.task_profiles).toEqual({ review: other + '/glm-5.3-flash' });
+      expect(await readFile(credentialPath, 'utf8')).toBe(credential);
+      const rows = JSON.parse(await run('list', '--json')).result;
+      expect(rows).toContainEqual(
+        expect.objectContaining({ profile: other + '/glm-5.3-flash', configured: true }),
+      );
+      await run('remove', other);
+      expect(await readFile(credentialPath, 'utf8')).toBe('');
+    },
+  );
+
+  it('protects a managed credential used by a secondary key in a pool', async () => {
+    await run(...loginArgs('relay'));
+    const before = await readFile(credentialPath, 'utf8');
+    await writeFile(
+      configPath,
+      (await readFile(configPath, 'utf8')) +
+        `
+[providers.backup]
+base_url = "https://backup.example/v1"
+credential_refs = ["env:OTHER_KEY","env:SATURN_PROVIDER_RELAY_API_KEY"]
+models = ["demo"]
+`,
+    );
+    await run('remove', 'relay');
+    expect(await readFile(credentialPath, 'utf8')).toBe(before);
+    expect(JSON.parse(await run('list', '--json')).result[0].configured).toBe(true);
+  });
+
   it('retains unrelated sections after removing the last provider', async () => {
     await run(...loginArgs('relay'));
     await run('remove', 'relay');

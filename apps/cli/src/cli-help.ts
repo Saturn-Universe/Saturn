@@ -97,7 +97,10 @@ const topics: Readonly<Record<string, HelpTopic>> = {
         '[<provider/model>] [--config FILE] [--vision] [--json]',
         '测试模型连接。纯推理耗尽输出预算时，文本测试至多重试一次（最多 8192 token，受模型输出上限约束）。使用 --vision 发送合成图片验证视觉输入。',
       ],
-      remove: ['<provider> [--keep-config]', '移除 Provider 或只移除密钥。'],
+      remove: [
+        '<provider> [--keep-config]',
+        '移除服务时保留其他服务仍在用的密钥。--keep-config 仅移除独占密钥。',
+      ],
       rename: ['<old> <new>', '重命名 Provider 并保留密钥引用。'],
     },
   },
