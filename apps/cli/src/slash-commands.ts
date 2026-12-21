@@ -100,6 +100,7 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
   },
   {
     command: '/effort',
+    submitWithoutArgs: true,
     summary: '切换思考强度 (/effort worker <level>)',
     takesArgs: true,
     currentValue: (ctx) => ctx.reasoningEffort ?? '(default)',
@@ -152,6 +153,7 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
   },
   {
     command: '/permission',
+    submitWithoutArgs: true,
     summary: '设置工具审批模式 (strict|default|full)',
     takesArgs: true,
     currentValue: (ctx) => ctx.permissionMode ?? 'default',
@@ -174,9 +176,15 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
     ],
   },
   { command: '/sandbox', summary: '查看当前沙箱与容器状态', takesArgs: false },
-  { command: '/permissions', summary: '查看和收紧工作区权限、撤销授权', takesArgs: true },
+  {
+    command: '/permissions',
+    summary: '查看和收紧工作区权限、撤销授权',
+    takesArgs: true,
+    submitWithoutArgs: true,
+  },
   { command: '/artifacts', summary: '查看本会话已保存的成果与导出方法', takesArgs: true },
   { command: '/new', summary: '新建并切换到新会话', takesArgs: true },
+  { command: '/session', summary: '选择历史会话，不恢复执行', takesArgs: true, submitWithoutArgs: true },
   {
     command: '/resume',
     summary: '恢复最近会话或指定 sessionId/runId',
@@ -192,6 +200,7 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
   { command: '/usage', summary: '查看上下文占用、Token、速率与花费', takesArgs: false },
   {
     command: '/team',
+    submitWithoutArgs: true,
     summary: '启动 Agent Team 或查看团队状态',
     takesArgs: true,
     argOptions: (args, ctx) => {
@@ -216,6 +225,7 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
   },
   {
     command: '/skill',
+    submitWithoutArgs: true,
     summary: '查看或开关 Skills',
     takesArgs: true,
     currentValue: (ctx) => {
@@ -305,6 +315,7 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
   },
   {
     command: '/mcp',
+    submitWithoutArgs: true,
     summary: '管理 MCP 服务、凭据与项目信任',
     takesArgs: true,
     currentValue: (ctx) => {
@@ -348,6 +359,7 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
   { command: '/btw', summary: '旁白问答（不写入历史）', takesArgs: true },
   {
     command: '/config',
+    submitWithoutArgs: true,
     summary: '查看或初始化 ~/.saturn/ 配置',
     takesArgs: true,
     currentValue: (ctx) => ctx.configSource ?? 'none',
@@ -376,7 +388,7 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
             { value: 'prune', summary: '预览空闲旧版 Host 清理' },
           ]
         : args.length === 1 && args[0] === 'prune'
-          ? [{ value: '--yes', summary: '确认清理空闲旧版 Host' }]
+          ? [{ value: '--dry-run', summary: '仅预览清理，不停止 Host' }]
           : [],
   },
   { command: '/shutdown', summary: '关闭当前工作区 Host', takesArgs: false },
@@ -557,7 +569,11 @@ async function waitForResumeRead<T>(operation: () => Promise<T>, signal?: AbortS
   }
 }
 
-async function browseResumeSessions(state: ReplState, hooks: ReplHooks): Promise<ResumeSessionSelection> {
+async function browseResumeSessions(
+  state: ReplState,
+  hooks: ReplHooks,
+  allowResume = true,
+): Promise<ResumeSessionSelection> {
   let firstPage = true;
   let usingPreview = false;
   let offset = 0;
@@ -592,7 +608,7 @@ async function browseResumeSessions(state: ReplState, hooks: ReplHooks): Promise
         if (prepared === 'startup-failed') return { kind: 'unavailable' };
         preview = prepared;
       }
-      if (firstPage && hooks.isPausedOrCheckpointedRun?.()) return { kind: 'resume-run' };
+      if (allowResume && firstPage && hooks.isPausedOrCheckpointedRun?.()) return { kind: 'resume-run' };
     }
     usingPreview = preview !== undefined;
     const page = preview ?? (await readPage(signal));
@@ -837,7 +853,9 @@ function isReadOnlyImmediateSlash(trimmed: string): boolean {
   if (cmd === '/hosts')
     return tokens.length === 1 || (tokens.length === 2 && (sub === 'list' || sub === 'prune'));
   if (cmd === '/artifacts') return tokens.length === 1 || (tokens.length === 2 && /^\d+$/.test(sub ?? ''));
-  if (cmd === '/diff' || cmd === '/permissions') return tokens.length === 1;
+  if (cmd === '/permissions')
+    return tokens.length === 1 || (tokens.length === 2 && ['list', 'audit'].includes(sub ?? ''));
+  if (cmd === '/diff') return tokens.length === 1;
   if (cmd === '/usage' || cmd === '/help' || cmd === '/shortcuts' || cmd === '/sandbox' || cmd === '/board') {
     return tokens.length === 1;
   }
@@ -880,6 +898,18 @@ export function isImmediateSlashCommand(line: string, followingRun = false): boo
       (isOperatorResponseCommand(trimmed) || isReconciliationCommand(trimmed) || isCancelCommand(trimmed))) ||
     /^\/update(?:\s|$)/i.test(trimmed) ||
     isReadOnlyImmediateSlash(trimmed)
+  );
+}
+
+export async function confirmChange(choose: NonNullable<ReplHooks['promptChoice']>, title: string) {
+  return (
+    (await choose({
+      title,
+      options: [
+        { id: 'cancel', label: '取消' },
+        { id: 'confirm', label: '确认执行' },
+      ],
+    })) === 'confirm'
   );
 }
 
@@ -957,6 +987,11 @@ export async function handleSlashCommand(
   if (!tokens.length) return 'continue';
   const [command, ...args] = tokens;
   const cmd = command!.toLowerCase();
+  const infoOnly =
+    args.length === 1 &&
+    args[0] === '--info' &&
+    ['/permission', '/effort', '/session', '/mode'].includes(cmd);
+  if (infoOnly) args.pop();
 
   switch (cmd) {
     case '/queue':
@@ -990,6 +1025,37 @@ export async function handleSlashCommand(
         return 'continue';
       }
       const { permissionsText } = await import('./permissions-cli.js');
+      if (hooks.promptChoice && args.length === 1 && (args[0] === 'set' || args[0] === 'revoke')) {
+        const { localAccess } = await import('@saturn-universe/storage/local-access');
+        const access = localAccess(state.workdir).inspect(false);
+        const setting = args[0] === 'set';
+        const options = setting
+          ? ['read-only', 'auto', 'full'].map((id) => ({ id, label: id, current: id === access?.profile }))
+          : (access?.grants ?? [])
+              .filter((g) => !g.revoked && typeof g.id === 'string')
+              .map((g) => ({
+                id: String(g.id),
+                label: (g.tool + ' · ' + g.file).replace(/[\p{Cc}\p{Cf}]/gu, ' '),
+                meta: String(g.id),
+              }));
+        if (!options.length) {
+          hooks.writeLine('没有可撤销的授权。');
+          return 'continue';
+        }
+        const picked = await hooks.promptChoice({
+          title: setting ? '选择本地权限上限' : '选择要撤销的授权',
+          options,
+        });
+        if (!picked || (setting && picked === access?.profile)) return 'continue';
+        if (
+          !(await confirmChange(
+            hooks.promptChoice,
+            setting ? '设为 ' + picked + ' 并撤销旧授权？' : '撤销授权 ' + picked + '？',
+          ))
+        )
+          return 'continue';
+        args.push(picked);
+      }
       if (args.length) {
         try {
           hooks.writeLine(permissionsText(state.workdir, args));
@@ -1117,6 +1183,21 @@ export async function handleSlashCommand(
 
     case '/permission': {
       const { args: cleanArgs, save } = extractSaveFlag(args);
+      if (!cleanArgs.length && hooks.promptChoice && !infoOnly) {
+        const choices = SLASH_COMMAND_HINTS.find((h) => h.command === cmd)?.argOptions?.([], state) ?? [];
+        const selected = await hooks.promptChoice({
+          title: '选择审批模式',
+          subtitle: '下一次提交生效 · Esc 取消',
+          options: choices.map((o) => ({
+            id: o.value,
+            label: o.value,
+            meta: o.summary,
+            current: !!o.current,
+          })),
+        });
+        if (!selected || (selected === state.permissionMode && !save)) return 'continue';
+        cleanArgs.push(selected);
+      }
       const mode = cleanArgs[0]?.toLowerCase();
       if (!cleanArgs.length) {
         hooks.writeLine(`Permission mode: ${state.permissionMode}`);
@@ -1274,6 +1355,44 @@ export async function handleSlashCommand(
           : (state.profileDefaultReasoningEffort ?? 'default'));
 
       const { args: cleanArgs, save } = extractSaveFlag(args);
+      if (
+        hooks.promptChoice &&
+        !infoOnly &&
+        (!cleanArgs.length || (cleanArgs.length === 1 && cleanArgs[0]?.toLowerCase() === 'worker'))
+      ) {
+        const levels =
+          reasoningModel === false
+            ? []
+            : supportedEfforts.length
+              ? supportedEfforts
+              : ['low', 'medium', 'high', 'max'];
+        for (;;) {
+          const worker = cleanArgs.length > 0;
+          const current = worker ? (state.workerReasoningEffort ?? 'default') : currentMain;
+          const supported = [...new Set([...levels, 'off', 'default'])];
+          const selected = await hooks.promptChoice({
+            title: worker ? '子代理思考强度' : '思考强度',
+            subtitle:
+              reasoningModel === false ? '当前模型不支持调节思考强度' : '↑↓ 选择 · Enter 确认 · Esc 取消',
+            options: [
+              ...(!supported.includes(current)
+                ? [{ id: '', label: '保持当前设置', meta: current, current: true }]
+                : []),
+              ...supported.map((id) => ({
+                id,
+                label: id === 'default' ? '恢复默认' : id === 'off' ? '关闭思考' : id,
+                current: id === current,
+              })),
+              ...(worker
+                ? []
+                : [{ id: 'worker', label: '子代理思考强度 ›', meta: state.workerReasoningEffort ?? '默认' }]),
+            ],
+          });
+          if (!selected || (selected === current && !save)) return 'continue';
+          cleanArgs.push(selected);
+          if (selected !== 'worker') break;
+        }
+      }
       if (!cleanArgs.length) {
         const lines = [
           `当前思考强度: ${currentMain}${state.workerReasoningEffort ? ` · 子代理: ${state.workerReasoningEffort}` : ''}`,
@@ -1429,7 +1548,13 @@ export async function handleSlashCommand(
     }
 
     case '/session': {
-      const targetId = args[0];
+      let targetId = args[0];
+      if (!targetId && hooks.browseResumeSessions && !infoOnly) {
+        const picked = await browseResumeSessions(state, hooks, false);
+        if (picked?.kind === 'empty') hooks.writeLine('当前工作区没有历史会话。');
+        if (picked?.kind !== 'selected' || picked.id === state.sessionId) return 'continue';
+        targetId = picked.id;
+      }
       if (!targetId) {
         if (!state.sessionId) {
           hooks.writeLine('Session: (none — created on first prompt)');
@@ -1462,7 +1587,32 @@ export async function handleSlashCommand(
           after: { type: 'string' },
         },
       });
-      const runId = requireRunId(parsed.positionals[0], state);
+      let target = parsed.positionals[0] ?? state.lastRunId;
+      if (!target && hooks.promptChoice) {
+        await hooks.ensureConnected();
+        const workspaceId = await ensureWorkspaceId(state, hooks.signal);
+        const sessions = await sendHostCommand(
+          state.workdir,
+          {
+            type: 'session.list',
+            workspaceId,
+            limit: DEFAULT_SESSION_LIST_LIMIT,
+          },
+          { signal: hooks.signal },
+        );
+        const options = sessions.flatMap((s) =>
+          s.latestRunId && ['created', 'running', 'paused', 'cancelling'].includes(s.latestRunStatus ?? '')
+            ? [{ id: s.latestRunId, label: s.title || s.id, meta: s.latestRunId }]
+            : [],
+        );
+        if (!options.length) {
+          hooks.writeLine('最近会话中没有可附着的任务。可用 /attach <runId> 指定其他任务。');
+          return 'continue';
+        }
+        target = (await hooks.promptChoice({ title: '选择要附着的任务', options })) ?? undefined;
+        if (!target) return 'continue';
+      }
+      const runId = requireRunId(target, state);
       const after = (parsed.values.after as string | undefined) ?? state.runCursors.get(runId) ?? '0';
       await hooks.ensureConnected();
       await hooks.followRun(runId, after);
@@ -1897,11 +2047,33 @@ export async function handleSlashCommand(
 
     case '/mode': {
       const { args: cleanArgs, save } = extractSaveFlag(args);
+      if (!cleanArgs.length && hooks.promptChoice && !infoOnly) {
+        const status = (await hooks.ensureConnected()).status;
+        const active =
+          state.sessionModeRef ?? state.activeMode?.ref ?? status?.activeMode?.ref ?? state.modeRef;
+        const modes = status?.availableModes ?? [];
+        if (!modes.length) {
+          hooks.writeLine('未找到可用 Mode，请用 /config check 检查配置。');
+          return 'continue';
+        }
+        const selected = await hooks.promptChoice({
+          title: '选择 Mode',
+          subtitle: modes.length === 1 ? '仅有一个可用 Mode · Esc 返回' : '↑↓ 选择 · Enter 确认 · Esc 取消',
+          options: modes.map((m) => ({
+            id: m.ref,
+            label: m.displayName + ' (' + m.ref + ')',
+            meta: m.description,
+            current: m.ref === active,
+          })),
+        });
+        if (!selected || (selected === active && !save)) return 'continue';
+        cleanArgs.push(selected);
+      }
       const target = cleanArgs[0];
       if (!target) {
         const host = await Promise.resolve(hooks.ensureConnected()).catch(() => state.host);
         const status = host?.status ?? state.host?.status;
-        const active = status?.activeMode ?? state.activeMode;
+        const active = state.activeMode ?? status?.activeMode;
         const activeLabel = active
           ? `${active.displayName} (${active.ref})`
           : (state.modeRef ?? DEFAULT_MODE_REF);
@@ -2242,6 +2414,20 @@ export async function handleSlashCommand(
 
     case '/hosts': {
       const { manageHosts, formatHosts } = await import('./hosts-cli.js');
+      if (hooks.promptChoice && args.length === 1 && args[0] === 'stop') {
+        const { hosts } = await manageHosts(['list'], state.workdir);
+        const options = hosts
+          .filter((h) => h.state === 'idle' && path.resolve(h.root) !== path.resolve(state.workdir))
+          .map((h) => ({ id: String(h.pid), label: 'PID ' + h.pid, meta: h.root }));
+        if (!options.length) {
+          hooks.writeLine('没有可停止的空闲 Host。');
+          return 'continue';
+        }
+        const picked = await hooks.promptChoice({ title: '选择空闲 Host', options });
+        if (!picked || !(await confirmChange(hooks.promptChoice, '停止 Host · PID ' + picked + '？')))
+          return 'continue';
+        args.push(picked);
+      }
       const report = await manageHosts(args, state.workdir);
       for (const line of formatHosts(report, true).split('\n')) hooks.writeLine(line);
       return 'continue';

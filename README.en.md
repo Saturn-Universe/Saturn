@@ -136,7 +136,7 @@ saturn mode install https://github.com/Saturn-Universe/knowledge-wiki
 saturn --mode wiki-build@1
 ```
 
-Once the wiki is ready, type `/mode wiki-query@1` to ask questions in the same session.
+Once the wiki is ready, type `/mode`, press Enter and select `wiki-query@1` to ask questions in the same session. You can also type `/mode wiki-query@1` directly.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/saturn-mode-bundle-lifecycle-dark.svg">

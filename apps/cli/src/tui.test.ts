@@ -3143,6 +3143,87 @@ it('keeps resume choices and keyboard focus while loading older sessions', async
   }
 });
 
+it('routes Enter through the highlighted action and protects mutations during a run', async () => {
+  const { output, screen } = captureScreen();
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const tui = createOrbitalTui({ hints: SLASH_COMMAND_HINTS, initialModel: model({ activeRun: true }) });
+  const immediate = vi.fn();
+  const type = (value: string) => process.stdin.emit('data', value);
+  try {
+    tui.enter();
+    tui.onImmediateSubmission(immediate);
+    for (const [line, command] of [
+      ['/config', '/config check'],
+      ['/mcp', '/mcp status'],
+    ] as const) {
+      type(line + '\x1b[B\r');
+      expect(immediate).toHaveBeenLastCalledWith(command);
+    }
+    type('/mcp\x1b[B\x1b[B\r');
+    expect(screen()).toContain('任务运行中仅可查看');
+    expect(immediate).toHaveBeenCalledTimes(2);
+    type('/hosts prune \r');
+    expect(immediate).toHaveBeenLastCalledWith('/hosts prune');
+    tui.updateTelemetry({ activeRun: false });
+    const next = tui.waitForSubmission();
+    type('/mode\r');
+    await expect(next).resolves.toBe('/mode');
+  } finally {
+    tui.leave();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
+it('prefers exact Ctrl+P commands, opens submenus, and cancels without dispatch', async () => {
+  const { output, screen } = captureScreen();
+  const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+  const pause = vi.spyOn(process.stdin, 'pause').mockReturnValue(process.stdin);
+  const tui = createOrbitalTui({
+    hints: SLASH_COMMAND_HINTS,
+    initialModel: model({
+      discoveredSkills: [
+        { name: 'sample', scope: 'user', description: 'demo', source: 'sample', resources: [] },
+      ],
+      availableTeamPresets: ['review'],
+    }),
+  });
+  const type = (value: string) => process.stdin.emit('data', value);
+  const immediate = vi.fn();
+  vi.useFakeTimers();
+  try {
+    tui.enter();
+    tui.onImmediateSubmission(immediate);
+    const next = tui.waitForSubmission();
+    type('/skill\x1b[B\r');
+    expect(screen()).toContain('/skill show');
+    expect(screen()).toContain('sample');
+    type('\x1b');
+    await vi.advanceTimersByTimeAsync(80);
+    type('/skill disable \r');
+    expect(screen()).toContain('取消');
+    type('\r');
+    await vi.advanceTimersByTimeAsync(80);
+    type('/team\r');
+    type('\x1b[A\r');
+    await vi.advanceTimersByTimeAsync(80);
+    expect(screen()).toContain('/team --preset review');
+    type('\x15');
+    type('\x10/mode\r');
+    await vi.advanceTimersByTimeAsync(80);
+    await expect(next).resolves.toBe('/mode');
+    expect(immediate).not.toHaveBeenCalled();
+  } finally {
+    tui.leave();
+    vi.useRealTimers();
+    output.mockRestore();
+    resume.mockRestore();
+    pause.mockRestore();
+  }
+});
+
 it('submits bare /model and renders successive choices in the same terminal screen', async () => {
   const { output, screen } = captureScreen();
   const resume = vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);

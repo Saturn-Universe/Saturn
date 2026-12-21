@@ -68,6 +68,112 @@ function createHooks() {
   return { hooks, lines };
 }
 
+it('opens the Mode picker with the session Mode selected and applies only an explicit change', async () => {
+  const state = createState();
+  const first = { ref: 'default@1', displayName: 'Default', description: 'Basic' };
+  const second = { ref: 'review@1', displayName: 'Review', description: 'Check changes' };
+  const host = {
+    owned: true,
+    status: hostStatusFixture({ activeMode: first, availableModes: [first, second] }),
+  };
+  state.host = host;
+  state.sessionId = 'session';
+  state.sessionModeRef = second.ref;
+  const { hooks, lines } = createHooks();
+  hooks.ensureConnected = async () => host;
+  hooks.promptChoice = async (prompt) => {
+    expect(prompt.options[1]).toMatchObject({ current: true, id: second.ref, meta: second.description });
+    return null;
+  };
+  await handleSlashCommand('/mode ', state, hooks);
+  expect(client.request).not.toHaveBeenCalled();
+  expect(lines).toEqual([]);
+  hooks.promptChoice = async () => first.ref;
+  hooks.isRunActive = () => true;
+  await expect(handleSlashCommand('/mode', state, hooks)).rejects.toThrow('正在执行');
+  expect(client.request).not.toHaveBeenCalled();
+  hooks.isRunActive = () => false;
+  vi.mocked(client.request).mockResolvedValueOnce({ requestId: 'mode', ok: true, result: { mode: first } });
+  await handleSlashCommand('/mode', state, hooks);
+  expect(state.sessionModeRef).toBe(first.ref);
+  expect(client.request).toHaveBeenCalledTimes(1);
+});
+
+it('preserves read-only queries and never selects a Mode when discovery is empty or fails', async () => {
+  const state = createState();
+  const { hooks, lines } = createHooks();
+  const host = { owned: true, status: hostStatusFixture({ availableModes: [] }) };
+  hooks.ensureConnected = async () => host;
+  hooks.promptChoice = vi.fn();
+  hooks.browseResumeSessions = vi.fn();
+  for (const command of ['/mode', '/effort', '/permission', '/session']) {
+    const count = lines.length;
+    await handleSlashCommand(command + ' --info', state, hooks);
+    expect(lines.length).toBeGreaterThan(count);
+  }
+  await handleSlashCommand('/mode', state, hooks);
+  expect(lines.at(-1)).toContain('未找到可用 Mode');
+  hooks.ensureConnected = async () => {
+    throw new Error('Host unavailable');
+  };
+  await expect(handleSlashCommand('/mode', state, hooks)).rejects.toThrow('Host unavailable');
+  expect(hooks.promptChoice).not.toHaveBeenCalled();
+  expect(hooks.browseResumeSessions).not.toHaveBeenCalled();
+  expect(client.request).not.toHaveBeenCalled();
+});
+
+it('does not change settings on cancel or reselect and keeps worker effort independent', async () => {
+  const state = createState();
+  state.reasoningEffort = 'high';
+  state.host = {
+    owned: true,
+    status: hostStatusFixture({ reasoningModel: true, reasoningEfforts: ['low', 'high', 'max'] }),
+  };
+  const { hooks } = createHooks();
+  hooks.persistDefaults = vi.fn();
+  hooks.promptChoice = async (prompt) => prompt.options.find((o) => o.current)?.id ?? null;
+  for (const line of ['/permission ', '/effort ', '/effort worker '])
+    await handleSlashCommand(line, state, hooks);
+  expect(state.userMutatedDefaults).toBeUndefined();
+  expect(hooks.persistDefaults).not.toHaveBeenCalled();
+  hooks.promptChoice = async (prompt) => {
+    expect(prompt.options.some((o) => o.id === 'medium')).toBe(false);
+    return prompt.options.some((o) => o.id === 'worker') ? 'worker' : 'low';
+  };
+  await handleSlashCommand('/effort', state, hooks);
+  expect(state.workerReasoningEffort).toBe('low');
+  expect(state.reasoningEffort).toBe('high');
+  hooks.promptChoice = async () => 'strict';
+  await handleSlashCommand('/permission', state, hooks);
+  expect(state.permissionMode).toBe('strict');
+});
+
+it('does not resume a paused run when opening /session or cancelling /attach', async () => {
+  const state = createState();
+  const { hooks } = createHooks();
+  hooks.isPausedOrCheckpointedRun = () => true;
+  hooks.browseResumeSessions = vi.fn(async () => null);
+  hooks.retrySubmission = vi.fn();
+  await handleSlashCommand('/session', state, hooks);
+  expect(hooks.browseResumeSessions).toHaveBeenCalledOnce();
+  expect(hooks.retrySubmission).not.toHaveBeenCalled();
+  state.workspaceId = 'workspace';
+  hooks.promptChoice = vi.fn(async () => null);
+  vi.mocked(client.request).mockResolvedValueOnce({
+    requestId: 'list',
+    ok: true,
+    result: [
+      { id: 's', title: 'Review', latestRunId: 'run-a', latestRunStatus: 'running' },
+      { id: 't', title: 'Finished', latestRunId: 'run-b', latestRunStatus: 'completed' },
+    ],
+  });
+  await handleSlashCommand('/attach', state, hooks);
+  expect(hooks.promptChoice).toHaveBeenCalledWith(
+    expect.objectContaining({ options: [expect.objectContaining({ id: 'run-a' })] }),
+  );
+  expect(hooks.followRun).not.toHaveBeenCalled();
+});
+
 it('uses only the lightweight summary for /run', async () => {
   const signal = new AbortController().signal;
   const { hooks, lines } = createHooks();

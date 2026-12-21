@@ -51,6 +51,7 @@ import type { TerminalPainter as Painter } from './terminal-text.js';
 import { configApprovalLines, renderCompactSaturnLogo, renderSaturnLogo } from './renderer.js';
 import type { ConversationEntry, PendingApprovalView, ToolActivity } from './renderer.js';
 import {
+  confirmChange,
   isImmediateSlashCommand,
   isOperatorResponseCommand,
   isReconciliationCommand,
@@ -59,6 +60,7 @@ import {
 } from './slash-commands.js';
 import type { LoadResumeSessions, ResumeSessionSelection } from './slash-commands.js';
 import { pausePrompt } from './reconcile-command.js';
+import { hasSlashMenu, isSubmenu, slashMenu } from './tui-slash-menu.js';
 import { createTerminalInput } from './terminal-input.js';
 import { decodeKeySequence } from './terminal-keys.js';
 import { parseMarkdown, renderParsedMarkdown } from './markdown.js';
@@ -3242,7 +3244,9 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   let remoteQueue: FollowUps | undefined;
   let queuePoll: ReturnType<typeof setInterval> | undefined;
   let receipt: { text: string; recall: () => Promise<boolean> } | undefined;
-  let finder: { prompt: ChoicePrompt; term: string; fullText?: (id: string) => string } | undefined;
+  let finder:
+    | { prompt: ChoicePrompt; term: string; commands: boolean; fullText?: (id: string) => string }
+    | undefined;
   let lastEscape = 0;
   function setDraft(draft: Draft) {
     drafts.remember(buffer, cursor);
@@ -3288,6 +3292,11 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       const value = (row.label + ' ' + (row.meta ?? '') + ' ' + (fullText?.(row.id) ?? '')).toLowerCase();
       return terms.every((term) => value.includes(term));
     });
+    if (finder.commands) {
+      const exact = '/' + finder.term.trim().toLowerCase().replace(/^\//, '');
+      const match = options.findIndex((row) => row.id.toLowerCase() === exact);
+      if (match > 0) options.unshift(...options.splice(match, 1));
+    }
     choicePicker = {
       ...finder.prompt,
       subtitle: '❯ ' + finder.term + (options.length ? '' : '  无匹配'),
@@ -3302,6 +3311,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     title: string,
     options: ChoicePrompt['options'],
     fullText?: (id: string) => string,
+    commands = false,
   ) {
     if (choicePicker || !options.length) {
       statusHint = '暂无可选内容';
@@ -3309,7 +3319,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       return null;
     }
     const prompt = { title, options, subtitle: '❯ 输入关键词过滤' };
-    finder = { prompt, term: '', ...(fullText ? { fullText } : {}) };
+    finder = { prompt, term: '', commands, ...(fullText ? { fullText } : {}) };
     return promptChoice(prompt);
   }
   async function openFinder(kind: string) {
@@ -3331,6 +3341,8 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       const command = await findItem(
         '命令',
         commands.map((h) => ({ id: h.command, label: h.command, meta: h.summary })),
+        undefined,
+        true,
       );
       if (!command || left) return;
       recentCommands.push(command);
@@ -3362,8 +3374,40 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       }
     }
   }
-  function dispatchCommand(value: string) {
+  function dispatchCommand(value: string, fromPalette = false) {
     value = value.startsWith('/') ? value.trimEnd() : value;
+    if (/^\/theme(?:\s|$)/i.test(value)) {
+      runThemeCommand(value.slice('/theme'.length).trim());
+      renderNow();
+      return;
+    }
+    if (!value.startsWith('/')) {
+      emitSubmission(value);
+      return;
+    }
+    const command = value.split(/\s/, 1)[0]!.toLowerCase();
+    const hint = options.hints.find((h) => h.command === command);
+    const local = hint && SLASH_COMMAND_HINTS.includes(hint);
+    if (local && hasSlashMenu(value)) {
+      void slashMenu(value, hint, telemetry, promptChoice).then((action) => {
+        if (!action || left) return;
+        if (action.kind === 'submit') submitPicked(action.text);
+        else if (action.kind === 'edit') {
+          if (buffer) drafts.swap(buffer, cursor);
+          applyPaletteEdit(action.text);
+          statusHint = '填写团队任务后按 Enter 发送';
+          renderNow();
+        } else {
+          statusHint = action.text;
+          renderNow();
+        }
+      });
+      return;
+    }
+    if (fromPalette && local) {
+      submitPicked(value);
+      return;
+    }
     if (value === '/queue') {
       void manageQueue().catch(queueError);
       return;
@@ -3374,6 +3418,24 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
     }
     if (value === '/search') {
       void openFinder('f');
+      return;
+    }
+    emitSubmission(value);
+  }
+  function submitPicked(value: string) {
+    if (
+      (telemetry.activeRun || telemetry.thinking) &&
+      !isImmediateSlashCommand(value, telemetry.activeRun) &&
+      /^\/(?:skill|mcp|config|permissions|hosts)\b/i.test(value)
+    ) {
+      statusHint = '任务运行中仅可查看，请在任务结束后再修改';
+      renderNow();
+      return;
+    }
+    if (/^\/(?:mcp (?:un)?trust|config init|skill clear|hosts prune --yes)$/i.test(value)) {
+      void confirmChange(promptChoice, '确认执行 ' + value + '？').then((confirmed) => {
+        if (confirmed && !left && !telemetry.activeRun && !telemetry.thinking) emitSubmission(value);
+      });
       return;
     }
     emitSubmission(value);
@@ -4944,10 +5006,10 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         return;
       }
       const action =
-        palette && !isImmediateSlashCommand(buffer, telemetry.activeRun)
+        palette && (paletteNavigated || !isImmediateSlashCommand(buffer, telemetry.activeRun))
           ? resolvePaletteAction(palette, paletteIndex, 'enter', paletteNavigated)
           : undefined;
-      if (action?.kind === 'edit') {
+      if (action?.kind === 'edit' && !isSubmenu(action.text)) {
         applyPaletteEdit(action.text);
         return;
       }
@@ -4966,13 +5028,8 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       }
       const full = drafts.expand(submitted);
       resetBuffer();
-      if (/^\/theme(?:\s|$)/i.test(submitted)) {
-        runThemeCommand(submitted.slice('/theme'.length).trim());
-        renderNow();
-        return;
-      }
       renderNow();
-      dispatchCommand(full);
+      dispatchCommand(full, !!action && palette?.kind === 'args');
       return;
     }
 
