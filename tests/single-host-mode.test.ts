@@ -2352,6 +2352,10 @@ it('switches a session at an idle boundary and restores its Mode from SQLite on 
     const receipt = await f.send(select, commandId);
     expect(validHostCommandResult(select, receipt)).toBe(true);
     expect(receipt).toMatchObject({ mode: { ref: 'beta@1' } });
+    expect(await f.send({ type: 'session.list', modeRef: 'alpha@1' })).toEqual([]);
+    expect(await f.send({ type: 'session.list', modeRef: 'beta@1' })).toMatchObject([
+      { id: target.sessionId, modeRef: 'beta@1' },
+    ]);
     expect(await f.send(select, commandId)).toEqual(receipt);
     expect(await f.send({ type: 'session.query', sessionId: target.sessionId })).toMatchObject({
       modeRef: 'beta@1',

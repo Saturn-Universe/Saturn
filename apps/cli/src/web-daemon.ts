@@ -1,11 +1,15 @@
 import { main, type LocalProviders, type ArtifactSource } from '@saturn-universe/web-gateway/daemon';
 import { constants } from 'node:fs';
-import { lstat, open } from 'node:fs/promises';
+import { ensureHost } from './host-launcher.js';
+import { ensureHostWorkspace } from './host-command.js';
+import { lstat, open, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { listDeliveries, readDelivery, fingerprint } from '@saturn-universe/storage/deliverables';
 import { sandboxDirectoryExists, workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { OrgError } from '@saturn-universe/web-gateway/org';
 import {
+  atomicWriteText,
+  saturnHomeDir,
   isLoopbackProviderEndpoint,
   NO_PROVIDER_CREDENTIAL,
   normalizeProviderBaseUrl,
@@ -14,7 +18,30 @@ import {
 
 // The browser cannot choose a credential ref or configuration path. Use the
 // same atomic, locked writer as the terminal without probing external services.
+const rootsFile = path.join(saturnHomeDir(), 'web-workspaces.json');
 const providers: LocalProviders = {
+  async pickFolder(signal) {
+    return (await import('./workspace-picker.js')).chooseWorkspaceFolder(signal);
+  },
+  async savedRoots() {
+    const roots: unknown = JSON.parse(
+      await readFile(rootsFile, 'utf8').catch((e: NodeJS.ErrnoException) => {
+        if (e.code === 'ENOENT') return '[]';
+        throw e;
+      }),
+    );
+    if (!Array.isArray(roots) || !roots.every((r) => typeof r === 'string' && path.isAbsolute(r)))
+      throw Error();
+    return roots;
+  },
+  async activate(root, remember) {
+    await ensureHost(root, { detach: true });
+    await ensureHostWorkspace(root);
+    if (remember) {
+      const roots = await providers.savedRoots!();
+      if (!roots.includes(root)) await atomicWriteText(rootsFile, JSON.stringify([...roots, root]), 0o600);
+    }
+  },
   async extensions(body) {
     return (await import('./web-extensions.js')).webExtensions(body);
   },

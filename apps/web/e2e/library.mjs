@@ -11,12 +11,23 @@ export async function exerciseLibrary(page) {
     await button('Actions for ' + name).click();
     await page.getByRole('menuitem', { name: label, exact: true }).click();
   };
-  await button('Actions for Please say hello.').click();
+  await button('Actions for Hello from Saturn').click();
   await page.getByRole('menuitem', { name: 'Rename' }).click();
+  await button('Generate title').click();
+  await page.waitForFunction(
+    () => document.querySelector('.library-form input')?.value === 'Approval handled complete.',
+  );
   await page.getByLabel('Session title').fill(name);
   await button('Save').click();
   await row.waitFor();
   const search = page.getByRole('searchbox');
+  await search.focus();
+  assert.ok(
+    await search.evaluate((el) => {
+      const css = getComputedStyle(el);
+      return parseFloat(css.outlineOffset) + parseFloat(css.outlineWidth) <= 0;
+    }),
+  );
   await search.fill('not-an-existing-session');
   await row.waitFor({ state: 'hidden' });
   await search.fill('weekly');
@@ -27,7 +38,7 @@ export async function exerciseLibrary(page) {
   const file = await pending;
   assert.equal(file.suggestedFilename(), name + '.md');
   assert.match(await readFile(await file.path(), 'utf8'), /Streaming from loopback complete/);
-  await open('Move to project');
+  await open('Pin');
   await page.locator('.library-project-items').getByText(name).waitFor();
   await open('Archive');
   await row.waitFor({ state: 'hidden' });

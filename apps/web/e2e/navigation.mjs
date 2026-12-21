@@ -167,6 +167,7 @@ try {
     await button('Toggle theme').click();
   }
   await page.setViewportSize({ width: 320, height: 568 });
+  await page.locator('.navigation-drawer').waitFor({ state: 'attached' });
   await page.locator('.inspection').waitFor({ state: 'detached' });
   const starter = await page.locator('.starters button').last().boundingBox();
   const composer = await page.locator('.composer').boundingBox();

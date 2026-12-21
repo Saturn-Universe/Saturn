@@ -209,6 +209,7 @@ const config = z.strictObject({
   toolSetVersion: id,
   streamText: z.boolean().optional(),
   workerReasoningEffort: id.optional(),
+  disabledMcpServers: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
   disabledSkills: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
   limits: z
     .strictObject({
@@ -313,6 +314,7 @@ const commandSchema = z.discriminatedUnion('type', [
   z
     .strictObject({
       type: z.literal('session.update'),
+      expectedTitle: z.string().max(256).optional(),
       sessionId: brandedId<'session'>(),
       title: z
         .string()
@@ -326,6 +328,7 @@ const commandSchema = z.discriminatedUnion('type', [
     .refine(({ title, folder }) => title !== undefined || folder !== undefined),
   z.strictObject({
     type: z.literal('session.list'),
+    modeRef: z.string().max(129).regex(contextExtensionRefPattern).optional(),
     folder: z.enum(['active', 'archived', 'removed', 'all']).optional(),
     search: z.string().trim().max(256).optional(),
     workspaceId: brandedId<'workspace'>().optional(),
@@ -345,6 +348,7 @@ const commandSchema = z.discriminatedUnion('type', [
     after: position,
     limit: z.number().int().min(1).max(MAX_RUN_PROGRESS_PAGE_SIZE),
     interactive: z.boolean().optional(),
+    subscribe: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal('session.queue'),
@@ -428,6 +432,7 @@ const commandSchema = z.discriminatedUnion('type', [
   }),
   z.strictObject({
     type: z.literal('run.submit'),
+    autoTitle: z.string().min(1).max(256).optional(),
     input: z.strictObject({
       workspaceId: brandedId<'workspace'>(),
       sessionId: brandedId<'session'>(),

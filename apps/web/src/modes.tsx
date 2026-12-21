@@ -216,7 +216,10 @@ export function ModeList({
     else if (row.offsetTop + row.offsetHeight > list.scrollTop + list.clientHeight)
       list.scrollTop = row.offsetTop + row.offsetHeight - list.clientHeight;
   }, [index, navigating, size]);
-  const hint = t('Only new chats use this mode.', '仅影响新对话，已有会话保持原 Mode。');
+  const hint = t(
+    'Switch modes to see their chats. Existing chats stay in their own mode.',
+    '切换后只显示该 Mode 的对话，已有对话不会移动。',
+  );
   return (
     <div className={'mode-catalog' + (quick ? ' quick-modes' : '')}>
       {!quick && (

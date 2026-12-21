@@ -4,7 +4,15 @@ export async function exerciseTaskSync({ browser, page, cli, taskId, send, seen 
   const button = (p, name) => p.getByRole('button', { name, exact: true });
   const detail = (p) => p.locator('[data-task-detail]');
   const settings = (p) => detail(p).getByRole('tab', { name: 'Settings', exact: true }).click();
+  const selectCompetition = async (p) => {
+    await p.locator('.mode-launch').waitFor();
+    if ((await p.locator('.app-shell').getAttribute('data-mode')) !== 'ctf@1') {
+      await p.locator('.mode-launch').click();
+      await p.locator('.mode-name').filter({ hasText: 'ctf@1' }).click();
+    }
+  };
   const open = async (p) => {
+    await selectCompetition(p);
     await button(p, 'Tasks').click();
     await p
       .locator('[data-task-id="' + taskId + '"] [data-task-session]')
@@ -21,7 +29,7 @@ export async function exerciseTaskSync({ browser, page, cli, taskId, send, seen 
   await stale.fill('Stale edit');
   await open(page);
   await detail(page).getByLabel('Task name').fill('Final report');
-  await page.getByRole('button', { name: /Model roles/ }).click();
+  await page.getByRole('tab', { name: /Model roles/ }).click();
   async function choose(label, name) {
     await detail(page)
       .getByRole('button', { name: new RegExp('^' + label + ' ·') })
@@ -32,9 +40,13 @@ export async function exerciseTaskSync({ browser, page, cli, taskId, send, seen 
   await choose('Main reasoning', /medium/);
   await choose('Worker model', /secondary\/worker/);
   await choose('Worker reasoning', /high/);
-  await button(page, 'Advanced settings').click();
+  await page.getByRole('tab', { name: 'Advanced settings' }).click();
   await page.getByLabel('Token limit per run').fill('100000');
   await page.getByLabel('Turn limit per run').fill('12');
+  assert.equal(await page.getByLabel('Compaction threshold').getAttribute('placeholder'), '0.78');
+  await page.getByLabel('Compaction threshold').fill('0.7');
+  await page.getByLabel('Concurrent workers').fill('2');
+  await page.getByLabel('Parallel tools').fill('3');
   const saving = page.waitForResponse(
     (r) => r.url().endsWith('/api/tasks') && r.request().postDataJSON().task,
   );
@@ -43,7 +55,7 @@ export async function exerciseTaskSync({ browser, page, cli, taskId, send, seen 
   await button(other, 'Save changes').click();
   await button(other, 'Reload tasks').click();
   await other.waitForFunction(() => document.querySelector('.task-form input')?.value === 'Final report');
-  await button(other, 'Model roles').click();
+  await other.getByRole('tab', { name: 'Model roles' }).click();
   await detail(other)
     .getByRole('button', { name: /Worker reasoning · high/ })
     .waitFor();
@@ -59,7 +71,9 @@ export async function exerciseTaskSync({ browser, page, cli, taskId, send, seen 
   assert.equal(input.profile, 'local/large');
   assert.equal(input.workerProfile, 'secondary/worker');
   assert.equal(input.config.workerReasoningEffort, 'high');
-  assert.deepEqual(input.config.limits, { maxTotalTokens: 100000, maxTurns: 12 });
+  assert.equal(input.config.teamMaxConcurrency, 2);
+  assert.deepEqual(input.config.compaction, { thresholdRatio: 0.7 });
+  assert.deepEqual(input.config.limits, { maxTotalTokens: 100000, maxTurns: 12, maxParallelTools: 3 });
   assert.equal((await cli('wait', run, '--timeout-ms', '15000')).status, 'completed');
   assert.equal(seen.at(-1).effort, 'medium');
   assert.equal(seen.at(-1).model, 'large');
@@ -94,6 +108,8 @@ export async function exerciseTaskSync({ browser, page, cli, taskId, send, seen 
   const fresh = await browser.newPage({ locale: 'en-US' });
   fresh.setDefaultTimeout(12000);
   await fresh.goto((await cli('web')).webLogin.url);
+  await fresh.locator('.workspace-launch').filter({ hasText: 'second-workspace' }).waitFor();
+  await selectCompetition(fresh);
   await button(fresh, 'Tasks').click();
   await fresh.locator('article').filter({ hasText: 'Older browser group' }).waitFor();
   await fresh.locator('article').filter({ hasText: 'Final report' }).waitFor();

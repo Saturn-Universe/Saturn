@@ -241,6 +241,10 @@ const webLayer = modeWebWorkspaceSchema.partial().extend({
     .strictObject({
       default_view: webSettings.defaultView,
       compact: webSettings.compact,
+      wiki_library: z
+        .string()
+        .regex(/^[a-z0-9][a-z0-9_-]{0,63}$/)
+        .optional(),
     })
     .optional(),
 });

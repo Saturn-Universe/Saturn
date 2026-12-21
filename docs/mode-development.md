@@ -379,6 +379,25 @@ settings = { default_view = "summary", compact = false }
 
 The Host validates 1–12 ordered entries. Each ID must be unique and match `^[a-z][a-z0-9_-]{0,47}$`. Use plain text labels of 1–64 characters. The browser supplies a conversation tab if omitted. Overview shows the current agent, latest Run and loaded message count. Activity shows up to 50 recent entries from the selected conversation's loaded history.
 
+A Mode can opt into the competition workspace by declaring a `competitions` view. Its sidebar uses that Mode's label and the remaining resource entries in declaration order. Omit entries to leave them out. The competition workspace supplies its own conversation, orbit, outputs and settings tabs. Use the conversation layout above for general-purpose work.
+
+```toml
+[modes."events@1".web]
+version = 1
+views = [
+  { id = "events", component = "competitions", label = "Events" },
+  { id = "docs", component = "knowledge", label = "Library" },
+  { id = "skills", component = "skills", label = "Skills" },
+  { id = "services", component = "mcp", label = "Services" },
+  { id = "queue", component = "queue", label = "Queue" },
+  { id = "files", component = "files", label = "Files" },
+  { id = "usage", component = "usage", label = "Usage" },
+]
+settings = { default_view = "events", wiki_library = "team-notes" }
+```
+
+For local Web access, `wiki_library` names a Knowledge Wiki library registered in `SATURN_HOME/knowledge/libraries.json`. The user setting takes precedence over the bundle. Omit it to follow the workspace selection, the Mode's Knowledge Wiki root or the local `.saturn-wiki`, in that order. The Web selection leaves the plugin's write destination unchanged.
+
 Settings inherit through the Mode configuration layers. For example, a workspace can override only `compact` under `[modes."review@1".web.settings]`. The view settings dialog overrides those defaults for the current browser, identity, workspace and Mode. Reset restores the effective Mode defaults. These display preferences leave Run configuration unchanged.
 
 Unknown fields invalidate the affected Web declaration. Unsupported components are skipped. Without a usable v1 declaration the standard conversation remains available. A missing opening view falls back to the Mode default or conversation. Older Modes need no changes.

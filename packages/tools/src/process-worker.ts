@@ -1,3 +1,8 @@
+// Concurrent taskkill /T calls can take over 3s on Windows. Reserve time for
+// child exit, journal flush and the IPC reply inside shell's 5s abort grace.
+export const windowsStopReplyMs = 4650;
+const windowsTreeKillMs = windowsStopReplyMs - 550;
+
 // Run the same supervisor from source tests and packaged builds.
 export const processWorkerSource = String.raw`
 const fs = require('node:fs');
@@ -15,6 +20,7 @@ let capture, pendingWrite, dirty = false;
 const sockets = new Set();
 const appliedWrites = new Map();
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+let stopWindowsTree;
 function currentRecord() {
   return {
     ...record, stdout: stdout.toString('base64'), stderr: stderr.toString('base64'),
@@ -195,19 +201,22 @@ async function stop(reason) {
     }
     let confirmed = false;
     if (process.platform === 'win32') {
-      if (child.exitCode !== null || child.signalCode !== null) {
+      if (stopWindowsTree) {
+        confirmed = await stopWindowsTree().catch(() => false);
+        if (!confirmed && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      } else if (child.exitCode !== null || child.signalCode !== null) {
         confirmed = true;
       } else {
         // taskkill owns Windows descendants. It cannot prove termination inside WSL.
         confirmed = await new Promise(resolve => {
           const killer = spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-          const timeout = setTimeout(() => { killer.kill(); resolve(false); }, 3000);
+          const timeout = setTimeout(() => { killer.kill(); resolve(false); }, ${windowsTreeKillMs});
           killer.once('error', () => { clearTimeout(timeout); resolve(false); });
           killer.once('close', code => { clearTimeout(timeout); resolve(code === 0); });
         });
-        if (!record.stopCommand && path.basename(record.program).toLowerCase() === 'wsl.exe') confirmed = false;
         if (!confirmed && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       }
+      if (!record.stopCommand && path.basename(record.program).toLowerCase() === 'wsl.exe') confirmed = false;
     } else {
       if ((child.exitCode === null && child.signalCode === null) || groupAlive()) {
         try { process.kill(-child.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') record.stopError = error.message; }
@@ -298,6 +307,13 @@ async function launch() {
   record.supervisorPid = process.pid;
   if (!(await persist())) return failStart(new Error('Could not publish the process supervisor endpoint'));
   if (shuttingDown) return;
+  if (process.platform === 'win32' && !record.nativeWorkspace) {
+    const { createWindowsJob } = await import(process.argv[3]);
+    if (shuttingDown) return;
+    const job = createWindowsJob();
+    if (job?.assign()) stopWindowsTree = job.stop;
+    else job?.close();
+  }
   try {
     child = spawn(record.program, record.args, { cwd: record.cwd, env: record.env, shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
   } catch (error) {

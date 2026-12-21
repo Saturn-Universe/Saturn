@@ -63,9 +63,10 @@ try {
   await page.goto(webLogin.url);
   assert.equal(page.url(), new URL(webLogin.url).origin + '/');
   const keys = ['fixture-only-key-one', 'fixture-only-key-two'];
-  const manager = page.locator('.provider-manager');
-  const click = (name) => manager.getByRole('button', { name, exact: true }).click();
-  const field = (name) => manager.locator('[name="' + name + '"]');
+  const manager = page.locator('section.provider-manager');
+  const editor = page.locator('.editor-dialog');
+  const click = (name) => page.getByRole('button', { name, exact: true }).click();
+  const field = (name) => editor.locator('[name="' + name + '"]');
   const endpointPath = '/api/local/providers';
   const providerID = 'browser-test';
   const expectNoKey = (text) => {
@@ -91,11 +92,17 @@ try {
     assert.equal(result.saved, true);
     assert.equal(result.restartRequired, false);
     assert.equal(result.workspaces[0].state, 'applied');
-    await manager.locator('form').waitFor({ state: 'detached' });
+    await editor.locator('form').waitFor({ state: 'detached' });
     expectNoKey(await manager.innerHTML());
     return list.providers;
   }
   assert.deepEqual(await open(), []);
+  await click('Add provider');
+  await editor.waitFor();
+  assert.equal(await manager.isVisible(), true);
+  await page.keyboard.press('Escape');
+  await editor.waitFor({ state: 'detached' });
+  await page.waitForFunction(() => document.activeElement?.closest('.pm-head'));
   await click('Add provider');
   await field('id').fill(providerID);
   await field('baseURL').fill(endpoint);

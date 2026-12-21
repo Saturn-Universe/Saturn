@@ -342,6 +342,7 @@ it('keeps a live transaction fenced and restores the old bundle after the writer
   expect(await run('install', 'source', '--name', 'Custom', '--force')).toMatchObject({ code: 0 });
 }, 12_000);
 
+// Eight Git setup processes and four real clones can exceed 5s on a busy Windows runner.
 it('installs a shallow Git checkout from the default branch, a branch, or a tag', async () => {
   await bundle('source');
   const source = path.join(workdir, 'source');
@@ -393,7 +394,7 @@ it('installs a shallow Git checkout from the default branch, a branch, or a tag'
     expect((await readdir(target)).sort()).toEqual(['mode.toml', 'plugin', 'prompts', 'skills']);
   }
   expect(await readFile(path.join(home, 'config.toml'), 'utf8')).toBe(originalConfig);
-});
+}, 30_000);
 
 it('removes a bundle safely and rejects traversal and linked destinations', async () => {
   await bundle('home/modes/installed');

@@ -238,7 +238,12 @@ const libraryFile = options.filename + '.library.sqlite';
 const libraries = new WeakSet<typeof db>();
 function library(create = false) {
   if (libraries.has(db)) return true;
-  if (!create && !existsSync(libraryFile)) return false;
+  if (!existsSync(libraryFile)) {
+    if (!create) return false;
+    // ATTACH inherits the existing journal's fileMustExist flag after restart.
+    // Create only the sidecar, keeping the journal's open flags unchanged.
+    new Sqlite(libraryFile).close();
+  }
   db.prepare('ATTACH DATABASE ? AS library').run(libraryFile);
   db.exec(`CREATE TABLE IF NOT EXISTS library.session_display (
     session_id TEXT PRIMARY KEY, title TEXT NOT NULL,
@@ -582,8 +587,11 @@ const commands = {
   snapshot: () => ({ generation, state: transferableProjection(state) }),
   sessionHistory: (command: Parameters<typeof readSessionHistory>[3]) =>
     readSessionHistory(db, state, generation, command),
-  sessionList: (command: Parameters<typeof readSessionList>[3], sessionIds?: readonly string[]) =>
-    readSessionList(db, state, generation, command, sessionIds, library()),
+  sessionList: (
+    command: Parameters<typeof readSessionList>[3],
+    sessionIds?: readonly string[],
+    defaultModeRef?: string,
+  ) => readSessionList(db, state, generation, command, sessionIds, library(), defaultModeRef),
   sessionUpdate(command: Extract<HostCommand, { type: 'session.update' }>) {
     const { sessionId, title, folder } = command;
     const session = state.sessions[sessionId];
@@ -593,6 +601,11 @@ const commands = {
     return db
       .transaction(() => {
         requireWriteLease();
+        if (
+          command.expectedTitle !== undefined &&
+          (displayTitle(sessionId) ?? session.title) !== command.expectedTitle
+        )
+          throw new RuntimeError('TITLE_CHANGED', 'Session was renamed');
         const row = db
           .prepare(
             `INSERT INTO library.session_display(session_id,title,folder)

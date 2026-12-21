@@ -1,5 +1,6 @@
 import {
   agentExecutionRole,
+  DEFAULT_MODE_REF,
   DEFAULT_SESSION_EXPORT_LIMIT,
   DEFAULT_SESSION_LIST_LIMIT,
   eventPositionCodec,
@@ -1214,6 +1215,7 @@ export function readSessionList(
   command: Extract<HostCommand, { type: 'session.list' }>,
   sessionIds?: readonly string[],
   library = false,
+  defaultModeRef: string = DEFAULT_MODE_REF,
 ): readonly SessionListItem[] {
   const { workspaceId } = command;
   const limit = Math.max(1, Math.min(command.limit ?? DEFAULT_SESSION_LIST_LIMIT, MAX_SESSION_LIST_LIMIT));
@@ -1223,6 +1225,23 @@ export function readSessionList(
   const title = library ? 'COALESCE(d.title,s.title)' : 's.title';
   const folder = library ? "COALESCE(d.folder,'active')" : "'active'";
   const target = command.folder === 'all' ? undefined : command.folder;
+  // Use the session stream index, not a scan of the conversation's message events.
+  // Explicit selections supersede historical Runs. Empty legacy sessions have a placeholder binding.
+  const modeFilter = command.modeRef
+    ? ` AND COALESCE(
+    (SELECT COALESCE(json_extract(e.payload_json,'$.modeRef'),json_extract(e.payload_json,'$.session.modeRef'))
+     FROM events_decoded e WHERE e.scope_kind='session' AND e.stream_id=s.session_id
+       AND +e.event_type IN ('session.created','session.mode.selected')
+     ORDER BY e.stream_seq DESC LIMIT 1),
+    (SELECT json_extract(ra.config_json,'$.modeRef') FROM run_agents ra
+     WHERE ra.generation=s.generation AND ra.role='main' AND ra.run_id=(
+       SELECT r.run_id FROM runs r WHERE r.generation=s.generation AND r.session_id=s.session_id
+       ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1)),
+    (SELECT NULLIF(a.mode_ref,'m1') FROM session_agent_bindings b
+     JOIN agents a ON a.generation=b.generation AND a.agent_id=b.agent_id
+     WHERE b.generation=s.generation AND b.session_id=s.session_id AND b.role='main'),
+    ?) = ?`
+    : '';
   const folderFilter = target ? ' AND ' + folder + '=?' : '';
   const searchFilter = command.search ? ' AND instr(lower(' + title + '),lower(?))>0' : '';
   const parameters = [
@@ -1231,6 +1250,7 @@ export function readSessionList(
     ...(sessionIds ? [JSON.stringify(sessionIds)] : []),
     ...(target ? [target] : []),
     ...(command.search ? [command.search] : []),
+    ...(command.modeRef ? [defaultModeRef, command.modeRef] : []),
     limit,
     command.offset ?? 0,
   ];
@@ -1242,7 +1262,7 @@ export function readSessionList(
       `SELECT s.session_id, s.workspace_id, ${title} AS title, ${folder} AS folder, s.status, s.created_at,
          COALESCE((${updated}), s.created_at) AS updated_at
        FROM sessions s ${join}
-       WHERE s.generation = ?${workspaceFilter}${sessionFilter}${folderFilter}${searchFilter}
+       WHERE s.generation = ?${workspaceFilter}${sessionFilter}${folderFilter}${searchFilter}${modeFilter}
        ORDER BY updated_at DESC, s.rowid DESC
        LIMIT ? OFFSET ?`,
     )
@@ -1302,7 +1322,9 @@ export function readSessionList(
     const latestRunStatus = typeof latestRun?.status === 'string' ? latestRun.status : undefined;
     const persistedMode = selectedMode?.get(id)?.mode_ref;
     const selectedModeRef =
-      state?.sessions[id]?.modeRef ?? (typeof persistedMode === 'string' ? persistedMode : undefined);
+      command.modeRef ??
+      state?.sessions[id]?.modeRef ??
+      (typeof persistedMode === 'string' ? persistedMode : undefined);
     const runMode =
       !selectedModeRef && latestRunId
         ? (runModeStmt.get(generation, latestRunId) as { mode_ref?: string } | undefined)

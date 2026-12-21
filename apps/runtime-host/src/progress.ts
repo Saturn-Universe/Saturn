@@ -32,6 +32,10 @@ import type { SqliteStore } from '@saturn-universe/storage';
 import { encodeRunProgressLiveAgent, maxFrameBytes } from '@saturn-universe/protocol';
 
 export function createLiveText() {
+  const listeners = new Set<(id: RunId) => void>();
+  function notify(id: RunId) {
+    for (const listener of listeners) listener(id);
+  }
   type AgentSnapshot = Omit<LiveAgentTelemetry, 'memberId'>;
   const agents = new Map<RunId, Map<AgentSessionId, { turnId: TurnId; snapshot: AgentSnapshot }>>();
   const retainedBySession = new Map<AgentSessionId, AgentContextMetrics>();
@@ -67,6 +71,10 @@ export function createLiveText() {
     return merged;
   };
   return {
+    subscribe(listener: (id: RunId) => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
     update(input: AgentInput, { reasoningDelta, resetReasoning, ...patch }: LiveAgentUpdate) {
       const { runId, agentSessionId, turnId } = input;
       let active = agents.get(runId);
@@ -92,6 +100,7 @@ export function createLiveText() {
           Object.entries(next).filter(([, value]) => value !== undefined),
         ) as AgentSnapshot,
       });
+      notify(runId);
     },
     clearAgent({ runId, agentSessionId, turnId }: AgentInput) {
       const active = agents.get(runId);
@@ -126,6 +135,7 @@ export function createLiveText() {
       draft.parts.set(delta.index, (draft.parts.get(delta.index) ?? '') + text);
       draft.length += text.length;
       draft.revision++;
+      notify(input.runId);
     },
     clear(requestId: RequestId) {
       drafts.delete(requestId);

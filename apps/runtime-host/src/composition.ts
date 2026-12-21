@@ -100,7 +100,7 @@ import { executionTarget, primaryRole } from './cordis/scoped-layers.js';
 import type { ContributionTarget } from './cordis/scoped-layers.js';
 import { resolveActiveMode, resolveModeToolLayers } from './modes.js';
 import { resolveDefaultReasoning, resolveRunDefaults, resolveWorkerReasoning } from './provider-catalog.js';
-import { explicitTimingLimits, hardLimits, readConfiguredWorker } from './run-budget.js';
+import { explicitTimingLimits, hardLimits, readConfiguredWorker, resolveRunBudget } from './run-budget.js';
 import { resolveWebSearchKey } from './user-config.js';
 
 type RuntimeOptions = {
@@ -170,6 +170,7 @@ export async function composeRuntime(
     rootUri: pathToFileURL(root).href,
   };
   const shared: SharedHostServices = {
+    defaultModeRef: activeMode.ref,
     snapshots: await providerSnapshots(root, options, secrets),
     hostConfiguration,
     dependencies,
@@ -184,7 +185,7 @@ export async function composeRuntime(
       run: (cleanup) => (sandboxCleanup ??= cleanup()),
     },
   };
-  return createSessionModeRuntime({
+  const runtime = await createSessionModeRuntime({
     snapshots: shared.snapshots,
     store,
     activeMode,
@@ -194,9 +195,11 @@ export async function composeRuntime(
     mount: (mode, workers, plugins) =>
       composeModeRuntime(store, root, { ...options, mode }, diagnosticDestination, shared, workers, plugins),
   });
+  return Object.assign(runtime, { subscribeLive: shared.liveProgress.subscribe });
 }
 
 type SharedHostServices = {
+  defaultModeRef: string;
   snapshots: ProviderSnapshots;
   hostConfiguration: Awaited<ReturnType<typeof loadHostConfiguration>>;
   dependencies: Parameters<typeof createCommandHandler>[0];
@@ -279,7 +282,7 @@ async function assembleRuntime(
   // those environment variables resolve the current value on demand.
   for (const ref of shared.snapshots.current.credentials.keys()) otherValues.delete(ref.slice(4));
   const logger = createHostLogger(secrets, diagnosticDestination);
-  const { activeMode, availableModes, modeBudget, pluginToolGrants } = resolveActiveMode(
+  const { activeMode, availableModes, modeBudget, budgetFor, pluginToolGrants } = resolveActiveMode(
     catalog,
     options.mode,
   );
@@ -585,6 +588,39 @@ async function assembleRuntime(
     saturnHooks: hookRegistry,
   } = hostContext.ctx;
   const { gateway, resolveFrozenModel } = saturnModel;
+  const modeTuning = Object.fromEntries(
+    availableModes.map((mode) => {
+      const limits = resolveRunBudget(catalog?.runDefaults, budgetFor(mode.ref));
+      const ceiling = mode.team?.maxConcurrency ?? mode.team?.defaultConcurrency ?? defaultTeamConcurrency;
+      const fields = Object.entries({
+        limits: {
+          maxTotalTokens: limits.maxTotalTokens,
+          maxTurns: limits.maxTurns ?? 0,
+          maxParallelTools: limits.maxParallelTools,
+          maxToolCalls: limits.maxToolCalls,
+          ...Object.fromEntries(
+            Object.keys(mode.limits ?? {}).map((k) => [k, limits[k as keyof typeof limits] ?? 0]),
+          ),
+        },
+        retry: mode.retry,
+        compaction: mode.compaction,
+        team: { teamMaxConcurrency: ceiling },
+      }).flatMap(([group, values]) =>
+        Object.entries(values ?? {}).map(([key, value]) => ({
+          group: group as 'limits' | 'retry' | 'team' | 'compaction',
+          key,
+          value: value as number | string | boolean,
+          ...(group === 'limits'
+            ? { max: hardLimits[key as keyof typeof hardLimits] }
+            : group === 'team'
+              ? { max: ceiling }
+              : {}),
+        })),
+      );
+      return [mode.ref, fields] as const;
+    }),
+  );
+
   const { composer } = saturnContext;
   const { registry } = tools;
   const admission = createCommandHandler(dependencies);
@@ -1629,6 +1665,7 @@ async function assembleRuntime(
           description: activeMode.description,
         },
         ...(pluginCommands.length ? { pluginCommands } : {}),
+        modeTuning,
         availableModes: availableModes.map(
           ({ ref, displayName, description, remoteWrite, diffSidebar, webWorkspace }) => ({
             ...(webWorkspace ? { webWorkspace } : {}),
@@ -1986,6 +2023,9 @@ async function assembleRuntime(
               ? { ...responseDefaults, ...(modeReasoning ? { reasoning: modeReasoning } : {}) }
               : defaultConfig.responses);
           const workerReasoning = (restInputConfig.responses ?? defaultConfig.responses).reasoning ?? null;
+          const modeConcurrency =
+            activeMode.team?.maxConcurrency ?? activeMode.team?.defaultConcurrency ?? defaultTeamConcurrency;
+          const ceiling = Math.min(modeConcurrency, restInputConfig.teamMaxConcurrency ?? modeConcurrency);
           const selectedConfig: RunConfig = {
             ...defaultConfig,
             ...restInputConfig,
@@ -2031,16 +2071,15 @@ async function assembleRuntime(
             ...(activeMode.team?.maxActiveDepth1 !== undefined
               ? { teamMaxActiveDepth1: activeMode.team.maxActiveDepth1 }
               : {}),
-            teamDefaultConcurrency: activeMode.team?.defaultConcurrency ?? defaultTeamConcurrency,
+            teamDefaultConcurrency: previous
+              ? (activeMode.team?.defaultConcurrency ?? defaultTeamConcurrency)
+              : Math.min(ceiling, activeMode.team?.defaultConcurrency ?? defaultTeamConcurrency),
             ...(previous
               ? activeMode.team?.maxConcurrency !== undefined
                 ? { teamMaxConcurrency: activeMode.team.maxConcurrency }
                 : {}
               : {
-                  teamMaxConcurrency:
-                    activeMode.team?.maxConcurrency ??
-                    activeMode.team?.defaultConcurrency ??
-                    defaultTeamConcurrency,
+                  teamMaxConcurrency: ceiling,
                 }),
             model,
             ...(workerModel ? { workerModel } : {}),
@@ -2558,6 +2597,7 @@ async function assembleRuntime(
         return (await store.sessionList(
           command,
           actor ? request.memberScope?.sessionIds : undefined,
+          shared.defaultModeRef,
         )) as unknown as JsonValue;
       case 'session.export': {
         const { toolCredentials, ...page } = await store.sessionExport(command);

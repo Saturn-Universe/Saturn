@@ -5,6 +5,7 @@ import path from 'node:path';
 import { RuntimeError } from '@saturn-universe/core';
 import type { AgentSessionId, RunId, SandboxReadonlyMount, ToolObservation } from '@saturn-universe/core';
 import { isContainedPath, relativePathWithin } from './path-containment.js';
+import { createWindowsJob } from './windows-job.js';
 import { processEnvironment } from './process-manager.js';
 import type { ProcessStartInput } from './process-manager.js';
 import type { ProcessOutput } from './process-output.js';
@@ -207,6 +208,7 @@ export async function runBoundedHostProcess(
 ): Promise<ToolObservation> {
   signal.throwIfAborted();
   let child: ReturnType<typeof spawn>;
+  const job = createWindowsJob();
   try {
     child = spawn(program, [...args], {
       cwd,
@@ -217,6 +219,7 @@ export async function runBoundedHostProcess(
       stdio: stdin !== undefined ? ['pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
     });
   } catch (error) {
+    job?.close();
     return {
       outcome: {
         status: 'error',
@@ -229,6 +232,7 @@ export async function runBoundedHostProcess(
       effect: 'none',
     };
   }
+  const assigned = child.pid && job?.assign(child.pid);
   return new Promise<ToolObservation>((resolve) => {
     let launched = false;
     let settled = false;
@@ -240,6 +244,7 @@ export async function runBoundedHostProcess(
     ) => {
       if (settled) return;
       settled = true;
+      job?.close();
       clearTimeout(timer);
       signal.removeEventListener('abort', abort);
       await spillWrite;
@@ -259,7 +264,10 @@ export async function runBoundedHostProcess(
       if (stopping || settled) return;
       stopping = true;
       void (async () => {
-        const terminationConfirmed = await terminateProcessTree(child.pid, program);
+        const terminationConfirmed =
+          assigned && job
+            ? (await job.stop().catch(() => false)) && path.basename(program).toLowerCase() !== 'wsl.exe'
+            : await terminateProcessTree(child.pid, program);
         if (!terminationConfirmed && child.exitCode === null && child.signalCode === null)
           child.kill('SIGKILL');
         // Windows can finish taskkill before the target exits and releases its working directory.

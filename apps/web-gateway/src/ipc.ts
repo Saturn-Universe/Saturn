@@ -117,3 +117,30 @@ export async function exchangeHostCommand(
     });
   });
 }
+
+export async function* streamProgress(root: string, command: unknown, signal: AbortSignal) {
+  const requestId = randomUUID();
+  const request = decodeCommand(
+    JSON.stringify({ protocolVersion: 1, requestId, commandId: requestId, command }),
+  );
+  const socket = connect({ path: resolveHostEndpoint(root).endpoint, signal });
+  const reader = new IpcFrameReader(maxReplyBodyBytes);
+  socket.setEncoding('utf8');
+  try {
+    socket.write(encodeIpcFrame(request));
+    for await (const chunk of socket) {
+      reader.append(String(chunk));
+      for (;;) {
+        const frame = reader.take();
+        if (frame === undefined) break;
+        if (frame === null) throw Error('Invalid progress frame');
+        const reply = decodeReply(frame);
+        if (reply.requestId !== requestId) throw Error('Invalid progress response');
+        yield reply;
+      }
+    }
+    throw Error('Host disconnected');
+  } finally {
+    socket.destroy();
+  }
+}

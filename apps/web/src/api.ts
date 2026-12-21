@@ -59,7 +59,7 @@ export interface Identity {
   providers?: ProviderChoice[];
 }
 export type Auth =
-  | { mode: 'local'; authenticated: boolean; workspaces?: string[] }
+  | { mode: 'local'; authenticated: boolean; localWorkspaces?: boolean; workspaces?: string[] }
   | { mode: 'org'; authenticated: false }
   | { mode: 'org'; authenticated: true; member: Identity };
 
@@ -96,7 +96,17 @@ export interface HistoryMessage {
 export interface WorkspaceView {
   id: string;
   label: string;
-  component: 'conversation' | 'activity' | 'overview';
+  component:
+    | 'conversation'
+    | 'activity'
+    | 'overview'
+    | 'competitions'
+    | 'knowledge'
+    | 'skills'
+    | 'mcp'
+    | 'queue'
+    | 'files'
+    | 'usage';
 }
 export interface Mode {
   webWorkspace?: {
@@ -108,6 +118,10 @@ export interface Mode {
   displayName: string;
 }
 export interface HostInfo {
+  modeTuning?: Record<
+    string,
+    { group: string; key: string; value: number | string | boolean; max?: number }[]
+  >;
   providerReload?: { generation: number; state: 'applied' | 'failed' };
   skills?: string[];
   discoveredSkills?: { name: string; ref?: string; description: string; scope: string }[];
@@ -141,6 +155,8 @@ export interface Assignment {
   turnId?: string;
 }
 export interface Agent extends Metrics {
+  requestId?: string;
+  reasoningSummary?: string;
   memberId?: string;
   phase?: string;
   currentTool?: string;
@@ -162,7 +178,7 @@ export interface Progress {
   status: string;
   cursor: string;
   hasMore: boolean;
-  draft?: { text: string };
+  draft?: { text: string; requestId?: string; revision?: number };
   liveAgents?: Record<string, Agent>;
   telemetry?: Record<string, Metrics>;
   pendingApprovals?: Approval[];
@@ -180,6 +196,7 @@ export const working = (status: string | undefined) =>
 export function follow(
   subscriptions: () => Array<{
     subscriptionId: string;
+    modeRef?: string;
     workspaceRoot?: string;
     runId?: string;
     after?: string;
@@ -229,4 +246,19 @@ export function follow(
       else socket.close();
     }
   };
+}
+
+export async function modeSessions(
+  root: string,
+  modeRef: string | undefined,
+  offset = 0,
+  folder = 'active',
+  search = '',
+) {
+  if (!modeRef) return [];
+  const { result } = await rpc<Session[]>(
+    { type: 'session.list', modeRef, folder, ...(search ? { search } : {}), offset, limit: 30 },
+    root ? { workspaceRoot: root } : {},
+  );
+  return result;
 }

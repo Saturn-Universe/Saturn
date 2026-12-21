@@ -15,8 +15,10 @@ import { ProcessOutput } from '../src/process-output.js';
 import { createWorkspaceTools } from '../src/workspace.js';
 
 vi.mock('../src/process-worker.js', async (importOriginal) => {
-  const { processWorkerSource } = await importOriginal<typeof import('../src/process-worker.js')>();
+  const { processWorkerSource, windowsStopReplyMs } =
+    await importOriginal<typeof import('../src/process-worker.js')>();
   return {
+    windowsStopReplyMs,
     processWorkerSource:
       String.raw`
 {
@@ -65,6 +67,18 @@ vi.mock('../src/process-worker.js', async (importOriginal) => {
       });
       return child;
     };
+  }
+  if (executionKey.endsWith('-windows-taskkill')) {
+    const builtin = process.getBuiltinModule;
+    process.getBuiltinModule = name => name === 'node:ffi' ? undefined : builtin(name);
+  }
+  if (executionKey === 'slow-windows-taskkill') {
+    const cp = require('node:child_process');
+    const spawn = cp.spawn;
+    cp.spawn = (program, args, options) =>
+      require('node:path').basename(program).toLowerCase() === 'taskkill.exe'
+        ? spawn(process.execPath, ['-e', 'setTimeout(() => process.kill(Number(process.argv[1])), 3200)', args[1]], options)
+        : spawn(program, args, options);
   }
   if (executionKey === 'fault-windows-taskkill') {
     const cp = require('node:child_process');
@@ -698,6 +712,24 @@ describe('durable process manager', () => {
     const additional = await manager.start({ ...input, cwd: root }, scope, 'same-run-continues');
     expect(additional.status).toBe('running');
   });
+
+  it.skipIf(process.platform !== 'win32')(
+    'waits for slow Windows tree termination before acknowledging a stop',
+    async () => {
+      const { root, manager } = await fixture();
+      const started = await manager.start(
+        { program: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'], cwd: root },
+        scope,
+        'slow-windows-taskkill',
+      );
+      await expect(manager.stop(started.processId, scope)).resolves.toMatchObject({
+        status: 'exited',
+        terminationConfirmed: true,
+      });
+      expect(() => process.kill(started.pid!, 0)).toThrow();
+    },
+    10000,
+  );
 
   it.skipIf(process.platform !== 'win32')(
     'kills the direct child but preserves unknown tree status when Windows tree termination is unavailable',

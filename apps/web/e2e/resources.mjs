@@ -10,7 +10,22 @@ try {
   page.setDefaultTimeout(9000);
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
-  const mode = { ref: 'ctf@1', displayName: 'CTF' };
+  const mode = {
+    ref: 'ctf@1',
+    displayName: 'CTF',
+    webWorkspace: {
+      version: 1,
+      views: [
+        { id: 'competitions', component: 'competitions', label: 'Tasks' },
+        { id: 'knowledge', component: 'knowledge', label: 'Knowledge' },
+        { id: 'skills', component: 'skills', label: 'Skills' },
+        { id: 'mcp', component: 'mcp', label: 'MCP services' },
+        { id: 'queue', component: 'queue', label: 'Activity queue' },
+        { id: 'files', component: 'files', label: 'Artifacts' },
+        { id: 'usage', component: 'usage', label: 'Usage' },
+      ],
+    },
+  };
   const sessions = ['Winter notes', 'Summer notes'].map((title, i) => ({
     id: 's' + i,
     title,
@@ -62,6 +77,7 @@ try {
     if (pathname === '/api/auth/me')
       return send({ mode: 'local', authenticated: true, workspaces: ['Demo'] });
     const body = request.postDataJSON();
+    if (pathname === '/api/local/extensions') return send({ pages: [], library: 'demo' });
     if (pathname === '/api/tasks')
       return send({
         tasks: [
@@ -193,6 +209,8 @@ try {
   await button('Filter').click();
   await text('No stored artifacts on this page.');
   await tab('Knowledge');
+  await text('No published pages yet');
+  await tab('Session notes');
   await text('Review accepted');
   await button('Create note from fact').click();
   assert.match(await page.getByLabel('Note text', { exact: true }).inputValue(), /Meeting notes/);
@@ -220,6 +238,16 @@ try {
   await button('Next →').click();
   await text('writing-13');
   await tab('MCP');
+  await text('Calendar');
+  const add = button('Add server');
+  await add.click();
+  await page.getByLabel('Name', { exact: true }).fill('test-service');
+  await page.getByLabel('Service endpoint').fill('http://example.org/mcp');
+  await button('Save').click();
+  await page.getByText(/Use HTTPS or local HTTP/).waitFor();
+  await page.keyboard.press('Escape');
+  await page.getByLabel('Service endpoint').waitFor({ state: 'detached' });
+  assert.equal(await add.evaluate((el) => document.activeElement === el), true);
   await text('Calendar');
   await button('Refresh Host status').click();
   await text('Updated');

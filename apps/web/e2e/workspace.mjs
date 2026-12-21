@@ -48,6 +48,7 @@ try {
   page.setDefaultTimeout(6500);
   const errors = [];
   let root = 'Research workspace';
+  let selections = 0;
   page.on('pageerror', (error) => errors.push(error.message));
   await page.routeWebSocket('**/api/ws', (ws) => ws.onMessage(() => {}));
   await page.route('**/*', (route) => {
@@ -58,7 +59,17 @@ try {
         path: (process.env.SATURN_TEST_WEB_UI ?? 'dist/ui') + (pathname === '/' ? '/index.html' : pathname),
       });
     if (pathname === '/api/auth/me')
-      return route.fulfill({ json: { mode: 'local', authenticated: true, workspaces: [root] } });
+      return route.fulfill({
+        json: { mode: 'local', authenticated: true, localWorkspaces: true, workspaces: [root] },
+      });
+    if (pathname === '/api/local/workspaces/pick') {
+      selections++;
+      return route.fulfill({ json: { directory: null } });
+    }
+    if (pathname === '/api/local/workspaces') {
+      assert.equal(route.request().postDataJSON().add, undefined);
+      return route.fulfill({ json: { root } });
+    }
     assert.equal(pathname, '/api/rpc');
     const { command } = route.request().postDataJSON();
     const ok = (result) => route.fulfill({ json: { ok: true, result } });
@@ -67,16 +78,22 @@ try {
         return ok({ activeMode: modes[0], availableModes: modes });
       case 'workspace.query':
         return ok([{ id: 'w' }]);
-      case 'session.list':
-        return ok(
-          sessions.map(({ id, title, workspaceId, updatedAt, runCount }) => ({
-            id,
-            title,
-            workspaceId,
-            updatedAt,
-            runCount,
-          })),
+      case 'session.list': {
+        assert.ok(modes.some((m) => m.ref === command.modeRef));
+        if (command.folder !== 'active')
+          return ok(
+            sessions
+              .filter((s) => s.modeRef === command.modeRef)
+              .map((s) => ({ ...s, title: command.folder + ' ' + s.title })),
+          );
+        const rows = [
+          ...Array.from({ length: 31 }, (_, i) => ({ ...sessions[3], id: 'w' + i, title: 'Writing ' + i })),
+          ...sessions,
+        ].filter(
+          (s) => s.modeRef === command.modeRef && (!command.search || s.title.includes(command.search)),
         );
+        return ok(rows.slice(command.offset, command.offset + command.limit));
+      }
       case 'session.query':
         return ok(sessions.find((s) => s.id === command.sessionId));
       case 'session.history':
@@ -98,6 +115,11 @@ try {
     await compact.waitFor();
     assert.equal(await compact.isChecked(), expected);
   };
+  const switchTo = async (index) => {
+    await page.locator('.mode-launch').click();
+    await page.locator('.mode-name').filter({ hasText: modes[index].ref }).click();
+    await page.locator('.mode-launch').filter({ hasText: modes[index].displayName }).waitFor();
+  };
   const fallback = async () => {
     await button('Legacy conversation').click();
     await page.getByText('History for legacy', { exact: true }).first().waitFor();
@@ -107,8 +129,44 @@ try {
   };
 
   await page.goto('https://saturn.test');
+  await button('Add folder').click();
+  await button('Add folder').waitFor();
+  await page.waitForFunction(() => !document.querySelector('.folder-add').disabled);
+  assert.equal(selections, 1);
+  assert.equal(
+    await page
+      .locator('.workspace-launch[aria-current]')
+      .innerText()
+      .then((s) => s.includes(root)),
+    true,
+  );
+  assert.equal(await page.getByLabel('Local folder').count(), 0);
   await fallback();
+  assert.equal(await button('Study notes').count(), 0);
+  assert.equal(await button('Outline').count(), 0);
+  await switchTo(1);
   await button('Study notes').click();
+  assert.equal(await button('Legacy conversation').count(), 0);
+  const search = page.getByRole('searchbox');
+  await search.fill('Writing');
+  await page.getByText('No matches', { exact: true }).waitFor();
+  assert.equal(await button('Writing 0').count(), 0);
+  await search.fill('');
+  for (const [name, folder] of [
+    ['Archive', 'archived'],
+    ['Trash', 'removed'],
+  ]) {
+    await page.getByRole('tab', { name, exact: true }).click();
+    await button(folder + ' Study notes').waitFor();
+    assert.equal(await button(folder + ' Legacy conversation').count(), 0);
+    assert.equal(await button(folder + ' Outline').count(), 0);
+  }
+  await page.getByRole('tab', { name: 'Chats', exact: true }).click();
+  await page.keyboard.press('Control+k');
+  const quick = page.getByRole('dialog');
+  await quick.getByText('Study notes', { exact: true }).waitFor();
+  assert.doesNotMatch(await quick.innerText(), /Legacy conversation|Outline/);
+  await page.keyboard.press('Escape');
   await panel('overview').waitFor();
   assert.equal(await view('summary').innerText(), 'Research summary');
   await view('log').click();
@@ -134,16 +192,21 @@ try {
   await checkCompact(false);
   await button('Close dialog').click();
   // Two Modes can share the same view id without sharing labels or overrides.
+  await switchTo(2);
+  await button('More sessions').click();
   await button('Outline').click();
+  assert.equal(await button('Study notes').count(), 0);
   await view('log').filter({ hasText: 'Revisions' }).waitFor();
   await panel('activity').waitFor();
   assert.equal(await view('summary').count(), 0);
   await checkCompact(true);
   await button('Close dialog').click();
+  await switchTo(0);
   await fallback();
 
   root = 'Independent workspace';
   await page.reload();
+  await switchTo(1);
   await button('Study notes').click();
   await panel('overview').waitFor();
   await checkCompact(true);
@@ -151,6 +214,7 @@ try {
 
   root = 'Research workspace';
   await page.reload();
+  await switchTo(1);
   await button('References').click();
   await view('summary').waitFor();
   await checkCompact(false);

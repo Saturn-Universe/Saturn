@@ -90,6 +90,7 @@ describe('protocol entry contracts', () => {
     { type: 'session.create', workspaceId: 'w', title: 'title' },
     { type: 'session.update', sessionId: 's', folder: 'removed', title: 'My chat' },
     { type: 'session.list', folder: 'all', search: 'chat' },
+    { type: 'session.list', modeRef: 'ctf@1', offset: 30, limit: 30 },
     { type: 'workspace.query' },
     { type: 'session.query', sessionId: 's' },
     { type: 'run.query', runId: 'r' },
@@ -156,6 +157,7 @@ describe('protocol entry contracts', () => {
     for (const command of [
       { type: 'workspace.create', rootUri: '' },
       { type: 'session.create', workspaceId: '', title: 'x' },
+      { type: 'session.list', modeRef: 'bad mode' },
       { type: 'session.update', sessionId: 's' },
       { type: 'session.update', sessionId: 's', folder: 'deleted' },
       { type: 'session.update', sessionId: 's', title: '   ' },

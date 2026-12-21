@@ -64,25 +64,33 @@ it('builds and checks the projects selected by pnpm workspace patterns', async (
   expect(rejected.stderr).toContain('nondeterministic replay source');
 });
 
-it('checks manifest edges, type-only imports, external IO, relative/deep imports and deterministic replay', async () => {
-  const { root, file, check } = await createBoundaryFixture();
-  await writeFile(file, "import type { Run } from '@saturn-universe/core';\n", 'utf8');
-  expect(check().status).toBe(0);
-  for (const invalid of [
-    "import type { X } from '@saturn-universe/projections';",
-    "import type { X } from '../../projections/src/index.js';",
-    "import type { X } from '@saturn-universe/core/src/internal.js';",
-    "import fs from 'node:fs';",
-  ]) {
-    await writeFile(file, invalid, 'utf8');
-    expect(check().status).toBe(1);
-  }
-  await writeFile(file, 'export {};', 'utf8');
-  const pure = path.join(root, 'packages/projections/src/index.ts');
-  await writeFile(pure, 'export const x = Date.now();', 'utf8');
-  expect(check().status).toBe(1);
-  await writeFile(pure, 'export const x = new Date(0);', 'utf8');
-  expect(check().status).toBe(0);
+it.each([
+  ["import type { Run } from '@saturn-universe/core';", 0],
+  ["import type { X } from '@saturn-universe/projections';", 1],
+  ["import type { X } from '../../projections/src/index.js';", 1],
+  ["import type { X } from '@saturn-universe/core/src/internal.js';", 1],
+  ["import fs from 'node:fs';", 1],
+] as const)('checks runtime import boundaries for %s', async (source, status) => {
+  const { file, check } = await createBoundaryFixture();
+  await writeFile(file, source, 'utf8');
+  expect(check().status).toBe(status);
+});
+
+it.each([
+  ['Date.now()', 1],
+  ['new Date(0)', 0],
+] as const)('checks deterministic replay for %s', async (expression, status) => {
+  const { root, check } = await createBoundaryFixture();
+  await writeFile(
+    path.join(root, 'packages/projections/src/index.ts'),
+    'export const x = ' + expression + ';',
+    'utf8',
+  );
+  expect(check().status).toBe(status);
+});
+
+it('rejects an invalid core manifest edge', async () => {
+  const { root, check } = await createBoundaryFixture();
   await writeFile(
     path.join(root, 'packages/core/package.json'),
     JSON.stringify({

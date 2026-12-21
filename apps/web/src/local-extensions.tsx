@@ -1,10 +1,19 @@
+import { PackageImport } from './package-import.js';
 import { useState } from 'react';
-import { Dialog } from './controls.js';
+import * as Collapsible from '@radix-ui/react-collapsible';
+import { useLayoutEffect, useRef } from 'react';
 import { useLocale } from './locale.js';
 import { request } from './api.js';
-type Item = { id: string; revision: string; description?: string; origin?: string; timeout?: number };
+type Item = {
+  package?: boolean;
+  valid?: boolean;
+  skillName?: string;
+  id: string;
+  revision: string;
+  description?: string;
+};
 type Draft = { action: 'create' | 'update' | 'remove'; item?: Item };
-export function LocalExtensions({ skills }: { skills: boolean }) {
+export function LocalExtensions({ available }: { available: string[] }) {
   const { t } = useLocale();
   const [items, list] = useState<Item[]>();
   const [draft, edit] = useState<Draft>();
@@ -13,9 +22,9 @@ export function LocalExtensions({ skills }: { skills: boolean }) {
   const [saved, done] = useState(false);
   const [query, search] = useState('');
   const [limit, more] = useState(10);
-  const kind = skills ? 'skills' : 'mcp';
-  const title = skills ? t('Manage skills', '管理技能') : t('Manage MCP', '管理 MCP');
-  const add = skills ? t('Add skill', '添加技能') : t('Add server', '添加服务');
+  const kind = 'skills';
+  const title = t('Manage skills', '管理技能');
+  const add = t('Add skill', '添加技能');
   const remove = t('Remove', '移除');
   const update = t('Replace', '替换');
   const note = t(
@@ -57,8 +66,17 @@ export function LocalExtensions({ skills }: { skills: boolean }) {
     }
   }
   const filtered = (items ?? []).filter((i) =>
-    (i.id + ' ' + (i.origin ?? i.description ?? '')).toLowerCase().includes(query.trim().toLowerCase()),
+    (i.id + ' ' + (i.description ?? '')).toLowerCase().includes(query.trim().toLowerCase()),
   );
+  const [importing, showImport] = useState(false);
+  const panel = useRef<HTMLElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    if (draft) {
+      opener.current = document.activeElement as HTMLElement;
+      panel.current?.querySelector<HTMLElement>('input:not([type=hidden]),textarea,button')?.focus();
+    } else opener.current?.focus({ preventScroll: true });
+  }, [draft]);
   const close = () => {
     if (!busy) {
       edit(undefined);
@@ -66,82 +84,131 @@ export function LocalExtensions({ skills }: { skills: boolean }) {
     }
   };
   return (
-    <div className="local-extensions">
-      <button className="secondary" disabled={busy} onClick={() => void run()}>
-        {busy ? t('Loading…', '加载中…') : items ? t('Refresh settings', '刷新配置') : title}
-      </button>
-      {problem && !draft && error}
-      {items && (
-        <>
-          <div className="resource-tools">
-            <h4>{title}</h4>
-            <button className="primary" onClick={() => edit({ action: 'create' })} disabled={busy}>
-              {add}
-            </button>
-          </div>
-          <small>{note}</small>
-          <small>
-            {skills
-              ? t(
-                  'Manage single-file skills saved here. Other packages remain available from the CLI.',
-                  '可在此管理本页保存的单文件技能。其他技能包请使用 CLI 管理。',
-                )
-              : t(
-                  'Manage simple HTTP services. Use the CLI for authentication, tool rules and stdio.',
-                  '可管理简单 HTTP 服务。认证、工具规则与 stdio 请使用 CLI 管理。',
-                )}
-          </small>
-          {items.length > 10 && (
-            <input
-              type="search"
-              value={query}
-              aria-label={t('Find configuration', '查找配置')}
-              onChange={(e) => {
-                search(e.target.value);
+    <div className="local-extensions" data-editing={!!draft}>
+      <div className="extension-list">
+        <div className="extension-actions">
+          <button className="secondary" disabled={busy || !!draft} onClick={() => void run()}>
+            {busy ? t('Loading…', '加载中…') : items ? t('Refresh settings', '刷新配置') : title}
+          </button>
+
+          {items && (
+            <button
+              className="secondary"
+              disabled={busy}
+              onClick={() => {
+                close();
+                showImport(false);
+                list(undefined);
+                search('');
+                fail(false);
+                done(false);
                 more(10);
               }}
-            />
-          )}
-          {saved && (
-            <p role="status">
-              {t(
-                'Saved. Restart the Host to update the live list below.',
-                '已保存，重启 Host 后下方运行清单将更新。',
-              )}
-            </p>
-          )}
-          {!filtered.length && <small>{t('No matching user settings', '没有匹配的用户配置')}</small>}
-          {filtered.slice(0, limit).map((item) => (
-            <div key={item.id} className="resource-row">
-              <div className="resource-label">
-                <strong>{item.id}</strong>
-                <small>{item.description ?? item.origin}</small>
-              </div>
-              <button className="secondary" disabled={busy} onClick={() => edit({ action: 'update', item })}>
-                {update}
-              </button>
-              <button className="secondary" disabled={busy} onClick={() => edit({ action: 'remove', item })}>
-                {remove}
-              </button>
-            </div>
-          ))}
-          {limit < filtered.length && (
-            <button className="secondary" onClick={() => more(limit + 10)}>
-              {t('Show more', '显示更多')}
+            >
+              ← {t('Back to inventory', '返回运行清单')}
             </button>
           )}
-          <h4>{t('Host inventory', 'Host 运行清单')}</h4>
-        </>
-      )}
+          {items && (
+            <button className="primary" onClick={() => edit({ action: 'create' })} disabled={busy || !!draft}>
+              {add}
+            </button>
+          )}
+        </div>
+        {problem && !draft && error}
+        {items && (
+          <>
+            <h4>{title}</h4>
+            <Collapsible.Root open={importing} onOpenChange={showImport}>
+              <Collapsible.Trigger className="secondary">
+                {importing ? t('Close import', '收起导入') : t('Import skill package', '导入技能包')}
+              </Collapsible.Trigger>
+              <Collapsible.Content>
+                <PackageImport
+                  refresh={() => {
+                    void run();
+                  }}
+                />
+              </Collapsible.Content>
+            </Collapsible.Root>
+            <small>{note}</small>
+            {items.length > 10 && (
+              <input
+                type="search"
+                value={query}
+                aria-label={t('Find configuration', '查找配置')}
+                onChange={(e) => {
+                  search(e.target.value);
+                  more(10);
+                }}
+              />
+            )}
+            {saved && (
+              <p role="status">
+                {t(
+                  'Saved. Restart the Host, then refresh the inventory.',
+                  '已保存。重启 Host 后，返回运行清单刷新状态。',
+                )}
+              </p>
+            )}
+            {!filtered.length && <small>{t('No matching user settings', '没有匹配的用户配置')}</small>}
+            {filtered.slice(0, limit).map((item) => (
+              <div key={item.id} className="resource-row">
+                <div className="resource-label">
+                  <strong>{item.id}</strong>
+                  <small>{item.description}</small>
+                </div>
+                <small>
+                  {item.package && !item.valid
+                    ? t('Invalid manifest', '清单无效')
+                    : available.includes(item.skillName ?? item.id)
+                      ? t('Loaded', '已加载')
+                      : t('Not loaded', '未加载')}
+                </small>
+                {!item.package && (
+                  <>
+                    <button
+                      className="secondary"
+                      disabled={busy || !!draft}
+                      onClick={() => edit({ action: 'update', item })}
+                    >
+                      {update}
+                    </button>
+                    <button
+                      className="secondary"
+                      disabled={busy || !!draft}
+                      onClick={() => edit({ action: 'remove', item })}
+                    >
+                      {remove}
+                    </button>
+                  </>
+                )}
+              </div>
+            ))}
+            {limit < filtered.length && (
+              <button className="secondary" onClick={() => more(limit + 10)}>
+                {t('Show more', '显示更多')}
+              </button>
+            )}
+          </>
+        )}
+      </div>
       {draft && (
-        <Dialog
-          close={close}
-          title={
-            draft.action === 'create'
-              ? add
-              : (draft.action === 'remove' ? remove : update) + ' · ' + draft.item?.id
-          }
+        <aside
+          className="extension-editor"
+          ref={panel}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              close();
+            }
+          }}
         >
+          <h4>
+            {draft.action === 'create'
+              ? add
+              : (draft.action === 'remove' ? remove : update) + ' · ' + draft.item?.id}
+          </h4>
           <form
             className="ext-form"
             onSubmit={(e) => {
@@ -173,106 +240,66 @@ export function LocalExtensions({ skills }: { skills: boolean }) {
                     )}
                   </small>
                 )}
-                {skills ? (
-                  <>
-                    <label>
-                      {t('Description', '描述')}
-                      <input
-                        name="description"
-                        defaultValue={draft.item?.description}
-                        required
-                        maxLength={500}
-                      />
-                    </label>
-                    <label>
-                      {t('Instructions (Markdown)', '指令（Markdown）')}
-                      <textarea
-                        aria-label={t('Instructions (Markdown)', '指令（Markdown）')}
-                        name="instructions"
-                        required
-                        rows={8}
-                        maxLength={60000}
-                      />
-                    </label>
-                    <label>
-                      {t('Import Markdown instructions', '导入 Markdown 指令')}
-                      <input
-                        type="file"
-                        accept=".md,text/markdown"
-                        onChange={async (e) => {
-                          const input = e.currentTarget;
-                          const file = input.files?.[0];
-                          const form = input.form;
-                          if (!file || !form) return;
-                          try {
-                            if (file.size > 65536) throw Error();
-                            const content = new TextDecoder('utf-8', { fatal: true })
-                              .decode(await file.arrayBuffer())
-                              .replaceAll('\r\n', '\n');
-                            if (!form.isConnected) return;
-                            const header = content.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
-                            const body = content.slice(header?.[0].length ?? 0);
-                            if (!body.trim() || body.length > 60000) throw Error();
-                            const target = form.elements.namedItem('instructions') as HTMLTextAreaElement;
-                            target.value = body;
-                            for (const [name, key] of [
-                              ['id', 'name'],
-                              ['description', 'description'],
-                            ] as const) {
-                              const field = form.elements.namedItem(name) as HTMLInputElement | null;
-                              const value = header?.[1]
-                                ?.split('\n')
-                                .find((line) => line.startsWith(key + ':'))
-                                ?.slice(key.length + 1)
-                                .trim();
-                              if (field && value && !field.value)
-                                field.value = value.replace(/^["']|["']$/g, '');
-                            }
-                            fail(false);
-                          } catch {
-                            fail(true);
-                          }
-                        }}
-                      />
-                    </label>
-                    <small>
-                      {t(
-                        'Only the name, description and text are imported. Review before saving.',
-                        '只导入名称、描述和正文。请核对后保存。',
-                      )}
-                    </small>
-                  </>
-                ) : (
-                  <>
-                    <label>
-                      {t('Service endpoint', '服务地址')}
-                      <input
-                        name="url"
-                        required
-                        type="url"
-                        placeholder="https://example.com/mcp"
-                        autoComplete="off"
-                      />
-                    </label>
-                    <small>
-                      {t(
-                        'Use HTTPS or HTTP on localhost. Do not include credentials or query parameters.',
-                        '使用 HTTPS 或本机 HTTP 地址，请勿填写凭据或查询参数。',
-                      )}
-                    </small>
-                    <label>
-                      {t('Timeout (ms)', '超时（毫秒）')}
-                      <input
-                        name="timeout"
-                        required
-                        type="number"
-                        min={1000}
-                        max={120000}
-                        defaultValue={draft.item?.timeout ?? 30000}
-                      />
-                    </label>
-                  </>
-                )}
+                <label>
+                  {t('Description', '描述')}
+                  <input name="description" defaultValue={draft.item?.description} required maxLength={500} />
+                </label>
+                <label>
+                  {t('Instructions (Markdown)', '指令（Markdown）')}
+                  <textarea
+                    aria-label={t('Instructions (Markdown)', '指令（Markdown）')}
+                    name="instructions"
+                    required
+                    rows={8}
+                    maxLength={60000}
+                  />
+                </label>
+                <label>
+                  {t('Import Markdown instructions', '导入 Markdown 指令')}
+                  <input
+                    type="file"
+                    accept=".md,text/markdown"
+                    onChange={async (e) => {
+                      const input = e.currentTarget;
+                      const file = input.files?.[0];
+                      const form = input.form;
+                      if (!file || !form) return;
+                      try {
+                        if (file.size > 65536) throw Error();
+                        const content = new TextDecoder('utf-8', { fatal: true })
+                          .decode(await file.arrayBuffer())
+                          .replaceAll('\r\n', '\n');
+                        if (!form.isConnected) return;
+                        const header = content.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
+                        const body = content.slice(header?.[0].length ?? 0);
+                        if (!body.trim() || body.length > 60000) throw Error();
+                        const target = form.elements.namedItem('instructions') as HTMLTextAreaElement;
+                        target.value = body;
+                        for (const [name, key] of [
+                          ['id', 'name'],
+                          ['description', 'description'],
+                        ] as const) {
+                          const field = form.elements.namedItem(name) as HTMLInputElement | null;
+                          const value = header?.[1]
+                            ?.split('\n')
+                            .find((line) => line.startsWith(key + ':'))
+                            ?.slice(key.length + 1)
+                            .trim();
+                          if (field && value && !field.value) field.value = value.replace(/^["']|["']$/g, '');
+                        }
+                        fail(false);
+                      } catch {
+                        fail(true);
+                      }
+                    }}
+                  />
+                </label>
+                <small>
+                  {t(
+                    'Only the name, description and text are imported. Review before saving.',
+                    '只导入名称、描述和正文。请核对后保存。',
+                  )}
+                </small>
               </>
             )}
             {problem && error}
@@ -285,7 +312,7 @@ export function LocalExtensions({ skills }: { skills: boolean }) {
               </button>
             </div>
           </form>
-        </Dialog>
+        </aside>
       )}
     </div>
   );

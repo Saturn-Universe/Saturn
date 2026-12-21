@@ -409,6 +409,7 @@ export function resolveActiveMode(catalog: ProviderCatalog | undefined, requeste
     activeMode,
     availableModes,
     modeBudget: selected.budget,
+    budgetFor: (ref: string) => registry.get(ref)?.budget,
     pluginToolGrants: resolveModePluginToolGrants(activeMode),
   };
 }

@@ -257,7 +257,17 @@ export type ModeWebWorkspace = {
   readonly views: readonly {
     readonly id: string;
     readonly label: string;
-    readonly component: 'conversation' | 'activity' | 'overview';
+    readonly component:
+      | 'conversation'
+      | 'activity'
+      | 'overview'
+      | 'competitions'
+      | 'knowledge'
+      | 'skills'
+      | 'mcp'
+      | 'queue'
+      | 'files'
+      | 'usage';
   }[];
   readonly settings?: {
     readonly defaultView?: string;
@@ -338,6 +348,7 @@ export interface RunConfig {
     readonly modeEffort?: string;
     readonly explicitEffort?: true;
   };
+  readonly disabledMcpServers?: readonly string[];
   readonly disabledSkills?: readonly string[];
   readonly limits: RuntimeLimits;
   readonly retry: RetryPolicy;
@@ -2501,7 +2512,7 @@ export type HostCommand =
       readonly grant: string;
       readonly action: BoardAction;
     }
-  | { readonly type: 'run.submit'; readonly input: HostSubmitInput }
+  | { readonly type: 'run.submit'; readonly autoTitle?: string; readonly input: HostSubmitInput }
   | { readonly type: 'team.query'; readonly runId: RunId }
   | { readonly type: 'team.inbox'; readonly runId: RunId; readonly memberId?: string }
   | {
@@ -2519,12 +2530,14 @@ export type HostCommand =
   | { readonly type: 'session.usage'; readonly sessionId: SessionId }
   | {
       readonly type: 'session.update';
+      readonly expectedTitle?: string;
       readonly sessionId: SessionId;
       readonly title?: string;
       readonly folder?: SessionFolder;
     }
   | {
       readonly type: 'session.list';
+      readonly modeRef?: string;
       readonly folder?: SessionFolder | 'all';
       readonly search?: string;
       readonly workspaceId?: WorkspaceId;
@@ -2550,6 +2563,7 @@ export type HostCommand =
       readonly after: EventPosition;
       readonly limit: number;
       readonly interactive?: boolean;
+      readonly subscribe?: boolean;
     };
 export interface MemberScope {
   readonly sessionIds?: readonly string[];

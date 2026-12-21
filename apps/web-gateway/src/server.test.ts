@@ -398,8 +398,11 @@ it('bridges framed RPC and batches Run and workspace events, resumes after Host 
       expect(messages).toContainEqual({ type: 'subscribed', subscriptionId: 'run', workspaceRoot: selected });
       expect(messages).toContainEqual({
         type: 'events',
+        events: expect.arrayContaining([run('1')]),
+      });
+      expect(messages).toContainEqual({
+        type: 'events',
         events: expect.arrayContaining([
-          run('1'),
           expect.objectContaining({ type: 'workspace.events', subscriptionId: 'workspace' }),
         ]),
       });

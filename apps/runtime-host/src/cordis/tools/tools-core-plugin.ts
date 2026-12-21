@@ -805,7 +805,8 @@ function createToolsService(
     });
     const allowMemberControl = target.role === 'main' && isAsyncCoordinatorConfig(runConfig);
     const definitions = rawDefinitions.filter(
-      ({ name }) =>
+      ({ name, source }) =>
+        !(source.kind === 'mcp' && runConfig.disabledMcpServers?.includes(source.serverId)) &&
         (allowMemberControl || !isTeamMemberControlTool(name)) &&
         (target.role !== 'worker' || config.workerAllowTargetServices || !sandboxTargetToolNames.has(name)) &&
         (!isCompactToolSet(runConfig.toolSetVersion) || compactRoleTool(name, filtered, target.role)),
@@ -933,7 +934,8 @@ function createToolsService(
       const snapshot = await registry.snapshot(filtered);
       let definitions = snapshot.definitions
         .filter(
-          ({ name }) =>
+          ({ name, source }) =>
+            !(source.kind === 'mcp' && runConfig.disabledMcpServers?.includes(source.serverId)) &&
             (!allowedTools || allowedTools.includes(name)) &&
             !deniedTools?.includes(name) &&
             name !== todoWriteToolName &&

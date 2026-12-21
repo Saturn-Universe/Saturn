@@ -108,6 +108,16 @@ export function orgRpc(store: OrgStore) {
             epoch: status.epoch,
             cursor: status.cursor ?? '0',
             availableModes: modes,
+            ...(status.modeTuning
+              ? {
+                  modeTuning: Object.fromEntries(
+                    modes.map(({ ref }) => [
+                      ref,
+                      (status.modeTuning?.[ref] ?? []).filter((f) => f.key === 'maxTotalTokens'),
+                    ]),
+                  ),
+                }
+              : {}),
             ...(status.activeMode && allowedModes.includes(status.activeMode.ref)
               ? { activeMode: modeSummary(status.activeMode) }
               : {}),

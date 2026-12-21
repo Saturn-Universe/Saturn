@@ -30,7 +30,8 @@ try {
         cursor,
         hasMore: false,
         status: text ? 'running' : 'completed',
-        ...(text ? { draft: { text } } : {}),
+        liveAgents: text ? { main: { requestId: 'reply', reasoningSummary: 'One summary' } } : {},
+        ...(text ? { draft: { text, requestId: 'reply', revision: 2 } } : {}),
       },
     };
   }
@@ -85,6 +86,9 @@ try {
   await page.locator('.sessions .navigation-item').first().press('Enter');
   const live = page.getByText('Live answer', { exact: true });
   await live.waitFor();
+  const summaries = page.locator('.messages .reasoning');
+  await summaries.first().waitFor();
+  assert.equal(await summaries.count(), 1);
   assert.equal(sockets[0].after, '0');
   const rows = page.locator('.messages .message-block');
   await rows.nth(23).waitFor();
@@ -116,14 +120,34 @@ try {
   await page.locator('.composer textarea').waitFor();
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   assert.equal(await rows.count(), 192);
+  const update = progress(latest, 'Live answer ' + '增量输出'.repeat(16));
+  update.result.draft.revision = 3;
+  const stale = progress(latest, 'Stale');
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.evaluate(() => {
+    const target = document.querySelector('.live-answer .markdown');
+    window.lengths = [];
+    new MutationObserver(() => window.lengths.push(target.textContent.length)).observe(target, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+    });
+  });
+  send(sockets[1].ws, update, stale);
+  await page.getByText(update.result.draft.text, { exact: true }).waitFor();
+  const lengths = await page.evaluate(() => window.lengths);
+  assert.ok(lengths.some((n) => n > 11 && n < update.result.draft.text.length));
   completed = true;
+  assert.equal(await summaries.count(), 1);
+  history.push({ id: 'reply', role: 'thinking', requestId: 'reply', text: 'One summary' });
   history.push({ id: 'final', role: 'assistant', text: 'Final answer' });
   const last = progress('9007199254740994');
   send(sockets[1].ws, last, last, old);
   await page.getByText('Final answer', { exact: true }).waitFor();
+  assert.equal(await summaries.count(), 1);
   assert.equal(await page.getByText('Old draft', { exact: true }).count(), 0);
   assert.equal(await live.count(), 0);
-  const texts = await rows.locator('.markdown').allTextContents();
+  const texts = await rows.locator('.markdown:not(.reasoning .markdown)').allTextContents();
   assert.equal(texts.length, 193);
   assert.equal(new Set(texts).size, 193);
   assert.ok(texts[0].startsWith('Entry 9808'));

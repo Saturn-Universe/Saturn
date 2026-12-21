@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import http from 'node:http';
@@ -21,6 +22,9 @@ import type { GatewayState } from './state.js';
 import { gatewayWebSockets } from './subscriptions.js';
 
 export interface LocalProviders {
+  activate?(root: string, remember: boolean): Promise<void>;
+  pickFolder?(signal: AbortSignal): Promise<string | null>;
+  savedRoots?(): Promise<string[]>;
   extensions?(body: Record<string, unknown>): Promise<unknown>;
   list(root: string): Promise<
     readonly {
@@ -199,6 +203,17 @@ export async function startGateway(options: Options) {
   ];
   const org = options.org;
   org?.organization();
+  const localWorkspaces = !org && !publicOrigin && !!options.localProviders?.activate;
+  let adding = false;
+  if (localWorkspaces && options.localProviders?.savedRoots) {
+    for (const root of await options.localProviders.savedRoots()) {
+      if (
+        !workspaceRoots.includes(root) &&
+        (await canonicalWorkspacePath(root, defaultRoot).catch(() => null)) === root
+      )
+        workspaceRoots.push(root);
+    }
+  }
   const state: GatewayState = {
     pid: process.pid,
     host: normalizeGatewayHost(options.host),
@@ -403,7 +418,9 @@ export async function startGateway(options: Options) {
             mode: 'local',
             authenticated: Boolean(context),
             role: 'owner',
-            ...(context ? { workspaces: workspaceRoots } : {}),
+            ...(context
+              ? { workspaces: workspaceRoots, ...(localWorkspaces ? { localWorkspaces: true } : {}) }
+              : {}),
           });
         return;
       }
@@ -439,10 +456,61 @@ export async function startGateway(options: Options) {
         json(response, org ? 401 : 403, { error: org ? 'AUTH_REQUIRED' : 'FORBIDDEN' });
         return;
       }
+      if (pathname === '/api/local/workspaces/pick' && method === 'POST') {
+        if (
+          !localWorkspaces ||
+          context.mode !== 'local' ||
+          !options.localProviders?.pickFolder ||
+          !auth.valid(context)
+        )
+          throw new OrgError(403, 'FORBIDDEN');
+        if (adding) throw new OrgError(409, 'WORKSPACE_BUSY');
+        adding = true;
+        const closed = new AbortController();
+        response.once('close', () => closed.abort());
+        try {
+          const directory = await options.localProviders
+            .pickFolder(AbortSignal.any([closed.signal, shutdown.signal]))
+            .catch(() => {
+              throw new OrgError(409, 'PICKER_UNAVAILABLE');
+            });
+          if (!auth.valid(context)) throw new OrgError(403, 'FORBIDDEN');
+          json(response, 200, { directory });
+        } finally {
+          adding = false;
+        }
+        return;
+      }
+      if (pathname === '/api/local/workspaces' && method === 'POST') {
+        if (!localWorkspaces || context.mode !== 'local') throw new OrgError(403, 'FORBIDDEN');
+        const { directory, add } = await jsonBody(request, 8192);
+        if (typeof directory !== 'string' || !path.isAbsolute(directory) || !auth.valid(context))
+          throw new OrgError(400, 'INVALID_DIRECTORY');
+        const root = await canonicalWorkspacePath(directory, defaultRoot).catch(() => undefined);
+        if (!root || !auth.valid(context)) throw new OrgError(400, 'INVALID_DIRECTORY');
+        if (add !== true && !workspaceRoots.includes(root)) throw new OrgError(403, 'FORBIDDEN');
+        if (adding) throw new OrgError(409, 'WORKSPACE_BUSY');
+        adding = true;
+        try {
+          await options.localProviders!.activate!(root, add === true).catch(() => {
+            throw new OrgError(409, 'HOST_UNAVAILABLE');
+          });
+          if (!workspaceRoots.includes(root)) workspaceRoots.push(root);
+          json(response, 200, { root });
+        } finally {
+          adding = false;
+        }
+        return;
+      }
       if (pathname === '/api/local/extensions' && method === 'POST') {
         if (org || context.mode !== 'local' || !options.localProviders?.extensions)
           throw new OrgError(403, 'FORBIDDEN');
-        const input = await jsonBody(request, 96 * 1024);
+        const input = await jsonBody(request, 6 * 1024 * 1024);
+        if (input.kind === 'wiki') {
+          const root = await rootFor(input.workspaceRoot, context).catch(() => undefined);
+          if (!root || !workspaceRoots.includes(root)) throw new OrgError(403, 'WORKSPACE_UNAVAILABLE');
+          input.workspaceRoot = root;
+        }
         if (!auth.valid(context)) throw new OrgError(403, 'FORBIDDEN');
         const result = await options.localProviders.extensions(input).catch(() => {
           throw new OrgError(400, 'INVALID_EXTENSION');

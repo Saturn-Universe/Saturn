@@ -64,7 +64,11 @@ try {
       case 'workspace.query':
         return ok([{ id: 'w' }]);
       case 'session.list':
-        return ok(sessions);
+        return ok(
+          sessions
+            .filter((s) => selected.get(s.id) === command.modeRef)
+            .map((s) => ({ ...s, modeRef: selected.get(s.id) })),
+        );
       case 'session.history':
         return ok({ messages: [] });
       case 'session.query':
@@ -127,8 +131,9 @@ try {
   await choose('Category · Research 9999', 'Reading');
   await search.press('Enter');
   await button('Close dialog').click();
-  assert.equal(await page.locator('.current-mode').textContent(), 'Default');
-  assert.match(await page.locator('.compose-model').innerText(), /mini/);
+  assert.equal(await button('Existing conversation').count(), 0);
+  assert.match(await page.locator('.mode-launch').innerText(), /9999/);
+  assert.match(await page.locator('.compose-model').innerText(), /large/);
   assert.deepEqual(writes, []);
   await page.reload();
   await page.locator('.mode-launch').filter({ hasText: 'Research 9999' }).click();
@@ -161,6 +166,9 @@ try {
   assert.deepEqual(writes[0], { type: 'session.mode.select', sessionId: 'new', modeRef: 'research-9999@1' });
   assert.equal(writes[1].input.profile, 'Lab/large');
   assert.equal(writes[1].input.config.responses.reasoning.effort, 'high');
+  assert.equal(await button('Existing conversation').count(), 0);
+  await page.locator('.mode-launch').click();
+  await page.locator('.mode-name').filter({ hasText: 'default@1' }).click();
   await button('Existing conversation').click();
   await button('Workspace menu').click();
   await page.getByRole('menuitem', { name: /Change this session/ }).click();
@@ -170,13 +178,16 @@ try {
   await button('Apply to this chat').click();
   await page.locator('.current-mode').filter({ hasText: 'Research 1' }).waitFor();
   assert.equal(selected.get('old'), 'research-1@1');
-  assert.match(await page.locator('.mode-launch').innerText(), /9999/);
+  assert.match(await page.locator('.mode-launch').innerText(), /Research 1$/);
   await page.setViewportSize({ width: 360, height: 760 });
   await button('Open navigation').click();
   await page.locator('.mode-launch').click();
   await search.fill('research-23@1');
   await search.press('ArrowDown');
   await search.press('Enter');
+  await page.locator('.app-shell[data-mode="research-23@1"] .empty-state').waitFor();
+  assert.equal(selected.get('old'), 'research-1@1');
+  await button('Open navigation').click();
   await page.locator('.mode-launch').filter({ hasText: 'Research 23' }).waitFor();
   await button('Settings').click();
   for (const name of ['Modes', 'Model services', 'Appearance']) {

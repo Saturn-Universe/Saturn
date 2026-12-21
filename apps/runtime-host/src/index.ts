@@ -196,7 +196,36 @@ async function main(): Promise<void> {
       epoch: store.epoch,
       async execute(request, signal) {
         await authorizeMemberScope(store!, request);
-        return runtime.handle(request, signal);
+        const result = await runtime.handle(request, signal);
+        const { command } = request;
+        if (
+          command.type === 'run.submit' &&
+          command.autoTitle &&
+          !request.actor &&
+          !request.memberScope &&
+          !request.webProvider
+        ) {
+          const sessionId = command.input.sessionId;
+          const expectedTitle = command.autoTitle;
+          const { runId } = result as { runId: string };
+          watchFirstReply(store!, sessionId, runId, expectedTitle, async () => {
+            const reply = await commands.submit(
+              {
+                ...request,
+                requestId: randomUUID(),
+                command: {
+                  type: 'session.btw',
+                  sessionId,
+                  question:
+                    'Generate a conversation title in the user’s language. Return just one short title under 50 characters. Omit quotes, formatting, identifiers and secrets.',
+                },
+              },
+              AbortSignal.timeout(30000),
+            );
+            return reply.ok ? (reply.result as { answer: string }).answer : '';
+          });
+        }
+        return result;
       },
       async status() {
         if (store!.failure) throw store!.failure;
@@ -238,10 +267,57 @@ async function main(): Promise<void> {
           sockets.delete(socket);
           writers.delete(socket);
         });
+        let subscribed = false;
         receiveCommands(
           socket,
           writer,
-          commands.submit,
+          async (request, signal) => {
+            const command = request.command;
+            if (gateway || command.type !== 'run.progress' || !command.subscribe)
+              return commands.submit(request, signal);
+            if (subscribed) throw new RuntimeError('INVALID_COMMAND', 'One stream per connection');
+            subscribed = true;
+            let after = command.after;
+            let dirty = true;
+            let wake: (() => void) | undefined;
+            const changed = () => {
+              dirty = true;
+              wake?.();
+            };
+            const off = store!.subscribe(changed);
+            const offLive = runtime.subscribeLive((id) => {
+              if (id === command.runId) changed();
+            });
+            signal.addEventListener('abort', changed, { once: true });
+            try {
+              while (!signal.aborted) {
+                if (!dirty)
+                  await new Promise<void>((resolve) => {
+                    wake = resolve;
+                  });
+                wake = undefined;
+                signal.throwIfAborted();
+                dirty = false;
+                const reply = await commands.submit({ ...request, command: { ...command, after } }, signal);
+                if (!reply.ok) return reply;
+                const page = reply.result as unknown as import('@saturn-universe/core').RunProgressPage;
+                if (
+                  !page.hasMore &&
+                  ['completed', 'cancelled', 'failed', 'interrupted'].includes(page.status)
+                )
+                  return reply;
+                if (!writer.write(reply)) break;
+                after = page.cursor;
+                if (page.hasMore) dirty = true;
+                else await new Promise((resolve) => setTimeout(resolve, 16));
+              }
+              throw new RuntimeError('HOST_CLOSING', 'Stream closed');
+            } finally {
+              off();
+              offLive();
+              signal.removeEventListener('abort', changed);
+            }
+          },
           (requestId, error, commandType) => {
             const diagnosticId = randomUUID();
             const reply = commandFailure(requestId, error, diagnosticId);
@@ -449,3 +525,48 @@ main().catch((error) => {
   );
   process.exitCode = 1;
 });
+
+function watchFirstReply(
+  store: import('@saturn-universe/storage').SqliteStore,
+  sessionId: import('@saturn-universe/core').SessionId,
+  runId: string,
+  expectedTitle: string,
+  generate: () => Promise<string>,
+) {
+  let busy = false;
+  let pending = false;
+  const off = store.subscribe(check);
+  function check() {
+    pending = true;
+    if (busy) return;
+    busy = true;
+    void (async () => {
+      while (pending) {
+        pending = false;
+        const details = await store.sessionDetails(sessionId);
+        if (details.runCount !== 1 || details.latestRun?.id !== runId || details.title !== expectedTitle) {
+          off();
+          return;
+        }
+        const status = details.latestRun.status;
+        if (['failed', 'cancelled', 'interrupted'].includes(status)) {
+          off();
+          return;
+        }
+        if (status !== 'completed') continue;
+        off();
+        const title = (await generate())
+          .trim()
+          .split('\n')[0]
+          ?.replace(/^["“]|["”]$/g, '')
+          .trim()
+          .slice(0, 80);
+        if (title && !/[\p{Cc}\p{Cf}]/u.test(title))
+          await store.sessionUpdate({ type: 'session.update', sessionId, expectedTitle, title });
+        return;
+      }
+      busy = false;
+    })().catch(() => off());
+  }
+  check();
+}

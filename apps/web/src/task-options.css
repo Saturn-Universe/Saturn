@@ -132,3 +132,24 @@
 .task-options .sc-choice {
   max-width: 100%;
 }
+
+.tuning-group {
+  border-bottom: 1px solid var(--line);
+  padding: 10px 0;
+}
+.tuning-group summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.tuning-group .task-pair {
+  align-items: end;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+}
+.tuning-group select {
+  border-radius: 9px;
+  padding: 10px;
+  background: var(--panel);
+  color: inherit;
+  border: 1px solid var(--line);
+  min-width: 0;
+}

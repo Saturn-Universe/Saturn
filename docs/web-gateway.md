@@ -18,7 +18,7 @@ CLI 和 Web 分别使用 `npm uninstall -g @saturn-universe/cli` 和 `npm uninst
 
 Web 独立编号。此入口需要在同一个 npm 全局目录安装同次发布的 CLI 和 Web。可用 `npm view @saturn-universe/cli@dev saturnWebVersion` 查询开发版 CLI 配套的 Web 版本。两个包不配套时仍可直接使用独立的 `saturn-web` 命令。
 
-`saturn web` 默认在 `127.0.0.1` 的空闲端口启动后台网关，打印有效期为 5 分钟的一次性登录链接。带 `--open` 时，CLI 会尝试用默认浏览器打开链接。首次启动目录是默认授权根目录。可重复指定 `--workspace DIR` 授权其他本地根目录。更改运行模式、监听地址、固定端口、公网来源或授权目录前，先运行 `saturn shutdown web`。
+`saturn web` 默认在 `127.0.0.1` 的空闲端口启动后台网关，打印有效期为 5 分钟的一次性登录链接。带 `--open` 时，CLI 会尝试用默认浏览器打开链接。首次启动目录是默认授权根目录。可重复指定 `--workspace DIR` 授权其他本地根目录。本机登录后也可以从侧栏「项目」旁的文件夹按钮添加可信目录，网关会记住这些目录，切换时启动或复用对应的 Host。此入口仅限本机个人模式。更改运行模式、监听地址、固定端口、公网来源或启动参数授权的目录前，先运行 `saturn shutdown web`。
 
 ```sh
 saturn init --start-host
@@ -29,7 +29,20 @@ saturn shutdown web
 
 `saturn status` 同时检查当前工作区的 Host 和 Web 网关。仅网关运行时，命令仍会显示网关地址并返回成功。两者都未运行时，命令保留 `HOST_UNAVAILABLE` 和退出码 3。
 
-`saturn shutdown web` 关闭网关连接。Host 和已启动的 Run 会继续执行。`saturn shutdown` 只关闭当前工作区的 Host。网关连接已经运行的 Host。网关日志位于 `SATURN_HOME/logs/web-gateway.log`，达到 10 MiB 时轮转，保留一份 `.1`。
+`saturn shutdown web` 关闭网关连接。Host 和已启动的 Run 会继续执行。`saturn shutdown` 只关闭当前工作区的 Host。本机个人模式打开工作区时会按需启动 Host。网关日志位于 `SATURN_HOME/logs/web-gateway.log`，达到 10 MiB 时轮转，保留一份 `.1`。
+
+## Windows 登录后自动启动
+
+在源码目录完成 `pnpm build` 后，用 PowerShell 运行 `.\scripts\web-service.ps1 Install`。脚本在当前用户的启动文件夹创建「Saturn Web」快捷方式。下次登录时，网关会在后台监听 `127.0.0.1:11437`，复用当前用户的配置。可用 `-Port` 指定端口。首次安装后可双击该快捷方式直接启动，再执行 `saturn web --open` 登录。
+
+用 `.\scripts\web-service.ps1 Status` 查看启动项，运行 `saturn status` 检查实际进程。网关异常退出后最多连续重试三次。主动执行 `saturn shutdown web` 会让它保持停止直到再次手动启动或下次登录。移动源码目录前先用 `.\scripts\web-service.ps1 Remove` 移除启动项。
+
+## 配置工作区
+
+- 点击侧栏「项目」旁的文件夹按钮，选择可信目录。也可通过「…」中的「通过路径打开」粘贴绝对路径。取消选择会保留当前项目。通过此入口添加的目录保存在用户目录下的 `web-workspaces.json`。需要撤销时，停止网关后从该文件的数组中移除对应目录，再重新启动。启动目录和命令行授权仍然有效。
+- 本机个人模式下，普通新对话首轮完成后会额外调用一次当前模型生成标题，可能产生模型费用。手动命名优先，生成失败保留原标题。已有对话可从「重命名」选择「生成标题」。这会调用对话使用的模型，检查建议后再保存。
+- 本机个人模式的知识库优先读取 Knowledge Wiki 已选择的共享库，再查找当前用户安装的 Mode 配置及工作区默认库。会话笔记单独存放在浏览器中。
+- 在「技能 → 管理技能」选择包含一个 `SKILL.md` 的目录或 ZIP。导入前检查清单及资源，最多 256 个文件、解压后共 4 MiB。确认来源可信后再安装。重启对应 Host 后刷新运行清单。
 
 ## 在浏览器和终端之间继续工作
 
@@ -59,7 +72,7 @@ Host 重启后不会从会话记录中恢复旧密钥。恢复任务时如果原
 
 ## 比赛与任务
 
-安装并获准使用 `ctf@1` 后，从侧栏进入「任务空间」。新建时可选择「CTF 比赛」或「其他任务」。每项任务可以关联多个会话，使用会话选择器旁的「＋」添加。已有的活跃 CTF 会话默认单独列在「其他任务」。打开任务空间不会改变新对话的默认 Mode。
+切换到声明了 `competitions` 视图的 Mode 后，从侧栏进入比赛列表。入口名称由 [Mode 的 Web 配置](mode-development.md) 决定。新建时可选择「CTF 比赛」或「其他任务」。每项任务可以关联多个会话，使用会话选择器旁的「＋」添加。已有的活跃 CTF 会话默认单独列在「其他任务」。未声明比赛视图的 Mode 不显示比赛入口。
 
 任务名称、分类、截止时间、会话分组和高级设置保存在网关的 `SATURN_HOME/web-tasks.sqlite`，按账号、工作区和 Mode 隔离。同一网关上的本地登录共用本地身份。换浏览器后重新登录，在任务空间即可查看分组。截止时间按录入时的本地时间显示，不触发自动执行。备份时先关闭网关，将此文件与对应工作区数据一起保留。
 

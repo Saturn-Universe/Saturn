@@ -167,6 +167,21 @@ async function fixture(withArtifact = false, prompt = 'audit') {
   return { root, filename, store, handler, task, route, runScope, artifact };
 }
 
+it('creates the session library on the first folder edit after a Host restart', async () => {
+  const f = await fixture();
+  const sessionId = f.runScope.sessionId;
+  await f.store.close();
+  stores.delete(f.store);
+  const store = await openSqliteStore({ filename: f.filename, instanceId: 'first-edit' });
+  stores.add(store);
+  for (const folder of ['archived', 'active', 'removed', 'active'] as const) {
+    await store.sessionUpdate({ type: 'session.update', sessionId, folder });
+    expect(await store.sessionList({ type: 'session.list', folder })).toMatchObject([
+      { id: sessionId, folder },
+    ]);
+  }
+});
+
 it('restores session library edits independently of Run progress after restarting storage', async () => {
   const f = await fixture();
   const sessionId = f.runScope.sessionId;
@@ -177,6 +192,9 @@ it('restores session library edits independently of Run progress after restartin
     { folder: 'active' },
   ]);
   await f.store.sessionUpdate({ ...request, title: 'Design_50% 计划' });
+  await expect(
+    f.store.sessionUpdate({ ...request, expectedTitle: 'New session', title: 'Late model title' }),
+  ).rejects.toMatchObject({ code: 'TITLE_CHANGED' });
   await f.store.sessionUpdate({ ...request, folder: 'archived' });
   await expect(f.store.sessionList({ ...list, folder: 'active' })).resolves.toEqual([]);
   await expect(
@@ -202,6 +220,60 @@ it('restores session library edits independently of Run progress after restartin
   await expect(
     reopened.sessionUpdate({ ...request, sessionId: 'missing' as SessionId, title: 'New' }),
   ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+});
+
+it('filters the effective session Mode before offset and limit, including after reopening', async () => {
+  const f = await fixture();
+  const { workspaceId } = f.runScope;
+  const ids: SessionId[] = [];
+  for (let index = 0; index < 35; index++) {
+    const { sessionId } = (await f.handler.handle(randomUUID() as CommandId, {
+      type: 'session.create',
+      workspaceId,
+      title: 'Mixed ' + index,
+    })) as { sessionId: SessionId };
+    if (index < 3) {
+      ids.unshift(sessionId);
+      await command(f.store, [
+        event('session.mode.selected', { kind: 'session', workspaceId, sessionId }, { modeRef: 'ctf@1' }),
+      ]);
+    }
+  }
+  const list = {
+    type: 'session.list',
+    modeRef: 'ctf@1',
+    folder: 'active',
+    search: 'mixed',
+    workspaceId,
+    limit: 2,
+  } as const;
+  const page = await f.store.sessionList(list);
+  expect(page.map((s) => s.id)).toEqual(ids.slice(0, 2));
+  expect(page.every((s) => s.modeRef === 'ctf@1')).toBe(true);
+  expect((await f.store.sessionList({ ...list, offset: 2 })).map((s) => s.id)).toEqual(ids.slice(2));
+  expect((await f.store.sessionList({ ...list, offset: 1 }, ids.slice(1))).map((s) => s.id)).toEqual(
+    ids.slice(2),
+  );
+  expect(await f.store.sessionList({ ...list, modeRef: 'ctf@2' })).toEqual([]);
+  expect(
+    await f.store.sessionList({ ...list, modeRef: 'custom@1', limit: 50 }, undefined, 'custom@1'),
+  ).toHaveLength(32);
+  expect(
+    await f.store.sessionList(
+      { type: 'session.list', modeRef: 'default@1', search: 'audit' },
+      undefined,
+      'custom@1',
+    ),
+  ).toMatchObject([{ id: f.runScope.sessionId }]);
+  await f.store.sessionUpdate({ type: 'session.update', sessionId: ids[0]!, folder: 'archived' });
+  await f.store.sessionUpdate({ type: 'session.update', sessionId: ids[1]!, folder: 'removed' });
+  await f.store.close();
+  stores.delete(f.store);
+  const reopened = await openSqliteStore({ filename: f.filename, instanceId: 'mode-page' });
+  stores.add(reopened);
+  for (const [index, folder] of (['archived', 'removed', 'active'] as const).entries()) {
+    expect((await reopened.sessionList({ ...list, folder })).map((s) => s.id)).toEqual([ids[index]]);
+  }
 });
 
 it('seeks by session for the first user message in the session list', async () => {

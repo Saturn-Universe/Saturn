@@ -3,6 +3,7 @@ import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { exerciseLibrary } from './library.mjs';
 import { exerciseTaskSync } from './task-sync.mjs';
 // Run after pnpm build. Exercise the packaged web assets through an isolated CLI and Host.
+import { zipSync, strToU8 } from 'fflate';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
@@ -47,6 +48,7 @@ async function cli(...args) {
 }
 
 let calls = 0;
+let titleCalls = 0;
 const seen = [];
 let receivedImage = false;
 const approvalFile = 'approval-check.txt';
@@ -57,19 +59,23 @@ const provider = createServer(async (req, res) => {
   const body = JSON.parse(Buffer.concat(chunks).toString());
   if (JSON.stringify(body).includes('data:image/png;base64,')) receivedImage = true;
   const review = JSON.stringify(body).includes('You are a strict completion verifier');
-  if (!review)
+  const title = JSON.stringify(body).includes('Generate a conversation title');
+  if (title) titleCalls++;
+  if (!review && !title)
     seen.push({ model: body.model, effort: body.reasoning?.effort, instructions: body.instructions });
-  const index = review ? 'review' : ++calls;
+  const index = title ? 'title' : review ? 'review' : ++calls;
   const fragment =
     index === 1 ? 'Streaming from loopback' : index === 2 ? 'Waiting for cancellation' : 'Approval handled';
-  const text = review
-    ? JSON.stringify({
-        goalAchieved: true,
-        isGenuineExternalBlocker: false,
-        missingCriteria: [],
-        nextConcreteAction: '',
-      })
-    : fragment + ' complete.';
+  const text = title
+    ? 'Hello from Saturn'
+    : review
+      ? JSON.stringify({
+          goalAchieved: true,
+          isGenuineExternalBlocker: false,
+          missingCriteria: [],
+          nextConcreteAction: '',
+        })
+      : fragment + ' complete.';
   const item =
     index === 3
       ? {
@@ -167,6 +173,19 @@ reasoning_efforts = ["high"]
 [modes."ctf@1"]
 instructions = "Organize event notes."
 allowed_tools = []
+[modes."ctf@1".web]
+version = 1
+views = [
+  { id = "competitions", component = "competitions", label = "Tasks" },
+  { id = "knowledge", component = "knowledge", label = "Knowledge" },
+  { id = "skills", component = "skills", label = "Skills" },
+  { id = "mcp", component = "mcp", label = "MCP services" },
+  { id = "queue", component = "queue", label = "Activity queue" },
+  { id = "files", component = "files", label = "Artifacts" },
+  { id = "usage", component = "usage", label = "Usage" },
+]
+[modes."ctf@1".compaction]
+threshold_ratio = 0.78
 [modes."review@1"]
 instructions = "WEB_REVIEW_MARKER"
 web = {version=1,views=[{id="log",label="Review activity",component="activity"},{id="future",label="Future",component="future"}]}
@@ -185,6 +204,26 @@ permission_mode = "strict"
   page.setDefaultTimeout(15000);
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
+  const previews = [];
+  const pages = [];
+  page.on('response', (r) => {
+    if (!r.url().endsWith('/api/rpc')) return;
+    const { command } = r.request().postDataJSON();
+    if (command.type === 'session.list')
+      pages.push(
+        r
+          .json()
+          .then((reply) => ({ command, reply }))
+          .catch(() => null),
+      );
+  });
+  page.on('websocket', (socket) =>
+    socket.on('framereceived', ({ payload }) => {
+      for (const update of JSON.parse(String(payload)).events ?? []) {
+        if (update.type === 'run.progress' && update.result?.draft) previews.push(update.result.draft.text);
+      }
+    }),
+  );
   await page.goto(webLogin.url);
   assert.equal(page.url(), new URL(webLogin.url).origin + '/');
   const message = page.locator('.composer textarea');
@@ -203,6 +242,15 @@ permission_mode = "strict"
   };
   const first = await send('Please say hello.');
   await page.getByText('Streaming from loopback', { exact: true }).waitFor();
+  assert.ok(previews.includes('Streaming from loopback'));
+  assert.equal(titleCalls, 0);
+  previews.length = 0;
+  await page.reload();
+  await page.getByText('Streaming from loopback', { exact: true }).waitFor();
+  assert.ok(
+    previews.includes('Streaming from loopback'),
+    'The new socket receives the active draft before the model finishes',
+  );
   const button = (name) => page.getByRole('button', { name, exact: true });
   await message.fill('Review progress');
   await button('Queue message').click();
@@ -214,6 +262,7 @@ permission_mode = "strict"
   assert.equal((await cli('wait', first, '--timeout-ms', '15000')).status, 'completed');
   const answer = page.getByText('Streaming from loopback complete.', { exact: true });
   await answer.first().waitFor();
+  await button('Actions for Hello from Saturn').waitFor();
   await page.reload();
 
   await answer.first().waitFor();
@@ -230,14 +279,35 @@ permission_mode = "strict"
   await approval.getByRole('button', { name: 'Deny', exact: true }).click();
   assert.equal((await cli('wait', third, '--timeout-ms', '15000')).status, 'completed');
   await assert.rejects(stat(path.join(root, approvalFile)), { code: 'ENOENT' });
+  assert.equal(titleCalls, 1);
   await exerciseLibrary(page);
   await button('Resources').click();
   for (const [label, manage, add] of [
     ['Skills', 'Manage skills', 'Add skill'],
-    ['MCP', 'Manage MCP', 'Add server'],
+    ['MCP', '', 'Add server'],
   ]) {
     await page.getByRole('tab', { name: label, exact: true }).click();
-    await button(manage).click();
+    if (manage) await button(manage).click();
+    if (label === 'Skills') {
+      const manifest = strToU8('---\nname: example-pack\ndescription: Demo pack\n---\nRead the notes.');
+      await button('Import skill package').click();
+      const folder = path.join(root, 'folder-demo');
+      await mkdir(folder);
+      await writeFile(path.join(folder, 'SKILL.md'), manifest);
+      await page.locator('.package-import input[webkitdirectory]').setInputFiles(folder);
+      await button('Checks passed · Install').waitFor();
+      await page.getByText('example-pack · 1 file').waitFor();
+      const zip = zipSync({ 'demo/SKILL.md': manifest, 'demo/docs/notes.md': strToU8('Example') });
+      await page
+        .locator('.package-import input[accept=".zip"]')
+        .setInputFiles({ name: 'example.zip', mimeType: 'application/zip', buffer: Buffer.from(zip) });
+      await page.getByText('example-pack · 2 files').waitFor();
+      await button('Checks passed · Install').click();
+      await page.getByText(/Installed. Restart the Host/).waitFor();
+      assert.equal(await readFile(path.join(home, 'skills/example-pack/docs/notes.md'), 'utf8'), 'Example');
+      await button('← Back to inventory').click();
+      await button(manage).click();
+    }
     await button(add).click();
     await page.getByLabel('Name', { exact: true }).fill('demo-entry');
     for (let i = 0; i < 2; i++) {
@@ -251,7 +321,17 @@ permission_mode = "strict"
     }
     await button('Remove').click();
     await button('Confirm removal').click();
-    await page.getByText('No matching user settings').waitFor();
+    if (label === 'Skills') {
+      await page
+        .locator('.local-extensions .resource-row')
+        .filter({ hasText: 'example-pack' })
+        .getByText('Not loaded')
+        .waitFor();
+      await page
+        .locator('.local-extensions .resource-row')
+        .filter({ hasText: 'demo-entry' })
+        .waitFor({ state: 'detached' });
+    } else await page.getByText('demo-entry', { exact: true }).waitFor({ state: 'detached' });
   }
   await button('Close dialog').click();
   await button('Settings').click();
@@ -264,8 +344,9 @@ permission_mode = "strict"
   await page.getByRole('tab', { name: 'Modes' }).click();
   await page.locator('.mode-name').filter({ hasText: 'review@1' }).click();
   await button('Close dialog').click();
-  assert.doesNotMatch(await page.locator('.compose-model').innerText(), /large/);
+  assert.match(await page.locator('.compose-model').innerText(), /large/);
   await page.getByLabel('New session', { exact: true }).click();
+  await page.locator('.current-mode').waitFor();
   await page.locator('.compose-model').filter({ hasText: 'large' }).waitFor();
   const png = Buffer.from(
     await page.evaluate(() => {
@@ -335,12 +416,26 @@ permission_mode = "strict"
   assert.equal(download.suggestedFilename(), 'large.txt');
   assert.ok((await readFile(await download.path())).equals(report));
   await button('Close dialog').click();
+  assert.equal(await button('Tasks').count(), 0);
   const originalMode = await page.locator('.mode-launch').innerText();
+  // Moving a chat also changes the visible Mode and its session list.
+  await button('Workspace menu').click();
+  await page.getByRole('menuitem', { name: /Change this session/ }).click();
+  await page.locator('.mode-name').filter({ hasText: 'ctf@1' }).click();
+  await button('Apply to this chat').click();
+  await page.locator('.app-shell[data-mode="ctf@1"] [data-task-detail]').waitFor();
+  await page.reload();
+  await page.locator('.app-shell[data-mode="ctf@1"] [data-task-detail]').waitFor();
   await button('Tasks').click();
-  assert.equal(await page.locator('.mode-launch').innerText(), originalMode);
+  const taskMode = await page.locator('.mode-launch').innerText();
+  assert.notEqual(taskMode, originalMode);
   await page.locator('[data-task-home]').waitFor();
   await page.getByRole('button', { name: /New competition/ }).click();
   await page.getByLabel('Task name').fill('Winter workshop');
+  for (let step = 0; step < 2; step++) {
+    assert.equal(await button('Create task').count(), 0);
+    await button('Next').click();
+  }
   await button('Create task').click();
   const detail = page.locator('[data-task-detail]');
   await detail.waitFor();
@@ -365,9 +460,35 @@ permission_mode = "strict"
   assert.equal(await group.count(), 0);
   await page.getByRole('tab', { name: 'Competitions' }).click();
   await group.waitFor();
-  assert.equal(await page.locator('.mode-launch').innerText(), originalMode);
+  assert.equal(await page.locator('.mode-launch').innerText(), taskMode);
 
+  const extra = path.join(root, 'second-workspace');
+  await mkdir(extra);
+  assert.equal(await page.getByLabel('Local folder').count(), 0);
+  await button('Project options').click();
+  await page.getByRole('menuitem', { name: 'Open by path' }).click();
+  await page.getByLabel('Local folder').fill(extra);
+  await button('Add workspace').click();
+  await page.locator('.workspace-launch[aria-current]').filter({ hasText: 'second-workspace' }).waitFor();
+  await button(root).click();
+  await page
+    .locator('.workspace-launch[aria-current]')
+    .filter({ hasText: path.basename(root) })
+    .waitFor();
+  await button('Tasks').click();
+  await page.locator('[data-task-home]').waitFor();
   await exerciseTaskSync({ browser, page, cli, taskId, send, seen });
+  const loaded = (await Promise.all(pages)).filter((p) => p?.reply.ok);
+  for (const { command, reply } of loaded) {
+    assert.ok(command.modeRef);
+    assert.ok(reply.result.every((row) => row.modeRef === command.modeRef));
+    assert.ok(reply.result.length <= command.limit);
+  }
+  for (const ref of ['default@1', 'review@1', 'ctf@1'])
+    assert.ok(
+      loaded.some((p) => p.command.modeRef === ref && p.reply.result.length),
+      ref,
+    );
   assert.deepEqual(errors, []);
   console.log(
     'Web gateway passed: login, streaming, reload, cancellation, denied write, images and verified large download.',
@@ -378,6 +499,11 @@ permission_mode = "strict"
   provider.close();
   await browser?.close();
   await cli('shutdown', 'web').catch(() => {});
+  await promisify(execFile)(
+    process.execPath,
+    [entry, '-C', path.join(root, 'second-workspace'), 'shutdown'],
+    { env, windowsHide: true, timeout: 12000 },
+  ).catch(() => {});
   await cli('shutdown').catch(() => {});
   await rm(root, { recursive: true, force: true, maxRetries: 3 });
 }

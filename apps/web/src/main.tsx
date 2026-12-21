@@ -155,7 +155,7 @@ function App() {
       (reason: Error) => setError(reason.message),
     );
   };
-  if (!auth)
+  if (!auth || (auth.mode === 'local' && !auth.authenticated))
     return (
       <main className="access">
         <div className="access-top">
@@ -166,8 +166,22 @@ function App() {
           <ThemeButton />
         </div>
         <div className="access-card">
-          <p role="status">{error || t('Connecting…', '连接中…')}</p>
-          {error && (
+          {auth ? (
+            <>
+              <h1>{t('Sign in to Saturn', '请重新登录 Saturn')}</h1>
+              <p>
+                {t(
+                  'This browser has no active local session. Run this command in your project folder to open a signed-in tab.',
+                  '当前浏览器没有有效的本地登录。在项目目录运行以下命令，即可打开已登录的页面。',
+                )}
+              </p>
+              <code>saturn web --open{location.port ? ' --port ' + location.port : ''}</code>
+              {error && <p role="alert">{error}</p>}
+            </>
+          ) : (
+            <p role="status">{error || t('Connecting…', '连接中…')}</p>
+          )}
+          {(error || auth) && (
             <button className="secondary" onClick={() => void synchronize()}>
               {t('Reconnect', '重新连接')}
             </button>

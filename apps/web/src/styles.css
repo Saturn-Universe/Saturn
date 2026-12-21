@@ -65,7 +65,7 @@ summary {
   outline-offset: 3px;
 }
 button:focus-visible,
-input:focus-visible,
+input:not(.rt-TextFieldInput):focus-visible,
 select:focus-visible,
 textarea:focus-visible,
 summary:focus-visible {
@@ -91,7 +91,7 @@ label {
   gap: 6px;
   min-width: 0;
 }
-input:not([type='checkbox']),
+input:not([type='checkbox'], .rt-TextFieldInput),
 select,
 textarea {
   min-width: 0;
@@ -277,7 +277,7 @@ progress {
 .sidebar .navigation-item[aria-current]::before {
   content: '';
   position: absolute;
-  inset: 10px auto 10px 0;
+  inset: 10px auto 10px 4px;
   width: 2px;
   border-radius: 2px;
   background: currentColor;
@@ -417,11 +417,11 @@ td button {
   padding: 3px;
 }
 .messages {
-  width: min(100%, 840px);
+  width: min(100%, 960px);
   padding: 22px clamp(14px, 4vw, 44px);
   margin-inline: auto;
   display: grid;
-  gap: 16px;
+  gap: 12px;
 }
 .message {
   overflow-wrap: anywhere;
@@ -1384,5 +1384,857 @@ dialog > :is(label, p, button) {
 @media (min-width: 621px) and (max-width: 1080px) {
   .app-shell[data-task-desk='true'] .toolbar {
     left: 148px;
+  }
+}
+
+.trace-entry summary code {
+  margin-inline-start: 8px;
+  color: var(--text);
+  font-size: 0.95em;
+  unicode-bidi: isolate;
+}
+.messages .markdown {
+  font-size: 1.05em;
+  line-height: 1.8;
+}
+.markdown li + li {
+  margin-top: 0.32em;
+}
+.markdown pre {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.markdown pre code {
+  background: transparent;
+}
+.messages .trace-entry {
+  border: 0;
+  padding: 0 0 0 12px;
+  border-left: 2px solid var(--line);
+  border-radius: 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.trace-entry summary {
+  padding: 4px 0;
+}
+.trace-entry summary:hover,
+.trace-entry[open] summary {
+  color: var(--text);
+}
+.trace-entry .markdown {
+  padding-block: 8px;
+}
+.trace-entry[data-status='success'] small {
+  color: var(--online);
+}
+.trace-entry:is([data-status='error'], [data-status='denied']) small {
+  color: var(--danger);
+}
+.live-answer {
+  min-width: 0;
+}
+.live-status {
+  font-size: 13px;
+  color: var(--muted);
+}
+.live-answer .message-author::after,
+.live-status::before {
+  display: inline-block;
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  margin-right: 8px;
+  animation: streaming 1.15s ease-in-out infinite alternate;
+}
+@keyframes streaming {
+  to {
+    opacity: 0.32;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .live-answer .message-author::after,
+  .live-status::before {
+    animation: none;
+  }
+}
+.session-hub {
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+  padding-top: 12px;
+}
+.session-hub .navigation-item {
+  display: flex;
+  align-items: center;
+  font-size: 14px;
+  padding: 0 10px;
+}
+dialog .session-browser.sidebar {
+  display: flex;
+  width: 100%;
+  height: min(600px, 70dvh);
+  background: transparent;
+  border: none;
+  padding: 16px 0;
+}
+.session-browser .sessions {
+  overflow: auto;
+  min-height: 0;
+}
+.session-browser .library-tools {
+  grid-template-columns: 1fr auto;
+}
+.session-browser .library-search {
+  grid-row: 1;
+  grid-column: 1;
+}
+.session-browser .start-chat {
+  grid-column: 2;
+  padding: 0 12px;
+}
+.session-browser .sc-tabs {
+  grid-column: 1/-1;
+}
+.app-shell[data-task-desk='false'] .rail-navigation > .navigation {
+  order: 0;
+  margin: 0 0 14px;
+  gap: 6px;
+}
+.app-shell[data-task-desk='false'] .navigation .navigation-item {
+  font-size: 13px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
+.sidebar .start-chat {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border: 0;
+  font-size: 14px;
+}
+.sidebar .start-chat span {
+  color: inherit;
+}
+.sidebar .start-chat:hover {
+  filter: brightness(0.94);
+}
+.app-shell .sidebar .library-label {
+  padding: 12px 8px 6px;
+  font-size: 12px;
+}
+.app-shell .sidebar .library-row .navigation-item {
+  font-size: 14px;
+}
+.app-shell .sidebar .library-row .navigation-item:focus-visible {
+  outline-offset: -2px;
+}
+.app-shell .sidebar .navigation-item[aria-current]::before {
+  display: none;
+}
+.app-shell .toolbar-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (min-width: 861px) and (min-height: 680px) {
+  .empty-state .saturn-wordmark {
+    max-height: 150px;
+  }
+  .empty-state .starters {
+    display: grid;
+    width: min(100%, 720px);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 24px;
+  }
+  .empty-state .starters button {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    grid-template-rows: 24px auto;
+    min-height: 106px;
+    text-align: left;
+    padding: 16px;
+    font-size: 14px;
+    line-height: 1.55;
+  }
+  .empty-state .starters button svg {
+    grid-area: 1/1;
+  }
+  .empty-state .starters button span {
+    grid-area: 1/2;
+  }
+  .app-shell .empty-state .starters button:hover {
+    border-color: var(--accent);
+    background: var(--selected);
+  }
+}
+.app-shell .sidebar .navigation-item {
+  font-size: 14px;
+}
+.app-shell .sidebar .rail-navigation {
+  padding-inline: 2px;
+}
+.app-shell .resource-head h3 {
+  font-size: 24px;
+}
+.app-shell .resource-row {
+  padding: 16px 12px;
+}
+.extension-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.extension-actions .secondary:nth-child(2) {
+  order: -1;
+}
+.extension-actions .primary {
+  margin-left: auto;
+}
+.local-extensions h4 {
+  font-size: 18px;
+  font-weight: 600;
+  margin-top: 12px;
+}
+.local-extensions small {
+  font-size: 13px;
+}
+.local-extensions .package-import {
+  padding: 22px;
+  margin-block: 0 6px;
+}
+@media (max-height: 610px) and (max-width: 620px) {
+  .empty-state .saturn-wordmark {
+    max-height: 10dvh;
+  }
+  .empty-state .starters button {
+    font-size: 13px;
+    padding: 6px 10px;
+  }
+}
+
+.local-extensions:has(.extension-list h4) ~ * {
+  display: none;
+}
+.local-extensions .resource-tools {
+  margin: 10px 0;
+}
+.app-shell .task-form {
+  font-size: 15px;
+  line-height: 1.55;
+  gap: 20px;
+}
+dialog.sc-dialog:has(.task-form) {
+  width: min(680px, 100% - 24px);
+  padding-inline: clamp(16px, 3vw, 32px);
+}
+dialog .task-form {
+  max-width: none;
+}
+.task-step-title {
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.task-step-title strong {
+  font-size: 21px;
+  letter-spacing: -0.02em;
+}
+.task-step-title small,
+.task-form .muted {
+  color: var(--muted);
+  font-size: 13px;
+}
+.task-form fieldset.task-defaults {
+  padding: 0;
+  border: 0;
+}
+.task-form .task-options {
+  border: 0;
+  padding: 0;
+  gap: 14px;
+}
+.task-form .task-options input,
+.task-form .task-basics input {
+  border-radius: 10px;
+  font: inherit;
+  min-height: 44px;
+  background: var(--background);
+  padding: 9px 12px;
+}
+.task-form .task-basics {
+  gap: 18px;
+}
+.task-form .task-steps {
+  gap: 6px;
+  margin: 0;
+  border-radius: 12px;
+  padding: 4px;
+  background: var(--sidebar);
+}
+.task-form .task-steps button {
+  flex: 1;
+  justify-content: center;
+  font-size: 14px;
+  white-space: nowrap;
+  font-weight: 550;
+}
+.task-form .task-steps button::after {
+  display: none;
+}
+.task-form .task-steps button[aria-pressed='true'] {
+  background: var(--background);
+  box-shadow: 0 1px 4px #0001;
+}
+.task-form .task-steps button[aria-pressed='true'] span {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border: 0;
+}
+.task-form .task-save {
+  position: sticky;
+  bottom: -16px;
+  background: var(--panel);
+  padding: 16px 0;
+  z-index: 1;
+}
+.task-save .primary {
+  margin-inline-start: auto;
+  padding: 10px 24px;
+  font-size: 15px;
+}
+.task-save [role='status']:empty {
+  display: none;
+}
+.task-save [role='status'] {
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+}
+.task-form .tool-list {
+  border-top: 1px solid var(--line);
+  padding: 10px 0;
+  max-height: 220px;
+  overflow: auto;
+}
+.tool-list summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.task-options .tool-list label {
+  display: flex;
+  align-items: center;
+  padding: 8px 0;
+  overflow-wrap: anywhere;
+}
+.task-form .task-options .tool-list input {
+  min-height: 0;
+  width: 17px;
+  height: 17px;
+  accent-color: var(--accent);
+}
+@media (max-width: 480px) {
+  .task-form .task-steps button {
+    font-size: 12px;
+  }
+  .task-form .task-steps {
+    gap: 0;
+  }
+}
+.package-import,
+.central-wiki {
+  padding: 20px 0;
+  overflow-wrap: anywhere;
+}
+.package-import {
+  padding: 16px;
+  background: var(--background);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  margin: 12px 0;
+}
+.package-import p {
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.7;
+  margin: 8px 0;
+}
+.package-import label {
+  display: inline-flex;
+  position: relative;
+  overflow: hidden;
+  margin: 4px 10px 4px 0;
+}
+.package-import label:focus-within {
+  outline: 2px solid var(--accent);
+}
+.package-import input[type='file'] {
+  cursor: pointer;
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  width: 100%;
+}
+.central-wiki .resource-row {
+  width: 100%;
+  justify-content: space-between;
+}
+.central-wiki .resource-row:hover {
+  background: var(--hover);
+}
+.central-wiki .markdown {
+  max-width: 800px;
+  margin: 24px auto;
+  overflow-wrap: anywhere;
+}
+.central-wiki .resource-empty {
+  padding: clamp(22px, 5vw, 70px) 16px;
+  text-align: center;
+  border: 1px dashed var(--line);
+  border-radius: 14px;
+  margin-top: 24px;
+}
+.central-wiki .resource-empty h3 {
+  color: var(--text);
+  font-size: 18px;
+  margin-bottom: 8px;
+}
+.project-switcher {
+  padding: 0 0 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+.project-switcher header,
+.workspace-launch,
+.editor-dialog > header,
+.edit-sections,
+.tool-toggle,
+.wiki-source,
+.wiki-folders {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.project-switcher header {
+  padding: 0 4px 5px 10px;
+  gap: 1px;
+}
+.project-switcher header strong {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--muted);
+  margin-right: auto;
+}
+.project-switcher header button {
+  display: grid;
+  place-items: center;
+  border-radius: 7px;
+  width: 30px;
+  height: 30px;
+}
+.project-switcher header button:hover,
+.workspace-launch:hover,
+.project-menu [data-highlighted] {
+  background: var(--hover);
+}
+.project-folders {
+  max-height: 22vh;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.workspace-launch {
+  width: 100%;
+  padding: 9px 10px;
+  gap: 10px;
+  min-height: 38px;
+  border-radius: 9px;
+  font-size: 14px;
+  text-align: left;
+}
+.workspace-launch svg {
+  flex: none;
+}
+.workspace-launch span,
+.workspace-launch small {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.workspace-launch small {
+  display: block;
+  font-size: 11px;
+}
+.workspace-launch i {
+  margin-left: auto;
+  font-style: normal;
+}
+.workspace-launch[aria-current] {
+  background: var(--selected);
+  color: var(--accent);
+  font-weight: 550;
+}
+.project-menu {
+  z-index: 400;
+  padding: 5px;
+  min-width: 176px;
+  background: var(--background);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 8px 24px #0002;
+}
+.project-menu [role='menuitem'] {
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-size: 14px;
+  cursor: pointer;
+}
+.editor-shade {
+  position: fixed;
+  inset: 0;
+  background: #0e0b0a66;
+  z-index: 600;
+}
+.editor-dialog {
+  position: fixed;
+  z-index: 601;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  background: var(--background);
+  color: var(--text);
+  width: min(560px, 100vw - 24px);
+  border-radius: 18px;
+  border: 1px solid var(--line);
+  box-shadow: 0 20px 85px #0003;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 32px);
+  overflow: hidden;
+  font-size: 14px;
+}
+.editor-dialog > header {
+  justify-content: space-between;
+  flex: none;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--line);
+}
+.editor-dialog h2 {
+  font-size: 19px;
+  font-weight: 620;
+}
+.editor-content {
+  padding: 20px 24px 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.editor-content .provider-manager,
+.editor-content .provider-manager .pm-surface,
+.editor-content .provider-manager .pm-fields {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+}
+.editor-content .pm-fields label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  font-weight: 550;
+}
+.editor-content .pm-fields input,
+.editor-content .pm-fields textarea {
+  font-weight: 400;
+}
+.editor-content .pm-actions {
+  position: sticky;
+  bottom: 0;
+  justify-content: flex-end;
+  padding: 14px 0;
+  background: var(--background);
+  border-top: 1px solid var(--line);
+}
+.extension-list {
+  min-width: 0;
+  display: grid;
+  gap: 14px;
+  align-content: start;
+}
+.local-extensions[data-editing='true'] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(320px, 38%);
+  align-items: start;
+  gap: 24px;
+}
+.extension-editor {
+  position: sticky;
+  top: 0;
+  background: var(--panel);
+  padding: 20px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  min-width: 0;
+  max-height: 72dvh;
+  overflow: auto;
+}
+.extension-editor h4 {
+  font-weight: 600;
+  font-size: 18px;
+}
+.extension-editor .resource-tools {
+  justify-content: flex-end;
+}
+.task-sections {
+  display: grid;
+  gap: 20px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.task-body.task-settings {
+  max-width: 960px;
+  padding-block: 26px;
+  gap: 4px;
+}
+.task-settings h2 {
+  font-size: 24px;
+  font-weight: 620;
+  overflow-wrap: anywhere;
+}
+.task-settings h2 small {
+  color: var(--muted);
+  font-size: 15px;
+  font-weight: 450;
+  margin-left: 8px;
+}
+.edit-sections {
+  gap: 24px;
+  border-bottom: 1px solid var(--line);
+}
+.edit-sections button {
+  padding: 10px 0 12px;
+  font-weight: 520;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+  font-size: 14px;
+}
+.edit-sections button[data-state='active'] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.task-form .task-save {
+  bottom: 0;
+  background: var(--background);
+  gap: 10px;
+  align-items: center;
+  padding-block: 14px;
+}
+dialog .task-form .task-save {
+  background: var(--panel);
+}
+.task-settings .task-basics {
+  max-width: 560px;
+}
+.task-settings .task-save .save-scope {
+  color: var(--muted);
+  font-size: 13px;
+}
+.task-form .task-options > div:has(.tuning-group) {
+  gap: 14px;
+}
+.task-form .tuning-group {
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--background);
+  margin-bottom: 10px;
+}
+.tuning-group h3 button {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  text-align: left;
+  gap: 10px;
+  font: inherit;
+  font-size: 15px;
+  padding: 15px 18px;
+}
+.tuning-group h3 small {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 450;
+}
+.tuning-group h3 button:after {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+  margin: 0 4px 3px;
+}
+.tuning-group h3 button[data-state='open']:after {
+  transform: rotate(225deg);
+  margin: 4px 4px 0;
+}
+.tuning-body {
+  padding: 0 18px 16px;
+  border-top: 1px solid var(--line);
+  font-size: 14px;
+}
+.tuning-body .task-pair {
+  gap: 16px;
+  margin: 16px 0;
+}
+.resource-checklists {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  margin-top: 14px;
+}
+.task-form .resource-checklists .tool-list {
+  border: 0;
+  background: var(--panel);
+  padding: 14px;
+  border-radius: 10px;
+}
+.tool-list h4 {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0 0 8px;
+}
+.tool-toggle {
+  justify-content: space-between;
+  min-height: 36px;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.tool-toggle [role='switch'] {
+  background: var(--muted);
+  border-radius: 18px;
+  width: 34px;
+  height: 20px;
+  padding: 3px;
+  flex: none;
+}
+.tool-toggle [role='switch'][data-state='checked'] {
+  background: var(--accent);
+}
+.tool-toggle [role='switch'] span {
+  display: block;
+  background: var(--background);
+  border-radius: 50%;
+  width: 14px;
+  height: 14px;
+  transition: transform 0.14s;
+}
+.tool-toggle [role='switch'][data-state='checked'] span {
+  transform: translateX(14px);
+}
+.tasks-home {
+  max-width: 1260px;
+}
+.tasks-home .tasks-sky {
+  min-height: 210px;
+  border-radius: 16px;
+}
+.tasks-home .tasks-sky h2 {
+  font: 600 28px/1.25 inherit;
+  font-family: inherit;
+  font-size: 28px;
+  font-weight: 600;
+}
+.task-orbit .orbit-sky canvas {
+  touch-action: none;
+}
+.task-orbit .orbit-sky {
+  background: #07080c;
+}
+.task-orbit .orbit-grid {
+  --size: clamp(350px, 61dvh, 780px);
+}
+.task-orbit .orbit-stats {
+  margin: 12px 0 18px;
+}
+.task-orbit .orbit-stats dd {
+  font-size: 22px;
+}
+.wiki-source {
+  flex-wrap: wrap;
+  font-size: 14px;
+  margin-bottom: 14px;
+}
+.wiki-source span,
+.wiki-source small {
+  color: var(--muted);
+  font-size: 13px;
+}
+.wiki-source small {
+  margin-left: auto;
+}
+.wiki-folders {
+  flex-wrap: wrap;
+  margin: 16px 0;
+}
+.wiki-folders button {
+  border-radius: 9px;
+  padding: 7px 12px;
+  font-size: 14px;
+}
+.wiki-folders button[aria-pressed='true'] {
+  background: var(--selected);
+  color: var(--accent);
+}
+.wiki-entries {
+  border-top: 1px solid var(--line);
+}
+.wiki-entries .resource-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  text-align: left;
+  font-size: 15px;
+  padding: 14px 8px;
+}
+.wiki-entries .resource-row small {
+  color: var(--muted);
+  font-size: 12px;
+}
+@media (max-width: 940px) {
+  .local-extensions[data-editing='true'] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .extension-editor {
+    grid-row: 1;
+    position: static;
+    max-height: none;
+  }
+}
+@media (max-width: 600px) {
+  .edit-sections {
+    justify-content: space-between;
+    gap: 4px;
+  }
+  .edit-sections button {
+    font-size: 13px;
+  }
+  .save-scope {
+    display: none;
+  }
+  .editor-content {
+    padding: 16px 16px 0;
+  }
+  .wiki-entries .resource-row {
+    display: grid;
+    gap: 4px;
+  }
+  .project-folders {
+    max-height: 18dvh;
   }
 }

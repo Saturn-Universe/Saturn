@@ -1,3 +1,4 @@
+import { EditorDialog } from './editor-dialog.js';
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { request, RequestError } from './api.js';
@@ -123,7 +124,7 @@ function LocalProviders({ onRefresh }: Pick<Props, 'onRefresh'>) {
       onRefresh();
     }
     setChange(undefined);
-    requestAnimationFrame(() => addButton.current?.focus({ preventScroll: true }));
+    if (saved) requestAnimationFrame(() => addButton.current?.focus({ preventScroll: true }));
   }
   return (
     <section className="provider-manager">
@@ -132,20 +133,19 @@ function LocalProviders({ onRefresh }: Pick<Props, 'onRefresh'>) {
           {t('Local providers', '本地模型服务')}
           {providers && <span className="pm-count">{providers.length}</span>}
         </h3>
-        {!change && (
-          <button
-            type="button"
-            className="primary"
-            ref={addButton}
-            disabled={!providers}
-            onClick={() => setChange({ mode: 'add' })}
-          >
-            <span aria-hidden="true">＋ </span>
-            {t('Add provider', '添加服务')}
-          </button>
-        )}
+        <button
+          type="button"
+          className="primary"
+          ref={addButton}
+          disabled={!providers}
+          onClick={() => setChange({ mode: 'add' })}
+        >
+          <span aria-hidden="true">＋ </span>
+          {t('Add provider', '添加服务')}
+        </button>
       </div>
-      {result && !change && (
+      {change && <ProviderForm change={change} finish={finish} />}
+      {result && (
         <div className="pm-surface pm-notice" role="status">
           <strong>{t('Provider settings saved', '模型服务配置已保存')}</strong>
           {result.workspaces.map((w) => (
@@ -185,8 +185,6 @@ function LocalProviders({ onRefresh }: Pick<Props, 'onRefresh'>) {
         <p role="status" className="pm-meta">
           {t('Loading providers…', '正在加载模型服务…')}
         </p>
-      ) : change ? (
-        <ProviderForm change={change} finish={finish} />
       ) : !providers.length ? (
         <p className="pm-surface pm-meta">
           {t(
@@ -254,11 +252,7 @@ function ProviderForm({ change, finish }: { change: Change; finish: (saved?: App
   const [protocol, setProtocol] = useState(existing?.protocol ?? 'openai-responses');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const host = useRef<HTMLFormElement>(null);
   const secret = useRef<HTMLInputElement>(null);
-  useEffect(() => {
-    host.current?.querySelector<HTMLElement>('input:not([readOnly]), button[data-cancel]')?.focus();
-  }, []);
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
@@ -357,137 +351,140 @@ function ProviderForm({ change, finish }: { change: Change; finish: (saved?: App
       ? t('Edit provider', '编辑服务')
       : t('Add provider', '添加服务');
   return (
-    <form ref={host} className="pm-surface" onSubmit={submit} aria-label={title}>
-      <div className="pm-head">
-        <h3>{title}</h3>
-      </div>
-      {removing ? (
-        <p className="pm-meta">
-          {t(
-            'Remove this service and its model choices from local settings?',
-            '确定从本地设置中移除此服务及其所有模型选项吗？',
-          )}{' '}
-          <strong>{existing?.id}</strong>
-          <label className="pm-stop">
-            <input
-              type="checkbox"
-              checked={deactivate}
-              onChange={(e) => setDeactivate(e.target.checked)}
-              disabled={busy}
-            />
-            {t(
-              'Also cancel active runs using this provider across workspaces',
-              '同时取消各工作区正在使用此服务的任务',
-            )}
-          </label>
-        </p>
-      ) : (
-        <fieldset className="pm-fields" disabled={busy}>
-          <label className="pm-half">
-            {t('Provider ID', '服务 ID')}
-            <input
-              required
-              readOnly={!!existing}
-              name="id"
-              defaultValue={existing?.id}
-              placeholder="local"
-              spellCheck={false}
-              maxLength={197}
-            />
-          </label>
-          <div className="sc-field pm-half">
-            {t('Protocol', '接口协议')}
-            <SearchSelect
-              disabled={busy}
-              label={t('Protocol', '接口协议')}
-              options={protocols}
-              value={protocol}
-              onChange={setProtocol}
-            />
-          </div>
-          <label>
-            {t('Base URL', '接口地址')}
-            <input
-              name="baseURL"
-              type="url"
-              placeholder="http://localhost:11434/v1"
-              required
-              defaultValue={existing?.baseURL}
-              spellCheck={false}
-            />
-          </label>
-          <label>
-            {t('Model IDs', '模型 ID')}
-            <textarea
-              name="models"
-              required
-              rows={2}
-              value={modelList}
-              onChange={(e) => {
-                setModelList(e.target.value);
-                setDefaultModel('');
-              }}
-              placeholder={t('One per line or separated by commas', '每行一个，也可以用逗号分隔')}
-              spellCheck={false}
-            />
-          </label>
-          <SearchSelect
-            label={t('Host default', 'Host 默认模型')}
-            options={[
-              { value: '', label: t('Keep current default when available', '优先沿用当前默认模型') },
-              ...Array.from(
-                new Set(
-                  modelList
-                    .split(/[,，\n]/)
-                    .map((s) => s.trim())
-                    .filter(Boolean),
-                ),
-                (value) => ({ value, label: value }),
-              ),
-            ]}
-            value={defaultModel}
-            onChange={setDefaultModel}
-          />
-          <label>
-            API Key
-            <input
-              type="password"
-              ref={secret}
-              name="apiKey"
-              autoComplete="new-password"
-              spellCheck={false}
-              placeholder={
-                existing ? t('Re-enter key to save', '保存时重新填写密钥') : t('Enter API key', '输入密钥')
-              }
-            />
-            <small>
+    <EditorDialog title={title} busy={busy} close={() => finish()}>
+      <div className="provider-manager">
+        <form className="pm-surface" onSubmit={submit} aria-label={title}>
+          {removing ? (
+            <p className="pm-meta">
               {t(
-                'Leave blank only for a local service without authentication. Saved keys are never displayed.',
-                '仅使用免认证的本机服务时可留空。已保存的密钥不会回显。',
-              )}
-            </small>
-          </label>
-        </fieldset>
-      )}
-      {error && (
-        <p role="alert" className="form-error">
-          {error}
-        </p>
-      )}
-      <div className="pm-actions">
-        <button type="button" data-cancel disabled={busy} onClick={() => finish()}>
-          {t('Cancel', '取消')}
-        </button>
-        <button className={removing ? 'pm-confirm' : 'primary'} type="submit" disabled={busy}>
-          {busy
-            ? t('Saving…', '保存中…')
-            : change.mode === 'edit'
-              ? t('Save changes', '保存修改')
-              : deactivate
-                ? t('Delete and cancel runs', '删除并取消任务')
-                : title}
-        </button>
+                'Remove this service and its model choices from local settings?',
+                '确定从本地设置中移除此服务及其所有模型选项吗？',
+              )}{' '}
+              <strong>{existing?.id}</strong>
+              <label className="pm-stop">
+                <input
+                  type="checkbox"
+                  checked={deactivate}
+                  onChange={(e) => setDeactivate(e.target.checked)}
+                  disabled={busy}
+                />
+                {t(
+                  'Also cancel active runs using this provider across workspaces',
+                  '同时取消各工作区正在使用此服务的任务',
+                )}
+              </label>
+            </p>
+          ) : (
+            <fieldset className="pm-fields" disabled={busy}>
+              <label className="pm-half">
+                {t('Provider ID', '服务 ID')}
+                <input
+                  required
+                  readOnly={!!existing}
+                  name="id"
+                  defaultValue={existing?.id}
+                  placeholder="local"
+                  spellCheck={false}
+                  maxLength={197}
+                />
+              </label>
+              <div className="sc-field pm-half">
+                {t('Protocol', '接口协议')}
+                <SearchSelect
+                  disabled={busy}
+                  label={t('Protocol', '接口协议')}
+                  options={protocols}
+                  value={protocol}
+                  onChange={setProtocol}
+                />
+              </div>
+              <label>
+                {t('Base URL', '接口地址')}
+                <input
+                  name="baseURL"
+                  type="url"
+                  placeholder="http://localhost:11434/v1"
+                  required
+                  defaultValue={existing?.baseURL}
+                  spellCheck={false}
+                />
+              </label>
+              <label>
+                {t('Model IDs', '模型 ID')}
+                <textarea
+                  name="models"
+                  required
+                  rows={2}
+                  value={modelList}
+                  onChange={(e) => {
+                    setModelList(e.target.value);
+                    setDefaultModel('');
+                  }}
+                  placeholder={t('One per line or separated by commas', '每行一个，也可以用逗号分隔')}
+                  spellCheck={false}
+                />
+              </label>
+              <SearchSelect
+                label={t('Host default', 'Host 默认模型')}
+                options={[
+                  { value: '', label: t('Keep current default when available', '优先沿用当前默认模型') },
+                  ...Array.from(
+                    new Set(
+                      modelList
+                        .split(/[,，\n]/)
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+                    ),
+                    (value) => ({ value, label: value }),
+                  ),
+                ]}
+                value={defaultModel}
+                onChange={setDefaultModel}
+              />
+              <label>
+                API Key
+                <input
+                  type="password"
+                  ref={secret}
+                  name="apiKey"
+                  autoComplete="new-password"
+                  spellCheck={false}
+                  placeholder={
+                    existing
+                      ? t('Re-enter key to save', '保存时重新填写密钥')
+                      : t('Enter API key', '输入密钥')
+                  }
+                />
+                <small>
+                  {t(
+                    'Leave blank only for a local service without authentication. Saved keys are never displayed.',
+                    '仅使用免认证的本机服务时可留空。已保存的密钥不会回显。',
+                  )}
+                </small>
+              </label>
+            </fieldset>
+          )}
+          {error && (
+            <p role="alert" className="form-error">
+              {error}
+            </p>
+          )}
+          <div className="pm-actions">
+            <button type="button" data-cancel disabled={busy} onClick={() => finish()}>
+              {t('Cancel', '取消')}
+            </button>
+            <button className={removing ? 'pm-confirm' : 'primary'} type="submit" disabled={busy}>
+              {busy
+                ? t('Saving…', '保存中…')
+                : change.mode === 'edit'
+                  ? t('Save changes', '保存修改')
+                  : deactivate
+                    ? t('Delete and cancel runs', '删除并取消任务')
+                    : title}
+            </button>
+          </div>
+        </form>
       </div>
-    </form>
+    </EditorDialog>
   );
 }

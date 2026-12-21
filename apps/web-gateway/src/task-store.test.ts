@@ -6,7 +6,12 @@ import { TaskStore } from './task-store.js';
 
 vi.mock('./ipc.js', () => ({
   exchangeHostCommand: async (_: string, command: { type: string; sessionId: string }) => {
-    const activeMode = { ref: 'ctf@1', displayName: 'Test', description: 'Test' };
+    const activeMode = {
+      ref: 'ctf@1',
+      displayName: 'Test',
+      description: 'Test',
+      webWorkspace: { version: 1, views: [{ id: 'events', label: 'Events', component: 'competitions' }] },
+    };
     return {
       ok: true,
       result:
@@ -15,6 +20,7 @@ vi.mock('./ipc.js', () => ({
               epoch: 1,
               cursor: '0',
               activeMode,
+              modeTuning: { 'ctf@1': [{ group: 'compaction', key: 'thresholdRatio', value: 0.78 }] },
               availableModes: [activeMode, { ...activeMode, ref: 'ctf@2' }],
               profiles: [
                 { name: 'secondary/b', ready: true, reasoningEfforts: ['medium'] },
@@ -54,6 +60,12 @@ it('restores scoped task options, prevents competing writes and checks every new
       workerProfile: 'secondary/b',
       workerEffort: 'medium',
       maxTurns: 10,
+      tuning: { thresholdRatio: 0.7 },
+      disabledSkills: ['example'],
+      disabledMcpServers: ['local'],
+      maxParallelTools: 3,
+      maxToolCalls: 10,
+      teamMaxConcurrency: 2,
       maxTotalTokens: 1024,
     };
     await expect(request({ task: { ...task, workerEffort: 'high' } })).rejects.toThrow();
@@ -83,6 +95,13 @@ it('restores scoped task options, prevents competing writes and checks every new
       { effort: 'unknown' },
       { profile: 'missing' },
       { maxTurns: 10001 },
+      { tuning: { thresholdRatio: 1.01 } },
+      { tuning: { thresholdRatio: '0.75' } },
+      { tuning: { undeclared: true } },
+      { disabledSkills: [null] },
+      { disabledMcpServers: [''] },
+      { teamMaxConcurrency: 0 },
+      { maxParallelTools: 65 },
       { deadline: '2026-02-30T10:00' },
       { deadline: '2026-12-31T24:00' },
       { sandbox: {} },
@@ -109,6 +128,9 @@ it('restores scoped task options, prevents competing writes and checks every new
       { effort: 'high' },
       { workerEffort: 'high' },
       { maxTurns: 3 },
+      { teamMaxConcurrency: 2 },
+      { disabledSkills: ['example'] },
+      { disabledMcpServers: ['local'] },
     ])
       await expect(orgWrite(patch)).rejects.toMatchObject({ code: 'PROVIDER_FORBIDDEN' });
     await expect(orgWrite({ profile: 'approved', maxTotalTokens: 300 })).resolves.toMatchObject({

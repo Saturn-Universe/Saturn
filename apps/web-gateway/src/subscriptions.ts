@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import {
+  contextExtensionRefPattern,
   isEventPosition,
   parseHostStatusResult,
   parseRunProgressResult,
@@ -8,14 +9,14 @@ import {
 } from '@saturn-universe/protocol';
 import type { HostCommandInput, RunProgressPage } from '@saturn-universe/protocol';
 import { WebSocket, WebSocketServer } from 'ws';
-import { exchangeHostCommand, workspacePath } from './ipc.js';
+import { exchangeHostCommand, streamProgress, workspacePath } from './ipc.js';
 
-const batchMs = 75;
+const batchMs = 32;
 const batchTargetBytes = 1024 * 1024;
 const maxBufferedBytes = 16 * 1024 * 1024;
 const maxSubscriptions = 16;
 const maxClients = 32;
-const runPollMs = 250;
+
 const workspacePollMs = 750;
 
 type SubMessage = { type: string; subscriptionId: string; [key: string]: unknown };
@@ -41,6 +42,7 @@ async function poll(
   after: RunProgressPage['cursor'],
   signal: AbortSignal,
   emit: Emit,
+  modeRef: string | undefined,
   scope?: SubscriptionScope,
 ) {
   let lastError: string | undefined;
@@ -55,29 +57,43 @@ async function poll(
   };
   let cursor = after;
   let lastProgress: string | undefined;
+  const titles = new Map<string, string>();
   let lastScan = 0;
   let lastWorkspaceCursor: string | undefined;
   const sessionCursors = new Map<string, RunProgressPage['cursor']>();
   while (!signal.aborted && (!scope || scope.valid())) {
-    let wait = runId ? runPollMs : workspacePollMs;
+    let wait = workspacePollMs;
     try {
       if (runId) {
-        const command = { type: 'run.progress', runId, after: cursor, limit: 32, interactive: true } as const;
-        const result = await request(command);
-        const page = parseRunProgressResult(result);
-        if (
-          !page ||
-          page.runId !== runId ||
-          BigInt(page.cursor) < BigInt(cursor) ||
-          (page.hasMore && page.cursor === cursor)
-        )
-          throw new SubscriptionError('INVALID_REPLY');
-        const snapshot = page.events.length ? undefined : JSON.stringify(result);
-        if (page.events.length || snapshot !== lastProgress || lastError)
-          send('run.progress', { workspaceRoot: root, runId, result });
-        lastProgress = snapshot;
-        cursor = page.cursor;
-        if (page.hasMore) wait = batchMs;
+        const command = {
+          type: 'run.progress',
+          runId,
+          after: cursor,
+          limit: 32,
+          interactive: true,
+          subscribe: true,
+        } as const;
+        for await (const reply of streamProgress(root, command, signal)) {
+          if (signal.aborted || (scope && !scope.valid())) return;
+          if (!reply.ok) throw new SubscriptionError(reply.error.code);
+          const result = reply.result;
+          const page = parseRunProgressResult(result);
+          if (
+            !page ||
+            page.runId !== runId ||
+            BigInt(page.cursor) < BigInt(cursor) ||
+            (page.hasMore && page.cursor === cursor)
+          )
+            throw new SubscriptionError('INVALID_REPLY');
+          const snapshot = page.events.length ? undefined : JSON.stringify(result);
+          if (page.events.length || snapshot !== lastProgress || lastError)
+            send('run.progress', { workspaceRoot: root, runId, result });
+          lastProgress = snapshot;
+          cursor = page.cursor;
+          lastError = undefined;
+          if (!page.hasMore && ['completed', 'cancelled', 'failed', 'interrupted'].includes(page.status))
+            return;
+        }
       } else {
         // The Host exposes its journal through per-session export pages. Keep each session's
         // cursor independently because session.list sorts on mutable activity timestamps.
@@ -89,15 +105,18 @@ async function poll(
           let pending = false;
           for (let offset = 0; ; offset += limit) {
             const sessions = parseSessionListResult(
-              await request({ type: 'session.list', limit, offset }),
+              await request({ type: 'session.list', limit, offset, ...(modeRef ? { modeRef } : {}) }),
               undefined,
               limit,
             );
             if (!sessions) throw new SubscriptionError('INVALID_REPLY');
-            for (const { id } of sessions) {
+            for (const { id, title } of sessions) {
               if (scanned.has(id)) continue;
               scanned.add(id);
               if (scope && !scope.allowsSession(root, id)) continue;
+              if (titles.has(id) && titles.get(id) !== title)
+                send('subscription.ready', { workspaceRoot: root });
+              titles.set(id, title);
               const start = sessionCursors.get(id) ?? after;
               if (BigInt(start) >= BigInt(status.cursor)) continue;
               const command = {
@@ -124,7 +143,12 @@ async function poll(
       lastError = undefined;
     } catch (error) {
       if (signal.aborted) break;
-      const code = error instanceof SubscriptionError ? error.code : 'HOST_DISCONNECTED';
+      const code =
+        error instanceof SubscriptionError
+          ? error.code
+          : ['ECONNREFUSED', 'ENOENT'].includes((error as NodeJS.ErrnoException)?.code ?? '')
+            ? 'HOST_UNAVAILABLE'
+            : 'HOST_DISCONNECTED';
       if (code !== lastError) send('subscription.error', { code });
       lastError = code;
       wait = workspacePollMs;
@@ -169,7 +193,8 @@ export function gatewayWebSockets(defaultRoot: string, workspaceRoots?: readonly
       items.push(text);
       batch.set(message.subscriptionId, items);
       size += bytes;
-      timer ??= setTimeout(flush, batchMs);
+      if (message.type === 'run.progress') flush();
+      else timer ??= setTimeout(flush, batchMs);
     };
     const heartbeat = setInterval(() => {
       if (!alive || !validSession()) ws.terminate();
@@ -198,7 +223,7 @@ export function gatewayWebSockets(defaultRoot: string, workspaceRoots?: readonly
       } catch {
         return send('{"type":"error","code":"INVALID_SUBSCRIPTION"}');
       }
-      const { type, subscriptionId: id, workspaceRoot, runId, after = '0' } = message;
+      const { type, subscriptionId: id, workspaceRoot, runId, modeRef, after = '0' } = message;
       if (typeof id !== 'string' || !id.length || id.length > 128)
         return send('{"type":"error","code":"INVALID_SUBSCRIPTION"}');
       if (type === 'unsubscribe') {
@@ -211,6 +236,8 @@ export function gatewayWebSockets(defaultRoot: string, workspaceRoots?: readonly
       if (
         type !== 'subscribe' ||
         !isEventPosition(after) ||
+        (modeRef !== undefined &&
+          (typeof modeRef !== 'string' || !contextExtensionRefPattern.test(modeRef))) ||
         (runId !== undefined && (typeof runId !== 'string' || !runId.length || runId.length > 200)) ||
         subscriptions.has(id) ||
         subscriptions.size >= maxSubscriptions
@@ -230,7 +257,16 @@ export function gatewayWebSockets(defaultRoot: string, workspaceRoots?: readonly
             return;
           }
           send(JSON.stringify({ type: 'subscribed', subscriptionId: id, workspaceRoot: root }));
-          return poll(id, root, runId, after, AbortSignal.any([controller.signal, shutdown]), enqueue, scope);
+          return poll(
+            id,
+            root,
+            runId,
+            after,
+            AbortSignal.any([controller.signal, shutdown]),
+            enqueue,
+            modeRef,
+            scope,
+          );
         },
         () => {
           if (controller.signal.aborted) return;

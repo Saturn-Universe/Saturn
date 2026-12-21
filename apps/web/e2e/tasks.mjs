@@ -2,7 +2,23 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 
 // Serve the production bundle entirely from disk with read-only Host fixtures.
-const mode = { ref: 'ctf@1', displayName: 'CTF' };
+const mode = {
+  ref: 'ctf@1',
+  displayName: 'CTF',
+  webWorkspace: {
+    version: 1,
+    views: [
+      { id: 'competitions', component: 'competitions', label: 'Tasks' },
+      { id: 'knowledge', component: 'knowledge', label: 'Knowledge' },
+      { id: 'skills', component: 'skills', label: 'Skills' },
+      { id: 'mcp', component: 'mcp', label: 'MCP services' },
+      { id: 'queue', component: 'queue', label: 'Activity queue' },
+      { id: 'files', component: 'files', label: 'Artifacts' },
+      { id: 'usage', component: 'usage', label: 'Usage' },
+    ],
+  },
+  tuning: [{ group: 'limits', key: 'maxTurns', value: 20, max: 10000 }],
+};
 const sessions = ['Orbit Invitational', 'Study notes'].map((title, i) => ({
   id: 's' + (i + 1),
   title,
@@ -74,7 +90,7 @@ try {
     const ok = (result) => route.fulfill({ json: { ok: true, result } });
     switch (command.type) {
       case 'host.status':
-        return ok({ activeMode: mode, availableModes: [mode] });
+        return ok({ activeMode: mode, availableModes: [mode], modeTuning: { [mode.ref]: mode.tuning } });
       case 'workspace.query':
         return ok([{ id: 'w' }]);
       case 'session.list':
@@ -144,6 +160,11 @@ try {
   await task('s1').click();
   await detail.waitFor();
   await visible('Notes revision 1');
+  const tool = detail.locator('.trace-entry[data-status="success"]');
+  await tool.getByText('notes.md', { exact: true }).waitFor();
+  await tool.locator('summary').click();
+  await tool.locator('pre').filter({ hasText: 'First note' }).waitFor();
+  await tool.locator('summary').click();
   await page.locator('[data-task-agent="atlas"]').waitFor();
   const top = detail.locator('.task-top');
   const anchor = await top.boundingBox();
@@ -183,23 +204,23 @@ try {
   await visible('First note');
   await tab('Outputs');
   assert.deepEqual(await top.boundingBox(), anchor);
-  await visible('notes.md');
+  await detail.locator('.task-evidence').getByText('notes.md', { exact: true }).first().waitFor();
   await detail.getByRole('button', { name: 'Load event details' }).click();
   await detail.getByRole('button', { name: 'Refresh details' }).waitFor();
-  await visible('notes.md');
+  await detail.locator('.task-evidence').getByText('notes.md', { exact: true }).first().waitFor();
   await tab('Settings');
   assert.deepEqual(await top.boundingBox(), anchor);
   const draftName = detail.getByLabel('Task name');
   await draftName.fill('Unsaved task name');
-  await detail.getByRole('button', { name: 'Model roles' }).click();
+  await detail.getByRole('tab', { name: 'Model roles' }).click();
   await detail.getByRole('button', { name: /Main model/ }).waitFor();
-  await detail.getByRole('button', { name: 'Advanced settings' }).click();
+  await detail.getByRole('tab', { name: 'Advanced settings' }).click();
   assert.equal(await detail.getByRole('button', { name: /Main model/ }).count(), 0);
   await detail.getByLabel('Turn limit per run').fill('0');
-  await detail.getByRole('button', { name: 'Basics' }).click();
+  await detail.getByRole('tab', { name: 'Basics' }).click();
   assert.ok(await detail.getByLabel('Turn limit per run').isVisible());
   await detail.getByLabel('Turn limit per run').fill('8');
-  await detail.getByRole('button', { name: 'Basics' }).click();
+  await detail.getByRole('tab', { name: 'Basics' }).click();
   await tab('Orbit');
   await tab('Settings');
   assert.equal(await draftName.inputValue(), 'Unsaved task name');

@@ -19,7 +19,7 @@ export const useUI = create<{
   setPage: (page: 'workspace' | 'organization') => void;
 }>((set) => ({
   theme: savedTheme(),
-  panel: window.matchMedia('(max-width: 860px)').matches ? undefined : 'context',
+  panel: undefined,
   menu: false,
   page: 'workspace',
   toggleTheme: () =>

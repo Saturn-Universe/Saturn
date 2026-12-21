@@ -73,6 +73,17 @@ export interface HostStatusFields extends HostModelDisplay {
   readonly selectedProfile?: string;
   readonly taskProfiles?: Readonly<Record<string, string>>;
   readonly profiles?: readonly HostProfileSummary[];
+  readonly modeTuning?: Readonly<
+    Record<
+      string,
+      readonly {
+        readonly group: 'limits' | 'retry' | 'team' | 'compaction';
+        readonly key: string;
+        readonly value: number | string | boolean;
+        readonly max?: number;
+      }[]
+    >
+  >;
   readonly activeMode: ModeSummary;
   readonly availableModes: readonly ModeSummary[];
   readonly pluginCommands?: readonly PluginCommandSummary[];
@@ -103,7 +114,18 @@ const modelDisplay = {
   contextWindow: z.number().optional(),
 };
 const viewId = z.string().regex(/^[a-z][a-z0-9_-]{0,47}$/);
-const components = z.enum(['conversation', 'activity', 'overview']);
+const components = z.enum([
+  'conversation',
+  'activity',
+  'overview',
+  'competitions',
+  'knowledge',
+  'skills',
+  'mcp',
+  'queue',
+  'files',
+  'usage',
+]);
 export const modeWebWorkspaceSchema = z.strictObject({
   version: z.literal(1),
   views: z
@@ -186,6 +208,19 @@ const hostStatus = z.object({
         baseURL: z.string().optional(),
         ready: z.boolean().optional(),
       }),
+    )
+    .optional(),
+  modeTuning: z
+    .record(
+      z.string(),
+      z.array(
+        z.object({
+          group: z.enum(['limits', 'retry', 'compaction', 'team']),
+          key: z.string().regex(/^[a-z][a-zA-Z0-9]*$/),
+          value: z.union([z.number(), z.string(), z.boolean()]),
+          max: z.number().optional(),
+        }),
+      ),
     )
     .optional(),
   activeMode: modeSummary,

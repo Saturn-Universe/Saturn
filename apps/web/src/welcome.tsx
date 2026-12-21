@@ -1,18 +1,26 @@
 import { useLocale } from './locale.js';
 import { useUI } from './store.js';
 
-export function Welcome({ root, suggest }: { root: string; suggest: ((text: string) => void) | undefined }) {
+export function Welcome({
+  root,
+  mode,
+  suggest,
+}: {
+  mode: string | undefined;
+  root: string;
+  suggest: ((text: string) => void) | undefined;
+}) {
   const theme = useUI((ui) => ui.theme);
   const { t } = useLocale();
   const examples = [
-    t('Summarize this week’s changes', '整理本周更新'),
-    t('Plan the next steps', '梳理下一步计划'),
-    t('Draft a reply', '起草一封回信'),
+    t('Summarize this week’s changes', '总结本周的代码变更'),
+    t('Explain this project', '介绍项目结构和启动方式'),
+    t('Review my changes', '审查当前改动并建议测试'),
   ];
   const symbols = [
     'M4 6h10v13H4z M8 3h9v12',
-    'M3 6l2 2 3-4M11 6h6M3 14l2 2 3-4M11 14h6',
-    'M2 4h16v12H2z M2 5l8 6 8-6',
+    'M2 5h6l2 2h8v10H2z M2 8h16',
+    'M8 2a6 6 0 1 0 0 12A6 6 0 1 0 8 2M12 12l6 6M5 8l2 2 4-4',
   ];
   return (
     <>
@@ -27,6 +35,7 @@ export function Welcome({ root, suggest }: { root: string; suggest: ((text: stri
       {root && (
         <small title={root}>
           {t('Workspace', '工作区')} · {root.split(/[\\/]/).filter(Boolean).at(-1) || root}
+          {mode && ' · ' + mode}
         </small>
       )}
       {suggest && (

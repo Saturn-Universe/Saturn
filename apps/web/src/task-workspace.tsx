@@ -1,3 +1,4 @@
+import * as Sections from '@radix-ui/react-tabs';
 import { ArtifactShelf } from './artifact-shelf.js';
 import { taskStorage, type Task, type TaskGroups, type TaskOptions } from './task-groups.js';
 import type { TaskModels } from './task-options.js';
@@ -12,7 +13,7 @@ import {
   useEffect,
   type ReactNode,
 } from 'react';
-import { rpc, working, type Assignment, type Session, type HistoryMessage } from './api.js';
+import { modeSessions, working, type Assignment, type Session, type HistoryMessage } from './api.js';
 import { useLocale } from './locale.js';
 import { Dialog, Tabs, SearchSelect } from './controls.js';
 import { TaskOrbit, SkyPreview, taskStatus } from './task-orbit.js';
@@ -21,7 +22,8 @@ import { TaskEvidence } from './task-evidence.js';
 import './task-workspace.css';
 const TaskDefaults = lazy(() => import('./task-options.js').then((m) => ({ default: m.TaskDefaults })));
 
-export const isTaskMode = (ref: string) => /^ctf@\d+$/.test(ref);
+export const competitionView = (mode: import('./api.js').Mode) =>
+  mode.webWorkspace?.views.find((v) => v.component === 'competitions');
 
 interface Props {
   mode: string | undefined;
@@ -106,10 +108,7 @@ function Directory(p: Props) {
     setLoading(true);
     setFailure('');
     try {
-      const { result } = await rpc<Session[]>(
-        { type: 'session.list', folder: 'active', limit: 30, offset: p.sessions.length + extra.length },
-        p.root ? { workspaceRoot: p.root } : {},
-      );
+      const result = await modeSessions(p.root, p.mode, p.sessions.length + extra.length);
       setExtra((old) => [...old, ...result]);
       setMore(result.length === 30);
     } catch {
@@ -158,7 +157,7 @@ function Directory(p: Props) {
   ) : p.sessionId && failure ? (
     <p role="alert">{failure}</p>
   ) : null;
-  const hint = t('Saved to this workspace for your account and Mode.', '仅对当前账号、工作区和 Mode 生效。');
+
   if (!ready && !warning) return <p className="muted">{t('Loading tasks…', '正在加载任务…')}</p>;
   if (p.sessionId) {
     const task = taskFor(p.sessionId, p.title);
@@ -177,7 +176,6 @@ function Directory(p: Props) {
             setSaving(false);
           }
         }}
-        hint={hint}
         warning={warning}
         start={start}
         saving={saving || !ready}
@@ -191,8 +189,8 @@ function Directory(p: Props) {
       <div className="tasks-home">
         <div className="tasks-heading">
           <div>
-            <small>Saturn　/　CTF</small>
-            <h1>{t('Task space', '任务空间')}</h1>
+            <small>{p.options.mode?.displayName}</small>
+            <h1>{p.options.mode && competitionView(p.options.mode)?.label}</h1>
           </div>
           {!p.viewer && (
             <button className="primary" disabled={p.busy || !ready} onClick={() => setCreating(true)}>
@@ -205,14 +203,13 @@ function Directory(p: Props) {
         <div className="tasks-sky">
           <div>
             <small>
-              FEATURED　/　
               {featuredSession
                 ? working(featuredSession.latestRunStatus)
                   ? t('In progress', '进行中')
                   : t('Recently updated', '最近更新')
                 : t('Getting started', '开始使用')}
             </small>
-            <h2>{featured?.task.name ?? t('Your task space', '你的任务空间')}</h2>
+            <h2>{featured?.task.name ?? t('Your first competition', '创建第一场比赛')}</h2>
             {featuredSession ? (
               <>
                 <p>
@@ -221,10 +218,15 @@ function Directory(p: Props) {
                     ? taskStatus(featuredSession.latestRunStatus, zh)
                     : t('No runs', '尚未运行')}
                 </p>
-                <button onClick={() => p.open(featuredSession)}>{t('Enter cockpit', '进入作战舱')} ↗</button>
+                <button onClick={() => p.open(featuredSession)}>{t('Enter cockpit', '继续比赛')} ↗</button>
               </>
             ) : (
-              <p>{t('Competitions and other tasks appear here.', '比赛和其他任务会集中显示在这里。')}</p>
+              <p>
+                {t(
+                  'Start with a name, then choose models and tools.',
+                  '填写比赛名称，选择模型和工具后开始。',
+                )}
+              </p>
             )}
           </div>
           <SkyPreview />
@@ -336,18 +338,16 @@ function Directory(p: Props) {
             {t('Load older sessions', '加载更多会话')}
           </button>
         )}
-        <p className="muted">{hint}</p>
       </div>
       {creating && (
         <Dialog
-          title={t('New task', '新建任务')}
+          title={t('New task', '新建比赛')}
           close={() => {
             if (!saving) setCreating(false);
           }}
         >
           <TaskForm
             options={p.options}
-            hint={hint}
             saving={saving}
             submit={async (draft) => start({ ...draft, id: crypto.randomUUID(), sessions: [] }, draft.name)}
           />
@@ -360,13 +360,13 @@ function Directory(p: Props) {
 function TaskForm({
   options,
   task,
-  hint,
+
   saving,
   submit,
 }: {
   options: TaskModels;
   task?: Task;
-  hint: string;
+
   saving: boolean;
   submit: (t: Pick<Task, 'name' | 'kind' | 'deadline'> & TaskOptions) => Promise<void>;
 }) {
@@ -377,7 +377,10 @@ function TaskForm({
   const [section, setSection] = useState(0);
   const form = useRef<HTMLFormElement>(null);
   function goTo(index: number) {
-    if (form.current?.reportValidity()) setSection(index);
+    if (form.current?.reportValidity()) {
+      setSection(index);
+      form.current.closest('dialog, .tasks-scroll')?.scrollTo(0, 0);
+    }
   }
   const [notice, setNotice] = useState('');
   const [defaults, change] = useState<TaskOptions>(() => {
@@ -402,6 +405,10 @@ function TaskForm({
       onSubmit={async (e) => {
         e.preventDefault();
         if (!name.trim() || saving) return;
+        if (!task && section < 2) {
+          goTo(section + 1);
+          return;
+        }
         try {
           await submit({ name: name.trim(), kind, deadline, ...defaults });
           if (task) setNotice(t('Saved', '已保存'));
@@ -417,81 +424,117 @@ function TaskForm({
         }
       }}
     >
-      <div className="task-steps">
-        {[t('Basics', '基本信息'), t('Model roles', '模型分工'), t('Advanced settings', '高级配置')].map(
-          (label, i) => (
-            <button
-              key={label}
-              aria-pressed={section === i}
-              type="button"
-              disabled={i !== 0 && !name.trim()}
-              onClick={() => goTo(i)}
-            >
-              <span aria-hidden="true">{i + 1}</span>
-              {label}
-            </button>
-          ),
+      <Sections.Root className="task-sections" value={String(section)} onValueChange={(v) => goTo(Number(v))}>
+        <Sections.List
+          className={task ? 'edit-sections' : 'task-steps'}
+          aria-label={t('Configuration', '配置分区')}
+        >
+          {[t('Basics', '基本信息'), t('Model roles', '模型分工'), t('Advanced settings', '高级配置')].map(
+            (label, i) => (
+              <Sections.Trigger
+                key={label}
+                value={String(i)}
+                aria-pressed={section === i}
+                disabled={saving || (i !== 0 && !name.trim()) || (!task && i > section + 1)}
+              >
+                {!task && <span aria-hidden="true">{i < section ? '✓' : i + 1}</span>}
+                {label}
+              </Sections.Trigger>
+            ),
+          )}
+        </Sections.List>
+        {!task && (
+          <div className="task-step-title">
+            <strong>
+              {
+                [
+                  t('Name and schedule', '名称与时间'),
+                  t('Choose your models', '分配模型'),
+                  t('Review and create', '确认配置并创建'),
+                ][section]
+              }
+            </strong>
+            <small>
+              {
+                [
+                  t('You can change these details later.', '创建后仍可在任务设置里修改。'),
+                  t(
+                    'Keep the defaults or choose a different model for workers.',
+                    '可以使用默认模型，也可以给子代理单独指定模型。',
+                  ),
+                  name +
+                    ' · ' +
+                    (defaults.profile || t('Session model', '会话模型')) +
+                    (deadline ? ' · ' + deadline.replace('T', ' ') : ''),
+                ][section]
+              }
+            </small>
+          </div>
         )}
-      </div>
-      <div className="task-basics" hidden={section !== 0}>
-        <label>
-          {t('Task name', '任务名称')}
-          <input
-            autoFocus={!task}
-            required
-            maxLength={80}
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder={t('Winter workshop', '例如，冬季训练营')}
+        <Sections.Content value="0" className="task-basics">
+          <label>
+            {t('Task name', kind === 'competition' ? '比赛名称' : '任务名称')}
+            <input
+              autoFocus={!task}
+              required
+              maxLength={80}
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder={t('Winter workshop', '例如，冬季训练营')}
+            />
+          </label>
+          <Tabs
+            label={t('Category', '分类')}
+            value={kind}
+            items={[
+              { value: 'competition', label: t('CTF competition', 'CTF 比赛') },
+              { value: 'other', label: t('Other task', '其他任务') },
+            ]}
+            onChange={(v) => {
+              setKind(v);
+              setNotice('');
+            }}
           />
-        </label>
-        <Tabs
-          label={t('Category', '分类')}
-          value={kind}
-          items={[
-            { value: 'competition', label: t('CTF competition', 'CTF 比赛') },
-            { value: 'other', label: t('Other task', '其他任务') },
-          ]}
-          onChange={(v) => {
-            setKind(v);
-            setNotice('');
-          }}
-        />
-        <label>
-          {t('Deadline (optional, local time)', '截止时间（可选，本地时间）')}
-          <input type="datetime-local" value={deadline} onChange={(e) => setDeadline(e.target.value)} />
-        </label>
-      </div>
-      <Suspense fallback={<p>{t('Loading settings…', '正在加载设置…')}</p>}>
-        <TaskDefaults
-          section={section}
-          options={options}
-          value={defaults}
-          change={(v) => {
-            change(v);
-            setNotice('');
-          }}
-        />
-      </Suspense>
-      <p className="muted">{hint}</p>
+          <label>
+            {t('Deadline (optional, local time)', '截止时间（可选，本地时间）')}
+            <input type="datetime-local" value={deadline} onChange={(e) => setDeadline(e.target.value)} />
+          </label>
+        </Sections.Content>
+        {section !== 0 && (
+          <Sections.Content value={String(section)}>
+            <Suspense fallback={<p>{t('Loading settings…', '正在加载设置…')}</p>}>
+              <TaskDefaults
+                section={section}
+                options={options}
+                value={defaults}
+                change={(v) => {
+                  change(v);
+                  setNotice('');
+                }}
+              />
+            </Suspense>
+          </Sections.Content>
+        )}
+      </Sections.Root>
       <div className="task-save">
-        {section > 0 && (
+        {!task && section > 0 && (
           <button type="button" onClick={() => goTo(section - 1)}>
             ← {t('Previous', '上一步')}
           </button>
         )}
-        {section < 2 && (
-          <button
-            type="button"
-            className="secondary"
-            disabled={!name.trim()}
-            onClick={() => goTo(section + 1)}
-          >
-            {t('Next', '下一步')}
-          </button>
+        {task && (
+          <span className="save-scope">
+            {t('Applies to future runs in this competition', '仅影响本场比赛后续运行')}
+          </span>
         )}
-        <button className="primary" disabled={saving || !name.trim()}>
-          {task ? t('Save changes', '保存设置') : t('Create task', '创建任务')}
+        <button type="submit" className="primary" disabled={saving || !name.trim()}>
+          {saving
+            ? t('Saving…', '保存中…')
+            : task
+              ? t('Save changes', '保存设置')
+              : section < 2
+                ? t('Next', '下一步')
+                : t('Create task', '创建任务')}
         </button>{' '}
         <span role="status">{notice}</span>
       </div>
@@ -505,7 +548,7 @@ function Detail(
     reloaded: number;
     siblings: Session[];
     save: (task: Task) => Promise<void>;
-    hint: string;
+
     warning: ReactNode;
     start: (task: Task, title: string) => Promise<void>;
     saving: boolean;
@@ -589,10 +632,10 @@ function Detail(
             setTab(next);
           }}
           items={[
-            { value: 'cockpit', label: t('Cockpit', '作战舱') },
+            { value: 'cockpit', label: t('Cockpit', '对话') },
             { value: 'orbit', label: t('Orbit', '星轨看板') },
             { value: 'outputs', label: t('Outputs', '产物库') },
-            { value: 'settings', label: t('Settings', '任务设置') },
+            { value: 'settings', label: t('Settings', '设置') },
           ]}
         />
       </div>
@@ -601,8 +644,9 @@ function Detail(
         <Activity mode={tab === 'settings' ? 'visible' : 'hidden'}>
           <div className="tasks-scroll" role="tabpanel">
             <div className="task-body task-settings">
-              <small className="task-eyebrow">TASK PREFERENCES</small>
-              <h2>{t('Task settings', '任务设置')}</h2>
+              <h2>
+                {p.task.name} <small>{t('Task settings', '比赛设置')}</small>
+              </h2>
               {p.viewer ? (
                 <p>{t('Read-only access', '仅可查看')}</p>
               ) : (
@@ -611,7 +655,6 @@ function Detail(
                   options={p.options}
                   task={p.task}
                   saving={p.saving}
-                  hint={p.hint}
                   submit={async (values) =>
                     p.save({
                       id: p.task.id,
@@ -622,18 +665,6 @@ function Detail(
                   }
                 />
               )}
-              <dl className="task-ids">
-                {[
-                  ['Task', p.task.id],
-                  ['Session', p.sessionId],
-                  ['Run', p.runId || '—'],
-                ].map(([label, value]) => (
-                  <div key={label}>
-                    <dt>{label}</dt>
-                    <dd>{value}</dd>
-                  </div>
-                ))}
-              </dl>
             </div>
           </div>
         </Activity>

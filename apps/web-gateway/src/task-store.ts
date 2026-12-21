@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { parseHostStatusResult, parseSessionSummaryResult } from '@saturn-universe/protocol';
+import {
+  contextExtensionRefPattern,
+  parseHostStatusResult,
+  parseSessionSummaryResult,
+} from '@saturn-universe/protocol';
 import { OrgError } from './org-store.js';
 import { exchangeHostCommand } from './ipc.js';
 import { writePrivateFile } from './state.js';
@@ -16,8 +20,14 @@ interface Task {
   workerProfile?: string;
   effort?: string;
   workerEffort?: string;
+  tuning?: Record<string, number | string | boolean>;
   maxTotalTokens?: number;
   maxTurns?: number;
+  maxParallelTools?: number;
+  maxToolCalls?: number;
+  teamMaxConcurrency?: number;
+  disabledSkills?: string[];
+  disabledMcpServers?: string[];
 }
 
 type Grant = { viewer: boolean; owns: (id: string) => boolean; provider?: (id: string) => boolean };
@@ -33,8 +43,14 @@ const fields = new Set([
   'workerProfile',
   'effort',
   'workerEffort',
+  'tuning',
   'maxTotalTokens',
   'maxTurns',
+  'maxParallelTools',
+  'maxToolCalls',
+  'teamMaxConcurrency',
+  'disabledSkills',
+  'disabledMcpServers',
 ]);
 function validDeadline(value: string) {
   if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(value)) return false;
@@ -71,8 +87,23 @@ function validate(value: unknown): Task {
         t.workerProfile.length > 256)) ||
     (t.effort !== undefined && !id(t.effort)) ||
     (t.workerEffort !== undefined && !id(t.workerEffort)) ||
+    (t.tuning !== undefined &&
+      (!t.tuning ||
+        typeof t.tuning !== 'object' ||
+        Array.isArray(t.tuning) ||
+        Object.keys(t.tuning).length > 64)) ||
     (t.maxTotalTokens !== undefined &&
       (!Number.isSafeInteger(t.maxTotalTokens) || t.maxTotalTokens < 1 || t.maxTotalTokens > 10000000)) ||
+    [t.disabledSkills, t.disabledMcpServers].some(
+      (v) =>
+        v !== undefined &&
+        (!Array.isArray(v) ||
+          v.length > 64 ||
+          v.some((n) => typeof n !== 'string' || !n.trim() || n.length > 128)),
+    ) ||
+    [t.teamMaxConcurrency, t.maxParallelTools, t.maxToolCalls].some(
+      (v, i) => v !== undefined && (!Number.isSafeInteger(v) || v < 1 || v > (i === 2 ? 10000 : 64)),
+    ) ||
     (t.maxTurns !== undefined && (!Number.isSafeInteger(t.maxTurns) || t.maxTurns < 1 || t.maxTurns > 10000))
   )
     throw new OrgError(400, 'INVALID_TASK');
@@ -144,7 +175,8 @@ export class TaskStore {
     signal: AbortSignal,
     authorize: () => Grant,
   ) {
-    if (typeof mode !== 'string' || !/^ctf@\d{1,64}$/.test(mode)) throw new OrgError(400, 'INVALID_MODE');
+    if (typeof mode !== 'string' || mode.length > 129 || !contextExtensionRefPattern.test(mode))
+      throw new OrgError(400, 'INVALID_MODE');
     const scope = JSON.stringify([identity, root, mode]);
     const grant = authorize();
     if (!Object.hasOwn(body, 'task')) {
@@ -161,7 +193,13 @@ export class TaskStore {
         (task.workerProfile ||
           task.workerEffort ||
           task.effort ||
+          task.tuning ||
           task.maxTurns ||
+          task.maxParallelTools ||
+          task.maxToolCalls ||
+          task.teamMaxConcurrency ||
+          task.disabledSkills ||
+          task.disabledMcpServers ||
           (task.profile && !access.provider(task.profile)))
       )
         throw new OrgError(403, 'PROVIDER_FORBIDDEN');
@@ -170,7 +208,26 @@ export class TaskStore {
     const status = await exchangeHostCommand(root, { type: 'host.status' }, signal);
     const host = status.ok ? parseHostStatusResult(status.result) : undefined;
     if (!host) throw new OrgError(409, 'HOST_UNAVAILABLE');
-    if (!host.availableModes.some((m) => m.ref === mode)) throw new OrgError(403, 'MODE_FORBIDDEN');
+    if (
+      !host.availableModes.some(
+        (m) => m.ref === mode && m.webWorkspace?.views.some((v) => v.component === 'competitions'),
+      )
+    )
+      throw new OrgError(403, 'MODE_FORBIDDEN');
+    const fields = host.modeTuning?.[mode];
+    for (const [key, value] of Object.entries(task.tuning ?? {})) {
+      const field = fields?.find((f) => f.key === key);
+      if (
+        !field ||
+        typeof field.value !== typeof value ||
+        (typeof value === 'string' && !['manual_review', 'agent_first'].includes(value)) ||
+        (typeof value === 'number' &&
+          (key.endsWith('Ratio')
+            ? value <= 0 || value > 1
+            : !Number.isSafeInteger(value) || value < 1 || value > (field.max ?? 2147483647)))
+      )
+        throw new OrgError(400, 'INVALID_TASK');
+    }
     if (!grant.provider) {
       const profile = task.profile
         ? host.profiles?.find((p) => p.name === task.profile && p.ready !== false)

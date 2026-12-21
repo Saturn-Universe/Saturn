@@ -1,6 +1,7 @@
 import { workspaceDataDir } from '@saturn-universe/storage/workspace-paths';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import * as fs from 'node:fs/promises';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { ToolContext } from '@saturn-universe/core';
@@ -9,6 +10,11 @@ import { createDockerContainerRunner, createProcessManager } from '@saturn-unive
 import type { ContainerSandboxSession } from '@saturn-universe/tools';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createSandboxJobDeliveries, defineSandboxJob } from './sandbox-job.js';
+
+vi.mock('node:fs/promises', async (original) => {
+  const actual = await original<typeof import('node:fs/promises')>();
+  return { ...actual, rename: vi.fn(actual.rename) };
+});
 
 const ctx = {
   workspaceId: 'ws',
@@ -93,6 +99,39 @@ it('reuses a managed process, scopes its handle and publishes complete binary ou
   await writeFile(path.join(published.directory, definition.outputs[0]!.path), Buffer.alloc(4));
   await expect(task.publish(ctx, a.handle)).rejects.toMatchObject({ code: 'JOB_OUTPUT_CORRUPT' });
 });
+
+it.skipIf(process.platform !== 'win32')(
+  'retries a staged directory rename after a Windows file lock is released',
+  async () => {
+    const task = defineSandboxJob('reports', definition, services);
+    const { handle } = await task.start(ctx);
+    await expect.poll(async () => (await task.read(ctx, handle)).status).toBe('exited');
+    const { rename } = await vi.importActual<typeof fs>('node:fs/promises');
+    let attempts = 0;
+    let lockedError: unknown;
+    const spy = vi.mocked(fs.rename).mockImplementation(async (source, target) => {
+      if (!path.basename(String(source)).startsWith('.publishing-') || ++attempts !== 1)
+        return rename(source, target);
+      const lock = await fs.open(path.join(String(source), 'manifest.json'), 'r');
+      try {
+        return await rename(source, target);
+      } catch (error) {
+        lockedError = error;
+        throw error;
+      } finally {
+        await lock.close();
+      }
+    });
+    try {
+      const published = await task.publish(ctx, handle);
+      expect(lockedError).toMatchObject({ code: expect.stringMatching(/^(EPERM|EBUSY|EACCES)$/) });
+      expect(attempts).toBe(2);
+      expect(await readFile(path.join(published.directory, definition.outputs[0]!.path))).toEqual(bytes);
+    } finally {
+      spy.mockRestore();
+    }
+  },
+);
 
 it('discards the entire staged export when a later file exceeds its limit', async () => {
   const task = defineSandboxJob(

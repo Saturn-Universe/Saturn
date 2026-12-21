@@ -1,9 +1,18 @@
+import { McpServices } from './mcp-services.js';
+import { Wiki } from './wiki.js';
 import { taskStatus } from './task-orbit.js';
 import { Notebook, type Capture } from './notebook.js';
 import { LocalExtensions } from './local-extensions.js';
-import { isTaskMode } from './task-workspace.js';
+import { competitionView } from './task-workspace.js';
 import { useRef, useState, useEffect } from 'react';
-import { rpc, type HostInfo, type Session, type HistoryMessage, type SessionDetails } from './api.js';
+import {
+  modeSessions,
+  rpc,
+  type HostInfo,
+  type Session,
+  type HistoryMessage,
+  type SessionDetails,
+} from './api.js';
 import { useLocale } from './locale.js';
 import { Dialog, Tabs, SearchSelect } from './controls.js';
 import { listTasks, load, taskStorage, type Task } from './task-groups.js';
@@ -13,6 +22,7 @@ import { TaskTrace } from './task-trace.js';
 
 export type ResourceView = 'knowledge' | 'skills' | 'mcp' | 'queue' | 'files' | 'usage';
 interface CenterProps {
+  mode: string | undefined;
   view?: ResourceView;
   root: string;
   scope: string;
@@ -25,6 +35,7 @@ interface CenterProps {
 }
 
 export function ResourceCenter({
+  mode,
   view,
   root,
   scope,
@@ -37,6 +48,7 @@ export function ResourceCenter({
 }: CenterProps) {
   const { t, zh } = useLocale();
   const notebook = useRef<Capture>(null);
+  const [personal, showPersonal] = useState(false);
   const [selectedTab, change] = useState('files');
   const tab = view ?? selectedTab;
   const [extra, extend] = useState<Session[]>([]);
@@ -65,7 +77,9 @@ export function ResourceCenter({
     ...new Set(
       all
         .map((s) => s.modeRef)
-        .filter((r): r is string => !!r && isTaskMode(r) && modes.some((m) => m.ref === r)),
+        .filter(
+          (r): r is string => !!r && r === mode && modes.some((m) => m.ref === r && competitionView(m)),
+        ),
     ),
   ]);
   useEffect(() => {
@@ -87,7 +101,7 @@ export function ResourceCenter({
     };
   }, [root, refs]);
   const groups = modes
-    .filter((m) => isTaskMode(m.ref))
+    .filter((m) => m.ref === mode && competitionView(m))
     .flatMap((m) => {
       const rows = all.filter((s) => s.modeRef === m.ref);
       if (!rows.length) return [];
@@ -109,10 +123,7 @@ export function ResourceCenter({
     setBusy(true);
     fail(false);
     try {
-      const { result } = await rpc<Session[]>(
-        { type: 'session.list', folder: 'active', offset: sessions.length + extra.length, limit: 30 },
-        { workspaceRoot: root },
-      );
+      const result = await modeSessions(root, mode, sessions.length + extra.length);
       extend((prev) => [...prev, ...result]);
       setMore(result.length === 30);
     } catch {
@@ -147,7 +158,20 @@ export function ResourceCenter({
           )}
           <h3>{items.find((i) => i.value === tab)?.label}</h3>
         </div>
-        {tab === 'queue' ? (
+        {tab === 'knowledge' && !org && (
+          <Tabs
+            label={t('Source', '来源')}
+            items={[
+              { value: 'wiki', label: t('Knowledge Wiki', '中心知识库') },
+              { value: 'personal', label: t('Session notes', '会话与笔记') },
+            ]}
+            value={personal ? 'personal' : 'wiki'}
+            onChange={(v) => showPersonal(v === 'personal')}
+          />
+        )}
+        {tab === 'knowledge' && !org && !personal ? (
+          <Wiki key={mode} root={root} mode={mode ?? 'default@1'} />
+        ) : tab === 'queue' ? (
           <section className="activity-queue">
             {all.length === 0 && <p className="muted">{t('No active sessions.', '暂无活跃会话。')}</p>}
             {all.map((row) => (
@@ -166,6 +190,8 @@ export function ResourceCenter({
             )}
             {error && <p role="alert">{t('Could not load sessions.', '无法加载会话。')}</p>}
           </section>
+        ) : tab === 'mcp' && !org ? (
+          <McpServices key={root} host={host} root={root} />
         ) : inventory ? (
           <Inventory root={root} host={host} skills={tab === 'skills'} org={org} />
         ) : (
@@ -447,7 +473,7 @@ function Inventory({
   const index = Math.min(page, Math.max(0, Math.ceil(matches.length / 12) - 1));
   return (
     <>
-      {!org && <LocalExtensions key={skills ? 'skills' : 'mcp'} skills={skills} />}
+      {!org && skills && <LocalExtensions available={known.map((s) => s.name)} />}
       <div className="resource-tools">
         <input
           type="search"
@@ -488,7 +514,14 @@ function Inventory({
             <strong>{r.name}</strong>
             <small>{r.detail}</small>
           </div>
-          <small>{r.scope}</small>
+          <small>
+            {r.scope}
+            {skills &&
+              ' · ' +
+                (known.some((s) => s.name === r.name)
+                  ? t('Discovered', '已发现')
+                  : t('Configured', '已配置'))}
+          </small>
         </div>
       ))}
       {matches.length > 12 && (

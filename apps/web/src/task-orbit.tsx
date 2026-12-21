@@ -17,8 +17,8 @@ type OrbitProps = {
 };
 
 const tau = Math.PI * 2;
-const tones = ['#393139', '#615044', '#927455', '#ba9066', '#efbb86', '#ffe0b4', '#fff5dc'];
-const glyphs = '·.:;+*#';
+const tones = ['#2b2824', '#524b41', '#857763', '#bca98d', '#e5d8c1', '#faf6ee'];
+const glyphs = ' ·:;+*#';
 const states = new Map([
   ['running', '运行中'],
   ['completed', '已完成'],
@@ -45,145 +45,205 @@ export function taskStatus(value: string, zh: boolean) {
   return zh ? (states.get(value) ?? value) : value.replaceAll('_', ' ');
 }
 
-function scene(canvas: HTMLCanvasElement, clock: { time: number; tilt: number }, paused: boolean) {
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-  const satellites = Array.from(canvas.parentElement!.querySelectorAll<HTMLButtonElement>('.orbit-moon'));
+// Port of ctf-mode/plugin/src/view.mjs. The ring planes only change when
+// the camera moves, so cache the two layers separately around the planet.
+const cosT = Math.cos(-0.32),
+  sinT = Math.sin(-0.32);
+const clamp = (n: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, n));
+const rings = [1.38, 1.48, 1.58, 1.68, 1.92, 2.04, 2.16].flatMap((r, l) =>
+  Array.from({ length: 220 }, (_, i) => {
+    const a = ((i + l * 0.19) * tau) / 220,
+      x = r * Math.cos(a) * cosT,
+      y = r * Math.cos(a) * sinT,
+      z = r * Math.sin(a);
+    const sun = -0.54 * x - 0.42 * y + 0.73 * z;
+    const t = clamp(
+      (Math.sqrt(Math.max(0, r * r - (sun / Math.hypot(0.54, 0.42, 0.73)) ** 2)) - 0.72) / 0.6,
+      0,
+      1,
+    );
+    return {
+      x,
+      y,
+      z,
+      brightness:
+        (sun < 0 ? 0.18 + 0.82 * t * t * (3 - 2 * t) : 1) * (0.86 + (0.14 * sun) / r) * (l < 4 ? 0.89 : 0.72),
+      glyph: i % 17 === 0 ? ':' : '·',
+    };
+  }),
+);
+const camera = () => ({ time: 0, yaw: 0.25, pitch: 0.36 });
+function scene(canvas: HTMLCanvasElement, clock: ReturnType<typeof camera>, paused: boolean) {
+  const ctx = canvas.getContext('2d')!;
+  const pins = Array.from(canvas.parentElement!.querySelectorAll<HTMLButtonElement>('.orbit-moon'));
+  const planes = [document.createElement('canvas'), document.createElement('canvas')] as const;
   let width = 0,
     height = 0,
+    scale = 1,
     frame = 0,
     last = 0,
-    visible = true;
-  let drag: { x: number; tilt: number } | undefined;
-
-  function render() {
-    if (!ctx || !width || !height) return;
-    const { time, tilt } = clock;
-    const radius = Math.min(width / 5.7, height / 3.62);
+    visible = true,
+    dirty = true;
+  let yaw = clock.yaw,
+    pitch = clock.pitch,
+    drag: number | undefined;
+  let px = 0,
+    py = 0;
+  function render(now: number) {
+    frame = 0;
+    if (!visible || document.hidden || width <= 0 || height <= 0) return;
+    const tick = last ? clamp((now - last) * 0.06, 0, 3) : 1;
+    last = now;
+    if (!paused) clock.time += tick;
+    const moving = Math.abs(yaw - clock.yaw) + Math.abs(pitch - clock.pitch) > 0.0005;
+    const ease = moving ? 1 - Math.pow(0.86, tick) : 1;
+    clock.yaw += (yaw - clock.yaw) * ease;
+    clock.pitch += (pitch - clock.pitch) * ease;
+    const cy = Math.cos(clock.yaw),
+      sy = Math.sin(clock.yaw),
+      cp = Math.cos(clock.pitch),
+      sp = Math.sin(clock.pitch);
+    function rotate(x: number, y: number, z: number) {
+      const depth = z * cy - x * sy;
+      return { x: x * cy + z * sy, y: y * cp + depth * sp, z: depth * cp - y * sp };
+    }
     const cx = width / 2,
-      cy = height / 2;
+      cy0 = height / 2,
+      r = Math.max(1, Math.min(width * 0.19, height * 0.218, 218));
+    function project(p: ReturnType<typeof rotate>) {
+      const k = (r * 12) / Math.max(3.5, 12 - p.z);
+      return { x: cx + p.x * k, y: cy0 + p.y * k };
+    }
+    if (dirty || moving) {
+      const layers = planes.map((layer) => {
+        if (layer.width !== canvas.width || layer.height !== canvas.height) {
+          layer.width = canvas.width;
+          layer.height = canvas.height;
+        }
+        const c = layer.getContext('2d')!;
+        c.setTransform(scale, 0, 0, scale, 0, 0);
+        c.clearRect(0, 0, width, height);
+        c.font = '10px monospace';
+        c.textAlign = 'center';
+        c.textBaseline = 'middle';
+        return c;
+      });
+      for (const pt of rings) {
+        const v = rotate(pt.x, pt.y, pt.z),
+          p = project(v),
+          c = layers[v.z < 0 ? 0 : 1]!;
+        const light = Math.round(20 * (0.71 + 0.29 * Math.tanh(v.z * 0.85)) * pt.brightness) / 20;
+        c.fillStyle =
+          'rgba(' +
+          Math.round(92 + 153 * light) +
+          ',' +
+          Math.round(82 + 151 * light) +
+          ',' +
+          Math.round(68 + 142 * light) +
+          ',' +
+          (0.24 + 0.72 * light) +
+          ')';
+        c.fillText(pt.glyph, p.x, p.y);
+      }
+      dirty = false;
+    }
     ctx.clearRect(0, 0, width, height);
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.rotate(tilt);
+    ctx.drawImage(planes[0], 0, 0, width, height);
+    ctx.fillStyle = '#07080c';
+    ctx.beginPath();
+    ctx.arc(cx, cy0, 0.99 * r, 0, tau);
+    ctx.fill();
+    const axis = rotate(-sinT, cosT, 0),
+      meridian = rotate(cosT, sinT, 0),
+      equator = rotate(0, 0, 1);
+    const spin = clock.time * 0.0024,
+      cs = Math.cos(spin),
+      ss = Math.sin(spin);
+    const cell = clamp(r / 12, 7.2, 10),
+      bound = Math.floor(r / cell) * cell;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    // Draw each half separately so the opaque sphere eclipses the rear arc.
-    const rings = (front: boolean) => {
-      ctx.font = '10px monospace';
-      for (const [i, scale] of [1.34, 1.4, 1.46, 1.53, 1.6, 1.77, 1.84, 1.91, 2.02, 2.1].entries()) {
-        const count = Math.ceil(radius * scale * 0.78);
-        const offset = ((time * 6) / scale + i * 0.19) % 1;
-        const r = radius * scale;
-        for (let j = 0; j < count; j++) {
-          const a = Math.PI * ((j + offset) / count + (front ? 0 : 1));
-          const x = Math.cos(a),
-            z = Math.sin(a);
-          ctx.fillStyle = front ? '#ffcf9d' : '#d7ad89';
-          ctx.globalAlpha = (0.5 + 0.4 * z - 0.09 * x) * (i < 5 ? 1 : 0.78);
-          ctx.fillText('·', r * x, r * z * 0.34);
-        }
+    ctx.font = cell * 1.15 + 'px monospace';
+    for (let dy = -bound; dy <= bound; dy += cell)
+      for (let dx = -bound; dx <= bound; dx += cell) {
+        const x = dx / r,
+          y = dy / r,
+          rr = x * x + y * y;
+        if (rr > 1) continue;
+        const z = Math.sqrt(1 - rr),
+          light = Math.max(0, -0.52 * x - 0.44 * y + 0.73 * z);
+        const lat = axis.x * x + axis.y * y + axis.z * z;
+        const lon =
+          (meridian.x * x + meridian.y * y + meridian.z * z) * cs +
+          (equator.x * x + equator.y * y + equator.z * z) * ss;
+        const belts =
+          0.071 * Math.sin(lat * 29 + 0.38 * Math.sin(lon * 8)) + 0.032 * Math.cos(lat * 61 + lon);
+        const tone = clamp((0.15 + 0.85 * light + belts) * Math.pow(z, 0.35), 0, 1);
+        ctx.fillStyle = tones[Math.round(tone * (tones.length - 1))]!;
+        ctx.fillText(glyphs[Math.round(tone * (glyphs.length - 1))]!, cx + dx, cy0 + dy);
       }
-      ctx.globalAlpha = 1;
-    };
-    rings(false);
-    ctx.beginPath();
-    ctx.arc(0, 0, radius, 0, tau);
-    ctx.fillStyle = '#0b0b12';
-    ctx.fill();
-    // Sample a rotating sphere in screen space. Latitude drives the belts,
-    // longitude moves their finer texture independently of the light source.
-    const cell = Math.max(4, radius / 22);
-    ctx.font = cell * 1.26 + 'px monospace';
-    for (let row = -Math.floor(radius / cell); row * cell <= radius; row++) {
-      const y = (row * cell) / radius;
-      for (let col = -Math.floor(radius / cell); col * cell <= radius; col++) {
-        const x = (col * cell) / radius;
-        const depth = 1 - x * x - y * y;
-        if (depth <= 0) continue;
-        const z = Math.sqrt(depth),
-          lat = 0.94 * y - 0.34 * z;
-        const lon = Math.atan2(x, 0.34 * y + 0.94 * z) + time * 0.14;
-        const bands =
-          0.1 * Math.sin(lat * 30 + 0.45 * Math.sin(lon * 7)) + 0.06 * Math.sin(lat * 85 + lon * 2);
-        const light = Math.max(0, -0.35 * x - 0.65 * y + 0.61 * z);
-        const index = Math.min(6, Math.max(0, Math.round((light + bands) * 6)));
-        ctx.fillStyle = tones[index]!;
-        ctx.fillText(glyphs[index]!, col * cell, row * cell);
-      }
-    }
-    rings(true);
-    ctx.restore();
-    const narrow = width <= 480;
-    const rx = Math.max(0, Math.min(cx - (narrow ? 40 : 56), radius * 3.05));
-    const ry = Math.max(0, Math.min(cy - 58, radius * (narrow ? 2 : 1.33)));
-    const slope = narrow ? 0.08 : Math.min(0.37, (rx * 0.28) / Math.max(1, ry));
-    const location = (a: number) =>
-      [cx + rx * Math.cos(a), cy + ry * (0.85 * Math.sin(a) - slope * Math.cos(a))] as const;
-    ctx.strokeStyle = '#ffd3a748';
-    ctx.setLineDash([2, 7]);
-    ctx.beginPath();
-    for (let i = 0; i <= 180; i++) ctx.lineTo(...location((tau * i) / 180));
-    ctx.stroke();
-    satellites.forEach((pin, i) => {
-      const a = time * 0.11 + (i * tau) / satellites.length;
-      const [x, y] = location(a);
-      pin.style.transform = 'translate(' + x + 'px,' + y + 'px) translate(-50%,-50%)';
+    ctx.drawImage(planes[1], 0, 0, width, height);
+    pins.forEach((pin, i) => {
+      const a = clock.time * 0.008 + (i * tau) / pins.length;
+      const v = rotate(Math.cos(a) * 2.6, Math.sin(a) * 0.65, Math.sin(a) * 2.6);
+      const p = project(v);
+      pin.style.transform =
+        'translate(' +
+        clamp(p.x, 52, width - 52) +
+        'px,' +
+        clamp(p.y, 36, height - 56) +
+        'px) translate(-50%,-50%)';
     });
-  }
-
-  function resize() {
-    if (canvas.clientWidth === width && canvas.clientHeight === height) return;
-    width = canvas.clientWidth;
-    height = canvas.clientHeight;
-    const scale = Math.min(devicePixelRatio, 2);
-    if (canvas.width !== Math.round(width * scale)) canvas.width = Math.round(width * scale);
-    if (canvas.height !== Math.round(height * scale)) canvas.height = Math.round(height * scale);
-    ctx?.setTransform(scale, 0, 0, scale, 0, 0);
-    render();
-  }
-  function animate(now: number) {
-    if (now - last >= 1000 / 32) {
-      if (last) clock.time += Math.min(0.1, (now - last) / 1000);
-      last = now;
-      render();
-    }
-    frame = requestAnimationFrame(animate);
+    if (!paused || moving) schedule();
   }
   function schedule() {
-    cancelAnimationFrame(frame);
-    last = 0;
-    if (!paused && visible && !document.hidden) frame = requestAnimationFrame(animate);
+    if (!frame && visible && !document.hidden) frame = requestAnimationFrame(render);
+  }
+  function resize() {
+    width = canvas.clientWidth;
+    height = canvas.clientHeight;
+    scale = Math.min(2, devicePixelRatio || 1);
+    canvas.width = Math.round(width * scale);
+    canvas.height = Math.round(height * scale);
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    dirty = true;
+    schedule();
   }
   function start(e: PointerEvent) {
     if (e.button !== 0) return;
     canvas.setPointerCapture(e.pointerId);
-    drag = { x: e.clientX, tilt: clock.tilt };
+    drag = e.pointerId;
+    px = e.clientX;
+    py = e.clientY;
   }
   function move(e: PointerEvent) {
-    if (!drag) return;
-    clock.tilt = Math.max(-0.57, Math.min(0.57, drag.tilt + ((e.clientX - drag.x) / width) * 2));
-    render();
+    if (e.pointerId !== drag) return;
+    yaw += (e.clientX - px) * 0.007;
+    pitch = clamp(pitch + (e.clientY - py) * 0.007, -1.45, 1.45);
+    px = e.clientX;
+    py = e.clientY;
+    dirty = true;
+    schedule();
   }
   function stop() {
     drag = undefined;
   }
-  const watcher = new ResizeObserver(resize);
-  const visibility = new IntersectionObserver(([entry]) => {
-    visible = !!entry?.isIntersecting;
-    schedule();
-  });
-  watcher.observe(canvas);
+  const observer = new ResizeObserver(resize),
+    visibility = new IntersectionObserver(([e]) => {
+      visible = !!e?.isIntersecting;
+      last = 0;
+      schedule();
+    });
+  observer.observe(canvas);
   visibility.observe(canvas);
   canvas.addEventListener('pointerdown', start);
   canvas.addEventListener('pointermove', move);
   canvas.addEventListener('lostpointercapture', stop);
   document.addEventListener('visibilitychange', schedule);
   resize();
-  schedule();
   return () => {
     cancelAnimationFrame(frame);
-    watcher.disconnect();
+    observer.disconnect();
     visibility.disconnect();
     canvas.removeEventListener('pointerdown', start);
     canvas.removeEventListener('pointermove', move);
@@ -194,7 +254,7 @@ function scene(canvas: HTMLCanvasElement, clock: { time: number; tilt: number },
 
 export function SkyPreview() {
   const canvas = useRef<HTMLCanvasElement>(null);
-  useLayoutEffect(() => scene(canvas.current!, { time: 0, tilt: -0.32 }, true), []);
+  useLayoutEffect(() => scene(canvas.current!, camera(), true), []);
   return <canvas ref={canvas} aria-hidden="true" />;
 }
 
@@ -210,7 +270,7 @@ export function TaskOrbit({
 }: OrbitProps) {
   const { t, zh } = useLocale();
   const canvas = useRef<HTMLCanvasElement>(null);
-  const clock = useRef({ time: 0, tilt: -0.32 });
+  const clock = useRef(camera());
   const reduced = useReading((s) => s.reduced);
   const [paused, setPaused] = useState(
     () => reduced || matchMedia('(prefers-reduced-motion: reduce)').matches,

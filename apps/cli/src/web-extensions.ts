@@ -1,8 +1,23 @@
-import { lstat, mkdir, readdir, readFile, writeFile, unlink, rmdir } from 'node:fs/promises';
+import {
+  realpath,
+  mkdtemp,
+  rename,
+  rm,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  writeFile,
+  unlink,
+  rmdir,
+} from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { parse } from 'smol-toml';
 import {
+  inspectSkillDirectory,
+  userModeDirectories,
+  validateRelativeSkillResourcePath,
   atomicWriteText,
   builtinGuideName,
   skillNamePattern,
@@ -86,6 +101,9 @@ function service(id: string, value: unknown) {
 }
 export async function webExtensions(body: Record<string, unknown>, env: NodeJS.ProcessEnv = process.env) {
   const { kind, action, id, revision } = body;
+  if (kind === 'wiki') return wikiPages(body, env);
+  if (kind === 'skills' && (action === 'inspect' || action === 'install'))
+    return withUserConfigLock({ env }, () => skillPackage(body, env));
   if (kind !== 'skills' && kind !== 'mcp') throw Error();
   if (action !== 'list' && action !== 'create' && action !== 'update' && action !== 'remove') throw Error();
   if (kind === 'skills') {
@@ -98,6 +116,23 @@ export async function webExtensions(body: Record<string, unknown>, env: NodeJS.P
         for (const name of names.filter(valid)) {
           const result = await skillFile(base, name).catch(() => undefined);
           if (result) items.push({ id: name, description: result.description, revision: result.revision });
+          else {
+            const folder = path.join(base, name);
+            const manifest = path.join(folder, 'SKILL.md');
+            if (!(await optional(lstat(folder), undefined))?.isDirectory()) continue;
+            const stat = await optional(lstat(manifest), undefined);
+            if (!stat?.isFile() || stat.nlink !== 1 || stat.size > 65536) continue;
+            const pack = await inspectSkillDirectory(folder, { requireManifest: true }).catch(
+              () => undefined,
+            );
+            items.push({
+              id: name,
+              package: true,
+              valid: !!pack,
+              description: pack?.description,
+              skillName: pack?.name,
+            });
+          }
         }
         return { items };
       }
@@ -178,4 +213,130 @@ export async function webExtensions(body: Record<string, unknown>, env: NodeJS.P
     { env },
   );
   return { ok: true };
+}
+
+async function skillPackage(body: Record<string, unknown>, env: NodeJS.ProcessEnv) {
+  const files = body.files;
+  if (!Array.isArray(files) || !files.length || files.length > 256) throw Error();
+  const base = userSkillsDir(env);
+  await mkdir(base, { recursive: true });
+  await safeFolder(base);
+  const stage = await mkdtemp(path.join(base, '.import-'));
+  let installed = false;
+  try {
+    let size = 0;
+    for (const file of files) {
+      const checked = validateRelativeSkillResourcePath(file?.name);
+      if (
+        !checked.ok ||
+        checked.normalized !== file.name ||
+        file.name.length > 240 ||
+        file.name
+          .split('/')
+          .some(
+            (s: string) =>
+              !s ||
+              s.startsWith('.') ||
+              /[.: ]$|[:\\<>?*"|\x00-\x1f]|^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(s),
+          ) ||
+        typeof file.data !== 'string'
+      )
+        throw Error();
+      const bytes = Buffer.from(file.data, 'base64');
+      size += bytes.length;
+      if (size > 4 * 1024 * 1024 || bytes.toString('base64') !== file.data) throw Error();
+      const dest = path.join(stage, file.name);
+      await mkdir(path.dirname(dest), { recursive: true });
+      await writeFile(dest, bytes, { flag: 'wx', mode: 0o600 });
+    }
+    const { name, description } = await inspectSkillDirectory(stage, { requireManifest: true });
+    if (!valid(name)) throw Error();
+    const target = path.join(base, name);
+    const exists = await optional(lstat(target), undefined);
+    if (body.action === 'install') {
+      if (exists) throw Error();
+      await rename(stage, target);
+      installed = true;
+    }
+    return { name, description, exists: !!exists, count: files.length };
+  } finally {
+    if (!installed) await rm(stage, { recursive: true, force: true });
+  }
+}
+
+async function wikiPages(body: Record<string, unknown>, env: NodeJS.ProcessEnv) {
+  if (typeof body.workspaceRoot !== 'string' || typeof body.modeRef !== 'string') throw Error();
+  const workspace = await realpath(body.workspaceRoot);
+  const registryPath = path.join(path.dirname(userConfigPath(env)), 'knowledge', 'libraries.json');
+  const registry = JSON.parse(await optional(readFile(registryPath, 'utf8'), '{}'));
+  type WikiMode = {
+    web?: { settings?: { wiki_library?: string } };
+    plugins?: Record<string, { config?: Record<string, unknown> }>;
+  };
+  const layer = async (file: string) => {
+    const text = await optional(readFile(file, 'utf8'), '');
+    const manifest = parse(text) as { modes?: Record<string, WikiMode> };
+    return manifest.modes?.[String(body.modeRef)];
+  };
+  const user = await layer(userConfigPath(env));
+  let bundle: WikiMode | undefined;
+  for (const dir of await userModeDirectories(env)) {
+    bundle = await layer(path.join(dir, 'mode.toml'));
+    if (bundle) break;
+  }
+  // A Mode may select a named library, never a path supplied by a browser.
+  const selected =
+    user?.web?.settings?.wiki_library ??
+    bundle?.web?.settings?.wiki_library ??
+    registry.selections?.[digest(process.platform === 'win32' ? workspace.toLowerCase() : workspace)];
+  let root = path.join(workspace, '.saturn-wiki');
+  if (selected && selected !== 'local') {
+    const directory = registry.libraries?.[selected];
+    if (
+      typeof directory !== 'string' ||
+      !path.isAbsolute(directory) ||
+      !(await lstat(directory)).isDirectory() ||
+      path.relative(directory, await realpath(directory))
+    )
+      throw Error();
+    root = directory;
+  } else if (!selected) {
+    for (const mode of [user, bundle]) {
+      const cfg = mode?.plugins?.['knowledge-wiki']?.config;
+      const configured = cfg?.wikiRoot ?? cfg?.wiki_root ?? cfg?.root_wiki;
+      if (typeof configured === 'string' && configured.trim()) {
+        root = path.resolve(workspace, configured);
+        break;
+      }
+    }
+  }
+  const pages: string[] = [];
+  const folder = path.join(root, 'wiki');
+  async function scan(dir: string, depth: number) {
+    if (depth > 8 || pages.length >= 1000) return;
+    if (path.relative(dir, await realpath(dir))) throw Error();
+    for (const item of await readdir(dir, { withFileTypes: true })) {
+      if (item.name.startsWith('.') || item.isSymbolicLink()) continue;
+      const full = path.join(dir, item.name);
+      if (item.isDirectory()) await scan(full, depth + 1);
+      if (item.isFile() && /\.md$/i.test(item.name))
+        pages.push(path.relative(folder, full).split(path.sep).join('/'));
+      if (pages.length >= 1000) break;
+    }
+  }
+  await optional(scan(folder, 0), undefined);
+  if (body.page !== undefined) {
+    if (typeof body.page !== 'string' || !pages.includes(body.page)) throw Error();
+    const file = path.join(folder, body.page);
+    const info = await lstat(file);
+    if (
+      !info.isFile() ||
+      info.nlink !== 1 ||
+      info.size > 512 * 1024 ||
+      path.relative(file, await realpath(file))
+    )
+      throw Error();
+    return { text: await readFile(file, 'utf8') };
+  }
+  return { pages: pages.sort(), library: selected ?? path.basename(root), location: root };
 }

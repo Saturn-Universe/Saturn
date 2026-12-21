@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { ModeList, rememberSessionMode, type ModeProps } from './modes.js';
-import type { Identity } from './api.js';
+import { RequestError, type Identity } from './api.js';
 import { Dialog, SearchSelect } from './controls.js';
 import { useLocale } from './locale.js';
 import { ProviderManager } from './providers.js';
@@ -125,14 +125,14 @@ export function SessionModeDialog({
   const { t } = useLocale();
   const [next, choose] = useState(current);
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState('');
   return (
     <Dialog title={t('Change this session’s Mode', '切换当前会话的 Mode')} close={close}>
       <div className="session-mode-dialog">
         <p>
           {t(
-            'Only this conversation will change. New chats will keep their default.',
-            '仅更改当前会话。新对话的默认 Mode 将保持不变。',
+            'This conversation will move to the selected mode. You’ll continue there.',
+            '当前会话将移入所选 Mode，并在该 Mode 下继续对话。',
           )}
         </p>
         <ModeList
@@ -146,9 +146,7 @@ export function SessionModeDialog({
         <small className="muted">
           {t('Selected', '已选择')} · {next}
         </small>
-        {error && (
-          <p role="alert">{t('Unable to change Mode. Refresh and try again.', '切换失败，请刷新后重试。')}</p>
-        )}
+        {error && <p role="alert">{error}</p>}
         <div>
           <button className="secondary" onClick={close}>
             {t('Cancel', '取消')}
@@ -164,12 +162,18 @@ export function SessionModeDialog({
             }
             onClick={async () => {
               setPending(true);
-              setError(false);
+              setError('');
               try {
                 await apply(next);
                 rememberSessionMode(controls.scope, next);
-              } catch {
-                setError(true);
+              } catch (reason) {
+                setError(
+                  reason instanceof RequestError
+                    ? reason.code === 'SESSION_BUSY'
+                      ? t('Wait for this run to finish before switching.', '请等当前任务结束后再切换。')
+                      : reason.code + (reason.message === reason.code ? '' : ' · ' + reason.message)
+                    : t('Unable to change Mode. Check the connection.', '切换失败，请检查连接。'),
+                );
               } finally {
                 setPending(false);
               }

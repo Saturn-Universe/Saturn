@@ -5,6 +5,7 @@ import { ProcessOutput } from './process-output.js';
 
 const spawn = vi.hoisted(() => vi.fn());
 vi.mock('node:child_process', () => ({ spawn }));
+vi.mock('./windows-job.js', () => ({ createWindowsJob: () => undefined }));
 
 afterEach(() => {
   spawn.mockReset();

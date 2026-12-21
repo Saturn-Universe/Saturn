@@ -6,6 +6,7 @@ import { constants, createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { RuntimeError, canonicalJson } from '@saturn-universe/core';
 import type { ArtifactStore, ToolContext } from '@saturn-universe/core';
 import type { SandboxJob, SandboxJobDefinition } from '@saturn-universe/plugin-sdk';
@@ -352,23 +353,30 @@ export function defineSandboxJob(
         }) + '\n',
         { flag: 'wx' },
       );
-      ctx.signal.throwIfAborted();
-      try {
-        await rename(temp, dest);
-      } catch (error) {
-        if (!['EEXIST', 'ENOTEMPTY', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? ''))
-          throw error;
-        // Another publisher may have committed the same complete directory.
+      for (let attempt = 0; ; attempt++) {
+        ctx.signal.throwIfAborted();
         try {
-          return await receipt(true);
-        } catch (existingError) {
-          if ((existingError as NodeJS.ErrnoException).code === 'ENOENT') throw error;
-          throw existingError;
+          await rename(temp, dest);
+          break;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          const busy =
+            process.platform === 'win32' && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES');
+          if (!busy && code !== 'EEXIST' && code !== 'ENOTEMPTY' && code !== 'EPERM') throw error;
+          // A concurrent publisher wins only if its complete output verifies.
+          try {
+            return await receipt(true);
+          } catch (existingError) {
+            if ((existingError as NodeJS.ErrnoException).code !== 'ENOENT') throw existingError;
+            // An open file under the staging directory can block Windows rename.
+            if (!busy || attempt >= 5) throw error;
+            await delay(20 * 2 ** attempt, undefined, { signal: ctx.signal });
+          }
         }
       }
       return await receipt(false);
     } finally {
-      await rm(temp, { recursive: true, force: true });
+      await rm(temp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
     }
   }
 }

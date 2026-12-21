@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { rpc, type Session, type HistoryMessage } from './api.js';
+import { modeSessions, RequestError, rpc, type Session, type HistoryMessage } from './api.js';
 import { Dialog, Menu, SearchSelect, Tabs } from './controls.js';
 import { NavigationItem } from './sidebar.js';
 import { useLocale } from './locale.js';
@@ -7,6 +7,8 @@ import './library.css';
 
 type Folder = 'active' | 'archived' | 'removed';
 type LibraryProps = {
+  localProjects?: boolean;
+  mode: string;
   identity: string;
   root: string;
   roots: readonly string[];
@@ -95,6 +97,9 @@ export function Library(props: LibraryProps) {
 }
 
 function SessionLibrary({
+  localProjects,
+  mode,
+  identity,
   root,
   roots,
   id,
@@ -142,10 +147,7 @@ function SessionLibrary({
     const timer = setTimeout(
       async () => {
         try {
-          const { result } = await rpc<Session[]>(
-            { type: 'session.list', folder, search, offset: page * limit, limit },
-            root ? { workspaceRoot: root } : {},
-          );
+          const result = await modeSessions(root, mode, page * limit, folder, search);
           if (!valid) return;
           setResults((prev) => (page === 0 ? result : [...prev, ...result]));
           setHasMore(result.length === limit);
@@ -161,7 +163,7 @@ function SessionLibrary({
       valid = false;
       clearTimeout(timer);
     };
-  }, [first, folder, search, page, retry, root]);
+  }, [first, folder, search, page, retry, root, mode]);
 
   function reset() {
     setPage(0);
@@ -188,8 +190,17 @@ function SessionLibrary({
     try {
       await work();
     } catch (e) {
-      if (alive.current)
+      if (!alive.current) return;
+      if (e instanceof RequestError && e.code === 'STORAGE_UNAVAILABLE') {
+        setError(
+          t(
+            'Could not access session storage. Check disk space and write access, then try again.',
+            '无法读写会话库，请检查磁盘空间和写入权限后重试。',
+          ),
+        );
+      } else {
         setError(t('Action failed', '操作失败') + (e instanceof Error ? ' · ' + e.message : ''));
+      }
     } finally {
       if (alive.current) setSaving(false);
     }
@@ -249,7 +260,13 @@ function SessionLibrary({
         });
         if (folder === 'active')
           items.push({
-            label: inProject ? t('Move to chats', '移到普通对话') : t('Move to project', '移到项目'),
+            label: localProjects
+              ? inProject
+                ? t('Unpin', '取消置顶')
+                : t('Pin', '置顶')
+              : inProject
+                ? t('Move to chats', '移到普通对话')
+                : t('Move to project', '移到项目'),
             disabled: locked,
             onSelect: () => group(s.id, !inProject),
           });
@@ -290,7 +307,19 @@ function SessionLibrary({
           </button>
         )}
 
-        <div className="library-line">
+        <div className="library-line library-search">
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+          >
+            <circle cx="10" cy="10" r="7" />
+            <path d="m15 15 6 6" />
+          </svg>
           <input
             type="search"
             maxLength={256}
@@ -320,46 +349,57 @@ function SessionLibrary({
       <nav className="sessions library" aria-label={t('Sessions', '对话')} aria-busy={loading}>
         {first ? (
           <>
-            <div className="library-label">{t('Projects', '项目')}</div>
-            <div className="library-line">
-              {roots.length > 1 ? (
-                <SearchSelect
-                  label={t('Project', '项目')}
-                  options={roots.map((value) => ({ value, label: value }))}
-                  value={root}
-                  onChange={onRoot}
-                  disabled={locked}
-                />
-              ) : (
-                <span className="library-project" title={root}>
-                  <svg
-                    width="16"
-                    height="16"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                    aria-hidden="true"
-                  >
-                    <path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
-                  </svg>
-                  <span>{projectName}</span>
-                </span>
-              )}
-              {!viewer && canCreate && (
-                <button
-                  className="icon-button"
-                  aria-label={t('New project session', '新建项目对话')}
-                  title={t('New project session', '新建项目对话')}
-                  disabled={locked}
-                  onClick={() => create(true)}
-                >
-                  ＋
-                </button>
-              )}
-            </div>
+            {!localProjects && (
+              <>
+                <div className="library-label">{t('Projects', '项目')}</div>
+                <div className="library-line">
+                  {roots.length > 1 ? (
+                    <SearchSelect
+                      label={t('Project', '项目')}
+                      options={roots.map((value) => ({ value, label: value }))}
+                      value={root}
+                      onChange={onRoot}
+                      disabled={locked}
+                    />
+                  ) : (
+                    <span className="library-project" title={root}>
+                      <svg
+                        width="16"
+                        height="16"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.6"
+                        aria-hidden="true"
+                      >
+                        <path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+                      </svg>
+                      <span>{projectName}</span>
+                    </span>
+                  )}
+                  {!viewer && canCreate && (
+                    <button
+                      className="icon-button"
+                      aria-label={t('New project session', '新建项目对话')}
+                      title={t('New project session', '新建项目对话')}
+                      disabled={locked}
+                      onClick={() => create(true)}
+                    >
+                      ＋
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+            {localProjects && rows.some((s) => projectIds.has(s.id)) && (
+              <div className="library-label">{t('Pinned', '置顶')}</div>
+            )}
             <div className="library-project-items">{rows.filter((s) => projectIds.has(s.id)).map(row)}</div>
-            <div className="library-label">{t('General chats', '普通对话')}</div>
+            {(!localProjects || rows.some((s) => projectIds.has(s.id))) && (
+              <div className="library-label">
+                {localProjects ? t('Recent', '最近') : t('General chats', '普通对话')}
+              </div>
+            )}
             {rows.filter((s) => !projectIds.has(s.id)).map(row)}
           </>
         ) : (
@@ -384,7 +424,12 @@ function SessionLibrary({
         )}
       </nav>
       {editing && (
-        <Dialog title={rename} close={() => setEditing(undefined)}>
+        <Dialog
+          title={rename}
+          close={() => {
+            if (!saving) setEditing(undefined);
+          }}
+        >
           <form
             className="library-form"
             onSubmit={(e) => {
@@ -398,6 +443,7 @@ function SessionLibrary({
                 required
                 autoFocus
                 maxLength={256}
+                disabled={saving}
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
               />
@@ -406,6 +452,43 @@ function SessionLibrary({
               <p role="alert" className="library-error">
                 {error}
               </p>
+            )}
+            {identity === 'local' && editing.runCount > 0 && (
+              <div className="resource-tools">
+                <small>
+                  {t(
+                    'Uses the conversation model. Review before saving.',
+                    '会调用本次对话的模型，确认后再保存。',
+                  )}
+                </small>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={locked}
+                  onClick={() =>
+                    void run(async () => {
+                      const { result } = await rpc<{ answer: string }>(
+                        {
+                          type: 'session.btw',
+                          sessionId: editing.id,
+                          question:
+                            'Suggest one concise title for this conversation in the user’s language. Return only the title, without quotation marks, formatting, secrets or personal identifiers. Maximum 50 characters.',
+                        },
+                        options,
+                      );
+                      const suggestion = result.answer
+                        .split('\n')[0]
+                        ?.trim()
+                        .replace(/^["“]|["”]$/g, '')
+                        .slice(0, 80);
+                      if (!suggestion) throw Error(t('Empty response', '模型未返回标题'));
+                      setTitle(suggestion);
+                    })
+                  }
+                >
+                  {saving ? t('Working…', '处理中…') : t('Generate title', '生成标题')}
+                </button>
+              </div>
             )}
             <button className="primary" disabled={!title.trim() || locked}>
               {t('Save', '保存')}

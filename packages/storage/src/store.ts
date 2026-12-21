@@ -81,6 +81,7 @@ export interface SqliteStore extends RuntimeCommit, EventReader, JournalWriter {
   sessionList(
     command: Extract<HostCommand, { type: 'session.list' }>,
     sessionIds?: readonly string[],
+    defaultModeRef?: string,
   ): Promise<readonly SessionListItem[]>;
   runSessionId(runId: RunId): Promise<SessionId | undefined>;
   agentSessionOwner(agentSessionId: AgentSessionId): Promise<WorkerResult<'agentSessionOwner'>>;
@@ -466,7 +467,8 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
     sessionModeState: (id) => call('sessionModeState', id),
     sessionUsage: (id) => call('sessionUsage', id),
     sessionHistory: (command) => call('sessionHistory', command),
-    sessionList: (command, sessionIds) => call('sessionList', command, sessionIds),
+    sessionList: (command, sessionIds, defaultModeRef) =>
+      call('sessionList', command, sessionIds, defaultModeRef),
     runSessionId: (runId) => call('runSessionId', runId),
     agentSessionOwner: (id) => call('agentSessionOwner', id),
     approvalResolution: (runId, approvalId) => call('approvalResolution', runId, approvalId),

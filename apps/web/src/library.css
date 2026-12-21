@@ -10,12 +10,28 @@
   gap: 4px;
   min-width: 0;
 }
+.library-search {
+  position: relative;
+}
+.library-search svg {
+  position: absolute;
+  left: 11px;
+  pointer-events: none;
+  color: var(--muted);
+}
+.library-search:focus-within svg {
+  color: var(--accent);
+}
+.library-tools .library-search input:focus-visible {
+  outline-offset: -2px;
+  border-color: var(--accent);
+}
 .library-tools .library-line input[type='search'] {
   width: 0;
   flex: 1;
   font-size: 13px;
   min-height: 36px;
-  padding: 7px 10px;
+  padding: 7px 10px 7px 34px;
   background: var(--background);
   border-radius: 10px;
 }
@@ -89,7 +105,7 @@
   justify-content: center;
   width: 34px;
   min-height: 0;
-  padding: 0 0 6px;
+  padding: 0;
   margin: 0;
   background: transparent;
   color: var(--muted);

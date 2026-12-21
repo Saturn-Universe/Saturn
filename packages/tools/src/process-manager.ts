@@ -6,7 +6,7 @@ import path from 'node:path';
 import { RuntimeError } from '@saturn-universe/core';
 import { isContainedPath } from './path-containment.js';
 import type { ProcessOutput } from './process-output.js';
-import { processWorkerSource } from './process-worker.js';
+import { processWorkerSource, windowsStopReplyMs } from './process-worker.js';
 
 export interface ProcessScope {
   readonly workspaceId: string;
@@ -149,6 +149,10 @@ interface ProcessRecord {
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const processOutputModule = new URL(
   import.meta.url.endsWith('.ts') ? './process-output.ts' : './process-output.js',
+  import.meta.url,
+).href;
+const windowsJobModule = new URL(
+  import.meta.url.endsWith('.ts') ? './windows-job.ts' : './windows-job.js',
   import.meta.url,
 ).href;
 const matchesScope = (record: ProcessRecord, scope: Partial<ProcessScope>) =>
@@ -345,9 +349,10 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
     try {
       // The stop request authenticates the supervisor itself. A preceding read
       // adds latency and could suppress cleanup after a transient read timeout.
+      const replyMs = process.platform === 'win32' ? windowsStopReplyMs : 4000;
       const stopTimeoutMs = record.stopCommand
-        ? Math.max(4000, (record.stopCommand.timeoutMs ?? 5000) + 2000)
-        : 4000;
+        ? Math.max(replyMs, (record.stopCommand.timeoutMs ?? 5000) + 2000)
+        : replyMs;
       return snapshot(await request(record, 'stop', {}, stopTimeoutMs));
     } catch {
       if (record.stopCommand) await runStopCommand(record.stopCommand, record.env);
@@ -450,7 +455,7 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
         try {
           const worker = spawn(
             process.execPath,
-            ['-e', processWorkerSource, filename(id), processOutputModule],
+            ['-e', processWorkerSource, filename(id), processOutputModule, windowsJobModule],
             {
               cwd: process.cwd(),
               env: processEnvironment(),

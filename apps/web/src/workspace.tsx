@@ -1,9 +1,11 @@
+import * as ProjectMenu from '@radix-ui/react-dropdown-menu';
 import { taskStatus } from './task-orbit.js';
 import { QuickSwitch } from './quick-switch.js';
 import { ResourceCenter, type ResourceView } from './resource-center.js';
-import { TaskWorkspace, isTaskMode } from './task-workspace.js';
+import { TaskWorkspace, competitionView } from './task-workspace.js';
 import { useTaskGroups, listTasks } from './task-groups.js';
 import { ModeSurface } from './mode-surface.js';
+import { useReading } from './reading.js';
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Composer, ComposerDrafts } from './composer.js';
@@ -11,7 +13,7 @@ import { Welcome } from './welcome.js';
 import { Library } from './library.js';
 import { AgentTree, MetricsPanel } from './inspector.js';
 import Markdown from 'react-markdown';
-import { follow, request, rpc, working } from './api.js';
+import { follow, request, rpc, working, modeSessions } from './api.js';
 import type {
   Assignment,
   Approval,
@@ -63,6 +65,49 @@ export function ThemeButton() {
     </button>
   );
 }
+// Pace cumulative snapshots locally. Never append a replay or animate stored history.
+function LiveAnswer({ text, followTail }: { text: string; followTail: () => void }) {
+  const reduced = useReading((state) => state.reduced);
+  const [shown, show] = useState('');
+  useEffect(() => {
+    if (reduced || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      show(text);
+      return;
+    }
+    let frame: number;
+    const start = performance.now();
+    const from = text.startsWith(shown) ? shown.length : 0;
+    const duration = Math.min(250, (text.length - from) * 17);
+    const draw = (now: number) => {
+      const ratio = Math.min(1, Math.max(0, now - start) / (duration || 1));
+      let end = from + Math.ceil((text.length - from) * ratio);
+      if (end && /[\uD800-\uDBFF]/.test(text.charAt(end - 1))) end++;
+      show(text.slice(0, end));
+      if (end < text.length) frame = requestAnimationFrame(draw);
+    };
+    frame = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(frame);
+  }, [text, reduced]);
+  useEffect(followTail, [shown, followTail]);
+  return (
+    <div className="live-answer" aria-busy="true">
+      <Message message={{ id: 'stream', role: 'assistant', text: text.startsWith(shown) ? shown : '' }} />
+    </div>
+  );
+}
+
+function toolSummary(message: HistoryMessage) {
+  if (!message.toolArguments) return '';
+  try {
+    const args = JSON.parse(message.toolArguments);
+    const target = args?.path ?? args?.pattern ?? args?.skill ?? args?.query;
+    return typeof target === 'string' ? target.slice(0, 120) : '';
+  } catch {
+    // History pages can contain truncated arguments.
+    return '';
+  }
+}
+
 // Streaming updates should not reparse the Markdown of older pages.
 const Message = memo(function Message({
   message,
@@ -74,22 +119,48 @@ const Message = memo(function Message({
   const { t } = useLocale();
   if (message.role === 'thinking')
     return (
-      <details className="tool-card">
+      <details className="tool-card trace-entry reasoning">
         <summary>{t('Reasoning', '思考摘要')}</summary>
-        <p>{message.text}</p>
+        <div className="markdown">
+          <Markdown skipHtml disallowedElements={['img', 'a']}>
+            {message.text}
+          </Markdown>
+        </div>
       </details>
     );
-  if (message.role === 'tool')
+  if (message.role === 'tool') {
+    const status = message.toolStatus;
+    const target = toolSummary(message);
+    const tools: Record<string, string> = {
+      read_file: t('Read', '读取文件'),
+      write_file: t('Write', '写入文件'),
+      edit_file: t('Edit', '编辑文件'),
+      glob: t('Find files', '查找文件'),
+      grep: t('Search', '搜索内容'),
+      skill: t('Skill', '技能'),
+      web_search: t('Web search', '网页搜索'),
+      web_fetch: t('Fetch page', '读取网页'),
+    };
+    const name = message.toolName ?? '';
+    const title = Object.hasOwn(tools, name) ? tools[name] : name || t('Tool call', '工具调用');
+    const labels: Record<string, string> = {
+      success: t('Done', '已完成'),
+      error: t('Failed', '失败'),
+      cancelled: t('Cancelled', '已取消'),
+      denied: t('Denied', '已拒绝'),
+    };
     return (
-      <details className="tool-card">
+      <details className="tool-card trace-entry" data-status={status}>
         <summary>
-          <span>⌘ {message.toolName ?? t('Tool call', '工具调用')}</span>
-          <small>{message.toolStatus}</small>
+          <span title={name}>{title}</span>
+          {target && <code>{target}</code>}
+          <small>{status ? (labels[status] ?? status) : t('Running', '执行中')}</small>
         </summary>
-        <pre>{message.toolArguments}</pre>
-        <pre>{message.toolOutput ?? message.text}</pre>
+        {message.toolArguments && <pre>{message.toolArguments}</pre>}
+        {(message.toolOutput || message.text) && <pre>{message.toolOutput || message.text}</pre>}
       </details>
     );
+  }
   return (
     <article className={'message ' + message.role}>
       <div className="message-author">{message.role === 'user' ? t('You', '你') : author}</div>
@@ -261,6 +332,48 @@ export function Workspace({
   const viewer = member?.role === 'viewer';
   const accountTitle = admin ? t('Organization', '组织管理') : t('My access', '我的权限');
   const roots = auth.mode === 'org' ? member?.allowedWorkspaces : auth.workspaces;
+  const localWorkspaces = auth.mode === 'local' && auth.localWorkspaces;
+  const [pendingRoot, selectPendingRoot] = useState<string>();
+  const [manualPath, showPath] = useState(false);
+  const [openingFolder, opening] = useState(false);
+  async function addFolder(path?: string) {
+    if (openingFolder || busy) return;
+    reportWorkspace('');
+    opening(true);
+    let directory = path;
+    try {
+      if (directory === undefined) {
+        const picked = await request<{ directory: string | null }>('/api/local/workspaces/pick', 'POST', {});
+        if (!picked.directory) return;
+        directory = picked.directory;
+      }
+      const { root: next } = await request<{ root: string }>('/api/local/workspaces', 'POST', {
+        directory,
+        add: true,
+      });
+      showPath(false);
+      setMenu(false);
+      setPage('workspace');
+      if (roots?.includes(next)) switchRoot(next);
+      else {
+        selectPendingRoot(next);
+        window.dispatchEvent(new Event('saturn-session'));
+      }
+    } catch {
+      showPath(true);
+      reportWorkspace(
+        directory
+          ? t(
+              'Cannot open this directory. Check the path and permissions.',
+              '无法打开该文件夹，请检查路径和访问权限。',
+            )
+          : t('Folder picker unavailable. Enter a path instead.', '无法打开系统文件夹选择器，请改用路径。'),
+      );
+    } finally {
+      opening(false);
+    }
+  }
+  const [workspaceIssue, reportWorkspace] = useState('');
   const identity = member?.id ?? 'local';
   const savedWorkspace = 'saturn.root.' + identity;
   const [root, setRoot] = useState(() => {
@@ -272,8 +385,7 @@ export function Workspace({
     }
     return roots?.[0] ?? '';
   });
-  const [directoryMode, setDirectoryMode] = useState<string>();
-  const [sessions, setSessions] = useState<Session[]>([]);
+  const [listing, setListing] = useState<{ key: string; rows: Session[] }>();
   const [id, setId] = useState('');
   const [host, setHost] = useState<HostInfo>({});
   const [hostError, setHostError] = useState('');
@@ -283,6 +395,7 @@ export function Workspace({
   const [older, setOlder] = useState<HistoryMessage[]>([]);
   const [expanded, setExpanded] = useState<Map<string, HistoryMessage>>(() => new Map());
   const [olderCursor, setOlderCursor] = useState<string>();
+  const [handoff, setHandoff] = useState<Progress['draft']>();
   const [progress, setProgress] = useState<Progress>();
   const [runId, setRunId] = useState('');
   const [{ members: team, tasks: assignments }, setTeam] = useState<{
@@ -298,8 +411,11 @@ export function Workspace({
   const [worker, setWorker] = useState<TeamMember>();
   const agentSession = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (roots && !roots.includes(root)) switchRoot(roots[0] ?? '');
-  }, [roots, root]);
+    if (pendingRoot && roots?.includes(pendingRoot)) {
+      selectPendingRoot(undefined);
+      switchRoot(pendingRoot);
+    } else if (roots && !roots.includes(root)) switchRoot(roots[0] ?? '');
+  }, [roots, root, pendingRoot]);
   const scope = JSON.stringify([identity, root]);
   const prefs = usePreferences(scope, id, host, member);
   const { modes, mode, models } = prefs;
@@ -308,7 +424,36 @@ export function Workspace({
   const refreshTicket = useRef(0);
   const syncTicket = useRef(0);
   const restored = useRef('');
-  const anchor = 'saturn.last.' + scope;
+  const selectedMode =
+    (id && (details?.modeRef ?? chosen?.modeRef)) || mode || host.activeMode?.ref || 'default@1';
+  const sessionScope = JSON.stringify([identity, root, selectedMode]);
+  const sessions = listing?.key === sessionScope ? listing.rows : [];
+  const anchor = 'saturn.last.' + sessionScope;
+  const draftKey = JSON.stringify([
+    identity,
+    root,
+    id,
+    worker?.agentSessionId ?? 'main',
+    ...(!id ? [selectedMode] : []),
+  ]);
+  useEffect(() => {
+    if (!hostLoaded || !selectedMode || !auth.authenticated || (member && !root)) return;
+    let valid = true;
+    void modeSessions(root, selectedMode).then(
+      (rows) => {
+        if (valid) {
+          setListing({ key: sessionScope, rows });
+          setListError('');
+        }
+      },
+      (reason: Error) => {
+        if (valid) setListError(reason.message);
+      },
+    );
+    return () => {
+      valid = false;
+    };
+  }, [hostLoaded, host, sessionScope, root, selectedMode, auth.authenticated, member]);
   useEffect(() => {
     if (restored.current === scope || !sessions.length) return;
     restored.current = scope;
@@ -321,6 +466,7 @@ export function Workspace({
       /* optional tab memory */
     }
   }, [sessions, scope, anchor]);
+  const [listError, setListError] = useState('');
   const [error, setError] = useState('');
   const [warning, setWarning] = useState('');
   const [busy, setBusy] = useState(false);
@@ -344,28 +490,18 @@ export function Workspace({
   const refresh = useCallback(async () => {
     const ticket = ++refreshTicket.current;
     if (!auth.authenticated || (member && !root)) return;
-    await Promise.all([
-      command<HostInfo>({ type: 'host.status' }).then(
-        ({ result }) => {
-          if (ticket === refreshTicket.current) {
-            setHost(result);
-            setHostLoaded(true);
-            setHostError('');
-          }
-        },
-        (reason: Error) => {
-          if (ticket === refreshTicket.current) setHostError(reason.message);
-        },
-      ),
-      command<Session[]>({ type: 'session.list', folder: 'active', limit: 30 }).then(
-        ({ result }) => {
-          if (ticket === refreshTicket.current) setSessions(result);
-        },
-        (reason: Error) => {
-          if (ticket === refreshTicket.current) setError(reason.message);
-        },
-      ),
-    ]);
+    await command<HostInfo>({ type: 'host.status' }).then(
+      ({ result }) => {
+        if (ticket === refreshTicket.current) {
+          setHost(result);
+          setHostLoaded(true);
+          setHostError('');
+        }
+      },
+      (reason: Error) => {
+        if (ticket === refreshTicket.current) setHostError(reason.message);
+      },
+    );
   }, [command, auth.authenticated, member, root]);
 
   const syncSession = useCallback(
@@ -383,13 +519,15 @@ export function Workspace({
             ticket === syncTicket.current &&
             version === generation.current &&
             currentSession.current === sessionId
-          )
+          ) {
+            setHandoff(undefined);
             setHistory((previous) => {
               if (!olderLoaded.current || !previous.messages.length) return result;
               const overlap = previous.messages.findIndex((m) => m.id === result.messages[0]?.id);
               if (overlap <= 0) return result;
               return { ...result, messages: [...previous.messages.slice(0, overlap), ...result.messages] };
             });
+          }
         }),
         command<SessionDetails>({ type: 'session.query', sessionId }).then(({ result }) => {
           if (
@@ -412,6 +550,7 @@ export function Workspace({
             }
             currentRun.current = result.latestRun.id;
             cursor.current = '0';
+            setHandoff(undefined);
             setProgress(undefined);
             setTeam({ members: [], tasks: [] });
             setRunId(result.latestRun.id);
@@ -430,8 +569,20 @@ export function Workspace({
   );
 
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    if (!localWorkspaces || !root) {
+      void refresh();
+      return;
+    }
+    let active = true;
+    void request('/api/local/workspaces', 'POST', { directory: root })
+      .catch(() => {})
+      .then(() => {
+        if (active) void refresh();
+      });
+    return () => {
+      active = false;
+    };
+  }, [refresh, root, localWorkspaces]);
   useEffect(() => {
     if (member || !auth.authenticated || !host.providerReload) return;
     let active = true;
@@ -517,9 +668,10 @@ export function Workspace({
       // A restored Run may have no fresh events after the browser reconnects.
       synchronize();
     }
+    let lastDraft: Progress['draft'];
     const stop = follow(
       () => [
-        { subscriptionId: 'workspace', ...base },
+        ...(hostLoaded ? [{ subscriptionId: 'workspace', modeRef: selectedMode, ...base }] : []),
         ...(runId ? [{ subscriptionId: 'run', ...base, runId, after: cursor.current }] : []),
       ],
       (connected) => {
@@ -541,10 +693,26 @@ export function Workspace({
             )
               continue;
             cursor.current = next.cursor;
+            if (
+              next.draft &&
+              lastDraft &&
+              next.draft.requestId === lastDraft.requestId &&
+              (next.draft.revision ?? 0) < (lastDraft.revision ?? 0)
+            )
+              next.draft = lastDraft;
+            if (lastDraft && !next.draft && (next.status === 'running' || next.status === 'completed')) {
+              // Keep the last preview until the history request started after this transition resolves.
+              ++syncTicket.current;
+              setHandoff(lastDraft);
+              synchronize();
+            } else if (next.draft || (next.status !== 'completed' && next.status !== 'running'))
+              setHandoff(undefined);
+            lastDraft = next.draft;
             setProgress(next);
             // The snapshot completes after its journal events.
             if (!working(next.status) || next.hasMore) synchronize();
           }
+          if (update.type === 'subscription.ready') void refresh();
           if (update.type === 'workspace.events' || update.type === 'subscription.ready') synchronize();
           if (update.type === 'subscription.error' && update.code === 'HOST_UNAVAILABLE')
             setHostError(t('Workspace Host is unavailable', '工作区 Host 不可用'));
@@ -557,11 +725,12 @@ export function Workspace({
       clearTimeout(timer);
       stop();
     };
-  }, [auth.authenticated, command, member, refresh, root, runId, syncSession]);
+  }, [auth.authenticated, command, member, refresh, root, runId, syncSession, selectedMode, hostLoaded]);
 
-  useEffect(() => {
+  const followTail = useCallback(() => {
     if (stickToBottom.current) tail.current?.scrollIntoView({ block: 'end' });
-  }, [history, progress?.draft?.text, id]);
+  }, []);
+  useEffect(followTail, [followTail, history, progress, id]);
 
   const action = async (fn: () => Promise<void>) => {
     const version = generation.current;
@@ -584,7 +753,6 @@ export function Workspace({
       /* optional tab memory */
     }
     setDesk(undefined);
-    setDirectoryMode(undefined);
     setChosen(session);
     setWarning('');
     setSuggestion(undefined);
@@ -601,6 +769,7 @@ export function Workspace({
     setExpanded(new Map());
     setOlderCursor(undefined);
     setHistory({ messages: [] });
+    setHandoff(undefined);
     setProgress(undefined);
     setTeam({ members: [], tasks: [] });
     setRunId('');
@@ -620,7 +789,8 @@ export function Workspace({
     currentRoot.current = next;
     restored.current = '';
     setRoot(next);
-    setSessions([]);
+    setListing(undefined);
+    setListError('');
     setHost({});
     setHostError('');
     setHostLoaded(false);
@@ -645,7 +815,7 @@ export function Workspace({
   async function create(
     title: string,
     transferDraft = false,
-    selected = mode,
+    selected = selectedMode,
     bind?: (id: string) => Promise<void>,
   ) {
     const version = generation.current;
@@ -670,10 +840,7 @@ export function Workspace({
       }
     }
     if (version === generation.current && transferDraft)
-      drafts.move(
-        JSON.stringify([identity, root, '', 'main']),
-        JSON.stringify([identity, root, result.sessionId, 'main']),
-      );
+      drafts.move(draftKey, JSON.stringify([identity, root, result.sessionId, 'main']));
     if (version === generation.current)
       select(result.sessionId, {
         id: result.sessionId,
@@ -716,7 +883,16 @@ export function Workspace({
           );
         }
       }
+      const overrides: Record<string, Record<string, number | string | boolean>> = {};
+      for (const field of host.modeTuning?.[taskMode?.ref ?? ''] ?? []) {
+        const value = task?.tuning?.[field.key];
+        if (!member && value !== undefined && ['limits', 'retry', 'compaction'].includes(field.group))
+          (overrides[field.group] ??= {})[field.key] = value;
+      }
       const limits = {
+        ...overrides.limits,
+        ...(!member && task?.maxParallelTools ? { maxParallelTools: task.maxParallelTools } : {}),
+        ...(!member && task?.maxToolCalls ? { maxToolCalls: task.maxToolCalls } : {}),
         ...(task?.maxTotalTokens ? { maxTotalTokens: task.maxTotalTokens } : {}),
         ...(!member && task?.maxTurns ? { maxTurns: task.maxTurns } : {}),
       };
@@ -724,6 +900,15 @@ export function Workspace({
       const reply = await command<{ runId: string }>(
         {
           type: 'run.submit',
+          ...(!member &&
+          !task &&
+          (!id || (chosen?.runCount === 0 && ['New session', '新建对话'].includes(chosen.title)))
+            ? {
+                autoTitle: id
+                  ? chosen?.title
+                  : text.split('\n')[0]?.slice(0, 72) || t('New session', '新建对话'),
+              }
+            : {}),
           input: {
             workspaceId,
             sessionId,
@@ -734,6 +919,10 @@ export function Workspace({
                   ...(task?.workerProfile ? { workerProfile: task.workerProfile } : {}),
                   config: {
                     streamText: true,
+                    ...overrides,
+                    ...(task?.teamMaxConcurrency ? { teamMaxConcurrency: task.teamMaxConcurrency } : {}),
+                    ...(task?.disabledSkills ? { disabledSkills: task.disabledSkills } : {}),
+                    ...(task?.disabledMcpServers ? { disabledMcpServers: task.disabledMcpServers } : {}),
                     ...(task?.workerEffort ? { workerReasoningEffort: task.workerEffort } : {}),
                     ...(Object.keys(limits).length ? { limits } : {}),
                     ...(effort ? { responses: { storage: 'local_stateless', reasoning: { effort } } } : {}),
@@ -751,6 +940,7 @@ export function Workspace({
         setWarning(t('Budget warning', '预算预警') + ' · ' + reply.warnings.join(', '));
       stickToBottom.current = true;
       setTeam({ members: [], tasks: [] });
+      setHandoff(undefined);
       setProgress(undefined);
       cursor.current = '0';
       currentRun.current = reply.result.runId;
@@ -765,10 +955,7 @@ export function Workspace({
 
   const currentTitle =
     sessions.find((item) => item.id === id)?.title ?? chosen?.title ?? t('Workspace', '工作区');
-  const selectedMode = id
-    ? (details?.modeRef ?? (!details ? chosen?.modeRef : undefined) ?? host.activeMode?.ref)
-    : (modes.find((m) => m.ref === directoryMode)?.ref ?? mode);
-  const taskMode = modes.find((m) => m.ref === selectedMode && isTaskMode(m.ref));
+  const taskMode = modes.find((m) => m.ref === selectedMode && competitionView(m));
   const directory = useTaskGroups(scope, root, taskMode?.ref, viewer);
   const task = taskMode ? directory.tasks.find((task) => task.sessions.includes(id)) : undefined;
   const model = task?.profile ?? prefs.current.model;
@@ -792,35 +979,38 @@ export function Workspace({
   const taskDesk = !!taskMode && page === 'workspace';
   const sectionView = taskDesk && root && auth.authenticated ? desk : undefined;
   useEffect(() => setDesk(undefined), [scope, taskMode?.ref, page]);
-  const shortcuts = [
-    ['knowledge', t('Knowledge', '知识库')],
-    ['skills', t('Skills', '技能')],
-    ['mcp', t('MCP services', 'MCP 服务')],
-    ['queue', t('Activity queue', '活动队列')],
-    ['files', t('Artifacts', '产物库')],
-    ['usage', t('Usage', '用量统计')],
-  ] as const;
-  const taskEntry = taskMode ?? modes.find((m) => isTaskMode(m.ref));
+  const shortcuts = (taskMode?.webWorkspace?.views ?? []).flatMap(({ component, label }) =>
+    component === 'knowledge' ||
+    component === 'skills' ||
+    component === 'mcp' ||
+    component === 'queue' ||
+    component === 'files' ||
+    component === 'usage'
+      ? [[component, label] as const]
+      : [],
+  );
+  const taskEntry = taskMode && competitionView(taskMode);
   function openTasks() {
     if (!taskEntry) return;
     setDesk(undefined);
     if (taskMode) void directory.read();
     select('');
-    setDirectoryMode(taskEntry.ref);
     setPage('workspace');
   }
   const hostLoading = !hostLoaded && !hostError && auth.authenticated && (!member || !!root);
   const modeControls = {
     scope,
     modes,
-    value: mode,
+    value: selectedMode,
     disabled: viewer || busy || hostLoading || !!hostError,
     loading: hostLoading,
     error: hostError,
     onRetry: () => void refresh(),
     onChange: (ref: string) => {
+      if (ref === selectedMode) return;
       prefs.chooseMode(ref);
-      setDirectoryMode(undefined);
+      select('');
+      setPage('workspace');
     },
     onManage: () => {
       setMenu(false);
@@ -884,6 +1074,10 @@ export function Workspace({
     ...older,
     ...history.messages.filter((message) => !older.some((old) => old.id === message.id)),
   ].map((m) => expanded.get(m.id) ?? m);
+  const live = active ? progress?.liveAgents?.[agentId] : undefined;
+  const draft = worker ? undefined : ((active ? progress?.draft : undefined) ?? handoff);
+  const recorded = (role: string, requestId?: string) =>
+    requestId && messages.some((m) => m.role === role && m.requestId === requestId);
   return (
     <Shell
       taskDesk={taskDesk}
@@ -899,6 +1093,100 @@ export function Workspace({
       workspace={{
         navigation: (
           <>
+            {localWorkspaces && (
+              <section className="project-switcher">
+                <header>
+                  <strong>{t('Projects', '项目')}</strong>
+                  <button
+                    type="button"
+                    className="folder-add"
+                    disabled={openingFolder || busy}
+                    onClick={() => void addFolder()}
+                    title={t('Add folder', '添加文件夹')}
+                    aria-label={t('Add folder', '添加文件夹')}
+                  >
+                    <svg
+                      width="18"
+                      height="18"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.7"
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                    >
+                      <path d="M3 7V5a1 1 0 011-1h5l2 3h9a1 1 0 011 1v10a2 2 0 01-2 2H5a2 2 0 01-2-2V7ZM12 10v7m-3.5-3.5h7" />
+                    </svg>
+                  </button>
+                  <ProjectMenu.Root>
+                    <ProjectMenu.Trigger
+                      className="path-add"
+                      disabled={openingFolder || busy}
+                      aria-label={t('Project options', '项目选项')}
+                    >
+                      …
+                    </ProjectMenu.Trigger>
+                    <ProjectMenu.Portal>
+                      <ProjectMenu.Content className="project-menu" sideOffset={5} align="end">
+                        <ProjectMenu.Item onSelect={() => void addFolder()}>
+                          {t('Choose folder…', '选择文件夹…')}
+                        </ProjectMenu.Item>
+                        <ProjectMenu.Item
+                          onSelect={() => {
+                            reportWorkspace('');
+                            showPath(true);
+                          }}
+                        >
+                          {t('Open by path', '通过路径打开')}
+                        </ProjectMenu.Item>
+                      </ProjectMenu.Content>
+                    </ProjectMenu.Portal>
+                  </ProjectMenu.Root>
+                </header>
+                <div className="project-folders">
+                  {roots?.map((item) => {
+                    const parts = item.split(/[\\/]/).filter(Boolean),
+                      name = parts.at(-1) || item;
+                    const repeated = roots.some(
+                      (r) => r !== item && r.split(/[\\/]/).filter(Boolean).at(-1) === name,
+                    );
+                    return (
+                      <button
+                        className="workspace-launch"
+                        key={item}
+                        title={item}
+                        aria-label={item}
+                        aria-current={item === root ? 'page' : undefined}
+                        disabled={busy || openingFolder}
+                        onClick={() => {
+                          switchRoot(item);
+                          setMenu(false);
+                          setPage('workspace');
+                        }}
+                      >
+                        <svg
+                          width="17"
+                          height="17"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.6"
+                          strokeLinejoin="round"
+                        >
+                          <path d="M3 6a2 2 0 012-2h5l2 3h7a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2z" />
+                        </svg>
+                        <span>
+                          {name}
+                          {repeated && <small>{item}</small>}
+                        </span>
+                        {item === root && <i aria-hidden="true">✓</i>}
+                      </button>
+                    );
+                  })}
+                </div>
+                {openingFolder && <small role="status">{t('Opening folder…', '正在打开文件夹…')}</small>}
+              </section>
+            )}
             <nav className="navigation" aria-label={t('Main', '主导航')}>
               {member && (
                 <NavigationItem
@@ -917,7 +1205,7 @@ export function Workspace({
                   label={t('Workspace', '工作区')}
                   current={page === 'workspace' && !id && !taskMode}
                   onSelect={() => {
-                    setDirectoryMode(undefined);
+                    select('');
                     setPage('workspace');
                   }}
                 />
@@ -926,7 +1214,7 @@ export function Workspace({
                 <NavigationItem
                   icon="tasks"
                   current={taskDesk && !sectionView}
-                  label={t('Tasks', '任务空间')}
+                  label={taskEntry.label}
                   onSelect={openTasks}
                 />
               )}
@@ -959,9 +1247,11 @@ export function Workspace({
             </nav>
             <SessionRail compact={taskDesk} label={t('Sessions', '会话管理')}>
               <Library
-                key={scope}
+                key={sessionScope}
+                mode={selectedMode}
                 identity={identity}
                 root={root}
+                localProjects={!!localWorkspaces}
                 roots={roots ?? []}
                 id={page === 'workspace' ? id : ''}
                 viewer={viewer}
@@ -976,7 +1266,12 @@ export function Workspace({
                 }}
                 onCreate={async () => {
                   setPage('workspace');
-                  return (await create(t('New session', '新建对话'))).sessionId;
+                  setBusy(true);
+                  try {
+                    return (await create(t('New session', '新建对话'))).sessionId;
+                  } finally {
+                    setBusy(false);
+                  }
                 }}
                 onUpdate={(changed, title) => {
                   if (currentRoot.current !== root) return;
@@ -997,7 +1292,8 @@ export function Workspace({
             <>
               {sectionView && (
                 <ResourceCenter
-                  key={JSON.stringify([scope, sectionView])}
+                  mode={selectedMode}
+                  key={JSON.stringify([sessionScope, sectionView])}
                   view={sectionView}
                   root={root}
                   scope={scope}
@@ -1016,7 +1312,7 @@ export function Workspace({
                 <TaskWorkspace
                   key={scope}
                   directory={directory}
-                  options={{ org: !!member, host, models }}
+                  options={{ org: !!member, host, models, mode: taskMode }}
                   mode={taskMode?.ref}
                   scope={scope}
                   root={root}
@@ -1037,7 +1333,7 @@ export function Workspace({
                   create={async (title, bind) => (await create(title, false, taskMode?.ref, bind)).sessionId}
                   busy={busy || !!hostError || !auth.authenticated}
                   pending={progress?.pendingApprovals?.length ?? 0}
-                  alert={error || warning || hostError}
+                  alert={error || warning || hostError || listError}
                   stickToBottom={stickToBottom}
                 >
                   <ModeSurface
@@ -1066,6 +1362,9 @@ export function Workspace({
                       {!messages.length && (!id || details) && !worker && !active && (
                         <div className="empty-state">
                           <Welcome
+                            mode={
+                              modes.find((item) => item.ref === selectedMode)?.displayName || selectedMode
+                            }
                             root={root}
                             suggest={
                               canSubmit
@@ -1129,8 +1428,28 @@ export function Workspace({
                             )}
                           </div>
                         ))}
-                        {!worker && progress?.draft?.text && working(progress.status) && (
-                          <Message message={{ id: 'stream', role: 'assistant', text: progress.draft.text }} />
+                        {live?.reasoningSummary && !recorded('thinking', live.requestId) && (
+                          <Message
+                            key={`thinking:${live.requestId ?? runId}`}
+                            message={{ id: 'reasoning', role: 'thinking', text: live.reasoningSummary }}
+                          />
+                        )}
+                        {draft?.text && !recorded('assistant', draft.requestId) ? (
+                          <LiveAnswer
+                            key={`answer:${draft.requestId ?? runId}`}
+                            text={draft.text}
+                            followTail={followTail}
+                          />
+                        ) : (
+                          active &&
+                          !progress?.pendingApprovals?.length && (
+                            <div className="live-status" role="status">
+                              {live?.currentTool ||
+                                (live?.phase === 'thinking'
+                                  ? t('Thinking…', '思考中…')
+                                  : t('Working…', '处理中…'))}
+                            </div>
+                          )
                         )}
                         {!member &&
                           !worker &&
@@ -1155,9 +1474,9 @@ export function Workspace({
                       </div>
                     </div>
                     <>
-                      {error && (
+                      {(error || (listError && !hostError)) && (
                         <p className="form-error" role="alert">
-                          {error}
+                          {error || listError}
                         </p>
                       )}
                       {warning && (
@@ -1225,7 +1544,7 @@ export function Workspace({
                       ) : (
                         <Composer
                           drafts={drafts}
-                          draftKey={JSON.stringify([identity, root, id, worker?.agentSessionId ?? 'main'])}
+                          draftKey={draftKey}
                           sessionId={worker ? '' : id}
                           recipient={worker?.id}
                           workspaceRoot={root}
@@ -1299,7 +1618,7 @@ export function Workspace({
         <>
           {page === 'workspace' && (
             <div className="mode-switch">
-              <small>{t('New chats', '新对话 Mode')}</small>
+              <small>{t('Current mode', '当前 Mode')}</small>
               <ModePicker {...modeControls} />
             </div>
           )}
@@ -1428,7 +1747,7 @@ export function Workspace({
                         : []),
                     ]
                   : []),
-                ...(taskEntry ? [{ title: t('Tasks', '任务空间'), run: openTasks }] : []),
+                ...(taskEntry ? [{ title: taskEntry.label, run: openTasks }] : []),
                 ...sessions.map((s) => ({
                   title: s.title || s.id,
                   hint: s.modeRef ?? t('Session', '会话'),
@@ -1444,7 +1763,8 @@ export function Workspace({
           )}
           {resources && root && auth.authenticated && (
             <ResourceCenter
-              key={scope}
+              mode={selectedMode}
+              key={sessionScope}
               root={root}
               scope={scope}
               sessions={sessions}
@@ -1460,6 +1780,31 @@ export function Workspace({
               }}
             />
           )}
+          {manualPath && localWorkspaces && (
+            <Dialog title={t('Open by path', '通过路径打开')} close={() => showPath(false)}>
+              <form
+                className="ext-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void addFolder(String(new FormData(e.currentTarget).get('directory')).trim());
+                }}
+              >
+                <label>
+                  {t('Local folder', '本机目录')}
+                  <input
+                    autoFocus
+                    name="directory"
+                    required
+                    placeholder={t('Absolute directory path', '粘贴文件夹路径')}
+                  />
+                </label>
+                {workspaceIssue && <p role="alert">{workspaceIssue}</p>}
+                <button className="primary" disabled={busy || openingFolder}>
+                  {t('Add workspace', '打开项目')}
+                </button>
+              </form>
+            </Dialog>
+          )}
           {editingMode && id && (
             <SessionModeDialog
               key={id}
@@ -1470,7 +1815,18 @@ export function Workspace({
               apply={async (ref) => {
                 await command({ type: 'session.mode.select', sessionId: id, modeRef: ref });
                 if (id === currentSession.current) {
+                  ++syncTicket.current;
+                  prefs.chooseMode(ref);
+                  setChosen((old) => (old ? { ...old, modeRef: ref } : old));
+                  try {
+                    sessionStorage.removeItem(anchor);
+                    sessionStorage.setItem('saturn.last.' + JSON.stringify([identity, root, ref]), id);
+                  } catch {
+                    /* optional tab memory */
+                  }
                   setDetails((current) => ({ ...current, id, modeRef: ref }));
+                  void refresh();
+                  void syncSession(id, generation.current);
                   setEditingMode(false);
                 }
               }}
@@ -1600,11 +1956,28 @@ function PersonalBudget({ data }: { data: Record<string, unknown> }) {
 }
 
 function SessionRail({ compact, label, children }: { compact: boolean; label: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
   return compact ? (
-    <details className="session-rail">
-      <summary>{label}</summary>
-      {children}
-    </details>
+    <div className="session-hub">
+      <button className="navigation-item" aria-haspopup="dialog" onClick={() => setOpen(true)}>
+        <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor">
+          <path d="M3 3h14v11H8l-5 4zM6 7h8M6 10h5" />
+        </svg>
+        {label}
+      </button>
+      {open && (
+        <Dialog title={label} close={() => setOpen(false)}>
+          <div
+            className="session-browser sidebar"
+            onClick={(e) => {
+              if ((e.target as Element).closest('.navigation-item,.start-chat')) setOpen(false);
+            }}
+          >
+            {children}
+          </div>
+        </Dialog>
+      )}
+    </div>
   ) : (
     <>{children}</>
   );

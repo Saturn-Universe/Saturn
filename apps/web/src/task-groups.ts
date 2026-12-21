@@ -7,8 +7,14 @@ export type TaskOptions = {
   workerProfile?: string;
   effort?: string;
   workerEffort?: string;
+  tuning?: Record<string, number | string | boolean>;
   maxTotalTokens?: number;
   maxTurns?: number;
+  maxParallelTools?: number;
+  maxToolCalls?: number;
+  teamMaxConcurrency?: number;
+  disabledSkills?: string[];
+  disabledMcpServers?: string[];
 };
 export type Task = TaskOptions & {
   id: string;
