@@ -8,12 +8,18 @@ import type {
   RunConfig,
   WebProviderBinding,
 } from '@saturn-universe/core';
-import { createModelGateway, GatewayError, ProviderRegistry } from '@saturn-universe/model';
+import {
+  createModelGateway,
+  GatewayError,
+  ProviderRegistry,
+  resolveAnthropicThinkingBudget,
+} from '@saturn-universe/model';
 import type { CredentialVault } from '@saturn-universe/model';
 import type { ModelDisplay } from '@saturn-universe/protocol';
 import {
   catalogRegistrations,
   profileModel,
+  reasoningCapabilities,
   resolveRunDefaults,
   selectProfile,
 } from '../provider-catalog.js';
@@ -67,11 +73,28 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
       if (model.providerSnapshot && snapshot.disabled.has(model.providerId))
         throw new RuntimeError('PLUGIN_VERSION_UNAVAILABLE', 'Provider was deactivated');
       const resolved = snapshot.registry.resolve(model);
+      const pool = resolved.profile.pool;
+      if (model.providerSnapshot && pool?.members.some((m) => snapshot.disabled.has(m.providerId)))
+        throw new RuntimeError('PLUGIN_VERSION_UNAVAILABLE', 'Pool member was deactivated');
       const ref = resolved.profile.apiKeyRef;
       if (ref === NO_PROVIDER_CREDENTIAL) return resolved;
       return {
         ...resolved,
-        profile: { ...resolved.profile, apiKeyRef: 'snapshot:' + snapshot.id + ':' + ref },
+        profile: {
+          ...resolved.profile,
+          ...(pool
+            ? {
+                pool: {
+                  ...pool,
+                  members: pool.members.map((m) => ({
+                    ...m,
+                    apiKeyRef: 'snapshot:' + snapshot.id + ':' + m.apiKeyRef,
+                  })),
+                },
+              }
+            : {}),
+          apiKeyRef: 'snapshot:' + snapshot.id + ':' + ref,
+        },
       };
     };
   const registerRaw = providers.register.bind(providers);
@@ -124,18 +147,37 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
     return model;
   }
 
+  function lookupCredential(ref: string) {
+    return ref.startsWith('snapshot:')
+      ? snapshots?.credential(ref)
+      : (managedCredentials.get(ref) ?? credential(ref));
+  }
+  const available = (ref: string) =>
+    ref === NO_PROVIDER_CREDENTIAL ||
+    (ref.startsWith('snapshot:')
+      ? snapshots?.hasCredential(ref) === true
+      : Boolean(lookupCredential(ref)?.trim()));
   function requireCredential(ref: string): string {
     if (ref === NO_PROVIDER_CREDENTIAL) return '';
-    const value = managedCredentials.get(ref) ?? snapshots?.credential(ref) ?? credential(ref);
+    const value = lookupCredential(ref);
     if (!value?.trim()) throw new RuntimeError('CREDENTIAL_UNAVAILABLE', 'Credential reference unavailable');
     return value;
   }
+  function requireCredentials(profile: ProviderProfile) {
+    if (!profile.pool?.members.some((m) => available(m.apiKeyRef))) requireCredential(profile.apiKeyRef);
+  }
   const vault: CredentialVault = {
+    available,
     async resolve(ref) {
       return requireCredential(ref);
     },
   };
-  const gateway = createModelGateway(providers, vault);
+  const gateway = createModelGateway(
+    providers,
+    vault,
+    undefined,
+    (model) => snapshots?.snapshot(model.providerSnapshot, model.profileRef).registry ?? providers,
+  );
 
   function requireActive(model: ModelRef) {
     if (snapshots?.snapshot(model.providerSnapshot, model.profileRef).registry.isActive(model.profileRef))
@@ -188,7 +230,7 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
       throw new RuntimeError('INVALID_CONFIG', 'Run model does not match configured Provider');
     requireActive(model);
     const resolvedModel = providers.resolve(model);
-    if (selected || isContribution) requireCredential(resolvedModel.profile.apiKeyRef);
+    if (selected || isContribution) requireCredentials(resolvedModel.profile);
     return { model, resolvedModel, profileReasoningEffort: selected?.defaultReasoningEffort };
   }
 
@@ -258,14 +300,30 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
 
   function defaultModelDisplay(model: ModelRef, profileReasoningEffort?: string) {
     const { catalog } = snapshots?.current ?? options;
-    const { capabilities } = providers.resolve(model);
+    const resolved = providers.resolve(model);
+    const capabilities = reasoningCapabilities(resolved);
     const defaults = {
       capabilities,
       ...(profileReasoningEffort ? { profileReasoningEffort } : {}),
     };
     const reasoning = resolveRunDefaults(model, catalog?.runDefaults, defaults).responses.reasoning;
+    const requestedEffort = catalog?.runDefaults?.reasoning_effort ?? profileReasoningEffort;
+    const budget =
+      reasoning?.effort && resolved.profile.protocol === 'anthropic'
+        ? resolveAnthropicThinkingBudget(
+            model.modelId,
+            reasoning.effort,
+            capabilities.maxOutputTokens,
+            capabilities.responses.thinkingBudgets,
+          )
+        : undefined;
     return {
       ...modelDisplay(model, reasoning?.effort),
+      ...(requestedEffort && requestedEffort !== reasoning?.effort && reasoning?.effort
+        ? { requestedEffort }
+        : {}),
+      ...(budget !== undefined && budget >= 1024 ? { thinkingBudget: budget } : {}),
+      maxOutputTokens: capabilities.maxOutputTokens,
       defaultReasoningEffort:
         resolveRunDefaults(model, undefined, defaults).responses.reasoning?.effort ?? null,
       contextWindow: capabilities.contextWindow,
@@ -333,7 +391,7 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
     selectWorkerModel,
     resolveFrozenModel,
     verifyCheckpointCredential(config: RunConfig) {
-      requireCredential(resolveFrozenModel(config).profile.apiKeyRef);
+      requireCredentials(resolveFrozenModel(config).profile);
     },
     modelDisplay,
     defaultModelDisplay,
@@ -357,6 +415,7 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
                 const model = profileModel(p);
                 const { profile, binding } = providers.resolve(model);
                 return {
+                  ...(p.pool ? { pool: gateway.poolStatus(model)! } : {}),
                   name: p.name,
                   providerId: p.providerId,
                   revision: p.revision,
@@ -364,17 +423,15 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
                   protocol: profile.protocol,
                   baseURL: profile.baseURL,
                   ...defaultModelDisplay(model, p.defaultReasoningEffort),
+                  ...(p.metadataSources ? { metadataSources: p.metadataSources } : {}),
                   capabilityDigest: binding.capabilityDigest,
                   ...profilePricing(p),
                   ready:
                     !snapshots?.current.disabled.has(p.providerId) &&
-                    (p.credentialRef === NO_PROVIDER_CREDENTIAL ||
-                      Boolean(
-                        (snapshots
-                          ? snapshots.current.credentials.get(p.credentialRef)
-                          : credential(p.credentialRef)
-                        )?.trim(),
-                      )),
+                    (profile.pool
+                      ? profile.pool.members.some((m) => available(m.apiKeyRef)) &&
+                        !profile.pool.members.some((m) => snapshots?.current.disabled.has(m.providerId))
+                      : available(profile.apiKeyRef)),
                 };
               }),
             }

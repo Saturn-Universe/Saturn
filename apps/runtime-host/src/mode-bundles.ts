@@ -11,6 +11,7 @@ export {
 export { discoverPluginCommands } from './plugin-command-catalog.js';
 export { executePluginCommand, type PluginPrompt } from './plugin-command-client.js';
 export { BUILTIN_MODES } from './modes.js';
+export { defaultCapabilities } from './configuration.js';
 export { parseProviderToml } from './provider-catalog.js';
 export { loadProviderConfiguration } from './host-configuration.js';
 export { probeMcpServer, type McpProbeSummary, type McpProbeTool } from './mcp-probe.js';

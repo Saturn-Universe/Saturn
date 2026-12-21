@@ -5,10 +5,12 @@ import type { WebSearchConfig } from './user-config.js';
 import { parse, stringify } from 'smol-toml';
 import {
   DEFAULT_MODE_REF,
+  canonicalJson,
   NO_PROVIDER_CREDENTIAL,
   RuntimeError,
   isLoopbackProviderEndpoint,
   lookupModelMetadata,
+  resolveReasoningEffort,
   openCodeClientHeaders,
   providerPresetCredentialKeys,
   providerPresets,
@@ -29,10 +31,11 @@ import type {
   ModelPricing,
   ModelRef,
   ProviderProfile,
+  ProviderPool,
   ProviderProtocol,
   RunConfig,
 } from '@saturn-universe/core';
-import { capabilities, defaultCapabilities } from './configuration.js';
+import { capabilities, defaultCapabilities, thinkingBudgetsSchema } from './configuration.js';
 import { mcpServersSchema } from './mcp-configuration.js';
 import {
   modeDefinitionsSchema,
@@ -110,7 +113,17 @@ const teamPresetSchema = z.strictObject({
     .min(1)
     .max(15),
 });
+const metadataSource = z.enum(['override', 'gateway', 'models.dev', 'builtin', 'default']);
 const modelOverride = z.strictObject({
+  metadata_sources: z
+    .strictObject({
+      context_window: metadataSource.optional(),
+      max_output_tokens: metadataSource.optional(),
+      reasoning_model: metadataSource.optional(),
+      reasoning_efforts: metadataSource.optional(),
+      images: metadataSource.optional(),
+    })
+    .optional(),
   ...providerModelRouteSchema.shape,
   connect_timeout_ms: positive.optional(),
   prompt_cache: z.boolean().optional(),
@@ -126,6 +139,8 @@ const modelOverride = z.strictObject({
   default_reasoning_effort: id.optional(),
   reasoning_model: z.boolean().optional(),
   reasoning_efforts: z.array(id).optional(),
+  tie_break: z.enum(['higher', 'lower']).optional(),
+  thinking_budgets: thinkingBudgetsSchema.optional(),
   tools: z.boolean().optional(),
   parallel_tool_calls: z.boolean().optional(),
   streaming: z.boolean().optional(),
@@ -133,13 +148,25 @@ const modelOverride = z.strictObject({
   images: z.boolean().optional(),
   pricing: pricingSchema.partial().optional(),
 });
+const strategy = z.enum(['round-robin', 'priority', 'weighted', 'least-in-flight']);
+const modelPool = z.strictObject({
+  strategy: strategy.optional(),
+  sticky_per_session: z.boolean().optional(),
+  members: z
+    .array(z.strictObject({ profile: id, weight: positive.max(10000).optional() }))
+    .min(2)
+    .max(128),
+});
 const provider = z
   .strictObject({
     ...providerModelRouteSchema.shape,
     base_url: providerBaseUrlSchema,
     connect_timeout_ms: positive.optional(),
     prompt_cache: z.boolean().optional(),
-    credential_ref: credentialRefSchema,
+    credential_ref: credentialRefSchema.optional(),
+    credential_refs: z.array(credentialRefSchema).min(2).max(128).optional(),
+    routing: strategy.optional(),
+    sticky_per_session: z.boolean().optional(),
     models: z.union([
       z.array(providerModelIdSchema).min(1),
       configurationTable(providerModelIdSchema, modelOverride).refine(
@@ -151,12 +178,20 @@ const provider = z
     default_reasoning_effort: id.optional(),
     model_overrides: configurationTable(providerModelIdSchema, modelOverride).optional(),
   })
+  .refine((v) =>
+    v.credential_refs
+      ? !v.credential_ref &&
+        !v.credential_refs.includes(NO_PROVIDER_CREDENTIAL) &&
+        new Set(v.credential_refs).size === v.credential_refs.length
+      : !!v.credential_ref && !v.routing && v.sticky_per_session === undefined,
+  )
   .refine((value) => value.codec_version !== 2 || (value.revision ?? '1') !== '1');
 
 const catalogSchema = z.strictObject({
   version: z.literal(1),
   check_updates: z.boolean().optional(),
   default_profile: id.optional(),
+  model_pools: configurationTable(providerModelIdSchema, modelPool).optional(),
   profiles: z.record(id, profile).optional(),
   providers: configurationTable(providerIdSchema, provider).optional(),
   task_profiles: z.record(id, id).optional(),
@@ -179,6 +214,8 @@ const catalogSchema = z.strictObject({
     .optional(),
 });
 export interface ProviderProfileConfig {
+  readonly metadataSources?: import('@saturn-universe/protocol').HostProfileSummary['metadataSources'];
+  readonly pool?: ProviderPool;
   readonly name: string;
   readonly providerId: string;
   readonly revision: string;
@@ -195,6 +232,7 @@ export interface ProviderProfileConfig {
   readonly pricingSource?: 'builtin';
 }
 export interface ProviderCatalog {
+  readonly modelPools?: Record<string, z.output<typeof modelPool>>;
   readonly profiles: readonly ProviderProfileConfig[];
   readonly defaultProfile?: string;
   readonly providers?: Readonly<Record<string, z.output<typeof provider>>>;
@@ -339,6 +377,84 @@ export function parseProviderCatalog(value: unknown): ProviderCatalog {
       throw invalid();
     for (const modelId of models) profiles.push(expandProfile(providerId, modelId, value));
   }
+  const byName = new Map(profiles.map((p) => [p.name, p]));
+  for (const [modelId, config] of Object.entries(data.model_pools ?? {})) {
+    const name = 'pool/' + modelId;
+    if (
+      name.length > 200 ||
+      profiles.some((p) => p.providerId === 'pool' && !p.pool) ||
+      Object.hasOwn(data.providers ?? {}, 'pool')
+    )
+      throw invalid();
+    const first = byName.get(config.members[0]!.profile);
+    if (!first) throw invalid();
+    let common = first.capabilities ?? defaultCapabilities;
+    const members = config.members.flatMap((m) => {
+      const p = byName.get(m.profile);
+      if (
+        !p ||
+        p.codecVersion !== first.codecVersion ||
+        (p.protocol ?? 'openai-responses') !== (first.protocol ?? 'openai-responses') ||
+        p.promptCache !== first.promptCache ||
+        p.credentialRef === NO_PROVIDER_CREDENTIAL
+      )
+        throw invalid();
+      const caps = p.capabilities ?? defaultCapabilities;
+      const { parallelToolCallsParameter: parallel, ...response } = caps.responses;
+      const { parallelToolCallsParameter: sharedParallel, ...sharedResponse } = common.responses;
+      if (canonicalJson(response) !== canonicalJson(sharedResponse)) throw invalid();
+      common = {
+        contextWindow: Math.min(common.contextWindow, caps.contextWindow),
+        maxOutputTokens: Math.min(common.maxOutputTokens, caps.maxOutputTokens),
+        tools: common.tools && caps.tools,
+        parallelToolCalls: common.parallelToolCalls && caps.parallelToolCalls,
+        structuredOutput: common.structuredOutput && caps.structuredOutput,
+        streaming: common.streaming && caps.streaming,
+        images: common.images && caps.images,
+        files: common.files && caps.files,
+        responses: { ...sharedResponse, parallelToolCallsParameter: parallel && sharedParallel },
+      };
+      return (
+        p.pool?.members ?? [
+          {
+            providerId: p.providerId,
+            modelId: p.modelId,
+            baseURL: p.baseURL,
+            apiKeyRef: p.credentialRef,
+            ...(p.connectTimeoutMs !== undefined ? { connectTimeoutMs: p.connectTimeoutMs } : {}),
+          },
+        ]
+      ).map((member) => ({ ...member, weight: m.weight ?? 1 }));
+    });
+    if (
+      members.length > 128 ||
+      new Set(members.map((m) => JSON.stringify([m.baseURL, m.modelId, m.apiKeyRef]))).size !== members.length
+    )
+      throw invalid();
+    const pool = {
+      members,
+      strategy: config.strategy ?? 'round-robin',
+      stickyPerSession: config.sticky_per_session ?? false,
+    };
+    const { pricing, pricingSource: _pricingSource, metadataSources: _metadataSources, ...base } = first;
+    const samePrice = config.members.every(
+      (m) => canonicalJson(byName.get(m.profile)?.pricing ?? null) === canonicalJson(pricing ?? null),
+    );
+    profiles.push({
+      ...base,
+      ...(samePrice && pricing ? { pricing } : {}),
+      name,
+      providerId: 'pool',
+      modelId,
+      capabilities: common,
+      protocol: first.protocol ?? 'openai-responses',
+      revision: createHash('sha256')
+        .update(JSON.stringify([modelId, pool, config.members.map((m) => byName.get(m.profile)?.revision)]))
+        .digest('hex')
+        .slice(0, 24),
+      pool,
+    });
+  }
   if (!data.providers && !data.profiles && !data.modes && !data.sandbox && !data.host?.exit_policy)
     throw invalid();
   const names = new Set<string>();
@@ -369,6 +485,7 @@ export function parseProviderCatalog(value: unknown): ProviderCatalog {
   const result: ProviderCatalog = {
     profiles,
     ...(data.default_profile ? { defaultProfile: data.default_profile } : {}),
+    ...(data.model_pools ? { modelPools: data.model_pools } : {}),
     ...(data.providers ? { providers: data.providers } : {}),
     taskProfiles: data.task_profiles ?? {},
     ...(data.check_updates === undefined ? {} : { checkUpdates: data.check_updates }),
@@ -421,7 +538,8 @@ function expandProfile(
   const effort = override?.default_reasoning_effort ?? value.default_reasoning_effort;
   const connectTimeoutMs = override.connect_timeout_ms ?? value.connect_timeout_ms;
   const baseURL = override.base_url ?? value.base_url;
-  validateProviderCredential(value.credential_ref, baseURL);
+  const credentialRef = value.credential_ref ?? value.credential_refs![0]!;
+  validateProviderCredential(credentialRef, baseURL);
   const detected = override.prompt_cache_auto;
   const automatic =
     detected?.base_url === baseURL && detected.protocol === protocol
@@ -432,9 +550,28 @@ function expandProfile(
           : undefined
       : undefined;
   const promptCache = override.prompt_cache ?? value.prompt_cache ?? automatic;
+  const source = (
+    key: 'context_window' | 'max_output_tokens' | 'reasoning_model' | 'reasoning_efforts' | 'images',
+  ) =>
+    override[key] !== undefined
+      ? (override.metadata_sources?.[key] ?? 'override')
+      : model
+        ? 'builtin'
+        : 'default';
+  const metadataSources = {
+    contextWindow: source('context_window'),
+    maxOutputTokens: source('max_output_tokens'),
+    images: source('images'),
+    reasoningModel:
+      override.reasoning_model === undefined && !model && override.reasoning_efforts?.length
+        ? source('reasoning_efforts')
+        : source('reasoning_model'),
+    reasoningEfforts: source('reasoning_efforts'),
+  };
   return {
     name,
     providerId,
+    metadataSources,
     revision: value.revision ?? '1',
     // Keep existing bindings on v1. Responses wire capture handles provider-specific reasoning fields.
     codecVersion: value.codec_version ?? 1,
@@ -442,7 +579,23 @@ function expandProfile(
     ...(connectTimeoutMs !== undefined ? { connectTimeoutMs } : {}),
     ...(promptCache !== undefined ? { promptCache } : {}),
     modelId,
-    credentialRef: value.credential_ref,
+    credentialRef,
+    ...(value.credential_refs
+      ? {
+          pool: {
+            strategy: value.routing ?? 'round-robin',
+            stickyPerSession: value.sticky_per_session ?? false,
+            members: value.credential_refs.map((apiKeyRef) => ({
+              providerId,
+              modelId,
+              baseURL,
+              apiKeyRef,
+              weight: 1,
+              ...(connectTimeoutMs !== undefined ? { connectTimeoutMs } : {}),
+            })),
+          },
+        }
+      : {}),
     protocol,
     ...(effort ? { defaultReasoningEffort: effort } : {}),
     capabilities: {
@@ -458,6 +611,8 @@ function expandProfile(
       responses: {
         ...defaultCapabilities.responses,
         reasoningModel,
+        ...(override.tie_break ? { reasoningTieBreak: override.tie_break } : {}),
+        ...(override.thinking_budgets ? { thinkingBudgets: override.thinking_budgets } : {}),
         reasoningEfforts: reasoningModel
           ? (override?.reasoning_efforts ?? model?.reasoningEfforts ?? [])
           : [],
@@ -520,6 +675,7 @@ export function formatProviderCatalog(catalog: ProviderCatalog): string {
   return stringify({
     version: 1,
     ...(catalog.defaultProfile === undefined ? {} : { default_profile: catalog.defaultProfile }),
+    ...(catalog.modelPools ? { model_pools: catalog.modelPools } : {}),
     ...(catalog.providers ? { providers: catalog.providers } : {}),
     ...(!catalog.providers || Object.keys(profiles).length ? { profiles } : {}),
     task_profiles: catalog.taskProfiles,
@@ -559,6 +715,7 @@ export function catalogRegistrations(catalog: ProviderCatalog): ProviderProfile[
     const ref = profileModel(p).profileRef;
     const route = providerRoute(p, catalog.providers);
     const modelRoute = {
+      ...(p.pool ? { pool: p.pool } : {}),
       ...(p.protocol && p.protocol !== route.protocol ? { protocol: p.protocol } : {}),
       ...(p.baseURL !== route.baseURL ? { baseURL: p.baseURL } : {}),
       ...(p.connectTimeoutMs !== undefined ? { connectTimeoutMs: p.connectTimeoutMs } : {}),
@@ -671,6 +828,20 @@ export function resolveRunDefaults(
   };
 }
 
+// Apply protocol defaults only while choosing an effort. Materializing them in
+// a catalog would change saved provider snapshots and the binding digest.
+export function reasoningCapabilities({
+  capabilities,
+  profile,
+}: {
+  capabilities: ModelCapabilities;
+  profile: Pick<ProviderProfile, 'protocol'>;
+}): ModelCapabilities {
+  const { responses } = capabilities;
+  if (profile.protocol !== 'anthropic' || responses.reasoningTieBreak) return capabilities;
+  return { ...capabilities, responses: { ...responses, reasoningTieBreak: 'higher' } };
+}
+
 export function resolveWorkerReasoning(config: RunConfig, capabilities?: ModelCapabilities): RunConfig {
   const defaults = config.workerReasoningDefaults;
   const effort =
@@ -681,15 +852,13 @@ export function resolveWorkerReasoning(config: RunConfig, capabilities?: ModelCa
   const baseResponses = { ...restResponses, ...(fallback ? { reasoning: fallback } : {}) };
   const responses = capabilities?.responses;
   if (effort === 'off' || effort === 'none') return { ...config, responses: restResponses };
-  if (
-    !effort ||
-    !responses?.reasoningModel ||
-    (responses.reasoningEfforts.length > 0 && !responses.reasoningEfforts.includes(effort))
-  )
-    return { ...config, responses: baseResponses };
+  const effective = responses?.reasoningModel
+    ? resolveReasoningEffort(effort, responses.reasoningEfforts, responses.reasoningTieBreak)
+    : undefined;
+  if (!effective) return { ...config, responses: baseResponses };
   return {
     ...config,
-    responses: { ...baseResponses, reasoning: { ...fallback, effort } },
+    responses: { ...baseResponses, reasoning: { ...fallback, effort: effective } },
   };
 }
 
@@ -705,16 +874,15 @@ export function resolveDefaultReasoning(
   const requestedEffort =
     options?.modeMainReasoningEffort ?? defaults?.reasoning_effort ?? options?.profileReasoningEffort;
   if (requestedEffort === 'off' || requestedEffort === 'none') return undefined;
-  const effort =
-    requestedEffort && (!supportedEfforts.length || supportedEfforts.includes(requestedEffort))
-      ? requestedEffort
-      : !requestedEffort && supportedEfforts.length > 0
-        ? supportedEfforts.includes('high')
-          ? 'high'
-          : supportedEfforts.includes('medium')
-            ? 'medium'
-            : supportedEfforts[0]
-        : undefined;
+  const effort = requestedEffort
+    ? resolveReasoningEffort(requestedEffort, supportedEfforts, caps.reasoningTieBreak)
+    : supportedEfforts.length > 0
+      ? supportedEfforts.includes('high')
+        ? 'high'
+        : supportedEfforts.includes('medium')
+          ? 'medium'
+          : supportedEfforts[0]
+      : undefined;
   const summary =
     defaults?.reasoning_summary && caps.reasoningSummary ? defaults.reasoning_summary : undefined;
   if (!effort && !summary) return undefined;

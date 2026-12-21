@@ -53,6 +53,10 @@ Follow the prompts or type `/provider` to connect a model. Then try this first t
 
 Save local provider changes in `/provider` or Web settings to apply them to new runs. Active runs and workers they start later keep their original configuration. Workspace settings take precedence over user providers with the same ID.
 
+For Zhipu or Z.AI, search for `GLM` in `/provider` and choose your region and billing plan. Run `saturn provider add zhipu-coding` for a mainland China Coding Plan. See [GLM setup](docs/glm.md) for all four routes. On official single-key Zhipu and Z.AI Coding Plan or OpenCode Go endpoints, `/model` shows the current plan’s remaining quota and `/model --info` shows details. Pay-as-you-go routes have no plan quota display.
+
+When you enter a model ID, `saturn provider add` can fill in missing details from built-in metadata and the public models.dev catalog. Use `--offline` or `--no-probe` for local data only, or `--no-probe --online` to fetch only the catalog. Check limits and sources with `saturn provider list --json`. Running `saturn provider test provider/model` sends a real request. The text test retries at most once if reasoning exhausts the output budget. See [reasoning effort and budgets](docs/reasoning.md) and [model pools](docs/model-pools.md) for advanced setup.
+
 For browser-only use, run `npm install -g @saturn-universe/web@dev`, then `saturn-web --open` in your project. It starts or reuses the workspace Host. CLI and Web install independently. Web has its own version number. With both packages from the same release in the same global npm prefix, you can also run `saturn init --start-host` followed by `saturn web --open`. See the [Web gateway guide](docs/web-gateway.md) for team setup and reverse proxy examples.
 
 ### Other installation options

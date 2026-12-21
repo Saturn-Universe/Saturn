@@ -9,6 +9,9 @@ import {
   parseProviderToml,
   profileModel,
   resolveRunDefaults,
+  reasoningCapabilities as withReasoningDefaults,
+  resolveDefaultReasoning,
+  resolveWorkerReasoning,
   selectProfile,
 } from './provider-catalog.js';
 import { ProviderRegistry } from '@saturn-universe/model';
@@ -621,6 +624,83 @@ options = [{ "__proto__" = "fixture", constructor = { enabled = true } }]
 });
 
 describe('provider-catalog reasoning defaults', () => {
+  it('resolves a legacy Anthropic profile after reload without changing its provider binding', () => {
+    const toml = `version = 1
+default_profile = "local/glm-5.3-flash"
+[providers.local]
+base_url = "http://127.0.0.1:11434/v1"
+credential_ref = "none"
+protocol = "anthropic"
+models = ["glm-5.3-flash"]
+[providers.local.model_overrides."glm-5.3-flash"]
+reasoning_model = true
+reasoning_efforts = ["low", "high", "max"]
+`;
+    const catalog = parseProviderToml(toml);
+    const model = profileModel(selectProfile(catalog, {}));
+    const registry = new ProviderRegistry();
+    registry.register(catalogRegistrations(catalog)[0]!);
+    const original = registry.resolve(model);
+    expect(original.capabilities.responses).not.toHaveProperty('reasoningTieBreak');
+    expect(original.capabilities.responses).not.toHaveProperty('thinkingBudgets');
+    const restarted = new ProviderRegistry();
+    restarted.register(catalogRegistrations(parseProviderToml(formatProviderCatalog(catalog)))[0]!);
+    const resolved = restarted.resolve(model);
+    expect(
+      resolveDefaultReasoning(undefined, {
+        capabilities: withReasoningDefaults(resolved),
+        modeMainReasoningEffort: 'medium',
+      }),
+    ).toEqual({ effort: 'high' });
+    expect(restarted.resolve(model).binding).toEqual(original.binding);
+    expect(resolved.capabilities).toEqual(original.capabilities);
+  });
+
+  it.each([
+    ['', 'high'],
+    ['tie_break = "lower"', 'low'],
+  ])('uses the same Anthropic tie break for main and worker (%s)', (policy, expected) => {
+    const toml = `version = 1
+default_profile = "local/glm-5.3-flash"
+[providers.local]
+base_url = "http://127.0.0.1:11434/v1"
+credential_ref = "none"
+protocol = "anthropic"
+models = ["glm-5.3-flash"]
+[providers.local.model_overrides."glm-5.3-flash"]
+reasoning_model = true
+reasoning_efforts = ["max", "low", "high"]
+thinking_budgets = { high = 6144 }
+${policy}
+`;
+    const catalog = parseProviderToml(toml);
+    const profile = selectProfile(catalog, {});
+    const registry = new ProviderRegistry();
+    registry.register(catalogRegistrations(catalog)[0]!);
+    const resolved = registry.resolve(profileModel(profile));
+    const capabilities = withReasoningDefaults(resolved);
+    if (!policy) {
+      expect(resolved.capabilities.responses).not.toHaveProperty('reasoningTieBreak');
+      expect(profile.capabilities?.responses).not.toHaveProperty('reasoningTieBreak');
+    }
+    expect(capabilities.responses.thinkingBudgets).toEqual({ high: 6144 });
+    expect(parseProviderToml(formatProviderCatalog(catalog))).toEqual(catalog);
+    expect(() => parseProviderToml(toml.replace('6144', '1000'))).toThrow();
+    expect(resolveDefaultReasoning(undefined, { capabilities, modeMainReasoningEffort: 'medium' })).toEqual({
+      effort: expected,
+    });
+    const config = resolveRunDefaults(profileModel(profile), { reasoning_effort: 'max' }, { capabilities });
+    expect(
+      resolveWorkerReasoning(
+        {
+          ...config,
+          workerReasoningDefaults: { reasoning: config.responses.reasoning!, modeEffort: 'medium' },
+        },
+        capabilities,
+      ).responses.reasoning,
+    ).toEqual({ effort: expected });
+  });
+
   it('parses and round-trips reasoning_effort, reasoning_summary, and default_reasoning_effort', () => {
     const toml = `
 version = 1

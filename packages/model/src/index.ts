@@ -26,9 +26,11 @@ import type {
   ModelToolCall,
   JsonValue,
 } from '@saturn-universe/core';
+import { PoolRouter } from './pool.js';
 import { GatewayError, classify, unsupportedCapability } from './errors.js';
 import { decodeToolCalls, digest, responsesCodecs } from './codec.js';
-import { acceptSdkResponse, createSdkSettings, sdkStreamProgress } from './sdk-adapter.js';
+export { resolveAnthropicThinkingBudget } from './sdk-adapter.js';
+import { type SdkCapture, acceptSdkResponse, createSdkSettings, sdkStreamProgress } from './sdk-adapter.js';
 import { sdkProviderFailure } from './provider-errors.js';
 import { createWireBridge, type WireCapture, type WireProgress } from './wire.js';
 export { GatewayError } from './errors.js';
@@ -38,6 +40,7 @@ const { version } = createRequire(import.meta.url)('../package.json') as { versi
 const saturnUserAgent = `saturn/${version}`;
 
 export interface CredentialVault {
+  available?(ref: string): boolean;
   resolve(ref: string): Promise<string>;
 }
 function validProviderRoute({
@@ -73,6 +76,20 @@ export class ProviderRegistry {
     const profileRef = `${profile.id}@${profile.revision}`;
     if (
       !validProviderRoute(profile) ||
+      [profile.pool, ...Object.values(profile.modelRoutes ?? {}).map((r) => r.pool)].some(
+        (pool) =>
+          pool &&
+          (pool.members.length < 2 ||
+            pool.members.length > 128 ||
+            pool.members.some(
+              (m) =>
+                !m.apiKeyRef ||
+                !m.modelId ||
+                !Number.isSafeInteger(m.weight) ||
+                m.weight < 1 ||
+                !validProviderRoute({ ...m, protocol: profile.protocol }),
+            )),
+      ) ||
       Object.entries(profile.modelRoutes ?? {}).some(
         ([model, route]) =>
           !Object.hasOwn(profile.models, model) ||
@@ -141,16 +158,17 @@ export class ProviderRegistry {
           baseURL: route.baseURL ?? registered.baseURL,
           protocol: route.protocol ?? registered.protocol,
           ...(route.connectTimeoutMs !== undefined ? { connectTimeoutMs: route.connectTimeoutMs } : {}),
+          ...(route.pool ? { pool: route.pool } : {}),
           ...(route.promptCache !== undefined ? { promptCache: route.promptCache } : {}),
         }
       : registered;
-    const endpointFingerprint = digest(profile.baseURL.replace(/\/$/, ''));
+    const endpointFingerprint = digest(profile.pool ?? profile.baseURL.replace(/\/$/, ''));
     const capabilityDigest = digest(capabilities);
     const binding: ProviderBinding = {
       profileId: profile.id,
       profileRevision: profile.revision,
       endpointFingerprint,
-      credentialScopeRef: profile.credentialScopeRef,
+      credentialScopeRef: profile.pool ? 'pool:' + endpointFingerprint : profile.credentialScopeRef,
       modelId: model.modelId,
       codecId: profile.codecId,
       codecVersion: profile.codecVersion,
@@ -168,13 +186,47 @@ export class ProviderRegistry {
   }
 }
 
+// A Host may mount several Modes over one frozen catalog. They share counters
+// and cooldowns, and retiring the snapshot releases its routers.
+const sharedPools = new WeakMap<ProviderRegistry, Map<string, PoolRouter>>();
 export function createModelGateway(
   registry: ProviderRegistry,
   credentials: CredentialVault,
   transport?: typeof fetch,
+  poolOwner: (model: ModelRef) => ProviderRegistry = () => registry,
 ): ModelGateway & {
-  execute(request: ModelRequest, options: ModelInvocationOptions): Promise<ModelResponse>;
+  poolStatus(model: ModelRef): ReturnType<PoolRouter['status']> | undefined;
 } {
+  const available = (ref: string) => credentials.available?.(ref) ?? true;
+  function router(model: ModelRef, profile: ProviderProfile, binding: ProviderBinding) {
+    if (!profile.pool) return;
+    const owner = poolOwner(model);
+    let pools = sharedPools.get(owner);
+    if (!pools) {
+      pools = new Map();
+      sharedPools.set(owner, pools);
+    }
+    const key = digest([binding, profile.pool]);
+    let pool = pools.get(key);
+    if (!pool) {
+      pool = new PoolRouter(profile.pool);
+      pools.set(key, pool);
+    }
+    return pool;
+  }
+  type Lease = ReturnType<PoolRouter['acquire']>;
+  function completed(response: ModelResponse, lease?: Lease): ModelResponse {
+    if (!lease) return response;
+    lease.finish(response.usage);
+    return {
+      ...response,
+      poolMember: lease.member,
+      continuation: {
+        ...response.continuation,
+        providerMetadata: { ...response.continuation.providerMetadata, poolMember: lease.member },
+      },
+    };
+  }
   const dispatchers = new Map<number, Agent | EnvHttpProxyAgent>();
   const fetchFor = (connectTimeoutMs = 30_000): typeof fetch => {
     if (transport) return transport;
@@ -198,11 +250,28 @@ export function createModelGateway(
     options: ModelInvocationOptions,
     timeouts: ReturnType<typeof startRequestTimeouts>,
     capture: WireCapture,
+    selected: (lease: Lease) => void,
     onProgress?: (event: WireProgress) => void,
   ) {
     const { signal } = timeouts;
     signal.throwIfAborted();
-    const { profile, binding, capabilities } = registry.resolve(request.model);
+    const { profile: logical, binding, capabilities } = registry.resolve(request.model);
+    validateRequest(request, binding, capabilities, logical.protocol);
+    const lease = router(request.model, logical, binding)?.acquire(request, options, available);
+    let profile = logical;
+    if (lease) {
+      selected(lease);
+      const { baseURL, apiKeyRef, modelId, connectTimeoutMs } = lease.route;
+      const { connectTimeoutMs: _timeout, ...common } = logical;
+      profile = {
+        ...common,
+        baseURL,
+        apiKeyRef,
+        ...(connectTimeoutMs !== undefined ? { connectTimeoutMs } : {}),
+      };
+      request = { ...request, model: { ...request.model, modelId } };
+      options = { ...options, promptCacheOnly: true };
+    }
     const fetchProvider = fetchFor(profile.connectTimeoutMs);
     const openCodeGo = isOpenCodeGoEndpoint(new URL(profile.baseURL));
     const transport: typeof fetch = (input, init) => {
@@ -217,7 +286,6 @@ export function createModelGateway(
       if (openCodeGo) headers.set('x-opencode-session', request.agentSessionId);
       return fetchProvider(input, { ...init, headers });
     };
-    validateRequest(request, binding, capabilities, profile.protocol);
     const { apiKey, headers, secrets } = await withAbort(signal, resolveAuthentication(profile, credentials));
     if (profile.protocol !== 'openai-responses')
       return {
@@ -288,22 +356,29 @@ export function createModelGateway(
   }
   async function execute(request: ModelRequest, options: ModelInvocationOptions): Promise<ModelResponse> {
     const timeouts = startRequestTimeouts(request, options);
-    const capture: WireCapture = { source: 'wire_json', sent: 0 };
+    const capture: WireCapture & SdkCapture = { source: 'wire_json', sent: 0 };
+    let lease: Lease | undefined;
     let sdkSecrets: readonly string[] | undefined;
     try {
-      const prepared = await prepare(request, options, timeouts, capture);
+      const prepared = await prepare(request, options, timeouts, capture, (l) => {
+        lease = l;
+      });
       if (prepared.protocol !== 'openai-responses') sdkSecrets = prepared.secrets;
       const result = await withAbort(timeouts.signal, generateText(prepared.settings));
       timeouts.signal.throwIfAborted();
-      return prepared.protocol === 'openai-responses'
-        ? accept(request, capture, prepared.capabilities, result)
-        : acceptSdkResponse(request, prepared.protocol, result, prepared.secrets);
+      return completed(
+        prepared.protocol === 'openai-responses'
+          ? accept(request, capture, prepared.capabilities, result)
+          : acceptSdkResponse(request, prepared.protocol, result, prepared.secrets, capture),
+        lease,
+      );
     } catch (error) {
-      throw classify(
+      const failure = classify(
         capture.error ??
           (sdkSecrets ? sdkProviderFailure(error, sdkSecrets, request.tools.length > 0) : error),
         timeouts.signal,
       ).withObservation(timeouts.details(), capture.usage);
+      throw lease ? lease.fail(failure, false) : failure;
     } finally {
       timeouts.close();
     }
@@ -315,10 +390,34 @@ export function createModelGateway(
     timeouts: ReturnType<typeof startRequestTimeouts>,
     publish: (event: ModelStreamEvent) => void,
   ) {
-    const capture: WireCapture = { source: 'wire_json', sent: 0 };
+    const capture: WireCapture & SdkCapture = { source: 'wire_json', sent: 0 };
+    let lease: Lease | undefined;
     let sdkSecrets: readonly string[] | undefined;
+    let partialOutput = false;
+    const progressEvent = (event: ModelStreamEvent) => {
+      if (
+        event.type !== 'activity' ||
+        [
+          'response.function_call_arguments.delta',
+          'response.reasoning_text.delta',
+          'tool-input-delta',
+          'tool-call',
+        ].includes(event.stage)
+      )
+        partialOutput = true;
+      publish(event);
+    };
     try {
-      const prepared = await prepare(request, options, timeouts, capture, publish);
+      const prepared = await prepare(
+        request,
+        options,
+        timeouts,
+        capture,
+        (l) => {
+          lease = l;
+        },
+        progressEvent,
+      );
       if (prepared.protocol !== 'openai-responses') sdkSecrets = prepared.secrets;
       if (!prepared.capabilities.streaming)
         throw unsupportedCapability('The provider does not support streaming.');
@@ -332,12 +431,13 @@ export function createModelGateway(
       const progress =
         prepared.protocol === 'openai-responses'
           ? undefined
-          : sdkStreamProgress(request, prepared.secrets, publish);
+          : sdkStreamProgress(request, prepared.secrets, progressEvent);
       try {
         while (true) {
           const part = await withAbort(timeouts.signal, reader.read());
           if (part.done) break;
           if (part.value.type === 'error') throw part.value.error;
+          if (part.value.type === 'tool-input-start' || part.value.type === 'tool-call') partialOutput = true;
           progress?.(part.value);
         }
       } finally {
@@ -368,7 +468,7 @@ export function createModelGateway(
       const response =
         prepared.protocol === 'openai-responses'
           ? accept(request, capture, prepared.capabilities, sdk)
-          : acceptSdkResponse(request, prepared.protocol, sdk, prepared.secrets);
+          : acceptSdkResponse(request, prepared.protocol, sdk, prepared.secrets, capture);
       for (const [callIndex, call] of response.toolCalls.entries())
         publish({
           type: 'tool_delta',
@@ -377,22 +477,27 @@ export function createModelGateway(
           fragment: String(response.continuation.outputItems[call.outputIndex]!.value.arguments),
         });
       publish({ type: 'usage', requestId: request.id, usage: response.usage });
-      publish({ type: 'finished', requestId: request.id, response });
+      publish({ type: 'finished', requestId: request.id, response: completed(response, lease) });
     } catch (error) {
+      const failure = classify(
+        capture.error ??
+          (sdkSecrets ? sdkProviderFailure(error, sdkSecrets, request.tools.length > 0) : error),
+        timeouts.signal,
+      ).withObservation(timeouts.details(), capture.usage);
       publish({
         type: 'failed',
         requestId: request.id,
-        error: classify(
-          capture.error ??
-            (sdkSecrets ? sdkProviderFailure(error, sdkSecrets, request.tools.length > 0) : error),
-          timeouts.signal,
-        ).withObservation(timeouts.details(), capture.usage).error,
+        error: (lease ? lease.fail(failure, partialOutput || capture.toolStarted === true) : failure).error,
       });
     } finally {
       timeouts.close();
     }
   }
   return {
+    poolStatus(model) {
+      const { profile, binding } = registry.resolve(model);
+      return router(model, profile, binding)?.status(available);
+    },
     async describe(model) {
       const { binding, capabilities } = registry.resolve(model);
       return { binding, capabilities };
@@ -506,6 +611,12 @@ async function resolveAuthentication(profile: ProviderProfile, credentials: Cred
     const apiKey =
       profile.apiKeyRef === NO_PROVIDER_CREDENTIAL ? '' : await credentials.resolve(profile.apiKeyRef);
     if (profile.apiKeyRef !== NO_PROVIDER_CREDENTIAL) secrets.push(apiKey);
+    for (const member of profile.pool?.members ?? []) {
+      if (member.apiKeyRef !== profile.apiKeyRef && credentials.available?.(member.apiKeyRef) !== false) {
+        const secret = await credentials.resolve(member.apiKeyRef).catch(() => undefined);
+        if (secret?.trim()) secrets.push(secret);
+      }
+    }
     if (secrets.some((secret) => !secret.trim())) throw new GatewayError('auth');
     return { apiKey, headers, secrets };
   } catch {

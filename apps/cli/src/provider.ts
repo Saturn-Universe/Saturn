@@ -3,7 +3,7 @@ export { validateProviderApiKey, validateProviderModels };
 import { askChoice, terminalPrompt, type AuthPrompt } from './menu.js';
 import { saturnUserAgent } from './version.js';
 import { text as readText } from 'node:stream/consumers';
-import { enrichPrices, modelAlias } from './provider-pricing.js';
+import { cachedEnrichment, enrichPrices, modelAlias } from './provider-pricing.js';
 import { chooseFromPages, chooseManyFromPages, type ChoiceItem } from './choice-menu.js';
 import { formatTokenCompact } from './usage.js';
 import { parseArgs } from 'node:util';
@@ -41,6 +41,8 @@ import { AuthError } from './cli-diagnostics.js';
 import { cliDisplay, cleanText } from './cli-display.js';
 import { topicHelp } from './cli-help.js';
 import {
+  glmModels,
+  glmPlan,
   inferProviderProtocol,
   probeProviderEndpoint,
   supportsTextModel,
@@ -128,7 +130,9 @@ export async function discoverProviderModels(options: {
   const filtered = result.models.filter((model) => (id + '/' + model.id).length <= 200);
   const protocol = explicitProtocol ?? result.protocol;
   const discovered =
-    result.authFailed || (openCodeModelsUrl && !needsAnthropicCacheLookup(filtered, protocol))
+    result.authFailed ||
+    glmPlan(baseUrl) === 'coding' ||
+    (openCodeModelsUrl && !needsAnthropicCacheLookup(filtered, protocol))
       ? filtered
       : await prices(baseUrl, filtered, undefined, signal, protocol);
   const candidates = discovered.filter(supportsTextModel);
@@ -157,9 +161,17 @@ export function formatDiscoveredModelCapabilities(model: DiscoveredModel): strin
   const context =
     model.contextWindow === undefined
       ? '上下文未知'
-      : `${formatTokenCompact(model.contextWindow)} 上下文${model.contextSource === 'builtin' ? '（内置参考）' : model.contextSource ? '（网关）' : ''}`;
+      : `${formatTokenCompact(model.contextWindow)} 上下文${model.contextSource === 'builtin' ? '（内置参考）' : model.contextSource === 'models.dev' ? '（models.dev）' : model.contextSource ? '（网关）' : ''}`;
   const vision =
-    model.images === undefined ? '视觉未知' : model.images ? '视觉（网关支持）' : '视觉（网关不支持）';
+    model.images === undefined
+      ? '视觉未知'
+      : model.imagesSource === 'builtin'
+        ? model.images
+          ? '视觉（内置支持）'
+          : '视觉（内置不支持）'
+        : model.images
+          ? '视觉（网关支持）'
+          : '视觉（网关不支持）';
   return `${context} · ${vision}`;
 }
 
@@ -227,6 +239,8 @@ function parseProviderArgs(args: string[]) {
           models: { type: 'string' },
           default: { type: 'string' },
           'no-probe': { type: 'boolean' },
+          offline: { type: 'boolean' },
+          online: { type: 'boolean' },
           'no-auth': { type: 'boolean' },
         },
       });
@@ -263,8 +277,15 @@ export async function runProviderCommand(args: string[], options: ProviderOption
     : undefined;
   try {
     const profiles = () => listProviderLogins(env, root);
+    const metadataNotice = (p: Awaited<ReturnType<typeof profiles>>[number]) => {
+      const sources = p.metadataSources;
+      return sources &&
+        [sources.contextWindow, sources.maxOutputTokens, sources.reasoningModel].includes('default')
+        ? '部分模型参数未知，使用默认值（--json 查看）'
+        : '';
+    };
     const describe = (p: Awaited<ReturnType<typeof profiles>>[number]) =>
-      [p.profile, p.selected ? '当前默认' : '', p.configured ? '已配置' : '缺少密钥']
+      [p.profile, p.selected ? '当前默认' : '', p.configured ? '已配置' : '缺少密钥', metadataNotice(p)]
         .filter(Boolean)
         .join(' · ');
     const renderProviders = (items: Awaited<ReturnType<typeof profiles>>) => {
@@ -279,7 +300,8 @@ export async function runProviderCommand(args: string[], options: ProviderOption
             ui.paint(p.selected ? 'accent' : 'secondary', (p.selected ? '● ' : '  ') + cleanText(p.profile)) +
             '  ' +
             ui.paint(p.configured ? 'muted' : 'status.error', p.configured ? '已配置' : '缺少密钥') +
-            (p.selected ? '  默认' : ''),
+            (p.selected ? '  默认' : '') +
+            (metadataNotice(p) ? '  ' + ui.paint('muted', metadataNotice(p)) : ''),
         ),
         ...(!items.length
           ? ['  运行 ' + ui.paint('secondary', 'saturn provider add') + ' 连接第一个 Provider。']
@@ -366,6 +388,7 @@ export async function runProviderCommand(args: string[], options: ProviderOption
             entry.key,
             entry.model,
             entry.protocol,
+            entry.limits,
           );
           const outcome = {
             verified: '视觉测试通过，模型正确识别了测试图。',
@@ -384,7 +407,14 @@ export async function runProviderCommand(args: string[], options: ProviderOption
               : '';
           return result({ profile, tested: true, vision }, outcome + reason);
         }
-        await (options.testModel ?? testModel)(entry.baseUrl, entry.key, entry.model, entry.protocol);
+        await (options.testModel ?? testModel)(
+          entry.baseUrl,
+          entry.key,
+          entry.model,
+          entry.protocol,
+          undefined,
+          entry.limits,
+        );
         return result({ profile, tested: true }, '模型连接测试通过。');
       }
       case 'remove':
@@ -398,6 +428,9 @@ export async function runProviderCommand(args: string[], options: ProviderOption
       }
       case 'add': {
         const flags = command.values;
+        if (flags.online && flags.offline)
+          throw new AuthError('--offline 与 --online 不能同时使用。', 'USAGE');
+        const mode = flags.online ? 'online' : flags.offline || flags['no-probe'] ? 'offline' : 'auto';
         const named = flags.name || (command.id && command.id !== 'custom');
         const endpoint = flags['base-url'] || addPresets.find(({ id }) => id === command.id)?.defaultBaseUrl;
         const explicitAuth =
@@ -420,13 +453,16 @@ export async function runProviderCommand(args: string[], options: ProviderOption
             options.prompt && !json ? prompt : undefined,
             wizard,
             options.probe ?? probeProviderEndpoint,
-            options.prices ?? enrichPrices,
+            mode === 'offline'
+              ? cachedEnrichment(env, mode)
+              : (options.prices ?? cachedEnrichment(env, mode)),
           );
           if (wizard && defaultModel) {
             providerWizard.finish(`${added.provider}/${defaultModel}`, userConfigPath(env));
+            for (const warning of added.warnings ?? []) progress(warning);
             return;
           }
-          return result(added, '已保存 AI 服务。');
+          return result(added, ['已保存 AI 服务。', ...(added.warnings ?? [])].join('\n'));
         } catch (error) {
           if (!wizard) throw error;
           providerWizard.cancel(error);
@@ -438,16 +474,41 @@ export async function runProviderCommand(args: string[], options: ProviderOption
   }
 }
 
+interface TestLimits {
+  reasoningModel?: boolean;
+  maxOutputTokens?: number;
+}
+
+function reasoningTruncated(protocol: ProviderProtocol, value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const body = value as Record<string, unknown>;
+  const present = (text: unknown) => typeof text === 'string' && !!text.trim();
+  if (protocol === 'anthropic')
+    return (
+      body.stop_reason === 'max_tokens' &&
+      Array.isArray(body.content) &&
+      body.content.some((part) => part?.type === 'thinking' && present(part.thinking))
+    );
+  return (
+    protocol === 'openai-chat' &&
+    Array.isArray(body.choices) &&
+    body.choices.some(
+      (choice) => choice?.finish_reason === 'length' && present(choice.message?.reasoning_content),
+    )
+  );
+}
+
 function modelTestRequest(
   protocol: ProviderProtocol,
   key: string,
   model: string,
+  maxTokens: number,
   vision?: ReturnType<typeof createVisionProbe>,
 ): { path: string; headers: Record<string, string>; body: object } {
   const prompt = vision?.prompt ?? 'Reply OK.';
   const picture = vision ? `data:image/png;base64,${vision.image}` : undefined;
   const text = { type: 'text', text: prompt };
-  const maxTokens = lookupModelMetadata(model)?.reasoningModel ? 4096 : vision ? 768 : 128;
+
   const bearer: Record<string, string> = key ? { Authorization: 'Bearer ' + key } : {};
   switch (protocol) {
     case 'openai-responses':
@@ -585,12 +646,13 @@ async function requestModelTest(
   protocol: ProviderProtocol,
   vision?: ReturnType<typeof createVisionProbe>,
   signal?: AbortSignal,
+  maxTokens = 128,
 ) {
   const endpoint = normalizeProviderBaseUrl(baseUrl);
   if (!endpoint) throw new AuthError('EndPoint 需要完整的 HTTP 或 HTTPS URL。', 'USAGE');
   if (!key && !isLoopbackProviderEndpoint(endpoint)) throw new AuthError('远程服务需要 API Key。', 'USAGE');
   const url = new URL(endpoint);
-  const { path, headers, body } = modelTestRequest(protocol, key, model, vision);
+  const { path, headers, body } = modelTestRequest(protocol, key, model, maxTokens, vision);
   const timeout = AbortSignal.timeout(15000);
   try {
     return await fetch(endpoint + path, {
@@ -618,16 +680,34 @@ export async function testModel(
   model: string,
   protocol: ProviderProtocol = 'openai-responses',
   signal?: AbortSignal,
+  limits: TestLimits = {},
 ) {
-  const response = await requestModelTest(baseUrl, key, model, protocol, undefined, signal);
-  if (!response.ok) {
-    await response.body?.cancel();
-    if ([401, 403].includes(response.status)) throw new AuthError('密钥无效或没有使用此模型的权限。');
-    if (response.status === 429) throw new AuthError('服务限流或额度不足，请稍后重试。');
-    throw new AuthError(`模型测试失败（HTTP ${response.status}），请检查所选模型与服务地址。`);
+  const reasoning = limits.reasoningModel ?? lookupModelMetadata(model)?.reasoningModel;
+  const cap = Math.min(limits.maxOutputTokens ?? 8192, 8192);
+  let budget = Math.min(reasoning ? 4096 : 128, cap);
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
+    const response = await requestModelTest(baseUrl, key, model, protocol, undefined, signal, budget);
+    if (!response.ok) {
+      await response.body?.cancel();
+      if ([401, 403].includes(response.status)) throw new AuthError('密钥无效或没有使用此模型的权限。');
+      if (response.status === 429) throw new AuthError('服务限流或额度不足，请稍后重试。');
+      throw new AuthError(`模型测试失败（HTTP ${response.status}），请检查所选模型与服务地址。`);
+    }
+    const body: unknown = await response.json().catch(() => null);
+    signal?.throwIfAborted();
+    if (modelReply(protocol, body)) return;
+    if (!reasoningTruncated(protocol, body))
+      throw new AuthError('模型没有返回有效的对话响应，请更换模型或检查服务地址。');
+    const retryBudget = Math.min(reasoning ? 8192 : 4096, cap);
+    if (attempt || retryBudget <= budget)
+      throw new AuthError(
+        '模型推理耗尽了 max_tokens（' +
+          budget +
+          '），未输出可见文本。请检查 max_output_tokens 或降低推理强度。',
+      );
+    budget = retryBudget;
   }
-  if (!modelReply(protocol, await response.json().catch(() => null)))
-    throw new AuthError('模型没有返回有效的对话响应，请更换模型或检查服务地址。');
 }
 
 type VisionTestResult =
@@ -661,9 +741,21 @@ export async function testModelVision(
   key: string,
   model: string,
   protocol: ProviderProtocol = 'openai-responses',
+  limits: TestLimits = {},
 ): Promise<VisionTestResult> {
   const probe = createVisionProbe();
-  const response = await requestModelTest(baseUrl, key, model, protocol, probe).catch(() => undefined);
+  const response = await requestModelTest(
+    baseUrl,
+    key,
+    model,
+    protocol,
+    probe,
+    undefined,
+    Math.min(
+      limits.maxOutputTokens ?? 4096,
+      (limits.reasoningModel ?? lookupModelMetadata(model)?.reasoningModel) ? 4096 : 768,
+    ),
+  ).catch(() => undefined);
   if (!response) return { status: 'unknown', reason: 'connection' };
   if (response.status === 401 || response.status === 403 || response.status === 429) {
     await response.body?.cancel();
@@ -722,7 +814,8 @@ async function login(
     const missing = [
       ...(!flags.name && (!requestedId || custom) ? ['--name'] : []),
       ...(!flags['base-url'] && !defaultUrl ? ['--base-url'] : []),
-      ...(flags['no-probe'] &&
+      ...((flags['no-probe'] || flags.offline) &&
+      !(preset?.glmPlan && !flags['base-url']) &&
       flags.models === undefined &&
       flags.model === undefined &&
       flags.default === undefined
@@ -858,10 +951,12 @@ async function login(
     (custom ? 'openai-chat' : baseUrl === defaultUrl ? preset?.defaultProtocol : undefined) ??
     inferProviderProtocol(baseUrl);
   let protocol = preferredProtocol;
-  let discovered: readonly DiscoveredModel[] = [];
+  const plan = glmPlan(baseUrl);
+  let discovered: readonly DiscoveredModel[] = plan ? glmModels(plan) : [];
   const defaultFlag = flags.default ?? flags.model;
   if (
     !flags['no-probe'] &&
+    !flags.offline &&
     (openCodeModelsUrl ||
       (preset?.subscriptionGateway && baseUrl === defaultUrl) ||
       (flags.models === undefined && defaultFlag === undefined))
@@ -873,7 +968,7 @@ async function login(
       const candidates = result.models.filter((model) => (id + '/' + model.id).length <= 200);
       const detectedProtocol = explicitProtocol ?? result.protocol;
       const models =
-        openCodeModelsUrl && !needsAnthropicCacheLookup(candidates, detectedProtocol)
+        plan === 'coding' || (openCodeModelsUrl && !needsAnthropicCacheLookup(candidates, detectedProtocol))
           ? candidates
           : await prices(baseUrl, candidates, undefined, signal, detectedProtocol);
       return { ...result, models };
@@ -888,7 +983,8 @@ async function login(
       if (!result.authFailed) {
         discovered = result.models;
         protocol = explicitProtocol ?? result.protocol;
-        if (!wizard && result.warning) line('无法完全确认服务能力，请确认服务地址和模型权限。');
+        if (!wizard && result.warning)
+          line(plan ? result.warning : '无法完全确认服务能力，请确认服务地址和模型权限。');
         break;
       }
       const replacement = await promptForKey(true);
@@ -921,6 +1017,9 @@ async function login(
   } else if (prompt) {
     line(discovered.length ? '模型列表中没有可选的对话模型。' : '未能获取模型列表。');
     models = selection(await prompt.question('Model ID: '));
+  } else if (plan && candidates.length) {
+    chosen = candidates.find(({ id }) => id === 'glm-5.4')?.id ?? candidates[0]!.id;
+    models = [chosen];
   } else models = candidates.length === 1 ? [candidates[0]!.id] : [];
   if (!models.length && !prompt && !wizard)
     throw new AuthError('请用 --model 或 --models 指定模型。', 'USAGE');
@@ -948,12 +1047,12 @@ async function login(
     throw new AuthError('默认模型必须来自已选择的模型。', 'USAGE');
   if ((prompt || wizard) && (defaultModel === undefined || !selectable.includes(defaultModel)))
     throw new AuthError('请选择可用于对话的默认模型。', 'USAGE');
-  if (!flags['no-probe'] && (protocol === 'anthropic' || protocol === 'openai-chat')) {
+  {
     const manual = models.filter((model) => !knownModel.has(model)).map((model) => ({ id: model }));
-    if (manual.length)
+    if (manual.length && plan !== 'coding')
       discovered = [...discovered, ...(await prices(baseUrl, manual, undefined, undefined, protocol))];
   }
-  await saveProviderLogin(
+  const warnings = await saveProviderLogin(
     {
       providerId: id,
       baseUrl,
@@ -969,7 +1068,7 @@ async function login(
     env,
     root,
   );
-  return { provider: id, models, tested: false, defaultModel };
+  return { provider: id, models, tested: false, ...(warnings.length ? { warnings } : {}), defaultModel };
 }
 
 const modelPickerTitle = 'Model · 上下文 / USD/1M（入/出）';

@@ -38,7 +38,35 @@ interface HostModelDisplay extends Partial<ModelDisplay> {
   readonly contextWindow?: number;
 }
 
+const metadataSource = z.enum(['override', 'gateway', 'models.dev', 'builtin', 'default']);
+const metadataSources = z.object({
+  contextWindow: metadataSource,
+  maxOutputTokens: metadataSource,
+  reasoningModel: metadataSource,
+  reasoningEfforts: metadataSource,
+  images: metadataSource,
+});
+const poolStatus = z.object({
+  active: z.number(),
+  total: z.number(),
+  failovers: z.number(),
+  members: z.array(
+    z.object({
+      member: z.number(),
+      available: z.boolean().optional(),
+      cooldownUntil: z.number().optional(),
+      requests: z.number(),
+      tokens: z.number(),
+      inFlight: z.number(),
+    }),
+  ),
+});
 export interface HostProfileSummary extends HostModelDisplay {
+  readonly maxOutputTokens?: number;
+  readonly thinkingBudget?: number;
+  readonly requestedEffort?: string;
+  readonly metadataSources?: z.infer<typeof metadataSources>;
+  readonly pool?: z.infer<typeof poolStatus>;
   readonly name: string;
   readonly defaultReasoningEffort?: string | null;
   readonly providerId?: string;
@@ -181,6 +209,11 @@ const hostStatus = z.object({
         protocol: z.enum(providerProtocolInputs).transform(normalizeProviderProtocol).optional(),
         ...modelDisplay,
         defaultReasoningEffort: z.string().nullable().optional(),
+        maxOutputTokens: z.number().optional(),
+        thinkingBudget: z.number().optional(),
+        requestedEffort: z.string().optional(),
+        metadataSources: metadataSources.optional(),
+        pool: poolStatus.optional(),
         pricingSource: z.literal('builtin').optional(),
         pricing: modelPricingSchema.optional(),
         baseURL: z.string().optional(),

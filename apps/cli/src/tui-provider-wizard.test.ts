@@ -61,6 +61,41 @@ const fixtureDiscovery = {
 } as const;
 
 describe('TUI provider wizard', () => {
+  it('filters GLM presets and adds the domestic Coding Plan first without a catalog', async () => {
+    const saveLogin = vi.fn().mockResolvedValue([]);
+    const request = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 404 }));
+    vi.stubGlobal('fetch', request);
+    try {
+      const controller = createProviderWizardSession(
+        {
+          workdir: process.cwd(),
+          inspectPresets: async () => makePresetStatuses(),
+          saveLogin,
+        },
+        () => {},
+        () => {},
+      );
+      await flush();
+      typeText(controller, 'glm');
+      controller.handleKey('\r', key('return'));
+      controller.handlePaste('sk-fixture-credential-keep-private');
+      controller.handleKey('\r', key('return'));
+      await flush();
+      expect(controller.view().step).toBe('model-select');
+      expect(request).toHaveBeenCalledOnce();
+      controller.handleKey('\r', key('return'));
+      await flush();
+      expect(saveLogin.mock.calls[0]?.[0]).toMatchObject({
+        providerId: 'zhipu-coding',
+        baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4',
+        models: ['glm-5.4'],
+        protocol: 'openai-chat',
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('closes on Escape during preset reads and aborts them', async () => {
     const read = deferred<ReturnType<typeof makePresetStatuses>>();
     const inspectPresets = vi.fn<NonNullable<ProviderWizardDeps['inspectPresets']>>(() => read.promise);
@@ -269,6 +304,7 @@ describe('TUI provider wizard', () => {
           baseUrl: 'https://openrouter.ai/api/v1',
           key: 'sk-fixture-credential-keep-private',
           model: fixtureModel.id,
+          limits: { reasoningModel: true, maxOutputTokens: 8192 },
           protocol: 'openai-responses',
         }),
         runModelTest,
@@ -378,6 +414,7 @@ describe('TUI provider wizard', () => {
       baseUrl: 'https://openrouter.ai/api/v1',
       key: 'sk-fixture-credential-keep-private',
       model: 'anthropic/claude-sonnet-4',
+      limits: { reasoningModel: true, maxOutputTokens: 8192 },
       protocol: 'openai-responses' as const,
     });
     const discoverModels = vi.fn().mockResolvedValue({
@@ -510,6 +547,7 @@ describe('TUI provider wizard', () => {
       'anthropic/claude-sonnet-4',
       'openai-responses',
       expect.any(AbortSignal),
+      { reasoningModel: true, maxOutputTokens: 8192 },
     );
     const doneView = stripAnsi(renderProviderWizardOverlay(controller.view(), 80, 20, 0, painter).join('\n'));
     expect(doneView).toContain('模型连接测试通过 · 420ms');

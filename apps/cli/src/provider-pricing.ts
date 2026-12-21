@@ -1,14 +1,20 @@
 import {
   normalizeProviderBaseUrl,
+  saturnHomeDir,
+  lookupModelMetadata,
   providerPresets,
   type ModelPricing,
   type ProviderProtocol,
 } from '@saturn-universe/protocol';
 import {
   discoveredPromptCache,
+  imageInputFromModalities,
   textOutputFromModalities,
   type DiscoveredModel,
 } from './provider-discovery.js';
+import { readFile, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { atomicWriteText } from './config-file.js';
 import { saturnUserAgent } from './version.js';
 
 function object(value: unknown): Record<string, unknown> {
@@ -38,19 +44,52 @@ function reasoningMetadata(entry: Record<string, unknown>, model: DiscoveredMode
   const effort = options.find((option) => option.type === 'effort');
   const values = Array.isArray(effort?.values) ? effort.values : entry.reasoning_efforts;
   const declared = Array.isArray(values)
-    ? [...new Set(values.filter((value): value is string => typeof value === 'string' && !!value.trim()))]
+    ? [
+        ...new Set(
+          values.filter(
+            (value): value is string => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,60}$/.test(value),
+          ),
+        ),
+      ]
     : [];
   const reasoningEfforts = declared.length
     ? declared
     : model.reasoningEfforts?.length
       ? model.reasoningEfforts
-      : ['low', 'medium', 'high'];
+      : [];
   const fallback = effort?.default ?? entry.default_reasoning_effort;
   return {
     reasoningModel: true,
-    reasoningEfforts,
+    ...(reasoningEfforts.length ? { reasoningEfforts } : {}),
     ...(typeof fallback === 'string' && reasoningEfforts.includes(fallback)
       ? { defaultReasoningEffort: fallback }
+      : {}),
+  };
+}
+
+function enrichExact(model: DiscoveredModel, entry: Record<string, unknown>): DiscoveredModel {
+  const builtin = lookupModelMetadata(model.id);
+  const limit = object(entry.limit);
+  const positive = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n > 0;
+  const images = imageInputFromModalities(object(entry.modalities).input);
+  const reasoning = reasoningMetadata(entry, model);
+  return {
+    ...model,
+    ...(model.contextWindow === undefined && builtin?.contextWindow === undefined && positive(limit.context)
+      ? { contextWindow: limit.context, contextSource: 'models.dev' }
+      : {}),
+    ...(model.maxOutputTokens === undefined &&
+    builtin?.maxOutputTokens === undefined &&
+    positive(limit.output)
+      ? { maxOutputTokens: limit.output, outputLimitSource: 'models.dev' }
+      : {}),
+    ...(model.images === undefined && builtin?.images === undefined && images !== undefined
+      ? { images, imagesSource: 'models.dev' }
+      : {}),
+    ...(model.reasoningModel === undefined &&
+    builtin?.reasoningModel === undefined &&
+    reasoning.reasoningModel !== undefined
+      ? { ...reasoning, reasoningSource: 'models.dev' }
       : {}),
   };
 }
@@ -93,6 +132,41 @@ function openCodeCatalogId(endpoint: string | undefined): string | undefined {
   return match ? (match[1] ? 'opencode-go' : 'opencode') : undefined;
 }
 
+interface CatalogCache {
+  file: string;
+  mode: 'auto' | 'offline' | 'online';
+}
+
+export function cachedEnrichment(
+  env: NodeJS.ProcessEnv,
+  mode: CatalogCache['mode'] = 'auto',
+): typeof enrichPrices {
+  const file = path.join(saturnHomeDir(env), 'cache', 'models.dev.json');
+  return (url, models, request, signal, protocol) =>
+    enrichPrices(url, models, request, signal, protocol, { file, mode });
+}
+
+async function publicCatalog(load: () => Promise<Record<string, unknown>>, cache?: CatalogCache) {
+  if (!cache) return load();
+  const read = async () => object(JSON.parse(await readFile(cache.file, 'utf8')));
+  const valid = (catalog: Record<string, unknown>) =>
+    Object.values(catalog).some((p) => Object.keys(object(object(p).models)).length);
+  const fresh =
+    cache.mode === 'auto' &&
+    (await stat(cache.file).then(
+      (s) => Date.now() - s.mtimeMs < 86400000,
+      () => false,
+    ));
+  if (fresh || cache.mode === 'offline') {
+    const cached = await read().catch(() => ({}));
+    if (cache.mode === 'offline' || valid(cached)) return cached;
+  }
+  const catalog = await load();
+  if (!valid(catalog)) return read().catch(() => ({}));
+  await atomicWriteText(cache.file, JSON.stringify(catalog), 0o600).catch(() => {});
+  return catalog;
+}
+
 // Only the public catalog URL is sent. Endpoint, credentials and model IDs stay local.
 export async function enrichPrices(
   baseUrl: string,
@@ -100,6 +174,7 @@ export async function enrichPrices(
   request: typeof fetch = fetch,
   signal?: AbortSignal,
   protocol?: ProviderProtocol,
+  cache?: CatalogCache,
 ): Promise<readonly DiscoveredModel[]> {
   if (!models.length) return models;
   const endpoint = normalizeProviderBaseUrl(baseUrl);
@@ -133,13 +208,13 @@ export async function enrichPrices(
             normalizeProviderBaseUrl(modelBaseUrl ?? baseUrl) === 'https://api.openai.com/v1')),
     );
   const loadShard = async (id: string | undefined) => {
-    if (!cacheRoutes || !id || !/^[a-z0-9_-]{1,60}$/.test(id)) return {};
+    if (cache?.mode === 'offline' || !cacheRoutes || !id || !/^[a-z0-9_-]{1,60}$/.test(id)) return {};
     const shard = await getCatalog(`https://models.dev/experimental/v2.0/providers/${id}.json`);
     return shard.id === id ? shard : {};
   };
   const knownShard = openCode ?? preset;
   const [catalog, knownMetadata]: [Record<string, unknown>, Record<string, unknown>] = await Promise.all([
-    openCode ? {} : getCatalog('https://models.dev/api.json'),
+    openCode ? {} : publicCatalog(() => getCatalog('https://models.dev/api.json'), cache),
     loadShard(knownShard),
   ]);
   try {
@@ -194,7 +269,14 @@ export async function enrichPrices(
       const source = provider ?? (slash > 0 ? model.id.slice(0, slash) : undefined);
       if (!source) {
         const referencePricing = unqualifiedReference(model.id);
-        return referencePricing && model.priceSource !== 'gateway' ? { ...model, referencePricing } : model;
+        const exact = providers.flatMap(([, value]) => {
+          const entries = object(object(value).models);
+          return Object.hasOwn(entries, model.id) ? [object(entries[model.id])] : [];
+        });
+        const enriched = exact.length === 1 ? enrichExact(model, exact[0]!) : model;
+        return referencePricing && model.priceSource !== 'gateway'
+          ? { ...enriched, referencePricing }
+          : enriched;
       }
       if (!Object.hasOwn(catalog, source)) return model;
       let lookup = indexes.get(source);
@@ -208,11 +290,10 @@ export async function enrichPrices(
       const { entry, exact } = match;
       const textOutput =
         model.textOutput ??
-        (provider ? textOutputFromModalities(object(entry.modalities).output) : undefined);
+        (provider && exact ? textOutputFromModalities(object(entry.modalities).output) : undefined);
       const enriched = {
-        ...model,
+        ...(exact ? enrichExact(model, entry) : model),
         ...(textOutput === undefined ? {} : { textOutput }),
-        ...(model.reasoningModel === undefined ? reasoningMetadata(entry, model) : {}),
       };
       const pricing = catalogPricing(entry);
       if (!pricing || textOutput === false || model.priceSource === 'gateway') return enriched;

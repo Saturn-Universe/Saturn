@@ -62,10 +62,18 @@ async function prepare(
   const registrations = catalog ? catalogRegistrations(catalog) : [];
   for (const profile of registrations) {
     registry.register(profile);
-    const ref = profile.apiKeyRef;
-    if (ref !== NO_PROVIDER_CREDENTIAL) {
-      const value = map.values.get(ref.slice(4));
-      if (value?.trim()) credentials.set(ref, value);
+    const refs = [
+      profile.apiKeyRef,
+      ...(profile.pool?.members ?? []).map((m) => m.apiKeyRef),
+      ...Object.values(profile.modelRoutes ?? {}).flatMap(
+        (r) => r.pool?.members.map((m) => m.apiKeyRef) ?? [],
+      ),
+    ];
+    for (const ref of refs) {
+      if (ref !== NO_PROVIDER_CREDENTIAL) {
+        const value = map.values.get(ref.slice(4));
+        if (value?.trim()) credentials.set(ref, value);
+      }
     }
   }
   for (const p of profiles) registry.resolve(profileModel(p));
@@ -87,7 +95,7 @@ async function prepare(
       canonicalJson([
         registrations,
         [...credentials],
-        profiles,
+        profiles.map(({ metadataSources: _sources, ...profile }) => profile),
         [...userProviders].map((provider) => [
           provider,
           Object.hasOwn(deactivated, provider) ? deactivated[provider] : null,
@@ -208,11 +216,25 @@ export async function providerSnapshots(root: string, options: Options, secrets:
         users.set(runId, user);
       }
       user.providers.add(model.providerId);
+      // Recovery pins the original revision before checking its availability.
+      // Missing revisions must reach the normal plugin-block path.
+      const registry = snapshots.get(user.snapshot)?.registry;
+      if (registry?.isActive(model.profileRef))
+        for (const member of registry.resolve(model).profile.pool?.members ?? [])
+          user.providers.add(member.providerId);
     },
     release(runId: RunId) {
       users.delete(runId);
       pending.delete(runId);
       prune();
+    },
+    // Status can still be read while the Host is closing. Keep execution
+    // strict, but never resolve a retired snapshot just to report readiness.
+    hasCredential(ref: string) {
+      return (
+        ref.startsWith('snapshot:') &&
+        !!snapshots.get(ref.slice(9, 73))?.credentials.get(ref.slice(74))?.trim()
+      );
     },
     credential(ref: string) {
       if (!ref.startsWith('snapshot:')) return;

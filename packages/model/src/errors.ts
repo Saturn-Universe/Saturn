@@ -8,7 +8,8 @@ export class GatewayError extends Error {
     outcomeUnknown = false,
     retryAfterMs?: number,
     message = `Model request failed: ${code}`,
-    extra?: Pick<ModelError, 'details' | 'usage'> & ErrorOptions,
+    extra?: Pick<ModelError, 'details' | 'usage' | 'pool'> & ErrorOptions,
+    readonly poolFailure?: 'throttle' | 'quarantine',
   ) {
     super(message, extra?.cause === undefined ? undefined : { cause: extra.cause });
     this.name = 'ModelGatewayError';
@@ -18,6 +19,7 @@ export class GatewayError extends Error {
       retryable,
       outcomeUnknown,
       ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+      ...(extra?.pool ? { pool: extra.pool } : {}),
       ...(extra?.details ? { details: extra.details } : {}),
       ...(extra?.usage ? { usage: extra.usage } : {}),
     };
@@ -34,10 +36,12 @@ export class GatewayError extends Error {
       error.retryAfterMs,
       error.message,
       {
+        ...(error.pool ? { pool: error.pool } : {}),
         ...(observedDetails ? { details: observedDetails } : {}),
         ...(observedUsage ? { usage: observedUsage } : {}),
         cause: this.cause,
       },
+      this.poolFailure,
     );
   }
 }

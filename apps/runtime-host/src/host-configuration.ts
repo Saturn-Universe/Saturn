@@ -115,7 +115,15 @@ export async function loadProviderConfiguration(
     const workspaceProviders = new Set(workspace.profiles.map(({ providerId }) => providerId));
     const workspaceNames = new Set(workspace.profiles.map(({ name }) => name));
     const userProfiles = userCatalog.profiles.filter(
-      ({ providerId, name }) => !workspaceProviders.has(providerId) && !workspaceNames.has(name),
+      ({ providerId, name, modelId, pool }) =>
+        !workspaceProviders.has(providerId) &&
+        !workspaceNames.has(name) &&
+        !pool?.members.some((m) => workspaceProviders.has(m.providerId)) &&
+        !(
+          providerId === 'pool' &&
+          pool &&
+          userCatalog.modelPools?.[modelId]?.members.some((m) => workspaceNames.has(m.profile))
+        ),
     );
     for (const { name } of userProfiles) userProfileNames.add(name);
     const userDefault = userCatalog.defaultProfile;

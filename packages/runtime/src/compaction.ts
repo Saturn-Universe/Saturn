@@ -771,9 +771,18 @@ export async function generateCompactionSummary(
       } catch (error) {
         signal.throwIfAborted();
         const failure = (error as { error?: ModelError } | null)?.error;
-        if (failure?.retryable && summaryTransportErrors.includes(failure.code) && transportRetries < 2) {
+        if (
+          failure?.retryable &&
+          !failure.pool?.partialOutput &&
+          (failure.pool?.alternateAvailable || summaryTransportErrors.includes(failure.code)) &&
+          transportRetries < 2
+        ) {
           const backoff = 500 * 2 ** transportRetries++;
-          const delay = Math.max(backoff, Math.min(30_000, failure.retryAfterMs ?? 0));
+          const delay = failure.pool?.alternateAvailable
+            ? 0
+            : failure.pool?.retryAtMs !== undefined
+              ? Math.max(0, failure.pool.retryAtMs - Date.now())
+              : Math.max(backoff, Math.min(30_000, failure.retryAfterMs ?? 0));
           if (performance.now() + delay >= deadline) return { ok: false, reason: 'summary_timeout' };
           let timer: ReturnType<typeof setTimeout> | undefined;
           try {

@@ -87,15 +87,15 @@ const topics: Readonly<Record<string, HelpTopic>> = {
     summary: '配置 Provider 和默认模型',
     actions: {
       add: [
-        '[<provider>] [--name NAME] [--base-url URL] [--protocol openai-responses|openai-chat|anthropic|gemini] [--models ID[,ID...]] [--default ID | --model ID] [--api-key-stdin | --credential-ref env:NAME | --no-auth] [--no-probe] [--json]',
-        '连接 Provider 并选择默认模型。交互模式下可直接运行。--no-auth 适用于本机回环端点。',
+        '[<provider>] [--name NAME] [--base-url URL] [--protocol openai-responses|openai-chat|anthropic|gemini] [--models ID[,ID...]] [--default ID | --model ID] [--api-key-stdin | --credential-ref env:NAME | --no-auth] [--no-probe] [--offline | --online] [--json]',
+        '连接 Provider 并选择默认模型。交互模式下可直接运行。GLM 国内套餐选 zhipu-coding，按量选 zhipu，海外选 zai-coding 或 zai。--no-auth 适用于本机回环端点。默认自动查询 models.dev（缓存 24 小时）。--offline 或 --no-probe 仅查本地，不请求网关。--no-probe --online 只刷新公开目录，不消耗模型 token。',
         'saturn provider add',
       ],
-      list: ['[--json]', '列出已配置的 Provider 和模型。'],
+      list: ['[--json]', '列出已配置的 Provider 和模型。--json 包含上下文、输出、推理、图片能力及其来源。'],
       use: ['[<provider/model>]', '设置默认模型。'],
       test: [
         '[<provider/model>] [--config FILE] [--vision] [--json]',
-        '测试模型连接。使用 --vision 发送合成图片验证视觉输入。',
+        '测试模型连接。纯推理耗尽输出预算时，文本测试至多重试一次（最多 8192 token，受模型输出上限约束）。使用 --vision 发送合成图片验证视觉输入。',
       ],
       remove: ['<provider> [--keep-config]', '移除 Provider 或只移除密钥。'],
       rename: ['<old> <new>', '重命名 Provider 并保留密钥引用。'],
@@ -368,7 +368,8 @@ export function topicHelp(topic?: string, action?: string): string {
 
 export const advancedHelp = [
   '添加服务：saturn provider add 服务名 --base-url URL --models 模型 --api-key-stdin',
-  '也可用 --credential-ref env:变量名 引用已有密钥。--no-probe 跳过模型列表读取。',
+  '智谱 GLM：saturn provider add zhipu-coding（国内套餐）或 zhipu（按量），海外选 zai-coding 或 zai。',
+  '也可用 --credential-ref env:变量名 引用已有密钥。默认自动查 models.dev。--offline 或 --no-probe 仅使用本地目录，不请求网关。--no-probe --online 仅联网更新公开目录，不消耗模型 token。',
   '工作区选项：-C 目录。查询结果可使用 --json。',
   '终端动画：设置 SATURN_REDUCED_MOTION=1 可关闭动画。',
   '运行观察：progress、attach、wait。单次命令可指定 --start-host。',
@@ -394,6 +395,8 @@ const helpSwitches = new Set([
   '--keep-config',
   '--no-auth',
   '--no-probe',
+  '--offline',
+  '--online',
   '--token-stdin',
   '--unsafe-http',
   '--vision',

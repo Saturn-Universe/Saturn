@@ -1413,6 +1413,45 @@ describe('/mode slash command', () => {
 });
 
 describe('/model', () => {
+  it('shows the active model limits, sources and budget without changing the default', async () => {
+    const { hooks, lines } = createHooks();
+    const state = createState();
+    state.host = {
+      owned: true,
+      status: hostStatusFixture({
+        defaultProfile: 'provider/demo',
+        profiles: [
+          {
+            name: 'provider/demo',
+            maxOutputTokens: 131072,
+            contextWindow: 512000,
+            reasoningModel: true,
+            reasoningEfforts: ['low', 'high', 'max'],
+            requestedEffort: 'medium',
+            reasoningEffort: 'high',
+            thinkingBudget: 8192,
+            metadataSources: {
+              contextWindow: 'builtin',
+              maxOutputTokens: 'gateway',
+              images: 'default',
+              reasoningModel: 'override',
+              reasoningEfforts: 'models.dev',
+            },
+          },
+        ],
+      }),
+    };
+    await handleSlashCommand('/model --info', state, hooks);
+    for (const detail of [
+      '512000 (builtin)',
+      '131072 (gateway)',
+      'medium → high',
+      '8192 tokens',
+      'low, high, max (models.dev)',
+    ])
+      expect(lines.join('\n')).toContain(detail);
+    expect(state.profile).toBeUndefined();
+  });
   it.each([
     { target: 'reasoning', chosen: 'high', expected: 'high', savedEffort: 'high', prompts: 2 },
     { target: 'reasoning', chosen: 'default', expected: 'low', savedEffort: undefined, prompts: 2 },
