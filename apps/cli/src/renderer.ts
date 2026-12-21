@@ -1702,6 +1702,7 @@ export function renderReplHelp(): string {
     '  只查看当前设置时，可在 /mode、/effort、/permission、/session 后加 --info。',
     '  /provider                              添加或更新 AI Provider',
     '  /model [profile] [--save]              选择模型和思考强度（默认当前会话生效）',
+    '  /model [profile] --info                查看当前或指定模型的能力与额度，不切换模型',
     '  /effort [level] [--save] | worker <lv> 切换当前模型 / 子代理思考强度',
     '  /mode [name|ref] [--save]              切换当前会话或 Host Mode',
     '  /permission [strict|default|full] [--save]  审批模式：strict / default / full',

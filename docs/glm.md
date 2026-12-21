@@ -28,4 +28,4 @@ Saturn uses [Zhipu’s recommended 512,000-token client window](https://docs.big
 
 ## Check remaining quota
 
-Use `/model` to see the selected plan’s remaining quota and `/model --info` for details. This is available on the official Zhipu Coding Plan, Z.AI Coding Plan and OpenCode Go endpoints with a single credential. Pay-as-you-go routes and [model pools](model-pools.md) do not show subscription quota.
+Use `/model` to see the selected plan’s remaining quota and `/model --info` for details. To inspect a different profile without switching models, run `/model zhipu-coding/glm-5.3-flash --info`. Quota is available on the official Zhipu Coding Plan, Z.AI Coding Plan and OpenCode Go endpoints with a single credential. Pay-as-you-go routes and [model pools](model-pools.md) do not show subscription quota.

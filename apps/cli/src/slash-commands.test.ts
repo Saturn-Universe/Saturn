@@ -1519,6 +1519,64 @@ describe('/mode slash command', () => {
 });
 
 describe('/model', () => {
+  it('only routes read-only model inspection immediately during a run', () => {
+    for (const args of ['--info', 'example/demo --info', '--info example/demo']) {
+      expect(isImmediateSlashCommand('/model ' + args, true)).toBe(true);
+    }
+    for (const args of ['', 'example/demo', '--save', '--info --save', 'example/demo --info --save']) {
+      expect(isImmediateSlashCommand('/model ' + args, true)).toBe(false);
+    }
+  });
+
+  it.each(['zhipu/glm-5.3-flash --info', '--info zhipu-public/glm-5.3-flash'])(
+    'inspects %s without switching or saving the active profile',
+    async (args) => {
+      const { hooks, lines } = createHooks();
+      const state = createState();
+      state.profile = 'active/demo';
+      state.reasoningEffort = 'high';
+      state.host = {
+        owned: true,
+        status: hostStatusFixture({
+          profiles: [
+            { name: 'active/demo', contextWindow: 128000 },
+            { name: 'zhipu/glm-5.3-flash', contextWindow: 512000 },
+            { name: 'zhipu-public/glm-5.3-flash', contextWindow: 1000000, ready: false },
+          ],
+        }),
+      };
+      hooks.promptChoice = vi.fn();
+      hooks.persistDefaults = vi.fn();
+      await handleSlashCommand('/model ' + args, state, hooks);
+      const name = args.replace('--info', '').trim();
+      expect(lines[0]).toContain(name);
+      expect(lines[0]).toContain(name.startsWith('zhipu/') ? '512000' : '1000000');
+      expect(lines[0]).not.toContain('active/demo');
+      expect(state.profile).toBe('active/demo');
+      expect(state.reasoningEffort).toBe('high');
+      expect(state.userMutatedDefaults).toBeUndefined();
+      expect(hooks.promptChoice).not.toHaveBeenCalled();
+      expect(hooks.persistDefaults).not.toHaveBeenCalled();
+    },
+  );
+
+  it('never falls back to the active model or writes defaults for invalid inspection requests', async () => {
+    const { hooks, lines } = createHooks();
+    const state = createState();
+    state.host = {
+      owned: true,
+      status: hostStatusFixture({ defaultProfile: 'a', profiles: [{ name: 'a' }] }),
+    };
+    hooks.persistDefaults = vi.fn();
+    await expect(handleSlashCommand('/model missing --info', state, hooks)).rejects.toThrow('未知模型配置');
+    for (const args of ['a b --info', 'a --info --save', '--info --info']) {
+      await expect(handleSlashCommand('/model ' + args, state, hooks)).rejects.toThrow('Usage');
+    }
+    expect(hooks.persistDefaults).not.toHaveBeenCalled();
+    expect(state.profile).toBeUndefined();
+    expect(lines).toEqual([]);
+  });
+
   it('shows the active model limits, sources and budget without changing the default', async () => {
     const { hooks, lines } = createHooks();
     const state = createState();

@@ -88,15 +88,17 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
     takesArgs: false,
     submitWithoutArgs: true,
     currentValue: (ctx) => ctx.profileName,
-    argOptions: (_args, ctx) => [
-      ...(ctx.availableProfiles ?? []).map((profile) => ({
+    argOptions: (args, ctx) => {
+      const profiles = (ctx.availableProfiles ?? []).map((profile) => ({
         value: profile.name,
         summary: profileSummary(profile),
         current: profile.name === ctx.profileName,
-      })),
-      { value: 'default', summary: '恢复使用 Host 默认模型' },
-      { value: '--info', summary: '模型能力、推理预算与订阅额度' },
-    ],
+      }));
+      const info = { value: '--info', summary: '查看模型能力、推理预算与订阅额度，不切换模型' };
+      if (args.length === 1) return args[0] === '--info' ? profiles : [info];
+      if (args.length) return [];
+      return [...profiles, { value: 'default', summary: '恢复使用 Host 默认模型' }, info];
+    },
   },
   {
     command: '/effort',
@@ -839,6 +841,15 @@ async function persistGlobalDefaults(
 
 const immediateSlash = /^\/(btw|steer)(?:\s+([\s\S]*))?$/i;
 
+function modelInspection(args: readonly string[]) {
+  return (
+    (args.length === 1 && args[0] === '--info') ||
+    (args.length === 2 &&
+      args.includes('--info') &&
+      args.some((arg) => arg.length > 0 && !arg.startsWith('--')))
+  );
+}
+
 function isReadOnlyImmediateSlash(trimmed: string): boolean {
   if (!trimmed.startsWith('/')) return false;
   let tokens: string[];
@@ -850,6 +861,7 @@ function isReadOnlyImmediateSlash(trimmed: string): boolean {
   const [rawCmd, sub, extra] = tokens;
   if (!rawCmd) return false;
   const cmd = rawCmd.toLowerCase();
+  if (cmd === '/model') return modelInspection(tokens.slice(1));
   if (cmd === '/hosts')
     return tokens.length === 1 || (tokens.length === 2 && (sub === 'list' || sub === 'prune'));
   if (cmd === '/artifacts') return tokens.length === 1 || (tokens.length === 2 && /^\d+$/.test(sub ?? ''));
@@ -1888,24 +1900,32 @@ export async function handleSlashCommand(
 
     case '/model': {
       const { args: cleanArgs, save } = extractSaveFlag(args);
-      if (cleanArgs.length > 1) throw new UsageError(`Usage: ${cmd} [profile | --info] [--save]`);
+      const inspect = modelInspection(args);
+      if (!inspect && (cleanArgs.length > 1 || cleanArgs[0]?.startsWith('--')))
+        throw new UsageError('Usage: /model [profile] [--save] | /model [profile] --info');
       await hooks.waitForProviderTransition?.();
-      let target = cleanArgs[0];
+      let target = cleanArgs.find((arg) => arg !== '--info');
       let effort: string | null | undefined;
       let profileDefault: string | null | undefined;
-      if (!target || target === '--info') {
-        const host = state.host ?? (await hooks.ensureConnected().catch(() => undefined));
+      if (!target || inspect) {
+        const host =
+          state.host ??
+          (inspect ? await hooks.ensureConnected() : await hooks.ensureConnected().catch(() => undefined));
         const status = host?.status;
         const active = resolveActiveProfileStatus(state, status);
-        if (target === '--info')
+        const profiles = status?.profiles ?? [];
+        if (inspect) {
+          const profile = target ? profiles.find((item) => item.name === target) : active;
+          if (target && !profile)
+            throw new UsageError(`未知模型配置 "${target}"，请用 /model 查看可用模型。`);
           return presentReadOnly(hooks, '模型详情', async (signal) => {
-            if (!active) return '尚未选择模型。';
-            return [modelDetails(active), await subscriptionUsage(active, state.workdir, signal)]
+            if (!profile) return '尚未选择模型。';
+            return [modelDetails(profile), await subscriptionUsage(profile, state.workdir, signal)]
               .filter(Boolean)
               .join('\n');
           });
+        }
         const quota = await subscriptionUsage(active, state.workdir, hooks.signal);
-        const profiles = status?.profiles ?? [];
         if (!hooks.promptChoice) {
           hooks.writeLine(`Active profile: ${active?.name ?? state.profile ?? '(host default)'}`);
           if (quota) hooks.writeLine(quota);
