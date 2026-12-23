@@ -90,7 +90,7 @@ vi.mock('../src/process-worker.js', async (importOriginal) => {
     const cp = require('node:child_process');
     const spawn = cp.spawn;
     cp.spawn = (program, args, options) =>
-      require('node:path').basename(program).toLowerCase() === 'taskkill.exe'
+      ['taskkill.exe','pwsh.exe'].includes(require('node:path').basename(program).toLowerCase())
         ? spawn(process.execPath, ['-e', 'process.exit(1)'], options)
         : spawn(program, args, options);
   }
@@ -752,6 +752,40 @@ describe('durable process manager', () => {
       terminationConfirmed: confirmed,
     });
     expect(() => process.kill(started.pid!, 0)).toThrow();
+  });
+
+  it.skipIf(
+    process.platform !== 'win32' ||
+      !process.env.PATH?.split(path.delimiter).some(
+        (dir) => path.isAbsolute(dir) && existsSync(path.join(dir, 'pwsh.exe')),
+      ),
+  )('stops a real Windows grandchild after a failed tree query', { timeout: 15000 }, async () => {
+    const { root, manager } = await fixture();
+    const pidFile = path.join(root, 'grandchild.pid');
+    const script =
+      "const sub=require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},15000)'],{windowsHide:true,stdio:'ignore'});require('node:fs').writeFileSync('grandchild.pid',String(sub.pid));";
+    const started = await manager.start(
+      { program: process.execPath, args: ['-e', script], cwd: root },
+      scope,
+      'transient-windows-taskkill',
+    );
+    await expect.poll(() => readFile(pidFile, 'utf8').catch(() => ''), { timeout: 5000 }).toMatch(/^\d+$/);
+    const pid = Number(await readFile(pidFile, 'utf8'));
+    expect(() => process.kill(pid, 0)).not.toThrow();
+    await expect(manager.stop(started.processId, scope)).resolves.toMatchObject({
+      status: 'exited',
+      terminationConfirmed: true,
+    });
+    await expect
+      .poll(() => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      })
+      .toBe(false);
   });
 
   it.skipIf(process.platform !== 'win32' || !process.env.SATURN_WINDOWS_STOP_BENCH)(

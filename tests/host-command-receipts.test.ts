@@ -128,15 +128,26 @@ it('rolls back v2 identity with events, heads, checkpoint and receipt and preser
     // Version-one Hosts stored complete caller limits and did not record per-field override intent.
     const {
       executionPolicy: _policy, // v1 receipts predate per-Run execution policies.
+      reasoningResolution: _resolution, // v1 did not record reasoning provenance.
       runtimeOverrides: _overrides,
       teamMaxConcurrency: _teamCap,
       workerSoftCheckpointMs: _workerSoftCheckpoint,
       workerSoftCheckpointOnce: _workerSoftCheckpointOnce,
       ...legacyPreparedConfig
     } = preparedConfig;
+    expect(_resolution).toMatchObject({ role: 'main' });
+    expect(legacyPreparedConfig).not.toHaveProperty('reasoningResolution');
     const legacyCommand = {
       ...command,
-      input: { ...command.input, config: { ...legacyPreparedConfig, limits: legacyConfig.limits } },
+      input: {
+        ...command.input,
+        config: {
+          ...legacyPreparedConfig,
+          limits: legacyConfig.limits,
+          // v1 replaced the whole responses object even for a storage-only request.
+          responses: legacyConfig.responses,
+        },
+      },
     };
     const original = (await handler.handle(legacyId, legacyCommand)) as { runId: string; turnId: string };
     expect(
