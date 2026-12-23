@@ -1,6 +1,6 @@
 # Saturn 运行时稳定性 A–D 实现与验证
 
-2026-12-23 · [原方案](runtime-stability-plan.zh-CN.md) · 基线 [30a1aecf](https://github.com/Saturn-Universe/Saturn/tree/30a1aecf) · Windows，Node.js 26.13.1。仅本地实现，未发布。
+2026-12-23 · [原方案](runtime-stability-plan.zh-CN.md) · 基线 [30a1aecf](https://github.com/Saturn-Universe/Saturn/tree/30a1aecf) · Windows，Node.js 26.13.1。本文记录第一阶段结果，后续见 [E–H 与 Windows 进程回收验证](runtime-stability-results-eh.zh-CN.md)。
 
 ## 改动与使用
 
@@ -11,7 +11,7 @@
 | C · #290                                                                                                                         | 先校验已就绪的候选，随后裁剪、重算和本地保留。请求仍满足硬预算时可直接发送。硬溢出只在输入缩小时重试。等待后台、远程生成、退避和纠正共用剩余期限。                                                               | [主循环](../packages/runtime/src/agent-loop.ts)、[摘要](../packages/runtime/src/compaction.ts)、[后台整理](../packages/runtime/src/background-compaction.ts) |
 | D · #291                                                                                                                         | 同一 Host 的同一 Provider 注册表快照及策略内，按凭据引用共享配额，按端点跟踪 DNS 故障。主请求优先，Worker 按会话轮转，预热没有余量就放弃。429 冷却后先探测再逐步恢复。                                           | [调度](../packages/model/src/admission.ts)、[路由](../packages/model/src/pool.ts)、[发包](../packages/model/src/index.ts)                                    |
 
-本地整理只处理已完成且可验证的历史。保留文本、工具参数、结果标识和已知副作用，连续重复行可用原文和次数表达。只有具备 `read_tool_result` 时才将可回查的工具成功输出折叠。图片、未配对调用、未知副作用或没有节省的候选会被放弃。原始事件仍可回放。后台候选只在同一轮内使用，跨轮复用属于 E。
+本地整理只处理已完成且可验证的历史。保留文本、工具参数、结果标识和已知副作用，连续重复行可用原文和次数表达。只有具备 `read_tool_result` 时才将可回查的工具成功输出折叠。图片、未配对调用、未知副作用或没有节省的候选会被放弃。原始事件仍可回放。A–D 阶段的后台候选只在同一轮内使用。E 已增加跨轮复用与重新校验。
 
 ### 可调参数
 

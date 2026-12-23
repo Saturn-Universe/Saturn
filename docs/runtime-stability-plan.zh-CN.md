@@ -1,6 +1,6 @@
 # Saturn 长会话与多 Agent 稳定性修复方案
 
-2026-12-23 · A–D 已在本地实现，见[验证结果与适用范围](runtime-stability-results.zh-CN.md)。E–H 仍为提案。以下保留设计时的诊断和验收建议。基线为 [30a1aecf](https://github.com/Saturn-Universe/Saturn/tree/30a1aecf)，覆盖当时全部 7 个开放的 [bug](https://github.com/Saturn-Universe/Saturn/issues?q=is%3Aissue%20is%3Aopen%20label%3Abug)。时间和并发目标均为建议验收线。
+2026-12-23 · A–H 已在修复分支实现，见 [A–D 验证结果](runtime-stability-results.zh-CN.md)和 [E–H 验证结果](runtime-stability-results-eh.zh-CN.md)。以下保留设计时的诊断和验收建议。基线为 [30a1aecf](https://github.com/Saturn-Universe/Saturn/tree/30a1aecf)，覆盖当时全部 7 个开放的 [bug](https://github.com/Saturn-Universe/Saturn/issues?q=is%3Aissue%20is%3Aopen%20label%3Abug)。时间和并发目标均为建议验收线。
 
 ## 决策与拆分
 
