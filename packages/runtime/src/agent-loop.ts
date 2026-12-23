@@ -1063,12 +1063,36 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       assembly.responses.decision.kind !== 'append'
         ? adjust(assembly.estimate.inputTokens)
         : assembly.estimate.inputTokens;
+    const rejectionThreshold = (assembly: ContextAssembly) =>
+      autoInput
+        ? calibration.rejectionThreshold(
+            assembly.model,
+            assembly.binding,
+            assembly.responses.decision.kind === 'append',
+          )
+        : Infinity;
     const predictedOverflow = (assembly: ContextAssembly | undefined) =>
       !!assembly &&
       assembly.windowInputTokens !== undefined &&
-      calibrated(assembly) > assembly.windowInputTokens;
+      (calibrated(assembly) > assembly.windowInputTokens ||
+        assembly.estimate.inputTokens >= rejectionThreshold(assembly));
+    // Only shed optional turns after trying to preserve their contents via
+    // compaction. A learned ceiling is not grounds to reject a required input.
+    const safeAssembly = async (assembly: ContextAssembly) => {
+      if (!predictedOverflow(assembly)) return assembly;
+      const raw = assembly.estimate.inputTokens;
+      const target = Math.min(
+        rejectionThreshold(assembly) - 1,
+        Math.floor((assembly.windowInputTokens! * raw) / Math.max(1, calibrated(assembly))),
+      );
+      const smaller = await d.composer.assemble({ ...contextInput, preferredInputTokens: target });
+      return smaller.estimate.inputTokens < raw ? smaller : assembly;
+    };
     if (!autoInput) compactionCache.delete(input.agentSessionId);
-    const threshold = pressure?.threshold ?? Infinity;
+    const threshold = Math.min(
+      pressure?.threshold ?? Infinity,
+      initialAssembly ? rejectionThreshold(initialAssembly) : Infinity,
+    );
     let lastReductionSeq = initialAssembly?.lastContextReductionSeq ?? 0;
     if ((lastResponded || overflow) && initialAssembly?.lastContextReductionSeq === undefined) {
       const surface = await d.surface.read(input.agentSessionId);
@@ -1125,7 +1149,12 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         if (ready.compacted) {
           changedByReduction = true;
           current = await build();
-          if (!overflow && current.assembly && estimatedInput(current.assembly) < threshold)
+          if (
+            !overflow &&
+            current.assembly &&
+            estimatedInput(current.assembly) < threshold &&
+            !predictedOverflow(current.assembly)
+          )
             return current.assembly;
         }
       }
@@ -1173,7 +1202,10 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       assembly && overflow && changedByReduction && smallerThanRejected(assembly, overflow.previous)
         ? assembly
         : undefined;
-    if (autoInput && (overflow || estimatedInput(current.assembly) >= threshold)) {
+    if (
+      autoInput &&
+      (overflow || estimatedInput(current.assembly) >= threshold || predictedOverflow(current.assembly))
+    ) {
       trace.stage('retaining');
       const local = await autoCompactSurface(trace.deps(d, 'summary'), { ...autoInput, localOnly: true });
       trace.outcome(local);
@@ -1188,7 +1220,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         return current.assembly;
       }
       const smaller = reduced(current.assembly);
-      if (smaller) return smaller;
+      if (smaller) return safeAssembly(smaller);
       const deps = trace.deps(d, 'summary');
       const outcome = await background.compact(deps, autoInput, () => trace.stage('waiting'));
       trace.outcome(outcome);
@@ -1205,7 +1237,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     if (!overflow) {
       // A prediction alone must not reject a request that the composer admitted
       // when no safe historical reduction is available (e.g. a single new input).
-      if (current.assembly) return current.assembly;
+      if (current.assembly) return safeAssembly(current.assembly);
       throw current.error;
     }
     const changedAssembly = reduced(current.assembly);
@@ -1224,7 +1256,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         }
       }
     }
-    if (changedAssembly) return changedAssembly;
+    if (changedAssembly) return safeAssembly(changedAssembly);
     if (current.error) throw current.error;
     throw new RuntimeError('context_overflow', 'Context overflow persisted with no safe prefix to reduce.');
   }
@@ -1930,6 +1962,13 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       }
       throw error;
     }
+    if (response.requestId === request.id)
+      calibration.observeAcceptance(
+        request.model,
+        request.binding,
+        request.responses.decision.kind === 'append',
+        request.budget.estimatedInputTokens,
+      );
     if (
       response.requestId === request.id &&
       request.responses.decision.kind !== 'append' &&
@@ -2086,6 +2125,15 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       }),
     ]);
     d.liveAgents?.update(input, { phase: 'idle', requestId: undefined, requestStartedAt: undefined });
+    if (failure.code === 'context_overflow' && !failure.outcomeUnknown) {
+      const { request } = attempt;
+      calibration.observeOverflow(
+        request.model,
+        request.binding,
+        request.responses.decision.kind === 'append',
+        request.budget.estimatedInputTokens,
+      );
+    }
     const details = failure.details;
     if (error.code === 'steered') return;
     d.logger.error(

@@ -20,6 +20,7 @@ interface CalibrationSample {
   readonly group: string;
   readonly digest: string;
   readonly ratio: number;
+  readonly raw: number;
   readonly expires: number;
 }
 
@@ -30,6 +31,7 @@ const SAMPLE_TTL_MS = 30 * 60_000;
 
 export class TokenEstimateCalibration {
   private readonly samples = new Map<string, CalibrationSample[]>();
+  private readonly rejections = new Map<string, { raw: number; expires: number }>();
 
   constructor(
     private readonly hash: (value: unknown) => string,
@@ -39,6 +41,30 @@ export class TokenEstimateCalibration {
   private recent(key: string) {
     const now = this.now();
     return (this.samples.get(key) ?? []).filter((sample) => sample.expires > now);
+  }
+
+  // A rejection bounds the usable prompt size but says nothing about the actual
+  // token count. Keep replay estimates (which include prior usage) separate.
+  observeOverflow(model: ModelRef, binding: ProviderBinding, append: boolean, raw: number) {
+    if (!Number.isSafeInteger(raw) || raw < MIN_CALIBRATION_INPUT) return;
+    const key = this.hash([model, binding, append]);
+    const previous = this.rejections.get(key);
+    const now = this.now();
+    if (previous && previous.expires > now && previous.raw < raw) return;
+    this.rejections.delete(key);
+    if (this.rejections.size >= 64) this.rejections.delete(this.rejections.keys().next().value!);
+    this.rejections.set(key, { raw, expires: now + SAMPLE_TTL_MS });
+  }
+
+  observeAcceptance(model: ModelRef, binding: ProviderBinding, append: boolean, raw: number) {
+    const key = this.hash([model, binding, append]);
+    const rejected = this.rejections.get(key);
+    if (rejected && Number.isSafeInteger(raw) && raw >= rejected.raw) this.rejections.delete(key);
+  }
+
+  rejectionThreshold(model: ModelRef, binding: ProviderBinding, append: boolean): number {
+    const rejected = this.rejections.get(this.hash([model, binding, append]));
+    return rejected && rejected.expires > this.now() ? Math.floor(rejected.raw * 0.95) : Infinity;
   }
 
   observe(
@@ -70,7 +96,7 @@ export class TokenEstimateCalibration {
     const key = this.hash([model, binding]);
     const samples = this.recent(key);
     if (samples.some((sample) => sample.group === group || sample.digest === digest)) return;
-    samples.push({ group, digest, ratio, expires: this.now() + SAMPLE_TTL_MS });
+    samples.push({ group, digest, ratio, raw: raw.inputTokens, expires: this.now() + SAMPLE_TTL_MS });
     this.samples.delete(key);
     if (this.samples.size >= 64) this.samples.delete(this.samples.keys().next().value!);
     this.samples.set(key, samples.slice(-9));
@@ -78,10 +104,22 @@ export class TokenEstimateCalibration {
 
   /** Capture one factor per planning pass so concurrent responses cannot change a retry budget. */
   adjustment(model: ModelRef, binding: ProviderBinding): (raw: number) => number {
-    const samples = this.recent(this.hash([model, binding])).sort((a, b) => a.ratio - b.ratio);
-    const median = samples[Math.floor((samples.length - 1) / 2)]?.ratio ?? 1;
+    const samples = this.recent(this.hash([model, binding])).reverse();
+    const median =
+      samples.slice().sort((a, b) => a.ratio - b.ratio)[Math.floor((samples.length - 1) / 2)]?.ratio ?? 1;
     const factor = Math.min(samples.length < 3 ? 1.15 : 1.25, median);
-    return (raw) => (raw < MIN_CALIBRATION_INPUT || factor <= 1 ? raw : Math.ceil(raw * factor));
+    return (raw) => {
+      if (raw < MIN_CALIBRATION_INPUT) return raw;
+      // Short summaries can dominate the median while a long conversation grows.
+      // Give the latest comparable report the same limited weight as a first sample.
+      const recent = samples.find((sample) => sample.raw >= raw / 2 && sample.raw <= raw * 2);
+      // Ignore rounding noise when a short summary reports its rounded reservation.
+      const correction =
+        recent && recent.ratio > factor + 1 / recent.raw
+          ? Math.max(factor, Math.min(1.15, recent.ratio))
+          : factor;
+      return correction <= 1 ? raw : Math.ceil(raw * correction);
+    };
   }
 }
 

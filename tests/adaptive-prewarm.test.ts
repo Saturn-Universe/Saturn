@@ -1,0 +1,99 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { AgentExecutionScope, TurnId } from '@saturn-universe/core';
+import { BackgroundCompaction } from '../packages/runtime/src/background-compaction.js';
+import { prepareAutoCompaction } from '../packages/runtime/src/compaction.js';
+import { config, hash } from './fixtures/event-fixtures.js';
+
+vi.mock('../packages/runtime/src/compaction.js', () => ({ prepareAutoCompaction: vi.fn() }));
+
+const route = { runId: 'run', agentSessionId: 'session' } as AgentExecutionScope;
+const turnId = 'turn' as TurnId;
+const deps = { hash } as Parameters<BackgroundCompaction['warm']>[0];
+const input = { route, turnId, config, signal: new AbortController().signal, contextWindow: 1_000_000 };
+let worker: BackgroundCompaction;
+const prepare = vi.mocked(prepareAutoCompaction);
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  worker = new BackgroundCompaction();
+  prepare.mockReset().mockImplementation(() => new Promise(() => {}));
+});
+afterEach(() => {
+  worker.close();
+  vi.useRealTimers();
+});
+
+it('starts once after a large jump within the bounded lead window', () => {
+  worker.warm(deps, input, 10_000, 780_000);
+  worker.warm(deps, input, 300_000, 780_000);
+  worker.warm(deps, input, 523_999, 780_000);
+  expect(prepare).not.toHaveBeenCalled();
+  worker.warm(deps, input, 600_000, 780_000);
+  worker.warm(deps, input, 760_000, 780_000);
+  expect(prepare).toHaveBeenCalledOnce();
+});
+
+it('can anticipate one enormous step across turns but ignores an isolated smaller spike', () => {
+  worker.warm(deps, input, 360_000, 780_000);
+  worker.warm(deps, input, 540_000, 780_000);
+  expect(prepare).not.toHaveBeenCalled();
+  worker.finish(route.agentSessionId, turnId, true);
+  worker.warm(deps, { ...input, turnId: 'next' as TurnId }, 740_000, 780_000);
+  expect(prepare).toHaveBeenCalledOnce();
+});
+
+it.each([
+  [4000, 1000, 1],
+  [4000, 4000, 0],
+  [500, 1000, 0],
+])(
+  'uses summary duration %i and foreground interval %i to predict lead',
+  async (duration, interval, expected) => {
+    prepare.mockResolvedValueOnce({
+      prepared: true,
+      candidate: {
+        route,
+        turnId,
+        preparedSurfaceSeq: 5,
+        sourceIdentity: 'prefix',
+        replacedCount: 2,
+        summary: 'Keep the first constraint.',
+        summaryModelRef: 'fixture',
+        halvings: 0,
+      },
+    });
+    worker.warm(deps, input, 750_000, 780_000);
+    vi.advanceTimersByTime(duration);
+    await Promise.resolve();
+    await Promise.resolve();
+    worker.clear(route.agentSessionId, turnId);
+    prepare.mockClear();
+    for (const used of [650_000, 670_000, 690_000]) {
+      vi.advanceTimersByTime(interval);
+      worker.warm(deps, input, used, 780_000);
+    }
+    expect(prepare).toHaveBeenCalledTimes(expected);
+  },
+);
+
+it('resets observations after idle time and isolates policies and sessions', () => {
+  worker.warm(deps, input, 300_000, 780_000);
+  worker.warm(
+    deps,
+    { ...input, route: { ...route, agentSessionId: 'other' } as AgentExecutionScope },
+    600_000,
+    780_000,
+  );
+  vi.advanceTimersByTime(300_001);
+  worker.warm(deps, input, 600_000, 780_000);
+  worker.warm(deps, input, 350_000, 780_000);
+  worker.warm(deps, { ...input, contextWindow: 999_000 }, 600_000, 780_000);
+  expect(prepare).not.toHaveBeenCalled();
+});
+
+it('preserves the small-window lead and respects prewarm opt-outs', () => {
+  for (const used of [10_000, 40_000, 69_999]) worker.warm(deps, input, used, 80_000);
+  for (const options of [{ prewarm: false }, { enabled: false }])
+    worker.warm(deps, { ...input, options }, 760_000, 780_000);
+  expect(prepare).not.toHaveBeenCalled();
+});

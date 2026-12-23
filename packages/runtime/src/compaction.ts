@@ -929,6 +929,21 @@ async function generateBoundSummary(
       const sources = summarySources(plan.units);
       if (sources.length === 1 && isPriorHandoff(sources[0]!.items[0]!))
         return { ok: false, reason: 'no_safe_prefix' };
+      // A recursive handoff keeps the old narrative and the last replies verbatim.
+      // Even empty generated sections can already exceed a short remaining prefix.
+      if (requireSections && plan.transcript.length <= 65_536 && isPriorHandoff(sources[0]!.items[0]!)) {
+        const retained = renderSummarySections(
+          sources,
+          sources.map(() => ''),
+          true,
+        );
+        const minimum = estimateSummaryPayloadTokens(`${COMPACTION_SUMMARY_MARKER}\n${retained}`);
+        if (
+          minimum >=
+          estimateSummaryPayloadTokens(serializeItemsForSummary(plan.items, undefined, prunedToolCallIds))
+        )
+          return { ok: false, reason: 'summary_not_shorter' };
+      }
       const { userPrompt, responses } = summaryInput(plan.transcript, placement, jsonProtocol && !structured);
       const rawTokens = estimateResponsesInputTokens({ responses, tools: [] });
       const estimatedInputTokens = adjust(rawTokens);

@@ -142,6 +142,13 @@ export function createHistoryBuilder(d: {
             ...input.selection.relevantTurnIds,
             ...recentTurns,
           ]);
+      // Compaction replaces a prefix, so its active summary is usually the oldest
+      // turn. Try removing raw history first, without changing a frozen chain.
+      const summaryTurn =
+        input.selection.keepSummaries === false ? undefined : summaries.at(-1)?.message.turnId;
+      const optionalTurns = turns.filter(
+        (turn) => selected.has(turn) && !required.has(turn) && turn !== summaryTurn,
+      );
       const allowedTokens = Math.min(
         input.budget.maxInputTokens,
         input.budget.contextWindow - input.budget.outputReserve - input.budget.safetyMargin,
@@ -364,7 +371,13 @@ export function createHistoryBuilder(d: {
         });
         if (!Number.isSafeInteger(estimate.inputTokens) || estimate.inputTokens < 0)
           throw new RuntimeError('INVALID_TOKEN_ESTIMATE', 'invalid token estimate');
-        if (estimate.inputTokens <= allowedTokens)
+        // A provider estimate can bound optional history, but never evict the
+        // handoff or break an active chain that fits the actual window.
+        const optional = optionalTurns.find((turn) => selected.has(turn));
+        if (
+          estimate.inputTokens <= allowedTokens &&
+          (!optional || estimate.inputTokens <= (input.budget.preferredInputTokens ?? Infinity))
+        )
           return {
             status: 'ready',
             messages,
@@ -374,8 +387,12 @@ export function createHistoryBuilder(d: {
             surfaceSeq: surface.lastStreamSeq,
             estimate,
           };
-        const optional = turns.find((turn) => selected.has(turn) && !required.has(turn));
         if (!optional) {
+          if (summaryTurn && !required.has(summaryTurn) && selected.delete(summaryTurn)) {
+            // The summary itself cannot fit. Retry with recent raw turns instead.
+            for (const turn of optionalTurns) selected.add(turn);
+            continue;
+          }
           if (chain) throw new ContinuationBudgetError(estimate.inputTokens, allowedTokens);
           return { status: 'over_budget', requiredTokens: estimate.inputTokens, allowedTokens };
         }

@@ -1398,6 +1398,8 @@ export interface TokenCounter {
   }): Promise<TokenEstimate>;
 }
 export interface HistoryBudget {
+  /** Calibration hint for optional turns only. Never changes the model or run limit. */
+  readonly preferredInputTokens?: number;
   readonly contextWindow: number;
   readonly maxInputTokens: number;
   readonly outputReserve: number;
@@ -2162,6 +2164,7 @@ export interface ContextContribution {
   readonly relevantTurnIds: readonly TurnId[];
 }
 export interface ContextRequest {
+  readonly preferredInputTokens?: number;
   readonly workspaceId: WorkspaceId;
   readonly sessionId: SessionId;
   readonly runId: RunId;

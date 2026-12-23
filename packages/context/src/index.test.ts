@@ -1,17 +1,22 @@
 import { expect, it, vi } from 'vitest';
-import { canonicalJson } from '@saturn-universe/core';
+import { canonicalJson, COMPACTION_SUMMARY_MARKER } from '@saturn-universe/core';
 import type {
   AgentId,
   AgentSessionId,
   ContextProvider,
   ContextRequest,
   ContextStateReader,
+  EventId,
   EventPosition,
+  HistorySelection,
+  MessageId,
   ModelCapabilities,
   ProviderBinding,
   RunConfig,
   RunId,
   SessionId,
+  SurfaceItem,
+  TokenCounter,
   TurnId,
   WorkspaceId,
 } from '@saturn-universe/core';
@@ -130,7 +135,7 @@ it.each([
   },
 );
 
-function contextFixture() {
+function contextFixture(counter?: TokenCounter) {
   const agentSessionId = 'as-1' as AgentSessionId;
   const runId = 'r-1' as RunId;
   const turnId = 't-1' as TurnId;
@@ -189,7 +194,7 @@ function contextFixture() {
   };
   const builder = createHistoryBuilder({
     hash: canonicalJson,
-    counter: {
+    counter: counter ?? {
       async estimate() {
         return { inputTokens: 20, accuracy: 'conservative_estimate' as const };
       },
@@ -276,6 +281,121 @@ function contextFixture() {
   };
   return { dependencies, request, capabilities };
 }
+
+async function compactedHistory(summaryCost = 1) {
+  const { dependencies, request, capabilities } = contextFixture({
+    async estimate({ messages }) {
+      const inputTokens = messages.reduce(
+        (total, message) =>
+          total +
+          ('sourceMessageId' in message ? (message.sourceMessageId === 'summary' ? summaryCost : 1) : 0),
+        0,
+      );
+      return { inputTokens, accuracy: 'conservative_estimate' };
+    },
+  });
+  const state = await dependencies.reader.read(request.agentSessionId, request.runId);
+  const item = (id: string, orderSeq: number, turnId = id): SurfaceItem => ({
+    sourceEventId: id as EventId,
+    orderSeq,
+    orderPart: 0,
+    active: true,
+    message: {
+      id: id as MessageId,
+      turnId: turnId as TurnId,
+      runId: request.runId,
+      agentSessionId: request.agentSessionId,
+      role: 'user',
+      content: [{ type: 'text', text: COMPACTION_SUMMARY_MARKER + id }],
+    },
+  });
+  // Raw user text can also quote the marker. Only the projection establishes provenance.
+  const items = [
+    { ...item('original', 1), active: false, supersededBy: 'old-summary' as EventId },
+    { ...item('old-summary', 1), active: false, supersededBy: 'summary' as EventId },
+    item('summary', 1),
+    item('older', 2),
+    item('recent', 3),
+    item('current', 4, request.turnId),
+  ];
+  const surface = { ...state.surface, items, lastCompactionSeq: 3, lastStreamSeq: 5 };
+  const { binding } = await dependencies.describe.describe();
+  return (
+    maxInputTokens: number,
+    selection: Partial<HistorySelection> = {},
+    preferredInputTokens = maxInputTokens,
+  ) =>
+    dependencies.builder.build({
+      model: request.config.model,
+      responsesPolicy: request.config.responses,
+      capabilities,
+      binding,
+      surface,
+      systemPrompt: '',
+      tools: [],
+      background: [],
+      budget: {
+        contextWindow: 4096,
+        maxInputTokens,
+        preferredInputTokens,
+        safetyMargin: 0,
+        outputReserve: 256,
+      },
+      selection: {
+        requiredTurnId: request.turnId,
+        keepRecentTurns: 'budget',
+        relevantTurnIds: [],
+        ...selection,
+      },
+    });
+}
+
+it('keeps the active summary ahead of optional raw turns on both transports', async () => {
+  const build = await compactedHistory();
+  const result = await build(3);
+  expect(result).toMatchObject({
+    status: 'ready',
+    selectedMessageIds: ['summary', 'recent', 'current'],
+    omittedMessageIds: ['older'],
+    messages: [{ sourceMessageId: 'summary' }, { sourceMessageId: 'recent' }, { sourceMessageId: 'current' }],
+  });
+  if (result.status !== 'ready') throw new Error('expected ready history');
+  expect(JSON.stringify(result.responses.fullInput)).toContain(COMPACTION_SUMMARY_MARKER + 'summary');
+  expect(await build(2, { keepSummaries: true })).toMatchObject({
+    selectedMessageIds: ['summary', 'current'],
+  });
+  expect(await build(3, { keepSummaries: false })).toMatchObject({
+    selectedMessageIds: ['older', 'recent', 'current'],
+  });
+});
+
+it('applies the learned provider target only to optional history', async () => {
+  const build = await compactedHistory();
+  expect(await build(4, {}, 3)).toMatchObject({ selectedMessageIds: ['summary', 'recent', 'current'] });
+  expect(await build(4, {}, 1)).toMatchObject({ selectedMessageIds: ['summary', 'current'] });
+  expect(await build(1, {}, 4)).toMatchObject({ selectedMessageIds: ['current'] });
+});
+
+it('keeps summary selection independent of the zero recent turns used for overflow recovery', async () => {
+  const build = await compactedHistory();
+  expect(await build(4, { keepRecentTurns: 0 })).toMatchObject({
+    selectedMessageIds: ['summary', 'current'],
+  });
+  expect(await build(4, { keepRecentTurns: 0, keepSummaries: false })).toMatchObject({
+    selectedMessageIds: ['current'],
+  });
+});
+
+it('falls back to recent turns when even summary plus required input cannot fit', async () => {
+  const build = await compactedHistory(4);
+  expect(await build(2)).toMatchObject({ selectedMessageIds: ['recent', 'current'] });
+  expect(await build(1)).toMatchObject({ selectedMessageIds: ['current'] });
+  expect(await build(0)).toMatchObject({ status: 'over_budget', requiredTokens: 1 });
+  expect(await build(2, { keepSummaries: false, requiredTurnId: 'summary' as TurnId })).toMatchObject({
+    status: 'over_budget',
+    requiredTokens: 4,
+  });
+});
 
 it('injects planner-summary background section when state.planSummary is present', async () => {
   const { dependencies, request } = contextFixture();

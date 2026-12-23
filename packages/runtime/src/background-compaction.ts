@@ -12,6 +12,14 @@ type Dependencies = Parameters<typeof autoCompactSurface>[0] & {
 type Input = Parameters<typeof autoCompactSurface>[1];
 type Prepared = Awaited<ReturnType<typeof prepareAutoCompaction>>;
 
+interface PrewarmTiming {
+  readonly policy: string;
+  used: number;
+  at: number;
+  growth: number;
+  summaryMs?: number;
+}
+
 interface PendingSummary {
   readonly runId: Input['route']['runId'];
   readonly turnId: TurnId;
@@ -78,6 +86,7 @@ export class CompactionCache {
 /** Speculative work may prepare a summary, but only the foreground loop can install it. */
 export class BackgroundCompaction {
   private readonly pending = new Map<AgentSessionId, PendingSummary>();
+  private readonly timings = new Map<AgentSessionId, PrewarmTiming>();
   private readonly owner = Symbol();
   private readonly lifetime = new AbortController();
 
@@ -85,6 +94,7 @@ export class BackgroundCompaction {
 
   close() {
     this.lifetime.abort();
+    this.timings.clear();
     for (const [session, pending] of this.pending) this.clear(session, pending.turnId);
     this.cache.invalidate(this.owner);
   }
@@ -123,6 +133,29 @@ export class BackgroundCompaction {
     return entry;
   }
 
+  private observe(session: AgentSessionId, policy: string, used: number, now: number) {
+    let timing = this.timings.get(session);
+    this.timings.delete(session);
+    // Ignore idle sessions and avoid learning from a different provider or policy.
+    if (!timing || timing.policy !== policy || now - timing.at > 300_000)
+      timing = { policy, used, at: now, growth: 0 };
+    if (this.timings.size >= 64) this.timings.delete(this.timings.keys().next().value!);
+    this.timings.set(session, timing);
+
+    const growth = Math.max(0, used - timing.used);
+    // A single very large tool result can consume most of the remaining window.
+    // Otherwise require sustained growth to avoid reacting to isolated spikes.
+    const projected = growth >= 200_000 ? growth : Math.min(growth, timing.growth);
+    const interval = Math.max(1, now - timing.at);
+    timing.growth = growth;
+    timing.used = used;
+    timing.at = now;
+    // Include one extra step: the next observation may already cross the threshold.
+    const steps =
+      timing.summaryMs === undefined ? 3 : Math.min(8, 1 + Math.ceil(timing.summaryMs / interval));
+    return { timing, projected: projected * steps };
+  }
+
   warm(deps: Dependencies, input: Input, used: number, threshold: number): void {
     if (
       this.lifetime.signal.aborted ||
@@ -131,10 +164,17 @@ export class BackgroundCompaction {
       input.options?.enabled === false
     )
       return;
-    const lead = Math.min(32_000, Math.floor(threshold / 8));
-    if (used < threshold - lead || input.signal.aborted) return;
+    const baseline = Math.min(32_000, Math.floor(threshold / 8));
+    const adaptive = threshold > 256_000;
+    if (input.signal.aborted || (!adaptive && used < threshold - baseline)) return;
     const session = input.route.agentSessionId;
     const policy = this.policy(deps, input);
+    const now = performance.now();
+    const observation = adaptive ? this.observe(session, policy, used, now) : undefined;
+    const lead = observation
+      ? Math.min(256_000, Math.floor(threshold / 3), Math.max(baseline, observation.projected))
+      : baseline;
+    if (used < threshold - lead) return;
     const previous = this.pending.get(session);
     if (
       previous?.turnId === input.turnId &&
@@ -164,6 +204,8 @@ export class BackgroundCompaction {
     this.pending.set(session, pending);
     void result.then((prepared) => {
       if (prepared) pending.settled = prepared;
+      if (observation && !signal.aborted && prepared?.prepared && prepared.candidate.summaryModelRef)
+        observation.timing.summaryMs = performance.now() - now;
       void pending.trace?.finish(
         signal.aborted,
         !!prepared?.prepared,

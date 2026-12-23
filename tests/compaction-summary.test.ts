@@ -426,6 +426,17 @@ it('handles schema rejection from the gateway separately from missing sources', 
   expect(d.generate).toHaveBeenCalledTimes(3);
 });
 
+it('skips a recursive model call when mandatory handoff quotes alone exceed the prefix', async () => {
+  const previous = item(1, COMPACTION_SUMMARY_MARKER + '\n' + 'verified.\n'.repeat(100));
+  const answer = item(2, 'ACK', 'assistant');
+  const d = generator([]);
+  await expect(generateCompactionSummary(d, summaryInput([previous, answer]))).resolves.toEqual({
+    ok: false,
+    reason: 'summary_not_shorter',
+  });
+  expect(d.generate).not.toHaveBeenCalled();
+});
+
 it('preserves the previous handoff when compacting new steps from the same turn', async () => {
   const previous = reviewItem(
     1,

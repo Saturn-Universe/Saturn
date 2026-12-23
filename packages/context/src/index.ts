@@ -524,7 +524,10 @@ export function createContextComposer(
                     })),
                   }
                 : {}),
-            budget: budget.history,
+            budget:
+              input.preferredInputTokens === undefined
+                ? budget.history
+                : { ...budget.history, preferredInputTokens: input.preferredInputTokens },
             selection: {
               requiredTurnId: input.turnId,
               relevantTurnIds:

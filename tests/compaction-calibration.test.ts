@@ -78,14 +78,60 @@ it('rejects anomalous reports, limits sparse evidence and keeps the conservative
   expect(estimate()).toBe(10000);
 });
 
+it('retains a recent comparable long prompt correction across shorter summaries', () => {
+  const c = new TokenEstimateCalibration(hash);
+  c.observe(
+    config.model,
+    binding,
+    'long',
+    'long',
+    { ...raw, inputTokens: 800000 },
+    { ...usage, inputTokens: 904000 },
+  );
+  for (let i = 0; i < 5; i++)
+    c.observe(
+      config.model,
+      binding,
+      String(i),
+      String(i),
+      { ...raw, inputTokens: 20000 },
+      { ...usage, cachedInputTokens: 0, inputTokens: 19000 },
+    );
+  const adjust = c.adjustment(config.model, binding);
+  expect(adjust(922262)).toBe(Math.ceil(922262 * 1.13));
+  expect(adjust(20000)).toBe(20000);
+});
+
+it('learns a temporary rejection bound per model, binding and replay mode without changing token counts', () => {
+  let now = 0;
+  const c = new TokenEstimateCalibration(hash, () => now);
+  const threshold = () => c.rejectionThreshold(config.model, binding, false);
+  for (const size of [100, NaN, Infinity]) c.observeOverflow(config.model, binding, false, size);
+  expect(threshold()).toBe(Infinity);
+  for (const size of [820000, 667000, 750000]) c.observeOverflow(config.model, binding, false, size);
+  c.observeAcceptance(config.model, binding, false, 532000);
+  expect(threshold()).toBe(633650);
+  expect(c.adjustment(config.model, binding)(667000)).toBe(667000);
+  expect(c.rejectionThreshold(config.model, binding, true)).toBe(Infinity);
+  expect(c.rejectionThreshold({ ...config.model, modelId: 'other' }, binding, false)).toBe(Infinity);
+  expect(c.rejectionThreshold(config.model, { ...binding, profileId: 'other' }, false)).toBe(Infinity);
+  c.observeAcceptance(config.model, binding, false, 667000);
+  expect(threshold()).toBe(Infinity);
+  c.observeOverflow(config.model, binding, false, 667000);
+  now += 30 * 60000;
+  expect(threshold()).toBe(Infinity);
+});
+
 async function replay(
   contextWindow: number,
   count: number,
   firstEstimate: number = raw.inputTokens,
   reported = usage.inputTokens,
+  rejectFirst = false,
 ) {
   const model = await inProcessModelFixture(nativeResponse());
   let estimate = firstEstimate;
+  let rejected = false;
   const gateway: ModelGateway = {
     ...model.gateway,
     async describe(ref) {
@@ -93,6 +139,12 @@ async function replay(
       return { ...result, capabilities: { ...result.capabilities, contextWindow } };
     },
     async execute(req, opts) {
+      if (rejectFirst && !rejected) {
+        rejected = true;
+        throw {
+          error: { code: 'context_overflow', message: 'Rejected', retryable: false, outcomeUnknown: false },
+        };
+      }
       const response = await model.gateway.execute(req, opts);
       return { ...response, usage: { ...usage, inputTokens: reported } };
     },
@@ -124,7 +176,9 @@ async function replay(
         config: runConfig,
       });
       await f.runtime.loop.drive(task.runId, new AbortController().signal);
-      expect((await f.store.stateReader.run(task.runId)).status).toBe('completed');
+      expect((await f.store.stateReader.run(task.runId)).status).toBe(
+        rejectFirst && !i ? 'failed' : 'completed',
+      );
       const attempts = await f.store.stateReader.modelAttempts(task.turnId);
       expect(attempts).toHaveLength(1);
       expect(attempts[0]!.request.budget.estimatedInputTokens).toBe(estimate);
@@ -139,6 +193,82 @@ async function replay(
     await f.close();
   }
 }
+
+it('trims optional history before repeating a rejected append across independent runs', async () => {
+  const model = await inProcessModelFixture(nativeResponse());
+  const calls: ModelRequest[] = [];
+  const gateway: ModelGateway = {
+    ...model.gateway,
+    async describe(ref) {
+      const info = await model.gateway.describe(ref);
+      return { ...info, capabilities: { ...info.capabilities, contextWindow: 640000 } };
+    },
+    async execute(req, opts) {
+      calls.push(req);
+      if (req.budget.estimatedInputTokens >= 450000)
+        throw {
+          error: { code: 'context_overflow', message: 'Rejected', retryable: false, outcomeUnknown: false },
+        };
+      return model.gateway.execute(req, opts);
+    },
+  };
+  const runConfig = {
+    ...config,
+    limits: { ...config.limits, maxTotalTokens: 2_000_000 },
+    compaction: { thresholdTokens: 470000, prewarm: false },
+  };
+  const f = await runtimeHarness({
+    providerGateway: gateway,
+    config: runConfig,
+    tokenCounter: {
+      estimate: async ({ responses }) => ({
+        ...raw,
+        inputTokens:
+          JSON.stringify(responses.fullInput).includes('older') &&
+          JSON.stringify(responses.fullInput).includes('required')
+            ? 450000
+            : 200000,
+      }),
+    },
+  });
+  try {
+    const { workspaceId } = await f.input();
+    for (let i = 0; i < 2; i++) {
+      const { sessionId } = (await f.runtime.handler.handle(randomUUID() as CommandId, {
+        type: 'session.create',
+        workspaceId,
+        title: 'learn-append-' + i,
+      })) as { sessionId: SessionId };
+      for (const text of ['older', 'required']) {
+        const task = await f.runtime.loop.submit({
+          commandId: randomUUID() as CommandId,
+          workspaceId,
+          sessionId,
+          content: [{ type: 'text', text }],
+          config: runConfig,
+        });
+        await f.runtime.loop.drive(task.runId, new AbortController().signal);
+        expect((await f.store.stateReader.run(task.runId)).status).toBe(
+          !i && text === 'required' ? 'failed' : 'completed',
+        );
+      }
+    }
+    expect(calls[1]!.responses.decision.kind).toBe('append');
+    expect(calls.map((c) => c.budget.estimatedInputTokens)).toEqual([200000, 450000, 200000, 200000]);
+    expect(JSON.stringify(calls.at(-1)!.responses.fullInput)).toContain('required');
+  } finally {
+    await f.close();
+  }
+});
+
+it('uses a definite overflow below the soft threshold to protect the next independent request', async () => {
+  const [event] = await replay(640000, 1, 450000, usage.inputTokens, true);
+  expect(event).toMatchObject({
+    trigger: 'budget',
+    estimatedInputTokens: raw.inputTokens,
+    thresholdTokens: 427500,
+  });
+});
 
 it('applies reported usage to a later independent request before the soft trigger', async () => {
   const count = process.env.SATURN_CALIBRATION_BENCH === '1' ? 30 : 1;
