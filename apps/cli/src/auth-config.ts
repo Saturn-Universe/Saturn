@@ -523,6 +523,7 @@ export async function renameProviderLogin(
   oldId: string,
   newId: string,
   env: NodeJS.ProcessEnv,
+  checkSnapshot?: () => Promise<void>,
 ): Promise<void> {
   await withUserConfigLock({ env, timeoutError: authConfigBusy }, async () => {
     const config = await readConfig(env);
@@ -546,6 +547,7 @@ export async function renameProviderLogin(
     for (const [name, ref] of Object.entries(tasks)) tasks[name] = rename(ref);
     validateProfileBindings(config, configuredProfiles(config));
     await validateProviderUpdate(config);
+    await checkSnapshot?.();
     await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
   });
 }
@@ -564,6 +566,7 @@ export async function removeProviderLogin(
   env: NodeJS.ProcessEnv,
   requireExisting = false,
   deactivate = false,
+  checkSnapshot?: () => Promise<void>,
 ): Promise<void> {
   await withUserConfigLock({ env, timeoutError: authConfigBusy }, async () => {
     const config = await readConfig(env);
@@ -594,6 +597,7 @@ export async function removeProviderLogin(
 
     if (keepConfig || !exists) {
       if (shared) throw new AuthError('其他服务仍在使用此密钥，无法单独移除密钥。');
+      await checkSnapshot?.();
       if (key) await commitAuthUpdate(env, key, undefined);
       return;
     }
@@ -613,6 +617,7 @@ export async function removeProviderLogin(
       if (typeof profile === 'string' && removed.has(profile.trim())) delete tasks[name];
     }
     await validateProviderUpdate(config);
+    await checkSnapshot?.();
     if (key && !shared) await commitAuthUpdate(env, key, undefined, config);
     else await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
     if (deactivate) {
@@ -738,7 +743,12 @@ export async function listProviderLogins(env: NodeJS.ProcessEnv, root: string, c
   });
 }
 
-export async function chooseDefault(profile: string, root: string, env: NodeJS.ProcessEnv) {
+export async function chooseDefault(
+  profile: string,
+  root: string,
+  env: NodeJS.ProcessEnv,
+  checkSnapshot?: () => Promise<void>,
+) {
   const { loadProviderConfiguration } = await import('@saturn-universe/runtime-host');
   await withUserConfigLock({ env, timeoutError: authConfigBusy }, async () => {
     const config = await readConfig(env);
@@ -755,6 +765,7 @@ export async function chooseDefault(profile: string, root: string, env: NodeJS.P
       throw new AuthError('请从用户配置中选择可用的模型。');
     config.default_profile = profile;
     await validateProviderUpdate(config);
+    await checkSnapshot?.();
     await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
   });
   const { catalog, environmentProfile, userProfileNames } = await loadProviderConfiguration(

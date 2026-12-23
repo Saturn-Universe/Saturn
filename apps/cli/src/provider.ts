@@ -309,6 +309,7 @@ export async function runProviderCommand(args: string[], options: ProviderOption
           : []),
       ].join('\n');
     };
+    let checkSnapshot: (() => Promise<void>) | undefined;
     if (!args.length && prompt) {
       const items = await profiles();
       print(renderProviders(items) || '还没有 AI 服务。');
@@ -331,7 +332,7 @@ export async function runProviderCommand(args: string[], options: ProviderOption
           )
         ]!;
       if (action === 'back') return;
-      if (action === 'remove') await preflightProviderWrite(env, root);
+      if (action === 'remove') checkSnapshot = await preflightProviderWrite(env, root);
       args = [action === 'edit' ? 'add' : action];
       if (action === 'edit' || action === 'remove') {
         const ids = [...new Set(items.filter((p) => p.removable).map((p) => p.id))];
@@ -345,7 +346,8 @@ export async function runProviderCommand(args: string[], options: ProviderOption
       }
     }
     const command = parseProviderArgs(args);
-    if (['use', 'rename', 'remove'].includes(command.action)) await preflightProviderWrite(env, root);
+    if (['use', 'rename', 'remove'].includes(command.action))
+      checkSnapshot ??= await preflightProviderWrite(env, root);
     switch (command.action) {
       case 'help':
         return result({ help: topicHelp('provider') }, topicHelp('provider'));
@@ -378,7 +380,7 @@ export async function runProviderCommand(args: string[], options: ProviderOption
           profile = items[index]!.profile;
         }
         if (command.action === 'use') {
-          const active = await chooseDefault(profile, root, env);
+          const active = await chooseDefault(profile, root, env, checkSnapshot);
           return result(
             { profile, active },
             active ? '已设置默认模型。' : '已设置用户默认模型，当前 Host 仍按其模型配置运行。',
@@ -421,12 +423,12 @@ export async function runProviderCommand(args: string[], options: ProviderOption
         return result({ profile, tested: true }, '模型连接测试通过。');
       }
       case 'remove':
-        await removeProviderLogin(providerId(command.id), command.keep, env);
+        await removeProviderLogin(providerId(command.id), command.keep, env, false, false, checkSnapshot);
         return result({ provider: command.id }, command.keep ? '已移除密钥。' : '已删除服务。');
       case 'rename': {
         const old = providerId(command.old);
         const provider = providerId(command.next);
-        await renameProviderLogin(old, provider, env);
+        await renameProviderLogin(old, provider, env, checkSnapshot);
         return result({ old, provider }, `已将服务 ${old} 重命名为 ${provider}。`);
       }
       case 'add': {

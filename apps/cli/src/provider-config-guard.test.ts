@@ -89,3 +89,20 @@ it('does not overwrite a concurrent config edit or change credentials', async ()
   expect(await readFile(file, 'utf8')).toBe(valid + '\n# concurrent');
   expect(await readFile(keys, 'utf8')).toBe('FIXTURE_KEY=private-sentinel');
 });
+it('rejects deleting a provider changed while its confirmation prompt is open', async () => {
+  await writeFile(file, valid);
+  const updated = valid.replace('example.invalid', 'other.invalid');
+  const question = vi
+    .fn()
+    .mockResolvedValueOnce('5')
+    .mockResolvedValueOnce('1')
+    .mockImplementationOnce(async () => {
+      await writeFile(file, updated);
+      return 'y';
+    });
+  await expect(
+    runProviderCommand([], { env, root: home, prompt: { question, close: vi.fn() }, writeLine: vi.fn() }),
+  ).rejects.toThrow('已变更');
+  expect(await readFile(file, 'utf8')).toBe(updated);
+  expect(await readFile(keys, 'utf8')).toBe('FIXTURE_KEY=private-sentinel');
+});
