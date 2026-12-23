@@ -13,6 +13,7 @@ import {
 import { createModelGateway, ProviderRegistry } from '@saturn-universe/model';
 import { resolveCredentialMap, userConfigPath } from '@saturn-universe/protocol';
 import { generateCompactionSummary } from '@saturn-universe/runtime';
+import { BackgroundCompaction } from '../packages/runtime/src/background-compaction.js';
 import {
   catalogRegistrations,
   parseProviderToml,
@@ -90,6 +91,10 @@ it.skipIf(
           }
         },
       };
+      if (process.env.SATURN_CONTEXT_SMOKE_REUSE === '1') {
+        await verifyRealReuse(name, traced, model, messages, attempts);
+        continue;
+      }
       const begin = performance.now();
       const result = await generateCompactionSummary(
         { gateway: traced, hash, id: randomUUID },
@@ -150,3 +155,110 @@ it.skipIf(
     }
   },
 );
+
+// Force only the pressure trigger. The model, history, compaction commit and
+// subsequent context assembly all run through the selected gateway and SQLite.
+async function verifyRealReuse(
+  name: string,
+  gateway: ModelGateway,
+  model: ReturnType<typeof profileModel>,
+  messages: string[],
+  attempts: readonly unknown[],
+) {
+  const { binding, capabilities } = await gateway.describe(model);
+  const options = {
+    prompt: messages.join('\n') + '\nRemember these project details. Reply only OK. No tools.',
+    providerGateway: gateway,
+    config: {
+      ...config,
+      model,
+      providerBinding: binding,
+      limits: { ...config.limits, maxModelAttempts: 2 },
+      retry: { ...config.retry, modelMaxAttemptsPerCall: 1 },
+    },
+    desiredOutputTokens: 1024,
+  };
+  const f = await runtimeHarness(options);
+  const worker = new BackgroundCompaction();
+  const signal = AbortSignal.timeout(240000);
+  try {
+    await f.runtime.loop.drive(f.task.runId, signal);
+    expect((await f.store.stateReader.run(f.task.runId)).status, 'history run').toBe('completed');
+    options.prompt = 'Keep the details on file. Reply only OK. No tools.';
+    const second = await f.submit();
+    await f.runtime.loop.drive(second.runId, signal);
+    expect((await f.store.stateReader.run(second.runId)).status, 'tail run').toBe('completed');
+    const { route } = await f.environment.load(second.runId);
+    const units = groupSurfaceUnits(
+      (await f.store.surfaceReader.read(route.agentSessionId)).items.filter((i) => i.active),
+    );
+    const tailBudget = units.slice(-2).reduce((n, u) => n + u.estimatedTokens, 1);
+    const input = {
+      route,
+      turnId: second.turnId,
+      binding,
+      contextWindow: capabilities.contextWindow,
+      config: options.config,
+      signal,
+      options: {
+        minRecentSteps: 1,
+        tailWindowRatio: tailBudget / capabilities.contextWindow,
+        summaryTimeoutMs: 90000,
+      },
+    };
+    let complete!: (reason: string) => void;
+    const prepared = new Promise<string>((resolve) => {
+      complete = resolve;
+    });
+    const deps = {
+      gateway,
+      hash,
+      id: randomUUID,
+      journal: f.runtime.journal,
+      state: f.store.stateReader,
+      surface: f.store.surfaceReader,
+      prewarmTrace: {
+        operationId: () => undefined,
+        finish: async (_cancelled: boolean, ready: boolean, reason?: string) =>
+          complete(ready ? 'ok' : (reason ?? 'failed')),
+      },
+    };
+    const before = attempts.length;
+    const start = performance.now();
+    worker.warm(deps, input, 75000, 80000);
+    expect(await prepared).toBe('ok');
+    const summaryMs = Math.round(performance.now() - start);
+    worker.finish(route.agentSessionId, second.turnId, true);
+    options.prompt =
+      'Return the original project identifier and the corrected final path. No tools or explanation.';
+    const third = await f.submit();
+    const current = await f.environment.load(third.runId);
+    const adoption = performance.now();
+    const outcome = await worker.ready(deps, {
+      ...input,
+      route: current.route,
+      turnId: third.turnId,
+      signal: AbortSignal.timeout(90000),
+    });
+    const adoptionMs = Math.round((performance.now() - adoption) * 100) / 100;
+    expect(outcome).toMatchObject({ compacted: true, replacedCount: 2 });
+    const summaryCalls = attempts.length - before;
+    expect(summaryCalls).toBe(1);
+    await f.runtime.loop.drive(third.runId, signal);
+    const last = (await f.store.stateReader.modelAttempts(third.turnId)).at(-1);
+    const answer =
+      last?.status === 'responded'
+        ? last.response.content.map((p) => (p.type === 'text' ? p.text : '')).join('')
+        : '';
+    const recovered = ['ORBIT-742', 'latest/final.csv'].every((fact) => answer.includes(fact));
+    console.log(JSON.stringify({ name, summaryMs, adoptionMs, summaryCalls, recovered }));
+    expect(recovered).toBe(true);
+    const saved = await f.store.surfaceReader.read(route.agentSessionId);
+    await f.reopen();
+    await f.store.rebuild();
+    expect((await f.store.surfaceReader.read(route.agentSessionId)).items).toEqual(saved.items);
+  } finally {
+    worker.close();
+    await f.close();
+  }
+}
