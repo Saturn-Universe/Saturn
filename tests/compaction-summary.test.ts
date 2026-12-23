@@ -1148,6 +1148,24 @@ it('journals both the failed primary and the actual fallback as summary attempts
     await f.close();
   }
 });
+it.each(['auth', 'invalid_request', 'unknown', 'content_filter'])(
+  'does not send the transcript to another provider after %s',
+  async (code) => {
+    const d = fallbackFixture();
+    if (code === 'content_filter') {
+      d.generate.mockImplementationOnce(generator([{ finishReason: 'content_filter', text: '' }]).generate);
+    } else {
+      d.generate.mockRejectedValueOnce(code === 'unknown' ? new Error('local failure') : { error: { code } });
+    }
+    const result = await generateCompactionSummary(d, {
+      ...summaryInput(longPrefix),
+      config: { ...config, summaryFallback },
+    });
+    expect(result.ok).toBe(false);
+    expect(d.generate).toHaveBeenCalledTimes(1);
+  },
+);
+
 it('reserves time for a fallback when the primary never settles', async () => {
   const d = fallbackFixture();
   d.generate.mockImplementationOnce(() => new Promise(() => {}));

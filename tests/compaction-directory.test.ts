@@ -94,15 +94,29 @@ async function local(items: SurfaceItem[]) {
 it('keeps a bounded searchable directory across large and repeated local compactions', async () => {
   const items = history(480);
   const summary = await local(items);
-  if (process.env.SATURN_DIRECTORY_BENCH)
+  if (process.env.SATURN_DIRECTORY_BENCH === '1') {
+    const times: number[] = [];
+    for (let i = 0; i < 36; i++) {
+      const started = performance.now();
+      const result = await local(items);
+      const elapsed = performance.now() - started;
+      expect(result === summary).toBe(true);
+      if (i >= 6) times.push(elapsed);
+    }
+    times.sort((a, b) => a - b);
     console.log(
       JSON.stringify({
+        digest: hash(items),
+        n: times.length,
+        p50Ms: times[14],
+        p95Ms: times[28],
         inputBytes: Buffer.byteLength(JSON.stringify(items)),
         summaryBytes: Buffer.byteLength(summary),
         ids: summary.match(/"tool_call_id":"read-/g)?.length,
         lookup: summary.includes('"tool_call_id":"index"'),
       }),
     );
+  }
   expect(summary).toContain('logs/log-479.txt');
   expect(summary).not.toContain('marker-');
   expect(Buffer.byteLength(summary.slice(summary.indexOf('Retained results:')))).toBeLessThan(1024);

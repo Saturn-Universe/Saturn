@@ -1049,8 +1049,8 @@ async function generateBoundSummary(
           return { ok: false, reason: 'summary_coverage_incomplete' };
         }
         if (failure?.code !== 'context_overflow') {
-          if (hasFallback && !(error instanceof RuntimeError))
-            return { ok: false, reason: 'summary_call_failed', retryElsewhere: true };
+          // Only recognized transport failures may change recipients. An
+          // authorization, validation or unexpected local error is terminal.
           throw error;
         }
         const smaller = correctingText || overflowAdapted ? undefined : narrow(plan, maxOutputTokens);
@@ -1085,6 +1085,8 @@ async function generateBoundSummary(
         .flatMap((part) => (part.type === 'text' ? [part.text] : []))
         .join('\n')
         .trim();
+      if (response.finishReason === 'content_filter' && hasFallback)
+        return { ok: false, reason: 'summary_call_failed' };
       const incomplete = response.finishReason !== 'stop' || response.toolCalls.length > 0;
       const reason = incomplete
         ? 'incomplete_summary'

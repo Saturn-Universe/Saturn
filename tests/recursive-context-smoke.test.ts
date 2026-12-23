@@ -1,3 +1,5 @@
+import { createToolResultReader } from '../apps/runtime-host/src/tool-result.js';
+import type { ToolBinding } from '@saturn-universe/core';
 import { readFile, mkdtemp, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -86,35 +88,40 @@ function batch(round: number) {
 }
 const profile = process.env.SATURN_RECURSIVE_PROFILE;
 const backup = process.env.SATURN_RECURSIVE_FALLBACK;
-it.skipIf(!profile || process.env.SATURN_ENABLE_REAL_PROVIDER_SMOKE !== '1')(
+async function realProvider() {
+  const env = { ...process.env, SATURN_HOME: process.env.SATURN_REAL_PROVIDER_HOME! };
+  if (!env.SATURN_HOME) throw Error('explicit SATURN_REAL_PROVIDER_HOME required');
+  const catalog = parseProviderToml(await readFile(userConfigPath(env), 'utf8'));
+  const registry = new ProviderRegistry();
+  for (const p of catalogRegistrations(catalog)) registry.register(p);
+  function resolve(name: string) {
+    const entry = catalog.profiles.find((p) => p.name === name && !p.pool);
+    if (!entry) throw Error('explicit single model required');
+    const model = profileModel(entry);
+    return { model, binding: registry.resolve(model).binding };
+  }
+  const { model, binding } = resolve(profile!);
+  const empty = await mkdtemp(path.join(tmpdir(), 'saturn-recursive-'));
+  const { values } = await resolveCredentialMap(empty, env).finally(() => rmdir(empty));
+  const gateway = createModelGateway(registry, {
+    resolve: async (ref) => {
+      const value = values.get(ref.slice(4));
+      if (!value) throw Error('missing credential');
+      return value;
+    },
+  });
+  return { gateway, model, binding, resolve };
+}
+const live = it.skipIf(!profile || process.env.SATURN_ENABLE_REAL_PROVIDER_SMOKE !== '1');
+live(
   'automatically adopts three successive 473k+ real summaries and answers from compacted history',
   { timeout: 2400000 },
   async () => {
-    const env = { ...process.env, SATURN_HOME: process.env.SATURN_REAL_PROVIDER_HOME! };
-    if (!env.SATURN_HOME) throw Error('explicit SATURN_REAL_PROVIDER_HOME required');
-    const catalog = parseProviderToml(await readFile(userConfigPath(env), 'utf8'));
-    const registry = new ProviderRegistry();
-    for (const p of catalogRegistrations(catalog)) registry.register(p);
-    function resolve(name: string) {
-      const entry = catalog.profiles.find((p) => p.name === name && !p.pool);
-      if (!entry) throw Error('explicit single model required');
-      const model = profileModel(entry);
-      return { model, binding: registry.resolve(model).binding };
-    }
-    const { model, binding } = resolve(profile!);
-    const empty = await mkdtemp(path.join(tmpdir(), 'saturn-recursive-'));
-    const { values } = await resolveCredentialMap(empty, env).finally(() => rmdir(empty));
-    const gateway = createModelGateway(registry, {
-      resolve: async (ref) => {
-        const value = values.get(ref.slice(4));
-        if (!value) throw Error('missing credential');
-        return value;
-      },
-    });
+    const { gateway, model, binding, resolve } = await realProvider();
     const log = (data: object) => console.log(JSON.stringify(data));
     let stage = '',
       round = -1;
-    const samples: { round: number; input: number; recursive: boolean }[] = [];
+    const samples: { round: number; input: number; recursive: boolean; accuracy: string }[] = [];
     // Pace the main transport to simulate a long-running foreground step. Only
     // the runtime can start a prewarm, decide its prefix and commit a candidate.
     async function pace(signal: AbortSignal) {
@@ -250,6 +257,7 @@ it.skipIf(!profile || process.env.SATURN_ENABLE_REAL_PROVIDER_SMOKE !== '1')(
         expect(seq).toBeGreaterThan(previous);
         previous = seq!;
         const sample = samples.filter((s) => s.round === round).at(-1);
+        expect(sample?.accuracy).toBe('reported');
         expect(sample?.input).toBeGreaterThan(473000);
         expect(sample?.recursive).toBe(round > 0);
         expect.soft(missing).toEqual([]);
@@ -276,6 +284,133 @@ it.skipIf(!profile || process.env.SATURN_ENABLE_REAL_PROVIDER_SMOKE !== '1')(
       log({ event: 'qa', total: questions.length, missed });
       expect(answers.length).toBe(questions.length);
       expect(missed).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  },
+);
+live(
+  'recovers a hidden line via the retained-result directory after automatic compaction and restart',
+  { timeout: 900000 },
+  async () => {
+    const { gateway, model, binding } = await realProvider();
+    const lines = Array.from({ length: 320 }, (_, i) => hash(['test', i]).slice(0, 20));
+    const expected = lines[133]!;
+    let reads = 0;
+    let retrieved = false;
+    const calls: string[] = [];
+    let current: Awaited<ReturnType<typeof runtimeHarness>>;
+    const reader = createToolResultReader({
+      read: (id) => current.store.toolReader.read(id),
+      pending: (id) => current.store.toolReader.pending(id),
+      approval: (id) => current.store.toolReader.approval(id),
+      resultIndex: (...args) => current.store.toolReader.resultIndex(...args),
+    });
+    const bindings: ToolBinding[] = [
+      {
+        definition: {
+          name: 'read_file',
+          version: '1',
+          description: 'Read synthetic audit lines from a log path.',
+          source: { kind: 'builtin' },
+          inputSchema: {
+            type: 'object',
+            properties: { path: { type: 'string' } },
+            required: ['path'],
+            additionalProperties: false,
+          },
+          concurrency: 'parallel',
+          effects: 'read',
+          supportsIdempotencyKey: false,
+          supportsReconcile: false,
+          timeoutMs: 5000,
+        },
+        handler: {
+          async invoke(input) {
+            reads++;
+            if (reads > 1 || (input as { path: string }).path !== 'logs/log-0123.txt')
+              throw Error('Unexpected file read');
+            return {
+              effect: 'none',
+              outcome: { status: 'success', content: [{ type: 'text', text: lines.join('\n') }] },
+            };
+          },
+        },
+      },
+      {
+        definition: reader.definition,
+        handler: {
+          async invoke(input, ctx) {
+            calls.push((input as { tool_call_id: string }).tool_call_id);
+            const result = await reader.handler.invoke(input, ctx);
+            retrieved ||= JSON.stringify(result.outcome).includes(expected);
+            return result;
+          },
+        },
+      },
+    ];
+    const options = {
+      prompt: '调用一次 read_file，读取 logs/log-0123.txt，然后只回答 ACK，不复述内容。',
+      bindings,
+      providerGateway: gateway,
+      tokenCounter: responsesTokenCounter,
+      desiredOutputTokens: 2048,
+      config: {
+        ...config,
+        model,
+        providerBinding: binding,
+        compaction: {
+          enabled: true,
+          prewarm: false,
+          thresholdTokens: 1000,
+          minRecentSteps: 1,
+          tailWindowRatio: 0,
+          minPrefixChars: 1024,
+        },
+      },
+    };
+    const f = await runtimeHarness(options);
+    current = f;
+    try {
+      const session = (await f.input()).agentSessionId;
+      async function turn(prompt?: string) {
+        if (prompt) options.prompt = prompt;
+        const task = prompt ? await f.submit() : f.task;
+        await f.runtime.loop.drive(task.runId, AbortSignal.timeout(270000));
+        const last = (await f.store.stateReader.modelAttempts(task.turnId)).at(-1);
+        if (last?.status !== 'responded') throw Error('no final answer');
+        return last.response.content
+          .map((p) => (p.type === 'text' ? p.text : ''))
+          .join('')
+          .trim();
+      }
+      expect(await turn()).toBe('ACK');
+      for (let i = 0; i < 2; i++) expect(await turn('只回复 ACK，不调用工具。')).toBe('ACK');
+      await f.reopen();
+      await f.store.rebuild();
+      const active = (await f.store.surfaceReader.read(session)).items.filter((i) => i.active);
+      const history = JSON.stringify(active);
+      expect(history.includes(COMPACTION_SUMMARY_MARKER)).toBe(true);
+      expect(history.includes('read_tool_result')).toBe(true);
+      expect(history.includes(expected)).toBe(false);
+      expect(calls).toHaveLength(0);
+      const answer = await turn(
+        '请用 read_tool_result 先按路径查询历史工具目录，再回查 logs/log-0123.txt 第 134 行的原文（从 1 开始计数）。禁止重新读取磁盘，只返回该行值。',
+      );
+      console.log({
+        model: model.providerId,
+        reads,
+        lookups: calls.length,
+        firstIndex: calls[0] === 'index',
+        exactFormat: answer === expected,
+        retrieved,
+      });
+      expect(reads).toBe(1);
+      expect(calls[0]).toBe('index');
+      expect(calls.length).toBeGreaterThanOrEqual(2);
+      expect(retrieved).toBe(true);
+      // The provider may add a label or Markdown around the single identifier.
+      expect(answer.match(/\b[a-f0-9]{20}\b/g)).toEqual([expected]);
     } finally {
       await f.close();
     }
