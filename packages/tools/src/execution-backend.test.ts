@@ -12,9 +12,10 @@ afterEach(() => {
 });
 
 it.runIf(process.platform === 'win32').each([
-  { taskkillExit: 0, effect: 'applied', terminationConfirmed: true },
-  { taskkillExit: 1, effect: 'unknown', terminationConfirmed: false },
-])('waits for a delayed Windows process exit after taskkill returns $taskkillExit', async (expected) => {
+  { taskkillExit: 0, retryExit: null, effect: 'applied', terminationConfirmed: true },
+  { taskkillExit: 1, retryExit: 0, effect: 'applied', terminationConfirmed: true },
+  { taskkillExit: 1, retryExit: 1, effect: 'unknown', terminationConfirmed: false },
+])('waits for Windows child exit after tree query $taskkillExit and retry $retryExit', async (expected) => {
   vi.useFakeTimers();
   const child = Object.assign(new EventEmitter(), {
     pid: 42,
@@ -23,7 +24,8 @@ it.runIf(process.platform === 'win32').each([
     kill: vi.fn(),
   });
   const taskkill = new EventEmitter();
-  spawn.mockReturnValueOnce(child).mockReturnValueOnce(taskkill);
+  const retry = new EventEmitter();
+  spawn.mockReturnValueOnce(child).mockReturnValueOnce(taskkill).mockReturnValueOnce(retry);
 
   const cwd = process.cwd();
   const observation = runBoundedHostProcess(
@@ -40,7 +42,10 @@ it.runIf(process.platform === 'win32').each([
   await vi.advanceTimersByTimeAsync(100);
   expect(spawn.mock.calls[1]?.[1]).toEqual(['/PID', '42', '/T', '/F']);
   taskkill.emit('close', expected.taskkillExit);
-  await vi.advanceTimersByTimeAsync(600);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(spawn).toHaveBeenCalledTimes(expected.retryExit === null ? 2 : 3);
+  if (expected.retryExit !== null) retry.emit('close', expected.retryExit);
+  await vi.advanceTimersByTimeAsync(500);
   child.exitCode = 1;
   child.emit('exit', child.exitCode, null);
   child.emit('close', child.exitCode, null);
@@ -53,5 +58,5 @@ it.runIf(process.platform === 'win32').each([
       data: { exitCode: 1, terminationConfirmed: expected.terminationConfirmed },
     },
   });
-  expect(child.kill).toHaveBeenCalledTimes(expected.taskkillExit === 0 ? 0 : 1);
+  expect(child.kill).toHaveBeenCalledTimes(expected.terminationConfirmed ? 0 : 1);
 });
