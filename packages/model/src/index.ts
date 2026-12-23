@@ -2,7 +2,7 @@ import { createRequire } from 'node:module';
 import { z } from 'zod';
 import { createOpenAI } from '@ai-sdk/openai';
 import { generateText, streamText, jsonSchema, stepCountIs, Output } from 'ai';
-import { Agent, EnvHttpProxyAgent } from 'undici';
+import { createProviderFetch } from './provider-fetch.js';
 import {
   NO_PROVIDER_CREDENTIAL,
   canonicalJson,
@@ -195,7 +195,7 @@ const sharedPools = new WeakMap<ProviderRegistry, Map<string, PoolRouter>>();
 export function createModelGateway(
   registry: ProviderRegistry,
   credentials: CredentialVault,
-  transport?: typeof fetch,
+  transportOverride?: typeof fetch,
   poolOwner: (model: ModelRef) => ProviderRegistry = () => registry,
   admission: false | ModelAdmissionOptions = {},
 ): ModelGateway & {
@@ -252,24 +252,7 @@ export function createModelGateway(
       },
     };
   }
-  const dispatchers = new Map<number, Agent | EnvHttpProxyAgent>();
-  const fetchFor = (connectTimeoutMs = 30_000): typeof fetch => {
-    if (transport) return transport;
-    let dispatcher = dispatchers.get(connectTimeoutMs);
-    if (!dispatcher) {
-      const proxyEnabled =
-        process.env.NODE_USE_ENV_PROXY === '1' || process.execArgv.includes('--use-env-proxy');
-      dispatcher = proxyEnabled
-        ? new EnvHttpProxyAgent({
-            connectTimeout: connectTimeoutMs,
-            requestTls: { timeout: connectTimeoutMs },
-            proxyTls: { timeout: connectTimeoutMs },
-          })
-        : new Agent({ connectTimeout: connectTimeoutMs });
-      dispatchers.set(connectTimeoutMs, dispatcher);
-    }
-    return (input, init) => fetch(input, { ...init, dispatcher } as RequestInit);
-  };
+  const fetchFor = createProviderFetch();
   async function prepare(
     request: ModelRequest,
     options: ModelInvocationOptions,
@@ -301,7 +284,7 @@ export function createModelGateway(
       request = { ...request, model: { ...request.model, modelId } };
       options = { ...options, promptCacheOnly: true };
     }
-    const fetchProvider = fetchFor(profile.connectTimeoutMs);
+    const fetchProvider = transportOverride ?? fetchFor(profile.baseURL, profile.connectTimeoutMs);
     const openCodeGo = isOpenCodeGoEndpoint(new URL(profile.baseURL));
     const transport: typeof fetch = async (input, init) => {
       const headers = new Headers(init?.headers);

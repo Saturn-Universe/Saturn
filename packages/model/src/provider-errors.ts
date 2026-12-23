@@ -13,11 +13,17 @@ export function transportFailure(error: unknown, details: ModelFailureDetails, s
   const causes: { code?: string; message: string }[] = [];
   const seen = new Set<unknown>();
   let underlyingCode: string | undefined;
+  let connecting = false;
   for (let cause = error; cause && typeof cause === 'object' && !seen.has(cause) && causes.length < 8; ) {
     seen.add(cause);
     const { code, message, cause: nested } = cause as { code?: unknown; message?: unknown; cause?: unknown };
     const safeCode = typeof code === 'string' && transportCode.test(code) ? code : undefined;
-    if (safeCode) underlyingCode = safeCode;
+    if (safeCode) {
+      underlyingCode = safeCode;
+      // Socket timeouts and resets can also happen after upload or mid-stream.
+      // Only override the phase for a confirmed connect syscall.
+      connecting = 'syscall' in cause && cause.syscall === 'connect';
+    }
     const redacted = providerDiagnostic(message, secrets, 4096);
     causes.push({
       ...(safeCode ? { code: safeCode } : {}),
@@ -33,7 +39,8 @@ export function transportFailure(error: unknown, details: ModelFailureDetails, s
       ...(underlyingCode && /^(ENOTFOUND|EAI_AGAIN)$/.test(underlyingCode)
         ? { phase: 'dns' as const }
         : underlyingCode &&
-            /^(ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|UND_ERR_CONNECT_TIMEOUT)$/.test(underlyingCode)
+            (connecting ||
+              /^(ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|UND_ERR_CONNECT_TIMEOUT)$/.test(underlyingCode))
           ? { phase: 'connect' as const }
           : {}),
       ...(causes.length ? { causes } : {}),

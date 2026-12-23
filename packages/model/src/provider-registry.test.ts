@@ -408,6 +408,24 @@ it('preserves the original nested fetch cause and exposes only filtered transpor
   await expect(f.execute()).rejects.toMatchObject({ cause, error: { code: 'transport', details } });
 });
 
+it.each([
+  ['ETIMEDOUT', 'connect', 'connect'],
+  ['ECONNRESET', 'connect', 'connect'],
+  ['ETIMEDOUT', 'read', 'awaiting_headers'],
+  ['UND_ERR_CONNECT_TIMEOUT', undefined, 'connect'],
+  ['UND_ERR_HEADERS_TIMEOUT', undefined, 'awaiting_headers'],
+  ['EAI_AGAIN', 'getaddrinfo', 'dns'],
+])('classifies %s from %s without leaking a destination', async (code, syscall, phase) => {
+  const cause = Object.assign(new Error('socket at https://private/fixture-secret'), { code, syscall });
+  const f = await streamingFixture({ fetchError: new TypeError('fetch failed', { cause }) });
+  const failed = await f.completion;
+  expect(failed).toMatchObject({
+    type: 'failed',
+    error: { code: 'transport', details: { phase, underlyingCode: code } },
+  });
+  expect(JSON.stringify(failed)).not.toMatch(/private|fixture-secret/);
+});
+
 it('retains a body transport failure after the first frame', async () => {
   const f = await streamingFixture();
   f.send(created);
