@@ -41,6 +41,19 @@ export function cliDisplay(
   return { width, paint, title, key, pathText };
 }
 
+export function idleDescription(status: Pick<HostStatusSnapshot, 'idleBlocker' | 'idleTimeoutMs'>) {
+  const labels = {
+    terminal: '终端已连接',
+    client: '客户端正在使用',
+    work: '任务执行或清理中',
+    approval: '等待审批',
+    recoverable: '有可恢复任务',
+    closing: '正在关闭',
+  };
+  if (status.idleBlocker) return labels[status.idleBlocker];
+  return status.idleTimeoutMs ? '空闲，超时 ' + status.idleTimeoutMs + ' ms 后退出' : '空闲，未设置自动退出';
+}
+
 export function formatStatus(status: HostStatusSnapshot, ui = cliDisplay()) {
   const profile = status.selectedProfile ?? status.defaultProfile;
   const version = typeof status.hostVersion === 'string' ? status.hostVersion : '—';
@@ -51,6 +64,9 @@ export function formatStatus(status: HostStatusSnapshot, ui = cliDisplay()) {
     ui.key('Profile', profile ?? '—'),
     ...(status.modelId ? [ui.key('Model', status.modelId)] : []),
     ...(status.hostPid ? [ui.key('PID', String(status.hostPid))] : []),
+    ...(status.lastActivityAt
+      ? [ui.key('Activity', status.lastActivityAt), ui.key('State', idleDescription(status))]
+      : []),
     ui.key('Epoch', String(status.epoch)),
     ui.key('Cursor', status.cursor),
     ...(version !== '—' && version !== SATURN_CLI_VERSION

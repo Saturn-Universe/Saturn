@@ -3112,6 +3112,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   );
   let windowTheme: string | undefined;
 
+  const shownReasoningAdjustments = new Set<string>();
   let telemetry: OrbitalTuiOptions['initialModel'] = {
     ...options.initialModel,
     hyperlinks: options.initialModel.hyperlinks ?? Boolean(stdout.isTTY && process.env.TERM !== 'dumb'),
@@ -5626,6 +5627,19 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         wasRunning = telemetry.activeRun,
         priorPhase = telemetry.hostPhase;
       telemetry = { ...telemetry, ...patch };
+      if (!telemetry.activeRun) shownReasoningAdjustments.clear();
+      else
+        for (const [member, agent] of Object.entries(patch.liveAgents ?? {})) {
+          const change = agent.reasoningAdjustment;
+          if (!change) continue;
+          const key = JSON.stringify([member, change]);
+          if (shownReasoningAdjustments.has(key)) continue;
+          shownReasoningAdjustments.add(key);
+          setEntryIn(feed, {
+            kind: 'system',
+            text: '推理强度已按模型能力调整 · ' + terminalText(member + ' · ' + change).slice(0, 160),
+          });
+        }
       if (!showChanges() && !reviewing) {
         if (wasEnabled) {
           changes.stop();

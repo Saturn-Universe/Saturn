@@ -353,6 +353,7 @@ export async function createSessionModeRuntime({
         ],
         hostEpoch: store.epoch,
       });
+      if (previousRef !== ref) priorMount?.runtime.worker.agent.invalidateCompaction(sessionId);
       priorMount?.sessions.delete(sessionId);
       target.sessions.add(sessionId);
       return { sessionId, mode: { ref, displayName, description }, cursor: receipt.lastPosition };
@@ -390,11 +391,16 @@ export async function createSessionModeRuntime({
     (refreshing ??= serialize(reconcile).finally(() => {
       refreshing = undefined;
     }));
-  const timer = snapshots
-    ? setInterval(() => {
+  // Status and admission reconcile on demand. Only pinned snapshots need
+  // background checks for credential revocation, including paused Runs.
+  let timer: NodeJS.Timeout | undefined;
+  snapshots?.watchUsage((active) => {
+    clearInterval(timer);
+    if (active && !closing)
+      timer = setInterval(() => {
         if (!closing) void refreshProviders().catch(() => {});
-      }, 1500).unref()
-    : undefined;
+      }, 1500).unref();
+  });
   function handle(request: HostProtocolRequest, signal?: AbortSignal) {
     const { command, commandId } = request;
     switch (command.type) {
@@ -450,6 +456,19 @@ export async function createSessionModeRuntime({
   return {
     refreshProviders,
     logger,
+    async idleBlocker() {
+      if (closing) return 'closing' as const;
+      if (approvalTimers.size) return 'approval' as const;
+      if (workerMounts.size || [...mounts.values()].some(({ runtime }) => runtime.hasActiveWork))
+        return 'work' as const;
+      const recoverable = await store.recoverableRuns();
+      if (!recoverable.length) return;
+      for (const id of recoverable) {
+        if ((await store.pendingApprovals(id)).some((call) => call.approval?.status === 'pending'))
+          return 'approval' as const;
+      }
+      return 'recoverable' as const;
+    },
     get hasActiveWork() {
       return [...mounts.values()].some(({ runtime }) => runtime.hasActiveWork);
     },
@@ -547,7 +566,12 @@ export async function createSessionModeRuntime({
           // Automatic exit must also leave paused runs and pending approvals available.
           if (
             runtimes.some(({ hasActiveWork }) => hasActiveWork) ||
-            (stillIdle && ((await store.recoverableRuns()).length > 0 || !stillIdle()))
+            (stillIdle &&
+              ((await store.recoverableRuns()).length > 0 ||
+                approvalTimers.size ||
+                workerMounts.size ||
+                runtimes.some(({ hasActiveWork }) => hasActiveWork) ||
+                !stillIdle()))
           )
             throw new RuntimeError('HOST_ACTIVE_RUNS', 'The Host still has active Runs');
           closing = true;

@@ -91,6 +91,10 @@ export interface HostStatusFields extends HostModelDisplay {
   readonly epoch: number;
   readonly cursor: string;
   readonly configSource?: string;
+  readonly idleTimeoutMs?: number;
+  readonly lastActivityAt?: string;
+  readonly idleBlocker?: 'terminal' | 'client' | 'work' | 'approval' | 'recoverable' | 'closing';
+  readonly idleWal?: { readonly busy: number; readonly log: number; readonly checkpointed: number };
   readonly exitPolicy?: 'if_idle' | 'shutdown';
   readonly launch?: {
     readonly configPathKey?: string;
@@ -183,6 +187,12 @@ const hostStatus = z.object({
   epoch: z.number().int().positive(),
   cursor: z.custom<string>(isEventPosition),
   configSource: z.string().optional(),
+  idleTimeoutMs: z.number().int().positive().optional(),
+  lastActivityAt: z.iso.datetime().optional(),
+  idleBlocker: z.enum(['terminal', 'client', 'work', 'approval', 'recoverable', 'closing']).optional(),
+  idleWal: z
+    .strictObject({ busy: z.number().int(), log: z.number().int(), checkpointed: z.number().int() })
+    .optional(),
   exitPolicy: z.enum(['if_idle', 'shutdown']).optional(),
   launch: z
     .object({

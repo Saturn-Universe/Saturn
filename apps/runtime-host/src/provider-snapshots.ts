@@ -174,6 +174,7 @@ export async function providerSnapshots(root: string, options: Options, secrets:
   const snapshots = new Map([[current.id, current]]);
   const users = new Map<RunId, { snapshot: string; providers: Set<string> }>();
   const pending = new Set<RunId>();
+  let onUsageChange: ((active: boolean) => void) | undefined;
   let generation = 1;
   let failed = false;
   function remember(snapshot: Snapshot) {
@@ -198,6 +199,10 @@ export async function providerSnapshots(root: string, options: Options, secrets:
     return selected;
   }
   return {
+    watchUsage(listener: (active: boolean) => void) {
+      onUsageChange = listener;
+      listener(users.size > 0);
+    },
     get current() {
       return current;
     },
@@ -214,6 +219,7 @@ export async function providerSnapshots(root: string, options: Options, secrets:
       if (!user) {
         user = { snapshot: model.providerSnapshot, providers: new Set() };
         users.set(runId, user);
+        if (users.size === 1) onUsageChange?.(true);
       }
       user.providers.add(model.providerId);
       // Recovery pins the original revision before checking its availability.
@@ -224,7 +230,7 @@ export async function providerSnapshots(root: string, options: Options, secrets:
           user.providers.add(member.providerId);
     },
     release(runId: RunId) {
-      users.delete(runId);
+      if (users.delete(runId) && !users.size) onUsageChange?.(false);
       pending.delete(runId);
       prune();
     },
@@ -286,6 +292,7 @@ export async function providerSnapshots(root: string, options: Options, secrets:
       }
     },
     close() {
+      onUsageChange = undefined;
       key.fill(0);
       for (const item of snapshots.values()) item.credentials.clear();
       snapshots.clear();

@@ -161,7 +161,7 @@ function replSubmission(
   if (reasoningEffort !== undefined) {
     config.responses = {
       storage: 'local_stateless',
-      ...(reasoningEffort && reasoningEffort !== 'off' ? { reasoning: { effort: reasoningEffort } } : {}),
+      ...(reasoningEffort ? { reasoning: { effort: reasoningEffort } } : {}),
     };
   }
   if (state.userMutatedDefaults?.has('workerEffort') && state.workerReasoningEffort !== undefined)

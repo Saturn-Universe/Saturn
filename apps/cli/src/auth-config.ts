@@ -19,6 +19,7 @@ import {
   userAuthCredentialsPath,
   userConfigPath,
   workspaceEnvPath,
+  workspaceConfigPath,
   type ProviderProtocol,
 } from '@saturn-universe/protocol';
 import { AuthError } from './cli-diagnostics.js';
@@ -33,6 +34,7 @@ import { atomicWriteText } from './config-file.js';
 import { withUserConfigLock } from './config-lock.js';
 
 interface LoginConfig {
+  readonly checkSnapshot?: (id?: string, credentialKey?: string) => Promise<void>;
   readonly explicitProtocol?: ProviderProtocol;
   readonly providerId: string;
   readonly baseUrl: string;
@@ -245,6 +247,41 @@ function updateCredential(text: string, key: string, value?: string): string {
     : '';
 }
 
+export async function preflightProviderWrite(env: NodeJS.ProcessEnv, root: string, discover?: string) {
+  const { loadProviderConfiguration } = await import('@saturn-universe/runtime-host');
+  const files = [userConfigPath(env), userAuthCredentialsPath(env), workspaceConfigPath(root)];
+  const snapshot = await Promise.all(files.map((file) => readOptional(file)));
+  await loadProviderConfiguration(root, undefined, env, undefined, discover ? { discover } : 'write');
+  return async (id?: string, credentialKey?: string) => {
+    const now = await Promise.all(files.map((file) => readOptional(file)));
+    if (!now.some((text, index) => text !== snapshot[index])) return;
+    if (id && credentialKey && snapshot[2] === now[2]) {
+      // Concurrent edits to unrelated settings or providers can be merged under the config lock.
+      const before = snapshot[0] ? parse(snapshot[0]) : {};
+      const after = now[0] ? parse(now[0]) : {};
+      const sameProvider =
+        JSON.stringify(own(table(before.providers), id)) === JSON.stringify(own(table(after.providers), id));
+      const sameKey =
+        parseDotenvText(snapshot[1] ?? '').get(credentialKey) ===
+        parseDotenvText(now[1] ?? '').get(credentialKey);
+      const unrelated = JSON.stringify(before) !== JSON.stringify(after);
+      if (
+        sameProvider &&
+        sameKey &&
+        unrelated &&
+        (!before.default_profile || before.default_profile === after.default_profile)
+      )
+        return;
+    }
+    throw new AuthError('设置期间配置或凭据已变更，请重新打开设置。');
+  };
+}
+
+async function validateProviderUpdate(config: TomlTable) {
+  const { parseProviderToml } = await import('@saturn-universe/runtime-host');
+  parseProviderToml(stringify(config), { source: 'user', purpose: 'write' });
+}
+
 const authConfigBusy = () => new AuthError('Another auth update is in progress in SATURN_HOME.');
 
 async function commitAuthUpdate(
@@ -278,10 +315,9 @@ export async function saveProviderLogin(
   root?: string,
 ): Promise<string[]> {
   const warnings: string[] = [];
-  // The REPL imports this module for the wizard. Keep Host dependencies out
-  // of ordinary sessions and load the validator before taking the write lock.
-  const { parseProviderToml } = await import('@saturn-universe/runtime-host');
+  const checkSnapshot = input.checkSnapshot ?? (await preflightProviderWrite(env, root ?? process.cwd()));
   await withUserConfigLock({ env, timeoutError: authConfigBusy }, async () => {
+    const lockedVersion = await readOptional(userConfigPath(env));
     const config = await readConfig(env);
     const providers = table(config.providers);
     if (
@@ -466,7 +502,10 @@ export async function saveProviderLogin(
     ) {
       config.default_profile = `${input.providerId}/${input.defaultModel ?? models[0]}`;
     }
-    parseProviderToml(stringify(config));
+    await validateProviderUpdate(config);
+    await checkSnapshot(input.providerId, credentialKey);
+    if ((await readOptional(userConfigPath(env))) !== lockedVersion)
+      throw new AuthError('设置期间配置已变更，请重试。');
     if (input.credentialRef) await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
     else await commitAuthUpdate(env, credentialKey, input.apiKey, config);
   });
@@ -506,6 +545,7 @@ export async function renameProviderLogin(
     const tasks = table(config.task_profiles);
     for (const [name, ref] of Object.entries(tasks)) tasks[name] = rename(ref);
     validateProfileBindings(config, configuredProfiles(config));
+    await validateProviderUpdate(config);
     await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
   });
 }
@@ -572,6 +612,7 @@ export async function removeProviderLogin(
     for (const [name, profile] of Object.entries(tasks)) {
       if (typeof profile === 'string' && removed.has(profile.trim())) delete tasks[name];
     }
+    await validateProviderUpdate(config);
     if (key && !shared) await commitAuthUpdate(env, key, undefined, config);
     else await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
     if (deactivate) {
@@ -640,6 +681,8 @@ export async function listProviderLogins(env: NodeJS.ProcessEnv, root: string, c
     root,
     configFile,
     env,
+    undefined,
+    'list',
   );
   const profiles = catalog?.profiles ?? [];
   if (!profiles.length) return [];
@@ -711,6 +754,7 @@ export async function chooseDefault(profile: string, root: string, env: NodeJS.P
     )
       throw new AuthError('请从用户配置中选择可用的模型。');
     config.default_profile = profile;
+    await validateProviderUpdate(config);
     await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
   });
   const { catalog, environmentProfile, userProfileNames } = await loadProviderConfiguration(

@@ -8,6 +8,8 @@ import {
   contextExtensionRefPattern,
   earlierDeadline,
   isLimited,
+  isTeamNotifyMessageId,
+  recordWorkerProgress,
   isTerminalRunEventType,
   isTerminalRunStatus,
   matchesOperatorResponse,
@@ -648,6 +650,12 @@ function applyEvent(s: ProjectionState, e: RuntimeEvent, hash: Hash): void {
     case 'run.team.message.sent':
     case 'run.team.message.read':
       projectTeamMessage(s, e, r);
+      if (e.type === 'run.team.message.sent' && isTeamNotifyMessageId(e.payload.messageId)) {
+        const { from, to, text } = e.payload;
+        const member = s.teams[e.scope.runId]?.members.find((m) => m.id === from);
+        if (member?.turnId && member.parent === to)
+          progressForWorker(s, member.turnId, e.occurredAt, () => hash(['report', text]));
+      }
       break;
     case 'run.search.started':
     case 'run.search.branch.created':
@@ -741,6 +749,18 @@ function applyEvent(s: ProjectionState, e: RuntimeEvent, hash: Hash): void {
   s.streams[key] = e.streamSeq;
   s.streamPositions[key] = e.position;
   s.through = e.position;
+}
+
+function progressForWorker(s: ProjectionState, id: Turn['id'], at: string, fingerprint: () => string) {
+  const turn = s.turns[id];
+  if (
+    turn?.status !== 'running' ||
+    !turn.workerProgress ||
+    s.memberships[`${turn.runId}:${turn.agentSessionId}`]?.config.workerSoftCheckpointOnce
+  )
+    return;
+  const progress = recordWorkerProgress(turn.workerProgress, at, fingerprint());
+  if (progress !== turn.workerProgress) s.turns[id] = { ...turn, workerProgress: progress };
 }
 
 function updateWorkerBudget(
@@ -1246,12 +1266,22 @@ function reduceTurnEvent(
         | undefined;
       const transportResumeRequestId = e.type === 'turn.resumed' ? terminal?.transportRequestId : undefined;
       const { pausedAt: _, ...previous } = t;
+      const membership = s.memberships[`${t.runId}:${t.agentSessionId}`];
+      const periodic =
+        membership?.role === 'worker' &&
+        (membership.config.workerSoftCheckpointMs ?? 0) > 0 &&
+        !membership.config.workerSoftCheckpointOnce &&
+        (membership.config.agentDepth ?? 1) === 1;
       s.turns[t.id] = {
         ...previous,
         status,
-        ...(e.type === 'turn.started' &&
-        s.memberships[`${t.runId}:${t.agentSessionId}`]?.config.workerSoftCheckpointOnce
-          ? { startedAt: e.payload.startedAt }
+        ...(e.type === 'turn.started' && (membership?.config.workerSoftCheckpointOnce || periodic)
+          ? {
+              startedAt: e.payload.startedAt,
+              ...(periodic
+                ? { workerProgress: { since: e.payload.startedAt, checkpointLevel: 0, recentResults: [] } }
+                : {}),
+            }
           : {}),
         ...(deadlineAt ? { deadlineAt } : {}),
         ...(e.type === 'turn.paused' ? { pausedAt: e.occurredAt } : {}),
@@ -1308,6 +1338,24 @@ function reduceTurnEvent(
           : t.inputMessageId !== m.id)
       )
         invalid('input does not match turn');
+      if (
+        m.runtimeReminder === 'worker_checkpoint' ||
+        (e.payload.steering && e.metadata.commandId.startsWith(`turn:${t.id}:soft-checkpoint:`))
+      ) {
+        const prior = t.workerProgress ?? {
+          since: t.startedAt ?? e.occurredAt,
+          checkpointLevel: 0,
+          recentResults: [],
+        };
+        s.turns[t.id] = {
+          ...t,
+          workerProgress: {
+            ...prior,
+            lastReminderAt: e.occurredAt,
+            checkpointLevel: e.payload.checkpointLevel ?? Math.min(3, prior.checkpointLevel + 1),
+          },
+        };
+      }
       if (e.payload.teamReportIds) {
         const ids = e.payload.teamReportIds;
         const team = s.teams[m.runId];
@@ -1857,6 +1905,18 @@ function reduceToolEvent(
       )
         invalid('failure settlement differs from observation');
       s.calls[call.call.id] = { ...call, result, status: 'settled' };
+      // Notifications count once at durable delivery. Poll identifiers and
+      // timestamps are not progress; only changed output or state is.
+      if (
+        result.outcome.status === 'success' &&
+        !['team_notify_parent', 'team_wait'].includes(call.call.toolName)
+      ) {
+        const { toolName, arguments: args } = call.call;
+        const { data, content } = result.outcome;
+        progressForWorker(s, call.turnId, e.occurredAt, () =>
+          hash(toolName === 'read_process' ? [toolName, content] : [toolName, args, data ?? content]),
+        );
+      }
       r = { ...r!, unresolvedCallIds: r!.unresolvedCallIds.filter((id) => id !== call.call.id) };
       break;
     }

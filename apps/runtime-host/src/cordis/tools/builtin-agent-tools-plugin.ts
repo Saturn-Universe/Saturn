@@ -61,6 +61,7 @@ export function createBuiltinAgentToolsPlugin(
   spawnWorkerChildren?: SpawnWorkerChildren,
   inspectTool?: ToolBinding,
   configTool?: ToolBinding,
+  requiresWorkspace?: (modeRef: string) => boolean | undefined,
 ) {
   return {
     name: 'builtin-agent-tools',
@@ -112,6 +113,8 @@ export function createBuiltinAgentToolsPlugin(
               depth,
               maxDepth: env.config.teamMaxDepth ?? 1,
               modeRef: env.config.modeRef,
+              ...(requiresWorkspace ? { requiresWorkspace } : {}),
+              workSubpath: env.config.team?.members.find((member) => member.id === memberId)?.workSubpath,
               ...(env.config.teamMaxActiveDepth1 !== undefined
                 ? { maxActiveDepth1: env.config.teamMaxActiveDepth1 }
                 : {}),

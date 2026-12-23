@@ -101,6 +101,7 @@ function summaryInput(
 export type { AutoCompactionOptions } from '@saturn-universe/core';
 
 export interface PreflightSummaryPlan {
+  readonly artifactIndex?: string;
   readonly units: readonly SurfaceUnit[];
   readonly items: readonly SurfaceItem[];
   readonly transcript: string;
@@ -217,6 +218,7 @@ export function resolveAutoCompactionOptions(
   const cfg = typeof options === 'object' ? options : {};
   return {
     enabled: options !== false && cfg.enabled !== false,
+    prewarm: cfg.prewarm !== false,
     thresholdTokens: cfg.thresholdTokens ?? Number.MAX_SAFE_INTEGER,
     thresholdRatio: cfg.thresholdRatio ?? DEFAULT_COMPACTION_THRESHOLD_RATIO,
     maxHeadroomTokens: cfg.maxHeadroomTokens ?? DEFAULT_COMPACTION_MAX_HEADROOM_TOKENS,
@@ -238,6 +240,7 @@ export function serializeItemsForSummary(
   const lines: string[] = [];
   for (const { message } of items) {
     if (message.role === 'user') {
+      if (message.runtimeReminder) continue;
       const text = message.content
         .map((part) => (part.type === 'text' ? part.text : `[${part.type}]`))
         .join('\n')
@@ -500,6 +503,7 @@ async function retainCompletedPrefix(
     const lines: string[] = [];
     const calls = new Map<ToolCallId, string>();
     for (const { message, sourceEventId } of source.items) {
+      if (message.role === 'user' && message.runtimeReminder) continue;
       if (
         !sourceEventId ||
         message.turnId !== first.message.turnId ||
@@ -578,6 +582,43 @@ async function retainCompletedPrefix(
   };
 }
 
+// Derive the index only from the delta actually covered by this plan, never from
+// superseded history, hidden tool output, the protected tail or arbitrary shell text.
+function incrementalArtifacts(items: readonly SurfaceItem[], pruned?: ReadonlySet<ToolCallId>) {
+  if (!items[0] || !isPriorHandoff(items[0])) return;
+  const paths = new Map<ToolCallId, string>();
+  const latest = new Map<string, ToolCallId>();
+  for (const { message } of items) {
+    if (message.role === 'assistant') {
+      for (const call of message.toolCalls) {
+        if (!['write_file', 'edit_file'].includes(call.toolName) || call.arguments.kind !== 'json') continue;
+        const args = call.arguments.value;
+        if (
+          !args ||
+          typeof args !== 'object' ||
+          !('path' in args) ||
+          typeof args.path !== 'string' ||
+          !args.path ||
+          args.path.length > 512
+        )
+          continue;
+        paths.set(call.id, args.path);
+      }
+    } else if (message.role === 'tool') {
+      const { toolCallId, effect, outcome } = message.result;
+      const path = paths.get(toolCallId);
+      if (!path || pruned?.has(toolCallId) || effect !== 'applied' || outcome.status !== 'success') continue;
+      latest.delete(path);
+      latest.set(path, toolCallId);
+    }
+  }
+  if (!latest.size) return;
+  return (
+    'Recent successful file changes (historical): ' +
+    canonicalJson([...latest].slice(-16).map(([path, tool_call_id]) => ({ path, tool_call_id })))
+  );
+}
+
 export function preparePreflightSummaryPlan(
   units: readonly SurfaceUnit[],
   summaryContextWindow: number,
@@ -600,11 +641,13 @@ export function preparePreflightSummaryPlan(
 
   for (;;) {
     const items = candidateUnits.flatMap((unit) => unit.items);
+    const artifactIndex = incrementalArtifacts(items, prunedToolCallIds);
     const transcript = requireSections
       ? summarySources(candidateUnits)
           .map(({ items }, index) =>
             JSON.stringify({
               source: index + 1,
+              ...(index === 0 && artifactIndex ? { artifactIndex } : {}),
               transcript: serializeItemsForSummary(items, undefined, prunedToolCallIds),
             }),
           )
@@ -614,7 +657,15 @@ export function preparePreflightSummaryPlan(
     const estimatedTokens = estimateResponsesInputTokens({ responses, tools: [] });
     const rawPrefixChars = candidateUnits.reduce((sum, unit) => sum + unit.estimatedChars, 0);
     if (estimatedTokens <= safeBudgetTokens) {
-      return { units: candidateUnits, items, transcript, rawPrefixChars, estimatedTokens, halvings };
+      return {
+        units: candidateUnits,
+        items,
+        transcript,
+        rawPrefixChars,
+        estimatedTokens,
+        halvings,
+        ...(artifactIndex ? { artifactIndex } : {}),
+      };
     }
     // Keep an oversized unit active rather than replacing text the summarizer did not see.
     if (halvings >= maxHalvings || candidateUnits.length <= 1) return undefined;
@@ -647,6 +698,7 @@ export async function generateCompactionSummary(
     readonly prunedToolCallIds?: readonly ToolCallId[] | undefined;
     readonly signal: AbortSignal;
     readonly deadline?: number;
+    readonly binding?: RunConfig['providerBinding'];
     readonly isTurnComplete?: (turnId: TurnId) => Promise<boolean>;
     readonly options?: Pick<
       AutoCompactionOptions,
@@ -678,6 +730,8 @@ export async function generateCompactionSummary(
     const { binding, capabilities } = await waitForOperation(signal, () =>
       deps.gateway.describe(input.config.model),
     );
+    if (input.binding && deps.hash(input.binding) !== deps.hash(binding))
+      return { ok: false, reason: 'summary_call_failed' };
     const { contextWindow, responses: responseCapabilities } = capabilities;
     const { instructionPlacement: placement, reasoningModel, reasoningEfforts } = responseCapabilities;
     const firstOutput = Math.min(
@@ -769,6 +823,8 @@ export async function generateCompactionSummary(
       if (remaining < 1) return { ok: false, reason: 'summary_timeout' };
       if (attempt > 10) return { ok: false, reason: 'summary_call_failed' };
       const sources = summarySources(plan.units);
+      if (sources.length === 1 && isPriorHandoff(sources[0]!.items[0]!))
+        return { ok: false, reason: 'no_safe_prefix' };
       const { userPrompt, responses } = summaryInput(plan.transcript, placement, jsonProtocol && !structured);
       const estimatedInputTokens = estimateResponsesInputTokens({ responses, tools: [] });
       const fullInputDigest = deps.hash(responses.fullInput);
@@ -930,11 +986,12 @@ export async function generateCompactionSummary(
             continue;
           }
 
-          if (sources.length === 1 && isPriorHandoff(sources[0]!.items[0]!))
-            return { ok: false, reason: 'summary_coverage_incomplete' };
           if (requireSections) {
-            summary = renderSummarySections(sources, parsed);
-            renderAbridged = () => renderSummarySections(sources, parsed, true);
+            const render = (abridged: boolean) =>
+              renderSummarySections(sources, parsed, abridged) +
+              (plan.artifactIndex ? '\n\n' + quoteHistory(plan.artifactIndex) : '');
+            summary = render(false);
+            renderAbridged = () => render(true);
           } else summary = parsed[0]!;
         }
         const originalTokens = estimateSummaryPayloadTokens(
@@ -1016,6 +1073,7 @@ type AutoCompactionInput = {
   readonly deadline?: number;
   readonly localOnly?: boolean;
   readonly canReadToolResults?: boolean;
+  readonly binding?: RunConfig['providerBinding'];
 };
 
 export interface AutoCompactionCandidate {
@@ -1033,14 +1091,11 @@ function prefixIdentity(hash: Hash, surface: SessionSurface, prefix: readonly Su
   const calls = new Set<ToolCallId>(
     prefix.flatMap(({ message }) => (message.role === 'tool' ? [message.result.toolCallId] : [])),
   );
+  const emergency = (surface.prunedEmergencyToolCallIds ?? []).filter((id) => calls.has(id)).sort();
   return hash({
     items: prefix.map(({ message, sourceEventId }) => ({ message, sourceEventId })),
     prunedToolCallIds: (surface.prunedToolCallIds ?? []).filter((id) => calls.has(id)).sort(),
-    ...(surface.prunedEmergencyToolCallIds?.length
-      ? {
-          prunedEmergencyToolCallIds: surface.prunedEmergencyToolCallIds.filter((id) => calls.has(id)).sort(),
-        }
-      : {}),
+    ...(emergency.length ? { prunedEmergencyToolCallIds: emergency } : {}),
     prunedToolImageCallIds: (surface.prunedToolImageCallIds ?? []).filter((id) => calls.has(id)).sort(),
   });
 }
@@ -1090,6 +1145,7 @@ export async function prepareAutoCompaction(
         runId: input.route.runId,
         turnId: input.turnId,
         config: input.config,
+        binding: input.binding ?? input.config.providerBinding,
         units: selected.units,
         prunedToolCallIds,
         signal: input.signal,
@@ -1142,13 +1198,21 @@ export async function commitAutoCompaction(
     const surface = await deps.surface.read(route.agentSessionId);
     const active = surface.items.filter((item) => item.active);
     const prefix = active.slice(0, candidate.replacedCount);
+    const included = new Set(prefix.map((item) => item.message.id));
+    const results = new Set(
+      prefix.flatMap(({ message }) => (message.role === 'tool' ? [message.result.toolCallId] : [])),
+    );
     if (
       surface.agentSessionId !== route.agentSessionId ||
       surface.lastStreamSeq < preparedSurfaceSeq ||
       prefix.length === 0 ||
       prefix.length !== candidate.replacedCount ||
       surface.pendingRequestIds.length > 0 ||
-      surface.groups.some((group) => !group.complete) ||
+      surface.groups.some(
+        (group) =>
+          !group.complete ||
+          group.callIds.some((id) => included.has(group.assistantMessageId) !== results.has(id)),
+      ) ||
       prefixIdentity(deps.hash, surface, prefix) !== sourceIdentity
     )
       return { compacted: false, reason: 'stale_candidate' };

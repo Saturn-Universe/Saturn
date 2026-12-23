@@ -145,6 +145,7 @@ export async function driveTeam(
   const processedMainSpawnTurns = new Set<TurnId>();
   let lastMainActivityAt = Date.now();
   const heartbeat = createCoordinatorWatchdog();
+  const observedReminders = new Map<TurnId, string>();
   let captureBaseline = true;
   let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
   let driverError: { cause: unknown } | undefined;
@@ -923,6 +924,7 @@ export async function driveTeam(
                 })
                 .join('\n');
             let taskText: string;
+            let watchdog = false;
             if (member.id === teamRootId) {
               const hasFailureReport = directReports.some(
                 ({ text }) => text.includes('"status":"failed"') || text.includes('reached its'),
@@ -945,9 +947,24 @@ export async function driveTeam(
                   'Review the update(s) above, run any needed coordination or verification (or call spawn_team with new member IDs to backfill freed slots), and end your turn with no further tool calls to return to Idle / Watching mode until the next event.',
                 ].join('\n')}`;
               } else if (asyncCoordinator && activeWorkers.length > 0 && unreadReports.length === 0) {
+                watchdog = true;
                 const idleSec = Math.round(Math.max(0, Date.now() - lastMainActivityAt) / 1000);
+                // Share one coordinator wake. Reports and blockers use the inbox
+                // above and never wait for this observation window.
+                const turnsById = new Map(existingTurns.map((t) => [t.id, t]));
+                const stalled = activeWorkers.flatMap((worker) => {
+                  const id = worker.turnId;
+                  if (!id) return [];
+                  const reminder = turnsById.get(id)?.workerProgress?.lastReminderAt;
+                  if (!reminder || reminder === observedReminders.get(id)) return [];
+                  observedReminders.set(id, reminder);
+                  return [worker.id];
+                });
                 taskText = [
                   `${BACKGROUND_CONTEXT_PREFIX}Coordinator Watchdog Heartbeat (${idleSec}s since last coordinator activity)`,
+                  ...(stalled.length
+                    ? [`Workers with a new progress checkpoint: ${stalled.join(', ')}.`]
+                    : []),
                   `Active workers (${activeWorkers.length}):`,
                   formatActiveWorkersList(),
                   '',
@@ -995,6 +1012,7 @@ export async function driveTeam(
                   runId,
                   turnId: turn.id,
                   role: 'user',
+                  ...(watchdog ? { runtimeReminder: 'coordinator_watchdog' as const } : {}),
                   content: [{ type: 'text', text: taskText }],
                 },
               }),

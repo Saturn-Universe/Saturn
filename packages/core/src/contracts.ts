@@ -331,6 +331,13 @@ export interface RunConfig {
   readonly toolSetVersion: string;
   readonly streamText?: boolean;
   readonly workerReasoningEffort?: string;
+  readonly reasoningResolution?: {
+    readonly role: 'main' | 'worker';
+    readonly source: 'explicit' | 'mode' | 'run_defaults' | 'profile' | 'automatic' | 'inherited';
+    readonly requested?: string;
+    readonly supported: readonly string[];
+    readonly effective?: string;
+  };
   /** Local worker default bound to the same Provider catalog as the main model. */
   readonly workerModel?: ModelRef;
   readonly workerReasoningDefaults?: {
@@ -569,6 +576,7 @@ export interface RetryPolicy {
   readonly transportMaxDelayMs?: number;
 }
 export interface AutoCompactionOptions {
+  readonly prewarm?: boolean;
   readonly thresholdTokens?: number;
   readonly enabled?: boolean;
   readonly thresholdRatio?: number;
@@ -611,7 +619,14 @@ export type RuntimeTimingLimits = Pick<
 
 export const turnStatuses = ['queued', 'running', 'paused', 'completed', 'failed', 'interrupted'] as const;
 export type TurnStatus = (typeof turnStatuses)[number];
+export interface WorkerProgress {
+  readonly since: ISODateTime;
+  readonly checkpointLevel: number;
+  readonly lastReminderAt?: ISODateTime;
+  readonly recentResults: readonly string[];
+}
 export interface Turn {
+  readonly workerProgress?: WorkerProgress;
   readonly completionContinuation?: true;
   readonly id: TurnId;
   readonly runId: RunId;
@@ -694,6 +709,7 @@ export interface MessageBase {
   readonly turnId: TurnId;
 }
 export interface UserMessage extends MessageBase {
+  readonly runtimeReminder?: 'worker_checkpoint' | 'coordinator_watchdog' | 'model_recovery';
   readonly role: 'user';
   readonly content: readonly ContentPart[];
 }
@@ -1030,7 +1046,9 @@ export interface EventDataMap {
     readonly message: UserMessage;
     readonly deliveryKey?: string;
     readonly steering?: true;
-    readonly steeringSource?: 'main';
+    readonly steeringSource?: 'main' | 'user' | 'system' | 'unknown';
+    readonly steeringId?: string;
+    readonly checkpointLevel?: number;
     readonly teamReportIds?: readonly string[];
   };
   'message.assistant.added': { readonly message: AssistantMessage; readonly requestId: RequestId };
@@ -1665,7 +1683,13 @@ export type ModelErrorCode =
   | 'native_capture_limit'
   | 'MODEL_STREAM_INCOMPLETE'
   | 'profile_mismatch';
+export interface SteeringCause {
+  readonly source: 'user' | 'parent' | 'system' | 'unknown';
+  readonly commandId?: string;
+  readonly deliveryKey?: string;
+}
 export interface ModelError {
+  readonly steering?: SteeringCause;
   readonly pool?: {
     readonly member: number;
     readonly alternateAvailable: boolean;
@@ -1767,6 +1791,7 @@ export const liveAgentPhases = [
 ] as const;
 
 export type LiveAgentTelemetry = AgentContextMetrics & {
+  readonly reasoningAdjustment?: string;
   readonly activityStage?: 'pruning' | 'retaining' | 'waiting' | 'queued' | 'summary' | 'backoff';
   readonly memberId: string;
   readonly agentSessionId: AgentSessionId;
@@ -2486,6 +2511,7 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
       | 'toolSnapshot'
       | 'pluginBindings'
       | 'checkpoint'
+      | 'reasoningResolution'
       | 'workerReasoningDefaults'
       | 'workerModel'
       | 'workerLimits'

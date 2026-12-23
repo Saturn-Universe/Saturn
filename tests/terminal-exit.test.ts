@@ -121,3 +121,96 @@ it('guards managed shutdown with PID, epoch and live TUI leases even on keep-ali
     await dispatch.close();
   }
 });
+
+it.each(['reconnect', 'mutation', 'epoch'] as const)(
+  'invalidates an expiring idle shutdown on %s',
+  async (scenario) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const shutdown = vi.fn();
+    let owned = true;
+    const client = new AbortController();
+    let resolve!: () => void;
+    const barrier = new Promise<void>((done) => {
+      resolve = done;
+    });
+    const prepareIdleShutdown = vi.fn(async (eligible?: () => boolean) => {
+      await barrier;
+      if (!eligible?.()) throw new RuntimeError('HOST_BUSY', 'changed');
+    });
+    const checkpoint = vi.fn(async () => ({ busy: 0, log: 13, checkpointed: 12 }));
+    const dispatch = createCommandDispatch({
+      epoch: 4,
+      shutdown,
+      prepareIdleShutdown,
+      execute: async () => null,
+      status: () => ({ epoch: 4 }) as HostStatusSnapshot,
+      idle: {
+        timeoutMs: 100,
+        ownsEpoch: (e) => owned && e === 4,
+        blocker: async () => undefined,
+        checkpoint,
+        failed: vi.fn(),
+      },
+    });
+    try {
+      dispatch.activity();
+      await vi.advanceTimersByTimeAsync(201);
+      expect(prepareIdleShutdown).toHaveBeenCalledOnce();
+      expect(checkpoint).toHaveBeenCalledOnce();
+      let mutation;
+      if (scenario === 'epoch') owned = false;
+      else if (scenario === 'reconnect') await dispatch.submit(decodeCommand(frame('open')), client.signal);
+      else
+        mutation = dispatch.submit(
+          decodeCommand(
+            JSON.stringify({
+              protocolVersion: 1,
+              requestId: randomUUID(),
+              commandId: randomUUID(),
+              command: { type: 'workspace.create', rootUri: 'file:///example' },
+            }),
+          ),
+          client.signal,
+        );
+      resolve();
+      await mutation;
+      await vi.advanceTimersByTimeAsync(500);
+      await tick();
+      expect(shutdown).not.toHaveBeenCalled();
+      if (scenario !== 'epoch') {
+        client.abort();
+        await vi.advanceTimersByTimeAsync(201);
+        await tick();
+        expect(shutdown).toHaveBeenCalledOnce();
+      }
+    } finally {
+      resolve();
+      await dispatch.close();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it('does a single idle checkpoint without opting into shutdown', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const shutdown = vi.fn();
+  const checkpoint = vi.fn(async () => ({ busy: 0, log: 10, checkpointed: 10 }));
+  const dispatch = createCommandDispatch({
+    epoch: 1,
+    shutdown,
+    status: () => ({ epoch: 1 }) as HostStatusSnapshot,
+    execute: vi.fn(),
+    prepareIdleShutdown: vi.fn(),
+    idle: { ownsEpoch: () => true, blocker: async () => undefined, checkpoint, failed: vi.fn() },
+  });
+  try {
+    dispatch.activity();
+    await vi.advanceTimersByTimeAsync(600000);
+    expect(checkpoint).toHaveBeenCalledOnce();
+    expect(shutdown).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    await dispatch.close();
+    vi.useRealTimers();
+  }
+});

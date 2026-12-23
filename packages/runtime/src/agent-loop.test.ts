@@ -60,6 +60,10 @@ describe('workerSoftCheckpointMs reminder', () => {
     stepClockMs: readonly number[],
     options?: {
       failSoftCheckpoint?: boolean;
+      progress?: boolean;
+      checkpointMs?: number;
+      restoredProgress?: Turn['workerProgress'];
+      interruptFirst?: 'delivery' | 'parent' | 'unknown';
       steerAt?: 'model' | 'tool';
       withdraw?: boolean;
       oneSoftCheckpoint?: true;
@@ -82,15 +86,16 @@ describe('workerSoftCheckpointMs reminder', () => {
       modeRef: 'review@1',
       model: { providerId: 'fixture', modelId: 'fixed', profileRef: 'prof' },
       agentDepth,
-      workerSoftCheckpointMs: 900_000,
+      workerSoftCheckpointMs: options?.checkpointMs ?? 900_000,
       ...(options?.thresholdTokens ? { compaction: { thresholdTokens: options.thresholdTokens } } : {}),
       ...(options?.oneSoftCheckpoint ? { workerSoftCheckpointOnce: true } : {}),
       policyVersion: 'default-v1' as RunConfig['policyVersion'],
       toolSetVersion: '1',
       limits: {
-        maxModelAttempts: 10,
-        maxToolCalls: 10,
-        maxSteps: 10,
+        maxModelAttempts: 120,
+        subagentMaxModelAttempts: 120,
+        maxToolCalls: 120,
+        maxSteps: 250,
         maxTotalTokens: 100_000,
         wallTimeMs: 0,
         modelTimeoutMs: 10_000,
@@ -107,6 +112,8 @@ describe('workerSoftCheckpointMs reminder', () => {
       inputMessageId: 'msg-in' as MessageId,
       ordinal: 1,
       status: 'running',
+      startedAt: nowIso(),
+      ...(options?.restoredProgress ? { workerProgress: options.restoredProgress } : {}),
     };
     const attempts: ModelAttemptState[] = [];
     const appended: EventIntent[] = [];
@@ -187,13 +194,32 @@ describe('workerSoftCheckpointMs reminder', () => {
       async execute(request, invocation): Promise<ModelResponse> {
         options?.beforeModel?.();
         invokeCount += 1;
-        if (invokeCount === 1) {
+        if (invokeCount < stepClockMs.length) {
           if (options?.steerAt === 'model') {
+            const interrupt = () =>
+              loop.interruptForDelivery(
+                agentSessionId,
+                options.interruptFirst === 'unknown'
+                  ? undefined
+                  : {
+                      kind: 'steer',
+                      status: 'accepted',
+                      actor: { kind: 'user', id: 'local' },
+                      agentSessionId,
+                      commandId: 'local-user',
+                      key: 'delivery-id',
+                      memberId: 'w1',
+                      content: 'New instruction',
+                      position: '1' as EventPosition,
+                    },
+              );
+            if (options.interruptFirst === 'delivery' || options.interruptFirst === 'unknown') interrupt();
             await steerWorker();
+            if (options.interruptFirst === 'parent') interrupt();
             expect(invocation.signal.aborted).toBe(true);
             invocation.signal.throwIfAborted();
           }
-          clockIdx = 1;
+          clockIdx = invokeCount;
           return {
             requestId: request.id,
             providerResponseId: 'resp-1',
@@ -249,6 +275,8 @@ describe('workerSoftCheckpointMs reminder', () => {
           expect(order).not.toContain('steering recorded');
           order.push('tool batch settled');
         }
+        if (options?.progress)
+          turn = { ...turn, workerProgress: { since: nowIso(), checkpointLevel: 0, recentResults: [] } };
         return { status: 'settled', callIds: [] };
       },
       async recover() {
@@ -353,6 +381,19 @@ describe('workerSoftCheckpointMs reminder', () => {
           for (const ev of events) {
             if (ev.type === 'message.user.added' && ev.payload.steeringSource === 'main')
               order.push('steering recorded');
+            if (
+              ev.type === 'message.user.added' &&
+              ev.payload.message.runtimeReminder === 'worker_checkpoint'
+            )
+              turn = {
+                ...turn,
+                workerProgress: {
+                  since: turn.workerProgress?.since ?? turn.startedAt!,
+                  checkpointLevel: ev.payload.checkpointLevel!,
+                  lastReminderAt: nowIso(),
+                  recentResults: [],
+                },
+              };
             if (ev.type === 'model.failed') {
               const idx = attempts.findIndex((a) => a.stepId === ev.payload.stepId);
               if (idx >= 0) {
@@ -450,6 +491,46 @@ describe('workerSoftCheckpointMs reminder', () => {
     };
   }
 
+  it.each([
+    ['steady progress', Array.from({ length: 26 }, (_, i) => 4 * i), true, 0],
+    ['no progress', Array.from({ length: 101 }, (_, i) => i), false, 3],
+    ['delayed wake', [0, 60, 60, 60, 60], false, 1],
+  ] as const)('worker progress replay: %s', async (_label, steps, progress, expected) => {
+    const run = await runWithClock(
+      1,
+      steps.map((m) => m * 60000),
+      { checkpointMs: 300000, progress },
+    );
+    expect(run.result.status).toBe('completed');
+    expect(run.softCheckpoints).toHaveLength(expected);
+    if (expected === 3) expect(run.softCheckpoints.map((e) => e.payload.checkpointLevel)).toEqual([1, 2, 3]);
+  });
+  it('resumes an existing stall and respects disabled checkpoints', async () => {
+    const restoredProgress = {
+      since: '2026-01-01T00:00:00Z',
+      checkpointLevel: 2,
+      lastReminderAt: '2026-01-01T00:15:00Z',
+      recentResults: [],
+    };
+    const run = await runWithClock(1, [0, 1200000, 1800000], { checkpointMs: 300000, restoredProgress });
+    expect(run.softCheckpoints.map((e) => e.payload.checkpointLevel)).toEqual([3]);
+    expect((await runWithClock(1, [0, 3600000], { checkpointMs: 0 })).softCheckpoints).toHaveLength(0);
+  });
+  it.each(['delivery', 'parent', 'unknown'] as const)(
+    'preserves the first steering cause: %s',
+    async (interruptFirst) => {
+      const run = await runWithClock(1, [0, 0], { steerAt: 'model', interruptFirst });
+      expect(run.appended.find((e) => e.type === 'model.failed')?.payload.error).toMatchObject({
+        code: 'steered',
+        steering:
+          interruptFirst === 'parent'
+            ? { source: 'parent', commandId: 'steer-worker' }
+            : interruptFirst === 'delivery'
+              ? { source: 'user', commandId: 'local-user', deliveryKey: 'delivery-id' }
+              : { source: 'unknown' },
+      });
+    },
+  );
   it('withdraws only pending steering without interrupting tools or recording the message', async () => {
     const run = await runWithClock(1, [0, 0], { steerAt: 'tool', withdraw: true });
     expect(run.result.status).toBe('completed');

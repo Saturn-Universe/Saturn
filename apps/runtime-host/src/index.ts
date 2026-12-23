@@ -164,9 +164,13 @@ async function main(): Promise<void> {
     await runtime.recover();
     const recoveryMs = Math.round(performance.now() - recoveryStarted);
     let latestCursor = await store.head();
+    let notifyActivity: (() => void) | undefined;
     const unsubscribeCursor = store.subscribe((cursor) => {
+      if (cursor === latestCursor) return;
       latestCursor = cursor;
+      notifyActivity?.();
     });
+
     const { version: hostVersion } = createRequire(import.meta.url)('../package.json') as { version: string };
     const launch = {
       ...(args.configFile ? { configPathKey: workspaceHashKey(path.resolve(args.configFile)) } : {}),
@@ -203,9 +207,18 @@ async function main(): Promise<void> {
         await runtime.refreshProviders();
         return statusSnapshot();
       },
+      idle: {
+        timeoutMs: runtime.status.idleTimeoutMs,
+        ownsEpoch: (epoch) => ownership.isHeld() && store!.epoch === epoch && !store!.failure,
+        blocker: runtime.idleBlocker,
+        checkpoint: () => store!.checkpointIdleWal(),
+        failed: (error) =>
+          startupLogger.error(errorFields(error, { stage: 'idle' }), 'Idle maintenance failed'),
+      },
       prepareIdleShutdown: runtime.prepareIdleShutdown,
       shutdown: requestShutdown,
     });
+    notifyActivity = commands.activity;
     const writers = new Map<import('node:net').Socket, HostReplyWriter>();
     let closing = false;
     let accepting = false;
@@ -301,6 +314,7 @@ async function main(): Promise<void> {
       await grantGatewayAccess(endpoint, gateway, args.gatewayIdentity, ownership.applyWindowsGrant);
       if (usesStartupHandoff) await waitForStartupPermit();
       accepting = true;
+      commands.activity();
     } catch (error) {
       stopListening();
       for (const socket of sockets) socket.destroy();

@@ -32,6 +32,7 @@ export interface HostToolOptions {
   stopMember?: TeamMemberAction;
   notifyParent?: (delivery: TeamNotifyParentDelivery) => Promise<void>;
   spawnWorkerChildren?: SpawnWorkerChildren;
+  requiresWorkspace?: (modeRef: string) => boolean | undefined;
   resolveWorkerModeRef?: (selector: string) => string | undefined;
 }
 
@@ -103,6 +104,7 @@ export function createToolPlugins(
               spawnWorkerChildren,
               options.inspectTool,
               options.configTool,
+              options.requiresWorkspace,
             ),
           ),
         ]

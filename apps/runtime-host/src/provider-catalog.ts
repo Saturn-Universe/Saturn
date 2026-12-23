@@ -197,6 +197,7 @@ const catalogSchema = z.strictObject({
   task_profiles: z.record(id, id).optional(),
   host: z
     .strictObject({
+      idle_timeout_ms: z.number().int().min(1).max(2147483647).optional(),
       exit_policy: z.enum(['keep_alive', 'if_idle', 'shutdown']).optional(),
       model_admission: z
         .union([
@@ -251,6 +252,7 @@ export interface ProviderCatalog {
   readonly providers?: Readonly<Record<string, z.output<typeof provider>>>;
   readonly taskProfiles: Readonly<Record<string, string>>;
   readonly checkUpdates?: boolean;
+  readonly idleTimeoutMs?: number;
   readonly exitPolicy?: 'keep_alive' | 'if_idle' | 'shutdown';
   readonly modelAdmission?:
     | false
@@ -341,9 +343,66 @@ export function environmentProvider(
   };
 }
 
-export function parseProviderCatalog(value: unknown): ProviderCatalog {
-  const parsed = catalogSchema.safeParse(value);
-  if (!parsed.success) throw invalid();
+export class ProviderConfigError extends RuntimeError {
+  constructor(
+    readonly source: 'user' | 'workspace' | 'explicit',
+    readonly field: string,
+    readonly hint: string,
+  ) {
+    super('INVALID_CONFIG', source + ' config.toml · ' + field + ' · ' + hint);
+  }
+}
+type CatalogRead = {
+  source: 'user' | 'workspace' | 'explicit';
+  purpose: 'list' | 'write' | { discover: string };
+};
+
+function catalogProblem(options: CatalogRead, path: readonly PropertyKey[]) {
+  const top = String(path[0] ?? '');
+  const section = Object.hasOwn(catalogSchema.shape, top) ? top : 'config';
+  // Never copy untrusted provider IDs, dynamic keys, input values or parser messages.
+  if (
+    section === 'modes' &&
+    path[2] === 'sandbox' &&
+    path[3] === 'readonly_mounts' &&
+    typeof path[4] === 'number' &&
+    path[5] === 'container_path'
+  ) {
+    const mode = String(path[1]);
+    const label = /^[a-z][a-z0-9_-]{0,31}@\d{1,5}$/.test(mode) ? mode : '*';
+    return new ProviderConfigError(
+      options.source,
+      'modes."' + label + '".sandbox.readonly_mounts[' + path[4] + '].container_path',
+      '请使用 /readonly/ 下的绝对路径，不能包含 ..。',
+    );
+  }
+  const key = path.at(-1);
+  const field =
+    typeof key === 'string' &&
+    [
+      'base_url',
+      'credential_ref',
+      'credential_refs',
+      'models',
+      'model_id',
+      'protocol',
+      'members',
+      'profile',
+    ].includes(key)
+      ? section + '.*.' + key
+      : section;
+  return new ProviderConfigError(options.source, field, '请检查配置字段、模型引用与默认模型。');
+}
+
+export function parseProviderCatalog(value: unknown, options?: CatalogRead): ProviderCatalog {
+  // Read-only provider views never activate Modes. Keep all routing and pool validation.
+  const input =
+    options?.purpose === 'list' && value && typeof value === 'object' && Object.hasOwn(value, 'modes')
+      ? { ...value, modes: {} }
+      : value;
+  const parsed = catalogSchema.safeParse(input);
+  if (!parsed.success)
+    throw options ? catalogProblem(options, parsed.error.issues[0]?.path ?? []) : invalid();
   const data = parsed.data;
   for (const preset of Object.values(data.team_presets ?? {})) {
     validateTeamConfig({
@@ -391,7 +450,18 @@ export function parseProviderCatalog(value: unknown): ProviderCatalog {
       Object.keys(value.model_overrides ?? {}).some((model) => !models.includes(model))
     )
       throw invalid();
-    for (const modelId of models) profiles.push(expandProfile(providerId, modelId, value));
+    for (const modelId of models)
+      profiles.push(
+        expandProfile(
+          providerId,
+          modelId,
+          value,
+          undefined,
+          options?.source === 'user' &&
+            typeof options.purpose === 'object' &&
+            options.purpose.discover === providerId,
+        ),
+      );
   }
   const byName = new Map(profiles.map((p) => [p.name, p]));
   for (const [modelId, config] of Object.entries(data.model_pools ?? {})) {
@@ -477,6 +547,7 @@ export function parseProviderCatalog(value: unknown): ProviderCatalog {
     !data.modes &&
     !data.sandbox &&
     !data.host?.exit_policy &&
+    data.host?.idle_timeout_ms === undefined &&
     data.host?.model_admission === undefined
   )
     throw invalid();
@@ -512,6 +583,7 @@ export function parseProviderCatalog(value: unknown): ProviderCatalog {
     ...(data.providers ? { providers: data.providers } : {}),
     taskProfiles: data.task_profiles ?? {},
     ...(data.check_updates === undefined ? {} : { checkUpdates: data.check_updates }),
+    ...(data.host?.idle_timeout_ms !== undefined ? { idleTimeoutMs: data.host.idle_timeout_ms } : {}),
     ...(data.host?.exit_policy ? { exitPolicy: data.host.exit_policy } : {}),
     ...(data.host?.model_admission !== undefined ? { modelAdmission: data.host.model_admission } : {}),
     ...(data.run_defaults ? { runDefaults: data.run_defaults } : {}),
@@ -539,6 +611,7 @@ function expandProfile(
   modelId: string,
   value: z.output<typeof provider>,
   name = `${providerId}/${modelId}`,
+  discovering = false,
 ): ProviderProfileConfig {
   if (name.length > 200) throw invalid();
   const model = lookupModelMetadata(modelId);
@@ -558,7 +631,8 @@ function expandProfile(
   const input = override?.pricing?.input_per_million ?? model?.pricing.inputPerMillion;
   const output = override?.pricing?.output_per_million ?? model?.pricing.outputPerMillion;
   const cached = override?.pricing?.cached_input_per_million ?? model?.pricing.cachedInputPerMillion;
-  if (override?.pricing && (input === undefined || output === undefined)) throw invalid();
+  // Rediscovery may fill the missing price for this provider. Final validation is always strict.
+  if (!discovering && override?.pricing && (input === undefined || output === undefined)) throw invalid();
   const effort = override?.default_reasoning_effort ?? value.default_reasoning_effort;
   const connectTimeoutMs = override.connect_timeout_ms ?? value.connect_timeout_ms;
   const baseURL = override.base_url ?? value.base_url;
@@ -658,10 +732,24 @@ function expandProfile(
   };
 }
 
-export function parseProviderToml(text: string): ProviderCatalog {
+export function parseProviderToml(text: string, options?: CatalogRead): ProviderCatalog {
+  let value;
   try {
-    return parseProviderCatalog(parse(text));
+    value = parse(text);
   } catch (error) {
+    if (!options) throw invalid();
+    const loc = error as { line?: number; column?: number };
+    const position =
+      Number.isSafeInteger(loc.line) && Number.isSafeInteger(loc.column)
+        ? '第 ' + loc.line + ' 行第 ' + loc.column + ' 列，'
+        : '';
+    throw new ProviderConfigError(options.source, 'TOML', position + '请检查 TOML 语法。');
+  }
+  try {
+    return parseProviderCatalog(value, options);
+  } catch (error) {
+    if (error instanceof ProviderConfigError) throw error;
+    if (options) throw catalogProblem(options, []);
     if (error instanceof RuntimeError && error.message === duplicateProfileName) throw error;
     throw invalid();
   }
@@ -704,9 +792,10 @@ export function formatProviderCatalog(catalog: ProviderCatalog): string {
     ...(!catalog.providers || Object.keys(profiles).length ? { profiles } : {}),
     task_profiles: catalog.taskProfiles,
     ...(catalog.checkUpdates === undefined ? {} : { check_updates: catalog.checkUpdates }),
-    ...(catalog.exitPolicy || catalog.modelAdmission !== undefined
+    ...(catalog.exitPolicy || catalog.idleTimeoutMs !== undefined || catalog.modelAdmission !== undefined
       ? {
           host: {
+            ...(catalog.idleTimeoutMs !== undefined ? { idle_timeout_ms: catalog.idleTimeoutMs } : {}),
             ...(catalog.exitPolicy ? { exit_policy: catalog.exitPolicy } : {}),
             ...(catalog.modelAdmission !== undefined ? { model_admission: catalog.modelAdmission } : {}),
           },
@@ -877,20 +966,36 @@ export function resolveWorkerReasoning(config: RunConfig, capabilities?: ModelCa
   const defaults = config.workerReasoningDefaults;
   const effort =
     (defaults?.explicitEffort ? undefined : defaults?.modeEffort) ?? config.workerReasoningEffort;
-  if (!effort && !defaults) return config;
+  if (!effort && !defaults && !config.reasoningResolution) return config;
   const { reasoning, ...restResponses } = config.responses;
   const fallback = defaults ? defaults.reasoning : reasoning;
   const baseResponses = { ...restResponses, ...(fallback ? { reasoning: fallback } : {}) };
   const responses = capabilities?.responses;
-  if (effort === 'off' || effort === 'none') return { ...config, responses: restResponses };
+  const finish = (chosen: RunConfig['responses']): RunConfig => ({
+    ...config,
+    responses: chosen,
+    ...(config.reasoningResolution && {
+      reasoningResolution: {
+        role: 'worker',
+        source: defaults?.explicitEffort
+          ? 'explicit'
+          : defaults?.modeEffort
+            ? 'mode'
+            : config.workerReasoningEffort
+              ? 'run_defaults'
+              : 'inherited',
+        ...(effort || fallback?.effort ? { requested: effort ?? fallback!.effort! } : {}),
+        supported: responses?.reasoningEfforts ?? config.reasoningResolution.supported,
+        ...(chosen.reasoning?.effort && { effective: chosen.reasoning.effort }),
+      },
+    }),
+  });
+  if (effort === 'off' || effort === 'none') return finish(restResponses);
   const effective = responses?.reasoningModel
     ? resolveReasoningEffort(effort, responses.reasoningEfforts, responses.reasoningTieBreak)
     : undefined;
-  if (!effective) return { ...config, responses: baseResponses };
-  return {
-    ...config,
-    responses: { ...baseResponses, reasoning: { ...fallback, effort: effective } },
-  };
+  if (!effective) return finish(baseResponses);
+  return finish({ ...baseResponses, reasoning: { ...fallback, effort: effective } });
 }
 
 export function resolveDefaultReasoning(

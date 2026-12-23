@@ -30,6 +30,8 @@ export interface ToolResultTextPageOptions {
 }
 
 export interface ToolResultTextPage {
+  /** Start in the selected representation after snapping back to a UTF-8 boundary. */
+  readonly actualByteOffset: number;
   readonly text: string;
   readonly totalBytes: number;
   readonly nextByteOffset: number | null;
@@ -64,7 +66,8 @@ export function toolResultTextPage(
     maxPageMaxBytes,
     Math.max(1, Math.trunc(options.maxBytes ?? defaultPageMaxBytes)),
   );
-  const byteOffset = Math.max(0, Math.trunc(options.byteOffset ?? 0));
+  const byteOffset = options.byteOffset ?? 0;
+  if (!Number.isSafeInteger(byteOffset) || byteOffset < 0) return;
 
   if (options.query !== undefined && options.query.length > 0) {
     const needle = options.query.toLowerCase();
@@ -73,7 +76,9 @@ export function toolResultTextPage(
       if (allLines[i]!.toLowerCase().includes(needle)) matchedIndices.push(i);
     }
     if (matchedIndices.length === 0) {
+      if (byteOffset) return;
       return {
+        actualByteOffset: 0,
         text: `No lines matched query "${options.query}" (${totalLines} total lines, ${totalBytes} total bytes).`,
         totalBytes,
         nextByteOffset: null,
@@ -99,6 +104,7 @@ export function toolResultTextPage(
     if (!slice) return;
     return {
       text: slice.text,
+      actualByteOffset: slice.actualByteOffset,
       totalBytes,
       nextByteOffset: slice.nextByteOffset,
       totalLines,
@@ -128,6 +134,7 @@ export function toolResultTextPage(
     }
     return {
       text: slice.text,
+      actualByteOffset: slice.actualByteOffset,
       totalBytes,
       nextByteOffset,
       totalLines,
@@ -140,6 +147,7 @@ export function toolResultTextPage(
   if (!slice) return;
   return {
     text: slice.text,
+    actualByteOffset: slice.actualByteOffset,
     totalBytes: slice.totalBytes,
     nextByteOffset: slice.nextByteOffset,
     totalLines,
@@ -299,8 +307,9 @@ function sliceUtf8Range(
   bytes: Buffer,
   offset: number,
   length: number,
-): { text: string; totalBytes: number; nextByteOffset: number | null } | undefined {
-  if (offset > bytes.length || (offset < bytes.length && (bytes[offset]! & 0xc0) === 0x80)) return;
+): { text: string; actualByteOffset: number; totalBytes: number; nextByteOffset: number | null } | undefined {
+  if (offset > bytes.length) return;
+  while (offset > 0 && offset < bytes.length && (bytes[offset]! & 0xc0) === 0x80) offset--;
   let end = Math.min(offset + length, bytes.length);
   while (end > offset && end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end--;
   if (end === offset && offset < bytes.length) {
@@ -309,6 +318,7 @@ function sliceUtf8Range(
   }
   return {
     text: bytes.toString('utf8', offset, end),
+    actualByteOffset: offset,
     totalBytes: bytes.length,
     nextByteOffset: end < bytes.length ? end : null,
   };

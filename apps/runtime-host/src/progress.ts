@@ -315,11 +315,13 @@ function progressEvent(event: RuntimeEvent, memberBySession: ReadonlyMap<string,
     id: event.id,
     position: event.position,
     type:
-      event.type === 'tool.approval.requested' && event.payload.request.operator
-        ? 'operator.requested'
-        : event.type === 'tool.approval.resolved' && event.payload.decision.operatorResponse
-          ? 'operator.resolved'
-          : event.type,
+      event.type === 'message.user.added' && event.payload.message.runtimeReminder
+        ? 'runtime.reminder'
+        : event.type === 'tool.approval.requested' && event.payload.request.operator
+          ? 'operator.requested'
+          : event.type === 'tool.approval.resolved' && event.payload.decision.operatorResponse
+            ? 'operator.resolved'
+            : event.type,
     occurredAt: event.occurredAt,
   };
   if (event.scope.kind === 'agent_session') {
@@ -337,7 +339,15 @@ function progressEvent(event: RuntimeEvent, memberBySession: ReadonlyMap<string,
     summary.actor = { ...event.metadata.actor };
     summary.memberId = event.payload.memberId;
   }
-  if (event.type === 'message.user.added' && event.payload.deliveryKey) summary.deliveryStatus = 'delivered';
+  if (event.type === 'message.user.added') {
+    if (event.payload.deliveryKey) summary.deliveryStatus = 'delivered';
+    if (event.payload.message.runtimeReminder) summary.reminder = event.payload.message.runtimeReminder;
+    if (event.payload.steering) {
+      summary.steeringSource =
+        event.payload.steeringSource === 'main' ? 'parent' : (event.payload.steeringSource ?? 'unknown');
+      if (event.payload.steeringId) summary.steeringId = event.payload.steeringId;
+    }
+  }
   if ('turnId' in event.payload && event.payload.turnId !== undefined) summary.turnId = event.payload.turnId;
   if (event.type === 'turn.completed' && event.payload.childWait) summary.waitingOnChildren = true;
   if ('stepId' in event.payload) summary.stepId = event.payload.stepId;
@@ -460,11 +470,16 @@ function progressEvent(event: RuntimeEvent, memberBySession: ReadonlyMap<string,
     if (checkpoint) summary.checkpoint = true;
   }
   if (event.type === 'model.failed') {
-    const { code, message, details, retryAfterMs } = event.payload.error;
+    const { code, message, details, retryAfterMs, steering } = event.payload.error;
+    if (code === 'steered') {
+      summary.steeringSource = steering?.source ?? 'unknown';
+      if (steering?.commandId) summary.steeringId = steering.commandId;
+      if (steering?.deliveryKey) summary.deliveryKey = steering.deliveryKey;
+    }
     summary.requestId = event.payload.requestId;
     summary.error = {
       code,
-      message,
+      message: code === 'steered' && !steering ? 'Superseded by steering (source unknown)' : message,
       diagnosticId: event.id,
       ...(details
         ? { ...details, ...(details.causes ? { causes: details.causes.map((cause) => ({ ...cause })) } : {}) }
@@ -748,7 +763,7 @@ function addInteractiveDetails(
     }
     case 'message.user.added':
       if ('memberId' in event.metadata.actor) summary.actor = { ...event.metadata.actor };
-      if (event.payload.steering) summary.steering = true;
+      if (event.payload.steering && !event.payload.message.runtimeReminder) summary.steering = true;
       summary.messageId = event.payload.message.id;
       summary.text = bounded(
         event.payload.message.content.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join('\n'),

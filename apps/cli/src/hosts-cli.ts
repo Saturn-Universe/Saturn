@@ -6,7 +6,7 @@ import { discoverHosts, type HostProcess } from './host-discovery.js';
 import { sendHostCommand } from './host-command.js';
 import { stringDisplayWidth } from './terminal-text.js';
 import { SATURN_CLI_VERSION } from './version.js';
-import { cliDisplay, cleanText } from './cli-display.js';
+import { cliDisplay, cleanText, idleDescription } from './cli-display.js';
 
 type Action = 'list' | 'stop' | 'prune';
 type Selection = { action: Action; pid?: number; preview: boolean };
@@ -28,6 +28,10 @@ type HostRow = HostProcess & {
   epoch?: number;
   terminals?: number;
   outcome?: Outcome;
+  lastActivityAt?: string;
+  idleBlocker?: NonNullable<HostStatusSnapshot['idleBlocker']>;
+  idleTimeoutMs?: number;
+  idleWal?: NonNullable<HostStatusSnapshot['idleWal']>;
 };
 const timeoutMs = 1600;
 
@@ -48,7 +52,7 @@ function describe(item: HostProcess, status: HostStatusSnapshot): HostRow {
   const state =
     status.hostPid !== undefined && status.hostPid !== item.pid
       ? 'ambiguous'
-      : status.activeWork === true
+      : status.activeWork === true || (status.idleBlocker && status.idleBlocker !== 'terminal')
         ? 'busy'
         : terminals
           ? 'attached'
@@ -63,6 +67,10 @@ function describe(item: HostProcess, status: HostStatusSnapshot): HostRow {
     mode: status.activeMode.ref,
     state,
     ...(terminals !== undefined && { terminals }),
+    ...(status.lastActivityAt && { lastActivityAt: status.lastActivityAt }),
+    ...(status.idleBlocker && { idleBlocker: status.idleBlocker }),
+    ...(status.idleTimeoutMs && { idleTimeoutMs: status.idleTimeoutMs }),
+    ...(status.idleWal && { idleWal: status.idleWal }),
   };
 }
 
@@ -200,6 +208,8 @@ export function formatHosts(
     if (compact || 15 + pidWidth + stringDisplayWidth(version + tag + mode + outcome) > ui.width)
       lines.push(heading.trimEnd(), '    ' + detail);
     else lines.push(heading + detail);
+    if (row.lastActivityAt)
+      lines.push('    最近活动 ' + cleanText(row.lastActivityAt) + '  ·  ' + idleDescription(row));
     lines.push('    ' + ui.pathText(row.root));
   }
   if (!hosts.length) lines.push('  当前系统没有发现 Saturn Host。');

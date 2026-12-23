@@ -11,6 +11,7 @@ workspace_tools = true
 # exit_policy = "keep_alive"       # Default. The local Host survives TUI exit.
 # "if_idle" waits for all runs to finish after the last local TUI exits.
 # "shutdown" stops the Host even with unfinished work and may interrupt tasks.
+# idle_timeout_ms = 600000         # Optional. Shut down after 10 minutes without clients or pending work.
 # Optional concurrency limits for model requests, including workers and summaries.
 # Pools default to 2 per credential and 4 per group. Standalone providers default to 5.
 # model_admission = { member_limit = 2, group_limit = 4 }

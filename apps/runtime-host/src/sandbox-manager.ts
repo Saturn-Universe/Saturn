@@ -242,6 +242,7 @@ export interface SandboxManager {
     tailLines?: number,
     agentSessionId?: AgentSessionId,
   ): Promise<SandboxTargetLogsResult>;
+  readonly hasPendingWork?: boolean;
   status(): HostSandboxStatus;
   dispose(): Promise<void>;
 }
@@ -2963,6 +2964,17 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       };
     },
 
+    get hasPendingWork() {
+      return Boolean(
+        activeCleanup ||
+          pendingAllocations.size ||
+          pendingRecoveries.size ||
+          pendingRunTeardowns.size ||
+          pendingFinalizations.size ||
+          pendingTargets.size ||
+          pendingNetworkCreations.size,
+      );
+    },
     status(): HostSandboxStatus {
       return {
         backend,

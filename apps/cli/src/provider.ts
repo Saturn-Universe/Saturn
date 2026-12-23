@@ -29,6 +29,7 @@ import {
 } from '@saturn-universe/protocol';
 import {
   chooseDefault,
+  preflightProviderWrite,
   configuredEndpoint,
   layeredProviderNames,
   listProviderLogins,
@@ -330,6 +331,7 @@ export async function runProviderCommand(args: string[], options: ProviderOption
           )
         ]!;
       if (action === 'back') return;
+      if (action === 'remove') await preflightProviderWrite(env, root);
       args = [action === 'edit' ? 'add' : action];
       if (action === 'edit' || action === 'remove') {
         const ids = [...new Set(items.filter((p) => p.removable).map((p) => p.id))];
@@ -343,6 +345,7 @@ export async function runProviderCommand(args: string[], options: ProviderOption
       }
     }
     const command = parseProviderArgs(args);
+    if (['use', 'rename', 'remove'].includes(command.action)) await preflightProviderWrite(env, root);
     switch (command.action) {
       case 'help':
         return result({ help: topicHelp('provider') }, topicHelp('provider'));
@@ -469,6 +472,16 @@ export async function runProviderCommand(args: string[], options: ProviderOption
         }
       }
     }
+  } catch (error) {
+    if ((error as { code?: string })?.code === 'INVALID_CONFIG' && !(error instanceof AuthError)) {
+      const { ProviderConfigError } = await import('@saturn-universe/runtime-host');
+      if (error instanceof ProviderConfigError) {
+        const { source, field, hint } = error;
+        throw new AuthError(error.message, 'INVALID_CONFIG', { source, field, hint });
+      }
+      throw new AuthError('请检查 Provider 配置和环境变量。');
+    }
+    throw error;
   } finally {
     prompt?.close();
   }
@@ -793,6 +806,7 @@ async function login(
   prices: typeof enrichPrices,
 ) {
   const flags = command.values;
+  const checkSnapshot = await preflightProviderWrite(env, root, command.id);
   let requestedId = command.id ?? (flags['base-url'] ? flags.name : undefined);
   if (requestedId === undefined && wizard) {
     requestedId = await providerWizard.selectProvider(addPresets);
@@ -1055,6 +1069,7 @@ async function login(
   const warnings = await saveProviderLogin(
     {
       providerId: id,
+      checkSnapshot,
       baseUrl,
       protocol,
       ...(explicitProtocol ? { explicitProtocol } : {}),

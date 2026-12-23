@@ -1685,6 +1685,7 @@ max_delay_ms = 50
 enabled = false
 threshold_ratio = 0.7
 threshold_tokens = 64000
+prewarm = false
 max_headroom_tokens = 8000
 headroom_ratio = 0.08
 min_recent_steps = 3
@@ -1740,6 +1741,7 @@ summary_timeout_ms = 12000
         enabled: false,
         thresholdRatio: 0.7,
         thresholdTokens: 64000,
+        prewarm: false,
         maxHeadroomTokens: 8000,
         headroomRatio: 0.08,
         minRecentSteps: 3,
@@ -2033,7 +2035,7 @@ worker_effort = "medium"
                   responses: { storage: 'local_stateless', reasoning: { effort: 'high' } },
                   workerReasoningEffort: 'xhigh',
                 }
-              : {}),
+              : { responses: { storage: 'local_stateless' } }),
           },
         },
       })) as { runId: RunId };
@@ -2041,6 +2043,16 @@ worker_effort = "medium"
       const main = (await f.store.environmentReader.load(runId)).config;
       const team = (await f.store.stateReader.team!(runId))!;
       const worker = (await f.store.environmentReader.load(runId, team.members[1]!.agentSessionId)).config;
+      expect(main.reasoningResolution).toMatchObject({
+        source: explicit ? 'explicit' : 'mode',
+        role: 'main',
+        effective: explicit ? 'high' : 'low',
+      });
+      expect(worker.reasoningResolution).toMatchObject({
+        source: explicit ? 'explicit' : 'mode',
+        role: 'worker',
+        effective: explicit ? 'xhigh' : 'medium',
+      });
       expect(main.responses.reasoning?.effort).toBe(explicit ? 'high' : 'low');
       expect(worker.responses.reasoning?.effort).toBe(explicit ? 'xhigh' : 'medium');
       const requests = f.fixture.requests.map(({ body }) => body);
@@ -2050,6 +2062,8 @@ worker_effort = "medium"
         expect.any(Object),
         expect.any(Object),
       ]);
+      expect(mainRequest.reasoning).toMatchObject({ effort: explicit ? 'high' : 'low' });
+      expect(workerRequest.reasoning).toMatchObject({ effort: explicit ? 'xhigh' : 'medium' });
       expect(names(mainRequest)).toEqual(['read_file', 'spawn_team']);
       expect(names(workerRequest)).toEqual(['alpha_lookup', 'shell', 'write_file']);
       const { tools } = await f.store.runDetails(runId);

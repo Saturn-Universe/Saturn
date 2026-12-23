@@ -42,7 +42,14 @@ import { runConfigCommand } from './config-cli.js';
 import type { CliOutput, CliResult } from './results.js';
 import { readSubmissionPrompt } from './submission-prompt.js';
 import { inspectUserConfig } from './user-config.js';
-import { cliDisplay, cleanText, formatActivityList, formatHelp, formatStatus } from './cli-display.js';
+import {
+  cliDisplay,
+  cleanText,
+  formatActivityList,
+  formatHelp,
+  formatStatus,
+  idleDescription,
+} from './cli-display.js';
 import { SATURN_CLI_VERSION } from './version.js';
 import { printUpdateNotice, scheduleUpdateCheck } from './update-notifier.js';
 import { openBoardUrl } from './board-url.js';
@@ -678,7 +685,13 @@ function output(value: CliOutput, destination: NodeJS.WritableStream = process.s
     if (event.error) process.stderr.write(formatDiagnosticReference(event.error) + '\n');
   }
   if (result.epoch) destination.write('Host epoch=' + result.epoch + '\n');
-  if (result.host?.status === 'stopped') destination.write('Host stopped\n');
+  if (!tty && result.epoch && result.activeMode) {
+    const status = parseHostStatusResult(result);
+    if (status?.hostPid) destination.write('PID ' + status.hostPid + '\n');
+    if (status?.lastActivityAt)
+      destination.write('最近活动 ' + status.lastActivityAt + '  ·  ' + idleDescription(status) + '\n');
+  }
+  if (result.host?.status === 'stopped') destination.write('Host stopped · saturn hosts\n');
   if (result.webGateway) writeGatewayStatus(result.webGateway);
   if (result.stopping) field('Host', '正在停止', 'Host stopping');
 }
@@ -695,6 +708,7 @@ function errorValue(error: CliError) {
     diagnosticId,
     retryable,
     ...(error instanceof CommandError ? { detail: error.detail } : {}),
+    ...(error instanceof AuthError && error.configProblem ? error.configProblem : {}),
     ...(commandDetail ? { commandDetail } : {}),
     ...(error instanceof SubmissionReceiptError ? { submissionId: error.submissionId } : {}),
   };
@@ -728,7 +742,7 @@ main()
       }
       printProblem(`参数无法识别。运行 saturn ${[...target, '--help'].join(' ')} 查看用法。`);
     } else if (safe.code === 'HOST_UNAVAILABLE')
-      printProblem('当前工作区尚未连接。运行 saturn 打开工作台后重试。');
+      printProblem('当前工作区尚未连接。运行 saturn hosts 查看本机 Host，或运行 saturn 打开工作台。');
     else output({ ok: false, error: errorValue(safe) });
     process.exitCode = exitCode(safe.code);
   });

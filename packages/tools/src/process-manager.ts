@@ -322,7 +322,7 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
     }
     return records;
   };
-  const stopRecord = async (record: ProcessRecord) => {
+  const stopRecordNow = async (record: ProcessRecord) => {
     if (record.status === 'exited') {
       if (!record.terminationConfirmed && record.stopCommand) {
         const cleaned = await runStopCommand(record.stopCommand, record.env);
@@ -345,13 +345,34 @@ export function createProcessManager(options: ProcessManagerOptions): ProcessMan
     try {
       // The stop request authenticates the supervisor itself. A preceding read
       // adds latency and could suppress cleanup after a transient read timeout.
-      const stopTimeoutMs = record.stopCommand
-        ? Math.max(4000, (record.stopCommand.timeoutMs ?? 5000) + 2000)
-        : 4000;
+      // Leave room for tree termination, child exit and a durable supervisor reply.
+      const stopTimeoutMs =
+        process.platform === 'win32'
+          ? 11000 + (record.stopCommand ? (record.stopCommand.timeoutMs ?? 6000) : 0)
+          : record.stopCommand
+            ? Math.max(4000, (record.stopCommand.timeoutMs ?? 5000) + 2000)
+            : 4000;
       return snapshot(await request(record, 'stop', {}, stopTimeoutMs));
     } catch {
       if (record.stopCommand) await runStopCommand(record.stopCommand, record.env);
       return snapshot(await refresh(record));
+    }
+  };
+  // Each taskkill /T enumerates the system process tree. Bound those scans even
+  // when callers stop individual handles concurrently instead of using stopRun.
+  const waitingStops: Array<() => void> = [];
+  let activeStops = 0;
+  const stopRecord = async (record: ProcessRecord) => {
+    if (process.platform !== 'win32' || record.status === 'exited' || record.status === 'unknown')
+      return stopRecordNow(record);
+    if (activeStops < 8) activeStops++;
+    else await new Promise<void>((resolve) => waitingStops.push(resolve));
+    try {
+      return await stopRecordNow(record);
+    } finally {
+      const next = waitingStops.shift();
+      if (next) next();
+      else activeStops--;
     }
   };
   return {

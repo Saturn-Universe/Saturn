@@ -896,3 +896,137 @@ it('keeps an earlier Run as the summary source on the shared Main Surface', asyn
     await fixture.close();
   }
 });
+
+it('sends the previous handoff, new steps and only verified visible file changes', async () => {
+  const previous = reviewItem(1, 'old', COMPACTION_SUMMARY_MARKER + '\nPrior result');
+  const request = reviewItem(2, 'delta', 'New work. '.repeat(300));
+  function write(index: number, path: string, effect: 'applied' | 'unknown') {
+    const callId = ('write-' + index) as ToolCallId;
+    const action = reviewItem(index, 'delta', 'Running', 'assistant');
+    const result = reviewItem(index + 1, 'delta', '');
+    return [
+      {
+        ...action,
+        message: {
+          ...action.message,
+          toolCalls: [
+            {
+              id: callId,
+              assistantMessageId: action.message.id,
+              providerCallId: 'p' + index,
+              toolName: 'write_file',
+              toolVersion: '3',
+              callIndex: 0,
+              arguments: { kind: 'json', value: { path } },
+            },
+          ],
+        },
+      },
+      {
+        ...result,
+        message: {
+          ...result.message,
+          role: 'tool',
+          result: {
+            toolCallId: callId,
+            effect,
+            outcome: { status: 'success', content: [{ type: 'text', text: 'Written.' }] },
+          },
+        },
+      },
+    ] as SurfaceItem[];
+  }
+  const checkpoint = reviewItem(9, 'delta', 'never quote this as a user instruction');
+  const items = [
+    previous,
+    request,
+    ...write(3, 'deliverable.txt', 'applied'),
+    ...write(5, 'hidden.txt', 'applied'),
+    ...write(7, 'unknown.txt', 'unknown'),
+    { ...checkpoint, message: { ...checkpoint.message, runtimeReminder: 'worker_checkpoint' as const } },
+    reviewItem(10, 'delta', 'Finished', 'assistant'),
+  ];
+  const d = generator([{ ...stopped, data: packet('Old facts', 'New work') }]);
+  const result = await generateCompactionSummary(d, {
+    ...summaryInput(items),
+    prunedToolCallIds: ['write-5' as ToolCallId],
+  });
+  if (!result.ok) throw new Error(result.reason);
+  expect(result.plan.artifactIndex).toContain('deliverable.txt');
+  expect(result.plan.artifactIndex).toContain('write-3');
+  expect(result.plan.artifactIndex).not.toContain('hidden.txt');
+  expect(result.plan.artifactIndex).not.toContain('unknown.txt');
+  expect(result.plan.transcript).not.toContain('never quote');
+  expect(result.plan.transcript).toContain('Prior result');
+  expect(result.plan.transcript).toContain('New work');
+  expect(result.plan.transcript).toContain('artifactIndex');
+  expect(result.summary).toContain('deliverable.txt');
+  expect(result.summary).toContain('Prior result');
+});
+
+it('does not dispatch when the bound model changes before prewarming', async () => {
+  const d = generator([stopped]);
+  const result = await generateCompactionSummary(d, {
+    ...summaryInput(longPrefix),
+    binding: { ...binding, profileRevision: 'changed' },
+  });
+  expect(result.ok).toBe(false);
+  expect(d.generate).not.toHaveBeenCalled();
+});
+
+it('adopts a completed cross-run candidate on the real shared main surface and replays it', async () => {
+  const f = await runtimeHarness({
+    prompt: 'One verified result at report.txt. ' + 'Background material. '.repeat(100),
+  });
+  const worker = new BackgroundCompaction();
+  try {
+    const signal = new AbortController().signal;
+    await f.runtime.loop.drive(f.task.runId, signal);
+    const second = await f.submit();
+    await f.runtime.loop.drive(second.runId, signal);
+    const { route } = await f.environment.load(second.runId);
+    const d = generator([{ ...stopped, data: packet('File report.txt verified.') }]);
+    let complete!: () => void;
+    const prepared = new Promise<void>((resolve) => {
+      complete = resolve;
+    });
+    const deps = {
+      ...d,
+      journal: f.runtime.journal,
+      state: f.store.stateReader,
+      surface: f.store.surfaceReader,
+      prewarmTrace: { operationId: () => undefined, finish: async () => complete() },
+    };
+    const units = groupSurfaceUnits(
+      (await f.store.surfaceReader.read(route.agentSessionId)).items.filter((i) => i.active),
+    );
+    const tailBudget = units.slice(-2).reduce((n, u) => n + u.estimatedTokens, 1);
+    const input = {
+      route,
+      turnId: second.turnId,
+      binding,
+      contextWindow: 100000,
+      config,
+      signal,
+      options: { minRecentSteps: 1, tailWindowRatio: tailBudget / 100000 },
+    };
+    worker.warm(deps, input, 75000, 80000);
+    await prepared;
+    worker.finish(route.agentSessionId, second.turnId, true);
+    const third = await f.submit();
+    const current = await f.environment.load(third.runId);
+    const outcome = await worker.ready(deps, { ...input, route: current.route, turnId: third.turnId });
+    expect(outcome).toMatchObject({ compacted: true, replacedCount: 2 });
+    expect(d.generate).toHaveBeenCalledOnce();
+    const surface = await f.store.surfaceReader.read(route.agentSessionId);
+    const active = surface.items.filter((i) => i.active);
+    expect(active[0]?.message).toMatchObject({ runId: f.task.runId, turnId: f.task.turnId });
+    expect(active.at(-1)?.message).toMatchObject({ runId: third.runId, turnId: third.turnId });
+    await f.reopen();
+    await f.store.rebuild();
+    expect((await f.store.surfaceReader.read(route.agentSessionId)).items).toEqual(surface.items);
+  } finally {
+    worker.close();
+    await f.close();
+  }
+});

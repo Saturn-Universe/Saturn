@@ -911,7 +911,7 @@ const blockHistoryTools = new Set([
 ]);
 
 const visibleHistory = `(
-  (e.event_type='message.user.added' AND (json_extract(e.payload_json,'$.steering')=1 OR EXISTS (
+  (e.event_type='message.user.added' AND json_extract(e.payload_json,'$.message.runtimeReminder') IS NULL AND (json_extract(e.payload_json,'$.steering')=1 OR EXISTS (
     SELECT 1 FROM runs r WHERE r.generation=? AND r.run_id=e.run_id
       AND r.input_message_id=json_extract(e.payload_json,'$.message.id')
   ))) OR
@@ -1129,7 +1129,9 @@ export function readSessionHistory(
     throw new RuntimeError('NOT_FOUND', 'Team member unavailable in this session');
   const agent = agentSessionId ?? mainSession(db, generation, sessionId);
   const visible = agentSessionId
-    ? "(e.event_type='message.user.added' OR " + visibleHistory + ')'
+    ? "((e.event_type='message.user.added' AND json_extract(e.payload_json,'$.message.runtimeReminder') IS NULL) OR " +
+      visibleHistory +
+      ')'
     : visibleHistory;
   const cache = historyCache(db, generation, state.through);
   const keyFor = (position: string) =>

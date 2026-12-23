@@ -26,12 +26,14 @@ export { parseHostArguments } from './host-arguments.js';
 async function readOptionalUserCatalog(
   env: NodeJS.ProcessEnv,
   signal?: AbortSignal,
+  purpose?: 'list' | 'write' | { discover: string },
 ): Promise<ProviderCatalog | undefined> {
   try {
     const text = await readFile(userConfigPath(env), { encoding: 'utf8', ...(signal ? { signal } : {}) });
-    return parseProviderToml(text);
-  } catch {
+    return parseProviderToml(text, purpose ? { source: 'user', purpose } : undefined);
+  } catch (error) {
     signal?.throwIfAborted();
+    if (purpose && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return undefined;
   }
 }
@@ -59,6 +61,7 @@ export async function loadProviderConfiguration(
   explicitFile?: string,
   env: NodeJS.ProcessEnv = process.env,
   signal?: AbortSignal,
+  purpose?: 'list' | 'write' | { discover: string },
 ) {
   if (explicitFile && path.extname(explicitFile).toLowerCase() !== '.toml') throw invalid();
   const userFilename = userConfigPath(env);
@@ -97,14 +100,16 @@ export async function loadProviderConfiguration(
     }
     configSource = source;
     configPath = filename;
-    resolvedCatalog = parseProviderToml(text);
+    resolvedCatalog = parseProviderToml(text, purpose ? { source, purpose } : undefined);
     break;
   }
 
   const usesUserFile =
     configPath !== undefined &&
     normalizeWorkspaceTrustPath(configPath) === normalizeWorkspaceTrustPath(userFilename);
-  const userCatalog = usesUserFile ? resolvedCatalog : await readOptionalUserCatalog(env, signal);
+  const userCatalog = usesUserFile
+    ? resolvedCatalog
+    : await readOptionalUserCatalog(env, signal, configSource === 'workspace' ? purpose : undefined);
   const workspace = configSource === 'workspace' ? resolvedCatalog : undefined;
   let catalog = resolvedCatalog;
   const userProfileNames = new Set<string>();

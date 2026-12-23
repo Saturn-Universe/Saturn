@@ -26,6 +26,7 @@ export const modeCompactionSchema = z.strictObject({
   enabled: z.boolean().optional(),
   threshold_ratio: ratio.optional(),
   threshold_tokens: positive.optional(),
+  prewarm: z.boolean().optional(),
   max_headroom_tokens: nonnegative.optional(),
   headroom_ratio: emptyRatio.optional(),
   min_recent_steps: nonnegative.optional(),
@@ -93,6 +94,7 @@ export function readModeCompaction(raw: z.output<typeof modeCompactionSchema>): 
   return {
     ...(raw.enabled !== undefined ? { enabled: raw.enabled } : {}),
     ...(raw.threshold_ratio !== undefined ? { thresholdRatio: raw.threshold_ratio } : {}),
+    ...(raw.prewarm !== undefined ? { prewarm: raw.prewarm } : {}),
     ...(raw.threshold_tokens !== undefined ? { thresholdTokens: raw.threshold_tokens } : {}),
     ...(raw.max_headroom_tokens !== undefined ? { maxHeadroomTokens: raw.max_headroom_tokens } : {}),
     ...(raw.headroom_ratio !== undefined ? { headroomRatio: raw.headroom_ratio } : {}),

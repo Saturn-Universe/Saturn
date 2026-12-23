@@ -20,6 +20,7 @@ import {
   turnStartBudget,
   validateStartedRun,
   waitForOperation,
+  workerCheckpointLevel,
 } from '@saturn-universe/core';
 import type {
   AgentLoop,
@@ -46,6 +47,8 @@ import type {
   ModelStreamEvent,
   ModelAttemptState,
   ModelError,
+  SteeringCause,
+  Delivery,
   ModelGatewayError,
   PersistedModelRequest,
   ToolCall,
@@ -72,7 +75,7 @@ import {
   resolveAutoCompactionOptions,
   type AutoCompactionOptions,
 } from './compaction.js';
-import { BackgroundCompaction } from './background-compaction.js';
+import { BackgroundCompaction, CompactionCache } from './background-compaction.js';
 import { ContextTrace, InvocationTrace } from './request-trace.js';
 import { assessToolProgress } from './tool-progress.js';
 import { workerStopReason } from './team-loop.js';
@@ -102,6 +105,7 @@ export interface AgentLoopDependencies {
   random?: () => number;
   allowsRemoteInput?: (runId: RunId, agentSessionId: AgentSessionId) => Promise<boolean>;
   autoCompaction?: boolean | AutoCompactionOptions;
+  compactionCache?: CompactionCache;
   liveText?: {
     append(input: AgentInput, delta: Extract<ModelStreamEvent, { type: 'text_delta' }>): void;
     clear(requestId: RequestId): void;
@@ -249,12 +253,26 @@ interface TurnSteering {
   readonly pending: Map<CommandId, SteeringCommand>;
   consuming?: CommandId | undefined;
   accepting: boolean;
-  attempt?: AbortController | undefined;
+  attempt?: ((cause: SteeringCause) => void) | undefined;
+}
+
+function deliveryCause(delivery: Delivery): SteeringCause {
+  const { actor, commandId, key } = delivery;
+  const source =
+    actor.kind === 'user'
+      ? 'user'
+      : actor.kind === 'agent'
+        ? 'parent'
+        : actor.kind === 'runtime'
+          ? 'system'
+          : 'unknown';
+  return { source, commandId, deliveryKey: key };
 }
 
 export function createAgentLoop(d: AgentLoopDependencies) {
   const steering = new Map<AgentSessionId, TurnSteering>();
-  const background = new BackgroundCompaction();
+  const compactionCache = d.compactionCache ?? new CompactionCache();
+  const background = new BackgroundCompaction(compactionCache);
 
   async function execute(input: AgentInput, signal: AbortSignal): Promise<AgentResult> {
     const previous = steering.get(input.agentSessionId);
@@ -269,7 +287,11 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       result = await executeTurn(input, signal, turn);
       return result;
     } finally {
-      background.clear(input.agentSessionId, input.turnId);
+      background.finish(
+        input.agentSessionId,
+        input.turnId,
+        result?.status === 'completed' && !signal.aborted,
+      );
       turn.accepting = false;
       if (steering.get(input.agentSessionId) === turn && (result?.status !== 'paused' || !turn.pending.size))
         steering.delete(input.agentSessionId);
@@ -287,7 +309,8 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         [
           d.journal.event('message.user.added', route, {
             steering: true,
-            ...(command.source ? { steeringSource: command.source } : {}),
+            steeringSource: command.source ?? 'user',
+            steeringId: commandId,
             message: {
               id: d.id() as MessageId,
               agentSessionId: route.agentSessionId,
@@ -315,10 +338,17 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       if (delivery.status !== 'accepted' || delivery.agentSessionId !== input.agentSessionId) continue;
       const allowed =
         !('memberId' in delivery.actor) || (await d.allowsRemoteInput?.(input.runId, input.agentSessionId));
+      const cause = deliveryCause(delivery);
       const event = allowed
         ? d.journal.event('message.user.added', route, {
             deliveryKey: delivery.key,
-            ...(delivery.kind === 'steer' ? { steering: true } : {}),
+            ...(delivery.kind === 'steer'
+              ? {
+                  steering: true,
+                  steeringId: delivery.commandId,
+                  steeringSource: cause.source === 'parent' ? 'main' : cause.source,
+                }
+              : {}),
             message: {
               id: d.id() as MessageId,
               role: 'user',
@@ -388,7 +418,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           : undefined;
     let lastWireRequest: ModelRequest | undefined;
     const turnStartedAtMs = Date.parse(turn.startedAt ?? d.clock.now());
-    let softCheckpointCount = 0;
+    let lastCheckpointKey: string | undefined;
     while (true) {
       const run = await d.state.run(input.runId);
       if (run.status === 'cancelling' || signal.aborted)
@@ -458,20 +488,44 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         softCheckpointMs !== undefined &&
         softCheckpointMs > 0
       ) {
-        const elapsedMs = Date.parse(d.clock.now()) - turnStartedAtMs;
+        // A tool or parent report may have advanced the durable clock while we waited.
+        const latest = last?.status === 'responded' ? await d.state.turn(input.turnId) : turn;
+        const nowMs = Date.parse(d.clock.now());
+        const progress = latest.workerProgress;
+        const since = oneSoftCheckpoint || !progress ? turnStartedAtMs : Date.parse(progress.since);
+        const elapsedMs = nowMs - since;
         const hardLimitMs = deadlineAt ? Date.parse(deadlineAt) - turnStartedAtMs : Infinity;
-        const reminderMs =
-          oneSoftCheckpoint && hardLimitMs <= softCheckpointMs
+        const onceAt =
+          hardLimitMs <= softCheckpointMs
             ? Math.max(0, hardLimitMs - Math.min(120_000, hardLimitMs / 2))
-            : softCheckpointMs * (softCheckpointCount + 1);
-        if ((!oneSoftCheckpoint || softCheckpointCount === 0) && elapsedMs >= reminderMs) {
-          softCheckpointCount += 1;
+            : softCheckpointMs;
+        const level = oneSoftCheckpoint
+          ? !progress?.lastReminderAt && elapsedMs >= onceAt
+            ? 1
+            : 0
+          : workerCheckpointLevel(
+              nowMs,
+              softCheckpointMs,
+              progress ?? { since: new Date(since).toISOString(), checkpointLevel: 0, recentResults: [] },
+            );
+        const checkpointKey = `turn:${input.turnId}:soft-checkpoint:${since}:${level}`;
+        if (
+          level &&
+          checkpointKey !== lastCheckpointKey &&
+          latest.status === 'running' &&
+          !signal.aborted &&
+          (!deadlineAt || nowMs < Date.parse(deadlineAt))
+        ) {
+          lastCheckpointKey = checkpointKey;
           const elapsedMin = Math.max(1, Math.round(elapsedMs / 60_000));
           try {
-            await d.journal.append(`turn:${input.turnId}:soft-checkpoint:${softCheckpointCount}`, [
+            await d.journal.append(checkpointKey, [
               d.journal.event('message.user.added', route, {
                 steering: true,
+                steeringSource: 'system',
+                checkpointLevel: level,
                 message: {
+                  runtimeReminder: 'worker_checkpoint',
                   id: d.id() as MessageId,
                   agentSessionId: route.agentSessionId,
                   runId: route.runId,
@@ -831,12 +885,14 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         return outputLimit();
       await d.journal.append(`request:${last.request.id}:output-recovery`, [
         d.journal.event('message.user.added', route, {
+          steeringSource: 'system',
           steering: true,
           message: {
             id: d.id() as MessageId,
             agentSessionId: input.agentSessionId,
             runId: input.runId,
             turnId: input.turnId,
+            runtimeReminder: 'model_recovery',
             role: 'user',
             content: [
               {
@@ -882,12 +938,14 @@ export function createAgentLoop(d: AgentLoopDependencies) {
   ) {
     await d.journal.append(`request:${requestId}:progress-recovery`, [
       d.journal.event('message.user.added', route, {
+        steeringSource: 'system',
         steering: true,
         message: {
           id: d.id() as MessageId,
           agentSessionId: input.agentSessionId,
           runId: input.runId,
           turnId: input.turnId,
+          runtimeReminder: 'model_recovery',
           role: 'user',
           content: [{ type: 'text', text: `[Runtime] ${text}` }],
         },
@@ -980,6 +1038,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
               turnId: input.turnId,
               config,
               contextWindow: inputBudget,
+              binding: initialAssembly?.binding ?? modelInfo?.binding ?? config.providerBinding,
               signal,
               options,
               deadline,
@@ -989,6 +1048,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           }
         : undefined;
     const autoInput = pressure?.input;
+    if (!autoInput) compactionCache.delete(input.agentSessionId);
     const threshold = pressure?.threshold ?? Infinity;
     let lastReductionSeq = initialAssembly?.lastContextReductionSeq ?? 0;
     if ((lastResponded || overflow) && initialAssembly?.lastContextReductionSeq === undefined) {
@@ -1554,21 +1614,29 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     );
     const observation: { reasoningSummary?: string; usage?: Usage; timing: InvocationTrace } = { timing };
     const attempt = new AbortController();
-    steering.attempt = attempt;
-    if (
-      steering.pending.size ||
-      (await d.state.run(input.runId)).deliveries?.some(
-        (d) => d.status === 'accepted' && d.kind === 'steer' && d.agentSessionId === input.agentSessionId,
-      )
-    )
+    let interruptedBy: SteeringCause = { source: 'unknown' };
+    steering.attempt = (cause) => {
+      if (attempt.signal.aborted) return;
+      interruptedBy = cause;
       attempt.abort();
+    };
+    const pending = steering.pending.entries().next().value;
+    if (pending)
+      steering.attempt({ source: pending[1].source === 'main' ? 'parent' : 'user', commandId: pending[0] });
+    else {
+      const delivery = (await d.state.run(input.runId)).deliveries?.find(
+        (d) => d.status === 'accepted' && d.kind === 'steer' && d.agentSessionId === input.agentSessionId,
+      );
+      if (delivery) steering.attempt(deliveryCause(delivery));
+    }
     const settleSteeredAttempt = () =>
       failAttempt(
         input,
         { request, stepId, status: 'requested' },
         {
           code: 'steered',
-          message: 'Superseded by user steering',
+          message: `Superseded by ${interruptedBy.source} steering`,
+          steering: interruptedBy,
           retryable: false,
           outcomeUnknown: false,
         },
@@ -1627,8 +1695,13 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         requestTotalTimeoutMs: totalMs,
         ...(deadlineAt ? { deadlineTimeoutMs: remainingMs } : {}),
       };
+      const resolution = config.reasoningResolution;
+      const requested = resolution?.requested;
+      const actual = request.responsesOptions.reasoning?.effort;
+      const adjusted = requested && !['off', 'none'].includes(requested) && requested !== actual;
       d.liveAgents?.update(input, {
         phase: 'thinking',
+        reasoningAdjustment: adjusted ? requested + ' → ' + (actual ?? 'off') : undefined,
         activityStage: undefined,
         ...(stepCount !== undefined ? { stepCount } : {}),
         requestStartedAt: now,
@@ -2062,8 +2135,10 @@ export function createAgentLoop(d: AgentLoopDependencies) {
   return {
     execute,
     resume: execute,
-    interruptForDelivery(agentSessionId: AgentSessionId) {
-      steering.get(agentSessionId)?.attempt?.abort();
+    closeCompaction: () => background.close(),
+    invalidateCompaction: (session: AgentInput['sessionId']) => compactionCache.invalidate(session),
+    interruptForDelivery(agentSessionId: AgentSessionId, delivery?: Delivery) {
+      steering.get(agentSessionId)?.attempt?.(delivery ? deliveryCause(delivery) : { source: 'unknown' });
     },
     async steer(agentSessionId: AgentSessionId, commandId: CommandId, command: SteeringCommand) {
       if (await d.journal.receipt(`steer:${commandId}`, command)) return;
@@ -2074,7 +2149,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       if (pending && (pending.content !== command.content || pending.source !== command.source))
         throw new RuntimeError('COMMAND_CONFLICT', 'Steering command ID is already in use');
       turn.pending.set(commandId, command);
-      turn.attempt?.abort();
+      turn.attempt?.({ source: command.source === 'main' ? 'parent' : 'user', commandId });
     },
     withdrawSteering(agentSessionId: AgentSessionId, runId: RunId, steeringId: string) {
       const turn = steering.get(agentSessionId);
@@ -2091,7 +2166,15 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       }
     },
   } satisfies AgentLoop &
-    Record<'steer' | 'clearSteering' | 'withdrawSteering' | 'interruptForDelivery', unknown>;
+    Record<
+      | 'steer'
+      | 'clearSteering'
+      | 'withdrawSteering'
+      | 'interruptForDelivery'
+      | 'closeCompaction'
+      | 'invalidateCompaction',
+      unknown
+    >;
 
   function elapsedBudget(
     maxWallTimeMs: number | undefined,

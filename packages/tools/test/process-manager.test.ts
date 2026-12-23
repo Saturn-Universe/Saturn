@@ -66,6 +66,14 @@ vi.mock('../src/process-worker.js', async (importOriginal) => {
       return child;
     };
   }
+  if (executionKey === 'slow-windows-taskkill') {
+    const cp = require('node:child_process');
+    const spawn = cp.spawn;
+    cp.spawn = (program, args, options) =>
+      require('node:path').basename(program).toLowerCase() === 'taskkill.exe'
+        ? spawn(process.execPath, ['-e', 'setTimeout(() => {process.kill(Number(process.argv[1]));}, 3300)', args[1]], options)
+        : spawn(program, args, options);
+  }
   if (executionKey === 'fault-windows-taskkill') {
     const cp = require('node:child_process');
     const spawn = cp.spawn;
@@ -698,6 +706,62 @@ describe('durable process manager', () => {
     const additional = await manager.start({ ...input, cwd: root }, scope, 'same-run-continues');
     expect(additional.status).toBe('running');
   });
+
+  it.skipIf(process.platform !== 'win32')(
+    'waits for a delayed Windows termination acknowledgement',
+    { timeout: 15000 },
+    async () => {
+      const { root, manager } = await fixture();
+      const started = await manager.start(
+        { program: process.execPath, args: ['-e', 'setInterval(()=>{},1000)'], cwd: root },
+        scope,
+        'slow-windows-taskkill',
+      );
+      await expect(manager.stop(started.processId, scope)).resolves.toMatchObject({
+        status: 'exited',
+        terminationConfirmed: true,
+      });
+      expect(() => process.kill(started.pid!, 0)).toThrow();
+    },
+  );
+
+  it.skipIf(process.platform !== 'win32' || !process.env.SATURN_WINDOWS_STOP_BENCH)(
+    'stops two waves of sixteen managed Windows children',
+    { timeout: 120000 },
+    async () => {
+      const times: number[] = [];
+      let confirmed = 0;
+      for (let wave = 0; wave < 2; wave++) {
+        const { root, manager } = await fixture();
+        const jobs = await Promise.all(
+          Array.from({ length: 16 }, (_, i) =>
+            manager.start(
+              {
+                program: process.execPath,
+                args: ['-e', 'setInterval(()=>{},1000)'],
+                cwd: root,
+                timeoutMs: 30000,
+              },
+              scope,
+              'batch-' + i,
+            ),
+          ),
+        );
+        await Promise.all(
+          jobs.map(async (job) => {
+            const start = performance.now();
+            const ended = await manager.stop(job.processId, scope);
+            times.push(performance.now() - start);
+            if (ended.terminationConfirmed) confirmed++;
+            expect(() => process.kill(job.pid!, 0)).toThrow();
+          }),
+        );
+      }
+      times.sort((a, b) => a - b);
+      console.log(JSON.stringify({ confirmed, total: times.length, p50: times[15], p95: times[30] }));
+      expect(confirmed).toBe(32);
+    },
+  );
 
   it.skipIf(process.platform !== 'win32')(
     'kills the direct child but preserves unknown tree status when Windows tree termination is unavailable',

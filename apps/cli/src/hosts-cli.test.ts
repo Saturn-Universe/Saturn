@@ -46,6 +46,21 @@ it('only reads status for list and preview, including in the TUI', async () => {
   expect((await manageHosts(['prune', '--yes'], '/project')).hosts[0]?.outcome).toBe('protected');
   expect(send.mock.calls.map((c) => c[1].type)).toEqual(['host.status', 'host.status', 'host.status']);
 });
+it('shows last activity and the reason an unattached host cannot exit', async () => {
+  const lastActivityAt = '2026-01-01T00:00:00.000Z';
+  send.mockResolvedValue({ ...idle, idleBlocker: 'approval', lastActivityAt });
+  const result = await manageHosts(['prune', '--yes']);
+  expect(result.hosts[0]).toMatchObject({
+    state: 'busy',
+    outcome: 'skipped',
+    lastActivityAt,
+    idleBlocker: 'approval',
+  });
+  expect(formatHosts(result)).toContain('等待审批');
+  expect(formatHosts(result)).toContain(lastActivityAt);
+  expect(send).toHaveBeenCalledOnce();
+});
+
 it('never prunes a busy, attached, mismatched, legacy, current or newer instance', async () => {
   for (const status of [
     base,

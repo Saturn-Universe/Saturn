@@ -201,9 +201,10 @@ async function stop(reason) {
         // taskkill owns Windows descendants. It cannot prove termination inside WSL.
         confirmed = await new Promise(resolve => {
           const killer = spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-          const timeout = setTimeout(() => { killer.kill(); resolve(false); }, 3000);
+          // Several independent supervisors may be terminating trees at the same time.
+          const timeout = setTimeout(() => { record.stopError = 'taskkill timeout'; killer.kill(); resolve(false); }, 8000);
           killer.once('error', () => { clearTimeout(timeout); resolve(false); });
-          killer.once('close', code => { clearTimeout(timeout); resolve(code === 0); });
+          killer.once('close', code => { clearTimeout(timeout); if (code !== 0) record.stopError ||= 'taskkill exit ' + code; resolve(code === 0); });
         });
         if (!record.stopCommand && path.basename(record.program).toLowerCase() === 'wsl.exe') confirmed = false;
         if (!confirmed && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
@@ -215,7 +216,12 @@ async function stop(reason) {
       }
       confirmed = !groupAlive();
     }
-    for (let i = 0; i < 20 && child.exitCode === null && child.signalCode === null; i++) await sleep(10);
+    // taskkill may acknowledge the tree before libuv reports the child's exit.
+    if (child.exitCode === null && child.signalCode === null) await new Promise(resolve => {
+      const done = () => { clearTimeout(timer); child.off('exit', done); resolve(); };
+      const timer = setTimeout(done, process.platform === 'win32' ? 1500 : 200);
+      child.once('exit', done);
+    });
     confirmed = stopCommandConfirmed && confirmed && (child.exitCode !== null || child.signalCode !== null);
     record.terminationConfirmed = confirmed;
     record.exitCode = child.exitCode; record.signal = child.signalCode;

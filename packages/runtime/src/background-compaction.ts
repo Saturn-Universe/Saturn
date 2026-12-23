@@ -1,5 +1,6 @@
 import { waitForOperation } from '@saturn-universe/core';
-import type { AgentSessionId, TurnId } from '@saturn-universe/core';
+import type { AgentSessionId, SessionId, TurnId } from '@saturn-universe/core';
+import type { AutoCompactionCandidate } from './compaction.js';
 import { autoCompactSurface, commitAutoCompaction, prepareAutoCompaction } from './compaction.js';
 
 type Dependencies = Parameters<typeof autoCompactSurface>[0] & {
@@ -12,7 +13,11 @@ type Input = Parameters<typeof autoCompactSurface>[1];
 type Prepared = Awaited<ReturnType<typeof prepareAutoCompaction>>;
 
 interface PendingSummary {
+  readonly runId: Input['route']['runId'];
   readonly turnId: TurnId;
+  readonly sessionId: SessionId;
+  readonly signal: AbortSignal;
+  readonly reusable: boolean;
   readonly policy: string;
   readonly controller: AbortController;
   readonly trace?: Dependencies['prewarmTrace'];
@@ -20,18 +25,121 @@ interface PendingSummary {
   readonly result: Promise<Prepared | undefined>;
 }
 
+interface SavedSummary {
+  readonly candidate: Omit<AutoCompactionCandidate, 'route' | 'turnId'>;
+  readonly policy: string;
+  readonly sessionId: SessionId;
+  readonly sourceOperationId: string | undefined;
+  readonly owner: symbol;
+}
+
+/** One bounded, memory-only store shared by the Mode mounts of a single Host. */
+export class CompactionCache {
+  private readonly entries = new Map<
+    AgentSessionId,
+    SavedSummary & { expires: number; timer: ReturnType<typeof setTimeout> }
+  >();
+
+  constructor(
+    private readonly capacity = 64,
+    private readonly ttlMs = 300_000,
+  ) {}
+
+  save(id: AgentSessionId, entry: SavedSummary) {
+    this.delete(id);
+    if (this.capacity < 1 || this.ttlMs < 1) return;
+    if (this.entries.size >= this.capacity) this.delete(this.entries.keys().next().value!);
+    const timer = setTimeout(() => this.delete(id), this.ttlMs);
+    timer.unref();
+    this.entries.set(id, { ...entry, timer, expires: performance.now() + this.ttlMs });
+  }
+
+  get(id: AgentSessionId): SavedSummary | undefined {
+    const entry = this.entries.get(id);
+    if (entry && entry.expires <= performance.now()) {
+      this.delete(id);
+      return;
+    }
+    return entry;
+  }
+
+  delete(id: AgentSessionId) {
+    const entry = this.entries.get(id);
+    if (entry) clearTimeout(entry.timer);
+    this.entries.delete(id);
+  }
+
+  invalidate(scope: SessionId | symbol) {
+    for (const [id, entry] of this.entries)
+      if (entry.owner === scope || entry.sessionId === scope) this.delete(id);
+  }
+}
+
 /** Speculative work may prepare a summary, but only the foreground loop can install it. */
 export class BackgroundCompaction {
   private readonly pending = new Map<AgentSessionId, PendingSummary>();
+  private readonly owner = Symbol();
+  private readonly lifetime = new AbortController();
+
+  constructor(private readonly cache = new CompactionCache()) {}
+
+  close() {
+    this.lifetime.abort();
+    for (const [session, pending] of this.pending) this.clear(session, pending.turnId);
+    this.cache.invalidate(this.owner);
+  }
+
+  finish(session: AgentSessionId, turnId: TurnId, completed: boolean) {
+    const pending = this.pending.get(session);
+    if (!completed) this.cache.delete(session);
+    if (pending?.turnId !== turnId) return;
+    if (completed && pending.reusable && !pending.signal.aborted && pending.settled?.prepared) {
+      const { route: _route, turnId: _turn, ...candidate } = pending.settled.candidate;
+      this.cache.save(session, {
+        candidate,
+        owner: this.owner,
+        sessionId: pending.sessionId,
+        policy: pending.policy,
+        sourceOperationId: pending.trace?.operationId(),
+      });
+    }
+    this.clear(session, turnId);
+  }
+
+  private cached(deps: Dependencies, input: Input) {
+    const session = input.route.agentSessionId;
+    const entry = this.cache.get(session);
+    if (!entry) return;
+    if (
+      input.signal.aborted ||
+      input.options?.prewarm === false ||
+      input.options?.enabled === false ||
+      entry.owner !== this.owner ||
+      entry.policy !== this.policy(deps, input)
+    ) {
+      this.cache.delete(session);
+      return;
+    }
+    return entry;
+  }
 
   warm(deps: Dependencies, input: Input, used: number, threshold: number): void {
+    if (
+      this.lifetime.signal.aborted ||
+      this.cached(deps, input) ||
+      input.options?.prewarm === false ||
+      input.options?.enabled === false
+    )
+      return;
     const lead = Math.min(32_000, Math.floor(threshold / 8));
     if (used < threshold - lead || input.signal.aborted) return;
     const session = input.route.agentSessionId;
     const policy = this.policy(deps, input);
     const previous = this.pending.get(session);
     if (
-      previous?.policy === policy &&
+      previous?.turnId === input.turnId &&
+      previous.runId === input.route.runId &&
+      previous.policy === policy &&
       (previous.settled?.prepared !== false || previous.settled.reason !== 'no_safe_prefix')
     )
       return;
@@ -43,7 +151,11 @@ export class BackgroundCompaction {
       return undefined;
     });
     const pending: PendingSummary = {
+      runId: input.route.runId,
       turnId: input.turnId,
+      sessionId: input.route.sessionId,
+      signal,
+      reusable: !!(input.binding ?? input.config.providerBinding),
       policy,
       controller,
       result,
@@ -62,18 +174,37 @@ export class BackgroundCompaction {
 
   async ready(deps: Dependencies, input: Input) {
     const session = input.route.agentSessionId;
+    const cached = this.cached(deps, input);
+    if (cached) {
+      this.cache.delete(session);
+      const result = await commitAutoCompaction(
+        deps,
+        { ...cached.candidate, route: input.route, turnId: input.turnId },
+        AbortSignal.any([input.signal, this.lifetime.signal]),
+        'background',
+      );
+      return cached.sourceOperationId && result.compacted
+        ? { ...result, sourceOperationId: cached.sourceOperationId }
+        : result;
+    }
     const pending = this.pending.get(session);
-    if (!pending?.settled || pending.policy !== this.policy(deps, input)) return;
+    if (
+      !pending?.settled ||
+      pending.turnId !== input.turnId ||
+      pending.runId !== input.route.runId ||
+      pending.policy !== this.policy(deps, input)
+    )
+      return;
     if (!pending.settled.prepared) return;
     try {
       const result = await commitAutoCompaction(
         deps,
         pending.settled.candidate,
-        AbortSignal.any([input.signal, pending.controller.signal]),
+        AbortSignal.any([input.signal, pending.signal]),
         'background',
       );
       const sourceOperationId = pending.trace?.operationId();
-      return sourceOperationId ? { ...result, sourceOperationId } : result;
+      return sourceOperationId && result.compacted ? { ...result, sourceOperationId } : result;
     } finally {
       if (this.pending.get(session) === pending) this.clear(session, input.turnId);
     }
@@ -85,8 +216,17 @@ export class BackgroundCompaction {
     onWait?: () => void,
   ): ReturnType<typeof autoCompactSurface> {
     const session = input.route.agentSessionId;
+    if (this.cache.get(session)) {
+      const adopted = await this.ready(deps, input);
+      if (adopted && (adopted.compacted || adopted.reason !== 'stale_candidate')) return adopted;
+    }
     const pending = this.pending.get(session);
-    if (pending && pending.policy === this.policy(deps, input)) {
+    if (
+      pending &&
+      pending.turnId === input.turnId &&
+      pending.runId === input.route.runId &&
+      pending.policy === this.policy(deps, input)
+    ) {
       try {
         const remaining =
           input.deadline === undefined ? undefined : Math.floor(input.deadline - performance.now());
@@ -116,12 +256,12 @@ export class BackgroundCompaction {
           const committed = await commitAutoCompaction(
             deps,
             prepared.candidate,
-            AbortSignal.any([input.signal, pending.controller.signal]),
+            AbortSignal.any([input.signal, pending.signal]),
             'background',
           );
           if (committed.compacted || committed.reason !== 'stale_candidate') {
             const sourceOperationId = pending.trace?.operationId();
-            return sourceOperationId ? { ...committed, sourceOperationId } : committed;
+            return sourceOperationId && committed.compacted ? { ...committed, sourceOperationId } : committed;
           }
         }
       } finally {
@@ -141,14 +281,44 @@ export class BackgroundCompaction {
   }
 
   private policy(deps: Dependencies, input: Input): string {
-    return deps.hash([
-      input.route.runId,
-      input.turnId,
-      input.config.model,
-      input.config.toolSetVersion,
-      input.contextWindow,
-      input.canReadToolResults ?? false,
-      input.options ?? null,
-    ]);
+    const { workspaceId, sessionId, agentSessionId, agentId } = input.route;
+    const {
+      modeRef,
+      policyVersion,
+      model,
+      providerBinding,
+      toolSetVersion,
+      toolSnapshot,
+      pluginBindings,
+      contextExtensions,
+      disabledSkills,
+      remoteInitiated,
+      nonInteractive,
+      responses,
+      executionPolicy,
+    } = input.config;
+    return deps.hash({
+      workspaceId,
+      sessionId,
+      agentSessionId,
+      agentId,
+      modeRef,
+      policyVersion,
+      model,
+      providerBinding,
+      binding: input.binding ?? providerBinding,
+      toolSetVersion,
+      toolSnapshot,
+      pluginBindings,
+      contextExtensions,
+      disabledSkills,
+      remoteInitiated,
+      nonInteractive,
+      responses,
+      executionPolicy,
+      contextWindow: input.contextWindow,
+      canReadToolResults: input.canReadToolResults ?? false,
+      options: input.options ?? null,
+    });
   }
 }

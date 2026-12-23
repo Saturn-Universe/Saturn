@@ -521,6 +521,7 @@ async function drainRequests() {
         request.method === 'rebuild' ||
         request.method === 'sessionUpdate' ||
         request.method === 'backup' ||
+        request.method === 'checkpointIdleWal' ||
         request.method === 'close' ||
         request.method === 'open')
     )
@@ -633,6 +634,13 @@ const commands = {
   sessionExport: (command: Parameters<typeof readSessionExport>[3]) =>
     readSessionExport(db, state, generation, command),
   workspaceRoots: () => Object.values(state.workspaces).map((workspace) => workspace.rootUri),
+  checkpointIdleWal() {
+    const [result] = db.pragma(
+      isArchiveConnection(db) ? 'durable.wal_checkpoint(PASSIVE)' : 'wal_checkpoint(PASSIVE)',
+    ) as { busy: number; log: number; checkpointed: number }[];
+    if (!result) throw new Error('SQLite did not report WAL checkpoint progress');
+    return { busy: Number(result.busy), log: Number(result.log), checkpointed: Number(result.checkpointed) };
+  },
   recoverableRuns: () => readRecoverableRuns(db, generation),
   runDependencies: (inFlight: readonly RunId[]) => readRunDependencies(db, state, generation, inFlight),
   readRunTimeline(id: RunId, after: EventPosition, through: EventPosition, limit: number) {

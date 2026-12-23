@@ -89,6 +89,7 @@ export interface SqliteStore extends RuntimeCommit, EventReader, JournalWriter {
     command: Extract<HostCommand, { type: 'session.export' }>,
   ): Promise<ReturnType<typeof readSessionExport>>;
   workspaceRoots(): Promise<readonly string[]>;
+  checkpointIdleWal(): Promise<WorkerResult<'checkpointIdleWal'>>;
   recoverableRuns(): Promise<readonly RunId[]>;
   runDependencies(inFlight: readonly RunId[]): Promise<ReturnType<typeof readRunDependencies>>;
   hasNumericReview(runId: RunId): Promise<boolean>;
@@ -281,7 +282,13 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
 
   function canReplay(method: keyof SqliteWorkerMethods): boolean {
     // Reads and the original receipt-bearing mutations are safe. Filesystem maintenance must reenter explicitly.
-    return method !== 'open' && method !== 'close' && method !== 'backup' && method !== 'rebuild';
+    return (
+      method !== 'open' &&
+      method !== 'close' &&
+      method !== 'backup' &&
+      method !== 'rebuild' &&
+      method !== 'checkpointIdleWal'
+    );
   }
 
   function recover(thread: Worker, message: string, cause?: unknown) {
@@ -472,6 +479,7 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
     approvalResolution: (runId, approvalId) => call('approvalResolution', runId, approvalId),
     sessionExport: (command) => call('sessionExport', command),
     workspaceRoots: () => call('workspaceRoots'),
+    checkpointIdleWal: () => call('checkpointIdleWal'),
     recoverableRuns: () => call('recoverableRuns'),
     runDependencies: (inFlight) => call('runDependencies', inFlight),
     hasNumericReview: (runId) => call('hasNumericReview', runId),

@@ -95,6 +95,7 @@ export function createRunLoop(
     tools: ToolExecutionReader;
     settleWorkerUnknown?: ToolExecutor['settleUnknown'];
     surface?: SurfaceReader;
+    requiresWorkspace?: (modeRef: string) => boolean | undefined;
     freezeWorkerConfig?: (
       runId: RunId,
       mainConfig: RunConfig,
@@ -202,7 +203,9 @@ export function createRunLoop(
         return rejected('A child Worker must use the parent Worker’s Mode.');
       const subpath = child.workSubpath === undefined ? parentPath : validateWorkSubpath(child.workSubpath);
       if (parentPath && subpath !== parentPath && !subpath?.startsWith(`${parentPath}/`))
-        return rejected('A child Worker’s working directory must be inside the parent Worker’s assignment.');
+        return rejected(
+          `Worker "${child.id}" must use a working directory inside the parent Worker’s assignment.`,
+        );
       const parentProfile = assignment?.sandboxProfile ?? 'default';
       if (
         child.sandboxProfile &&
@@ -314,12 +317,12 @@ export function createRunLoop(
         command,
         { kind: 'user', id: 'local' },
       );
-      if (
-        receipt.events.some(({ type }) => type === 'run.delivery.accepted') &&
-        (await d.state.run(runId)).deliveries?.some((d) => d.key === key && d.status === 'accepted')
-      ) {
+      const delivery = (await d.state.run(runId)).deliveries?.find(
+        (d) => d.key === key && d.status === 'accepted',
+      );
+      if (receipt.events.some(({ type }) => type === 'run.delivery.accepted') && delivery) {
         // An active Turn may have started since the original steer attempt.
-        d.agent.interruptForDelivery?.(route.agentSessionId);
+        d.agent.interruptForDelivery?.(route.agentSessionId, delivery);
         teamWakes.get(runId)?.target.dispatchEvent(new Event('wake'));
       }
     }

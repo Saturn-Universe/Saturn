@@ -176,7 +176,11 @@ describe('Host restart and recovery', () => {
   async function harness(
     model?: Parameters<typeof modelFixture>[0],
     counter: { approval: 'ask' | 'allow' | 'deny'; holdAfterApply?: boolean } = { approval: 'ask' },
-    { manualToolReview = false, ...limits }: { wallTimeMs?: number; manualToolReview?: boolean } = {},
+    {
+      manualToolReview = false,
+      idleTimeoutMs,
+      ...limits
+    }: { wallTimeMs?: number; manualToolReview?: boolean; idleTimeoutMs?: number } = {},
   ) {
     const root = await mkdtemp(path.resolve('.tmp/m2-host-'));
     const fixture = await modelFixture(model);
@@ -187,6 +191,7 @@ describe('Host restart and recovery', () => {
         parseProviderCatalog({
           version: 1,
           default_profile: 'fixture',
+          ...(idleTimeoutMs && { host: { idle_timeout_ms: idleTimeoutMs } }),
           profiles: {
             fixture: {
               provider_id: 'fixture',
@@ -264,6 +269,59 @@ describe('Host restart and recovery', () => {
       },
     };
   }
+
+  it('checkpoints on idle, ignores status probes and exits after the opt-in timeout', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/idle-host-'));
+    const file = path.join(root, 'host.toml');
+    await writeFile(file, 'version = 1\n[host]\nidle_timeout_ms = 700\n');
+    const owner = startHost(root, file);
+    try {
+      await owner.ready;
+      const probe = async () => (await ipc(root, { type: 'host.status' })).result;
+      const first = await probe();
+      expect(first.idleTimeoutMs).toBe(700);
+      const later = await until(probe, (s) => !!s.idleWal);
+      expect(later.lastActivityAt).toEqual(first.lastActivityAt);
+      expect(later.idleWal).toMatchObject({
+        busy: 0,
+        log: expect.any(Number),
+        checkpointed: expect.any(Number),
+      });
+      expect(await owner.exited).toBe(0);
+    } finally {
+      if (owner.child.exitCode === null) owner.child.kill();
+    }
+  }, 20000);
+
+  it('protects pending approvals across idle timeout and recovery', async () => {
+    const f = await harness(
+      () => ({ response: nativeResponse([callItem('counter', '{"delta":1}')]) }),
+      { approval: 'ask' },
+      { idleTimeoutMs: 500 },
+    );
+    try {
+      const task = await f.submit();
+      await until(
+        () => f.query(task.result.runId),
+        (r) => r.result.status === 'paused',
+      );
+      for (const epoch of [1, 2]) {
+        if (epoch === 2) {
+          await f.crash();
+          await f.restart();
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        expect((await ipc(f.root, { type: 'host.status' })).result).toMatchObject({
+          epoch,
+          idleBlocker: 'approval',
+        });
+      }
+      expect(f.fixture.requests).toHaveLength(1);
+      await f.shutdown();
+    } finally {
+      await f.close();
+    }
+  }, 30000);
 
   it('keeps a shared Host until the last local terminal explicitly exits', async () => {
     const root = await mkdtemp(path.resolve('.tmp/exit-policy-'));

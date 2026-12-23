@@ -4,6 +4,7 @@ import {
   resolveEffectiveTeamConcurrency,
   teamNotifyMessagePrefix,
   validateTeamConfig,
+  validateTeamWorkspaces,
   teamMemberIdPattern,
   teamModeSelectorPattern,
   teamRootId,
@@ -40,6 +41,8 @@ export interface SpawnTeamCallerContext {
   readonly maxActiveDepth1?: number | undefined;
   readonly activeDepth1Count?: number | undefined;
   readonly maxConcurrentWorkers?: number | undefined;
+  readonly requiresWorkspace?: (modeRef: string) => boolean | undefined;
+  readonly workSubpath?: string | undefined;
   readonly historicalMemberIds?: ReadonlySet<string>;
   readonly maxRunWorkers?: number;
 }
@@ -286,6 +289,8 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
             rootId: caller.memberId,
             maxDepth: caller.maxDepth - caller.depth,
           });
+          if (caller.requiresWorkspace && caller.modeRef)
+            validateTeamWorkspaces(team, caller.modeRef, caller.requiresWorkspace, caller.workSubpath);
           if (!dispatch && (caller.historicalMemberIds || caller.maxRunWorkers !== undefined))
             validateSpawnTeamRunLimits(
               team,

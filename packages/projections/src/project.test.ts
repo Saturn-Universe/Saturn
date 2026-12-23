@@ -834,7 +834,7 @@ it('projects dynamic spawn_team from main without attaching the completed trigge
       agentSessionId: workerAs,
       agentRole: 'worker',
       teamMemberId: 'w1',
-      config: { ...baseConfig, team: teamConfig },
+      config: { ...baseConfig, team: teamConfig, workerSoftCheckpointMs: 300000 },
     }),
   ]);
 
@@ -928,6 +928,41 @@ it('projects dynamic spawn_team from main without attaching the completed trigge
       ),
   ]);
   expect(withSoftCheckpoint.surfaces[workerAs]?.items.at(-1)?.message.role).toBe('user');
+  const checkpoints = steeringBranch.fork();
+  const reminder = checkpoints.userMessage(
+    workerAgentId,
+    workerAs,
+    workerTurnId,
+    'checkpoint' as MessageId,
+    'checkpoint',
+    { steering: true },
+  );
+  if (reminder.type !== 'message.user.added') throw new Error('unexpected event');
+  const saved = apply(workerRunning, [
+    {
+      ...reminder,
+      payload: {
+        ...reminder.payload,
+        steeringSource: 'system',
+        checkpointLevel: 2,
+        message: { ...reminder.payload.message, runtimeReminder: 'worker_checkpoint' },
+      },
+    },
+  ]);
+  expect(saved.turns[workerTurnId]?.workerProgress?.checkpointLevel).toBe(2);
+  const report = (id: string) =>
+    checkpoints.runEvent('run.team.message.sent', {
+      messageId: 'notify:' + id,
+      from: 'w1',
+      to: 'main',
+      text: 'new artifact',
+    });
+  const refreshed = apply(saved, [report('first')]);
+  expect(refreshed.turns[workerTurnId]?.workerProgress?.checkpointLevel).toBe(0);
+  const duplicate = apply(refreshed, [{ ...report('duplicate'), occurredAt: '2026-01-01T00:50:00Z' }]);
+  expect(duplicate.turns[workerTurnId]?.workerProgress).toEqual(
+    refreshed.turns[workerTurnId]?.workerProgress,
+  );
 
   expect(() =>
     apply(

@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it } from 'vitest';
 import type { ModelRequest, SurfaceCompaction } from '@saturn-universe/core';
 import { autoCompactSurface } from '../packages/runtime/src/compaction.js';
+import { BackgroundCompaction } from '../packages/runtime/src/background-compaction.js';
 import { binding, capabilities, config, hash } from './fixtures/event-fixtures.js';
 
 const route = {
@@ -62,14 +63,23 @@ function fixture() {
     lastStreamSeq: 6,
   };
   let calls = 0;
+  let routeChecked: string | undefined;
+  let notify!: () => void;
+  const prepared = new Promise<void>((resolve) => {
+    notify = resolve;
+  });
   let saved: SurfaceCompaction | undefined;
   const deps = {
+    prewarmTrace: { operationId: () => 'prewarm-op', finish: async () => notify() },
     hash,
     id: () => 'id',
     surface: { read: async () => surface },
     state: {
       turn: async (id: string) => ({ status: id === 'old' ? 'completed' : 'running' }),
-      ownedAgentSessions: async () => [],
+      ownedAgentSessions: async (run: string) => {
+        routeChecked = run;
+        return [];
+      },
     },
     journal: {
       event: (type: string, scope: unknown, payload: unknown) => ({ type, scope, payload }),
@@ -109,6 +119,13 @@ function fixture() {
   return {
     surface,
     input,
+    deps,
+    prepared,
+    result: () => ({
+      calls,
+      routeChecked,
+      text: saved?.replacement.content.flatMap((p) => (p.type === 'text' ? [p.text] : [])).join(''),
+    }),
     run: async () => {
       const outcome = await autoCompactSurface(deps as never, input as never);
       const text = saved?.replacement.content.flatMap((p) => (p.type === 'text' ? [p.text] : [])).join('');
@@ -185,4 +202,97 @@ it.skipIf(process.env.SATURN_COMPACTION_BENCH !== '1')(
     }
   },
   15000,
+);
+
+async function prewarmed() {
+  const sample = fixture();
+  const worker = new BackgroundCompaction();
+  const input = { ...sample.input, binding, canReadToolResults: false };
+  worker.warm(sample.deps as never, input as never, 75_000, 80_000);
+  await sample.prepared;
+  // The baseline only exposes clear(), and used it unconditionally on turn completion.
+  if ('finish' in worker) worker.finish(input.route.agentSessionId as never, input.turnId as never, true);
+  else (worker as BackgroundCompaction).clear(input.route.agentSessionId as never, input.turnId as never);
+  const next = {
+    ...input,
+    signal: new AbortController().signal,
+    route: { ...route, runId: 'second' },
+    turnId: 'followup',
+  };
+  sample.surface.lastStreamSeq++;
+  sample.surface.items.push({
+    ...sample.surface.items[5]!,
+    sourceEventId: 'new',
+    orderSeq: 7,
+    message: {
+      ...route,
+      id: 'new',
+      turnId: 'followup',
+      role: 'user',
+      content: [{ type: 'text', text: 'Export report.' }],
+    },
+  });
+  return { ...sample, worker, next, ready: () => worker.ready(sample.deps as never, next as never) };
+}
+
+it('adopts a completed summary on a fresh run and signal, allowing tail-only changes', async () => {
+  const sample = await prewarmed();
+  Object.assign(sample.surface, { prunedEmergencyToolCallIds: ['tail-only'] });
+  expect(await sample.ready()).toMatchObject({
+    compacted: true,
+    sourceOperationId: 'prewarm-op',
+    replacedCount: 4,
+  });
+  expect(sample.result()).toMatchObject({ calls: 1, routeChecked: 'second' });
+  expect(await sample.ready()).toBeUndefined();
+});
+
+it.each([
+  'prunedToolCallIds',
+  'prunedEmergencyToolCallIds',
+  'prunedToolImageCallIds',
+  'pendingRequestIds',
+  'group',
+  'prefix',
+  'sequence',
+])('revalidates %s before adopting a cached summary', async (key) => {
+  const sample = await prewarmed();
+  if (key === 'group') sample.surface.groups[0]!.complete = false;
+  else if (key === 'sequence') sample.surface.lastStreamSeq = 4;
+  else if (key === 'prefix') sample.surface.items[0]!.sourceEventId = 'changed';
+  else Object.assign(sample.surface, { [key]: ['read-1'] });
+  expect(await sample.ready()).toMatchObject({ compacted: false, reason: 'stale_candidate' });
+  expect(sample.result().text).toBeUndefined();
+});
+
+it.skipIf(process.env.SATURN_COMPACTION_BENCH !== '1')(
+  'offline cross-turn reuse benchmark',
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'saturn-reuse-'));
+    let calls = 0,
+      correct = 0;
+    const times: number[] = [];
+    try {
+      for (let i = 0; i < 30; i++) {
+        const sample = await prewarmed();
+        const start = performance.now();
+        const outcome =
+          (await sample.ready()) ?? (await sample.worker.compact(sample.deps as never, sample.next as never));
+        times.push(performance.now() - start);
+        const result = sample.result();
+        calls += result.calls;
+        expect(outcome.compacted).toBe(true);
+        expect(result.routeChecked).toBe('second');
+        const path = join(dir, i + '.txt');
+        await writeFile(path, facts.filter((f) => result.text?.includes(f)).join('\n'), 'utf8');
+        if ((await readFile(path, 'utf8')) === facts.join('\n')) correct++;
+      }
+      times.sort((a, b) => a - b);
+      console.log({ p50: times[14], p95: times[28], calls, wastedTokens: (calls - 30) * 1520, correct });
+      expect(correct).toBe(30);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+  20000,
 );

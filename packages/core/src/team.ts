@@ -1,5 +1,6 @@
 import type {
   AgentResult,
+  WorkerProgress,
   BudgetUsage,
   PlannerConfig,
   RunConfig,
@@ -181,7 +182,12 @@ export function validateTeamConfig(
     )
       invalid(`invalid modeRef for team member ${member.id}`);
     if (member.workSubpath !== undefined) {
-      validateWorkSubpath(member.workSubpath as string);
+      try {
+        validateWorkSubpath(member.workSubpath as string);
+      } catch (error) {
+        if (error instanceof RuntimeError) invalid(`Worker "${member.id}": ${error.message}`);
+        throw error;
+      }
     }
     for (const key of ['providerId', 'modelId'] as const) {
       const value = member[key];
@@ -215,6 +221,31 @@ export function validateTeamConfig(
         invalid(`team member ${id} exceeds depth ${effectiveMaxDepth} or has a cycle`);
       ancestor = next;
     }
+  }
+}
+
+// Call after validateTeamConfig so the graph is acyclic and paths are safe.
+// The selector follows the same nearest-ancestor rule as worker configuration.
+export function validateTeamWorkspaces(
+  team: TeamConfig,
+  parentMode: string,
+  requiresWorkspace: (modeRef: string) => boolean | undefined,
+  parentPath?: string,
+) {
+  const byId = new Map(team.members.map((member) => [member.id, member]));
+  for (const member of team.members) {
+    let mode = member.modeRef;
+    let subpath = member.workSubpath;
+    let ancestor = byId.get(member.parent);
+    while (ancestor) {
+      mode ??= ancestor.modeRef;
+      subpath ??= ancestor.workSubpath;
+      ancestor = byId.get(ancestor.parent);
+    }
+    const required = requiresWorkspace(mode ?? parentMode);
+    if (required === undefined) invalid(`Worker "${member.id}": unknown Mode ${mode ?? parentMode}`);
+    if (required && !(subpath ?? parentPath)?.trim())
+      invalid(`Worker "${member.id}" in an async container team requires a non-empty workSubpath`);
   }
 }
 
@@ -260,4 +291,30 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function invalid(message: string): never {
   throw new RuntimeError('INVALID_TEAM_CONFIG', message);
+}
+
+// A delayed wake consumes the missed thresholds, without bursting reminders.
+export function workerCheckpointLevel(nowMs: number, intervalMs: number, progress: WorkerProgress) {
+  if (
+    intervalMs <= 0 ||
+    progress.checkpointLevel >= 3 ||
+    (progress.lastReminderAt && nowMs - Date.parse(progress.lastReminderAt) < intervalMs)
+  )
+    return 0;
+  const age = (nowMs - Date.parse(progress.since)) / intervalMs;
+  const level = age >= 6 ? 3 : age >= 3 ? 2 : age >= 1 ? 1 : 0;
+  return level > progress.checkpointLevel ? level : 0;
+}
+
+export function recordWorkerProgress(
+  progress: WorkerProgress,
+  at: string,
+  fingerprint: string,
+): WorkerProgress {
+  if (progress.recentResults.includes(fingerprint)) return progress;
+  return {
+    since: at,
+    checkpointLevel: 0,
+    recentResults: [fingerprint, ...progress.recentResults.slice(0, 15)],
+  };
 }

@@ -1,12 +1,12 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import type { AgentExecutionScope, TurnId } from '@saturn-universe/core';
-import { BackgroundCompaction } from '../packages/runtime/src/background-compaction.js';
+import { BackgroundCompaction, CompactionCache } from '../packages/runtime/src/background-compaction.js';
 import {
   autoCompactSurface,
   commitAutoCompaction,
   prepareAutoCompaction,
 } from '../packages/runtime/src/compaction.js';
-import { config, hash } from './fixtures/event-fixtures.js';
+import { config, hash, binding } from './fixtures/event-fixtures.js';
 
 vi.mock('../packages/runtime/src/compaction.js', () => ({
   autoCompactSurface: vi.fn(),
@@ -92,4 +92,126 @@ it('commits a ready candidate before pruning without generating a second summary
   await vi.waitFor(async () => expect(await worker.ready(deps, input)).toMatchObject({ compacted: true }));
   expect(autoCompactSurface).not.toHaveBeenCalled();
   expect(commitAutoCompaction).toHaveBeenCalledOnce();
+});
+
+const warmInput = {
+  ...input,
+  binding,
+  route: { ...route, workspaceId: 'w', sessionId: 's', agentId: 'a' } as AgentExecutionScope,
+};
+const nextInput = {
+  ...warmInput,
+  route: { ...warmInput.route, runId: 'second' as AgentExecutionScope['runId'] },
+  turnId: 'followup' as TurnId,
+};
+async function save(worker: BackgroundCompaction, sample = warmInput, completed = true) {
+  vi.mocked(prepareAutoCompaction).mockResolvedValue({
+    prepared: true,
+    candidate: { ...candidate, route: sample.route },
+  });
+  worker.warm(deps, sample, 72_000, 80_000);
+  await Promise.resolve();
+  await Promise.resolve();
+  worker.finish(sample.route.agentSessionId, sample.turnId, completed);
+}
+
+it('stores no old routing or signal and retries adoption with the current route only', async () => {
+  const cache = new CompactionCache();
+  const worker = new BackgroundCompaction(cache);
+  const controller = new AbortController();
+  await save(worker, { ...warmInput, signal: controller.signal });
+  const saved = cache.get(route.agentSessionId);
+  expect(saved?.candidate).not.toHaveProperty('route');
+  expect(saved?.candidate).not.toHaveProperty('turnId');
+  expect(saved).not.toHaveProperty('signal');
+  controller.abort();
+  vi.mocked(commitAutoCompaction).mockResolvedValue({
+    compacted: true,
+    compactionId: 'ok',
+    boundary: 'turn',
+    halvings: 0,
+    replacedCount: 2,
+  });
+  await expect(worker.ready(deps, nextInput)).resolves.toMatchObject({ compacted: true });
+  const [, adopted, signal] = vi.mocked(commitAutoCompaction).mock.calls[0]!;
+  expect(adopted).toMatchObject({ route: nextInput.route, turnId: nextInput.turnId });
+  expect(signal?.aborted).toBe(false);
+  expect(cache.get(route.agentSessionId)).toBeUndefined();
+});
+
+it.each([
+  { route: { ...nextInput.route, workspaceId: 'different' } },
+  { route: { ...nextInput.route, sessionId: 'different' } },
+  { route: { ...nextInput.route, agentId: 'different' } },
+  { config: { ...config, modeRef: 'different' } },
+  { config: { ...config, policyVersion: 'different' } },
+  { config: { ...config, toolSetVersion: 'different' } },
+  { config: { ...config, model: { ...config.model, profileRef: 'different' } } },
+  { binding: { ...binding, credentialScopeRef: 'different' } },
+  { binding: { ...binding, profileRevision: 'different' } },
+  { options: { prewarm: false } },
+  { options: { enabled: false } },
+  { signal: AbortSignal.abort() },
+])('invalidates incompatible or cancelled adoption %#', async (change) => {
+  const cache = new CompactionCache();
+  const worker = new BackgroundCompaction(cache);
+  await save(worker);
+  expect(cache.get(route.agentSessionId)).toBeDefined();
+  await worker.ready(deps, { ...nextInput, ...change } as typeof nextInput);
+  expect(cache.get(route.agentSessionId)).toBeUndefined();
+  await worker.ready(deps, nextInput);
+  expect(commitAutoCompaction).not.toHaveBeenCalled();
+});
+
+it('evicts the oldest entry globally, expires idle summaries and clears a closing Mode', async () => {
+  vi.useFakeTimers();
+  try {
+    const cache = new CompactionCache(1, 500);
+    const a = new BackgroundCompaction(cache);
+    const b = new BackgroundCompaction(cache);
+    await save(a);
+    const other = {
+      ...warmInput,
+      route: { ...warmInput.route, agentSessionId: 'other' as AgentExecutionScope['agentSessionId'] },
+    };
+    await save(b, other);
+    expect(cache.get(route.agentSessionId)).toBeUndefined();
+    expect(cache.get(other.route.agentSessionId)).toBeDefined();
+    vi.advanceTimersByTime(501);
+    expect(cache.get(other.route.agentSessionId)).toBeUndefined();
+    await save(a);
+    cache.invalidate(warmInput.route.sessionId);
+    expect(cache.get(route.agentSessionId)).toBeUndefined();
+    await save(b, other);
+    b.close();
+    expect(cache.get(other.route.agentSessionId)).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('never carries work in flight or an interrupted turn across boundaries', async () => {
+  const cache = new CompactionCache();
+  const worker = new BackgroundCompaction(cache);
+  await save(worker, warmInput, false);
+  expect(cache.get(route.agentSessionId)).toBeUndefined();
+  vi.mocked(prepareAutoCompaction).mockResolvedValue({ prepared: true, candidate });
+  worker.warm(deps, warmInput, 72_000, 80_000);
+  worker.finish(route.agentSessionId, turnId, true);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(cache.get(route.agentSessionId)).toBeUndefined();
+  worker.warm(deps, warmInput, 72_000, 80_000);
+  worker.close();
+  expect(vi.mocked(prepareAutoCompaction).mock.calls.at(-1)![1].signal.aborted).toBe(true);
+});
+
+it('allows foreground hard recovery when prewarming is disabled', async () => {
+  const worker = new BackgroundCompaction();
+  const disabled = { ...input, options: { prewarm: false } };
+  worker.warm(deps, disabled, 85_000, 80_000);
+  expect(prepareAutoCompaction).not.toHaveBeenCalled();
+  await worker.compact(deps, disabled);
+  expect(autoCompactSurface).toHaveBeenCalledOnce();
 });

@@ -2301,7 +2301,7 @@ it('sends reasoning explicitly selected in the session', async () => {
     expect(submission).toMatchObject({
       input: { config: { responses: { storage: 'local_stateless' }, workerReasoningEffort: 'medium' } },
     });
-    expect(submission).not.toHaveProperty('input.config.responses.reasoning');
+    expect(submission).toHaveProperty('input.config.responses.reasoning.effort', 'off');
   });
 });
 

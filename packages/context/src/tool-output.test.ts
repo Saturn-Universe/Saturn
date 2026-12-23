@@ -7,6 +7,55 @@ function successOutcome(text: string): ToolOutcome {
 }
 
 describe('tool-output', () => {
+  it('snaps interior UTF-8 offsets back and advances even on a one-byte page', () => {
+    const value = successOutcome('A中🌍B');
+    for (const [offset, actual, next, text] of [
+      [2, 1, 4, '中'],
+      [3, 1, 4, '中'],
+      [5, 4, 8, '🌍'],
+      [7, 4, 8, '🌍'],
+    ] as const) {
+      expect(toolResultTextPage(value, { byteOffset: offset, maxBytes: 1 })).toMatchObject({
+        actualByteOffset: actual,
+        nextByteOffset: next,
+        text,
+      });
+    }
+    expect(toolResultTextPage(value, { byteOffset: 9 })).toMatchObject({
+      actualByteOffset: 9,
+      nextByteOffset: null,
+      text: '',
+    });
+    for (const byteOffset of [-1, 10, 1.5]) expect(toolResultTextPage(value, { byteOffset })).toBeUndefined();
+  });
+  it.each([{}, { format: 'raw_json' as const }, { query: '中' }, { lineOffset: 1, lineCount: 2 }])(
+    'round trips UTF-8 using returned cursors %j',
+    (options) => {
+      const value = successOutcome('head\r\nA中🌍B\r\n尾行\r\nend');
+      const full = toolResultTextPage(value, options)!;
+      const interior = Buffer.from(full.text).indexOf('🌍') + 2;
+      expect(toolResultTextPage(value, { ...options, byteOffset: interior, maxBytes: 1 })).toMatchObject({
+        actualByteOffset: interior - 2,
+        text: '🌍',
+      });
+      let byteOffset: number | null = 0,
+        text = '';
+      while (byteOffset !== null) {
+        const page: NonNullable<ReturnType<typeof toolResultTextPage>> = toolResultTextPage(value, {
+          ...options,
+          byteOffset,
+          maxBytes: 1,
+        })!;
+        expect(page.actualByteOffset).toBe(byteOffset);
+        text += page.text;
+        const next: number | null =
+          'lineOffset' in options ? (page.nextWindowByteOffset ?? null) : page.nextByteOffset;
+        if (next !== null) expect(next).toBeGreaterThan(byteOffset);
+        byteOffset = next;
+      }
+      expect(text).toBe(full.text);
+    },
+  );
   it('projects redundant structured data once without changing the durable result', () => {
     const text = '{"b":[1,2],"a":"sample"}';
     const data = { a: 'sample', b: [1, 2] };
@@ -234,6 +283,7 @@ describe('tool-output', () => {
     };
     const page = toolResultTextPage(errOutcome);
     expect(page).toEqual({
+      actualByteOffset: 0,
       text: 'PROCESS_START_FAILED: Binary missing',
       totalBytes: Buffer.byteLength('PROCESS_START_FAILED: Binary missing', 'utf8'),
       nextByteOffset: null,

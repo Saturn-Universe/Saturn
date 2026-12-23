@@ -26,6 +26,7 @@ import {
   defaultTeamConcurrency,
   NO_PROVIDER_CREDENTIAL,
   validateTeamConfig,
+  validateTeamWorkspaces,
   validateTeamHintConfig,
   validateWorkSubpath,
 } from '@saturn-universe/core';
@@ -70,6 +71,7 @@ import {
   createContinuationCompletionPolicy,
   createRuntimeJournal,
   createAgentLoop,
+  CompactionCache,
   createRunLoop,
   recoverRuntime,
   compactSurface,
@@ -175,6 +177,7 @@ export async function composeRuntime(
     rootUri: pathToFileURL(root).href,
   };
   const shared: SharedHostServices = {
+    compactionCache: new CompactionCache(),
     snapshots: await providerSnapshots(root, options, secrets),
     hostConfiguration,
     dependencies,
@@ -202,6 +205,7 @@ export async function composeRuntime(
 }
 
 type SharedHostServices = {
+  compactionCache: CompactionCache;
   snapshots: ProviderSnapshots;
   hostConfiguration: Awaited<ReturnType<typeof loadHostConfiguration>>;
   dependencies: Parameters<typeof createCommandHandler>[0];
@@ -300,6 +304,15 @@ async function assembleRuntime(
   );
   for (const secret of initialSecrets) if (secret && !secrets.includes(secret)) secrets.push(secret);
   const importStarted = performance.now();
+  function requiresWorkspace(selector: string) {
+    const mode = resolveModeSelector(selector, availableModes);
+    if (!mode) return undefined;
+    return (
+      mode.team?.asyncCoordinator === true &&
+      mode.sandbox?.scope === 'per_run_and_worker' &&
+      mode.sandbox.backend !== 'host'
+    );
+  }
   const pluginCommands = commandCatalog(availableModes, hostConfiguration);
   const externalPlugins = plugins ?? (await loadModePlugins(activeMode, hostConfiguration, logger));
   logger.info(
@@ -554,6 +567,7 @@ async function assembleRuntime(
       artifactStore: store.artifactStore,
       suppressedGuidanceRoles,
       sharedProcessManager: shared.processManager,
+      requiresWorkspace,
       resolveWorkerModeRef: (selector) => resolveModeSelector(selector, availableModes)?.ref,
       spawnWorkerChildren: workers.spawnWorkerChildren,
       previousDataReview: (runId) => store.hasNumericReview(runId),
@@ -823,6 +837,7 @@ async function assembleRuntime(
     );
   }
   const agent = createAgentLoop({
+    compactionCache: shared.compactionCache,
     ...(saturnSandbox && {
       checkRunResources: async (input, signal) => {
         await saturnSandbox.checkResources(input.runId, input.agentSessionId, signal);
@@ -1190,6 +1205,7 @@ async function assembleRuntime(
     },
     surface: store.surfaceReader,
     freezeWorkerConfig: freezeWorker,
+    requiresWorkspace,
     verifyPluginVersions: verifyRunVersions,
     beforeComplete: collectJobOutputs,
     completionPolicy: createContinuationCompletionPolicy({ semanticJudge }),
@@ -1256,6 +1272,10 @@ async function assembleRuntime(
   let closing = false;
   let closeTask: Promise<void> | undefined;
   async function cleanupRunProcesses(runId: string, terminalStatus?: string) {
+    if (terminalStatus === 'cancelled' || terminalStatus === 'failed') {
+      const env = await store.environmentReader.load(runId as RunId).catch(() => undefined);
+      if (env) shared.compactionCache.invalidate(env.route.sessionId);
+    }
     shared.snapshots.release(runId as RunId);
     executor.clearRun(runId as RunId);
     await workers.release(runId as RunId);
@@ -1592,6 +1612,7 @@ async function assembleRuntime(
   const stopRuns = () => (stopRunsTask ??= loop.stop());
   async function shutdown() {
     closing = true;
+    agent.closeCompaction();
     const stopLifecycle = lifecycle.stop();
     for (const timer of deadlines.values()) clearTimeout(timer);
     deadlines.clear();
@@ -1627,6 +1648,7 @@ async function assembleRuntime(
         ...saturnModel.statusSummary(),
         configSource: shared.snapshots.current.configSource,
         providerReload: shared.snapshots.status,
+        ...(catalog?.idleTimeoutMs ? { idleTimeoutMs: catalog.idleTimeoutMs } : {}),
         ...(catalog?.exitPolicy && catalog.exitPolicy !== 'keep_alive'
           ? { exitPolicy: catalog.exitPolicy }
           : {}),
@@ -1700,7 +1722,7 @@ async function assembleRuntime(
     },
     recoverRun,
     get hasActiveWork() {
-      return tasks.size > 0;
+      return tasks.size > 0 || requests.size > 0 || scheduled.size > 0 || !!saturnSandbox?.hasPendingWork;
     },
     stopAdmission() {
       closing = true;
@@ -1937,21 +1959,7 @@ async function assembleRuntime(
               team,
               activeMode.team?.maxDepth !== undefined ? { maxDepth: activeMode.team.maxDepth } : undefined,
             );
-            if (
-              activeMode.team?.asyncCoordinator &&
-              activeMode.sandbox?.backend !== 'host' &&
-              activeMode.sandbox?.scope === 'per_run_and_worker'
-            ) {
-              for (const member of team.members) {
-                if (member.parent !== 'main') continue;
-                if (typeof member.workSubpath !== 'string' || !member.workSubpath.trim()) {
-                  throw new RuntimeError(
-                    'INVALID_TEAM_CONFIG',
-                    `Depth-1 worker "${member.id}" must provide a non-empty workSubpath in an async container team`,
-                  );
-                }
-              }
-            }
+            validateTeamWorkspaces(team, activeMode.ref, requiresWorkspace);
           }
           if (teamHint) validateTeamHintConfig(teamHint);
           if (
@@ -1992,20 +2000,53 @@ async function assembleRuntime(
             throw new RuntimeError('INVALID_CONFIG', 'Managed Run token ceiling was overridden');
           const { mainEffort, workerEffort } = activeMode.reasoning ?? {};
           const { reasoning: _globalReasoning, ...responseDefaults } = defaultConfig.responses;
-          const modeReasoning = mainEffort
-            ? resolveDefaultReasoning(runDefaults, { ...defaultOptions, modeMainReasoningEffort: mainEffort })
-            : undefined;
+          const { reasoning: explicitReasoning, ...responseOverrides } = restInputConfig.responses ?? {};
+          const suppliedEffort = explicitReasoning?.effort;
+          const requested =
+            suppliedEffort ?? mainEffort ?? runDefaults?.reasoning_effort ?? profileReasoningEffort;
+          const disabled = suppliedEffort === 'off' || suppliedEffort === 'none';
+          const resolved = resolveDefaultReasoning(runDefaults, {
+            ...defaultOptions,
+            ...((suppliedEffort ?? mainEffort) && { modeMainReasoningEffort: suppliedEffort ?? mainEffort! }),
+          });
+          const mainReasoning = disabled
+            ? undefined
+            : explicitReasoning
+              ? { ...resolved, ...explicitReasoning, ...(resolved?.effort && { effort: resolved.effort }) }
+              : resolved;
           const mainResponses =
-            restInputConfig.responses ??
-            (mainEffort
-              ? { ...responseDefaults, ...(modeReasoning ? { reasoning: modeReasoning } : {}) }
-              : defaultConfig.responses);
-          const workerReasoning = (restInputConfig.responses ?? defaultConfig.responses).reasoning ?? null;
+            previous && restInputConfig.responses
+              ? restInputConfig.responses
+              : {
+                  ...responseDefaults,
+                  ...responseOverrides,
+                  ...(mainReasoning && { reasoning: mainReasoning }),
+                };
+          const workerReasoning = explicitReasoning
+            ? (mainReasoning ?? null)
+            : (defaultConfig.responses.reasoning ?? null);
           const selectedConfig: RunConfig = {
             ...defaultConfig,
             ...restInputConfig,
             ...(input.nonInteractive ? { nonInteractive: true } : {}),
             responses: mainResponses,
+            ...(!previous && {
+              reasoningResolution: {
+                role: 'main' as const,
+                source: suppliedEffort
+                  ? ('explicit' as const)
+                  : mainEffort
+                    ? ('mode' as const)
+                    : runDefaults?.reasoning_effort
+                      ? ('run_defaults' as const)
+                      : profileReasoningEffort
+                        ? ('profile' as const)
+                        : ('automatic' as const),
+                ...(requested && { requested }),
+                supported: defaultOptions.capabilities.responses.reasoningEfforts,
+                ...(mainResponses.reasoning?.effort && { effective: mainResponses.reasoning.effort }),
+              },
+            }),
             modeRef: activeMode.ref,
             // Version-one receipts hashed the complete limits supplied by the caller.
             ...(previous && suppliedLimits ? { limits: suppliedLimits as RunConfig['limits'] } : {}),
@@ -2284,12 +2325,10 @@ async function assembleRuntime(
           );
         }
         const state = await store.stateReader.run(runId);
-        if (
-          state.deliveries?.some((d) => d.key === commandId && d.status === 'accepted') &&
-          (!actor || (await allowsRemoteInput(runId, target)))
-        ) {
+        const delivery = state.deliveries?.find((d) => d.key === commandId && d.status === 'accepted');
+        if (delivery && (!actor || (await allowsRemoteInput(runId, target)))) {
           if (command.type === 'run.steer')
-            (await workerRuntime(runId, target)).agent.interruptForDelivery(target);
+            (await workerRuntime(runId, target)).agent.interruptForDelivery(target, delivery);
           void loop.wakeTeam(runId);
           if (state.status === 'paused' && !state.pluginBlock) {
             try {

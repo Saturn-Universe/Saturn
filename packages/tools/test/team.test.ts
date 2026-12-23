@@ -665,3 +665,47 @@ describe('spawn_team tool', () => {
     });
   });
 });
+
+it.each([
+  ['missing', 'container', undefined, undefined, false],
+  ['empty', 'container', '  ', undefined, false],
+  ['escape', 'container', '../other', undefined, false],
+  ['inherited', 'container', undefined, 'tasks', true],
+  ['host', 'host', undefined, undefined, true],
+] as const)(
+  'checks the resolved worker workspace before child dispatch (%s)',
+  async (_label, modeRef, workSubpath, parentPath, allowed) => {
+    let dispatches = 0;
+    const tool = createSpawnTeamTool({
+      includeWorkSubpath: true,
+      resolveCaller: async () => ({
+        memberId: 'parent',
+        depth: 1,
+        maxDepth: 2,
+        modeRef,
+        workSubpath: parentPath,
+        requiresWorkspace: (mode) => mode === 'container',
+      }),
+      spawnWorkerChildren: async () => {
+        dispatches++;
+        return { status: 'admitted' };
+      },
+    });
+    const result = await tool.handler.invoke(
+      {
+        reason: 'task',
+        members: [
+          { id: 'valid', task: 'first', workSubpath: 'tasks/a' },
+          { id: 'second', task: 'next', ...(workSubpath === undefined ? {} : { workSubpath }) },
+        ],
+      },
+      dummyContext,
+    );
+    expect(dispatches).toBe(allowed ? 1 : 0);
+    if (!allowed)
+      expect(result).toMatchObject({
+        effect: 'none',
+        outcome: { status: 'error', error: { message: expect.stringContaining('second') } },
+      });
+  },
+);

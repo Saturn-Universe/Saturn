@@ -46,7 +46,11 @@ export class UsageError extends CommandError {
 }
 
 export class AuthError extends CommandError {
-  constructor(detail: string, code = 'INVALID_CONFIG') {
+  constructor(
+    detail: string,
+    code = 'INVALID_CONFIG',
+    readonly configProblem?: { source: string; field: string; hint: string },
+  ) {
     super(code, detail);
   }
 }

@@ -17,6 +17,17 @@ import {
 import { ProviderRegistry } from '@saturn-universe/model';
 import { defaultCapabilities } from './configuration.js';
 
+it('round trips a standalone idle timeout without enabling it by default', () => {
+  const catalog = parseProviderCatalog({ version: 1, host: { idle_timeout_ms: 600000 } });
+  expect(catalog.idleTimeoutMs).toBe(600000);
+  expect(parseProviderToml(formatProviderCatalog(catalog))).toEqual(catalog);
+  expect(
+    parseProviderCatalog({ version: 1, host: { exit_policy: 'keep_alive' } }).idleTimeoutMs,
+  ).toBeUndefined();
+  for (const idle_timeout_ms of [0, -1, 1.5, 2147483648])
+    expect(() => parseProviderCatalog({ version: 1, host: { idle_timeout_ms } })).toThrow();
+});
+
 it('round trips admission limits and the opt-out with the existing host policy', () => {
   for (const model_admission of [false, { member_limit: 3, group_limit: 6 }]) {
     const catalog = parseProviderCatalog({ version: 1, host: { exit_policy: 'if_idle', model_admission } });

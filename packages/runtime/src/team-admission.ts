@@ -6,6 +6,7 @@ import {
   RuntimeError,
   validateSpawnTeamRunLimits,
   validateTeamConfig,
+  validateTeamWorkspaces,
 } from '@saturn-universe/core';
 import type {
   AgentId,
@@ -28,6 +29,7 @@ type Dependencies = {
   journal: RuntimeJournal;
   state: RuntimeStateReader;
   environment: ExecutionEnvironmentReader;
+  requiresWorkspace?: (modeRef: string) => boolean | undefined;
   freezeWorkerConfig?: (
     runId: RunId,
     parent: RunConfig,
@@ -93,6 +95,13 @@ export async function spawnTeam(
             maxDepth: Math.max(1, (parent.teamMaxDepth ?? 1) - (parent.agentDepth ?? 1)),
           },
     );
+    if (d.requiresWorkspace)
+      validateTeamWorkspaces(
+        team,
+        parent.modeRef,
+        d.requiresWorkspace,
+        parent.team?.members.find((m) => m.id === team.rootId)?.workSubpath,
+      );
     const rootConfig = team.rootId === undefined ? parent : (await d.environment.load(scope.runId)).config;
     const state = await d.state.team?.(scope.runId);
     validateSpawnTeamRunLimits(

@@ -230,11 +230,12 @@ function previewArchive(
       const current = state.runs[String(column(run!))];
       if (current?.sessionId !== sessionId) continue;
       const { message, steering } = column(payload!) as {
-        message: { id: string; content?: { type: string; text?: string }[] };
+        message: { id: string; runtimeReminder?: string; content?: { type: string; text?: string }[] };
         steering?: boolean;
       };
       const user = event === 'message.user.added';
-      if (user && steering !== true && message.id !== current.inputMessageId) continue;
+      if (user && (message.runtimeReminder || (steering !== true && message.id !== current.inputMessageId)))
+        continue;
       const text = message.content
         ?.filter((p) => p.type === 'text' && typeof p.text === 'string')
         .map((p) => p.text)

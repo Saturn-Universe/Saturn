@@ -162,6 +162,44 @@ function seedSession(
   };
 }
 describe('real worker SQLite commits', () => {
+  it.each([false, true])(
+    'reports partial PASSIVE progress with a long reader and drains after it leaves (packed=%s)',
+    async (packed) => {
+      const root = await mkdtemp(path.resolve('.tmp/idle-reader-'));
+      const filename = path.join(root, 'runtime.sqlite');
+      if (packed) {
+        const seed = await openSqliteStore({ filename, instanceId: 'seed' });
+        await seed.close();
+        await compactSqliteHistory(filename);
+      }
+      const store = await openSqliteStore({ filename, instanceId: 'writer' });
+      const reader = new Sqlite(filename, { readonly: true });
+      try {
+        reader.exec('BEGIN');
+        reader.prepare('SELECT count(*) FROM sqlite_schema').get();
+        const agentId = 'idle-agent' as AgentId;
+        await store.commit(seedAgent(store.epoch, pathToFileURL(root).href, agentId));
+        const pinned = await store.checkpointIdleWal();
+        expect(pinned.log).toBeGreaterThan(pinned.checkpointed);
+        reader.exec('ROLLBACK');
+        const drained = await store.checkpointIdleWal();
+        expect(drained.busy).toBe(0);
+        expect(drained.checkpointed).toBe(drained.log);
+        reader.exec('BEGIN');
+        reader.prepare('SELECT count(*) FROM sqlite_schema').get();
+        await store.commit(
+          seedSession(store.epoch, 'idle' as SessionId, agentId, 'idle-main' as AgentSessionId, 'fixture'),
+        );
+        const closingAt = performance.now();
+        await store.close();
+        expect(performance.now() - closingAt).toBeLessThan(1500);
+      } finally {
+        reader.close();
+        await store.close();
+      }
+    },
+  );
+
   it('defers a foreign, stale, or unsupported session index to Host recovery', async () => {
     const root = await mkdtemp(path.resolve('.tmp/session-preview-'));
     const data = path.join(root, '.saturn');

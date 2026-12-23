@@ -460,7 +460,11 @@ it('distinguishes invalid result cursors without revealing calls from other agen
     outcome: { status: 'success', data: { next_window_byte_offset: 3, next_byte_offset: 11 } },
   });
   await expect(handler.invoke({ ...input, byte_offset: 1 }, context)).resolves.toMatchObject({
-    outcome: { status: 'error', error: { code: 'INVALID_ARGUMENTS' } },
+    outcome: {
+      status: 'success',
+      content: [{ type: 'text', text: '第一行' }],
+      data: { actual_byte_offset: 0, next_byte_offset: 19 },
+    },
   });
   const foreign = await handler.invoke(input, context);
   expect(foreign).toMatchObject({ outcome: { status: 'error', error: { code: 'NOT_FOUND' } } });

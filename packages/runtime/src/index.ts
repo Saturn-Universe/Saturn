@@ -2,6 +2,7 @@ export { createRuntimeJournal } from './journal.js';
 export type { AdmissionState } from '@saturn-universe/core';
 export type { CommandDependencies } from './command-dependencies.js';
 export { createAgentLoop, type LiveAgentUpdate } from './agent-loop.js';
+export { CompactionCache } from './background-compaction.js';
 export { createRunLoop, defaultCompletionPolicy } from './run-loop.js';
 export {
   createContinuationCompletionPolicy,

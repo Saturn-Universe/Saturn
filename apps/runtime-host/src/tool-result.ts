@@ -207,7 +207,7 @@ export function createToolResultReader(reader: ToolExecutionReader): ToolBinding
               status: 'error',
               error: {
                 code: 'INVALID_ARGUMENTS',
-                message: 'Offset is outside the selected result or splits a UTF-8 character',
+                message: 'Offset is outside the selected result',
                 retryable: false,
               },
             },
@@ -218,6 +218,7 @@ export function createToolResultReader(reader: ToolExecutionReader): ToolBinding
             status: 'success',
             content: [{ type: 'text', text: page.text }],
             data: {
+              actual_byte_offset: page.actualByteOffset,
               next_byte_offset: page.nextByteOffset,
               ...(page.nextWindowByteOffset !== undefined
                 ? { next_window_byte_offset: page.nextWindowByteOffset }
