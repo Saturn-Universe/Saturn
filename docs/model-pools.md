@@ -2,6 +2,14 @@
 
 Use a pool when several keys or endpoints can serve the same logical model. Every member can receive the full prompt, tool results and history. Choose endpoints you trust with the same data and confirm the models are interchangeable.
 
+## Provider connections
+
+The built-in model gateway reads `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` from the Host process when it starts. Lowercase names work too. If only `HTTP_PROXY` is set, it also applies to HTTPS. A configured proxy can see the destination and any unencrypted traffic. Use a trusted proxy and HTTPS model endpoints.
+
+- Set `NO_PROXY` to a comma-separated list of hosts or host:port pairs for direct connections. Localhost, IPv4 loopback addresses and `[::1]` always connect directly.
+- Set `NODE_USE_ENV_PROXY=0` to opt out. Explicit Node proxy switches take precedence. Restart the Host after changing the environment. An injected custom transport controls its own routing.
+- `connect_timeout_ms` on a provider limits connection setup (default 30,000 ms). If the request was already sent and the response is slow, increasing this setting will not help. Check the request phase and the configured model and summary deadlines. A proxy failure does not trigger a silent direct replay.
+
 ## Several keys at one endpoint
 
 In your Saturn `config.toml`, use `credential_refs` in place of `credential_ref`. Set the referenced variables outside the file. Replace the example endpoints and model IDs with your own.
