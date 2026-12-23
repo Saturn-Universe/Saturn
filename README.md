@@ -126,7 +126,7 @@ npm install -g @saturn-universe/cli@dev
 | Mode | 适用场景 | 隔离策略 |
 | --- | --- | --- |
 | **`default@1`**（内置） | 日常代码开发、多模态分析与多智能体协作 | 宿主机直接运行 |
-| **[CTF Mode](https://github.com/Saturn-Universe/ctf-mode)**（`ctf@1`） | CTF 自动化解题、按题归档证据与实时 3D Web 看板 | Docker · 每 Worker 独立容器 |
+| **[Arena Mode](https://github.com/Saturn-Universe/arena-mode)**（`arena@1`） | 通用比赛与综合攻防编排、可插拔一次性平台适配器与实时看板 | Docker · 每 Worker 独立容器 |
 | **[Knowledge Wiki](https://github.com/Saturn-Universe/knowledge-wiki)** | 从原始资料构建可审核、可溯源的本地知识库 | 宿主机 / 可选沙箱 |
 
 例如，想把项目资料整理成带出处的知识库，可以安装 Knowledge Wiki 并启动建库会话。
