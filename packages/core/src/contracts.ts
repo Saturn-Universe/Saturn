@@ -340,6 +340,8 @@ export interface RunConfig {
   };
   /** Local worker default bound to the same Provider catalog as the main model. */
   readonly workerModel?: ModelRef;
+  /** Frozen by the local Host only. Never accepted from run.submit. */
+  readonly summaryFallback?: { readonly model: ModelRef; readonly binding: ProviderBinding };
   readonly workerReasoningDefaults?: {
     readonly reasoning: NonNullable<ResponsesRequestOptions['reasoning']> | null;
     readonly modeEffort?: string;
@@ -2514,6 +2516,7 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
       | 'reasoningResolution'
       | 'workerReasoningDefaults'
       | 'workerModel'
+      | 'summaryFallback'
       | 'workerLimits'
       | 'limits'
       | 'retry'

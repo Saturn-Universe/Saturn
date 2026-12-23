@@ -545,7 +545,7 @@ async function assembleRuntime(
       },
       trustedConfig: trustedMcp,
       hash,
-      resultReader: createToolResultReader(store.toolReader),
+      resultReader: createToolResultReader(store.toolReader, secrets),
       inspectTool: createSaturnInspectTool(
         store,
         availableModes,
@@ -1571,6 +1571,7 @@ async function assembleRuntime(
     const { config } = await environment.load(runId);
     shared.snapshots.pin(runId, config.model);
     if (config.workerModel) shared.snapshots.pin(runId, config.workerModel);
+    if (config.summaryFallback) shared.snapshots.pin(runId, config.summaryFallback.model);
     return recoverRuntime(
       {
         reader: store,
@@ -1919,6 +1920,28 @@ async function assembleRuntime(
           const workerModel = input.workerProfile
             ? saturnModel.selectRunModel({ profile: input.workerProfile }, model.providerSnapshot).model
             : undefined;
+          if (input.config && Object.hasOwn(input.config, 'summaryFallback'))
+            throw new RuntimeError('INVALID_CONFIG', 'Summary fallback is Host-controlled');
+          const fallbackProfile =
+            !previous && !webProvider && !actor && model.providerSnapshot
+              ? shared.snapshots.snapshot(model.providerSnapshot).summaryFallbackProfile
+              : undefined;
+          let summaryFallback: RunConfig['summaryFallback'];
+          if (fallbackProfile) {
+            try {
+              const selected = saturnModel.selectRunModel(
+                { profile: fallbackProfile },
+                model.providerSnapshot,
+              );
+              summaryFallback = { model: selected.model, binding: selected.resolvedModel.binding };
+            } catch (error) {
+              if (!(error instanceof RuntimeError) || error.code !== 'CREDENTIAL_UNAVAILABLE') throw error;
+              logger.info(
+                { code: 'SUMMARY_FALLBACK_UNAVAILABLE' },
+                'No trusted credential for the summary fallback',
+              );
+            }
+          }
           const defaults = catalog?.runDefaults;
           const defaultToolSet = tools.defaultVersion(resolvedModel.capabilities);
           let team: TeamConfig | undefined = input.config?.team;
@@ -2100,6 +2123,7 @@ async function assembleRuntime(
                 }),
             model,
             ...(workerModel ? { workerModel } : {}),
+            ...(summaryFallback ? { summaryFallback } : {}),
             ...(effectivePermissionMode
               ? { policyVersion: interactiveToolPolicies[effectivePermissionMode] }
               : {}),
@@ -2198,6 +2222,7 @@ async function assembleRuntime(
           if (!previous) {
             shared.snapshots.pin(result.runId, model);
             if (workerModel) shared.snapshots.pin(result.runId, workerModel);
+            if (summaryFallback) shared.snapshots.pin(result.runId, summaryFallback.model);
             schedule(result.runId);
           }
           return { runId: result.runId, turnId: result.turnId };
@@ -2435,6 +2460,8 @@ async function assembleRuntime(
             )) as Pick<HostCommandResults['run.submit'], 'runId'>;
             shared.snapshots.pin(result.runId, original.model);
             if (original.workerModel) shared.snapshots.pin(result.runId, original.workerModel);
+            if (original.summaryFallback && !actor)
+              shared.snapshots.pin(result.runId, original.summaryFallback.model);
             schedule(result.runId);
             return { runId: result.runId, cursor: await store.head() };
           }

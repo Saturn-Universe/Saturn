@@ -1,4 +1,4 @@
-import { freezeSnapshot, RuntimeError } from '@saturn-universe/core';
+import { freezeSnapshot, retainedToolReference, RuntimeError } from '@saturn-universe/core';
 import { stripVTControlCharacters } from 'node:util';
 import type {
   ContentPart,
@@ -137,7 +137,10 @@ interface ReadToolResultInput {
   format?: 'text' | 'raw_json';
 }
 
-export function createToolResultReader(reader: ToolExecutionReader): ToolBinding {
+export function createToolResultReader(
+  reader: ToolExecutionReader & Partial<Pick<SqliteStore['toolReader'], 'resultIndex'>>,
+  secrets: readonly string[] = [],
+): ToolBinding {
   return {
     definition: {
       name: 'read_tool_result',
@@ -174,8 +177,43 @@ export function createToolResultReader(reader: ToolExecutionReader): ToolBinding
           throw error;
         });
         context.signal.throwIfAborted();
+        // An existing, authorized ID always wins. Foreign IDs behave exactly
+        // like missing ones, including for the virtual directory selector.
+        const selector = /^index(?::(\d{1,16}):(\d{1,16}))?$/.exec(tool_call_id);
+        let directory: ToolOutcome | undefined;
+        let anchor: string | undefined;
+        let nextIndex: string | undefined;
+        let matches = 0;
+        if (selector && reader.resultIndex && call?.agentSessionId !== context.agentSessionId) {
+          const seq = Number(selector[1] ?? Number.MAX_SAFE_INTEGER);
+          const part = Number(selector[2] ?? Number.MAX_SAFE_INTEGER);
+          if (Number.isSafeInteger(seq) && Number.isSafeInteger(part)) {
+            const window = await reader.resultIndex(context.agentSessionId, seq, part);
+            context.signal.throwIfAborted();
+            const needle = query?.replaceAll('\\', '/').toLowerCase();
+            const lines: string[] = [];
+            const hidden = [...secrets, ...secretValues(process.env)].filter(Boolean);
+            for (const { id, tool, path } of window.entries) {
+              const ref = retainedToolReference(id, tool, path);
+              if (!ref) continue;
+              const file =
+                'path' in ref &&
+                typeof ref.path === 'string' &&
+                !hidden.some((secret) => ref.path.includes(secret))
+                  ? ref.path
+                  : undefined;
+              if (needle && !tool.toLowerCase().includes(needle) && !file?.toLowerCase().includes(needle))
+                continue;
+              lines.push(JSON.stringify({ tool_call_id: id, tool, path: file }));
+            }
+            matches = lines.length;
+            anchor = window.anchor;
+            nextIndex = window.next;
+            directory = { status: 'success', content: [{ type: 'text', text: lines.join('\n') }] };
+          }
+        }
         const unknown = call?.status === 'outcome_unknown' ? call.unknownEvidence : undefined;
-        if (call?.agentSessionId !== context.agentSessionId || (!call.result && !unknown))
+        if (!directory && (call?.agentSessionId !== context.agentSessionId || (!call.result && !unknown)))
           return {
             effect: 'none',
             outcome: {
@@ -187,7 +225,8 @@ export function createToolResultReader(reader: ToolExecutionReader): ToolBinding
               },
             },
           };
-        const outcome = call.result?.outcome ??
+        const outcome = directory ??
+          call?.result?.outcome ??
           unknown?.observation?.outcome ?? {
             status: 'error',
             error: { code: 'TOOL_OUTCOME_UNKNOWN', message: unknown!.reason, retryable: false },
@@ -197,7 +236,7 @@ export function createToolResultReader(reader: ToolExecutionReader): ToolBinding
           ...(max_bytes !== undefined ? { maxBytes: max_bytes } : {}),
           ...(line_offset !== undefined ? { lineOffset: line_offset } : {}),
           ...(line_count !== undefined ? { lineCount: line_count } : {}),
-          ...(query !== undefined ? { query } : {}),
+          ...(!directory && query !== undefined ? { query } : {}),
           ...(format !== undefined ? { format } : {}),
         });
         if (!page)
@@ -218,6 +257,13 @@ export function createToolResultReader(reader: ToolExecutionReader): ToolBinding
             status: 'success',
             content: [{ type: 'text', text: page.text }],
             data: {
+              ...(directory
+                ? {
+                    matched_lines: matches,
+                    ...(anchor ? { index_id: anchor } : {}),
+                    ...(nextIndex ? { next_index_id: nextIndex } : {}),
+                  }
+                : {}),
               actual_byte_offset: page.actualByteOffset,
               next_byte_offset: page.nextByteOffset,
               ...(page.nextWindowByteOffset !== undefined

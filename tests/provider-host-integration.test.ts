@@ -964,3 +964,105 @@ it('observes late real HTTP responses until the Run deadline, diagnoses checkpoi
     await f.close();
   }
 }, 30000);
+
+it('validates summary profile names and rejects injected run bindings', () => {
+  invalid({ ...document(), host: { summary_fallback_profile: 'missing' } });
+  expect(() =>
+    decodeCommand(
+      JSON.stringify({
+        protocolVersion: 1,
+        requestId: randomUUID(),
+        commandId: randomUUID(),
+        command: {
+          type: 'run.submit',
+          input: {
+            workspaceId: 'ws',
+            sessionId: 'session',
+            content: [{ type: 'text', text: 'task' }],
+            config: { summaryFallback: {} },
+          },
+        },
+      }),
+    ),
+  ).toThrow();
+});
+
+it.each(['workspace', 'explicit', 'user', 'untrusted-key'] as const)(
+  'freezes only trusted summary fallback bindings (%s)',
+  async (source) => {
+    const root = await mkdtemp(path.resolve('.tmp/summary-route-'));
+    const data = path.join(root, '.saturn');
+    const home = path.join(root, 'user');
+    await Promise.all([mkdir(data), mkdir(home)]);
+    const fixture = await modelFixture();
+    const original = process.env.SATURN_HOME;
+    process.env.SATURN_HOME = home;
+    const store = await openSqliteStore({
+      filename: path.join(data, 'runtime.sqlite'),
+      instanceId: randomUUID(),
+    });
+    let host: Awaited<ReturnType<typeof composeRuntime>> | undefined;
+    try {
+      const file = path.join(source === 'workspace' ? data : home, 'config.toml');
+      const one = { ...base, base_url: fixture.baseURL, capabilities: fixture.profile.models.fixed };
+      const two = { ...one, provider_id: 'alternate', credential_ref: 'env:SATURN_TEST_SUMMARY_KEY' };
+      const catalog = parseProviderCatalog({
+        version: 1,
+        default_profile: 'one',
+        profiles: { one, two },
+        host: { summary_fallback_profile: 'two' },
+      });
+      const toml = formatProviderCatalog(catalog);
+      expect(parseProviderToml(toml).summaryFallbackProfile).toBe('two');
+      await writeFile(file, toml);
+      await writeFile(
+        path.join(root, '.env'),
+        'M4C_FIXTURE_KEY=fixture-main\nSATURN_TEST_SUMMARY_KEY=workspace-override\n',
+      );
+      if (source !== 'untrusted-key')
+        await writeFile(path.join(home, '.env'), 'SATURN_TEST_SUMMARY_KEY=trusted-credential\n');
+      const options = source === 'explicit' ? { configFile: file } : {};
+      host = await composeRuntime(store, root, options);
+      const task = await createWorkspaceSessionAndSubmit(host, root, {
+        title: 'summary policy',
+        prompt: 'OK',
+      });
+      expect((await waitForRunTerminal(store, task.runId)).status).toBe('completed');
+      const frozen = (await store.environmentReader.load(task.runId)).config;
+      expect(frozen.model.providerId).toBe('fixture');
+      if (source === 'workspace' || source === 'untrusted-key')
+        expect(frozen.summaryFallback).toBeUndefined();
+      else {
+        expect(frozen.summaryFallback).toMatchObject({
+          model: { providerSnapshot: frozen.model.providerSnapshot, providerId: 'alternate' },
+          binding: { profileId: 'alternate' },
+        });
+        expect(frozen.summaryFallback?.binding).not.toEqual(frozen.providerBinding);
+        const secondary = (await sendHostCmd(host, {
+          type: 'session.create',
+          workspaceId: task.workspaceId,
+          title: 'secondary',
+        })) as { sessionId: SessionId };
+        const { runId } = (await sendHostCmd(host, {
+          type: 'run.submit',
+          input: {
+            workspaceId: task.workspaceId,
+            sessionId: secondary.sessionId,
+            profile: 'two',
+            content: [{ type: 'text', text: 'OK' }],
+          },
+        })) as { runId: RunId };
+        expect((await waitForRunTerminal(store, runId)).status).toBe('completed');
+        expect(fixture.requests.at(-1)?.headers.authorization).toBe('Bearer trusted-credential');
+      }
+      expect(JSON.stringify(frozen)).not.toContain('trusted-credential');
+    } finally {
+      if (original === undefined) delete process.env.SATURN_HOME;
+      else process.env.SATURN_HOME = original;
+      await host?.close();
+      await store.close();
+      await fixture.close();
+    }
+  },
+  20000,
+);

@@ -203,6 +203,7 @@ export class ContextTrace {
         this.attempts++;
         if (foreground) this.stage('summary');
         const timing = new InvocationTrace(purpose);
+        const interruption = () => (options.signal.reason?.name === 'TimeoutError' ? 'timeout' : 'cancelled');
         let usage: Usage | undefined;
         let errorCode: string | undefined;
         let phase: string | undefined;
@@ -216,11 +217,11 @@ export class ContextTrace {
             }),
           );
           usage = response.usage;
-          if (options.signal.aborted) errorCode = 'cancelled';
+          if (options.signal.aborted) errorCode = interruption();
           return response;
         } catch (error) {
           const failure = (error as ModelGatewayError | null)?.error;
-          errorCode = options.signal.aborted ? 'cancelled' : (failure?.code ?? 'protocol');
+          errorCode = options.signal.aborted ? interruption() : (failure?.code ?? 'protocol');
           usage = failure?.usage;
           phase = failure?.details?.phase;
           if (foreground) this.stage('backoff');

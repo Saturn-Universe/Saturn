@@ -197,6 +197,7 @@ const catalogSchema = z.strictObject({
   task_profiles: z.record(id, id).optional(),
   host: z
     .strictObject({
+      summary_fallback_profile: id.optional(),
       idle_timeout_ms: z.number().int().min(1).max(2147483647).optional(),
       exit_policy: z.enum(['keep_alive', 'if_idle', 'shutdown']).optional(),
       model_admission: z
@@ -252,6 +253,7 @@ export interface ProviderCatalog {
   readonly providers?: Readonly<Record<string, z.output<typeof provider>>>;
   readonly taskProfiles: Readonly<Record<string, string>>;
   readonly checkUpdates?: boolean;
+  readonly summaryFallbackProfile?: string;
   readonly idleTimeoutMs?: number;
   readonly exitPolicy?: 'keep_alive' | 'if_idle' | 'shutdown';
   readonly modelAdmission?:
@@ -572,6 +574,7 @@ export function parseProviderCatalog(value: unknown, options?: CatalogRead): Pro
     (profiles.length
       ? !data.default_profile || !names.has(data.default_profile)
       : data.default_profile !== undefined) ||
+    (data.host?.summary_fallback_profile !== undefined && !names.has(data.host.summary_fallback_profile)) ||
     Object.values(data.task_profiles ?? {}).some((name) => !names.has(name))
   )
     throw invalid();
@@ -583,6 +586,9 @@ export function parseProviderCatalog(value: unknown, options?: CatalogRead): Pro
     ...(data.providers ? { providers: data.providers } : {}),
     taskProfiles: data.task_profiles ?? {},
     ...(data.check_updates === undefined ? {} : { checkUpdates: data.check_updates }),
+    ...(data.host?.summary_fallback_profile && {
+      summaryFallbackProfile: data.host.summary_fallback_profile,
+    }),
     ...(data.host?.idle_timeout_ms !== undefined ? { idleTimeoutMs: data.host.idle_timeout_ms } : {}),
     ...(data.host?.exit_policy ? { exitPolicy: data.host.exit_policy } : {}),
     ...(data.host?.model_admission !== undefined ? { modelAdmission: data.host.model_admission } : {}),
@@ -792,9 +798,15 @@ export function formatProviderCatalog(catalog: ProviderCatalog): string {
     ...(!catalog.providers || Object.keys(profiles).length ? { profiles } : {}),
     task_profiles: catalog.taskProfiles,
     ...(catalog.checkUpdates === undefined ? {} : { check_updates: catalog.checkUpdates }),
-    ...(catalog.exitPolicy || catalog.idleTimeoutMs !== undefined || catalog.modelAdmission !== undefined
+    ...(catalog.exitPolicy ||
+    catalog.summaryFallbackProfile ||
+    catalog.idleTimeoutMs !== undefined ||
+    catalog.modelAdmission !== undefined
       ? {
           host: {
+            ...(catalog.summaryFallbackProfile && {
+              summary_fallback_profile: catalog.summaryFallbackProfile,
+            }),
             ...(catalog.idleTimeoutMs !== undefined ? { idle_timeout_ms: catalog.idleTimeoutMs } : {}),
             ...(catalog.exitPolicy ? { exit_policy: catalog.exitPolicy } : {}),
             ...(catalog.modelAdmission !== undefined ? { model_admission: catalog.modelAdmission } : {}),

@@ -306,6 +306,7 @@ export class BackgroundCompaction {
       policyVersion,
       model,
       providerBinding,
+      summaryFallback: input.config.summaryFallback ?? null,
       binding: input.binding ?? providerBinding,
       toolSetVersion,
       toolSnapshot,

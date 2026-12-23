@@ -51,7 +51,19 @@ async function prepare(
     });
     if (present) throw new Error('Invalid user catalog');
   }
-  const map = await resolveCredentialMap(root);
+  // An untrusted workspace cannot opt in to a second recipient or replace
+  // the credentials of a trusted fallback, including individual pool members.
+  const summaryFallback =
+    (configSource === 'user' || configSource === 'explicit') && catalog?.summaryFallbackProfile
+      ? catalog.profiles.find((profile) => profile.name === catalog.summaryFallbackProfile)
+      : undefined;
+  const protectedKeys = new Set(
+    [
+      summaryFallback?.credentialRef,
+      ...(summaryFallback?.pool?.members.map((m) => m.apiKeyRef) ?? []),
+    ].flatMap((ref) => (ref?.startsWith('env:') ? [ref.slice(4)] : [])),
+  );
+  const map = await resolveCredentialMap(root, process.env, undefined, protectedKeys);
   const credentials = new Map<string, string>();
   const registry = new ProviderRegistry();
   const entryProfile = options.profile ?? environmentProfile ?? process.env.SATURN_PROVIDER_PROFILE;
@@ -103,13 +115,20 @@ async function prepare(
       ]),
     )
     .digest('hex');
-  const signature = JSON.stringify([id, catalog?.defaultProfile, catalog?.taskProfiles, configSource]);
+  const signature = JSON.stringify([
+    id,
+    catalog?.defaultProfile,
+    catalog?.taskProfiles,
+    configSource,
+    summaryFallback?.name,
+  ]);
   return {
     id,
     signature,
     registry,
     credentials,
     entryProfile,
+    summaryFallbackProfile: summaryFallback?.name,
     defaultModel,
     catalog,
     configSource,

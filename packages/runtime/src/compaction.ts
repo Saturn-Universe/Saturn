@@ -12,6 +12,7 @@ import {
   modelConfiguration,
   pruneTextMiddle,
   pruneToolOutcome,
+  retainedToolReference,
   RuntimeError,
   selectSafeCompactionPrefix,
   streamForScope,
@@ -48,6 +49,7 @@ import type {
   SurfaceReader,
   SurfaceUnit,
   ToolCallId,
+  TokenEstimateCalibration,
   TurnId,
 } from '@saturn-universe/core';
 import type { CommandDependencies } from './command-dependencies.js';
@@ -245,7 +247,10 @@ export function serializeItemsForSummary(
         .map((part) => (part.type === 'text' ? part.text : `[${part.type}]`))
         .join('\n')
         .trim();
-      if (text) lines.push(`[user]\n${text}`);
+      if (text)
+        lines.push(
+          `[user]\n${text.startsWith(COMPACTION_SUMMARY_MARKER + '\n') ? priorNarrative(text) : text}`,
+        );
       continue;
     }
     if (message.role === 'assistant') {
@@ -265,9 +270,7 @@ export function serializeItemsForSummary(
     }
     const { toolCallId, outcome } = message.result;
     if (prunedToolCallIds?.has(toolCallId)) {
-      lines.push(
-        `[tool:${toolCallId} (${outcome.status})]\nOutput retained locally; use read_tool_result if needed.`,
-      );
+      lines.push(`[tool:${toolCallId} (${outcome.status})]\nOutput retained locally.`);
       continue;
     }
     const pruned = pruneToolOutcome(outcome, {
@@ -420,7 +423,7 @@ function renderSummarySections(
       const last = items.at(-1)!;
       const earlierReply =
         last.message.role === 'assistant' && last.message.toolCalls.length === 0 ? textContent(last) : '';
-      const earlierHandoff = isPriorHandoff(first) ? textContent(first) : '';
+      const earlierHandoff = isPriorHandoff(first) ? priorNarrative(textContent(first)) : '';
       // Keep the actual answer even when the generated notes miss its findings or follow-ups.
       const replyExcerpt = abridgeReplies ? historyExcerpt(earlierReply, 2048, 1024) : earlierReply;
       const retained = earlierHandoff || replyExcerpt;
@@ -466,6 +469,46 @@ function compactHistoryLines(text: string): string {
   return result.join('\n');
 }
 
+const directoryHint =
+  'Retained results: read_tool_result({"tool_call_id":"index","query":"path or tool name"}) searches newest first. Page with index_id and offsets, then next_index_id for older windows. Then read_tool_result with the returned tool_call_id.';
+
+// Only remove our own terminal directory, never clip the prior narrative.
+function priorNarrative(text: string) {
+  const at = text.lastIndexOf('\n\n' + directoryHint);
+  if (at < 0 || !text.endsWith('\n[End retained results]')) return text;
+  return text.slice(0, at);
+}
+
+function resultDirectory(items: readonly SurfaceItem[], enabled = false) {
+  if (!enabled) return '';
+  const results = new Set<ToolCallId>();
+  let prior = false;
+  const lines = [directoryHint];
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]!;
+    const { message } = item;
+    if (message.role === 'tool' && message.result.effect !== 'unknown')
+      results.add(message.result.toolCallId);
+    if (message.role === 'user' && isPriorHandoff(item) && textContent(item).includes(directoryHint))
+      prior = true;
+    if (message.role !== 'assistant') continue;
+    for (let j = message.toolCalls.length - 1; j >= 0; j--) {
+      const call = message.toolCalls[j]!;
+      if (!results.has(call.id)) continue;
+      const args = call.arguments.kind === 'json' ? call.arguments.value : undefined;
+      const ref = retainedToolReference(
+        call.id,
+        call.toolName,
+        args && typeof args === 'object' && 'path' in args ? args.path : undefined,
+      );
+      if (!ref) continue;
+      const row = canonicalJson(ref);
+      if (lines.length < 7 && Buffer.byteLength(lines.join('\n') + row) < 990) lines.push(row);
+    }
+  }
+  return results.size || prior ? '\n\n' + lines.join('\n') + '\n[End retained results]' : '';
+}
+
 async function retainCompletedPrefix(
   units: readonly SurfaceUnit[],
   isComplete: (turnId: TurnId) => Promise<boolean>,
@@ -488,7 +531,7 @@ async function retainCompletedPrefix(
       first.message.content.every((part) => part.type === 'text') &&
       first.sourceEventId
     ) {
-      blocks.push('Earlier handoff (verbatim):\n' + quoteHistory(textContent(first)));
+      blocks.push('Earlier handoff (verbatim):\n' + quoteHistory(priorNarrative(textContent(first))));
       included.push(...source.units);
       continue;
     }
@@ -522,6 +565,7 @@ async function retainCompletedPrefix(
           (outcome.status === 'success' && outcome.content.some((part) => part.type !== 'text'))
         )
           return undefined;
+        if (name === 'read_file' && effect === 'none' && outcome.status === 'success') continue;
         lines.push(
           canonicalJson({
             tool: name,
@@ -553,7 +597,8 @@ async function retainCompletedPrefix(
           return undefined;
         seenCalls.add(call.id);
         calls.set(call.id, call.toolName);
-        lines.push(canonicalJson({ tool: call.toolName, id: call.id, args: call.arguments.value }));
+        if (call.toolName !== 'read_file')
+          lines.push(canonicalJson({ tool: call.toolName, id: call.id, args: call.arguments.value }));
       }
     }
     if (calls.size) return undefined;
@@ -565,7 +610,7 @@ async function retainCompletedPrefix(
   if (included.length < 2 || !included.some((unit) => unit.kind === 'step')) return undefined;
   const items = included.flatMap((unit) => unit.items);
   const transcript = serializeItemsForSummary(items, undefined, prunedToolCallIds);
-  const summary = blocks.join('\n\n');
+  const summary = blocks.join('\n\n') + resultDirectory(items, canReadToolResults);
   const originalTokens = estimateSummaryPayloadTokens(transcript);
   const replacementTokens = estimateSummaryPayloadTokens(`${COMPACTION_SUMMARY_MARKER}\n${summary}`);
   if (replacementTokens >= originalTokens || replacementTokens > inputBudget) return undefined;
@@ -602,7 +647,8 @@ function incrementalArtifacts(items: readonly SurfaceItem[], pruned?: ReadonlySe
           args.path.length > 512
         )
           continue;
-        paths.set(call.id, args.path);
+        const ref = retainedToolReference(call.id, call.toolName, args.path);
+        if (ref && 'path' in ref && typeof ref.path === 'string') paths.set(call.id, ref.path);
       }
     } else if (message.role === 'tool') {
       const { toolCallId, effect, outcome } = message.result;
@@ -627,6 +673,7 @@ export function preparePreflightSummaryPlan(
   outputReserve = 0,
   prunedToolCallIds?: ReadonlySet<ToolCallId>,
   requireSections = summarySources(units).length > 1,
+  sizing?: { readonly adjust: (raw: number) => number; readonly requestJson: boolean },
 ): PreflightSummaryPlan | undefined {
   if (!units.length || !Number.isFinite(summaryContextWindow) || summaryContextWindow < 256) return undefined;
   const ratio = options?.preflightWindowRatio ?? DEFAULT_SUMMARY_PREFLIGHT_WINDOW_RATIO;
@@ -653,8 +700,9 @@ export function preparePreflightSummaryPlan(
           )
           .join('\n')
       : serializeItemsForSummary(items, undefined, prunedToolCallIds);
-    const { responses } = summaryInput(transcript, placement);
-    const estimatedTokens = estimateResponsesInputTokens({ responses, tools: [] });
+    const { responses } = summaryInput(transcript, placement, sizing?.requestJson);
+    const rawTokens = estimateResponsesInputTokens({ responses, tools: [] });
+    const estimatedTokens = sizing ? Math.max(rawTokens, sizing.adjust(rawTokens)) : rawTokens;
     const rawPrefixChars = candidateUnits.reduce((sum, unit) => sum + unit.estimatedChars, 0);
     if (estimatedTokens <= safeBudgetTokens) {
       return {
@@ -683,44 +731,98 @@ const summaryTransportErrors: readonly ModelError['code'][] = [
   'MODEL_STREAM_INCOMPLETE',
 ];
 
-export async function generateCompactionSummary(
-  deps: {
-    readonly gateway: ModelGateway;
-    readonly hash: Hash;
-    readonly id: () => string;
-    readonly logger?: LoggerPort;
-  },
-  input: {
-    readonly runId: AgentExecutionScope['runId'];
-    readonly turnId: TurnId;
-    readonly config: RunConfig;
-    readonly units: readonly SurfaceUnit[];
-    readonly prunedToolCallIds?: readonly ToolCallId[] | undefined;
-    readonly signal: AbortSignal;
-    readonly deadline?: number;
-    readonly binding?: RunConfig['providerBinding'];
-    readonly isTurnComplete?: (turnId: TurnId) => Promise<boolean>;
-    readonly options?: Pick<
-      AutoCompactionOptions,
-      'preflightWindowRatio' | 'maxHalvings' | 'summaryTimeoutMs'
-    >;
-  },
-): Promise<
+type SummaryDependencies = {
+  readonly gateway: ModelGateway;
+  readonly hash: Hash;
+  readonly id: () => string;
+  readonly logger?: LoggerPort;
+};
+type SummaryInput = {
+  readonly runId: AgentExecutionScope['runId'];
+  readonly turnId: TurnId;
+  readonly config: RunConfig;
+  readonly units: readonly SurfaceUnit[];
+  readonly prunedToolCallIds?: readonly ToolCallId[] | undefined;
+  readonly signal: AbortSignal;
+  readonly deadline?: number;
+  readonly calibration?: TokenEstimateCalibration | undefined;
+  readonly binding?: RunConfig['providerBinding'];
+  readonly canReadToolResults?: boolean | undefined;
+  readonly isTurnComplete?: (turnId: TurnId) => Promise<boolean>;
+  readonly options?: Pick<AutoCompactionOptions, 'preflightWindowRatio' | 'maxHalvings' | 'summaryTimeoutMs'>;
+};
+type SummaryResult =
   | {
       readonly ok: true;
       readonly summary: string;
       readonly plan: PreflightSummaryPlan;
       readonly modelRef?: string;
     }
-  | { readonly ok: false; readonly reason: CompactionFailureReason }
-> {
+  | { readonly ok: false; readonly reason: CompactionFailureReason };
+
+export async function generateCompactionSummary(
+  deps: SummaryDependencies,
+  input: SummaryInput,
+): Promise<SummaryResult> {
   if (typeof deps.gateway.generate !== 'function')
     return { ok: false, reason: 'gateway_generate_unavailable' };
-  const timeoutMs = Math.min(
-    input.options?.summaryTimeoutMs ?? DEFAULT_SUMMARY_TIMEOUT_MS,
-    input.config.limits.modelTimeoutMs,
+  if (input.signal.aborted) return { ok: false, reason: 'summary_cancelled' };
+  const start = performance.now();
+  const deadline = Math.min(
+    start + (input.options?.summaryTimeoutMs ?? DEFAULT_SUMMARY_TIMEOUT_MS),
+    start + input.config.limits.modelTimeoutMs,
+    input.deadline ?? Infinity,
   );
-  const deadline = Math.min(performance.now() + timeoutMs, input.deadline ?? Infinity);
+  const { model, summaryFallback } = input.config;
+  const fallback =
+    !input.config.remoteInitiated &&
+    summaryFallback &&
+    summaryFallback.model.providerSnapshot === model.providerSnapshot &&
+    (summaryFallback.model.profileRef !== model.profileRef || summaryFallback.model.modelId !== model.modelId)
+      ? summaryFallback
+      : undefined;
+  // Keep one third of the shared deadline for the alternate provider. Its
+  // prompt, output schema and token budget must be rebuilt for its binding.
+  const firstDeadline = fallback ? start + ((deadline - start) * 2) / 3 : deadline;
+  const primary = await generateBoundSummary(deps, input, firstDeadline, !!fallback);
+  if (
+    primary.ok ||
+    !fallback ||
+    primary.reason === 'no_safe_prefix' ||
+    primary.reason === 'summary_cancelled' ||
+    (primary.reason === 'summary_call_failed' && !primary.retryElsewhere)
+  )
+    return primary;
+  if (input.signal.aborted) return { ok: false, reason: 'summary_cancelled' };
+  if (performance.now() >= deadline) return { ok: false, reason: 'summary_timeout' };
+  deps.logger?.info(
+    {
+      runId: input.runId,
+      turnId: input.turnId,
+      reason: primary.reason,
+      primary: model.providerId + '/' + model.modelId,
+      fallback: fallback.model.providerId + '/' + fallback.model.modelId,
+    },
+    'Retrying compaction with the configured summary fallback',
+  );
+  return generateBoundSummary(
+    deps,
+    {
+      ...input,
+      config: { ...input.config, model: fallback.model, providerBinding: fallback.binding },
+      binding: fallback.binding,
+    },
+    deadline,
+    false,
+  );
+}
+
+async function generateBoundSummary(
+  deps: SummaryDependencies,
+  input: SummaryInput,
+  deadline: number,
+  hasFallback: boolean,
+): Promise<SummaryResult & { retryElsewhere?: boolean }> {
   const remainingMs = Math.floor(deadline - performance.now());
   if (remainingMs < 1) return { ok: false, reason: 'summary_timeout' };
   const timeoutSignal = AbortSignal.timeout(remainingMs);
@@ -730,7 +832,8 @@ export async function generateCompactionSummary(
     const { binding, capabilities } = await waitForOperation(signal, () =>
       deps.gateway.describe(input.config.model),
     );
-    if (input.binding && deps.hash(input.binding) !== deps.hash(binding))
+    const expected = input.binding ?? input.config.providerBinding;
+    if (expected && deps.hash(expected) !== deps.hash(binding))
       return { ok: false, reason: 'summary_call_failed' };
     const { contextWindow, responses: responseCapabilities } = capabilities;
     const { instructionPlacement: placement, reasoningModel, reasoningEfforts } = responseCapabilities;
@@ -748,6 +851,7 @@ export async function generateCompactionSummary(
     const requireSections = summarySources(input.units).length > 1;
     const structured = capabilities.structuredOutput;
     const jsonProtocol = requireSections;
+    const adjust = input.calibration?.adjustment(input.config.model, binding) ?? ((raw: number) => raw);
     const output: ModelRequest['output'] = structured ? sectionOutput : { kind: 'text' };
     const preflight = (units: readonly SurfaceUnit[], output: number, usedHalvings = 0) =>
       preparePreflightSummaryPlan(
@@ -758,10 +862,9 @@ export async function generateCompactionSummary(
         output,
         prunedToolCallIds,
         structured || requireSections,
+        { adjust, requestJson: jsonProtocol && !structured },
       );
-    const localFallback = async (): Promise<
-      Awaited<ReturnType<typeof generateCompactionSummary>> | undefined
-    > => {
+    const localFallback = async (): Promise<SummaryResult | undefined> => {
       if (input.isTurnComplete) {
         const fallback = await retainCompletedPrefix(
           input.units,
@@ -769,6 +872,7 @@ export async function generateCompactionSummary(
           signal,
           prunedToolCallIds,
           contextWindow - firstOutput,
+          input.canReadToolResults,
         );
         if (fallback) {
           signal.throwIfAborted();
@@ -826,7 +930,8 @@ export async function generateCompactionSummary(
       if (sources.length === 1 && isPriorHandoff(sources[0]!.items[0]!))
         return { ok: false, reason: 'no_safe_prefix' };
       const { userPrompt, responses } = summaryInput(plan.transcript, placement, jsonProtocol && !structured);
-      const estimatedInputTokens = estimateResponsesInputTokens({ responses, tools: [] });
+      const rawTokens = estimateResponsesInputTokens({ responses, tools: [] });
+      const estimatedInputTokens = adjust(rawTokens);
       const fullInputDigest = deps.hash(responses.fullInput);
       const request: ModelRequest = {
         id: attempt === 1 ? callGroupId : (deps.id() as RequestId),
@@ -889,6 +994,26 @@ export async function generateCompactionSummary(
         signal.throwIfAborted();
         const failure = (error as { error?: ModelError } | null)?.error;
         if (
+          failure?.code === 'cancelled' ||
+          failure?.code === 'steered' ||
+          (error instanceof Error && error.name === 'AbortError')
+        )
+          return { ok: false, reason: 'summary_cancelled' };
+        if (
+          failure?.pool?.partialOutput ||
+          failure?.code === 'profile_mismatch' ||
+          failure?.code === 'continuation_mismatch' ||
+          failure?.code === 'continuation_unavailable'
+        )
+          throw error;
+        if (
+          hasFallback &&
+          failure &&
+          !failure.pool?.alternateAvailable &&
+          summaryTransportErrors.includes(failure.code)
+        )
+          return { ok: false, reason: 'summary_call_failed', retryElsewhere: true };
+        if (
           !correctingText &&
           failure?.retryable &&
           !failure.pool?.partialOutput &&
@@ -923,7 +1048,11 @@ export async function generateCompactionSummary(
           }
           return { ok: false, reason: 'summary_coverage_incomplete' };
         }
-        if (failure?.code !== 'context_overflow') throw error;
+        if (failure?.code !== 'context_overflow') {
+          if (hasFallback && !(error instanceof RuntimeError))
+            return { ok: false, reason: 'summary_call_failed', retryElsewhere: true };
+          throw error;
+        }
         const smaller = correctingText || overflowAdapted ? undefined : narrow(plan, maxOutputTokens);
         deps.logger?.info(
           {
@@ -943,6 +1072,15 @@ export async function generateCompactionSummary(
       }
       signal.throwIfAborted();
       if (performance.now() >= deadline) return { ok: false, reason: 'summary_timeout' };
+      if (response.requestId === request.id && response.usage.inputTokens <= contextWindow)
+        input.calibration?.observe(
+          input.config.model,
+          binding,
+          callGroupId,
+          fullInputDigest,
+          { inputTokens: rawTokens, accuracy: 'conservative_estimate' },
+          response.usage,
+        );
       let summary = response.content
         .flatMap((part) => (part.type === 'text' ? [part.text] : []))
         .join('\n')
@@ -960,6 +1098,7 @@ export async function generateCompactionSummary(
           attempt,
           maxOutputTokens,
           estimatedInputTokens,
+          model: input.config.model.providerId + '/' + input.config.model.modelId,
           finishReason: response.finishReason,
           inputTokens: response.usage.inputTokens,
           outputTokens: response.usage.outputTokens,
@@ -997,9 +1136,11 @@ export async function generateCompactionSummary(
         const originalTokens = estimateSummaryPayloadTokens(
           serializeItemsForSummary(plan.items, undefined, prunedToolCallIds),
         );
+        const directory = resultDirectory(plan.items, input.canReadToolResults);
+        summary += directory;
         let replacementTokens = estimateSummaryPayloadTokens(`${COMPACTION_SUMMARY_MARKER}\n${summary}`);
         if (replacementTokens >= originalTokens && renderAbridged) {
-          summary = renderAbridged();
+          summary = renderAbridged() + directory;
           replacementTokens = estimateSummaryPayloadTokens(`${COMPACTION_SUMMARY_MARKER}\n${summary}`);
         }
         deps.logger?.info(
@@ -1045,6 +1186,7 @@ export async function generateCompactionSummary(
     deps.logger?.error(
       {
         code: error instanceof RuntimeError ? error.code : 'COMPACTION_SUMMARY_FAILED',
+        model: input.config.model.providerId + '/' + input.config.model.modelId,
         runId: input.runId,
         turnId: input.turnId,
       },
@@ -1072,6 +1214,7 @@ type AutoCompactionInput = {
   readonly options?: AutoCompactionOptions;
   readonly deadline?: number;
   readonly localOnly?: boolean;
+  readonly calibration?: TokenEstimateCalibration;
   readonly canReadToolResults?: boolean;
   readonly binding?: RunConfig['providerBinding'];
 };
@@ -1146,6 +1289,8 @@ export async function prepareAutoCompaction(
         turnId: input.turnId,
         config: input.config,
         binding: input.binding ?? input.config.providerBinding,
+        calibration: input.calibration,
+        canReadToolResults: input.canReadToolResults,
         units: selected.units,
         prunedToolCallIds,
         signal: input.signal,
@@ -1336,6 +1481,9 @@ export async function compactSurface(
             runId: command.runId,
             turnId: targetTurnId,
             config,
+            canReadToolResults: config.toolSnapshot?.definitions.some(
+              (tool) => tool.name === 'read_tool_result' && tool.source.kind === 'builtin',
+            ),
             units: targetUnits,
             prunedToolCallIds: [
               ...(surface.prunedToolCallIds ?? []),

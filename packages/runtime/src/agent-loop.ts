@@ -17,6 +17,7 @@ import {
   slimModelRequest,
   teamChildReport,
   teamReportContext,
+  TokenEstimateCalibration,
   turnStartBudget,
   validateStartedRun,
   waitForOperation,
@@ -273,6 +274,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
   const steering = new Map<AgentSessionId, TurnSteering>();
   const compactionCache = d.compactionCache ?? new CompactionCache();
   const background = new BackgroundCompaction(compactionCache);
+  const calibration = new TokenEstimateCalibration(d.hash);
 
   async function execute(input: AgentInput, signal: AbortSignal): Promise<AgentResult> {
     const previous = steering.get(input.agentSessionId);
@@ -1037,6 +1039,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
               route,
               turnId: input.turnId,
               config,
+              calibration,
               contextWindow: inputBudget,
               binding: initialAssembly?.binding ?? modelInfo?.binding ?? config.providerBinding,
               signal,
@@ -1048,6 +1051,22 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           }
         : undefined;
     const autoInput = pressure?.input;
+    const adjust =
+      initialAssembly && autoInput
+        ? calibration.adjustment(initialAssembly.model, initialAssembly.binding)
+        : undefined;
+    // Appended continuations already include the previous reported usage and its
+    // safety margin. Applying a whole-prompt correction would count that twice.
+    const calibrated = (assembly: ContextAssembly) =>
+      adjust &&
+      assembly.estimate.accuracy === 'conservative_estimate' &&
+      assembly.responses.decision.kind !== 'append'
+        ? adjust(assembly.estimate.inputTokens)
+        : assembly.estimate.inputTokens;
+    const predictedOverflow = (assembly: ContextAssembly | undefined) =>
+      !!assembly &&
+      assembly.windowInputTokens !== undefined &&
+      calibrated(assembly) > assembly.windowInputTokens;
     if (!autoInput) compactionCache.delete(input.agentSessionId);
     const threshold = pressure?.threshold ?? Infinity;
     let lastReductionSeq = initialAssembly?.lastContextReductionSeq ?? 0;
@@ -1065,9 +1084,9 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         !initialAssembly ||
         (lastResponded && (assembly.lastContextReductionSeq ?? 0) > lastResponded.request.context.surfaceSeq)
       )
-        return assembly.estimate.inputTokens;
+        return calibrated(assembly);
       const savings = Math.max(0, initialAssembly.estimate.inputTokens - assembly.estimate.inputTokens);
-      return Math.max(assembly.estimate.inputTokens, reportedInput - savings);
+      return Math.max(calibrated(assembly), reportedInput - savings);
     };
 
     const initialUsed = estimatedInput(initialAssembly);
@@ -1076,12 +1095,15 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       return initialAssembly;
     }
 
-    trace.start(overflow ? 'overflow' : initialAssembly ? 'threshold' : 'budget', {
-      ...(initialAssembly && { estimatedInputTokens: initialAssembly.estimate.inputTokens }),
-      ...(reportedInput > 0 && { reportedInputTokens: reportedInput }),
-      ...(Number.isFinite(threshold) && { thresholdTokens: threshold }),
-      ...(inputBudget !== undefined && { inputBudgetTokens: inputBudget }),
-    });
+    trace.start(
+      overflow ? 'overflow' : initialAssembly && !predictedOverflow(initialAssembly) ? 'threshold' : 'budget',
+      {
+        ...(initialAssembly && { estimatedInputTokens: calibrated(initialAssembly) }),
+        ...(reportedInput > 0 && { reportedInputTokens: reportedInput }),
+        ...(Number.isFinite(threshold) && { thresholdTokens: threshold }),
+        ...(inputBudget !== undefined && { inputBudgetTokens: inputBudget }),
+      },
+    );
     let current = initial;
     let changedByReduction = overflow ? lastReductionSeq > overflow.previous.context.surfaceSeq : false;
     if (autoInput || overflow) {
@@ -1137,7 +1159,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       return pruned.changed;
     };
     await prune(false);
-    if (!current.assembly) await prune(true);
+    if (!current.assembly || predictedOverflow(current.assembly)) await prune(true);
     const smallerThanRejected = (assembly: ContextAssembly, previous: PersistedModelRequest) =>
       changedModelInput(assembly, previous) &&
       (assembly.estimate.inputTokens < previous.budget.estimatedInputTokens ||
@@ -1160,7 +1182,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         changedByReduction = true;
         current = await build();
       }
-      if (!overflow && current.assembly) {
+      if (!overflow && current.assembly && !predictedOverflow(current.assembly)) {
         if (!local.compacted && estimatedInput(current.assembly) >= threshold)
           background.warm(trace.deps(d, 'prewarm'), autoInput, estimatedInput(current.assembly), threshold);
         return current.assembly;
@@ -1181,6 +1203,8 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       }
     }
     if (!overflow) {
+      // A prediction alone must not reject a request that the composer admitted
+      // when no safe historical reduction is available (e.g. a single new input).
       if (current.assembly) return current.assembly;
       throw current.error;
     }
@@ -1905,6 +1929,21 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         return;
       }
       throw error;
+    }
+    if (
+      response.requestId === request.id &&
+      request.responses.decision.kind !== 'append' &&
+      modelContextWindow !== undefined &&
+      response.usage.inputTokens <= modelContextWindow
+    ) {
+      calibration.observe(
+        request.model,
+        request.binding,
+        request.callGroupId,
+        request.responses.fullInputDigest,
+        { inputTokens: request.budget.estimatedInputTokens, accuracy: request.budget.accuracy },
+        response.usage,
+      );
     }
   }
 

@@ -117,6 +117,11 @@ export interface SqliteStore extends RuntimeCommit, EventReader, JournalWriter {
   stateReader: RuntimeStateReader;
   toolReader: ToolExecutionReader & {
     readMany(ids: readonly ToolCallId[]): Promise<WorkerResult<'callsById'>>;
+    resultIndex(
+      agentSessionId: AgentSessionId,
+      beforeSeq: number,
+      beforePart: number,
+    ): Promise<WorkerResult<'resultIndex'>>;
     settled(runId: RunId, query: ToolExecutionQuery): Promise<WorkerResult<'settledToolExecutions'>>;
   };
   artifactStore: ArtifactStore;
@@ -423,6 +428,7 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
   const toolReader: SqliteStore['toolReader'] = {
     read: (id) => call('call', id),
     readMany: (ids) => call('callsById', ids),
+    resultIndex: (id, seq, part) => call('resultIndex', id, seq, part),
     settled: (id, query) => call('settledToolExecutions', id, query),
     pending: (id) => call('pending', id),
     approval: (id) => call('approval', id),

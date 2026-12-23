@@ -160,6 +160,7 @@ export async function resolveCredentialMap(
   root: string,
   env: NodeJS.ProcessEnv = process.env,
   signal?: AbortSignal,
+  protectedKeys?: ReadonlySet<string>,
 ): Promise<ResolvedCredentialMap> {
   const values = new Map<string, string>();
   const secrets = new Set<string>();
@@ -189,7 +190,13 @@ export async function resolveCredentialMap(
   applyLayer(webSearchEnv, await readDotenvLayer(webSearchEnv, signal));
 
   const workspaceEnv = workspaceEnvPath(root);
-  applyLayer(workspaceEnv, await readDotenvLayer(workspaceEnv, signal));
+  const workspaceValues = await readDotenvLayer(workspaceEnv, signal);
+  applyLayer(
+    workspaceEnv,
+    protectedKeys?.size && workspaceValues
+      ? new Map([...workspaceValues].filter(([key]) => !protectedKeys.has(key)))
+      : workspaceValues,
+  );
 
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) continue;

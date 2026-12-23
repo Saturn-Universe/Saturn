@@ -1,4 +1,13 @@
-import type { JsonValue, ResponsesHistoryPlan, ResponsesInputItem, TokenCounter } from './contracts.js';
+import type {
+  JsonValue,
+  ModelRef,
+  ProviderBinding,
+  ResponsesHistoryPlan,
+  ResponsesInputItem,
+  TokenCounter,
+  TokenEstimate,
+  Usage,
+} from './contracts.js';
 import { RuntimeError } from './diagnostics.js';
 
 const CONSERVATIVE_MARGIN = 1.12;
@@ -6,6 +15,75 @@ const ASCII_BYTES_PER_TOKEN = 3.4;
 const NON_ASCII_TOKENS_PER_CODEPOINT = 1.3;
 // Compressed image size is unrelated to the provider's vision token count.
 const IMAGE_TOKEN_RESERVE = 4096;
+
+interface CalibrationSample {
+  readonly group: string;
+  readonly digest: string;
+  readonly ratio: number;
+  readonly expires: number;
+}
+
+// Small prompts are dominated by framing. Keep short-lived numerical evidence only,
+// never the prompt, binding, credential reference or provider response.
+const MIN_CALIBRATION_INPUT = 4096;
+const SAMPLE_TTL_MS = 30 * 60_000;
+
+export class TokenEstimateCalibration {
+  private readonly samples = new Map<string, CalibrationSample[]>();
+
+  constructor(
+    private readonly hash: (value: unknown) => string,
+    private readonly now = () => performance.now(),
+  ) {}
+
+  private recent(key: string) {
+    const now = this.now();
+    return (this.samples.get(key) ?? []).filter((sample) => sample.expires > now);
+  }
+
+  observe(
+    model: ModelRef,
+    binding: ProviderBinding,
+    group: string,
+    digest: string,
+    raw: TokenEstimate,
+    usage: Usage,
+  ) {
+    if (
+      raw.accuracy !== 'conservative_estimate' ||
+      usage.accuracy !== 'reported' ||
+      !group ||
+      !digest ||
+      !Number.isSafeInteger(raw.inputTokens) ||
+      raw.inputTokens < MIN_CALIBRATION_INPUT ||
+      !Number.isSafeInteger(usage.inputTokens) ||
+      usage.inputTokens <= 0 ||
+      (usage.cachedInputTokens !== undefined &&
+        (!Number.isSafeInteger(usage.cachedInputTokens) ||
+          usage.cachedInputTokens < 0 ||
+          usage.cachedInputTokens > usage.inputTokens))
+    )
+      return;
+    // Cached input is already included. Discard implausible partial or cumulative reports.
+    const ratio = usage.inputTokens / raw.inputTokens;
+    if (ratio < 0.5 || ratio > 1.75) return;
+    const key = this.hash([model, binding]);
+    const samples = this.recent(key);
+    if (samples.some((sample) => sample.group === group || sample.digest === digest)) return;
+    samples.push({ group, digest, ratio, expires: this.now() + SAMPLE_TTL_MS });
+    this.samples.delete(key);
+    if (this.samples.size >= 64) this.samples.delete(this.samples.keys().next().value!);
+    this.samples.set(key, samples.slice(-9));
+  }
+
+  /** Capture one factor per planning pass so concurrent responses cannot change a retry budget. */
+  adjustment(model: ModelRef, binding: ProviderBinding): (raw: number) => number {
+    const samples = this.recent(this.hash([model, binding])).sort((a, b) => a.ratio - b.ratio);
+    const median = samples[Math.floor((samples.length - 1) / 2)]?.ratio ?? 1;
+    const factor = Math.min(samples.length < 3 ? 1.15 : 1.25, median);
+    return (raw) => (raw < MIN_CALIBRATION_INPUT || factor <= 1 ? raw : Math.ceil(raw * factor));
+  }
+}
 
 export function estimateStringTokens(text: string, padding = 0.5): number {
   let asciiBytes = 0;

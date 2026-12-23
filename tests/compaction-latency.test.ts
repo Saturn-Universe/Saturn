@@ -235,6 +235,16 @@ async function prewarmed() {
   return { ...sample, worker, next, ready: () => worker.ready(sample.deps as never, next as never) };
 }
 
+it('discards a prewarmed summary when a fallback binding is added', async () => {
+  const sample = await prewarmed();
+  sample.next.config = { ...sample.next.config };
+  Object.assign(sample.next.config, {
+    summaryFallback: { model: { providerId: 'other', profileRef: 'other@1', modelId: 'backup' }, binding },
+  });
+  expect(await sample.ready()).toBeUndefined();
+  expect(sample.result().text).toBeUndefined();
+});
+
 it('adopts a completed summary on a fresh run and signal, allowing tail-only changes', async () => {
   const sample = await prewarmed();
   Object.assign(sample.surface, { prunedEmergencyToolCallIds: ['tail-only'] });

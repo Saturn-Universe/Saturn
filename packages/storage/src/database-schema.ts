@@ -83,6 +83,8 @@ FROM events e LEFT JOIN blobs b ON b.hash=CASE WHEN substr(e.payload_json,1,8)='
 // Derived only from existing projections and their causal events. Install on
 // both existing databases and reconstructed archive query images.
 const diagnosticViews = `
+CREATE INDEX IF NOT EXISTS retained_tool_messages
+ON session_messages(generation,agent_session_id,order_seq,order_part) WHERE role='tool';
 CREATE VIEW IF NOT EXISTS model_attempt_timings AS
 SELECT position,run_id,occurred_at,event_type,
   COALESCE(agent_session_id,json_extract(payload_json,'$.agentSessionId')) AS agent_session_id,

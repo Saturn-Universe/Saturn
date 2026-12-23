@@ -1,4 +1,5 @@
 export * from './contracts.js';
+export * from './tool-result-index.js';
 export * from './compaction.js';
 export * from './execution.js';
 export * from './constants.js';

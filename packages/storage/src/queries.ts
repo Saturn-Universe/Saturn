@@ -329,6 +329,36 @@ export function createProjectionReaders(
       const { state } = current();
       return ids.map((id) => found(state.calls[id]));
     },
+    // Seek through active and superseded results. Decode only call metadata for
+    // this window, never the result or the full session projection.
+    resultIndex(agentSessionId: AgentSessionId, beforeSeq: number, beforePart: number) {
+      const rows = db
+        .prepare(
+          `SELECT m.order_seq,m.order_part,c.tool_call_id,
+          json_extract(c.call_json,'$.toolName') AS tool,
+          substr(json_extract(c.call_json,'$.arguments.value.path'),1,241) AS path
+         FROM session_messages m INDEXED BY retained_tool_messages
+         CROSS JOIN tool_calls_decoded c ON c.generation=m.generation AND c.result_message_id=m.message_id
+         WHERE m.generation=? AND m.agent_session_id=? AND m.role='tool'
+           AND (m.order_seq,m.order_part)<(?,?)
+           AND c.agent_session_id=m.agent_session_id AND c.status='settled'
+         ORDER BY m.order_seq DESC,m.order_part DESC LIMIT 513`,
+        )
+        .all(current().generation, agentSessionId, beforeSeq, beforePart);
+      const first = rows[0];
+      const last = rows[511];
+      return {
+        // Reuse this upper bound for byte/line pagination even if another
+        // tool (including the directory read itself) settles in the meantime.
+        anchor: first ? 'index:' + first.order_seq + ':' + (Number(first.order_part) + 1) : undefined,
+        entries: rows.slice(0, 512).map((row) => ({
+          id: String(row.tool_call_id),
+          tool: String(row.tool),
+          path: typeof row.path === 'string' ? row.path : undefined,
+        })),
+        next: rows.length > 512 && last ? 'index:' + last.order_seq + ':' + last.order_part : undefined,
+      };
+    },
     settledToolExecutions(
       runId: RunId,
       { agentSessionId, toolCallId, after, limit = 20 }: ToolExecutionQuery,

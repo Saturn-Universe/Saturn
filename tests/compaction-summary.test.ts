@@ -1,3 +1,6 @@
+import path from 'node:path';
+import { ContextTrace } from '../packages/runtime/src/request-trace.js';
+import { Sqlite } from '../packages/storage/src/driver.js';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
@@ -1030,3 +1033,163 @@ it('adopts a completed cross-run candidate on the real shared main surface and r
     await f.close();
   }
 });
+
+const summaryFallback = {
+  model: { providerId: 'backup', modelId: 'compact', profileRef: 'backup@1' },
+  binding: {
+    ...binding,
+    profileId: 'backup',
+    modelId: 'compact',
+    compatibilityKey: 'backup-v1',
+    endpointFingerprint: 'backup-origin',
+  },
+};
+function fallbackFixture() {
+  const d = generator([{ finishReason: 'stop', text: 'Verified fallback summary.' }]);
+  const describe = d.gateway.describe;
+  const gateway: ModelGateway = {
+    ...d.gateway,
+    describe: async (model) =>
+      model.providerId === 'backup'
+        ? {
+            binding: summaryFallback.binding,
+            capabilities: { ...capabilities, structuredOutput: false, maxOutputTokens: 600 },
+          }
+        : describe(),
+  };
+  return { ...d, gateway };
+}
+it('replays the same 429 with and without the opt-in summary fallback', async () => {
+  const input = summaryInput(longPrefix);
+  const reports = [];
+  for (const enabled of [false, true]) {
+    const d = fallbackFixture();
+    d.generate.mockRejectedValueOnce({ error: { code: 'rate_limit', retryable: true, retryAfterMs: 60000 } });
+    const started = performance.now();
+    const result = await generateCompactionSummary(d, {
+      ...input,
+      options: { summaryTimeoutMs: 1000 },
+      config: { ...config, providerBinding: binding, ...(enabled && { summaryFallback }) },
+    });
+    const calls = d.generate.mock.calls.map(([req]) => req);
+    reports.push({
+      enabled,
+      elapsedMs: Math.round(performance.now() - started),
+      success: result.ok,
+      models: calls.map((c) => c.model.modelId),
+    });
+    if (!enabled) {
+      expect(result).toEqual({ ok: false, reason: 'summary_timeout' });
+      expect(calls).toHaveLength(1);
+      continue;
+    }
+    expect(result).toMatchObject({
+      ok: true,
+      modelRef: 'backup/compact',
+      summary: 'Verified fallback summary.',
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toMatchObject({ model: config.model, binding, output: { kind: 'json' } });
+    expect(calls[1]).toMatchObject({
+      model: summaryFallback.model,
+      binding: summaryFallback.binding,
+      maxOutputTokens: 600,
+      output: { kind: 'text' },
+      responses: { binding: summaryFallback.binding },
+    });
+    expect(calls[0]!.responses.configurationDigest).not.toEqual(calls[1]!.responses.configurationDigest);
+    expect(calls[0]!.callGroupId).not.toEqual(calls[1]!.callGroupId);
+  }
+  if (process.env.SATURN_MODEL_BENCH) console.log(JSON.stringify(reports));
+});
+it('journals both the failed primary and the actual fallback as summary attempts', async () => {
+  const f = await runtimeHarness();
+  try {
+    const input = await f.input();
+    const { route } = await f.environment.load(f.task.runId);
+    const d = {
+      journal: f.runtime.journal,
+      clock: f.clock,
+      id: randomUUID,
+      logger: { info: vi.fn(), error: vi.fn() },
+    };
+    const trace = new ContextTrace(d, input, route);
+    trace.start('budget');
+    const fixture = fallbackFixture();
+    fixture.generate.mockRejectedValueOnce({
+      error: { code: 'rate_limit', retryable: true, retryAfterMs: 60000 },
+    });
+    const deps = trace.deps({ ...d, ...fixture }, 'summary');
+    const result = await generateCompactionSummary(deps, {
+      ...summaryInput(longPrefix),
+      runId: f.task.runId,
+      turnId: f.task.turnId,
+      config: { ...config, summaryFallback },
+    });
+    trace.outcome({ compacted: result.ok });
+    await trace.finish(false, result.ok);
+    expect(result.ok).toBe(true);
+    const db = new Sqlite(path.join(f.root, 'runtime.sqlite'), { readonly: true });
+    try {
+      expect(
+        db
+          .prepare(
+            "SELECT json_extract(payload_json,'$.model') AS model, json_extract(payload_json,'$.errorCode') AS error FROM events_decoded WHERE event_type='compaction.attempt' ORDER BY position",
+          )
+          .all(),
+      ).toEqual([
+        { model: 'fixture/fixed', error: 'rate_limit' },
+        { model: 'backup/compact', error: null },
+      ]);
+    } finally {
+      db.close();
+    }
+  } finally {
+    await f.close();
+  }
+});
+it('reserves time for a fallback when the primary never settles', async () => {
+  const d = fallbackFixture();
+  d.generate.mockImplementationOnce(() => new Promise(() => {}));
+  const result = await generateCompactionSummary(d, {
+    ...summaryInput(longPrefix),
+    config: { ...config, summaryFallback },
+    options: { summaryTimeoutMs: 600 },
+  });
+  expect(result).toMatchObject({ ok: true, modelRef: 'backup/compact' });
+  expect(d.generate.mock.calls[0]![1].timeoutMs).toBeLessThanOrEqual(400);
+  expect(d.generate.mock.calls[1]![1].timeoutMs).toBeLessThanOrEqual(210);
+});
+it.each(['aborted', 'cancelled', 'stale', 'remote', 'foreign-snapshot', 'same-route', 'primary-changed'])(
+  'does not transmit history to the alternate on %s',
+  async (scenario) => {
+    const d = fallbackFixture();
+    const controller = new AbortController();
+    d.generate.mockImplementationOnce(async () => {
+      if (scenario === 'aborted') controller.abort();
+      throw { error: { code: scenario === 'cancelled' ? 'cancelled' : 'transport' } };
+    });
+    const alternate =
+      scenario === 'stale'
+        ? { ...summaryFallback, binding: { ...binding } }
+        : scenario === 'foreign-snapshot'
+          ? { ...summaryFallback, model: { ...summaryFallback.model, providerSnapshot: 'other' } }
+          : scenario === 'same-route'
+            ? { model: config.model, binding }
+            : summaryFallback;
+    const result = await generateCompactionSummary(d, {
+      ...summaryInput(longPrefix),
+      config: {
+        ...config,
+        summaryFallback: alternate,
+        ...(scenario === 'remote' && { remoteInitiated: true as const }),
+      },
+      signal: controller.signal,
+      binding: scenario === 'primary-changed' ? summaryFallback.binding : binding,
+    });
+    expect(result.ok).toBe(false);
+    expect(d.generate).toHaveBeenCalledTimes(scenario === 'primary-changed' ? 0 : 1);
+    if (['aborted', 'cancelled'].includes(scenario))
+      expect(result).toEqual({ ok: false, reason: 'summary_cancelled' });
+  },
+);
