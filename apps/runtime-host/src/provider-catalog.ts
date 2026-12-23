@@ -195,7 +195,20 @@ const catalogSchema = z.strictObject({
   profiles: z.record(id, profile).optional(),
   providers: configurationTable(providerIdSchema, provider).optional(),
   task_profiles: z.record(id, id).optional(),
-  host: z.strictObject({ exit_policy: z.enum(['keep_alive', 'if_idle', 'shutdown']).optional() }).optional(),
+  host: z
+    .strictObject({
+      exit_policy: z.enum(['keep_alive', 'if_idle', 'shutdown']).optional(),
+      model_admission: z
+        .union([
+          z.literal(false),
+          z.strictObject({
+            member_limit: z.number().int().positive().safe().optional(),
+            group_limit: z.number().int().positive().safe().optional(),
+          }),
+        ])
+        .optional(),
+    })
+    .optional(),
   run_defaults: runDefaults.optional(),
   workspace_tools: z.boolean().optional(),
   sandbox: z.strictObject({ snapshot_exclude: sandboxSnapshotExcludeSchema.optional() }).optional(),
@@ -239,6 +252,9 @@ export interface ProviderCatalog {
   readonly taskProfiles: Readonly<Record<string, string>>;
   readonly checkUpdates?: boolean;
   readonly exitPolicy?: 'keep_alive' | 'if_idle' | 'shutdown';
+  readonly modelAdmission?:
+    | false
+    | { readonly member_limit?: number | undefined; readonly group_limit?: number | undefined };
   readonly runDefaults?: z.output<typeof runDefaults>;
   readonly workspaceTools?: boolean;
   readonly sandboxSnapshotExclude?: readonly string[];
@@ -455,7 +471,14 @@ export function parseProviderCatalog(value: unknown): ProviderCatalog {
       pool,
     });
   }
-  if (!data.providers && !data.profiles && !data.modes && !data.sandbox && !data.host?.exit_policy)
+  if (
+    !data.providers &&
+    !data.profiles &&
+    !data.modes &&
+    !data.sandbox &&
+    !data.host?.exit_policy &&
+    data.host?.model_admission === undefined
+  )
     throw invalid();
   const names = new Set<string>();
   const identities = new Set<string>();
@@ -490,6 +513,7 @@ export function parseProviderCatalog(value: unknown): ProviderCatalog {
     taskProfiles: data.task_profiles ?? {},
     ...(data.check_updates === undefined ? {} : { checkUpdates: data.check_updates }),
     ...(data.host?.exit_policy ? { exitPolicy: data.host.exit_policy } : {}),
+    ...(data.host?.model_admission !== undefined ? { modelAdmission: data.host.model_admission } : {}),
     ...(data.run_defaults ? { runDefaults: data.run_defaults } : {}),
     ...(data.workspace_tools === undefined ? {} : { workspaceTools: data.workspace_tools }),
     ...(data.sandbox?.snapshot_exclude === undefined
@@ -680,7 +704,14 @@ export function formatProviderCatalog(catalog: ProviderCatalog): string {
     ...(!catalog.providers || Object.keys(profiles).length ? { profiles } : {}),
     task_profiles: catalog.taskProfiles,
     ...(catalog.checkUpdates === undefined ? {} : { check_updates: catalog.checkUpdates }),
-    ...(catalog.exitPolicy ? { host: { exit_policy: catalog.exitPolicy } } : {}),
+    ...(catalog.exitPolicy || catalog.modelAdmission !== undefined
+      ? {
+          host: {
+            ...(catalog.exitPolicy ? { exit_policy: catalog.exitPolicy } : {}),
+            ...(catalog.modelAdmission !== undefined ? { model_admission: catalog.modelAdmission } : {}),
+          },
+        }
+      : {}),
     ...(catalog.runDefaults ? { run_defaults: catalog.runDefaults } : {}),
     ...(catalog.workspaceTools === undefined ? {} : { workspace_tools: catalog.workspaceTools }),
     ...(catalog.sandboxSnapshotExclude === undefined

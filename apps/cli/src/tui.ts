@@ -847,9 +847,25 @@ function agentStatus(agent: RunProgressLiveAgent, now: number): string {
       : `retry ${agent.retryAttempt}${agent.retryMaxAttempts === undefined ? '' : `/${agent.retryMaxAttempts}`}`;
   switch (agent.phase) {
     case 'compacting':
-      return '正在整理上下文';
+      return [
+        (agent.activityStage
+          ? {
+              pruning: '正在裁剪工具结果',
+              retaining: '正在本地整理上下文',
+              waiting: '等待后台摘要',
+              queued: '摘要等待配额',
+              summary: '正在生成摘要',
+              backoff: '摘要等待重试',
+            }[agent.activityStage]
+          : '正在整理上下文') + duration,
+        retry,
+      ]
+        .filter(Boolean)
+        .join(' · ');
     case 'thinking':
-      return [`thinking${duration}`, retry].filter(Boolean).join(' · ');
+      return [(agent.activityStage === 'queued' ? '等待模型配额' : 'thinking') + duration, retry]
+        .filter(Boolean)
+        .join(' · ');
     case 'streaming':
       return [`streaming${duration}`, retry].filter(Boolean).join(' · ');
     case 'retrying':

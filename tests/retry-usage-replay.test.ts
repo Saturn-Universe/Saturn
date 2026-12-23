@@ -226,14 +226,15 @@ it(
         );
       const { runId, sessionId } = await submit('EXACT_USAGE_FIXTURE');
       const strict = await submit('STRICT_CAP_FIXTURE', { maxTotalTokens: 200_000 });
-      const deadline = await submit('RETRY_DEADLINE_FIXTURE', { wallTimeMs: 5000 });
       const charged = await submit('REPORTED_FAILURE_FIXTURE');
       const [, capped] = await Promise.all([
         waitFor(runId, 'failed'),
         waitFor(strict.runId, 'failed'),
-        waitFor(deadline.runId, 'failed'),
         waitFor(charged.runId, 'completed'),
       ]);
+      // This 429 cools the shared credential for 15s. Exercise the short deadline after the other runs.
+      const deadline = await submit('RETRY_DEADLINE_FIXTURE', { wallTimeMs: 5000 });
+      await waitFor(deadline.runId, 'failed');
       expect(usageAttempts).toBe(20);
       expect(strictAttempts).toBe(1);
       expect(deadlineAttempts).toBe(1);

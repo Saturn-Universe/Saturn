@@ -114,7 +114,7 @@ interface SummarySource {
   readonly items: readonly SurfaceItem[];
 }
 
-export type AutoCompactionOutcome =
+export type AutoCompactionOutcome = { readonly sourceOperationId?: string } & (
   | {
       readonly compacted: true;
       readonly compactionId: string;
@@ -125,7 +125,8 @@ export type AutoCompactionOutcome =
   | {
       readonly compacted: false;
       readonly reason: string;
-    };
+    }
+);
 
 async function compactionBoundary(
   state: RuntimeStateReader,
@@ -216,6 +217,7 @@ export function resolveAutoCompactionOptions(
   const cfg = typeof options === 'object' ? options : {};
   return {
     enabled: options !== false && cfg.enabled !== false,
+    thresholdTokens: cfg.thresholdTokens ?? Number.MAX_SAFE_INTEGER,
     thresholdRatio: cfg.thresholdRatio ?? DEFAULT_COMPACTION_THRESHOLD_RATIO,
     maxHeadroomTokens: cfg.maxHeadroomTokens ?? DEFAULT_COMPACTION_MAX_HEADROOM_TOKENS,
     headroomRatio: cfg.headroomRatio ?? DEFAULT_COMPACTION_HEADROOM_RATIO,
@@ -447,42 +449,112 @@ function completedTurnCheck(
   return async (turnId) => !tailTurns.has(turnId) && (await state.turn(turnId)).status === 'completed';
 }
 
+// Collapse exact repeated lines only. Keep the literal line and its multiplicity.
+function compactHistoryLines(text: string): string {
+  const lines = text.split('\n');
+  const result: string[] = [];
+  for (let i = 0; i < lines.length; ) {
+    let end = i + 1;
+    while (end < lines.length && lines[end] === lines[i]) end++;
+    if (end - i >= 4) result.push(lines[i]!, '[Previous line repeated ' + (end - i - 1) + ' more times]');
+    else result.push(...lines.slice(i, end));
+    i = end;
+  }
+  return result.join('\n');
+}
+
 async function retainCompletedPrefix(
   units: readonly SurfaceUnit[],
   isComplete: (turnId: TurnId) => Promise<boolean>,
   signal: AbortSignal,
   prunedToolCallIds: ReadonlySet<ToolCallId>,
   inputBudget: number,
+  canReadToolResults = false,
 ): Promise<{ summary: string; plan: PreflightSummaryPlan } | undefined> {
   const blocks: string[] = [];
   const included: SurfaceUnit[] = [];
+  const seenCalls = new Set<ToolCallId>();
   for (const source of summarySources(units)) {
     const first = source.items[0]!;
     const last = source.items.at(-1)!;
-    if (!included.length && source.items.length === 1 && isPriorHandoff(first)) {
+    if (
+      !included.length &&
+      source.items.length === 1 &&
+      isPriorHandoff(first) &&
+      first.message.role === 'user' &&
+      first.message.content.every((part) => part.type === 'text') &&
+      first.sourceEventId
+    ) {
       blocks.push('Earlier handoff (verbatim):\n' + quoteHistory(textContent(first)));
       included.push(...source.units);
       continue;
     }
     if (first.message.role !== 'user' || last.message.role !== 'assistant' || last.message.toolCalls.length)
       break;
-    const userMessages = source.items.filter(({ message }) => message.role === 'user');
     if (
-      userMessages.some(
-        ({ message }) => message.role === 'user' && message.content.some(({ type }) => type !== 'text'),
-      )
+      !textContent(first) ||
+      !textContent(last) ||
+      !(await waitForOperation(signal, () => isComplete(last.message.turnId)))
     )
       break;
-    const request = userMessages.map(textContent).filter(Boolean).join('\n\n');
-    const reply = textContent(last);
-    if (!request || !reply || !(await waitForOperation(signal, () => isComplete(last.message.turnId)))) break;
-
-    const excerpt = historyExcerpt(request, 1024, 512);
+    const lines: string[] = [];
+    const calls = new Map<ToolCallId, string>();
+    for (const { message, sourceEventId } of source.items) {
+      if (
+        !sourceEventId ||
+        message.turnId !== first.message.turnId ||
+        message.agentSessionId !== first.message.agentSessionId ||
+        message.runId !== first.message.runId
+      )
+        return undefined;
+      if (message.role === 'tool') {
+        const { toolCallId, outcome, effect } = message.result;
+        const name = calls.get(toolCallId);
+        if (
+          !name ||
+          !calls.delete(toolCallId) ||
+          !canReadToolResults ||
+          effect === 'unknown' ||
+          (outcome.status === 'success' && outcome.content.some((part) => part.type !== 'text'))
+        )
+          return undefined;
+        lines.push(
+          canonicalJson({
+            tool: name,
+            tool_call_id: toolCallId,
+            status: outcome.status,
+            effect,
+            retrieve: 'read_tool_result',
+          }),
+        );
+        // Keep evidence of changes and failures. Never restore a previously hidden payload.
+        if (!prunedToolCallIds.has(toolCallId) && (effect === 'applied' || outcome.status !== 'success'))
+          lines.push(canonicalJson(outcome));
+        continue;
+      }
+      if (calls.size || message.content.some((part) => part.type !== 'text')) return undefined;
+      lines.push(
+        message.role +
+          ': ' +
+          message.content.map((part) => (part.type === 'text' ? part.text : '')).join('\n'),
+      );
+      if (message.role !== 'assistant') continue;
+      if (message.structuredOutput !== undefined) lines.push(canonicalJson(message.structuredOutput));
+      for (const call of message.toolCalls) {
+        if (
+          call.assistantMessageId !== message.id ||
+          seenCalls.has(call.id) ||
+          call.arguments.kind !== 'json'
+        )
+          return undefined;
+        seenCalls.add(call.id);
+        calls.set(call.id, call.toolName);
+        lines.push(canonicalJson({ tool: call.toolName, id: call.id, args: call.arguments.value }));
+      }
+    }
+    if (calls.size) return undefined;
     blocks.push(
-      [
-        'Earlier user request (excerpt):\n' + quoteHistory(excerpt),
-        'Earlier assistant reply (verbatim):\n' + quoteHistory(reply),
-      ].join('\n\n'),
+      'Earlier completed turn (historical data):\n' + quoteHistory(compactHistoryLines(lines.join('\n'))),
     );
     included.push(...source.units);
   }
@@ -574,6 +646,7 @@ export async function generateCompactionSummary(
     readonly units: readonly SurfaceUnit[];
     readonly prunedToolCallIds?: readonly ToolCallId[] | undefined;
     readonly signal: AbortSignal;
+    readonly deadline?: number;
     readonly isTurnComplete?: (turnId: TurnId) => Promise<boolean>;
     readonly options?: Pick<
       AutoCompactionOptions,
@@ -595,8 +668,10 @@ export async function generateCompactionSummary(
     input.options?.summaryTimeoutMs ?? DEFAULT_SUMMARY_TIMEOUT_MS,
     input.config.limits.modelTimeoutMs,
   );
-  const deadline = performance.now() + timeoutMs;
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const deadline = Math.min(performance.now() + timeoutMs, input.deadline ?? Infinity);
+  const remainingMs = Math.floor(deadline - performance.now());
+  if (remainingMs < 1) return { ok: false, reason: 'summary_timeout' };
+  const timeoutSignal = AbortSignal.timeout(remainingMs);
   const signal = AbortSignal.any([input.signal, timeoutSignal]);
   try {
     signal.throwIfAborted();
@@ -618,15 +693,8 @@ export async function generateCompactionSummary(
     const prunedToolCallIds = new Set(input.prunedToolCallIds);
     const requireSections = summarySources(input.units).length > 1;
     const structured = capabilities.structuredOutput;
-    let jsonProtocol = requireSections;
+    const jsonProtocol = requireSections;
     const output: ModelRequest['output'] = structured ? sectionOutput : { kind: 'text' };
-    // Bound fan-out and leave room for independent retries within the shared deadline.
-    const initialUnits =
-      requireSections && !structured && !jsonProtocol
-        ? summarySources(input.units)
-            .slice(0, 6)
-            .flatMap((source) => source.units)
-        : input.units;
     const preflight = (units: readonly SurfaceUnit[], output: number, usedHalvings = 0) =>
       preparePreflightSummaryPlan(
         units,
@@ -660,7 +728,7 @@ export async function generateCompactionSummary(
       }
       return undefined;
     };
-    const firstPlan = preflight(initialUnits, firstOutput);
+    const firstPlan = preflight(input.units, firstOutput);
     if (!firstPlan || firstOutput < 1) return { ok: false, reason: 'preflight_window_insufficient' };
     let plan: PreflightSummaryPlan = firstPlan;
     const narrow = (current: PreflightSummaryPlan, output: number) => {
@@ -693,22 +761,15 @@ export async function generateCompactionSummary(
     let lengthAdapted = false;
     let overflowAdapted = false;
     const retried = new Set<'format' | 'coverage'>();
-    const bound: string[] = [];
-    let previousPlan = plan;
+    let correctingText = false;
     let transportRetries = 0;
     for (let attempt = 1; ; attempt++) {
       signal.throwIfAborted();
       const remaining = Math.floor(deadline - performance.now());
       if (remaining < 1) return { ok: false, reason: 'summary_timeout' };
       if (attempt > 10) return { ok: false, reason: 'summary_call_failed' };
-      if (previousPlan !== plan) bound.length = 0;
-      previousPlan = plan;
       const sources = summarySources(plan.units);
-      const transcript =
-        requireSections && !structured && !jsonProtocol
-          ? serializeItemsForSummary(sources[bound.length]!.items, undefined, prunedToolCallIds)
-          : plan.transcript;
-      const { userPrompt, responses } = summaryInput(transcript, placement, jsonProtocol && !structured);
+      const { userPrompt, responses } = summaryInput(plan.transcript, placement, jsonProtocol && !structured);
       const estimatedInputTokens = estimateResponsesInputTokens({ responses, tools: [] });
       const fullInputDigest = deps.hash(responses.fullInput);
       const request: ModelRequest = {
@@ -772,6 +833,7 @@ export async function generateCompactionSummary(
         signal.throwIfAborted();
         const failure = (error as { error?: ModelError } | null)?.error;
         if (
+          !correctingText &&
           failure?.retryable &&
           !failure.pool?.partialOutput &&
           (failure.pool?.alternateAvailable || summaryTransportErrors.includes(failure.code)) &&
@@ -780,9 +842,7 @@ export async function generateCompactionSummary(
           const backoff = 500 * 2 ** transportRetries++;
           const delay = failure.pool?.alternateAvailable
             ? 0
-            : failure.pool?.retryAtMs !== undefined
-              ? Math.max(0, failure.pool.retryAtMs - Date.now())
-              : Math.max(backoff, Math.min(30_000, failure.retryAfterMs ?? 0));
+            : Math.max(backoff, failure.retryAfterMs ?? 0, (failure.pool?.retryAtMs ?? 0) - Date.now());
           if (performance.now() + delay >= deadline) return { ok: false, reason: 'summary_timeout' };
           let timer: ReturnType<typeof setTimeout> | undefined;
           try {
@@ -808,7 +868,7 @@ export async function generateCompactionSummary(
           return { ok: false, reason: 'summary_coverage_incomplete' };
         }
         if (failure?.code !== 'context_overflow') throw error;
-        const smaller = overflowAdapted ? undefined : narrow(plan, maxOutputTokens);
+        const smaller = correctingText || overflowAdapted ? undefined : narrow(plan, maxOutputTokens);
         deps.logger?.info(
           {
             runId: input.runId,
@@ -859,33 +919,17 @@ export async function generateCompactionSummary(
         if (structured || requireSections) {
           const parsed = structured
             ? validateSections(response.structuredOutput, sources.length)
-            : jsonProtocol
-              ? validateTextSections(summary, sources.length)
-              : [...bound, summary];
+            : validateTextSections(summary, sources.length);
           if (typeof parsed === 'string') {
-            if (jsonProtocol && !structured) {
-              jsonProtocol = false;
-              const fallbackPlan = preflight(
-                summarySources(input.units)
-                  .slice(0, 6)
-                  .flatMap((source) => source.units),
-                maxOutputTokens,
-              );
-              if (!fallbackPlan) return { ok: false, reason: 'summary_coverage_incomplete' };
-              plan = fallbackPlan;
-              bound.length = 0;
-              continue;
-            }
             const fallback = await localFallback();
             if (fallback) return fallback;
-            if (retried.has(parsed)) return { ok: false, reason: 'summary_coverage_incomplete' };
+            if (correctingText || retried.has(parsed))
+              return { ok: false, reason: 'summary_coverage_incomplete' };
+            correctingText = !structured;
             retried.add(parsed);
             continue;
           }
-          if (!structured && parsed.length < sources.length) {
-            bound.push(summary);
-            continue;
-          }
+
           if (sources.length === 1 && isPriorHandoff(sources[0]!.items[0]!))
             return { ok: false, reason: 'summary_coverage_incomplete' };
           if (requireSections) {
@@ -919,6 +963,7 @@ export async function generateCompactionSummary(
         };
       }
       if (
+        correctingText ||
         lengthAdapted ||
         (response.finishReason !== 'length' && (reason !== 'empty_summary' || !reasoningModel))
       )
@@ -968,6 +1013,9 @@ type AutoCompactionInput = {
   readonly contextWindow: number;
   readonly signal: AbortSignal;
   readonly options?: AutoCompactionOptions;
+  readonly deadline?: number;
+  readonly localOnly?: boolean;
+  readonly canReadToolResults?: boolean;
 };
 
 export interface AutoCompactionCandidate {
@@ -1016,21 +1064,38 @@ export async function prepareAutoCompaction(
     minPrefixChars: opts.minPrefixChars,
   });
   if (!selected) return { prepared: false, reason: 'no_safe_prefix' };
+  if (selected.items.some(({ message }) => message.agentSessionId !== surface.agentSessionId))
+    return { prepared: false, reason: 'stale_candidate' };
 
-  const generated = await generateCompactionSummary(deps, {
-    runId: input.route.runId,
-    turnId: input.turnId,
-    config: input.config,
-    units: selected.units,
-    prunedToolCallIds: [...(surface.prunedToolCallIds ?? []), ...(surface.prunedEmergencyToolCallIds ?? [])],
-    signal: input.signal,
-    isTurnComplete: completedTurnCheck(
+  const prunedToolCallIds = [
+    ...(surface.prunedToolCallIds ?? []),
+    ...(surface.prunedEmergencyToolCallIds ?? []),
+  ];
+  const local = await retainCompletedPrefix(
+    selected.units,
+    completedTurnCheck(
       deps.state,
       surface.items.filter((item) => item.active),
       selected.items.length,
     ),
-    options: opts,
-  });
+    input.signal,
+    new Set(prunedToolCallIds),
+    input.contextWindow,
+    input.canReadToolResults,
+  );
+  if (!local && input.localOnly) return { prepared: false, reason: 'no_safe_prefix' };
+  const generated = local
+    ? { ok: true as const, ...local, modelRef: undefined }
+    : await generateCompactionSummary(deps, {
+        runId: input.route.runId,
+        turnId: input.turnId,
+        config: input.config,
+        units: selected.units,
+        prunedToolCallIds,
+        signal: input.signal,
+        options: opts,
+        ...(input.deadline === undefined ? {} : { deadline: input.deadline }),
+      });
   if (!generated.ok) return { prepared: false, reason: generated.reason };
   return {
     prepared: true,

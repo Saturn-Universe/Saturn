@@ -37,6 +37,7 @@ import { config, hash } from './event-fixtures.js';
 export async function runtimeHarness(
   options: {
     model?: Parameters<typeof modelFixture>[0];
+    admission?: false;
     policy?: ToolPermissionPolicy;
     config?: RunConfig;
     clock?: RuntimeClock;
@@ -50,7 +51,7 @@ export async function runtimeHarness(
   } = {},
 ) {
   const root = await mkdtemp(path.resolve('.tmp/m2-runtime-'));
-  const fixture = await modelFixture(options.model);
+  const fixture = await modelFixture(options.model, options.admission);
   let now = Date.parse('2026-11-10T06:00:00Z');
   const clock = options.clock ?? {
     now: () => new Date(now).toISOString(),

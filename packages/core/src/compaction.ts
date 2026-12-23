@@ -30,6 +30,7 @@ export type CompactionFailureReason = (typeof compactionFailureReasons)[number];
 
 export interface ContextPressureOptions {
   readonly thresholdRatio?: number;
+  readonly thresholdTokens?: number;
   readonly maxHeadroomTokens?: number;
   readonly headroomRatio?: number;
 }
@@ -68,7 +69,11 @@ export function contextCompactionThreshold(
   const maxHeadroom = options?.maxHeadroomTokens ?? DEFAULT_COMPACTION_MAX_HEADROOM_TOKENS;
   const headroomRatio = options?.headroomRatio ?? DEFAULT_COMPACTION_HEADROOM_RATIO;
   const minHeadroom = Math.min(maxHeadroom, Math.floor(inputBudget * headroomRatio));
-  return Math.min(Math.floor(contextWindow * ratio), inputBudget - minHeadroom);
+  return Math.min(
+    options?.thresholdTokens ?? Infinity,
+    Math.floor(contextWindow * ratio),
+    inputBudget - minHeadroom,
+  );
 }
 
 export function shouldTriggerCompaction(
@@ -457,15 +462,13 @@ export function selectSafeCompactionPrefix(
 
   // Double-check no tool group is split by the selected prefix.
   const replacedIds = new Set(prefixItems.map((item) => item.message.id));
+  const includedCalls = new Set<ToolCallId>();
+  for (const { message } of prefixItems) {
+    if (message.role === 'tool') includedCalls.add(message.result.toolCallId);
+  }
   const splitsGroup = surface.groups.some(
     (group) =>
-      replacedIds.has(group.assistantMessageId) &&
-      group.callIds.some(
-        (callId) =>
-          !prefixItems.some(
-            (item) => item.message.role === 'tool' && item.message.result.toolCallId === callId,
-          ),
-      ),
+      replacedIds.has(group.assistantMessageId) && group.callIds.some((callId) => !includedCalls.has(callId)),
   );
   if (splitsGroup) return undefined;
 

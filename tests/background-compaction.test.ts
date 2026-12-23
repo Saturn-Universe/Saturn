@@ -64,3 +64,32 @@ it('cancels superseded preparation and never installs an abandoned turn', async 
   expect(commitAutoCompaction).not.toHaveBeenCalled();
   expect(autoCompactSurface).toHaveBeenCalledOnce();
 });
+
+it('does not await a pending summary on a soft trigger or restart it after the hard deadline', async () => {
+  const worker = new BackgroundCompaction();
+  vi.mocked(prepareAutoCompaction).mockImplementation(() => new Promise(() => {}));
+  worker.warm(deps, input, 82_000, 80_000);
+  expect(await worker.ready(deps, input)).toBeUndefined();
+  const signal = vi.mocked(prepareAutoCompaction).mock.calls[0]![1].signal;
+  const outcome = await worker.compact(deps, { ...input, deadline: performance.now() + 50 });
+  expect(outcome).toEqual({ compacted: false, reason: 'summary_timeout' });
+  expect(signal.aborted).toBe(true);
+  expect(autoCompactSurface).not.toHaveBeenCalled();
+  expect(commitAutoCompaction).not.toHaveBeenCalled();
+});
+
+it('commits a ready candidate before pruning without generating a second summary', async () => {
+  const worker = new BackgroundCompaction();
+  vi.mocked(prepareAutoCompaction).mockResolvedValue({ prepared: true, candidate });
+  vi.mocked(commitAutoCompaction).mockResolvedValue({
+    compacted: true,
+    compactionId: 'ok',
+    boundary: 'turn',
+    halvings: 0,
+    replacedCount: 2,
+  });
+  worker.warm(deps, input, 72_000, 80_000);
+  await vi.waitFor(async () => expect(await worker.ready(deps, input)).toMatchObject({ compacted: true }));
+  expect(autoCompactSurface).not.toHaveBeenCalled();
+  expect(commitAutoCompaction).toHaveBeenCalledOnce();
+});

@@ -184,6 +184,17 @@ export class Registry implements ToolRegistry {
       for (const definition of definitions) await this.resolveFrozen(definition);
     }
   }
+  frozenFailure(definition: ToolDefinition) {
+    const { name, version, scopeKey } = definition;
+    const binding = this.bindings.get(keyOf(name, version, scopeKey));
+    if (binding)
+      return canonicalJson(binding.definition.source) !== canonicalJson(definition.source)
+        ? 'source_mismatch'
+        : 'definition_mismatch';
+    const named = [...this.bindings.values()].filter((t) => t.definition.name === name);
+    if (!named.length) return 'missing_binding';
+    return named.some((t) => t.definition.version === version) ? 'scope_mismatch' : 'version_unavailable';
+  }
   async resolveFrozen(definition: ToolDefinition): Promise<ToolBinding> {
     const binding = await this.resolveAvailable(definition.name, definition.version, definition.scopeKey);
     if (canonicalJson(binding.definition) !== canonicalJson(definition))

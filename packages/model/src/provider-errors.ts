@@ -30,6 +30,12 @@ export function transportFailure(error: unknown, details: ModelFailureDetails, s
     details: {
       ...details,
       ...(underlyingCode ? { underlyingCode } : {}),
+      ...(underlyingCode && /^(ENOTFOUND|EAI_AGAIN)$/.test(underlyingCode)
+        ? { phase: 'dns' as const }
+        : underlyingCode &&
+            /^(ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|UND_ERR_CONNECT_TIMEOUT)$/.test(underlyingCode)
+          ? { phase: 'connect' as const }
+          : {}),
       ...(causes.length ? { causes } : {}),
     },
   });

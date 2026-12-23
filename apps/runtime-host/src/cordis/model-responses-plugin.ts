@@ -172,11 +172,18 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
       return requireCredential(ref);
     },
   };
+  const admission = (snapshots?.current.catalog ?? options.catalog)?.modelAdmission;
   const gateway = createModelGateway(
     providers,
     vault,
     undefined,
     (model) => snapshots?.snapshot(model.providerSnapshot, model.profileRef).registry ?? providers,
+    admission === false
+      ? false
+      : {
+          ...(admission?.member_limit ? { memberLimit: admission.member_limit } : {}),
+          ...(admission?.group_limit ? { groupLimit: admission.group_limit } : {}),
+        },
   );
 
   function requireActive(model: ModelRef) {

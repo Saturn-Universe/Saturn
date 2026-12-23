@@ -26,6 +26,8 @@ import type {
   ModelToolCall,
   JsonValue,
 } from '@saturn-universe/core';
+import { Admission, type ModelAdmissionOptions } from './admission.js';
+export type { ModelAdmissionOptions } from './admission.js';
 import { PoolRouter } from './pool.js';
 import { GatewayError, classify, unsupportedCapability } from './errors.js';
 import { decodeToolCalls, digest, responsesCodecs } from './codec.js';
@@ -188,36 +190,59 @@ export class ProviderRegistry {
 
 // A Host may mount several Modes over one frozen catalog. They share counters
 // and cooldowns, and retiring the snapshot releases its routers.
+const schedulers = new WeakMap<ProviderRegistry, Map<string, Admission>>();
 const sharedPools = new WeakMap<ProviderRegistry, Map<string, PoolRouter>>();
 export function createModelGateway(
   registry: ProviderRegistry,
   credentials: CredentialVault,
   transport?: typeof fetch,
   poolOwner: (model: ModelRef) => ProviderRegistry = () => registry,
+  admission: false | ModelAdmissionOptions = {},
 ): ModelGateway & {
   poolStatus(model: ModelRef): ReturnType<PoolRouter['status']> | undefined;
 } {
+  const policy = new Admission(admission);
   const available = (ref: string) => credentials.available?.(ref) ?? true;
   function router(model: ModelRef, profile: ProviderProfile, binding: ProviderBinding) {
-    if (!profile.pool) return;
     const owner = poolOwner(model);
     let pools = sharedPools.get(owner);
     if (!pools) {
       pools = new Map();
       sharedPools.set(owner, pools);
     }
-    const key = digest([binding, profile.pool]);
+    const key = digest([binding, profile.pool ?? profile.apiKeyRef, policy.key]);
     let pool = pools.get(key);
     if (!pool) {
-      pool = new PoolRouter(profile.pool);
+      const policies = schedulers.get(owner) ?? new Map<string, Admission>();
+      const scheduler = policies.get(policy.key) ?? new Admission(admission);
+      policies.set(policy.key, scheduler);
+      schedulers.set(owner, policies);
+      pool = new PoolRouter(
+        profile.pool ?? {
+          strategy: 'priority',
+          stickyPerSession: false,
+          members: [
+            {
+              providerId: profile.id,
+              modelId: model.modelId,
+              baseURL: profile.baseURL,
+              apiKeyRef: profile.apiKeyRef,
+              weight: 1,
+            },
+          ],
+        },
+        scheduler,
+        !profile.pool,
+      );
       pools.set(key, pool);
     }
     return pool;
   }
-  type Lease = ReturnType<PoolRouter['acquire']>;
+  type Lease = Awaited<ReturnType<PoolRouter['schedule']>>;
   function completed(response: ModelResponse, lease?: Lease): ModelResponse {
     if (!lease) return response;
     lease.finish(response.usage);
+    if (lease.single) return response;
     return {
       ...response,
       poolMember: lease.member,
@@ -257,10 +282,14 @@ export function createModelGateway(
     signal.throwIfAborted();
     const { profile: logical, binding, capabilities } = registry.resolve(request.model);
     validateRequest(request, binding, capabilities, logical.protocol);
-    const lease = router(request.model, logical, binding)?.acquire(request, options, available);
+    const queuedAt = Date.now();
+    const routes = router(request.model, logical, binding);
+    let lease = await routes.schedule(request, { ...options, signal }, available, timeouts.expiresAt);
+    selected(lease);
+    signal.throwIfAborted();
+    let queueMs = Math.max(0, Date.now() - queuedAt);
     let profile = logical;
-    if (lease) {
-      selected(lease);
+    if (!lease.single) {
       const { baseURL, apiKeyRef, modelId, connectTimeoutMs } = lease.route;
       const { connectTimeoutMs: _timeout, ...common } = logical;
       profile = {
@@ -274,7 +303,7 @@ export function createModelGateway(
     }
     const fetchProvider = fetchFor(profile.connectTimeoutMs);
     const openCodeGo = isOpenCodeGoEndpoint(new URL(profile.baseURL));
-    const transport: typeof fetch = (input, init) => {
+    const transport: typeof fetch = async (input, init) => {
       const headers = new Headers(init?.headers);
       if (profile.apiKeyRef === NO_PROVIDER_CREDENTIAL) {
         headers.delete('authorization');
@@ -284,6 +313,32 @@ export function createModelGateway(
       const userAgent = headers.get('user-agent');
       headers.set('user-agent', userAgent ? `${saturnUserAgent} ${userAgent}` : saturnUserAgent);
       if (openCodeGo) headers.set('x-opencode-session', request.agentSessionId);
+      signal.throwIfAborted();
+      // Auth and SDK preparation can race a sibling's 429 or DNS failure.
+      // Credentials and request body are now bound to this exact route.
+      while (!lease.valid()) {
+        const since = Date.now();
+        lease.withdraw();
+        try {
+          lease = await routes.schedule(
+            request,
+            { ...options, signal },
+            available,
+            timeouts.expiresAt,
+            lease.member,
+          );
+        } catch (error) {
+          timeouts.abort(error);
+          throw error;
+        }
+        if (signal.aborted) lease.withdraw();
+        signal.throwIfAborted();
+        selected(lease);
+        queueMs += Math.max(0, Date.now() - since);
+      }
+      timeouts.checkDeadline();
+      timeouts.onActivity('awaiting_headers');
+      options.onDispatch?.({ queueMs, ...(!lease.single && { poolMember: lease.member }) });
       return fetchProvider(input, { ...init, headers });
     };
     const { apiKey, headers, secrets } = await withAbort(signal, resolveAuthentication(profile, credentials));
@@ -496,7 +551,7 @@ export function createModelGateway(
   return {
     poolStatus(model) {
       const { profile, binding } = registry.resolve(model);
-      return router(model, profile, binding)?.status(available);
+      return profile.pool ? router(model, profile, binding).status(available) : undefined;
     },
     async describe(model) {
       const { binding, capabilities } = registry.resolve(model);
@@ -549,7 +604,7 @@ function startRequestTimeouts(request: ModelRequest, options: ModelInvocationOpt
   let idle: ReturnType<typeof setTimeout> | undefined;
   let total: ReturnType<typeof setTimeout> | undefined;
   let deadline: ReturnType<typeof setTimeout> | undefined;
-  let phase: ModelFailureDetails['phase'] = 'awaiting_headers';
+  let phase: ModelFailureDetails['phase'] = 'queued';
   const startedAt = performance.now();
   const details = (): ModelFailureDetails => ({
     phase,
@@ -557,9 +612,16 @@ function startRequestTimeouts(request: ModelRequest, options: ModelInvocationOpt
   });
   const expire = (timeoutKind: NonNullable<ModelFailureDetails['timeoutKind']>, message: string) =>
     controller.abort(
-      new GatewayError('timeout', timeoutKind !== 'deadline', true, undefined, message, {
-        details: { ...details(), timeoutKind },
-      }),
+      new GatewayError(
+        'timeout',
+        timeoutKind !== 'deadline' && phase !== 'queued',
+        phase !== 'queued',
+        undefined,
+        message,
+        {
+          details: { ...details(), timeoutKind },
+        },
+      ),
     );
   const clear = () => {
     clearTimeout(idle);
@@ -574,7 +636,6 @@ function startRequestTimeouts(request: ModelRequest, options: ModelInvocationOpt
   };
   if (!signal.aborted) {
     signal.addEventListener('abort', clear, { once: true });
-    onActivity();
     total = setTimeout(() => expire('total', 'Model request total timeout'), totalMs);
     if (options.deadlineTimeoutMs !== undefined)
       deadline = setTimeout(
@@ -582,7 +643,22 @@ function startRequestTimeouts(request: ModelRequest, options: ModelInvocationOpt
         options.deadlineTimeoutMs,
       );
   }
-  return { signal, onActivity, details, close: () => controller.abort() };
+  const expiresAt = Date.now() + Math.min(totalMs, options.deadlineTimeoutMs ?? Infinity);
+  return {
+    signal,
+    onActivity,
+    details,
+    expiresAt,
+    checkDeadline: () => {
+      if (Date.now() < expiresAt) return;
+      if ((options.deadlineTimeoutMs ?? Infinity) <= totalMs)
+        expire('deadline', 'Run or Turn deadline reached during model request');
+      else expire('total', 'Model request total timeout');
+      signal.throwIfAborted();
+    },
+    abort: (error: unknown) => controller.abort(error),
+    close: () => controller.abort(),
+  };
 }
 
 async function withAbort<T>(signal: AbortSignal, pending: Promise<T>): Promise<T> {

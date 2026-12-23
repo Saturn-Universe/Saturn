@@ -1,5 +1,7 @@
 import { it, expect } from 'vitest';
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { Sqlite } from '../packages/storage/src/driver.js';
 import type { CommandId } from '@saturn-universe/core';
 import { createModelGateway, ProviderRegistry } from '@saturn-universe/model';
 import { resolveCredentialMap } from '@saturn-universe/protocol';
@@ -142,6 +144,27 @@ it('fails over without sleeping, commits one assistant answer and replays the sa
     ]);
     await f.reopen();
     expect(await f.store.stateReader.modelAttempts(f.task.turnId)).toEqual(attempts);
+    const db = new Sqlite(path.join(f.root, 'runtime.sqlite'), { readonly: true });
+    try {
+      expect(
+        db
+          .prepare(
+            'SELECT purpose,dispatched,pool_member,error_code,queue_ms FROM model_attempt_timings ORDER BY position',
+          )
+          .all(),
+      ).toEqual([
+        {
+          purpose: 'main',
+          dispatched: 1,
+          pool_member: 1,
+          error_code: 'rate_limit',
+          queue_ms: expect.any(Number),
+        },
+        { purpose: 'main', dispatched: 1, pool_member: 2, error_code: null, queue_ms: expect.any(Number) },
+      ]);
+    } finally {
+      db.close();
+    }
     expect(
       (await f.store.surfaceReader.read((await f.input()).agentSessionId)).items.map((x) => x.message.role),
     ).toEqual(['user', 'assistant']);

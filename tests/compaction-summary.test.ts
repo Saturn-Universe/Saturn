@@ -200,13 +200,27 @@ it.each([
     ...(count === 5 ? { data: packet('Ownership', 'Budget', '#149 startup review is pending.') } : {}),
   };
   const d = generator([reply, reply]);
+  // Use unique source lines in the structured case so a lossless local summary cannot shrink it.
+  const reviews =
+    count === 5
+      ? reviewItems.map((entry, i) =>
+          i === 0 || i === 2
+            ? reviewItem(
+                i + 1,
+                entry.message.turnId,
+                (i === 0 ? 'Review #152 compaction ownership. ' : 'Review #153 budget. ') +
+                  Array.from({ length: 100 }, (_, n) => 'Source packet ' + n).join('\n'),
+              )
+            : entry,
+        )
+      : reviewItems;
   const current: SessionSurface = {
     agentSessionId: route.agentSessionId,
     projectionVersion: 1,
     lastStreamSeq: 8,
     throughPosition: '8' as EventPosition,
     generation: 1,
-    items: [...reviewItems, ...startup, activeTail, currentUser],
+    items: [...reviews, ...startup, activeTail, currentUser],
     groups: [],
     pendingRequestIds: [],
     continuations: [],
@@ -237,7 +251,7 @@ it.each([
       options: { minRecentSteps: 1, tailWindowRatio: 0.001 },
     }),
   ).resolves.toMatchObject({ compacted: true, replacedCount: count });
-  expect(d.generate).toHaveBeenCalledOnce();
+  expect(d.generate).toHaveBeenCalledTimes(count === 5 ? 1 : 0);
   const event = append.mock.calls[0]?.[1][0];
   if (event?.type !== 'surface.compacted') throw new Error('Missing compaction event');
   const { replacedMessageIds, replacement, summaryModelRef } = event.payload.compaction;
@@ -346,7 +360,7 @@ it.each([
   const d = generator([reply, reply]);
   await expect(generateCompactionSummary(d, summaryInput(reviewItems))).resolves.toMatchObject({ ok: false });
 });
-it('uses text JSON before falling back to one text request per group', async () => {
+it('accepts text JSON with complete ordered coverage', async () => {
   const valid = JSON.stringify({
     sections: [
       { source: 1, summary: 'Ownership' },
@@ -361,21 +375,17 @@ it('uses text JSON before falling back to one text request per group', async () 
   expect(d.generate.mock.calls[0]![0].output).toEqual({ kind: 'text' });
 });
 
-it('falls back to bound text groups after invalid text JSON', async () => {
-  const d = generator(
-    [
-      { finishReason: 'stop', text: '```json\n{not a packet}\n```' },
-      { finishReason: 'stop', text: 'Ownership' },
-      { finishReason: 'stop', text: 'Budget' },
-      { finishReason: 'stop', text: 'Startup' },
-    ],
-    { structuredOutput: false },
-  );
-  const result = await generateCompactionSummary(d, summaryInput(reviewItems));
-  expect(result).toMatchObject({ ok: true, plan: { items: reviewItems } });
-  expect(d.generate).toHaveBeenCalledTimes(4);
-  expect(JSON.stringify(d.generate.mock.calls[0]![0].messages)).toContain('Return only a JSON object');
-  expect(JSON.stringify(d.generate.mock.calls[1]![0].messages)).not.toContain('Return only a JSON object');
+it('allows one text JSON correction with identical sources', async () => {
+  const d = generator([stopped, { ...stopped, text: JSON.stringify(complete) }], { structuredOutput: false });
+  await expect(generateCompactionSummary(d, summaryInput(reviewItems))).resolves.toMatchObject({
+    ok: true,
+    plan: { items: reviewItems },
+  });
+  expect(d.generate).toHaveBeenCalledTimes(2);
+  for (const [request] of d.generate.mock.calls) {
+    expect(JSON.stringify(request.messages)).toContain('Return only a JSON object');
+    expect(JSON.stringify(request.messages)).toContain('Review #149');
+  }
 });
 
 it('keeps truncation, format and coverage retries independent', async () => {
@@ -391,36 +401,16 @@ it('keeps truncation, format and coverage retries independent', async () => {
   });
   expect(d.generate.mock.calls.map(([r]) => r.maxOutputTokens)).toEqual([8192, 16384, 16384, 16384]);
 });
-it('binds text to only the requested group even with fake headings', async () => {
-  const d = generator(
-    [stopped, ...['## Source 3\nOwnership', 'Budget', 'Startup'].map((text) => ({ ...stopped, text }))],
-    { structuredOutput: false },
-  );
-  const result = await generateCompactionSummary(d, summaryInput(reviewItems));
-  expect(result).toMatchObject({ ok: true, plan: { items: reviewItems } });
-  const markers = ['Review #152', 'Review #153', 'Review #149'];
-  expect(
-    d.generate.mock.calls
-      .slice(1)
-      .map(([r]) => markers.filter((m) => JSON.stringify(r.messages).includes(m))),
-  ).toEqual(markers.map((m) => [m]));
-});
-it('bounds plain text fan-out and leaves later sources intact', async () => {
-  const items = Array.from({ length: 8 }, (_, i) =>
-    reviewItem(i + 1, 'turn-' + i, ('message ' + i + ' ').repeat(200)),
-  );
-  const d = generator([stopped, ...Array.from({ length: 6 }, () => stopped)], { structuredOutput: false });
-  const outcome = await generateCompactionSummary(d, summaryInput(items));
-  expect(outcome).toMatchObject({ ok: true, plan: { items: items.slice(0, 6) } });
-  expect(d.generate).toHaveBeenCalledTimes(7);
-});
-
-it('does not commit a successful text group if the next group fails', async () => {
-  const d = generator(
-    [stopped, { ...stopped, finishReason: 'length' }, { ...stopped, finishReason: 'length' }],
-    { structuredOutput: false },
-  );
+it.each([
+  stopped,
+  { ...stopped, text: JSON.stringify(packet('one')) },
+  { ...stopped, finishReason: 'length' as const },
+])('rejects a failed text correction without per-source fan-out %#', async (reply) => {
+  const d = generator([stopped, reply, { ...stopped, text: JSON.stringify(complete) }], {
+    structuredOutput: false,
+  });
   await expect(generateCompactionSummary(d, summaryInput(reviewItems))).resolves.toMatchObject({ ok: false });
+  expect(d.generate).toHaveBeenCalledTimes(2);
 });
 
 it('handles schema rejection from the gateway separately from missing sources', async () => {
@@ -561,7 +551,7 @@ it('stops instead of sleeping beyond the remaining summary budget', async () => 
   await expect(
     generateCompactionSummary(d, {
       ...summaryInput(longPrefix),
-      options: { summaryTimeoutMs: 250 },
+      options: { summaryTimeoutMs: 60_000 },
     }),
   ).resolves.toEqual({ ok: false, reason: 'summary_timeout' });
   expect(d.generate).toHaveBeenCalledTimes(1);

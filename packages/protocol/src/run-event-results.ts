@@ -59,6 +59,7 @@ const liveAgent = z
     agentSessionId: id.transform((value) => value as AgentSessionId),
     phase: z.enum(wirePhases),
     activity: z.literal(compactionActivity),
+    activityStage: z.enum(['pruning', 'retaining', 'waiting', 'queued', 'summary', 'backoff']),
     reasoningSummary: z.string(),
     requestId: id.transform((value) => value as RequestId),
     currentTool: z.string(),

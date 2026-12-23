@@ -73,6 +73,7 @@ import {
   type AutoCompactionOptions,
 } from './compaction.js';
 import { BackgroundCompaction } from './background-compaction.js';
+import { ContextTrace, InvocationTrace } from './request-trace.js';
 import { assessToolProgress } from './tool-progress.js';
 import { workerStopReason } from './team-loop.js';
 import { hostSuspension } from './host-suspension.js';
@@ -118,7 +119,7 @@ export function modelRetryDelayMs(
   random = Math.random,
   transientProviderFailure = false,
 ): number {
-  const responseDelay = retryAfterMs === undefined ? undefined : Math.max(0, Math.min(30_000, retryAfterMs));
+  const responseDelay = retryAfterMs === undefined ? undefined : Math.max(0, retryAfterMs);
   if (retryAfterMs !== undefined && (!transientProviderFailure || retry.toolOutcomePolicy !== 'agent_first'))
     return responseDelay!;
   const minimum = transientProviderFailure ? (retry.transportBaseDelayMs ?? 2_000) : retry.baseDelayMs;
@@ -126,7 +127,7 @@ export function modelRetryDelayMs(
   const base = Math.min(maximum, minimum * 2 ** (attempt - 1));
   const sample = Math.max(0, Math.min(1, random()));
   const backoffMs = Math.min(maximum, Math.round(base * (0.85 + 0.3 * sample)));
-  return responseDelay === undefined ? backoffMs : Math.min(30_000, Math.max(backoffMs, responseDelay));
+  return responseDelay === undefined ? backoffMs : Math.max(backoffMs, responseDelay);
 }
 
 function isTransientProviderFailure(code: ModelError['code']): boolean {
@@ -931,15 +932,24 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     );
   }
 
-  async function contextForRequest(
+  async function buildRequestContext(
     input: AgentInput,
     config: RunConfig,
     route: AgentExecutionScope,
     signal: AbortSignal,
+    trace: ContextTrace,
     options: Required<AutoCompactionOptions>,
+    deadlineAt: string | undefined,
     lastResponded?: Extract<ModelAttemptState, { status: 'responded' }>,
     overflow?: { previous: PersistedModelRequest; safeHistoricalBoundary: boolean },
   ): Promise<ContextAssembly> {
+    const deadline =
+      performance.now() +
+      Math.min(
+        options.summaryTimeoutMs,
+        config.limits.modelTimeoutMs,
+        deadlineAt ? Date.parse(deadlineAt) - Date.parse(d.clock.now()) : Infinity,
+      );
     const contextInput = { ...input, config, signal };
     const build = async (): Promise<ContextBuild> => {
       try {
@@ -965,7 +975,17 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         ? {
             window: contextWindow,
             threshold: contextCompactionThreshold(contextWindow, inputBudget, options),
-            input: { route, turnId: input.turnId, config, contextWindow: inputBudget, signal, options },
+            input: {
+              route,
+              turnId: input.turnId,
+              config,
+              contextWindow: inputBudget,
+              signal,
+              options,
+              deadline,
+              canReadToolResults:
+                initialAssembly?.tools.some((tool) => tool.canonicalName === 'read_tool_result') ?? false,
+            },
           }
         : undefined;
     const autoInput = pressure?.input;
@@ -981,18 +1001,27 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         : 0;
     const estimatedInput = (assembly: ContextAssembly | undefined): number => {
       if (!assembly) return Infinity;
-      const savings = initialAssembly
-        ? Math.max(0, initialAssembly.estimate.inputTokens - assembly.estimate.inputTokens)
-        : 0;
+      if (
+        !initialAssembly ||
+        (lastResponded && (assembly.lastContextReductionSeq ?? 0) > lastResponded.request.context.surfaceSeq)
+      )
+        return assembly.estimate.inputTokens;
+      const savings = Math.max(0, initialAssembly.estimate.inputTokens - assembly.estimate.inputTokens);
       return Math.max(assembly.estimate.inputTokens, reportedInput - savings);
     };
 
     const initialUsed = estimatedInput(initialAssembly);
     if (!overflow && initialAssembly && initialUsed < threshold) {
-      if (autoInput) background.warm(d, autoInput, initialUsed, threshold);
+      if (autoInput) background.warm(trace.deps(d, 'prewarm'), autoInput, initialUsed, threshold);
       return initialAssembly;
     }
 
+    trace.start(overflow ? 'overflow' : initialAssembly ? 'threshold' : 'budget', {
+      ...(initialAssembly && { estimatedInputTokens: initialAssembly.estimate.inputTokens }),
+      ...(reportedInput > 0 && { reportedInputTokens: reportedInput }),
+      ...(Number.isFinite(threshold) && { thresholdTokens: threshold }),
+      ...(inputBudget !== undefined && { inputBudgetTokens: inputBudget }),
+    });
     let current = initial;
     let changedByReduction = overflow ? lastReductionSeq > overflow.previous.context.surfaceSeq : false;
     if (autoInput || overflow) {
@@ -1007,9 +1036,21 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         ...(inputTokens === undefined ? {} : { lastInputTokens: inputTokens }),
       });
     }
-    if (overflow) background.clear(input.agentSessionId, input.turnId);
+    if (autoInput) {
+      const ready = await background.ready(trace.deps(d, 'summary'), autoInput);
+      if (ready) {
+        trace.outcome(ready);
+        if (ready.compacted) {
+          changedByReduction = true;
+          current = await build();
+          if (!overflow && current.assembly && estimatedInput(current.assembly) < threshold)
+            return current.assembly;
+        }
+      }
+    }
     const prune = async (emergency: boolean) => {
       if (!pressure || !autoInput) return false;
+      trace.stage('pruning');
       modelInfo ??= await d.gateway.describe(config.model).catch(() => undefined);
       const pruned = await persistToolResultPruning(d, {
         route,
@@ -1037,54 +1078,57 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     };
     await prune(false);
     if (!current.assembly) await prune(true);
-
-    if (!overflow) {
-      if (autoInput && estimatedInput(current.assembly) >= threshold) {
-        let outcome = await background.compact(d, autoInput);
-        if (
-          !outcome.compacted &&
-          (outcome.reason === 'preflight_window_insufficient' || outcome.reason === 'no_safe_prefix') &&
-          (await prune(true)) &&
-          estimatedInput(current.assembly) >= threshold
-        )
-          outcome = await autoCompactSurface(d, autoInput);
-        if (outcome.compacted) current = await build();
+    const smallerThanRejected = (assembly: ContextAssembly, previous: PersistedModelRequest) =>
+      changedModelInput(assembly, previous) &&
+      (assembly.estimate.inputTokens < previous.budget.estimatedInputTokens ||
+        // A capped estimator can change its estimate after a provider overflow. Compare
+        // both inputs with the same estimator, and break ties using the actual wire size.
+        (initialAssembly?.responses.fullInputDigest === previous.responses.fullInputDigest &&
+          assembly.estimate.inputTokens === initialAssembly.estimate.inputTokens &&
+          JSON.stringify(assembly.responses.fullInput).length <
+            JSON.stringify(initialAssembly.responses.fullInput).length));
+    const reduced = (assembly: ContextAssembly | undefined) =>
+      assembly && overflow && changedByReduction && smallerThanRejected(assembly, overflow.previous)
+        ? assembly
+        : undefined;
+    if (autoInput && (overflow || estimatedInput(current.assembly) >= threshold)) {
+      trace.stage('retaining');
+      const local = await autoCompactSurface(trace.deps(d, 'summary'), { ...autoInput, localOnly: true });
+      trace.outcome(local);
+      if (local.compacted) {
+        background.clear(input.agentSessionId, input.turnId);
+        changedByReduction = true;
+        current = await build();
       }
+      if (!overflow && current.assembly) {
+        if (!local.compacted && estimatedInput(current.assembly) >= threshold)
+          background.warm(trace.deps(d, 'prewarm'), autoInput, estimatedInput(current.assembly), threshold);
+        return current.assembly;
+      }
+      const smaller = reduced(current.assembly);
+      if (smaller) return smaller;
+      const deps = trace.deps(d, 'summary');
+      const outcome = await background.compact(deps, autoInput, () => trace.stage('waiting'));
+      trace.outcome(outcome);
+      if (outcome.compacted) {
+        changedByReduction = true;
+        current = await build();
+      } else if (
+        overflow &&
+        (outcome.reason === 'no_safe_prefix' || outcome.reason === 'preflight_window_insufficient')
+      ) {
+        await prune(true);
+      }
+    }
+    if (!overflow) {
       if (current.assembly) return current.assembly;
       throw current.error;
     }
-
-    const changed = (candidate: ContextBuild): candidate is { assembly: ContextAssembly } =>
-      candidate.assembly !== undefined && changedModelInput(candidate.assembly, overflow.previous);
-    let changedAssembly = changedByReduction && changed(current) ? current.assembly : undefined;
-    if (changedAssembly && estimatedInput(changedAssembly) < threshold) return changedAssembly;
-    if (autoInput) {
-      let outcome = await autoCompactSurface(d, autoInput);
-      if (
-        !outcome.compacted &&
-        (outcome.reason === 'preflight_window_insufficient' || outcome.reason === 'no_safe_prefix') &&
-        (await prune(true))
-      ) {
-        changedAssembly = changed(current) ? current.assembly : undefined;
-        if (changedAssembly && estimatedInput(changedAssembly) < threshold) return changedAssembly;
-        outcome = await autoCompactSurface(d, autoInput);
-      }
-      if (outcome.compacted) {
-        current = await build();
-        changedAssembly = changed(current) ? current.assembly : undefined;
-        if (changedAssembly && estimatedInput(changedAssembly) < threshold) return changedAssembly;
-      } else if (outcome.reason !== 'no_safe_prefix') {
-        if (changedAssembly) return changedAssembly;
-        throw new RuntimeError(
-          'context_overflow',
-          'Context overflow persisted and a summary could not be saved.',
-        );
-      }
-    }
+    const changedAssembly = reduced(current.assembly);
     if (overflow.safeHistoricalBoundary) {
       try {
         const trimmed = await d.composer.rebuildAfterOverflow(contextInput, overflow.previous);
-        if (changedModelInput(trimmed, overflow.previous)) {
+        if (smallerThanRejected(trimmed, overflow.previous)) {
           if (!changedAssembly || estimatedInput(trimmed) < estimatedInput(changedAssembly)) return trimmed;
         }
       } catch (error) {
@@ -1099,6 +1143,37 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     if (changedAssembly) return changedAssembly;
     if (current.error) throw current.error;
     throw new RuntimeError('context_overflow', 'Context overflow persisted with no safe prefix to reduce.');
+  }
+
+  async function contextForRequest(
+    input: AgentInput,
+    config: RunConfig,
+    route: AgentExecutionScope,
+    signal: AbortSignal,
+    options: Required<AutoCompactionOptions>,
+    deadlineAt: string | undefined,
+    lastResponded?: Extract<ModelAttemptState, { status: 'responded' }>,
+    overflow?: { previous: PersistedModelRequest; safeHistoricalBoundary: boolean },
+  ): Promise<ContextAssembly> {
+    const trace = new ContextTrace(d, input, route);
+    let completed = false;
+    try {
+      const result = await buildRequestContext(
+        input,
+        config,
+        route,
+        signal,
+        trace,
+        options,
+        deadlineAt,
+        lastResponded,
+        overflow,
+      );
+      completed = true;
+      return result;
+    } finally {
+      await trace.finish(signal.aborted, completed);
+    }
   }
 
   async function planRequest(
@@ -1263,6 +1338,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
             route,
             signal,
             autoCompactOpts,
+            deadlineAt,
             undefined,
             overflowPrevious
               ? {
@@ -1322,6 +1398,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           route,
           signal,
           autoCompactOpts,
+          deadlineAt,
           lastResponded,
         );
         const id = d.id() as RequestId;
@@ -1470,8 +1547,12 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     let response: ModelResponse;
     let modelContextWindow: number | undefined;
     let firstTokenMs: number | undefined;
-    const observation: { reasoningSummary?: string; usage?: Usage } = {};
     const attemptStartMs = performance.now();
+    const timing = new InvocationTrace(
+      env.membership?.role === 'worker' || env.membership?.searchBranchId ? 'worker' : 'main',
+      attemptStartMs,
+    );
+    const observation: { reasoningSummary?: string; usage?: Usage; timing: InvocationTrace } = { timing };
     const attempt = new AbortController();
     steering.attempt = attempt;
     if (
@@ -1491,7 +1572,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           retryable: false,
           outcomeUnknown: false,
         },
-        observation.usage ? { usage: observation.usage } : undefined,
+        { timing, ...(observation.usage ? { usage: observation.usage } : {}) },
         attemptStartMs,
       );
     try {
@@ -1530,6 +1611,14 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         }
       }
       const invocation: ModelInvocationOptions = {
+        ...timing.callbacks((queued) => {
+          if (!attempt.signal.aborted && !signal.aborted)
+            d.liveAgents?.update(input, {
+              activityStage: queued ? 'queued' : undefined,
+              requestStartedAt: d.clock.now(),
+              lastActivityAt: d.clock.now(),
+            });
+        }),
         ...(previousPoolMember !== undefined ? { previousPoolMember } : {}),
         ...(failedPoolMember !== undefined ? { failedPoolMember } : {}),
         signal: AbortSignal.any([signal, attempt.signal]),
@@ -1540,6 +1629,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       };
       d.liveAgents?.update(input, {
         phase: 'thinking',
+        activityStage: undefined,
         ...(stepCount !== undefined ? { stepCount } : {}),
         requestStartedAt: now,
         lastActivityAt: now,
@@ -1562,6 +1652,13 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       } else {
         response = await d.gateway.execute(request, invocation);
       }
+      // A provider can return complete tool calls without emitting a delta.
+      if (
+        response.toolCalls.length ||
+        response.content.some((part) => part.type !== 'text' || part.text.length)
+      )
+        timing.visible();
+      timing.complete();
     } catch (error) {
       if (signal.reason === hostSuspension) throw hostSuspension;
       if (attempt.signal.aborted && !signal.aborted) {
@@ -1681,6 +1778,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
           {
             stepId,
             response,
+            timing: timing.snapshot(),
             ...(reasoningSummary ? { reasoningSummary } : {}),
           },
           requestedEventId,
@@ -1741,7 +1839,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     input: AgentInput,
     request: ModelRequest,
     invocation: ModelInvocationOptions,
-    observation: { reasoningSummary?: string; usage?: Usage },
+    observation: { reasoningSummary?: string; usage?: Usage; timing: InvocationTrace },
     contextWindow?: number,
   ): Promise<{ readonly response: ModelResponse; readonly firstTokenMs?: number }> {
     let firstTokenMs: number | undefined;
@@ -1756,6 +1854,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       switch (part.type) {
         case 'text_delta': {
           if (part.text.length > 0) {
+            observation.timing.visible();
             if (firstTokenMs === undefined) firstTokenMs = performance.now();
             streamedChars += part.text.length;
           }
@@ -1789,6 +1888,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         }
         case 'tool_delta': {
           if (part.fragment.length > 0) {
+            observation.timing.visible();
             if (firstTokenMs === undefined) firstTokenMs = performance.now();
             streamedChars += part.fragment.length;
           }
@@ -1825,7 +1925,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     input: AgentInput,
     attempt: ModelAttemptState,
     error: ModelError,
-    observation?: { reasoningSummary?: string; usage?: Usage },
+    observation?: { reasoningSummary?: string; usage?: Usage; timing?: InvocationTrace },
     startedAt?: number,
   ): Promise<void> {
     const { route, config } = await d.environment.load(input.runId, input.agentSessionId);
@@ -1859,6 +1959,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     }
     const settlement = await d.journal.append(`recover:${attempt.request.id}:model-failed`, [
       d.journal.event('model.failed', route, {
+        ...(observation?.timing ? { timing: observation.timing.snapshot(error.details?.phase) } : {}),
         stepId: attempt.stepId,
         requestId: attempt.request.id,
         error: failure,

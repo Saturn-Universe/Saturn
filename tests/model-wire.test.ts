@@ -72,7 +72,16 @@ it.each([
           await expect(f.gateway.execute(f.request, invocation())).rejects.toMatchObject({
             error: expectedError,
           });
-        const events = await stream(f);
+        // Use an independent registry for the second transport so a real 429 from
+        // execute cannot turn the wire-format check into a queue rejection.
+        const registry = new ProviderRegistry();
+        registry.register(f.profile);
+        const gateway = createModelGateway(registry, {
+          async resolve() {
+            return 'test-only-key';
+          },
+        });
+        const events = await stream({ gateway, request: f.request });
         expect(events.at(-1)).toMatchObject({ type: 'failed', error: expectedError });
         expect(events.filter((event) => event.type === 'failed')).toHaveLength(1);
         expect(events.some((event) => event.type === 'finished')).toBe(false);

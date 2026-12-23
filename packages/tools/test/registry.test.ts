@@ -130,3 +130,21 @@ it('preserves the unannotated prefix and filters ordered tools by tool set and m
     }),
   ).toEqual(['shared_z']);
 });
+
+it('diagnoses unavailable frozen bindings without selecting an alias or a replacement', async () => {
+  const registry = new Registry();
+  const { definition, handler } = tool('lookup');
+  expect(registry.frozenFailure(definition)).toBe('missing_binding');
+  registry.register({ ...definition, version: '2' }, handler);
+  expect(registry.frozenFailure(definition)).toBe('version_unavailable');
+  registry.register({ ...definition, scopeKey: 'worker' }, handler);
+  expect(registry.frozenFailure(definition)).toBe('scope_mismatch');
+  registry.register({ ...definition, description: 'replacement' }, handler);
+  expect(registry.frozenFailure(definition)).toBe('definition_mismatch');
+  expect(registry.frozenFailure({ ...definition, source: { kind: 'plugin', sourceId: 'old' } })).toBe(
+    'source_mismatch',
+  );
+  await expect(registry.resolveFrozen(definition)).rejects.toMatchObject({
+    code: 'PLUGIN_VERSION_UNAVAILABLE',
+  });
+});

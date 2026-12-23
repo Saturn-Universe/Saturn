@@ -130,6 +130,7 @@ export async function modelFixture(
   handler: (body: Record<string, unknown>, index: number) => FixtureReply | Promise<FixtureReply> = () => ({
     response: nativeResponse(),
   }),
+  admission?: false,
 ) {
   const requests: {
     url: string;
@@ -193,7 +194,7 @@ export async function modelFixture(
   return {
     requests,
     completionReviews,
-    ...(await responsesFixtureModel(baseURL)),
+    ...(await responsesFixtureModel(baseURL, undefined, admission)),
     baseURL,
     async close() {
       server.closeAllConnections();
@@ -208,7 +209,7 @@ export function inProcessModelFixture(response: ProtocolJsonObject) {
   return responsesFixtureModel('http://fixture.invalid/custom/v1', async () => Response.json(response));
 }
 
-async function responsesFixtureModel(baseURL: string, transport?: typeof fetch) {
+async function responsesFixtureModel(baseURL: string, transport?: typeof fetch, admission?: false) {
   const model = config.model;
   const profile: ProviderProfile = {
     id: model.providerId,
@@ -235,6 +236,8 @@ async function responsesFixtureModel(baseURL: string, transport?: typeof fetch) 
       },
     },
     transport,
+    undefined,
+    admission,
   );
   const { binding } = await gateway.describe(model);
   const fullInput = [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] }];

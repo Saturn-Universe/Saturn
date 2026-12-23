@@ -80,6 +80,43 @@ FROM events e LEFT JOIN blobs b ON b.hash=CASE WHEN substr(e.payload_json,1,8)='
   WHEN substr(e.payload_json,1,1)='[' THEN unhex(substr(e.payload_json,3,64)) END;
 `;
 
+// Derived only from existing projections and their causal events. Install on
+// both existing databases and reconstructed archive query images.
+const diagnosticViews = `
+CREATE VIEW IF NOT EXISTS model_attempt_timings AS
+SELECT position,run_id,occurred_at,event_type,
+  COALESCE(agent_session_id,json_extract(payload_json,'$.agentSessionId')) AS agent_session_id,
+  COALESCE(json_extract(payload_json,'$.requestId'),json_extract(payload_json,'$.response.requestId')) AS request_id,
+  json_extract(payload_json,'$.operationId') AS operation_id,
+  json_extract(payload_json,'$.timing.purpose') AS purpose,
+  json_extract(payload_json,'$.timing.dispatched') AS dispatched,
+  json_extract(payload_json,'$.timing.poolMember') AS pool_member,
+  json_extract(payload_json,'$.timing.queueMs') AS queue_ms,
+  json_extract(payload_json,'$.timing.elapsedMs') AS elapsed_ms,
+  json_extract(payload_json,'$.timing.firstTokenMs') AS first_token_ms,
+  COALESCE(json_extract(payload_json,'$.errorCode'),json_extract(payload_json,'$.error.code')) AS error_code,
+  COALESCE(json_extract(payload_json,'$.inputTokens'),json_extract(payload_json,'$.response.usage.inputTokens'),
+    json_extract(payload_json,'$.chargedUsage.inputTokens')) AS input_tokens,
+  COALESCE(json_extract(payload_json,'$.outputTokens'),json_extract(payload_json,'$.response.usage.outputTokens'),
+    json_extract(payload_json,'$.chargedUsage.outputTokens')) AS output_tokens
+FROM events_decoded WHERE event_type IN ('compaction.attempt','model.responded','model.failed');
+CREATE VIEW IF NOT EXISTS tool_call_outcomes AS
+SELECT c.generation,c.tool_call_id,c.run_id,c.turn_id,c.agent_session_id,c.status,
+  CASE
+    WHEN c.status='outcome_unknown' THEN 'unknown'
+    WHEN c.status<>'settled' THEN NULL
+    WHEN json_extract(c.result_json,'$.effect')='unknown' THEN 'unknown'
+    WHEN cause.event_type='tool.call.rejected' THEN 'rejected'
+    WHEN cause.event_type='tool.call.denied' THEN 'denied'
+    WHEN json_extract(c.result_json,'$.outcome.status')='error' THEN 'failed'
+    ELSE json_extract(c.result_json,'$.outcome.status')
+  END AS outcome
+FROM tool_calls_decoded c
+LEFT JOIN session_messages m ON m.generation=c.generation AND m.message_id=c.result_message_id
+LEFT JOIN events settled ON settled.event_id=m.source_event_id
+LEFT JOIN events cause ON cause.event_id=settled.causation_id;
+`;
+
 const schemaLedger = (
   [
     [1, migration],
@@ -129,7 +166,10 @@ export function initializeDatabaseSchema(
     if (appliedCount < 2) {
       throw new RuntimeError('MIGRATION_REQUIRED', 'unsupported schema version or checksum');
     }
-    if (appliedCount === schemaLedger.length) return false;
+    if (appliedCount === schemaLedger.length) {
+      database.exec(diagnosticViews);
+      return false;
+    }
   } else if (database.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get())
     throw new RuntimeError('MIGRATION_REQUIRED', 'database has no Saturn schema ledger');
 
@@ -140,6 +180,7 @@ export function initializeDatabaseSchema(
     if (version === 5) migrateProjectionPayloads(database);
     if (version === 7 && initialized) populateCausalIndex();
   }
+  database.exec(diagnosticViews);
   const record = database.prepare(
     'INSERT INTO schema_migrations (version,checksum,applied_at) VALUES(?,?,?)',
   );

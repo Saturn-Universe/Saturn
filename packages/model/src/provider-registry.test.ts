@@ -100,6 +100,7 @@ const summary = (delta: string) =>
   });
 
 async function streamingFixture({
+  admission,
   pool,
   codecVersion = 2,
   effort,
@@ -107,6 +108,7 @@ async function streamingFixture({
   fetchError,
   deadlineTimeoutMs,
 }: {
+  admission?: Parameters<typeof createModelGateway>[4];
   pool?: ProviderProfile['pool'];
   codecVersion?: 1 | 2;
   effort?: string;
@@ -131,9 +133,15 @@ async function streamingFixture({
       },
     },
   });
-  const gateway = createModelGateway(registry, {
-    resolve: async (ref) => (ref === 'secondary' ? 'backup-private-key' : 'fixture-secret'),
-  });
+  const gateway = createModelGateway(
+    registry,
+    {
+      resolve: async (ref) => (ref === 'secondary' ? 'backup-private-key' : 'fixture-secret'),
+    },
+    undefined,
+    undefined,
+    admission,
+  );
   const { binding } = await gateway.describe(testModel);
   const reasoning = effort ? { effort } : undefined;
   const request: ModelRequest = {
@@ -700,4 +708,287 @@ it('does not retry after a streamed function call has begun', async () => {
     error: { retryable: false, pool: { member: 1, alternateAvailable: false, partialOutput: true } },
   });
   expect(f.fetch).toHaveBeenCalledTimes(1);
+});
+
+it.each(['healthy', 'one-429', 'all-429', 'dns'])(
+  'replays 31 workers and foreground traffic: %s',
+  async (scenario) => {
+    const f = await streamingFixture({ pool: { ...pool, strategy: 'round-robin', stickyPerSession: false } });
+    f.cancellation.abort();
+    await f.completion;
+    vi.useRealTimers();
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const start = Date.now();
+    let inFlight = 0,
+      peak = 0,
+      violations = 0,
+      mainWait = -1;
+    const wait: number[] = [];
+    const active = [0, 0],
+      peaks = [0, 0],
+      recovery = [0, 0];
+    f.fetch.mockImplementation(async (url) => {
+      const key = String(url).includes('backup.example') ? 1 : 0;
+      const now = Date.now() - start;
+      const limited = scenario === 'all-429' || (scenario === 'one-429' && key === 0);
+      if (limited && now > 0 && now < 40010) violations++;
+      if (limited && now === 40010) recovery[key]!++;
+      wait.push(now);
+      peak = Math.max(peak, ++inFlight);
+      peaks[key] = Math.max(peaks[key]!, ++active[key]!);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      inFlight--;
+      active[key]!--;
+      if (scenario === 'dns' && key === 0 && now < 10000)
+        throw Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' });
+      if (limited && now < 40010)
+        return Response.json(
+          { error: { message: 'busy' } },
+          { status: 429, headers: { 'retry-after': '40' } },
+        );
+      return Response.json({
+        id: 'resp_1',
+        model: 'fixed',
+        created_at: 1,
+        status: 'completed',
+        output: [answer],
+        usage: { input_tokens: 3, output_tokens: 4, total_tokens: 7 },
+      });
+    });
+    const run = (i: number) =>
+      f.gateway
+        .execute(
+          { ...f.request, agentSessionId: String(i) as ModelRequest['agentSessionId'] },
+          {
+            purpose: i === 31 ? 'main' : 'worker',
+            signal: new AbortController().signal,
+            timeoutMs: 50,
+            requestTotalTimeoutMs: 60000,
+            onDispatch: () => {
+              if (i === 31) mainWait = Date.now() - start;
+            },
+          },
+        )
+        .then(
+          () => 1,
+          () => 0,
+        );
+    const result = Promise.all(Array.from({ length: 32 }, (_, i) => run(i)));
+    await vi.advanceTimersByTimeAsync(60100);
+    const success = (await result).filter(Boolean).length;
+    const leaks = f.gateway.poolStatus(f.request.model)!.members.reduce((n, m) => n + m.inFlight, 0);
+    const metrics = {
+      scenario,
+      peak,
+      peaks,
+      success,
+      p95: wait[Math.ceil(wait.length * 0.95) - 1],
+      mainWait,
+      violations,
+      recovery,
+      leaks,
+      elapsed: wait.at(-1)! + 10,
+    };
+    if (process.env.SATURN_MODEL_BENCH) console.log(JSON.stringify(metrics));
+    expect(leaks).toBe(0);
+    // Run this same fixture on the built pre-admission revision to verify the baseline.
+    if (process.env.SATURN_MODEL_BENCH === 'baseline') {
+      expect(peak).toBe(32);
+      expect(peaks).toEqual([16, 16]);
+      expect(success).toBe(scenario === 'healthy' ? 32 : scenario === 'all-429' ? 0 : 16);
+      expect(wait.every((ms) => ms === 0)).toBe(true);
+      return;
+    }
+    expect(violations).toBe(0);
+    expect(peak).toBeLessThanOrEqual(4);
+    expect(Math.max(...peaks)).toBeLessThanOrEqual(2);
+    expect(mainWait).toBe(0);
+    expect(success).toBe(scenario === 'healthy' ? 32 : scenario === 'all-429' ? 28 : 30);
+    if (scenario === 'all-429') expect(recovery).toEqual([1, 1]);
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
+
+it('shares non-pool capacity with streams and removes cancelled, expired and speculative work', async () => {
+  const f = await streamingFixture({ waitForHeaders: true, admission: { memberLimit: 2 } });
+  const active = new AbortController();
+  const opts = { signal: active.signal, timeoutMs: 100, requestTotalTimeoutMs: 400 };
+  const held = f.gateway.generate(f.request, opts).catch((e) => e.error);
+  const queued = vi.fn(),
+    dispatched = vi.fn();
+  const waiting = { ...opts, onQueued: queued, onDispatch: dispatched, streamIdleTimeoutMs: 5 };
+  const abort = new AbortController();
+  const cancelled = f.gateway.execute(f.request, { ...waiting, signal: abort.signal }).catch((e) => e.error);
+  const expired = f.gateway.execute(f.request, { ...waiting, deadlineTimeoutMs: 15 }).catch((e) => e.error);
+  await expect(f.gateway.execute(f.request, { ...waiting, purpose: 'prewarm' })).rejects.toMatchObject({
+    error: { code: 'cancelled', outcomeUnknown: false },
+  });
+  await vi.advanceTimersByTimeAsync(10);
+  abort.abort();
+  expect(await cancelled).toMatchObject({ code: 'cancelled', details: { phase: 'queued' } });
+  await vi.advanceTimersByTimeAsync(5);
+  expect(await expired).toMatchObject({
+    code: 'timeout',
+    outcomeUnknown: false,
+    details: { phase: 'queued', timeoutKind: 'deadline' },
+  });
+  expect(queued).toHaveBeenCalledTimes(2);
+  expect(dispatched).not.toHaveBeenCalled();
+  expect(f.fetch).toHaveBeenCalledTimes(2);
+  active.abort();
+  f.cancellation.abort();
+  await Promise.all([held, f.completion]);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('shares credential quota across profiles and probes DNS once per origin across distinct credentials', async () => {
+  const f = await streamingFixture();
+  f.cancellation.abort();
+  await f.completion;
+  vi.useRealTimers();
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  const reg = new ProviderRegistry();
+  const calls = vi.fn<typeof fetch>(async () => {
+    throw Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' });
+  });
+  const run = (revision: string, apiKeyRef: string, baseURL = profile.baseURL) => {
+    const model = { ...f.request.model, profileRef: 'fixture@' + revision };
+    reg.register({
+      ...profile,
+      revision,
+      apiKeyRef,
+      baseURL,
+      codecVersion: 2,
+      models: {
+        fixed: {
+          ...profile.models.fixed!,
+          streaming: true,
+          responses: { ...profile.models.fixed!.responses, reasoningModel: true, reasoningSummary: true },
+        },
+      },
+    });
+    const gateway = createModelGateway(reg, { resolve: async () => 'test' }, calls, undefined, {
+      memberLimit: 2,
+    });
+    const { binding } = reg.resolve(model);
+    const request = {
+      ...f.request,
+      model,
+      binding,
+      responses: {
+        ...f.request.responses,
+        binding,
+        configurationDigest: digest(
+          modelConfiguration({
+            binding,
+            instructions: '',
+            placement: 'instructions',
+            tools: [],
+            output: { kind: 'text' },
+            reasoning: undefined,
+          }),
+        ),
+      },
+    };
+    return gateway
+      .execute(request, {
+        signal: new AbortController().signal,
+        timeoutMs: 100,
+        requestTotalTimeoutMs: 30000,
+      })
+      .catch((e) => e.error);
+  };
+  const attempts = [run('3', 'a'), run('4', 'a'), run('5', 'a')];
+  await vi.advanceTimersByTimeAsync(0);
+  const blocked = run('6', 'b');
+  const healthy = run('7', 'c', 'https://backup.example/v1');
+  await vi.advanceTimersByTimeAsync(9999);
+  expect(calls).toHaveBeenCalledTimes(3);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(calls).toHaveBeenCalledTimes(4);
+  await vi.advanceTimersByTimeAsync(10000);
+  expect(calls).toHaveBeenCalledTimes(5);
+  for (const error of await Promise.all([...attempts, blocked, healthy]))
+    expect(error).toMatchObject({ details: { phase: 'dns' } });
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each([
+  [{}, 4],
+  [{ memberLimit: 1, groupLimit: 1 }, 1],
+  [{ memberLimit: 2 }, 1],
+  [{ memberLimit: 4, groupLimit: 3 }, 2],
+  [false, 5],
+] as const)('keeps worker capacity under admission policy %j', async (admission, expected) => {
+  const f = await streamingFixture({ admission, waitForHeaders: true });
+  f.cancellation.abort();
+  await f.completion;
+  f.fetch.mockClear();
+  const controller = new AbortController();
+  const workers = Array.from({ length: 5 }, () =>
+    f.gateway
+      .execute(f.request, { signal: controller.signal, timeoutMs: 100, purpose: 'worker' })
+      .catch((e) => e.error),
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.fetch).toHaveBeenCalledTimes(expected);
+  controller.abort();
+  await Promise.all(workers);
+  expect(vi.getTimerCount()).toBe(0);
+});
+it('shares standalone Retry-After across sessions and dispatches a single recovery probe', async () => {
+  const f = await streamingFixture({});
+  f.cancellation.abort();
+  await f.completion;
+  vi.useRealTimers();
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  f.fetch.mockClear();
+  f.fetch.mockImplementationOnce(async () =>
+    Response.json({ error: { message: 'busy' } }, { status: 429, headers: { 'retry-after': '15' } }),
+  );
+  f.fetch.mockImplementation(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return Response.json({
+      id: 'resp_1',
+      model: 'fixed',
+      created_at: 1,
+      status: 'completed',
+      output: [answer],
+      usage: { input_tokens: 3, output_tokens: 4, total_tokens: 7 },
+    });
+  });
+  const send = (session: string, deadlineTimeoutMs: number) =>
+    f.gateway.execute(
+      { ...f.request, agentSessionId: session as ModelRequest['agentSessionId'] },
+      {
+        signal: new AbortController().signal,
+        timeoutMs: 100,
+        requestTotalTimeoutMs: 30000,
+        deadlineTimeoutMs,
+      },
+    );
+  await expect(send('first', 30000)).rejects.toMatchObject({
+    error: { code: 'rate_limit', retryAfterMs: 15000 },
+  });
+  await expect(send('short', 5000)).rejects.toMatchObject({
+    error: { code: 'rate_limit', retryable: false, outcomeUnknown: false, details: { phase: 'queued' } },
+  });
+  const pending = Promise.all([send('second', 30000), send('third', 30000)]);
+  await vi.advanceTimersByTimeAsync(14999);
+  expect(f.fetch).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(f.fetch).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(20);
+  expect(await pending).toHaveLength(2);
+  expect(f.fetch).toHaveBeenCalledTimes(3);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('rejects invalid model admission limits before scheduling', () => {
+  for (const value of [0, -1, 0.5, Infinity, NaN])
+    expect(() =>
+      createModelGateway(new ProviderRegistry(), { resolve: async () => '' }, undefined, undefined, {
+        groupLimit: value,
+      }),
+    ).toThrow(RangeError);
 });

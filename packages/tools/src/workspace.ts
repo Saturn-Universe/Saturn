@@ -1089,9 +1089,13 @@ export function createWorkspaceTools(
               return failure('EDIT_MISMATCH', 'File changed during the edit');
             }
             context.signal.throwIfAborted();
+            const evidence = fileWrites.get(context)!;
+            const sha256 = sha256Hex(changedBuffer);
+            evidence.submitted = true;
             await rename(temporary, file!);
-            if (prepared) await recordReplacement(context, file, prepared, sha256Hex(changedBuffer));
-            return success('Replaced the requested text', 'applied');
+            evidence.committed = success('Replaced the requested text', 'applied', { sha256 });
+            if (prepared) await recordReplacement(context, file, prepared, sha256);
+            return evidence.committed;
           } finally {
             await unlink(temporary).catch(() => {});
           }
@@ -1137,7 +1141,8 @@ export function createWorkspaceTools(
             if (currentBytes.more || sha256Hex(currentBytes.bytes) !== snapshot.sha256) throw staleFile();
           }
           const mode = existing ? existing.mode & 0o777 : 0o644;
-          await ensureSafeDirectories(path.dirname(file), context.signal);
+          const evidence = fileWrites.get(context)!;
+          await ensureSafeDirectories(path.dirname(file), context.signal, evidence);
 
           const temporary = path.join(path.dirname(file!), '.saturn-write-' + randomUUID());
           const handle = await open(temporary, 'wx', mode);
@@ -1155,6 +1160,14 @@ export function createWorkspaceTools(
             if (snapshot !== undefined && snapshot.stat !== fileRevision(await existingFileInfo(file)))
               throw staleFile();
             context.signal.throwIfAborted();
+            const committed = success(existing ? 'Overwrote file' : 'Created file', 'applied', {
+              path: path.relative(effectiveRoot, file!),
+              bytes: byteLength,
+              created: !existing,
+              sha256: contentSha256,
+              ...(evidence.parents ? { createdParents: evidence.parents } : {}),
+            });
+            evidence.submitted = true;
             if (phase2 && !existing) {
               try {
                 await link(temporary, file);
@@ -1166,14 +1179,14 @@ export function createWorkspaceTools(
                 }
                 throw error;
               }
+              evidence.committed = committed;
               await unlink(temporary).catch(() => {});
-            } else await rename(temporary, file);
+            } else {
+              await rename(temporary, file);
+              evidence.committed = committed;
+            }
             if (prepared) await recordReplacement(context, file, prepared, contentSha256);
-            return success(existing ? 'Overwrote file' : 'Created file', 'applied', {
-              path: path.relative(effectiveRoot, file!),
-              bytes: byteLength,
-              created: !existing,
-            });
+            return committed;
           } finally {
             await unlink(temporary).catch(() => {});
           }
@@ -2084,6 +2097,17 @@ function targetFor(context: ToolContext): ExecutionTarget {
   return { runId: context.runId, agentSessionId: context.agentSessionId };
 }
 
+// Per-invocation evidence stays outside the frozen definition, including legacy snapshots.
+interface FileWriteEvidence {
+  parents: number;
+  submitted: boolean;
+  committed?: ToolObservation;
+}
+const fileWrites = new WeakMap<ToolContext, FileWriteEvidence>();
+export function fileWriteEvidence(context: ToolContext) {
+  return fileWrites.get(context);
+}
+
 function binding<T>(
   name: string,
   description: string,
@@ -2097,6 +2121,9 @@ function binding<T>(
   const handler: ToolHandler = {
     resolveResources: (input, cwd, target) => resources(input as T, cwd, target),
     async invoke(input, context) {
+      const evidence: FileWriteEvidence = { parents: 0, submitted: false };
+      const singleFile = name === 'write_file' || name === 'edit_file';
+      if (singleFile) fileWrites.set(context, evidence);
       try {
         context.signal.throwIfAborted();
         const resolved = await resources(input as T, context.workingDirectory, targetFor(context));
@@ -2105,7 +2132,25 @@ function binding<T>(
         context.signal.throwIfAborted();
         return await invoke(input as T, context, resolved);
       } catch (error) {
-        if (context.signal.aborted) throw error;
+        if (evidence.committed) return evidence.committed;
+        if (context.signal.aborted) {
+          if (singleFile && !evidence.submitted)
+            return {
+              effect: evidence.parents ? 'applied' : 'none',
+              outcome: {
+                status: 'cancelled',
+                data: { targetChanged: false, createdParents: evidence.parents },
+                error: {
+                  code: 'CANCELLED',
+                  retryable: false,
+                  message:
+                    'Cancelled before file commit. Target unchanged.' +
+                    (evidence.parents ? ' Created parent directories: ' + evidence.parents + '.' : ''),
+                },
+              },
+            };
+          throw error;
+        }
         return error instanceof RuntimeError
           ? failure(error.code, error.message)
           : failure('LOCAL_IO_ERROR', 'Local operation failed');
@@ -2309,7 +2354,11 @@ function validateReadonlyGitArgs(args: readonly string[]): void {
   }
 }
 
-async function ensureSafeDirectories(target: string, signal: AbortSignal): Promise<void> {
+async function ensureSafeDirectories(
+  target: string,
+  signal: AbortSignal,
+  evidence?: FileWriteEvidence,
+): Promise<void> {
   signal.throwIfAborted();
   const info = await lstat(target).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== 'ENOENT') throw error;
@@ -2317,11 +2366,14 @@ async function ensureSafeDirectories(target: string, signal: AbortSignal): Promi
   if (!info) {
     const parent = path.dirname(target);
     if (parent === target) throw invalidPath();
-    await ensureSafeDirectories(parent, signal);
+    await ensureSafeDirectories(parent, signal, evidence);
     signal.throwIfAborted();
-    await mkdir(target).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'EEXIST') throw error;
-    });
+    try {
+      await mkdir(target);
+      if (evidence) evidence.parents++;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
   }
   if (!(await lstat(target)).isDirectory() || path.relative(target, await realpath(target)))
     throw invalidPath();

@@ -598,6 +598,8 @@ describe('Module A: Two-stage auto-compaction', () => {
     expect(shouldTriggerCompaction(550_400, 1_000_000, { thresholdRatio: 0.72 }, inputBudget)).toBe(true);
     expect(contextCompactionThreshold(1_000_000, inputBudget, { thresholdRatio: 0.45 })).toBe(450_000);
     expect(contextCompactionThreshold(1_000_000, 30_000)).toBe(23_400);
+    expect(contextCompactionThreshold(1_000_000, inputBudget, { thresholdTokens: 128000 })).toBe(128000);
+    expect(contextCompactionThreshold(1_000_000, 30_000, { thresholdTokens: 128000 })).toBe(23400);
   });
 
   it('Pre-flight window guard halves prefix on atomic unit boundaries (up to 3 times) without splitting tool pairs', () => {
@@ -1596,6 +1598,12 @@ describe('Module A: Two-stage auto-compaction', () => {
       // Distinguish compaction summary requests from main turn requests.
       if (String(req.agentSessionId).startsWith('compaction-')) {
         summaryTimeouts.push(opts.timeoutMs);
+        // A soft trigger must allow the final request to complete while the summary is still pending.
+        if (!hardLocalOverflow)
+          await new Promise<void>((resolve) => {
+            if (opts.signal.aborted) resolve();
+            else opts.signal.addEventListener('abort', () => resolve(), { once: true });
+          });
         return {
           requestId: req.id,
           providerResponseId: 'resp-summary-s2',
@@ -1844,7 +1852,26 @@ describe('Module A: Two-stage auto-compaction', () => {
       expect(timeout).toBeGreaterThan(budget - 1000);
       expect(timeout).toBeLessThanOrEqual(budget);
     }
-    const compacted = expectedTimeouts.length > 0;
+    const compacted = hardLocalOverflow === true;
+    if (hardLocalOverflow) {
+      const attempts = allEvents.filter((event) => event.type === 'compaction.attempt');
+      expect(attempts).toHaveLength(1);
+      expect(attempts[0]!.payload).toMatchObject({
+        timing: { purpose: 'prewarm' },
+        inputTokens: expect.any(Number),
+        outputTokens: expect.any(Number),
+      });
+      const op = attempts[0]!.payload.operationId;
+      expect(
+        allEvents.filter((e) => e.type === 'compaction.started' && e.payload.operationId === op),
+      ).toHaveLength(1);
+      expect(
+        allEvents.filter((e) => e.type === 'compaction.completed' && e.payload.operationId === op),
+      ).toMatchObject([{ payload: { outcome: 'prepared', attempts: 1 } }]);
+      expect(
+        allEvents.filter((e) => e.type === 'compaction.completed' && e.payload.sourceOperationId === op),
+      ).toMatchObject([{ payload: { outcome: 'compacted', attempts: 0 } }]);
+    }
     expect(allEvents.some((event) => event.type === 'surface.compacted')).toBe(compacted);
     expect(seenDecisions.includes('reset:compacted')).toBe(compacted);
     // Deterministic replay check.

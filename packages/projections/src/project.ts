@@ -574,6 +574,17 @@ function applyEvent(s: ProjectionState, e: RuntimeEvent, hash: Hash): void {
       r = { ...rest, ...(e.payload.block ? { pluginBlock: e.payload.block } : {}) };
       break;
     }
+    case 'compaction.started':
+    case 'compaction.completed':
+    case 'compaction.failed':
+    case 'compaction.attempt': {
+      // Diagnostics use the run stream so they cannot invalidate the prefix
+      // or change the surface sequence of the request being assembled.
+      const turn = required(s.turns, e.payload.turnId);
+      if (turn.runId !== e.scope.runId || turn.agentSessionId !== e.payload.agentSessionId)
+        invalid('compaction trace route mismatch');
+      break;
+    }
     case 'run.completion_guard': {
       if (!r || r.status !== 'running') invalid('run cannot change completion guard state');
       const { completionGuardReason: _, ...rest } = r;

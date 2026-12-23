@@ -372,6 +372,11 @@ function findCause(event: EventIntent, current: CausalFact, lookup: CausalBatch)
       return sameRun(['run.created']);
     case 'turn.started':
       return sameTurn(['turn.queued']);
+    case 'compaction.started':
+    case 'compaction.attempt':
+    case 'compaction.completed':
+    case 'compaction.failed':
+      return sameTurn(['turn.started']);
     case 'model.requested':
       return (
         (event.payload.request.retryOf
@@ -505,6 +510,10 @@ function toolCallIdOf(event: JournalEvent): string | undefined {
 }
 function turnIdOf(event: JournalEvent): string | undefined {
   switch (event.type) {
+    case 'compaction.started':
+    case 'compaction.attempt':
+    case 'compaction.completed':
+    case 'compaction.failed':
     case 'turn.queued':
     case 'turn.started':
     case 'turn.paused':

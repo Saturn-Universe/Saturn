@@ -1684,6 +1684,7 @@ max_delay_ms = 50
 [modes."tuned@1".compaction]
 enabled = false
 threshold_ratio = 0.7
+threshold_tokens = 64000
 max_headroom_tokens = 8000
 headroom_ratio = 0.08
 min_recent_steps = 3
@@ -1701,6 +1702,7 @@ summary_timeout_ms = 12000
       ['tool_max_attempts_per_call = 4', 'tool_max_attempts_per_call = 1.5'],
       ['base_delay_ms = 10', 'base_delay_ms = 51'],
       ['threshold_ratio = 0.7', 'threshold_ratio = 1.1'],
+      ['threshold_tokens = 64000', 'threshold_tokens = 0'],
       ['summary_timeout_ms = 12000', 'summary_timeout_ms = 0'],
     ])
       expect(() => parseProviderToml(toml.replace(valid!, invalid!))).toThrow();
@@ -1737,6 +1739,7 @@ summary_timeout_ms = 12000
       compaction: {
         enabled: false,
         thresholdRatio: 0.7,
+        thresholdTokens: 64000,
         maxHeadroomTokens: 8000,
         headroomRatio: 0.08,
         minRecentSteps: 3,

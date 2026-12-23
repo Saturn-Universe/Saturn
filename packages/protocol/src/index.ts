@@ -192,6 +192,7 @@ const emptyRatio = z.number().gte(0).lte(1);
 const compaction = z.strictObject({
   enabled: z.boolean().optional(),
   thresholdRatio: ratio.optional(),
+  thresholdTokens: positive.optional(),
   maxHeadroomTokens: nonnegative.optional(),
   headroomRatio: emptyRatio.optional(),
   minRecentSteps: nonnegative.optional(),

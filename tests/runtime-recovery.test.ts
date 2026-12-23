@@ -1837,6 +1837,9 @@ describe('Durable model and tool execution', () => {
     const nowMs = Date.parse('2026-11-10T06:00:00Z');
     let elapsedMs = 0;
     const f = await runtimeHarness({
+      // Only advance the virtual runtime clock here. Gateway cooldowns use real time
+      // and are exercised with fake timers in provider-registry.test.ts.
+      admission: false,
       config: { ...config, retry: resolveRetryPolicy() },
       clock: {
         now: () => new Date(nowMs + elapsedMs).toISOString(),
@@ -1871,6 +1874,9 @@ describe('Durable model and tool execution', () => {
     const nowMs = Date.parse('2026-11-10T06:00:00Z');
     let elapsedMs = 0;
     const f = await runtimeHarness({
+      // Only advance the virtual runtime clock here. Gateway cooldowns use real time
+      // and are exercised with fake timers in provider-registry.test.ts.
+      admission: false,
       config: {
         ...config,
         limits: { ...config.limits, wallTimeMs: data.wallTimeMs },

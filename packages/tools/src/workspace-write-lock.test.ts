@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import path from 'node:path';
 import type {
   AgentId,
@@ -19,6 +19,7 @@ import { ToolLocks } from './workspace.js';
 
 const tempDirs: string[] = [];
 const fileLink = vi.hoisted(() => ({
+  onPrepared: undefined as (() => void) | undefined,
   beforeLink: undefined as ((target: string) => Promise<void>) | undefined,
 }));
 
@@ -26,6 +27,11 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs/promises')>();
   return {
     ...fs,
+    async lstat(file: string) {
+      const info = await fs.lstat(file);
+      if (fileLink.onPrepared && /^\.saturn-(write|edit)-/.test(path.basename(file))) fileLink.onPrepared();
+      return info;
+    },
     async link(source: string, target: string) {
       await fileLink.beforeLink?.(target);
       return fs.link(source, target);
@@ -34,6 +40,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 });
 
 afterEach(async () => {
+  fileLink.onPrepared = undefined;
   fileLink.beforeLink = undefined;
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
@@ -368,5 +375,96 @@ describe('workspace write queue for Host workers with assigned subpaths', () => 
     await invoke('write_file', { path: 'tasks/a/notes.md', content: 'from a\n' }, a);
     expect(Date.now() - started).toBeGreaterThanOrEqual(HOLD_MS - 500);
     await shell;
+  });
+});
+
+describe('single file cancellation evidence', () => {
+  it.each(['write_file', 'edit_file'])(
+    'keeps the original target when %s stops after preparing',
+    async (name) => {
+      const root = await makeTempDir('prepared-');
+      const tools = createWorkspaceTools(root, false, { phase2: true });
+      const controller = new AbortController();
+      const context = { ...workerContext(root, 'main'), signal: controller.signal };
+      const invoke = async (toolName: string, input: JsonValue) => {
+        const tool = tools.find((t) => t.definition.name === toolName)!;
+        const resources = await tool.handler.resolveResources!(input, root, context);
+        return tool.handler.invoke(input, { ...context, resources });
+      };
+      const edit = name === 'edit_file';
+      const target = edit ? 'text.txt' : 'new/text.txt';
+      if (edit) await invoke('write_file', { path: target, content: 'old' });
+      fileLink.onPrepared = () => controller.abort();
+      const result = await invoke(
+        name,
+        edit ? { path: target, old_text: 'old', new_text: 'new' } : { path: target, content: 'new' },
+      ).catch(() => 'threw');
+      expect(await readFile(path.join(root, target), 'utf8').catch(() => null)).toBe(edit ? 'old' : null);
+      expect(await readdir(path.dirname(path.join(root, target)))).toEqual(edit ? ['text.txt'] : []);
+      expect(result).toMatchObject({
+        effect: edit ? 'none' : 'applied',
+        outcome: {
+          status: 'cancelled',
+          error: { message: expect.stringContaining(edit ? 'unchanged' : 'parent') },
+        },
+      });
+    },
+  );
+  it('cancels a queued writer without releasing the in-flight file lock', async () => {
+    const root = await makeTempDir('queued-');
+    const tool = createWorkspaceTools(root, false, { phase2: true }).find(
+      (t) => t.definition.name === 'write_file',
+    )!;
+    const input = { path: 'target.txt', content: 'first' };
+    const run = async (member: string, signal: AbortSignal) => {
+      const context = { ...workerContext(root, member), signal };
+      const resources = await tool.handler.resolveResources!(input, root, context);
+      return tool.handler.invoke(input, { ...context, resources });
+    };
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let held = false;
+    fileLink.beforeLink = async () => {
+      held = true;
+      await gate;
+    };
+    const acquire = vi.spyOn(ToolLocks.prototype, 'acquire');
+    const first = run('a', new AbortController().signal);
+    try {
+      await expect.poll(() => held).toBe(true);
+      const controller = new AbortController();
+      const queued = run('b', controller.signal);
+      await expect.poll(() => acquire.mock.calls.length).toBe(2);
+      controller.abort();
+      expect(await queued).toMatchObject({ effect: 'none', outcome: { status: 'cancelled' } });
+      await expect(readFile(path.join(root, input.path))).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      acquire.mockRestore();
+      release();
+      await first;
+    }
+    expect(await readFile(path.join(root, input.path), 'utf8')).toBe('first');
+  });
+  it('keeps commit evidence when snapshot recording fails after link', async () => {
+    const root = await makeTempDir('committed-');
+    const tool = createWorkspaceTools(root, false, { phase2: true }).find(
+      (t) => t.definition.name === 'write_file',
+    )!;
+    const controller = new AbortController();
+    const context = { ...workerContext(root, 'main'), signal: controller.signal };
+    const input = { path: 'target.txt', content: 'new' };
+    const resources = await tool.handler.resolveResources!(input, root, context);
+    fileLink.beforeLink = async () => controller.abort();
+    vi.spyOn(context.fileSnapshots!, 'set').mockImplementation(() => {
+      throw new Error('snapshot failed');
+    });
+    const result = await tool.handler.invoke(input, { ...context, resources }).catch(() => 'threw');
+    expect(await readFile(path.join(root, input.path), 'utf8')).toBe('new');
+    expect(result).toMatchObject({
+      effect: 'applied',
+      outcome: { status: 'success', data: { sha256: expect.stringMatching(/^[a-f0-9]{64}$/) } },
+    });
   });
 });

@@ -569,6 +569,7 @@ export interface RetryPolicy {
   readonly transportMaxDelayMs?: number;
 }
 export interface AutoCompactionOptions {
+  readonly thresholdTokens?: number;
   readonly enabled?: boolean;
   readonly thresholdRatio?: number;
   readonly maxHeadroomTokens?: number;
@@ -796,6 +797,10 @@ export type RunTransition =
   | 'run.cancel_requested'
   | TerminalRunEventType;
 export type RunEventType =
+  | 'compaction.started'
+  | 'compaction.completed'
+  | 'compaction.failed'
+  | 'compaction.attempt'
   | 'run.created'
   | 'run.agent.attached'
   | 'run.delivery.accepted'
@@ -960,6 +965,27 @@ export interface EventDataMap {
   'run.resumed': { readonly reason: 'approval' | 'reconciled' | 'user' | 'recovery' };
   'run.plugin.availability': { readonly block: PluginVersionBlock | null };
   'run.completion_guard': { readonly reason: string | null };
+  'compaction.started': CompactionTraceRef & {
+    readonly trigger: 'threshold' | 'budget' | 'overflow' | 'prewarm';
+    readonly assemblyMs: number;
+    readonly estimatedInputTokens?: number;
+    readonly reportedInputTokens?: number;
+    readonly thresholdTokens?: number;
+    readonly inputBudgetTokens?: number;
+  };
+  'compaction.completed': CompactionTraceResult;
+  'compaction.failed': CompactionTraceResult;
+  'compaction.attempt': CompactionTraceRef & {
+    readonly requestId: RequestId;
+    readonly callGroupId: string;
+    readonly attempt: number;
+    readonly model: string;
+    readonly timing: ModelTiming;
+    readonly errorCode?: string;
+    readonly inputTokens?: number;
+    readonly outputTokens?: number;
+    readonly reasoningTokens?: number;
+  };
   'run.cancel_requested': { readonly reason: string };
   'run.completed': {
     readonly resultMessageId: MessageId;
@@ -1010,11 +1036,13 @@ export interface EventDataMap {
   'message.assistant.added': { readonly message: AssistantMessage; readonly requestId: RequestId };
   'model.requested': { readonly stepId: StepId; readonly request: PersistedModelRequest };
   'model.responded': {
+    readonly timing?: ModelTiming;
     readonly stepId: StepId;
     readonly response: ModelResponse;
     readonly reasoningSummary?: string;
   };
   'model.failed': {
+    readonly timing?: ModelTiming;
     readonly stepId: StepId;
     readonly requestId: RequestId;
     readonly error: ModelError;
@@ -1654,7 +1682,7 @@ export interface ModelError {
   readonly details?: ModelFailureDetails;
 }
 export interface ModelFailureDetails {
-  readonly phase: 'awaiting_headers' | 'awaiting_first_frame' | 'stream_idle';
+  readonly phase: 'queued' | 'dns' | 'connect' | 'awaiting_headers' | 'awaiting_first_frame' | 'stream_idle';
   readonly elapsedMs: number;
   readonly timeoutKind?: 'idle' | 'total' | 'deadline';
   readonly underlyingCode?: string;
@@ -1691,7 +1719,33 @@ export type ModelStreamEvent =
   | { readonly type: 'usage'; readonly requestId: RequestId; readonly usage: Usage }
   | { readonly type: 'finished'; readonly requestId: RequestId; readonly response: ModelResponse }
   | { readonly type: 'failed'; readonly requestId: RequestId; readonly error: ModelError };
+export interface CompactionTraceRef {
+  readonly operationId: string;
+  readonly agentSessionId: AgentSessionId;
+  readonly turnId: TurnId;
+}
+export interface CompactionTraceResult extends CompactionTraceRef {
+  readonly outcome: 'compacted' | 'prepared' | 'skipped' | 'cancelled' | 'failed';
+  readonly sourceOperationId?: string;
+  readonly reason?: string;
+  readonly durationMs: number;
+  readonly pruningMs: number;
+  readonly retainingMs: number;
+  readonly waitingMs: number;
+  readonly attempts: number;
+}
+export interface ModelTiming {
+  readonly purpose: 'main' | 'worker' | 'summary' | 'prewarm';
+  readonly elapsedMs: number;
+  readonly queueMs?: number;
+  readonly dispatched?: boolean;
+  readonly poolMember?: number;
+  readonly firstTokenMs?: number;
+}
 export interface ModelInvocationOptions {
+  readonly purpose?: ModelTiming['purpose'];
+  readonly onQueued?: () => void;
+  readonly onDispatch?: (info: { queueMs: number; poolMember?: number }) => void;
   readonly previousPoolMember?: number;
   readonly failedPoolMember?: number;
   readonly signal: AbortSignal;
@@ -1713,6 +1767,7 @@ export const liveAgentPhases = [
 ] as const;
 
 export type LiveAgentTelemetry = AgentContextMetrics & {
+  readonly activityStage?: 'pruning' | 'retaining' | 'waiting' | 'queued' | 'summary' | 'backoff';
   readonly memberId: string;
   readonly agentSessionId: AgentSessionId;
   readonly phase: (typeof liveAgentPhases)[number];

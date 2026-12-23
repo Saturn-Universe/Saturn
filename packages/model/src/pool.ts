@@ -1,3 +1,5 @@
+import { NO_PROVIDER_CREDENTIAL } from '@saturn-universe/core';
+import { Admission, Endpoint, Quota } from './admission.js';
 import type {
   ModelRequest,
   ModelInvocationOptions,
@@ -7,16 +9,49 @@ import type {
 } from '@saturn-universe/core';
 import { GatewayError } from './errors.js';
 
+interface Lease {
+  member: number;
+  route: ProviderPool['members'][number];
+  single: boolean;
+  valid(): boolean;
+  withdraw(): void;
+  finish(usage?: Usage): void;
+  fail(error: GatewayError, partialOutput: boolean): GatewayError;
+}
+
 export class PoolRouter {
   private readonly states;
   private readonly affinity = new Map<string, number>();
   private failovers = 0;
-  constructor(readonly pool: ProviderPool) {
+  private readonly group;
+  constructor(
+    readonly pool: ProviderPool,
+    private readonly admission = new Admission(),
+    readonly single = false,
+  ) {
+    const shared = <T>(map: Map<string, T>, key: string, fallback: T) => {
+      const value = map.get(key) ?? fallback;
+      map.set(key, value);
+      return value;
+    };
+    const keys = pool.members.map((route) =>
+      route.apiKeyRef === NO_PROVIDER_CREDENTIAL ? new URL(route.baseURL).origin : route.apiKeyRef,
+    );
+    this.group = shared(admission.groups, JSON.stringify([...new Set(keys)].sort()), { active: 0 });
     this.states = pool.members.map((route, index) => ({
       route,
       index,
       score: 0,
-      until: 0,
+      quota: shared(
+        admission.quotas,
+        keys[index]!,
+        new Quota(Math.max(admission.memberLimit, admission.standaloneLimit)),
+      ),
+      endpoint: shared(admission.endpoints, new URL(route.baseURL).origin, new Endpoint()),
+      localUntil: 0,
+      get until() {
+        return Math.max(this.localUntil, this.quota.until, this.endpoint.until);
+      },
       requests: 0,
       tokens: 0,
       inFlight: 0,
@@ -38,36 +73,90 @@ export class PoolRouter {
       })),
     };
   }
-  acquire(request: ModelRequest, options: ModelInvocationOptions, hasKey: (ref: string) => boolean) {
+  schedule(
+    request: ModelRequest,
+    options: ModelInvocationOptions,
+    hasKey: (ref: string) => boolean,
+    expiresAt: number,
+    boundMember?: number,
+  ) {
+    if (!this.admission.enabled) return Promise.resolve(this.acquire(request, options, hasKey));
+    return this.admission.wait(request.agentSessionId, options, () =>
+      this.acquire(request, options, hasKey, expiresAt, boundMember),
+    );
+  }
+  acquire(request: ModelRequest, options: ModelInvocationOptions, hasKey: (ref: string) => boolean): Lease;
+  acquire(
+    request: ModelRequest,
+    options: ModelInvocationOptions,
+    hasKey: (ref: string) => boolean,
+    expiresAt: number,
+    boundMember?: number,
+  ): Lease | number;
+  acquire(
+    request: ModelRequest,
+    options: ModelInvocationOptions,
+    hasKey: (ref: string) => boolean,
+    expiresAt?: number,
+    boundMember?: number,
+  ): Lease | number {
     const now = Date.now();
     const session = request.agentSessionId;
-    const pinned = request.responses.fullInput.some(
-      (item) =>
-        item.encrypted_content !== undefined ||
-        item.provider_options !== undefined ||
-        (Array.isArray(item.content) &&
-          item.content.some((part) => part && typeof part === 'object' && 'provider_options' in part)),
-    );
-    const previous = options.previousPoolMember;
+    const pinned =
+      !this.single &&
+      request.responses.fullInput.some(
+        (item) =>
+          item.encrypted_content !== undefined ||
+          item.provider_options !== undefined ||
+          (Array.isArray(item.content) &&
+            item.content.some((part) => part && typeof part === 'object' && 'provider_options' in part)),
+      );
+    const previous = boundMember ?? options.previousPoolMember;
     if (pinned && (!previous || !this.states[previous - 1]))
       throw new GatewayError('continuation_unavailable');
-    const eligible = (pinned ? [this.states[previous! - 1]!] : this.states).filter((s) =>
-      hasKey(s.route.apiKeyRef),
+    const eligible = (pinned || boundMember ? [this.states[previous! - 1]!] : this.states).filter(
+      (s) => s.route.apiKeyRef === NO_PROVIDER_CREDENTIAL || hasKey(s.route.apiKeyRef),
     );
     if (!eligible.length) throw new GatewayError('auth');
-    const available = eligible.filter((s) => s.until <= now);
+    const background = options.purpose === 'worker' || options.purpose === 'prewarm';
+    const memberLimit = this.single ? this.admission.standaloneLimit : this.admission.memberLimit;
+    const capacity = this.single
+      ? memberLimit
+      : Math.min(this.admission.groupLimit, this.states.length * memberLimit);
+    const reserve = background && capacity > 1 ? 1 : 0;
+    const available = eligible.filter(
+      (s) =>
+        s.until <= now &&
+        (expiresAt === undefined ||
+          (this.group.active < capacity - reserve &&
+            s.quota.active < Math.min(memberLimit, s.quota.capacity) &&
+            !s.endpoint.probing)),
+    );
     const ready =
       available.length > 1 ? available.filter((s) => s.index + 1 !== options.failedPoolMember) : available;
     if (!ready.length) {
       const first = eligible.reduce((a, b) => (a.until <= b.until ? a : b));
-      throw new GatewayError('rate_limit', true, false, first.until - now, undefined, {
-        pool: {
-          member: first.index + 1,
-          alternateAvailable: false,
-          partialOutput: false,
-          retryAtMs: first.until,
-        },
-      });
+      if (expiresAt !== undefined) {
+        const next = Math.min(...eligible.map((s) => (s.until > now ? s.until : Infinity)));
+        if (first.until <= now || next < expiresAt || options.purpose === 'prewarm') return next;
+      }
+      throw new GatewayError(
+        'rate_limit',
+        expiresAt === undefined,
+        false,
+        first.until - now,
+        expiresAt === undefined ? undefined : 'Model rate_limit cooldown exceeds request deadline',
+        this.single
+          ? {}
+          : {
+              pool: {
+                member: first.index + 1,
+                alternateAvailable: false,
+                partialOutput: false,
+                retryAtMs: first.until,
+              },
+            },
+      );
     }
     const sticky = this.affinity.get(session);
     let state = ready.find((s) => s.index === sticky);
@@ -92,36 +181,80 @@ export class PoolRouter {
       if (this.affinity.size > 4096) this.affinity.delete(this.affinity.keys().next().value!);
     }
     const chosen = state;
+    const { quota, endpoint } = chosen;
+    const generation = quota.generation;
+    const probe = endpoint.until > 0;
+    if (probe) endpoint.probing = true;
+    this.group.active++;
+    quota.active++;
     chosen.inFlight++;
     chosen.requests++;
     if (options.failedPoolMember && options.failedPoolMember !== chosen.index + 1) this.failovers++;
     const member = chosen.index + 1;
-    const finish = (usage?: Usage) => {
+    let released = false;
+    const release = (usage?: Usage) => {
+      released = true;
+      this.group.active--;
+      quota.active--;
+      if (probe) endpoint.probing = false;
       chosen.inFlight--;
       if (usage) chosen.tokens += usage.inputTokens + usage.outputTokens;
     };
     return {
       member,
       route: chosen.route,
-      finish,
+      single: this.single,
+      withdraw: () => {
+        if (released) return;
+        release();
+        chosen.requests--;
+        this.admission.drain();
+      },
+      valid: () =>
+        !released &&
+        (!this.admission.enabled ||
+          (quota.generation === generation &&
+            chosen.until <= Date.now() &&
+            quota.active <= quota.capacity &&
+            (!endpoint.until || probe))),
+      finish: (usage?: Usage) => {
+        if (released) return;
+        release(usage);
+        quota.success(generation);
+        if (!endpoint.until || probe) endpoint.failures = endpoint.until = 0;
+        this.admission.drain();
+      },
       fail: (error: GatewayError, partialOutput: boolean) => {
+        if (released) return error;
         const e =
-          error.poolFailure && error.error.code !== 'auth' && error.error.code !== 'context_overflow'
+          !this.single &&
+          error.poolFailure &&
+          error.error.code !== 'auth' &&
+          error.error.code !== 'context_overflow'
             ? { ...error.error, code: 'rate_limit' as const, retryable: true }
             : error.error;
-        finish(e.usage);
+        release(e.usage);
+        quota.successes = 0;
         const duration = cooldown(e, error.poolFailure);
         const time = Date.now();
-        if (duration) {
-          chosen.until = Math.max(
-            chosen.until,
+        if (this.admission.enabled && e.details?.phase === 'dns') {
+          if (++endpoint.failures >= 2) endpoint.until = time + 10000;
+        } else if (!endpoint.until && (e.code === 'rate_limit' || e.code === 'provider_internal'))
+          endpoint.failures = 0;
+        if (this.admission.enabled && e.code === 'rate_limit' && error.poolFailure !== 'quarantine')
+          quota.throttle(time, e.retryAfterMs, memberLimit);
+        if (duration && !this.single) {
+          chosen.localUntil = Math.max(
+            chosen.localUntil,
             Math.min(8_640_000_000_000_000, time + Math.max(duration, e.retryAfterMs ?? 0)),
           );
           chosen.score = 0;
           for (const [id, index] of this.affinity) if (index === chosen.index) this.affinity.delete(id);
         }
+        this.admission.drain();
+        if (this.single) return error;
         const earliest = Math.min(...eligible.map((s) => s.until));
-        const alternateAvailable = !!duration && !partialOutput && earliest <= time;
+        const alternateAvailable = !!duration && !partialOutput && !e.outcomeUnknown && earliest <= time;
         return new GatewayError(
           e.code,
           !partialOutput && (e.retryable || alternateAvailable),

@@ -32,7 +32,7 @@ export class GatewayError extends Error {
     return new GatewayError(
       error.code,
       error.retryable,
-      error.outcomeUnknown,
+      observedDetails?.phase === 'queued' ? false : error.outcomeUnknown,
       error.retryAfterMs,
       error.message,
       {

@@ -64,6 +64,7 @@ import { dataReviewToolName } from './data-review.js';
 import { askOperatorToolName, readOperatorPrompt } from './operator.js';
 import { isTeamMemberControlTool, spawnTeamToolName, teamNotifyParentToolName } from './team.js';
 import {
+  fileWriteEvidence,
   managedShellVersion,
   normalizedWritePath,
   outsideWorkspacePrefix,
@@ -85,6 +86,7 @@ interface ToolPermitScope {
 export interface ExecutorDependencies {
   logger: LoggerPort;
   registry: Registry;
+  pluginGenerations?: (sourceId: string) => readonly { version: string; status: 'active' | 'draining' }[];
   reader: ToolExecutionReader;
   state: RuntimeStateReader;
   environment: ExecutionEnvironmentReader;
@@ -298,8 +300,33 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
           })
         : undefined;
       if (!binding || !current.definition) {
+        const frozen = current.definition;
+        const reason = frozen ? d.registry.frozenFailure(frozen) : 'missing_frozen_definition';
+        d.logger.error(
+          {
+            code: 'TOOL_UNAVAILABLE',
+            reason,
+            toolCallId: current.call.id,
+            runId: input.runId,
+            requestedName: current.call.toolName,
+            requestedVersion: current.call.toolVersion,
+            canonicalName: frozen?.name ?? null,
+            source: frozen?.source ?? null,
+            // The snapshot pins a tool definition, not a plugin generation.
+            // Report observed versions without guessing which one provided it.
+            ...(frozen?.source.kind === 'plugin' && d.pluginGenerations
+              ? { observedPluginGenerations: d.pluginGenerations(frozen.source.sourceId) }
+              : {}),
+            scopeKey: frozen?.scopeKey ?? null,
+            frozenVersion: frozen?.version ?? null,
+            definitionDigest: frozen ? (d.registry.pin(frozen).definitionDigest ?? null) : null,
+            toolSetVersion: env.config.toolSetVersion,
+            modeRef: env.config.modeRef,
+          },
+          'Frozen tool resolution failed',
+        );
         if (!unavailable.has(current.call.id))
-          await reject(d, env, current, 'TOOL_UNAVAILABLE', 'Frozen tool version unavailable');
+          await reject(d, env, current, 'TOOL_UNAVAILABLE', 'Frozen tool unavailable (' + reason + ')');
         continue;
       }
       if (
@@ -1387,17 +1414,53 @@ async function invokeObservation(
   );
   const signal = AbortSignal.any([input.signal, timeoutController.signal]);
   let observation: ToolObservation;
+  let work: Promise<ToolObservation> | undefined;
+  const invocation: ToolContext = {
+    ...context(d, env, call, signal),
+    invocationTimeoutSignal: timeoutController.signal,
+    ...toolState,
+    ...(resources ? { resources } : {}),
+  };
   try {
-    const work = handler.invoke(value, {
-      ...context(d, env, call, signal),
-      invocationTimeoutSignal: timeoutController.signal,
-      ...toolState,
-      ...(resources ? { resources } : {}),
-    });
+    work = handler.invoke(value, invocation);
     const clear = () => void activeInvocations.delete(attemptId);
     activeInvocations.set(attemptId, { session, done: work.then(clear, clear) });
-    observation = await abortable(work, signal, definition.abortGraceMs);
+    // Only the local adapter records evidence. A proxy with the same name cannot
+    // establish a local commit or inherit its cancellation semantics.
+    observation = await abortable(
+      work,
+      signal,
+      fileWriteEvidence(invocation) ? 250 : definition.abortGraceMs,
+    );
   } catch (error) {
+    const file = fileWriteEvidence(invocation);
+    if (file?.committed) return file.committed;
+    if (file && work && signal.aborted) {
+      const reason = 'File operation did not confirm its result within the cancellation grace period';
+      await unknown(d, env, call, reason, unknownError('TOOL_INVOCATION_FAILED', reason), input.signal);
+      void work
+        .then(async (result) => {
+          if (result !== file.committed && (file.submitted || result.outcome.status !== 'cancelled')) return;
+          const latest = await d.reader.read(call.call.id);
+          if (latest.status !== 'outcome_unknown' || latest.attempts.at(-1)?.id !== attemptId) return;
+          const completed: ToolResult = { ...result, toolCallId: call.call.id };
+          await d.journal.append('attempt:' + attemptId + ':file-evidence', [
+            d.journal.event('tool.call.reconciled', env.route, {
+              attemptId,
+              toolCallId: call.call.id,
+              decision: { kind: 'completed', result: completed, evidenceRef: 'file-attempt:' + attemptId },
+            }),
+            settlement(d, env, latest, completed),
+          ]);
+        })
+        .catch((error) =>
+          reportDiagnostic(d.logger, error, d.id(), 'TOOL_RECONCILIATION_FAILED', {
+            toolCallId: call.call.id,
+            attemptId,
+          }),
+        );
+      return;
+    }
     if (definition.effects === 'read' && input.signal.aborted)
       return {
         effect: 'none',

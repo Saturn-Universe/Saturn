@@ -668,6 +668,11 @@ async function assembleRuntime(
   const access = localAccess(root);
   const executor = createToolExecutor({
     logger,
+    pluginGenerations: (sourceId) =>
+      lifecycle
+        .status()
+        .filter(({ id }) => id === sourceId)
+        .map(({ version, status }) => ({ version, status })),
     registry,
     reader: store.toolReader,
     artifactReader: store.artifactStore,

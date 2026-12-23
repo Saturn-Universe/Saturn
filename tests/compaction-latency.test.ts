@@ -1,0 +1,188 @@
+// Run on either revision with SATURN_COMPACTION_BENCH=1 and vitest run tests/compaction-latency.test.ts.
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { expect, it } from 'vitest';
+import type { ModelRequest, SurfaceCompaction } from '@saturn-universe/core';
+import { autoCompactSurface } from '../packages/runtime/src/compaction.js';
+import { binding, capabilities, config, hash } from './fixtures/event-fixtures.js';
+
+const route = {
+  kind: 'agent_session',
+  workspaceId: 'w',
+  sessionId: 's',
+  agentSessionId: 'a',
+  agentId: 'agent',
+  runId: 'r',
+} as const;
+const facts = ['UTF-8 only', 'report.txt', 'pending review', 'read-1'];
+function fixture() {
+  const messages = [
+    { role: 'user', content: [{ type: 'text', text: 'x '.repeat(600) + ' UTF-8 only ' + 'y '.repeat(450) }] },
+    {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'pending review' }],
+      toolCalls: [
+        {
+          id: 'read-1',
+          assistantMessageId: 'm1',
+          toolName: 'read_file',
+          toolVersion: '1',
+          providerCallId: 'p',
+          callIndex: 0,
+          arguments: { kind: 'json', value: { path: 'report.txt' } },
+        },
+      ],
+    },
+    {
+      role: 'tool',
+      result: {
+        toolCallId: 'read-1',
+        effect: 'none',
+        outcome: { status: 'success', content: [{ type: 'text', text: 'diagnostic '.repeat(350) }] },
+      },
+    },
+    { role: 'assistant', content: [{ type: 'text', text: 'Verified report.txt' }], toolCalls: [] },
+    { role: 'assistant', content: [{ type: 'text', text: 'Export report.' }], toolCalls: [] },
+    { role: 'assistant', content: [{ type: 'text', text: 'Checking.' }], toolCalls: [] },
+  ];
+  const items = messages.map((message, i) => ({
+    active: true,
+    orderSeq: i + 1,
+    orderPart: 0,
+    sourceEventId: 'e' + i,
+    message: { ...route, id: 'm' + i, turnId: i < 4 ? 'old' : 'next', ...message },
+  }));
+  const surface = {
+    agentSessionId: 'a',
+    items,
+    groups: [{ complete: true, assistantMessageId: 'm1', callIds: ['read-1'] }],
+    pendingRequestIds: [],
+    lastStreamSeq: 6,
+  };
+  let calls = 0;
+  let saved: SurfaceCompaction | undefined;
+  const deps = {
+    hash,
+    id: () => 'id',
+    surface: { read: async () => surface },
+    state: {
+      turn: async (id: string) => ({ status: id === 'old' ? 'completed' : 'running' }),
+      ownedAgentSessions: async () => [],
+    },
+    journal: {
+      event: (type: string, scope: unknown, payload: unknown) => ({ type, scope, payload }),
+      append: async (_: string, events: { payload: { compaction: SurfaceCompaction } }[]) => {
+        saved = events[0]!.payload.compaction;
+        return { events };
+      },
+    },
+    gateway: {
+      describe: async () => ({
+        binding,
+        capabilities: { ...capabilities, structuredOutput: false, contextWindow: 100000 },
+      }),
+      generate: async (request: ModelRequest) => {
+        calls++;
+        await delay(50);
+        const wire = JSON.stringify(request.messages);
+        return {
+          finishReason: 'stop',
+          toolCalls: [],
+          content: [{ type: 'text', text: facts.filter((f) => wire.includes(f)).join(' ') }],
+          usage: { inputTokens: 1500, outputTokens: 20, accuracy: 'reported' },
+        };
+      },
+    },
+  };
+  const input = {
+    route,
+    turnId: 'next',
+    config,
+    signal: new AbortController().signal,
+    contextWindow: 100000,
+    canReadToolResults: true,
+    localOnly: false,
+    options: { minRecentSteps: 2, tailWindowRatio: 0 },
+  };
+  return {
+    surface,
+    input,
+    run: async () => {
+      const outcome = await autoCompactSurface(deps as never, input as never);
+      const text = saved?.replacement.content.flatMap((p) => (p.type === 'text' ? [p.text] : [])).join('');
+      return { calls, outcome, text };
+    },
+  };
+}
+
+it('keeps full constraints, intermediate pending work, paths and result IDs without waiting for a model', async () => {
+  const { calls, outcome, text } = await fixture().run();
+  expect(outcome).toMatchObject({ compacted: true, replacedCount: 4 });
+  expect(calls).toBe(0);
+  for (const fact of facts) expect(text).toContain(fact);
+  expect(text).not.toContain('diagnostic');
+});
+
+it.each(['image', 'missing source', 'unpaired', 'no reader', 'unknown effect', 'too small'])(
+  'skips unsafe local history: %s',
+  async (reason) => {
+    const sample = fixture();
+    sample.input.localOnly = true;
+    const result = sample.surface.items[2]!.message.result!;
+    if (reason === 'image') result.outcome.content[0]!.type = 'image';
+    if (reason === 'missing source') sample.surface.items[2]!.sourceEventId = '';
+    if (reason === 'unpaired') result.toolCallId = 'other';
+    if (reason === 'no reader') sample.input.canReadToolResults = false;
+    if (reason === 'unknown effect') result.effect = 'unknown';
+    if (reason === 'too small') result.outcome.content[0]!.text = 'ok';
+    const { calls, outcome, text } = await sample.run();
+    expect(outcome.compacted).toBe(false);
+    expect(calls).toBe(0);
+    expect(text).toBeUndefined();
+  },
+);
+
+it('does not commit a remote result after cancellation', async () => {
+  const sample = fixture();
+  sample.input.canReadToolResults = false;
+  const controller = new AbortController();
+  sample.input.signal = controller.signal;
+  const running = sample.run();
+  await delay(5);
+  controller.abort();
+  const { calls, outcome, text } = await running;
+  expect(calls).toBe(1);
+  expect(outcome).toEqual({ compacted: false, reason: 'summary_cancelled' });
+  expect(text).toBeUndefined();
+});
+
+it.skipIf(process.env.SATURN_COMPACTION_BENCH !== '1')(
+  'offline completed prefix benchmark',
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'saturn-prefix-'));
+    const times: number[] = [];
+    let summaryCalls = 0,
+      correct = 0;
+    try {
+      for (let i = 0; i < 30; i++) {
+        const sample = fixture();
+        const start = performance.now();
+        const { calls, text, outcome } = await sample.run();
+        times.push(performance.now() - start);
+        summaryCalls += calls;
+        expect(outcome.compacted).toBe(true);
+        const path = join(dir, String(i));
+        await writeFile(path, facts.filter((f) => text?.includes(f)).join('\n'), 'utf8');
+        if ((await readFile(path, 'utf8')) === facts.join('\n')) correct++;
+      }
+      times.sort((a, b) => a - b);
+      console.log({ p50: times[14], p95: times[28], summaryCalls, correct });
+      expect(correct).toBe(30);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+  15000,
+);

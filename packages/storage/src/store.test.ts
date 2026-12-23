@@ -2399,11 +2399,17 @@ it.each(['todo_write', 'skill'] as const)('reads session pages with %s', async (
       ['model_requests_decoded', 'generation,request_id'],
       ['session_messages_decoded', 'generation,message_id'],
       ['tool_calls_decoded', 'generation,tool_call_id'],
+      ['tool_call_outcomes', 'generation,tool_call_id'],
+      ['model_attempt_timings', 'position'],
       ['tool_executions_decoded', 'generation,attempt_id'],
     ]) {
       const sql = 'SELECT * FROM ' + name + ' ORDER BY ' + order;
       expect(db.prepare(sql).safeIntegers().all()).toEqual(source.prepare(sql).safeIntegers().all());
     }
+    expect(db.prepare('SELECT status,outcome FROM tool_call_outcomes').all()).toContainEqual({
+      status: 'settled',
+      outcome: 'success',
+    });
     expect(db.prepare('SELECT * FROM archive_causes ORDER BY position').safeIntegers().all()).toEqual(
       source.prepare('SELECT * FROM causal_facts ORDER BY position').safeIntegers().all(),
     );

@@ -17,6 +17,17 @@ import {
 import { ProviderRegistry } from '@saturn-universe/model';
 import { defaultCapabilities } from './configuration.js';
 
+it('round trips admission limits and the opt-out with the existing host policy', () => {
+  for (const model_admission of [false, { member_limit: 3, group_limit: 6 }]) {
+    const catalog = parseProviderCatalog({ version: 1, host: { exit_policy: 'if_idle', model_admission } });
+    expect(catalog.modelAdmission).toEqual(model_admission);
+    expect(parseProviderToml(formatProviderCatalog(catalog))).toEqual(catalog);
+  }
+  expect(() =>
+    parseProviderCatalog({ version: 1, host: { model_admission: { member_limit: 0 } } }),
+  ).toThrow();
+});
+
 it('supports credential-free loopback routes and validates model endpoint overrides', () => {
   const local = {
     base_url: 'http://127.0.0.1:11434/v1',

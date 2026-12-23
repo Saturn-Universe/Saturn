@@ -3988,6 +3988,28 @@ it('shows a Worker organizing context in its activity line and the team sidebar'
   expect(visible.some((line) => /reviewer\s+整理上下文/.test(line))).toBe(true);
 });
 
+it('shows elapsed stage time and summary retries independently of run time', () => {
+  for (const [phase, activityStage, label] of [
+    ['compacting', 'summary', '正在生成摘要'],
+    ['compacting', 'queued', '摘要等待配额'],
+    ['compacting', 'pruning', '正在裁剪工具结果'],
+    ['thinking', 'queued', '等待模型配额'],
+  ] as const) {
+    const { lines } = renderOrbitalFrame(
+      model({
+        activeRun: true,
+        nowMs: 100000,
+        liveAgents: {
+          main: { phase, activityStage, requestStartedAt: new Date(94000).toISOString(), retryAttempt: 2 },
+        },
+      }),
+      120,
+      24,
+    );
+    expect(lines.map(stripAnsi).join('\n')).toContain(label + ' 6s · retry 2');
+  }
+});
+
 it('renders partial live entries using the progress member key and available activity', () => {
   const view = {
     activeRun: true,
