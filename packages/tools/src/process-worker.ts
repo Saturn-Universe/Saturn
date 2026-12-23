@@ -199,13 +199,8 @@ async function stop(reason) {
         confirmed = true;
       } else {
         // taskkill owns Windows descendants. It cannot prove termination inside WSL.
-        confirmed = await new Promise(resolve => {
-          const killer = spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-          // Several independent supervisors may be terminating trees at the same time.
-          const timeout = setTimeout(() => { record.stopError = 'taskkill timeout'; killer.kill(); resolve(false); }, 8000);
-          killer.once('error', () => { clearTimeout(timeout); resolve(false); });
-          killer.once('close', code => { clearTimeout(timeout); if (code !== 0) record.stopError ||= 'taskkill exit ' + code; resolve(code === 0); });
-        });
+        record.stopError = await stopWindowsTree(child, spawn, 8000);
+        confirmed = !record.stopError;
         if (!record.stopCommand && path.basename(record.program).toLowerCase() === 'wsl.exe') confirmed = false;
         if (!confirmed && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       }
@@ -288,6 +283,12 @@ server.on('error', error => emergencyStop('supervisor-listener', error));
 process.on('SIGTERM', () => emergencyStop('supervisor-signal', new Error('SIGTERM')));
 process.on('SIGINT', () => emergencyStop('supervisor-signal', new Error('SIGINT')));
 process.on('uncaughtException', error => emergencyStop('supervisor-exception', error));
+// Resolve the helper before starting a child. An upgrade can replace files on disk while we supervise it.
+let stopWindowsTree;
+const loadWindowsTree = process.platform === 'win32'
+  ? import(new URL(process.argv[2].endsWith('.ts') ? './windows-tree.ts' : './windows-tree.js', process.argv[2]).href)
+      .then(module => { stopWindowsTree = module.stopWindowsTree; })
+  : Promise.resolve();
 const startCapture = record.outputCapture
   ? import(process.argv[2]).then(({ ProcessOutput }) => {
       capture = new ProcessOutput(record.outputCapture.root, record.outputCapture.key);
@@ -344,7 +345,7 @@ async function launch() {
   });
   scheduleDeadline();
 }
-void startCapture.then(
+void Promise.all([startCapture, loadWindowsTree]).then(
   () => server.listen(0, '127.0.0.1', () => {
     void launch().catch(error => emergencyStop('supervisor-launch', error));
   }),

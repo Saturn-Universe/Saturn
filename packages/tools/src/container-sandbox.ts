@@ -1194,7 +1194,7 @@ export function createDockerContainerRunner(dockerBinary = 'docker'): ContainerR
             // client has already disconnected. A stopped client is not evidence of remote exit.
             const confirmed = await checkExit('sync');
             if (child.exitCode === null && child.signalCode === null)
-              await terminateProcessTree(child.pid, dockerBinary);
+              await terminateProcessTree(child, dockerBinary);
             if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
             for (let i = 0; i < 30 && !closed; i++) await new Promise<void>((done) => setTimeout(done, 10));
             child.stdin?.destroy();

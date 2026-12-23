@@ -5,6 +5,7 @@ import path from 'node:path';
 import { RuntimeError } from '@saturn-universe/core';
 import type { AgentSessionId, RunId, SandboxReadonlyMount, ToolObservation } from '@saturn-universe/core';
 import { isContainedPath, relativePathWithin } from './path-containment.js';
+import { stopWindowsTree } from './windows-tree.js';
 import { processEnvironment } from './process-manager.js';
 import type { ProcessStartInput } from './process-manager.js';
 import type { ProcessOutput } from './process-output.js';
@@ -259,7 +260,7 @@ export async function runBoundedHostProcess(
       if (stopping || settled) return;
       stopping = true;
       void (async () => {
-        const terminationConfirmed = await terminateProcessTree(child.pid, program);
+        const terminationConfirmed = await terminateProcessTree(child, program);
         if (!terminationConfirmed && child.exitCode === null && child.signalCode === null)
           child.kill('SIGKILL');
         // Windows can finish taskkill before the target exits and releases its working directory.
@@ -356,28 +357,11 @@ export async function runBoundedHostProcess(
   });
 }
 
-export async function terminateProcessTree(pid: number | undefined, program: string): Promise<boolean> {
+export async function terminateProcessTree(child: ChildProcess, program: string): Promise<boolean> {
+  const pid = child.pid;
   if (!pid) return false;
   if (process.platform === 'win32') {
-    const confirmed = await new Promise<boolean>((resolve) => {
-      const killer = spawn(
-        path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'),
-        ['/PID', String(pid), '/T', '/F'],
-        { windowsHide: true, stdio: 'ignore' },
-      );
-      const timer = setTimeout(() => {
-        killer.kill();
-        resolve(false);
-      }, 3000);
-      killer.once('error', () => {
-        clearTimeout(timer);
-        resolve(false);
-      });
-      killer.once('close', (code) => {
-        clearTimeout(timer);
-        resolve(code === 0);
-      });
-    });
+    const confirmed = !(await stopWindowsTree(child, spawn, 3000));
     return confirmed && path.basename(program).toLowerCase() !== 'wsl.exe';
   }
   const alive = () => {

@@ -74,6 +74,18 @@ vi.mock('../src/process-worker.js', async (importOriginal) => {
         ? spawn(process.execPath, ['-e', 'setTimeout(() => {process.kill(Number(process.argv[1]));}, 3300)', args[1]], options)
         : spawn(program, args, options);
   }
+  if (executionKey === 'transient-windows-taskkill' || executionKey === 'uncertain-windows-taskkill') {
+    const cp = require('node:child_process');
+    const spawn = cp.spawn;
+    let calls = 0;
+    cp.spawn = (program, args, options) => {
+      if (require('node:path').basename(program).toLowerCase() !== 'taskkill.exe')
+        return spawn(program, args, options);
+      const kill = 'process.kill(Number(process.argv[1]));';
+      const script = calls++ ? kill : (executionKey === 'uncertain-windows-taskkill' ? kill : '') + 'process.exit(1)';
+      return spawn(process.execPath, ['-e', script, args[1]], options);
+    };
+  }
   if (executionKey === 'fault-windows-taskkill') {
     const cp = require('node:child_process');
     const spawn = cp.spawn;
@@ -724,6 +736,23 @@ describe('durable process manager', () => {
       expect(() => process.kill(started.pid!, 0)).toThrow();
     },
   );
+
+  it.skipIf(process.platform !== 'win32').each([
+    ['transient-windows-taskkill', true],
+    ['uncertain-windows-taskkill', false],
+  ] as const)('only retries while the original child is running (%s)', async (key, confirmed) => {
+    const { root, manager } = await fixture();
+    const started = await manager.start(
+      { program: process.execPath, args: ['-e', 'setInterval(()=>{},1000)'], cwd: root },
+      scope,
+      key,
+    );
+    await expect(manager.stop(started.processId, scope)).resolves.toMatchObject({
+      status: confirmed ? 'exited' : 'unknown',
+      terminationConfirmed: confirmed,
+    });
+    expect(() => process.kill(started.pid!, 0)).toThrow();
+  });
 
   it.skipIf(process.platform !== 'win32' || !process.env.SATURN_WINDOWS_STOP_BENCH)(
     'stops two waves of sixteen managed Windows children',
