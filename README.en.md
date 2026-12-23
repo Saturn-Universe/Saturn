@@ -126,7 +126,7 @@ Start with the built-in `default@1` for coding. Install a Mode from Git when you
 | Mode | Purpose | Isolation |
 | --- | --- | --- |
 | **`default@1`** (built-in) | Everyday coding, multimodal analysis, and multi-agent teams | Runs directly on Host |
-| **[CTF Mode](https://github.com/Saturn-Universe/ctf-mode)** (`ctf@1`) | Automated CTF solving, per-challenge evidence, and live 3D web board | Docker · isolated container per worker |
+| **[Arena Mode](https://github.com/Saturn-Universe/arena-mode)** (`arena@1`) | Universal competition & offensive orchestration, pluggable disposable adapters, and live web board | Docker · isolated container per worker |
 | **[Knowledge Wiki](https://github.com/Saturn-Universe/knowledge-wiki)** | Reviewable, source-traceable local wiki built from raw documents | Host / optional sandbox |
 
 For example, install Knowledge Wiki and start a session to build a wiki from project documents.
