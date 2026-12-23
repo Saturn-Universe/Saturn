@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { it, expect } from 'vitest';
-import { COMPACTION_SUMMARY_MARKER, type ModelGateway } from '@saturn-universe/core';
+import { COMPACTION_SUMMARY_MARKER, type ModelGateway, type RunId } from '@saturn-universe/core';
 import { createModelGateway, ProviderRegistry } from '@saturn-universe/model';
 import { resolveCredentialMap, userConfigPath } from '@saturn-universe/protocol';
 import {
@@ -124,21 +124,29 @@ live(
     const samples: { round: number; input: number; recursive: boolean; accuracy: string }[] = [];
     // Pace the main transport to simulate a long-running foreground step. Only
     // the runtime can start a prewarm, decide its prefix and commit a candidate.
-    async function pace(signal: AbortSignal) {
+    const summaryTimeoutMs = 180000;
+    async function pace(runId: RunId, signal: AbortSignal) {
       if (stage !== 'warm') return;
       const start = performance.now();
-      while (!samples.some((s) => s.round === round) && performance.now() - start < 188000)
-        await delay(200, undefined, { signal });
-      await delay(250, undefined, { signal });
+      // A transport response may be invalid and cause a retry or failover.
+      // Wait for the runtime to accept the candidate, not just a response.
+      while (performance.now() - start < summaryTimeoutMs + 5000) {
+        await delay(500, undefined, { signal });
+        if (!samples.some((s) => s.round === round)) continue;
+        const events = await f.store.readStream({ kind: 'run', id: runId }, 0, 100);
+        if (events.some((e) => e.type === 'compaction.completed' && e.payload.outcome === 'prepared')) return;
+        if (events.some((e) => e.type === 'compaction.failed')) break;
+      }
+      throw Error('No prepared background summary');
     }
     const traced: ModelGateway = {
       ...gateway,
       async *stream(req, opts) {
-        await pace(opts.signal);
+        await pace(req.runId, opts.signal);
         yield* gateway.stream(req, opts);
       },
       async execute(req, opts) {
-        await pace(opts.signal);
+        await pace(req.runId, opts.signal);
         return gateway.execute(req, opts);
       },
       async generate(req, opts) {
@@ -192,7 +200,7 @@ live(
           minRecentSteps: 1,
           tailWindowRatio: 0,
           minPrefixChars: 800000,
-          summaryTimeoutMs: 180000,
+          summaryTimeoutMs,
         },
       },
     };
