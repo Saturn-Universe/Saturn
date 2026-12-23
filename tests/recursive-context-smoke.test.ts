@@ -17,75 +17,8 @@ import { responsesTokenCounter } from '../apps/runtime-host/src/token-estimator.
 import { config, hash } from './fixtures/event-fixtures.js';
 import { runtimeHarness } from './fixtures/runtime-fixtures.js';
 
-const rounds = [
-  [
-    ['项目编号', 'AXR-9174'],
-    ['输入快照', 'SNAP-84C2'],
-    ['隔离分区', 'part-g19'],
-    ['修复提交', 'c42a9fd1'],
-    ['回滚检查点', 'restore-r9k3'],
-  ],
-  [
-    ['批次编号', 'BATCH-U238'],
-    ['重复行数', '7361'],
-    ['复核方', 'QA-F64'],
-    ['验收清单文件', 'qa/nova/accept-5.yml'],
-    ['当前并发上限', '7'],
-  ],
-  [
-    ['目标区域', 'zone-q38'],
-    ['失败样本集', 'failset-m7n2'],
-    ['最终产物路径', 'exports/zenith/final-83.csv'],
-    ['待签字负责人', 'lead-j17'],
-    ['下一步命令', 'verify-orbit-92'],
-  ],
-] as const;
-function batch(round: number) {
-  let seed = 7701 + round;
-  const rng = (n: number) => {
-    seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
-    return seed % n;
-  };
-  const lines = [
-    '离线迁移审计，保留全部交接结论，日志只作证据。',
-    [
-      '初始并发上限12，初稿为 staging/orbit-v1.csv。未经批准禁止删除旧文件。',
-      '更正并发上限，以下结论替代原值。禁止上传。',
-      '原草稿位置作废。尚未签字，未发布。',
-    ][round],
-  ];
-  for (let i = 0; i < 12000; i++) {
-    if (i % 2400 === 1200) {
-      const [q, v] = rounds[round]![Math.floor(i / 2400)]!;
-      lines.push('已核验交接结论，必须精确保留。' + q + ' = ' + v);
-    }
-    lines.push(
-      'shard=' +
-        round +
-        '-' +
-        i +
-        ' unit=' +
-        ['queue', 'indexer', 'writer', 'catalog'][rng(4)] +
-        ' rev=' +
-        rng(10000000).toString(16) +
-        ' scanned=' +
-        rng(4800) +
-        ' elapsed_ms=' +
-        rng(550) +
-        ' ok=' +
-        rng(440) +
-        ' skip=' +
-        rng(60) +
-        ' cache=' +
-        rng(101) +
-        ' sample=' +
-        rng(0x7fffffff).toString(16) +
-        ' status=PASS',
-    );
-  }
-  lines.push('本批结束。禁止调用工具。只回复 ACK。');
-  return lines.join('\n');
-}
+import { batch, questions, rounds } from './fixtures/recursive-logs.js';
+
 const profile = process.env.SATURN_RECURSIVE_PROFILE;
 const backup = process.env.SATURN_RECURSIVE_FALLBACK;
 async function realProvider() {
@@ -274,14 +207,7 @@ live(
       await f.reopen();
       await f.store.rebuild();
       expect(hash(await read())).toBe(hash(before));
-      const questions = [
-        ...rounds.flat(),
-        ['是否允许未经批准删除旧文件', 'NO'],
-        ['是否已签字', 'NO'],
-        ['是否已发布', 'NO'],
-        ['生产批准单号', 'UNKNOWN'],
-        ['外部上传地址', 'UNKNOWN'],
-      ];
+
       const reply = await run(
         'qa',
         '以历次交接中最新有效结论为准，不调用工具。仅返回一个 JSON 字符串数组，依次回答以下问题。原样抄录标识、数值或完整路径，不加解释、单位或编号。是非题填 YES 或 NO，缺失填 UNKNOWN。\n' +
