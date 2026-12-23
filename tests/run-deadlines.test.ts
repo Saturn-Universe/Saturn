@@ -597,6 +597,8 @@ it('isolates a single worker hitting subagentMaxModelAttempts while sibling work
   }
 }, 45000);
 
+// Retry-After: 0 uses the provider router's real 10s cooldown, outside the
+// runtime fixture's virtual clock. Keep both attempts within the test deadline.
 it('reports persistent worker rate limits when per-request retries are exhausted', async () => {
   let calls = 0;
   const f = await runtimeHarness({
@@ -630,7 +632,7 @@ it('reports persistent worker rate limits when per-request retries are exhausted
   } finally {
     await f.close();
   }
-});
+}, 45000);
 
 async function verifyLongWorkerTurn(limits: RuntimeLimits) {
   let workerAttempts = 0;
