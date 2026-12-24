@@ -407,6 +407,16 @@ function quoteHistory(text: string): string {
     .join('\n');
 }
 
+// The replacement gets its own marker. Keep historical lines quoted exactly
+// once across generations, without modifying quotes inside the original text.
+function quoteHandoff(text: string): string {
+  return priorNarrative(text)
+    .slice(COMPACTION_SUMMARY_MARKER.length + 1)
+    .split('\n')
+    .map((line) => (line.startsWith('> ') ? line : '> ' + line))
+    .join('\n');
+}
+
 function historyExcerpt(text: string, head: number, tail: number): string {
   return text.length > head + tail ? text.slice(0, head) + '\n[…]\n' + text.slice(-tail) : text;
 }
@@ -423,16 +433,16 @@ function renderSummarySections(
       const last = items.at(-1)!;
       const earlierReply =
         last.message.role === 'assistant' && last.message.toolCalls.length === 0 ? textContent(last) : '';
-      const earlierHandoff = isPriorHandoff(first) ? priorNarrative(textContent(first)) : '';
+      const earlierHandoff = isPriorHandoff(first) ? quoteHandoff(textContent(first)) : '';
       // Keep the actual answer even when the generated notes miss its findings or follow-ups.
       const replyExcerpt = abridgeReplies ? historyExcerpt(earlierReply, 2048, 1024) : earlierReply;
-      const retained = earlierHandoff || replyExcerpt;
+      const retained = earlierHandoff || (replyExcerpt && quoteHistory(replyExcerpt));
       const label = earlierHandoff
         ? 'Earlier handoff (verbatim)'
         : replyExcerpt === earlierReply
           ? 'Earlier assistant reply (verbatim)'
           : 'Earlier assistant reply (excerpt)';
-      return [`## Source ${index + 1}`, section, retained ? `${label}:\n${quoteHistory(retained)}` : '']
+      return [`## Source ${index + 1}`, section, retained ? `${label}:\n${retained}` : '']
         .filter(Boolean)
         .join('\n\n');
     })
@@ -531,7 +541,7 @@ async function retainCompletedPrefix(
       first.message.content.every((part) => part.type === 'text') &&
       first.sourceEventId
     ) {
-      blocks.push('Earlier handoff (verbatim):\n' + quoteHistory(priorNarrative(textContent(first))));
+      blocks.push('Earlier handoff (verbatim):\n' + quoteHandoff(textContent(first)));
       included.push(...source.units);
       continue;
     }

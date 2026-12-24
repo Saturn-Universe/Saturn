@@ -1222,3 +1222,53 @@ it.each(['aborted', 'cancelled', 'stale', 'remote', 'foreign-snapshot', 'same-ro
       expect(result).toEqual({ ok: false, reason: 'summary_cancelled' });
   },
 );
+
+it('keeps the original constraints and all receipts without recursively nesting quotation prefixes', async () => {
+  const bench = process.env.SATURN_COMPACTION_BENCH === '1';
+  const steps = bench ? 1000 : 16;
+  const d = generator([{ finishReason: 'stop', data: packet('ongoing', 'new'), text: 'old new' }], {
+    contextWindow: 1_000_000,
+  });
+  const generate = d.generate.getMockImplementation()!;
+  let sample: ModelResponse | undefined;
+  let last = 'first-constraint: proof-109\n> existing quote';
+  const times: number[] = [];
+  const sizes: number[] = [];
+  d.generate.mockImplementation(async (request, options) => {
+    sample ??= await generate(request, options);
+    return {
+      ...sample,
+      requestId: request.id,
+      structuredOutput: packet('ongoing', 'update-' + times.length),
+    };
+  });
+  for (let i = 0; i < steps; i++) {
+    const seed = [
+      reviewItem(1, 'prior', COMPACTION_SUMMARY_MARKER + '\n' + last),
+      reviewItem(2, 'latest', 'diagnostic row 42. '.repeat(300)),
+      reviewItem(3, 'latest', 'test-receipt-' + i + ' verified', 'assistant'),
+    ];
+    const start = performance.now();
+    const result = await generateCompactionSummary(d, summaryInput(seed));
+    if (!result.ok) throw new Error('Step ' + (i + 1) + ' failed: ' + result.reason);
+    last = result.summary;
+    times.push(performance.now() - start);
+    sizes.push(Buffer.byteLength(last));
+    // Release captured model inputs in the mock between iterations.
+    d.generate.mockClear();
+  }
+  expect(last).toContain('proof-109');
+  expect(last).toContain('\n> existing quote');
+  expect(last).not.toContain(COMPACTION_SUMMARY_MARKER);
+  expect(last).not.toContain('> > > ');
+  for (let i = 0; i < steps; i++) expect(last).toContain('test-receipt-' + i + ' verified');
+  expect(sizes.at(-1)!).toBeLessThan((sizes[3]! * steps) / 3);
+  if (bench)
+    console.log({
+      steps,
+      bytes100: sizes[99],
+      bytes250: sizes[249],
+      bytesFinal: sizes.at(-1),
+      last15Ms: times.slice(-15).reduce((sum, n) => sum + n, 0) / 15,
+    });
+}, 60000);
