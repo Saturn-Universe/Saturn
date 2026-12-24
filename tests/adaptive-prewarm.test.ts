@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { AgentExecutionScope, TurnId } from '@saturn-universe/core';
 import { BackgroundCompaction } from '../packages/runtime/src/background-compaction.js';
 import { prepareAutoCompaction } from '../packages/runtime/src/compaction.js';
-import { config, hash } from './fixtures/event-fixtures.js';
+import { binding, config, hash } from './fixtures/event-fixtures.js';
 
 vi.mock('../packages/runtime/src/compaction.js', () => ({ prepareAutoCompaction: vi.fn() }));
 
@@ -22,6 +22,40 @@ afterEach(() => {
   worker.close();
   vi.useRealTimers();
 });
+
+it.each(['queued', 'failed', 'expired', 'close', 'policy', 'disabled', 'cancelled next turn'] as const)(
+  'bounds cross-turn work and cancels on %s',
+  async (reason) => {
+    const first = { ...input, binding };
+    const next = { ...first, turnId: 'later' as TurnId };
+    const traced = {
+      ...deps,
+      prewarmTrace: {
+        operationId: () => 'op',
+        carry: () => reason !== 'queued',
+        finish: async () => {},
+      },
+    };
+    worker.warm(traced, first, 760_000, 780_000);
+    const signal = prepare.mock.calls[0]![1].signal;
+    worker.finish(route.agentSessionId, turnId, reason !== 'failed');
+    if (reason !== 'queued' && reason !== 'failed') {
+      expect(signal.aborted).toBe(false);
+      worker.warm(traced, next, 760_000, 780_000);
+      expect(prepare).toHaveBeenCalledOnce();
+      if (reason === 'expired') {
+        vi.advanceTimersByTime(29_999);
+        expect(signal.aborted).toBe(false);
+        vi.advanceTimersByTime(1);
+      }
+      if (reason === 'close') worker.close();
+      if (reason === 'policy') await worker.ready(traced, { ...next, contextWindow: 500_000 });
+      if (reason === 'disabled') await worker.ready(traced, { ...next, options: { prewarm: false } });
+      if (reason === 'cancelled next turn') worker.finish(route.agentSessionId, next.turnId, false);
+    }
+    expect(signal.aborted).toBe(true);
+  },
+);
 
 it('starts once after a large jump within the bounded lead window', () => {
   worker.warm(deps, input, 10_000, 780_000);

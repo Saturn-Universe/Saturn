@@ -6,6 +6,7 @@ import { autoCompactSurface, commitAutoCompaction, prepareAutoCompaction } from 
 type Dependencies = Parameters<typeof autoCompactSurface>[0] & {
   prewarmTrace?: {
     operationId(): string | undefined;
+    carry?(): boolean;
     finish(cancelled: boolean, prepared: boolean, reason?: string): Promise<void>;
   };
 };
@@ -33,13 +34,18 @@ interface PendingSummary {
   readonly result: Promise<Prepared | undefined>;
 }
 
-interface SavedSummary {
-  readonly candidate: Omit<AutoCompactionCandidate, 'route' | 'turnId'>;
+interface SummaryScope {
   readonly policy: string;
   readonly sessionId: SessionId;
   readonly sourceOperationId: string | undefined;
   readonly owner: symbol;
 }
+
+type SavedSummary = SummaryScope &
+  (
+    | { readonly candidate: Omit<AutoCompactionCandidate, 'route' | 'turnId'> }
+    | { readonly work: PendingSummary }
+  );
 
 /** One bounded, memory-only store shared by the Mode mounts of a single Host. */
 export class CompactionCache {
@@ -55,11 +61,15 @@ export class CompactionCache {
 
   save(id: AgentSessionId, entry: SavedSummary) {
     this.delete(id);
-    if (this.capacity < 1 || this.ttlMs < 1) return;
+    const ttl = 'work' in entry ? Math.min(30_000, this.ttlMs) : this.ttlMs;
+    if (this.capacity < 1 || ttl < 1) {
+      if ('work' in entry) entry.work.controller.abort();
+      return;
+    }
     if (this.entries.size >= this.capacity) this.delete(this.entries.keys().next().value!);
-    const timer = setTimeout(() => this.delete(id), this.ttlMs);
+    const timer = setTimeout(() => this.delete(id), ttl);
     timer.unref();
-    this.entries.set(id, { ...entry, timer, expires: performance.now() + this.ttlMs });
+    this.entries.set(id, { ...entry, timer, expires: performance.now() + ttl });
   }
 
   get(id: AgentSessionId): SavedSummary | undefined {
@@ -75,6 +85,7 @@ export class CompactionCache {
     const entry = this.entries.get(id);
     if (entry) clearTimeout(entry.timer);
     this.entries.delete(id);
+    if (entry && 'work' in entry && !entry.work.settled) entry.work.controller.abort();
   }
 
   invalidate(scope: SessionId | symbol) {
@@ -103,16 +114,30 @@ export class BackgroundCompaction {
     const pending = this.pending.get(session);
     if (!completed) this.cache.delete(session);
     if (pending?.turnId !== turnId) return;
-    if (completed && pending.reusable && !pending.signal.aborted && pending.settled?.prepared) {
-      const { route: _route, turnId: _turn, ...candidate } = pending.settled.candidate;
-      this.cache.save(session, {
-        candidate,
-        owner: this.owner,
-        sessionId: pending.sessionId,
-        policy: pending.policy,
-        sourceOperationId: pending.trace?.operationId(),
+    if (!completed || !pending.reusable || pending.signal.aborted) return this.clear(session, turnId);
+    const scope = {
+      owner: this.owner,
+      sessionId: pending.sessionId,
+      policy: pending.policy,
+      sourceOperationId: pending.trace?.operationId(),
+    };
+    const save = (prepared: Prepared) => {
+      if (!prepared.prepared) return;
+      const { route: _route, turnId: _turn, ...candidate } = prepared.candidate;
+      this.cache.save(session, { ...scope, candidate });
+    };
+    if (!pending.settled && pending.trace?.carry?.()) {
+      this.pending.delete(session);
+      this.cache.save(session, { ...scope, work: pending });
+      void pending.result.then((prepared) => {
+        const entry = this.cache.get(session);
+        if (!entry || !('work' in entry) || entry.work !== pending) return;
+        this.cache.delete(session);
+        if (prepared && !pending.signal.aborted) save(prepared);
       });
+      return;
     }
+    if (pending.settled) save(pending.settled);
     this.clear(session, turnId);
   }
 
@@ -217,7 +242,7 @@ export class BackgroundCompaction {
   async ready(deps: Dependencies, input: Input) {
     const session = input.route.agentSessionId;
     const cached = this.cached(deps, input);
-    if (cached) {
+    if (cached && 'candidate' in cached) {
       this.cache.delete(session);
       const result = await commitAutoCompaction(
         deps,
@@ -252,13 +277,39 @@ export class BackgroundCompaction {
     }
   }
 
+  private async wait(pending: PendingSummary, input: Input, onWait?: () => void) {
+    const remaining =
+      input.deadline === undefined ? undefined : Math.floor(input.deadline - performance.now());
+    if (remaining !== undefined && remaining <= 0) return { timedOut: true };
+    if (!pending.settled) onWait?.();
+    const timeout = remaining === undefined ? undefined : AbortSignal.timeout(remaining);
+    const signal = AbortSignal.any([
+      input.signal,
+      pending.signal,
+      this.lifetime.signal,
+      ...(timeout ? [timeout] : []),
+    ]);
+    const prepared = await waitForOperation(signal, () => pending.result).catch((error) => {
+      if (!signal.aborted) throw error;
+      return undefined;
+    });
+    input.signal.throwIfAborted();
+    this.lifetime.signal.throwIfAborted();
+    return { prepared, timedOut: timeout?.aborted };
+  }
+
   async compact(
     deps: Dependencies,
     input: Input,
     onWait?: () => void,
   ): ReturnType<typeof autoCompactSurface> {
     const session = input.route.agentSessionId;
-    if (this.cache.get(session)) {
+    const cached = this.cached(deps, input);
+    if (cached) {
+      if ('work' in cached) {
+        const result = await this.wait(cached.work, input, onWait);
+        if (result.timedOut) return { compacted: false, reason: 'summary_timeout' };
+      }
       const adopted = await this.ready(deps, input);
       if (adopted && (adopted.compacted || adopted.reason !== 'stale_candidate')) return adopted;
     }
@@ -270,22 +321,10 @@ export class BackgroundCompaction {
       pending.policy === this.policy(deps, input)
     ) {
       try {
-        const remaining =
-          input.deadline === undefined ? undefined : Math.floor(input.deadline - performance.now());
-        if (remaining !== undefined && remaining <= 0) return { compacted: false, reason: 'summary_timeout' };
-        if (!pending.settled) onWait?.();
-        const signal =
-          remaining === undefined
-            ? input.signal
-            : AbortSignal.any([input.signal, AbortSignal.timeout(remaining)]);
-        const prepared = await waitForOperation(signal, () => pending.result).catch((error) => {
-          if (!signal.aborted) throw error;
-          return undefined;
-        });
-        input.signal.throwIfAborted();
+        const { prepared, timedOut } = await this.wait(pending, input, onWait);
         if (this.pending.get(session) !== pending || pending.controller.signal.aborted)
           return { compacted: false, reason: 'summary_cancelled' };
-        if (signal.aborted) return { compacted: false, reason: 'summary_timeout' };
+        if (timedOut) return { compacted: false, reason: 'summary_timeout' };
         if (
           prepared &&
           !prepared.prepared &&

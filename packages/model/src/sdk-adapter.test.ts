@@ -1,3 +1,5 @@
+import { randomInt } from 'node:crypto';
+import { once } from 'node:events';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { text } from 'node:stream/consumers';
@@ -186,7 +188,17 @@ async function mockServer(
     const index = requests.push({ path: request.url, headers: request.headers, body }) - 1;
     handler(request, response, index);
   });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  // Windows can allocate ephemeral ports (e.g. 6666) that fetch rejects before connecting.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      server.listen(process.platform === 'win32' ? randomInt(49152, 65536) : 0, '127.0.0.1');
+      await once(server, 'listening');
+      break;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (attempt >= 20 || (code !== 'EADDRINUSE' && code !== 'EACCES')) throw error;
+    }
+  }
   return {
     baseURL: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
     requests,

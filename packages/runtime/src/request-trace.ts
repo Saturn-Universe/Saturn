@@ -92,6 +92,8 @@ export class ContextTrace {
   private reason: string | undefined;
   private sourceOperationId: string | undefined;
   private background = false;
+  private active?: InvocationTrace;
+  private carried = false;
   private finished = false;
   private writes: Promise<void> = Promise.resolve();
 
@@ -181,6 +183,11 @@ export class ContextTrace {
         gateway: child.gateway(d, purpose),
         prewarmTrace: {
           operationId: () => child.ref?.operationId,
+          carry: () => {
+            if (!child.active?.snapshot().dispatched) return false;
+            child.carried = true;
+            return true;
+          },
           finish: (cancelled: boolean, prepared: boolean, reason?: string) => {
             child.reason = reason;
             return child.finish(cancelled, prepared);
@@ -197,12 +204,15 @@ export class ContextTrace {
       execute: (request, options) => d.gateway.execute(request, options),
       stream: (request, options) => d.gateway.stream(request, options),
       generate: async (request, options) => {
+        // Only the already dispatched attempt may finish after its turn.
+        if (this.carried) throw new Error('Prewarm turn completed');
         const foreground = purpose === 'summary';
         if (!foreground && this.started === undefined) this.start('prewarm');
         const ref = this.reference();
         this.attempts++;
         if (foreground) this.stage('summary');
         const timing = new InvocationTrace(purpose);
+        this.active = timing;
         const interruption = () => (options.signal.reason?.name === 'TimeoutError' ? 'timeout' : 'cancelled');
         let usage: Usage | undefined;
         let errorCode: string | undefined;
@@ -227,6 +237,7 @@ export class ContextTrace {
           if (foreground) this.stage('backoff');
           throw error;
         } finally {
+          delete this.active;
           this.record(
             d.journal.event('compaction.attempt', this.scope, {
               ...ref,

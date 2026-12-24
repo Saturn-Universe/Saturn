@@ -121,8 +121,9 @@ it('stores no old routing or signal and retries adoption with the current route 
   const controller = new AbortController();
   await save(worker, { ...warmInput, signal: controller.signal });
   const saved = cache.get(route.agentSessionId);
-  expect(saved?.candidate).not.toHaveProperty('route');
-  expect(saved?.candidate).not.toHaveProperty('turnId');
+  if (!saved || !('candidate' in saved)) throw Error('Expected a completed summary');
+  expect(saved.candidate).not.toHaveProperty('route');
+  expect(saved.candidate).not.toHaveProperty('turnId');
   expect(saved).not.toHaveProperty('signal');
   controller.abort();
   vi.mocked(commitAutoCompaction).mockResolvedValue({
@@ -191,7 +192,7 @@ it('evicts the oldest entry globally, expires idle summaries and clears a closin
   }
 });
 
-it('never carries work in flight or an interrupted turn across boundaries', async () => {
+it('never carries undispatched work or an interrupted turn across boundaries', async () => {
   const cache = new CompactionCache();
   const worker = new BackgroundCompaction(cache);
   await save(worker, warmInput, false);

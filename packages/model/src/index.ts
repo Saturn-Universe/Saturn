@@ -432,6 +432,7 @@ export function createModelGateway(
     let lease: Lease | undefined;
     let sdkSecrets: readonly string[] | undefined;
     let partialOutput = false;
+    let chat = false;
     const progressEvent = (event: ModelStreamEvent) => {
       if (
         event.type !== 'activity' ||
@@ -457,6 +458,7 @@ export function createModelGateway(
         progressEvent,
       );
       if (prepared.protocol !== 'openai-responses') sdkSecrets = prepared.secrets;
+      chat = prepared.protocol === 'openai-chat';
       if (!prepared.capabilities.streaming)
         throw unsupportedCapability('The provider does not support streaming.');
       const result = streamText({
@@ -522,10 +524,31 @@ export function createModelGateway(
           (sdkSecrets ? sdkProviderFailure(error, sdkSecrets, request.tools.length > 0) : error),
         timeouts.signal,
       ).withObservation(timeouts.details(), capture.usage);
+      const partial = partialOutput || capture.toolStarted === true;
+      const failed = (lease ? lease.fail(failure, partial) : failure).error;
+      // A long SSE response may lose its socket after headers but before the
+      // first delta. Let the runtime use JSON for its existing retry slot.
+      const retryAsJson =
+        chat &&
+        lease?.single &&
+        options.purpose === 'main' &&
+        request.attempt === 1 &&
+        request.budget.estimatedInputTokens >= 256_000 &&
+        !partial &&
+        !capture.usage &&
+        !failed.usage &&
+        !timeouts.signal.aborted &&
+        failed.code === 'transport' &&
+        failed.retryable &&
+        (failed.details?.phase === 'stream_idle' || failed.details?.phase === 'awaiting_first_frame') &&
+        (failed.details.underlyingCode === 'UND_ERR_SOCKET' ||
+          failed.details.underlyingCode === 'ECONNRESET' ||
+          (failed.details.underlyingCode === undefined &&
+            failed.details.causes?.[0]?.message === 'terminated'));
       publish({
         type: 'failed',
         requestId: request.id,
-        error: (lease ? lease.fail(failure, partialOutput || capture.toolStarted === true) : failure).error,
+        error: retryAsJson ? { ...failed, retryWithoutStreaming: true } : failed,
       });
     } finally {
       timeouts.close();

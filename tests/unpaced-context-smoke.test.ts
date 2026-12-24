@@ -22,6 +22,8 @@ import { hash } from './fixtures/event-fixtures.js';
 
 // Audit only after the last run. In particular, never wait on a prewarm event between submits.
 function audit(events: readonly RuntimeEvent[]) {
+  const prewarms = new Set<string>();
+  const completedTurns = new Set<string>();
   const prepared = new Map<string, EventPosition>();
   const started = new Map<string, EventPosition>();
   const writes = new Set<MessageId>();
@@ -36,6 +38,11 @@ function audit(events: readonly RuntimeEvent[]) {
     omitted = 0,
     waitingMs = 0,
     syncMs = 0;
+  let cancelled = 0,
+    preparedAfterTurn = 0,
+    transportFailures = 0,
+    over473k = 0,
+    successfulMs = 0;
   let peak = 0,
     overflows = 0;
   let reply = '';
@@ -45,14 +52,21 @@ function audit(events: readonly RuntimeEvent[]) {
       const text = m.content.map((p) => (p.type === 'text' ? p.text : '')).join('');
       const batch = rounds.findIndex((fields) => text.includes(fields[0][1]));
       if (batch >= 0) batches.set(m.id, [batch]);
+    } else if (event.type === 'turn.completed') {
+      completedTurns.add(event.payload.turnId);
     } else if (event.type === 'compaction.started') {
+      if (event.payload.trigger === 'prewarm') prewarms.add(event.payload.operationId);
       triggers.push(event.payload.trigger);
       started.set(event.payload.operationId, event.position);
     } else if (event.type === 'compaction.attempt' && event.payload.timing.purpose === 'summary') {
       syncMs += event.payload.timing.elapsedMs;
     } else if (event.type === 'compaction.completed' || event.type === 'compaction.failed') {
       const p = event.payload;
-      if (p.outcome === 'prepared') prepared.set(p.operationId, event.position);
+      if (p.outcome === 'prepared') {
+        prepared.set(p.operationId, event.position);
+        if (completedTurns.has(p.turnId)) preparedAfterTurn++;
+      }
+      if (p.outcome === 'cancelled' && prewarms.has(p.operationId)) cancelled++;
       waitingMs += p.waitingMs;
       if (p.sourceOperationId) {
         adopted++;
@@ -82,11 +96,16 @@ function audit(events: readonly RuntimeEvent[]) {
       const selected = event.payload.request.context.selectedMessageIds;
       if (latest && !selected.includes(latest)) omitted++;
       rawBatches = selected.flatMap((id) => (writes.has(id) ? [] : (batches.get(id) ?? [])));
-    } else if (event.type === 'model.failed' && event.payload.error.code === 'context_overflow') {
-      overflows++;
+    } else if (event.type === 'model.failed') {
+      if (event.payload.error.code === 'context_overflow') overflows++;
+      if (event.payload.error.code === 'transport') transportFailures++;
     } else if (event.type === 'model.responded') {
       const r = event.payload.response;
-      if (r.usage.accuracy === 'reported') peak = Math.max(peak, r.usage.inputTokens);
+      successfulMs += event.payload.timing?.elapsedMs ?? 0;
+      if (r.usage.accuracy === 'reported') {
+        peak = Math.max(peak, r.usage.inputTokens);
+        if (r.usage.inputTokens > 473_000) over473k++;
+      }
       reply = r.content
         .map((p) => (p.type === 'text' ? p.text : ''))
         .join('')
@@ -103,6 +122,12 @@ function audit(events: readonly RuntimeEvent[]) {
     triggers,
     coverage,
     finalRawBatches: rawBatches,
+    over473k,
+    successfulMs,
+    transportFailures,
+    prewarms: prewarms.size,
+    cancelled,
+    preparedAfterTurn,
     prepared: prepared.size,
     adopted,
     ready,

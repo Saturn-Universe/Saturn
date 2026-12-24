@@ -204,6 +204,87 @@ it.skipIf(process.env.SATURN_COMPACTION_BENCH !== '1')(
   15000,
 );
 
+async function crossingTurn() {
+  const sample = fixture();
+  const worker = new BackgroundCompaction();
+  const input = { ...sample.input, binding, canReadToolResults: false };
+  const deps = {
+    ...sample.deps,
+    prewarmTrace: { ...sample.deps.prewarmTrace, carry: () => true },
+  };
+  let sent!: () => void;
+  const dispatched = new Promise<void>((resolve) => {
+    sent = resolve;
+  });
+  const generate = deps.gateway.generate;
+  deps.gateway.generate = async (request) => {
+    sent();
+    return generate(request);
+  };
+  worker.warm(deps as never, input as never, 75000, 80000);
+  await dispatched;
+  worker.finish(input.route.agentSessionId as never, input.turnId as never, true);
+  const next = {
+    ...input,
+    signal: new AbortController().signal,
+    route: { ...route, runId: 'second' },
+    turnId: 'another',
+  };
+  return { ...sample, worker, next, compact: () => worker.compact(deps as never, next as never) };
+}
+
+it('joins a dispatched summary across turns and installs it once on the new route', async () => {
+  const sample = await crossingTurn();
+  try {
+    sample.worker.warm(sample.deps as never, sample.next as never, 75000, 80000);
+    expect(await sample.worker.ready(sample.deps as never, sample.next as never)).toBeUndefined();
+    expect(sample.result().text).toBeUndefined();
+    expect(await sample.compact()).toMatchObject({ compacted: true, sourceOperationId: 'prewarm-op' });
+    expect(sample.result()).toMatchObject({ calls: 1, routeChecked: 'second' });
+    expect(await sample.worker.ready(sample.deps as never, sample.next as never)).toBeUndefined();
+  } finally {
+    sample.worker.close();
+  }
+});
+
+it('never installs a carried result on its own or after a prefix change', async () => {
+  const sample = await crossingTurn();
+  try {
+    await sample.prepared;
+    expect(sample.result().text).toBeUndefined();
+    sample.surface.items[0]!.sourceEventId = 'other';
+    expect(await sample.worker.ready(sample.deps as never, sample.next as never)).toMatchObject({
+      compacted: false,
+      reason: 'stale_candidate',
+    });
+    expect(sample.result().text).toBeUndefined();
+  } finally {
+    sample.worker.close();
+  }
+});
+
+it.skipIf(process.env.SATURN_TRANSPORT_BENCH !== '1')(
+  'measures in-flight cross-turn reuse',
+  async () => {
+    const rows = [];
+    for (let i = 0; i < 20; i++) {
+      const sample = await crossingTurn();
+      try {
+        await delay(30);
+        const start = performance.now();
+        const outcome = await sample.compact();
+        rows.push({ ms: Math.round(performance.now() - start), calls: sample.result().calls });
+        expect(outcome.compacted).toBe(true);
+        for (const fact of facts) expect(sample.result().text).toContain(fact);
+      } finally {
+        sample.worker.close();
+      }
+    }
+    console.log(JSON.stringify({ bench: 'warm', rows }));
+  },
+  10000,
+);
+
 async function prewarmed() {
   const sample = fixture();
   const worker = new BackgroundCompaction();

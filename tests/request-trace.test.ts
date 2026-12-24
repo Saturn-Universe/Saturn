@@ -114,6 +114,49 @@ it('keeps interrupted summary attempts out of normal model history and redacts p
   }
 });
 
+it('carries only dispatched prewarm work and never dispatches another attempt after turn completion', async () => {
+  const f = await runtimeHarness();
+  try {
+    const input = await f.input();
+    const { route } = await f.environment.load(f.task.runId);
+    const d = {
+      journal: f.runtime.journal,
+      clock: f.clock,
+      id: randomUUID,
+      logger: { info: vi.fn(), error: vi.fn() },
+    };
+    const trace = new ContextTrace(d, input, route);
+    let calls = 0;
+    const generate: ModelGateway['generate'] = async (_, opts) => {
+      calls++;
+      opts.onQueued?.();
+      expect(prewarmTrace.carry()).toBe(false);
+      opts.onDispatch?.({ queueMs: 5 });
+      expect(prewarmTrace.carry()).toBe(true);
+      throw new Error('first request failed');
+    };
+    const child = trace.deps({ ...d, gateway: { ...f.fixture.gateway, generate } }, 'prewarm');
+    if (!('prewarmTrace' in child)) throw Error('Expected a prewarm trace');
+    const { prewarmTrace } = child;
+    const request = {
+      id: randomUUID(),
+      callGroupId: randomUUID(),
+      attempt: 1,
+      model: config.model,
+    } as ModelRequest;
+    const options = { signal: new AbortController().signal, timeoutMs: 1000 };
+    await expect(child.gateway.generate(request, options)).rejects.toThrow('first request failed');
+    await expect(child.gateway.generate({ ...request, attempt: 2 }, options)).rejects.toThrow(
+      'Prewarm turn completed',
+    );
+    await prewarmTrace.finish(false, false);
+    expect(calls).toBe(1);
+    expect(d.logger.error).not.toHaveBeenCalled();
+  } finally {
+    await f.close();
+  }
+});
+
 it('records queue-only failures separately and takes just the first visible token', () => {
   const trace = new InvocationTrace('worker');
   expect(trace.snapshot('queued')).toMatchObject({ dispatched: false, queueMs: 0 });

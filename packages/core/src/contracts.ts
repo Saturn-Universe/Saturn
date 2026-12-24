@@ -1693,6 +1693,8 @@ export interface SteeringCause {
   readonly deliveryKey?: string;
 }
 export interface ModelError {
+  /** Hint for the next retry of the identical input only. Does not authorize a retry. */
+  readonly retryWithoutStreaming?: true;
   readonly steering?: SteeringCause;
   readonly pool?: {
     readonly member: number;

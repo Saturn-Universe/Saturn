@@ -1210,6 +1210,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       const local = await autoCompactSurface(trace.deps(d, 'summary'), { ...autoInput, localOnly: true });
       trace.outcome(local);
       if (local.compacted) {
+        compactionCache.delete(input.agentSessionId);
         background.clear(input.agentSessionId, input.turnId);
         changedByReduction = true;
         current = await build();
@@ -1704,7 +1705,15 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       const modelInfo = await d.gateway.describe(request.model);
       attempt.signal.throwIfAborted();
       modelContextWindow = modelInfo.capabilities.contextWindow;
-      const streaming = config.streamText && modelInfo.capabilities.streaming;
+      const previous = attempts.at(-1);
+      const retryAsJson =
+        previous?.status === 'failed' &&
+        previous.error.retryWithoutStreaming === true &&
+        previous.request.id === request.retryOf &&
+        previous.request.callGroupId === request.callGroupId &&
+        previous.request.binding.compatibilityKey === request.binding.compatibilityKey &&
+        previous.request.responses.fullInputDigest === request.responses.fullInputDigest;
+      const streaming = config.streamText && modelInfo.capabilities.streaming && !retryAsJson;
       const now = d.clock.now();
       const remainingMs = deadlineAt ? Date.parse(deadlineAt) - Date.parse(now) : Infinity;
       if (deadlineAt && remainingMs <= 0)
