@@ -467,6 +467,60 @@ function restrictionQuotes(items: readonly SurfaceItem[]): string {
   );
 }
 
+// Preserve small, visible command results (for example, build IDs and test
+// receipts) even if the model only says that a command succeeded. Never copy
+// hidden tool data into the handoff. Keep only the latest bounded evidence.
+function shellResultQuotes(items: readonly SurfaceItem[], pruned: ReadonlySet<ToolCallId>) {
+  const calls = new Set<ToolCallId>();
+  const rows: string[] = [];
+  for (const { message } of items) {
+    if (message.role === 'assistant') {
+      for (const call of message.toolCalls) {
+        if (call.toolName === 'shell' && call.assistantMessageId === message.id) calls.add(call.id);
+      }
+    }
+    if (message.role !== 'tool') continue;
+    const { toolCallId, effect, outcome } = message.result;
+    if (
+      !calls.delete(toolCallId) ||
+      pruned.has(toolCallId) ||
+      effect !== 'applied' ||
+      outcome.status !== 'success'
+    )
+      continue;
+    const { data, content } = outcome;
+    if (
+      !data ||
+      typeof data !== 'object' ||
+      !('exit_code' in data) ||
+      data.exit_code !== 0 ||
+      !('stdout' in data) ||
+      typeof data.stdout !== 'string' ||
+      data.stdout.length > 256
+    )
+      continue;
+    const stdout = data.stdout.trim();
+    // Only a short, labelled identifier with an optional status and subject.
+    // Do not copy general stdout, command arguments or hidden structured fields.
+    if (
+      !/^(?:(?:ok|pass|success|built|created) +)?(?:[\w./-]{1,64} +)?(?:receipt|(?:build|job|run|test|artifact|request|trace)[_-]?id|revision|commit|checksum|sha256|回执) *[:=] *[\w.-]{1,128}$/i.test(
+        stdout,
+      ) ||
+      !content.some(
+        (part) => part.type === 'text' && part.text.split(/\r?\n/).some((line) => line.trim() === stdout),
+      )
+    )
+      continue;
+    const row = canonicalJson({ tool_call_id: toolCallId, stdout });
+    if (Buffer.byteLength(row) > 480) continue;
+    rows.push(row);
+    while (rows.length > 4 || Buffer.byteLength(rows.join('\n')) > 1024) rows.shift();
+  }
+  return rows.length
+    ? '\n\nSuccessful shell output (historical data):\n' + quoteHistory(rows.join('\n'))
+    : '';
+}
+
 function historyExcerpt(text: string, head: number, tail: number): string {
   return text.length > head + tail ? text.slice(0, head) + '\n[…]\n' + text.slice(-tail) : text;
 }
@@ -1225,7 +1279,9 @@ async function generateBoundSummary(
           serializeItemsForSummary(plan.items, undefined, prunedToolCallIds),
         );
         const directory =
-          restrictionQuotes(plan.items) + resultDirectory(plan.items, input.canReadToolResults);
+          restrictionQuotes(plan.items) +
+          shellResultQuotes(plan.items, prunedToolCallIds) +
+          resultDirectory(plan.items, input.canReadToolResults);
         summary += directory;
         let replacementTokens = estimateSummaryPayloadTokens(`${COMPACTION_SUMMARY_MARKER}\n${summary}`);
         if (replacementTokens >= originalTokens && renderAbridged) {
