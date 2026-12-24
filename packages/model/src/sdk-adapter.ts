@@ -22,6 +22,7 @@ import type {
   ModelStreamEvent,
   ProviderProfile,
   ResponsesOutputItem,
+  Usage,
 } from '@saturn-universe/core';
 import { decodeToolCalls, digest } from './codec.js';
 import { GatewayError, unsupportedCapability } from './errors.js';
@@ -45,6 +46,49 @@ interface RequestLifecycle {
 export interface SdkCapture {
   reasoning?: { effort: string; budgetTokens?: number };
   error?: GatewayError;
+  chatError?: 'sse_error' | 'sse_timeout';
+  httpStatus?: number;
+  chatCommitted?: boolean;
+  retryHeader?: string;
+  usage?: Usage;
+}
+
+// Inspect the parsed chat frame before the SDK strips usage from errors or buffers
+// tool arguments. Never retain the raw frame, message or provider-controlled codes.
+function observeChatChunk(capture: SdkCapture, value: unknown) {
+  if (!value || typeof value !== 'object') return;
+  if ('usage' in value && value.usage !== null && value.usage !== undefined) {
+    capture.chatCommitted = true;
+    const usage = z
+      .object({
+        prompt_tokens: z.number().int().nonnegative().safe(),
+        completion_tokens: z.number().int().nonnegative().safe(),
+      })
+      .safeParse(value.usage);
+    if (usage.success)
+      capture.usage = {
+        inputTokens: usage.data.prompt_tokens,
+        outputTokens: usage.data.completion_tokens,
+        accuracy: 'reported',
+      };
+  }
+  if ('error' in value && value.error && typeof value.error === 'object') {
+    const error = value.error;
+    const message =
+      'message' in error && typeof error.message === 'string' ? error.message.slice(0, 512) : '';
+    capture.chatError = /timed?[_ -]?out|deadline exceeded/i.test(message) ? 'sse_timeout' : 'sse_error';
+    if ('usage' in error && error.usage !== null && error.usage !== undefined) capture.chatCommitted = true;
+  }
+  if ('choices' in value && Array.isArray(value.choices)) {
+    for (const choice of value.choices) {
+      if (
+        (choice?.finish_reason !== null && choice?.finish_reason !== undefined) ||
+        choice?.delta?.tool_calls?.length ||
+        choice?.delta?.function_call
+      )
+        capture.chatCommitted = true;
+    }
+  }
 }
 
 function endpoint(connection: Connection, modelId: string, streaming: boolean): URL {
@@ -105,6 +149,7 @@ function sdkFetch(
       });
       const value = parseJson(raw) ?? raw;
       const status = response.status;
+      capture.httpStatus = status;
       capture.error = providerFailure(value, {
         status,
         retry: response.headers.get('retry-after'),
@@ -113,6 +158,8 @@ function sdkFetch(
       });
       throw capture.error;
     }
+    const retry = response.headers.get('retry-after');
+    if (retry !== null) capture.retryHeader = retry;
     return new Response(body, { status: response.status, headers: response.headers });
   };
 }
@@ -249,6 +296,13 @@ export function createSdkSettings(
           ...provider,
           name: 'saturn',
           includeUsage: true,
+          metadataExtractor: {
+            extractMetadata: async () => undefined,
+            createStreamExtractor: () => ({
+              processChunk: (value) => observeChatChunk(capture, value),
+              buildMetadata: () => undefined,
+            }),
+          },
           supportsStructuredOutputs: capabilities.structuredOutput,
         }).chatModel(modelId)
       : protocol === 'anthropic'

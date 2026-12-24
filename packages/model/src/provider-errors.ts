@@ -232,9 +232,14 @@ export function providerFailure(
 }
 
 /** Provider errors embedded in an otherwise successful SDK stream. */
-export function sdkProviderFailure(error: unknown, secrets: readonly string[], hasTools: boolean): unknown {
+export function sdkProviderFailure(
+  error: unknown,
+  secrets: readonly string[],
+  hasTools: boolean,
+  retry?: string,
+): unknown {
   if (StreamProviderError.isInstance(error))
-    return providerFailure(error.data ?? error, { status: error.statusCode, secrets, hasTools });
+    return providerFailure(error.data ?? error, { status: error.statusCode, secrets, hasTools, retry });
   if (APICallError.isInstance(error)) {
     let value = error.data;
     if (value === undefined && error.responseBody) {
@@ -256,7 +261,7 @@ export function sdkProviderFailure(error: unknown, secrets: readonly string[], h
     if (diagnostic.code || diagnostic.type || diagnostic.status || diagnostic.message) {
       const status = z.object({ statusCode: z.number().int().min(400).max(599).optional() }).safeParse(error)
         .data?.statusCode;
-      return providerFailure(error, { status, secrets, hasTools });
+      return providerFailure(error, { status, secrets, hasTools, retry });
     }
   }
   return error;

@@ -2163,6 +2163,10 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         code: error.code,
         retryable: error.retryable,
         ...(error.code === 'unsupported_capability' ? { reason: error.message } : {}),
+        ...(error.providerCode && /^(?:sse_(?:error|timeout)|http_[45]\d\d)$/.test(error.providerCode)
+          ? { providerCode: error.providerCode }
+          : {}),
+        ...(error.retryWithoutStreaming && retryAt ? { retryWithoutStreaming: true } : {}),
         ...(retryAt ? { retryAt } : {}),
         ...(details
           ? {

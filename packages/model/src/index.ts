@@ -413,7 +413,9 @@ export function createModelGateway(
     } catch (error) {
       const failure = classify(
         capture.error ??
-          (sdkSecrets ? sdkProviderFailure(error, sdkSecrets, request.tools.length > 0) : error),
+          (sdkSecrets
+            ? sdkProviderFailure(error, sdkSecrets, request.tools.length > 0, capture.retryHeader)
+            : error),
         timeouts.signal,
       ).withObservation(timeouts.details(), capture.usage);
       throw lease ? lease.fail(failure, false) : failure;
@@ -521,13 +523,29 @@ export function createModelGateway(
     } catch (error) {
       const failure = classify(
         capture.error ??
-          (sdkSecrets ? sdkProviderFailure(error, sdkSecrets, request.tools.length > 0) : error),
+          (sdkSecrets
+            ? sdkProviderFailure(error, sdkSecrets, request.tools.length > 0, capture.retryHeader)
+            : error),
         timeouts.signal,
       ).withObservation(timeouts.details(), capture.usage);
       const partial = partialOutput || capture.toolStarted === true;
       const failed = (lease ? lease.fail(failure, partial) : failure).error;
-      // A long SSE response may lose its socket after headers but before the
-      // first delta. Let the runtime use JSON for its existing retry slot.
+      // An SSE error is a provider response, even if no token reached the user.
+      // Keep it distinct from a local idle timer and a broken connection.
+      const providerCode = timeouts.signal.aborted
+        ? undefined
+        : capture.httpStatus !== undefined
+          ? `http_${capture.httpStatus}`
+          : capture.error
+            ? undefined
+            : capture.chatError;
+      const socketLost =
+        failed.code === 'transport' &&
+        (failed.details?.underlyingCode === 'UND_ERR_SOCKET' ||
+          failed.details?.underlyingCode === 'ECONNRESET' ||
+          (failed.details?.underlyingCode === undefined &&
+            failed.details?.causes?.[0]?.message === 'terminated'));
+      // Change transport once in an existing retry slot, never after output or usage.
       const retryAsJson =
         chat &&
         lease?.single &&
@@ -538,17 +556,24 @@ export function createModelGateway(
         !capture.usage &&
         !failed.usage &&
         !timeouts.signal.aborted &&
-        failed.code === 'transport' &&
+        !capture.chatCommitted &&
         failed.retryable &&
         (failed.details?.phase === 'stream_idle' || failed.details?.phase === 'awaiting_first_frame') &&
-        (failed.details.underlyingCode === 'UND_ERR_SOCKET' ||
-          failed.details.underlyingCode === 'ECONNRESET' ||
-          (failed.details.underlyingCode === undefined &&
-            failed.details.causes?.[0]?.message === 'terminated'));
+        (socketLost ||
+          (failed.code === 'provider_internal' &&
+            !failure.poolFailure &&
+            (providerCode === 'sse_error' ||
+              providerCode === 'sse_timeout' ||
+              providerCode === 'http_502' ||
+              providerCode === 'http_504')));
       publish({
         type: 'failed',
         requestId: request.id,
-        error: retryAsJson ? { ...failed, retryWithoutStreaming: true } : failed,
+        error: {
+          ...failed,
+          ...(providerCode ? { providerCode } : {}),
+          ...(retryAsJson ? { retryWithoutStreaming: true } : {}),
+        },
       });
     } finally {
       timeouts.close();
