@@ -388,7 +388,8 @@ export function createHistoryBuilder(d: {
         const optional = optionalTurns.find((turn) => selected.has(turn));
         if (
           estimate.inputTokens <= allowedTokens &&
-          (!optional || estimate.inputTokens <= (input.budget.preferredInputTokens ?? Infinity))
+          ((!optional && !withoutExcerpts) ||
+            estimate.inputTokens <= (input.budget.preferredInputTokens ?? Infinity))
         ) {
           const ready: HistoryBuildResult = {
             status: 'ready',
