@@ -1285,6 +1285,122 @@ output_per_million = 1.25
     await expect(stat(configPath)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  describe('redacted provider menu entries', () => {
+    const model = 'workbuddy-ai/deepseek-v4.1-flash';
+    const ids = ['hiddenalpha', 'hiddenbeta'];
+    beforeEach(async () => {
+      await writeFile(
+        configPath,
+        `version = 1
+default_profile = "hiddenalpha/${model}"
+` +
+          ids
+            .map(
+              (id, index) => `[providers.${id}]
+base_url = "http://127.0.0.1:${index + 1}/v1"
+protocol = "openai-chat"
+models = ["${model}"${index === 0 ? ', "extra"' : ''}]
+credential_ref = "env:SATURN_PROVIDER_${id.toUpperCase()}_API_KEY"
+`,
+            )
+            .join(''),
+      );
+      await writeFile(
+        credentialPath,
+        ids.map((id) => `SATURN_PROVIDER_${id.toUpperCase()}_API_KEY=${id}\n`).join(''),
+      );
+    });
+
+    it('keeps identical display names separate and confirms only the selected provider', async () => {
+      const config = await readFile(configPath, 'utf8');
+      const credentials = await readFile(credentialPath, 'utf8');
+      const output = [await run('list', '--json')];
+      for (const answer of ['n', 'y']) {
+        const choices = [4, 1];
+        await runProviderCommand([], {
+          env,
+          root,
+          writeLine: (line) => output.push(line),
+          prompt: {
+            async choose(title, items) {
+              output.push(JSON.stringify(items));
+              if (title === '选择服务') {
+                expect(items).toHaveLength(2);
+                expect(items[0]!.label).not.toEqual(items[1]!.label);
+                expect(items[1]!.label).toContain(model);
+              }
+              return choices.shift()!;
+            },
+            async question(label) {
+              output.push(label);
+              expect(label).toContain('[redacted]');
+              expect(label).toContain(model);
+              return answer;
+            },
+            close() {},
+          },
+        });
+        expect(output.join('\n')).not.toMatch(/hiddenalpha|hiddenbeta/i);
+        if (answer === 'n') {
+          expect(await readFile(configPath, 'utf8')).toBe(config);
+          expect(await readFile(credentialPath, 'utf8')).toBe(credentials);
+        }
+      }
+      expect(Object.keys(parse(await readFile(configPath, 'utf8')).providers as object)).toEqual([
+        'hiddenalpha',
+      ]);
+      expect(await readFile(credentialPath, 'utf8')).toBe(
+        'SATURN_PROVIDER_HIDDENALPHA_API_KEY=hiddenalpha\n',
+      );
+    });
+
+    it('edits the selected provider without printing a credential name derived from its ID', async () => {
+      const output: string[] = [];
+      const answers = ['4', '2', 'http://127.0.0.1:2/v1', '2', secret];
+      await runProviderCommand([], {
+        env,
+        root,
+        writeLine: (line) => output.push(line),
+        prompt: {
+          question: async (label) => {
+            output.push(label);
+            return answers.shift()!;
+          },
+          chooseMany: async () => [0],
+          close() {},
+        },
+        probe: async () => ({
+          protocol: 'openai-chat',
+          confidence: 'detected',
+          models: [{ id: 'replacement' }],
+        }),
+        prices: async (_, models) => models,
+      });
+      expect(output.join('\n')).not.toMatch(/hiddenalpha|hiddenbeta/i);
+      expect(parse(await readFile(configPath, 'utf8')).providers).toMatchObject({
+        hiddenalpha: { models: [model, 'extra'] },
+        hiddenbeta: { models: ['replacement'] },
+      });
+    });
+
+    it('uses the selected profile for testing and switching without displaying its raw name', async () => {
+      const testModel = vi.fn().mockResolvedValue(undefined);
+      const output: string[] = [];
+      for (const action of ['test', 'use']) {
+        await runProviderCommand([action], {
+          env,
+          root,
+          testModel,
+          writeLine: (line) => output.push(line),
+          prompt: { question: async () => '3', close() {} },
+        });
+      }
+      expect(testModel.mock.calls[0]?.slice(0, 3)).toEqual(['http://127.0.0.1:2/v1', 'hiddenbeta', model]);
+      expect(parse(await readFile(configPath, 'utf8')).default_profile).toBe('hiddenbeta/' + model);
+      expect(output.join('\n')).not.toMatch(/hiddenalpha|hiddenbeta/i);
+    });
+  });
+
   it('lets the edit menu replace a stored preset key with a manually entered key', async () => {
     await run('add', 'openai', '--model', 'demo', '--no-probe', '--api-key', 'stale-fixture');
     const probe = vi.fn<typeof probeProviderEndpoint>().mockResolvedValue({

@@ -33,6 +33,7 @@ import {
   configuredEndpoint,
   layeredProviderNames,
   listProviderLogins,
+  providerLoginChoices,
   removeProviderLogin,
   renameProviderLogin,
   reusableProviderCredentialRefs,
@@ -309,9 +310,11 @@ export async function runProviderCommand(args: string[], options: ProviderOption
           : []),
       ].join('\n');
     };
+    let maskedEdit: ((text: string) => string) | undefined;
     let checkSnapshot: (() => Promise<void>) | undefined;
     if (!args.length && prompt) {
-      const items = await profiles();
+      const choices = await providerLoginChoices(env, root);
+      const items = choices.map((choice) => choice.display);
       print(renderProviders(items) || '还没有 AI 服务。');
       const actions = items.length ? ['add', 'test', 'use', 'edit', 'remove', 'back'] : ['add', 'back'];
       const actionLabels: Record<string, string> = {
@@ -335,14 +338,27 @@ export async function runProviderCommand(args: string[], options: ProviderOption
       if (action === 'remove') checkSnapshot = await preflightProviderWrite(env, root);
       args = [action === 'edit' ? 'add' : action];
       if (action === 'edit' || action === 'remove') {
-        const ids = [...new Set(items.filter((p) => p.removable).map((p) => p.id))];
-        const selected = ids[await askChoice(prompt, print, '选择服务', ids)]!;
-        if (
-          action === 'remove' &&
-          (await prompt.question('确认删除 ' + selected + '？输入 y 确认：')).toLowerCase() !== 'y'
-        )
-          return;
-        args.push(selected);
+        const providers = new Map<string, (typeof items)[number]>();
+        for (const { providerId, display } of choices) {
+          if (display.removable && (!providers.has(providerId) || display.selected))
+            providers.set(providerId, display);
+        }
+        const entries = [...providers];
+        const labels = entries.map(([id, display], index) =>
+          id === display.id
+            ? display.id
+            : `${display.id} #${index + 1} · ${display.model}${display.selected ? ' · 当前默认' : ''}`,
+        );
+        const index = await askChoice(prompt, print, '选择服务', labels);
+        const [id, display] = entries[index]!;
+        if (action === 'remove') {
+          if ((await prompt.question('确认删除 ' + labels[index] + '？输入 y 确认：')).toLowerCase() !== 'y')
+            return;
+          await removeProviderLogin(providerId(id), false, env, true, false, checkSnapshot);
+          return result({ provider: display.id }, '已删除服务。');
+        }
+        if (display.id !== id) maskedEdit = (text) => text.replaceAll(id, display.id);
+        args.push(id);
       }
     }
     const command = parseProviderArgs(args);
@@ -365,19 +381,19 @@ export async function runProviderCommand(args: string[], options: ProviderOption
               `请指定模型。运行 saturn provider ${command.action} --help 查看用法。`,
               'USAGE',
             );
-          const items = (await listProviderLogins(env, root, configFile)).filter(
-            (p) => p.configured && supportsTextModel({ id: p.model }),
+          const items = (await providerLoginChoices(env, root, configFile)).filter(
+            (p) => p.display.configured && supportsTextModel({ id: p.modelId }),
           );
           const index = await chooseFromPages(
             prompt,
             print,
             'Model',
-            items.map((item) => ({
-              label: item.profile,
-              ...(item.selected ? { detail: '当前默认' } : {}),
+            items.map(({ display }) => ({
+              label: display.profile,
+              ...(display.selected ? { detail: '当前默认' } : {}),
             })),
           );
-          profile = items[index]!.profile;
+          profile = items[index]!.profileName;
         }
         if (command.action === 'use') {
           const active = await chooseDefault(profile, root, env, checkSnapshot);
@@ -461,13 +477,17 @@ export async function runProviderCommand(args: string[], options: ProviderOption
             mode === 'offline'
               ? cachedEnrichment(env, mode)
               : (options.prices ?? cachedEnrichment(env, mode)),
+            !!maskedEdit,
           );
+          const warnings = added.warnings ?? [];
+          const messages = maskedEdit ? warnings.map(maskedEdit) : warnings;
           if (wizard && defaultModel) {
-            providerWizard.finish(`${added.provider}/${defaultModel}`, userConfigPath(env));
-            for (const warning of added.warnings ?? []) progress(warning);
+            const profile = `${added.provider}/${defaultModel}`;
+            providerWizard.finish(maskedEdit ? maskedEdit(profile) : profile, userConfigPath(env));
+            for (const warning of messages) progress(warning);
             return;
           }
-          return result(added, ['已保存 AI 服务。', ...(added.warnings ?? [])].join('\n'));
+          return result(added, ['已保存 AI 服务。', ...messages].join('\n'));
         } catch (error) {
           if (!wizard) throw error;
           providerWizard.cancel(error);
@@ -806,6 +826,7 @@ async function login(
   wizard: boolean,
   probe: typeof probeProviderEndpoint,
   prices: typeof enrichPrices,
+  maskedEdit: boolean,
 ) {
   const flags = command.values;
   const checkSnapshot = await preflightProviderWrite(env, root, command.id);
@@ -924,7 +945,7 @@ async function login(
       : undefined;
   const offeredRef = offeredRefs.find((ref) => credentials?.get(ref.slice(4))?.trim());
   if (offeredRef) {
-    const key = offeredRef.slice(4);
+    const key = maskedEdit ? '[redacted]' : offeredRef.slice(4);
     const reuse = wizard
       ? await providerWizard.reuseCredential(key)
       : prompt

@@ -681,6 +681,11 @@ export async function userProviderSettings(env: NodeJS.ProcessEnv, root: string)
   return [...providers.values()];
 }
 export async function listProviderLogins(env: NodeJS.ProcessEnv, root: string, configFile?: string) {
+  return (await providerLoginChoices(env, root, configFile)).map((choice) => choice.display);
+}
+
+// Only display may be printed or serialized. Redacted names are not unique lookup keys.
+export async function providerLoginChoices(env: NodeJS.ProcessEnv, root: string, configFile?: string) {
   const { loadProviderConfiguration, defaultCapabilities } = await import('@saturn-universe/runtime-host');
   const { catalog, environmentProfile, userProfileNames } = await loadProviderConfiguration(
     root,
@@ -704,7 +709,7 @@ export async function listProviderLogins(env: NodeJS.ProcessEnv, root: string, c
   return profiles.map((p) => {
     const caps = p.capabilities ?? defaultCapabilities;
     const source = p.capabilities ? 'override' : 'default';
-    return {
+    const display = {
       id: clean(p.providerId),
       profile: clean(p.name),
       model: clean(p.modelId),
@@ -740,6 +745,7 @@ export async function listProviderLogins(env: NodeJS.ProcessEnv, root: string, c
       removable:
         userProfileNames.has(p.name) && p.protocol !== undefined && !(p.providerId === 'pool' && p.pool),
     };
+    return { providerId: p.providerId, profileName: p.name, modelId: p.modelId, display };
   });
 }
 
