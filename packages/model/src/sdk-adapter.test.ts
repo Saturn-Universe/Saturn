@@ -1161,3 +1161,49 @@ it.each([
     });
   }
 });
+
+it('switches a silent long Chat stream to JSON on its first retry only', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    const transport: typeof fetch = async (_, init) =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(': heartbeat\n\n'));
+            init?.signal?.addEventListener('abort', () => controller.error(init.signal?.reason), {
+              once: true,
+            });
+          },
+        }),
+        { headers: { 'content-type': 'text/event-stream' } },
+      );
+    const { gateway, makeRequest, options } = await fixture(
+      'openai-chat',
+      'https://example.test/v1',
+      ['low'],
+      'low',
+      transport,
+    );
+    const request = makeRequest();
+    const events: ModelStreamEvent[] = [];
+    const finish = (async () => {
+      for await (const event of gateway.stream(
+        {
+          ...request,
+          budget: { ...request.budget, estimatedInputTokens: 500_000, reservedTotalTokens: 504_096 },
+        },
+        { ...options, purpose: 'main', timeoutMs: 300_000 },
+      ))
+        events.push(event);
+    })();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await finish;
+    expect(events.at(-1)).toMatchObject({
+      type: 'failed',
+      error: { code: 'timeout', retryWithoutStreaming: true, details: { timeoutKind: 'first_output' } },
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});

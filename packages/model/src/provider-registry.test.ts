@@ -105,6 +105,7 @@ async function streamingFixture({
   codecVersion = 2,
   effort,
   waitForHeaders,
+  longAttempt,
   fetchError,
   deadlineTimeoutMs,
 }: {
@@ -113,6 +114,7 @@ async function streamingFixture({
   codecVersion?: 1 | 2;
   effort?: string;
   waitForHeaders?: boolean;
+  longAttempt?: number;
   fetchError?: Error;
   deadlineTimeoutMs?: number;
 } = {}) {
@@ -147,7 +149,7 @@ async function streamingFixture({
   const request: ModelRequest = {
     id: 'request' as ModelRequest['id'],
     callGroupId: 'group',
-    attempt: 1,
+    attempt: longAttempt ?? 1,
     agentSessionId: 'as' as ModelRequest['agentSessionId'],
     runId: 'run' as ModelRequest['runId'],
     turnId: 'turn' as ModelRequest['turnId'],
@@ -179,7 +181,11 @@ async function streamingFixture({
     tools: [],
     output: { kind: 'text' },
     maxOutputTokens: 128,
-    budget: { estimatedInputTokens: 20, reservedTotalTokens: 148, accuracy: 'conservative_estimate' },
+    budget: {
+      estimatedInputTokens: longAttempt ? 500_000 : 20,
+      reservedTotalTokens: longAttempt ? 500_128 : 148,
+      accuracy: 'conservative_estimate',
+    },
     context: { surfaceSeq: 0, selectedMessageIds: [], assemblyHash: 'assembly', providerVersions: {} },
   };
   let body!: ReadableStreamDefaultController<Uint8Array>;
@@ -218,6 +224,12 @@ async function streamingFixture({
       timeoutMs: 100,
       streamIdleTimeoutMs: 100,
       ...(effort ? {} : { requestTotalTimeoutMs: 350 }),
+      ...(longAttempt && {
+        purpose: 'main' as const,
+        timeoutMs: 300_000,
+        streamIdleTimeoutMs: 300_000,
+        requestTotalTimeoutMs: 600_000,
+      }),
       ...(deadlineTimeoutMs === undefined ? {} : { deadlineTimeoutMs }),
     }))
       events.push(event);
@@ -343,6 +355,51 @@ it.each([1, 2] as const)(
     expect(vi.getTimerCount()).toBe(0);
   },
 );
+
+it.each([true, false])(
+  'bounds long first attempts even with keepalives (pending headers %s)',
+  async (waitForHeaders) => {
+    const f = await streamingFixture({ longAttempt: 1, waitForHeaders });
+    if (!waitForHeaders) f.send(created);
+    await vi.advanceTimersByTimeAsync(100_000);
+    if (!waitForHeaders) f.send(': heartbeat\n\n' + summary(''));
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(f.fetch.mock.calls[0]![1]?.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await f.completion).toMatchObject({
+      type: 'failed',
+      error: {
+        code: 'timeout',
+        retryable: true,
+        details: { timeoutKind: 'first_output', phase: waitForHeaders ? 'awaiting_headers' : 'stream_idle' },
+      },
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
+
+it.each(['retry', 'reasoning', 'high', 'tool'])('preserves the long stream budget for %s', async (kind) => {
+  const f = await streamingFixture({
+    longAttempt: kind === 'retry' ? 2 : 1,
+    ...(kind === 'high' ? { effort: 'high' } : {}),
+  });
+  f.send(created);
+  await vi.advanceTimersByTimeAsync(107_000);
+  if (kind === 'reasoning') f.send(summary('visible'));
+  if (kind === 'tool')
+    f.send(
+      frame({
+        type: 'response.output_item.added',
+        output_index: 0,
+        item: { type: 'function_call', id: 'item', call_id: 'call', name: 'read', arguments: '' },
+      }),
+    );
+  await vi.advanceTimersByTimeAsync(14_000);
+  expect(f.ended()).toBe(false);
+  f.cancellation.abort();
+  await f.completion;
+  expect(vi.getTimerCount()).toBe(0);
+});
 
 it('aborts a silent stream at the idle limit and clears the total timer', async () => {
   const f = await streamingFixture();

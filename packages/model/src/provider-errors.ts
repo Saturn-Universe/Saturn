@@ -211,9 +211,17 @@ export function providerFailure(
         .join(' ')
         .slice(0, 400),
     );
+  // Responses can report a token limit inside HTTP 200 SSE without Retry-After.
+  const hint =
+    code === 'rate_limit' && diagnostic.code === 'rate_limit_exceeded'
+      ? /\bplease try again in (\d{1,6}(?:\.\d{1,3})?)(ms|s)\b/i.exec(diagnostic.message ?? '')
+      : undefined;
+  const hintMs = hint ? Number(hint[1]) * (hint[2]?.toLowerCase() === 'ms' ? 1 : 1000) : undefined;
   const delay =
     retry === undefined || retry === null
-      ? undefined
+      ? hintMs && hintMs <= 60_000
+        ? hintMs
+        : undefined
       : /^\d+(\.\d+)?$/.test(retry)
         ? Number(retry) * 1000
         : Math.max(0, Date.parse(retry) - Date.now());

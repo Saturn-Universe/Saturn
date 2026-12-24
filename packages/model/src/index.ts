@@ -434,16 +434,31 @@ export function createModelGateway(
     let lease: Lease | undefined;
     let sdkSecrets: readonly string[] | undefined;
     let partialOutput = false;
+    const longFirstAttempt =
+      options.purpose === 'main' && request.attempt === 1 && request.budget.estimatedInputTokens >= 256_000;
+    const effort = request.responsesOptions.reasoning?.effort;
+    if (longFirstAttempt && (!effort || ['none', 'off', 'minimal', 'low', 'medium'].includes(effort))) {
+      timeouts.watchFirstOutput(
+        () =>
+          partialOutput ||
+          !!capture.toolStarted ||
+          !!capture.chatCommitted ||
+          !!capture.usage ||
+          !!capture.outputCompleted ||
+          !!capture.response,
+      );
+    }
     let chat = false;
     const progressEvent = (event: ModelStreamEvent) => {
       if (
-        event.type !== 'activity' ||
-        [
-          'response.function_call_arguments.delta',
-          'response.reasoning_text.delta',
-          'tool-input-delta',
-          'tool-call',
-        ].includes(event.stage)
+        event.type === 'activity'
+          ? [
+              'response.function_call_arguments.delta',
+              'response.reasoning_text.delta',
+              'tool-input-delta',
+              'tool-call',
+            ].includes(event.stage)
+          : !('text' in event) || event.text.length > 0
       )
         partialOutput = true;
       publish(event);
@@ -546,26 +561,26 @@ export function createModelGateway(
           (failed.details?.underlyingCode === undefined &&
             failed.details?.causes?.[0]?.message === 'terminated'));
       // Change transport once in an existing retry slot, never after output or usage.
+      const silent = failed.details?.timeoutKind === 'first_output' && !options.signal.aborted;
       const retryAsJson =
         chat &&
         lease?.single &&
-        options.purpose === 'main' &&
-        request.attempt === 1 &&
-        request.budget.estimatedInputTokens >= 256_000 &&
+        longFirstAttempt &&
         !partial &&
         !capture.usage &&
         !failed.usage &&
-        !timeouts.signal.aborted &&
+        (!timeouts.signal.aborted || silent) &&
         !capture.chatCommitted &&
         failed.retryable &&
-        (failed.details?.phase === 'stream_idle' || failed.details?.phase === 'awaiting_first_frame') &&
-        (socketLost ||
-          (failed.code === 'provider_internal' &&
-            !failure.poolFailure &&
-            (providerCode === 'sse_error' ||
-              providerCode === 'sse_timeout' ||
-              providerCode === 'http_502' ||
-              providerCode === 'http_504')));
+        (silent ||
+          ((failed.details?.phase === 'stream_idle' || failed.details?.phase === 'awaiting_first_frame') &&
+            (socketLost ||
+              (failed.code === 'provider_internal' &&
+                !failure.poolFailure &&
+                (providerCode === 'sse_error' ||
+                  providerCode === 'sse_timeout' ||
+                  providerCode === 'http_502' ||
+                  providerCode === 'http_504')))));
       publish({
         type: 'failed',
         requestId: request.id,
@@ -632,6 +647,8 @@ function startRequestTimeouts(request: ModelRequest, options: ModelInvocationOpt
       Math.max(idleMs, options.timeoutMs),
       request.responsesOptions.reasoning?.effort,
     );
+  let hasOutput: (() => boolean) | undefined;
+  let firstOutput: ReturnType<typeof setTimeout> | undefined;
   let idle: ReturnType<typeof setTimeout> | undefined;
   let total: ReturnType<typeof setTimeout> | undefined;
   let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -656,12 +673,26 @@ function startRequestTimeouts(request: ModelRequest, options: ModelInvocationOpt
     );
   const clear = () => {
     clearTimeout(idle);
+    clearTimeout(firstOutput);
     clearTimeout(total);
     clearTimeout(deadline);
   };
   const onActivity = (nextPhase = phase) => {
     if (signal.aborted) return;
     phase = nextPhase;
+    // Queue time and heartbeats must not consume or extend the first-output budget.
+    const firstOutputMs = 120_000;
+    if (
+      phase === 'awaiting_headers' &&
+      hasOutput &&
+      !firstOutput &&
+      idleMs > firstOutputMs &&
+      totalMs > firstOutputMs
+    ) {
+      firstOutput = setTimeout(() => {
+        if (!hasOutput?.()) expire('first_output', 'Model stream produced no output');
+      }, firstOutputMs);
+    }
     clearTimeout(idle);
     idle = setTimeout(() => expire('idle', 'Model stream idle timeout'), idleMs);
   };
@@ -678,6 +709,9 @@ function startRequestTimeouts(request: ModelRequest, options: ModelInvocationOpt
   return {
     signal,
     onActivity,
+    watchFirstOutput: (received: () => boolean) => {
+      hasOutput = received;
+    },
     details,
     expiresAt,
     checkDeadline: () => {

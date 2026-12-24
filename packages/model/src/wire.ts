@@ -51,6 +51,7 @@ export interface WireCapture {
   usage?: Usage;
   sent: number;
   toolStarted?: boolean;
+  outputCompleted?: boolean;
 }
 interface WireLifecycle {
   readonly promptCacheOnly: boolean;
@@ -498,12 +499,14 @@ function captureSse(
     if (terminal) throw new GatewayError('protocol');
     if (event.item?.type === 'function_call' || event.type.startsWith('response.function_call_arguments.'))
       capture.toolStarted = true;
+    // Some endpoints send a complete reasoning/message item without deltas.
+    if (event.type === 'response.output_item.done' && event.item) capture.outputCompleted = true;
     receivedFrame = true;
     lifecycle.onActivity('stream_idle');
     if (
       event.type === 'response.output_item.added' ||
       event.type === 'response.function_call_arguments.delta' ||
-      event.type === 'response.reasoning_text.delta' ||
+      (event.type === 'response.reasoning_text.delta' && !!event.delta) ||
       event.type === 'response.in_progress' ||
       event.type === 'response.created'
     )

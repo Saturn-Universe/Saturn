@@ -1716,7 +1716,7 @@ export interface ModelError {
 export interface ModelFailureDetails {
   readonly phase: 'queued' | 'dns' | 'connect' | 'awaiting_headers' | 'awaiting_first_frame' | 'stream_idle';
   readonly elapsedMs: number;
-  readonly timeoutKind?: 'idle' | 'total' | 'deadline';
+  readonly timeoutKind?: 'idle' | 'total' | 'deadline' | 'first_output';
   readonly underlyingCode?: string;
   readonly causes?: readonly { readonly code?: string; readonly message: string }[];
 }

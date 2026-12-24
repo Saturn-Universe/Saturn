@@ -64,3 +64,18 @@ it('filters credentials, authorization, URLs and control characters before limit
   );
   expect(diagnostic.message).not.toMatch(/credential|private|unconfigured-key|sk-proj|[\p{Cc}\p{Cf}]/u);
 });
+
+it.each([
+  ['750ms', undefined, 750],
+  ['8.25s', undefined, 8250],
+  ['8.25s', '13', 13000],
+  ['600s', undefined, undefined],
+  ['20 minutes', undefined, undefined],
+] as const)('honors bounded rate limit hints (%s) after Retry-After (%s)', (hint, retry, expected) => {
+  const failure = providerFailure(
+    { type: 'tokens', code: 'rate_limit_exceeded', message: 'Please try again in ' + hint + '.' },
+    retry ? { retry } : {},
+  );
+  expect(failure.error.code).toBe('rate_limit');
+  expect(failure.error.retryAfterMs).toBe(expected);
+});
