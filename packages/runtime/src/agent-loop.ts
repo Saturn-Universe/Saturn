@@ -1,5 +1,6 @@
 import {
   BudgetError,
+  ContextWindowError,
   contextCompactionThreshold,
   defaultModelTotalTimeoutMs,
   DEFAULT_SUBAGENT_WALL_TIME_MS,
@@ -1046,7 +1047,8 @@ export function createAgentLoop(d: AgentLoopDependencies) {
               options,
               deadline,
               canReadToolResults:
-                initialAssembly?.tools.some((tool) => tool.canonicalName === 'read_tool_result') ?? false,
+                initialAssembly?.tools.some((tool) => tool.canonicalName === 'read_tool_result') ??
+                (initial.error instanceof ContextWindowError && initial.error.canReadToolResults),
             },
           }
         : undefined;
@@ -1172,8 +1174,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
               presentToolResult: await d.composer.toolResultPresentation(
                 contextInput,
                 pressure.window,
-                initialAssembly?.tools.some(({ canonicalName }) => canonicalName === 'read_tool_result') ??
-                  false,
+                autoInput.canReadToolResults,
               ),
             }
           : {}),

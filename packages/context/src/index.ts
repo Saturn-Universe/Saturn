@@ -1,5 +1,6 @@
 import {
   BudgetError,
+  ContextWindowError,
   BACKGROUND_CONTEXT_PREFIX,
   hasStableCompactTools,
   isCompactToolSet,
@@ -421,6 +422,7 @@ export function createContextComposer(
       }
     }
     const tools = contributions.flatMap((c) => c.tools);
+    const canReadToolResults = tools.some((tool) => tool.canonicalName === 'read_tool_result');
     unique([...prompt.map((section) => section.id), ...background.map((section) => section.id)], 'section');
     unique(
       tools.map((tool) => tool.canonicalName),
@@ -548,7 +550,7 @@ export function createContextComposer(
           if (error instanceof ContinuationBudgetError) {
             if (tokenBudget && error.requiredTokens <= windowInputTokens)
               throw runTokenError(error.requiredTokens);
-            throw new ContinuationBudgetError(error.requiredTokens, windowInputTokens);
+            throw new ContinuationBudgetError(error.requiredTokens, windowInputTokens, canReadToolResults);
           }
           throw error;
         });
@@ -558,12 +560,12 @@ export function createContextComposer(
         if (!trimmed) {
           if (tokenBudget && result.requiredTokens <= windowInputTokens)
             throw runTokenError(result.requiredTokens);
-          throw new BudgetError('CONTEXT_BUDGET_EXCEEDED', {
-            resource: 'context',
-            used: 0,
-            max: windowInputTokens,
-            required: result.requiredTokens,
-          });
+          throw new ContextWindowError(
+            'CONTEXT_BUDGET_EXCEEDED',
+            result.requiredTokens,
+            windowInputTokens,
+            canReadToolResults,
+          );
         }
         prompt = trimmed.prompt;
         background = trimmed.background;

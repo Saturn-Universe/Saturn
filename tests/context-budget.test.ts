@@ -388,3 +388,29 @@ it.each([
     }
   },
 );
+
+it.each([false, true])(
+  'preserves the actual result access policy on budget errors (%s)',
+  async (canReadToolResults) => {
+    const providers = createBuiltinProviders(
+      canReadToolResults
+        ? [
+            {
+              canonicalName: 'read_tool_result',
+              wireName: 'read_tool_result',
+              description: 'Read retained result',
+              version: '1',
+              inputSchema: { type: 'object' },
+            },
+          ]
+        : [],
+    );
+    await expect(
+      composer(snapshot(), capabilities, providers, {
+        async estimate() {
+          return { inputTokens: 1000000, accuracy: 'conservative_estimate' };
+        },
+      }).assemble(request),
+    ).rejects.toMatchObject({ code: 'CONTEXT_BUDGET_EXCEEDED', canReadToolResults });
+  },
+);

@@ -51,7 +51,7 @@ type SavedSummary = SummaryScope &
 export class CompactionCache {
   private readonly entries = new Map<
     AgentSessionId,
-    SavedSummary & { expires: number; timer: ReturnType<typeof setTimeout> }
+    SavedSummary & { expires: number; activeUntil: number; timer: ReturnType<typeof setTimeout> }
   >();
 
   constructor(
@@ -69,7 +69,13 @@ export class CompactionCache {
     if (this.entries.size >= this.capacity) this.delete(this.entries.keys().next().value!);
     const timer = setTimeout(() => this.delete(id), ttl);
     timer.unref();
-    this.entries.set(id, { ...entry, timer, expires: performance.now() + ttl });
+    const now = performance.now();
+    this.entries.set(id, {
+      ...entry,
+      timer,
+      expires: now + ttl,
+      activeUntil: now + Math.min(60_000, this.ttlMs),
+    });
   }
 
   get(id: AgentSessionId): SavedSummary | undefined {
@@ -79,6 +85,17 @@ export class CompactionCache {
       return;
     }
     return entry;
+  }
+
+  // A matching foreground request reached pressure. Give already dispatched
+  // work one bounded grace period, never a sliding lease or another attempt.
+  claim(id: AgentSessionId, candidate: SavedSummary) {
+    const entry = this.entries.get(id);
+    if (entry !== candidate || !('work' in entry) || entry.activeUntil <= entry.expires) return;
+    clearTimeout(entry.timer);
+    entry.expires = entry.activeUntil;
+    entry.timer = setTimeout(() => this.delete(id), Math.max(0, entry.expires - performance.now()));
+    entry.timer.unref();
   }
 
   delete(id: AgentSessionId) {
@@ -242,6 +259,7 @@ export class BackgroundCompaction {
   async ready(deps: Dependencies, input: Input) {
     const session = input.route.agentSessionId;
     const cached = this.cached(deps, input);
+    if (cached && 'work' in cached && input.contextWindow > 256_000) this.cache.claim(session, cached);
     if (cached && 'candidate' in cached) {
       this.cache.delete(session);
       const result = await commitAutoCompaction(

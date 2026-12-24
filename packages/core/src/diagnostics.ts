@@ -19,6 +19,18 @@ export class BudgetError extends RuntimeError {
   }
 }
 
+/** Preserve the actual tool policy even when no assembly fits the window. */
+export class ContextWindowError extends BudgetError {
+  constructor(
+    code: 'CONTEXT_BUDGET_EXCEEDED' | 'CONTINUATION_BUDGET_EXCEEDED',
+    readonly requiredTokens: number,
+    readonly allowedTokens: number,
+    readonly canReadToolResults: boolean,
+  ) {
+    super(code, { resource: 'context', used: 0, max: allowedTokens, required: requiredTokens });
+  }
+}
+
 export function reportDiagnostic(
   logger: LoggerPort,
   error: unknown,

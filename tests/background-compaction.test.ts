@@ -216,3 +216,49 @@ it('allows foreground hard recovery when prewarming is disabled', async () => {
   await worker.compact(deps, disabled);
   expect(autoCompactSurface).toHaveBeenCalledOnce();
 });
+
+it.each([false, true])(
+  'allows only demanded work extra time with a fixed upper bound (late=%s)',
+  async (late) => {
+    vi.useFakeTimers();
+    const worker = new BackgroundCompaction();
+    try {
+      const first = { ...input, binding, contextWindow: 1_000_000, canReadToolResults: true };
+      const second = { ...first, turnId: 'second' as TurnId };
+      const traced = {
+        ...deps,
+        prewarmTrace: { operationId: () => 'op', carry: () => true, finish: async () => {} },
+      };
+      vi.mocked(prepareAutoCompaction).mockImplementation(
+        () =>
+          new Promise((resolve) =>
+            setTimeout(() => resolve({ prepared: true, candidate }), late ? 61_000 : 47_000),
+          ),
+      );
+      vi.mocked(commitAutoCompaction).mockResolvedValue({
+        compacted: true,
+        compactionId: 'ok',
+        boundary: 'turn',
+        halvings: 0,
+        replacedCount: 2,
+      });
+      worker.warm(traced, first, 760_000, 780_000);
+      const signal = vi.mocked(prepareAutoCompaction).mock.calls[0]![1].signal;
+      worker.finish(route.agentSessionId, turnId, true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await worker.ready(traced, second)).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(35_000);
+      expect(signal.aborted).toBe(false);
+      expect(await worker.ready(traced, second)).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(17_000);
+      const result = await worker.ready(traced, second);
+      expect(signal.aborted).toBe(late);
+      expect(result?.compacted ?? false).toBe(!late);
+      expect(prepareAutoCompaction).toHaveBeenCalledOnce();
+      expect(commitAutoCompaction).toHaveBeenCalledTimes(late ? 0 : 1);
+    } finally {
+      worker.close();
+      vi.useRealTimers();
+    }
+  },
+);

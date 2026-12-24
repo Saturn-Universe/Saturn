@@ -1,7 +1,7 @@
 import {
   BACKGROUND_CONTEXT_PREFIX,
   ENDED_HISTORY_CONTEXT_PREFIX,
-  BudgetError,
+  ContextWindowError,
   canonicalJson,
   pruneEmergencyToolOutcome,
   pruneToolOutcome,
@@ -64,17 +64,9 @@ type HistoryEncoding = AttachmentEncoding & {
   toolImageBudget: { remainingBytes: number };
 };
 
-export class ContinuationBudgetError extends BudgetError {
-  constructor(
-    readonly requiredTokens: number,
-    readonly allowedTokens: number,
-  ) {
-    super('CONTINUATION_BUDGET_EXCEEDED', {
-      resource: 'context',
-      used: 0,
-      max: allowedTokens,
-      required: requiredTokens,
-    });
+export class ContinuationBudgetError extends ContextWindowError {
+  constructor(requiredTokens: number, allowedTokens: number, canReadToolResults = false) {
+    super('CONTINUATION_BUDGET_EXCEEDED', requiredTokens, allowedTokens, canReadToolResults);
   }
 }
 
@@ -445,7 +437,8 @@ export function createHistoryBuilder(d: {
             for (const turn of optionalTurns) selected.add(turn);
             continue;
           }
-          if (chain) throw new ContinuationBudgetError(estimate.inputTokens, allowedTokens);
+          if (chain)
+            throw new ContinuationBudgetError(estimate.inputTokens, allowedTokens, canReadRetainedResult);
           return { status: 'over_budget', requiredTokens: estimate.inputTokens, allowedTokens };
         }
         selected.delete(optional);
