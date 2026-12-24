@@ -1303,3 +1303,72 @@ it('keeps explicit user restrictions across model omissions and a second handoff
   }
   expect(b.summary.match(/Earlier user restrictions/g)).toHaveLength(1);
 });
+
+it('skips small historical prewarms without disabling foreground recovery or counting a carried handoff as savings', async () => {
+  const previous = item(1, COMPACTION_SUMMARY_MARKER + '\n' + 'carried '.repeat(6000));
+  const items = [
+    previous,
+    reviewItem(2, 'small', 'diagnostics '.repeat(240)),
+    reviewItem(3, 'small', 'Done.', 'assistant'),
+    item(4, 'tail', 'assistant'),
+  ];
+  const surface: SessionSurface = {
+    agentSessionId: route.agentSessionId,
+    projectionVersion: 1,
+    lastStreamSeq: 9,
+    throughPosition: '9' as EventPosition,
+    generation: 1,
+    items,
+    groups: [],
+    pendingRequestIds: [],
+    continuations: [],
+  };
+  const d = generator([{ finishReason: 'stop', text: 'Done.', data: packet('Prior', 'Done.') }], {
+    contextWindow: 1_000_000,
+  });
+  const deps = {
+    ...d,
+    surface: { read: async () => surface },
+    state: { turn: async () => ({ status: 'running' }) } as never,
+  };
+  const input = {
+    ...summaryInput(items),
+    route,
+    contextWindow: 934_400,
+    options: { minRecentSteps: 1, tailWindowRatio: 0 },
+  };
+  expect(await prepareAutoCompaction(deps, { ...input, speculative: true })).toMatchObject({
+    prepared: false,
+    reason: 'no_safe_prefix',
+  });
+  expect(d.generate).not.toHaveBeenCalled();
+  expect(await prepareAutoCompaction(deps, input)).toMatchObject({ prepared: true });
+  expect(d.generate).toHaveBeenCalledOnce();
+});
+
+it('fits more complete sources by packing records and sizes exactly the prompt dispatched', async () => {
+  const logs = Array.from(
+    { length: 4500 },
+    (_, i) => 'region=west worker=' + i + ' queue_ms=90 success=' + (i === 9 ? 'false' : 'true'),
+  ).join('\n');
+  const items = [
+    reviewItem(1, 'large', logs + '\nDo not upload.\n' + logs),
+    reviewItem(2, 'large', 'checked', 'assistant'),
+    reviewItem(3, 'second', 'correction: keep version 85'),
+  ];
+  const d = generator(
+    [{ finishReason: 'stop', text: 'verified', data: packet('failed worker 9', 'version 85') }],
+    { contextWindow: 100_000 },
+  );
+  const result = await generateCompactionSummary(d, summaryInput(items));
+  if (!result.ok) throw new Error(result.reason);
+  expect(result.plan.items).toEqual(items);
+  expect(result.plan.halvings).toBe(0);
+  expect(result.plan.transcript).toContain('west 9 90 false');
+  expect(result.plan.transcript).toContain('Do not upload.');
+  expect(result.summary).toContain('version 85');
+  expect(result.summary).toContain('Do not upload.');
+  const request = d.generate.mock.calls[0]![0];
+  expect(JSON.stringify(request.responses.fullInput)).toContain('exactly 2 sources');
+  expect(result.plan.estimatedTokens).toBe(estimateResponsesInputTokens(request));
+});

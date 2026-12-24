@@ -1115,9 +1115,14 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       return Math.max(calibrated(assembly), reportedInput - savings);
     };
 
+    const warm = (assembly: ContextAssembly, used: number) => {
+      if (!autoInput) return;
+      const historyPressure = assembly.omittedMessageIds.length > 0 || lastResponded !== undefined;
+      background.warm(trace.deps(d, 'prewarm'), autoInput, used, threshold, historyPressure);
+    };
     const initialUsed = estimatedInput(initialAssembly);
     if (!overflow && initialAssembly && initialUsed < threshold) {
-      if (autoInput) background.warm(trace.deps(d, 'prewarm'), autoInput, initialUsed, threshold);
+      warm(initialAssembly, initialUsed);
       return initialAssembly;
     }
 
@@ -1156,8 +1161,10 @@ export function createAgentLoop(d: AgentLoopDependencies) {
             current.assembly &&
             estimatedInput(current.assembly) < threshold &&
             !predictedOverflow(current.assembly)
-          )
+          ) {
+            warm(current.assembly, estimatedInput(current.assembly));
             return current.assembly;
+          }
         }
       }
     }
@@ -1218,7 +1225,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       }
       if (!overflow && current.assembly && !predictedOverflow(current.assembly)) {
         if (!local.compacted && estimatedInput(current.assembly) >= threshold)
-          background.warm(trace.deps(d, 'prewarm'), autoInput, estimatedInput(current.assembly), threshold);
+          warm(current.assembly, estimatedInput(current.assembly));
         return current.assembly;
       }
       const smaller = reduced(current.assembly);

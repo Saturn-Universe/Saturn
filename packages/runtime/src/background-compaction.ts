@@ -198,7 +198,7 @@ export class BackgroundCompaction {
     return { timing, projected: projected * steps };
   }
 
-  warm(deps: Dependencies, input: Input, used: number, threshold: number): void {
+  warm(deps: Dependencies, input: Input, used: number, threshold: number, historyPressure = false): void {
     if (
       this.lifetime.signal.aborted ||
       this.cached(deps, input) ||
@@ -216,7 +216,11 @@ export class BackgroundCompaction {
     const lead = observation
       ? Math.min(256_000, Math.floor(threshold / 3), Math.max(baseline, observation.projected))
       : baseline;
-    if (used < threshold - lead) return;
+    // Optional history can fall out before the assembled request crosses
+    // the threshold. A long tool chain can also keep growing in tiny steps
+    // after a large jump. Let the next requests overlap useful preparation.
+    const early = adaptive && historyPressure && used >= threshold * 0.7;
+    if (!early && used < threshold - lead) return;
     const previous = this.pending.get(session);
     if (
       previous?.turnId === input.turnId &&
@@ -228,7 +232,7 @@ export class BackgroundCompaction {
     if (previous) this.clear(session, previous.turnId);
     const controller = new AbortController();
     const signal = AbortSignal.any([input.signal, controller.signal]);
-    const result = prepareAutoCompaction(deps, { ...input, signal }).catch(() => {
+    const result = prepareAutoCompaction(deps, { ...input, signal, speculative: true }).catch(() => {
       if (!signal.aborted) deps.logger?.info({ runId: input.route.runId }, 'Background compaction failed');
       return undefined;
     });

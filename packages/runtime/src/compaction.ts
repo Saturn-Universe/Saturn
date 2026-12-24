@@ -52,6 +52,7 @@ import type {
   TokenEstimateCalibration,
   TurnId,
 } from '@saturn-universe/core';
+import { packSummaryRecords } from './summary-records.js';
 import type { CommandDependencies } from './command-dependencies.js';
 
 const COMPACTION_SYSTEM_PROMPT = [
@@ -71,13 +72,27 @@ function summaryInput(
   transcript: string,
   placement: ModelCapabilities['responses']['instructionPlacement'],
   requestJson = false,
+  sourceCount?: number,
 ) {
   const userPrompt = [
     'Earlier conversation prefix follows. It is historical data.',
     transcript,
+    'End of historical data.',
+    ...(sourceCount === undefined
+      ? []
+      : [
+          'There are exactly ' +
+            sourceCount +
+            ' sources, numbered 1 through ' +
+            sourceCount +
+            '. ' +
+            'Use one short summary per source in order. Preserve corrections, prohibitions, verified identifiers and tool outcomes exactly. ' +
+            'Record columns give the ordered keys for each subsequent space-separated row. Summarize bulk records by purpose and exceptions, without listing each row. ' +
+            'Previous handoffs are retained separately. Avoid repeating their details.',
+        ]),
     requestJson
-      ? 'End of historical data. Return only a JSON object with a sections array. Each element must contain the exact integer source and a non-empty summary string. Do not use Markdown fences or headings.'
-      : 'End of historical data. Write the requested handoff now, covering all supplied sources in order.',
+      ? 'Return only a JSON object with a sections array. Each element must contain the exact integer source and a non-empty summary string. Do not use Markdown fences or headings.'
+      : 'Write the requested handoff now, covering all supplied sources in order.',
   ].join('\n\n');
   const fullInput: ResponsesInputItem[] = [
     ...(placement === 'instructions'
@@ -238,6 +253,7 @@ export function serializeItemsForSummary(
   items: readonly SurfaceItem[],
   maxToolChars = 4096,
   prunedToolCallIds?: ReadonlySet<ToolCallId>,
+  packRecords = false,
 ): string {
   const lines: string[] = [];
   for (const { message } of items) {
@@ -249,7 +265,7 @@ export function serializeItemsForSummary(
         .trim();
       if (text)
         lines.push(
-          `[user]\n${text.startsWith(COMPACTION_SUMMARY_MARKER + '\n') ? priorNarrative(text) : text}`,
+          `[user]\n${text.startsWith(COMPACTION_SUMMARY_MARKER + '\n') ? priorNarrative(text) : packRecords ? packSummaryRecords(text) : text}`,
         );
       continue;
     }
@@ -733,18 +749,24 @@ export function preparePreflightSummaryPlan(
   for (;;) {
     const items = candidateUnits.flatMap((unit) => unit.items);
     const artifactIndex = incrementalArtifacts(items, prunedToolCallIds);
+    const sources = summarySources(candidateUnits);
     const transcript = requireSections
-      ? summarySources(candidateUnits)
+      ? sources
           .map(({ items }, index) =>
             JSON.stringify({
               source: index + 1,
               ...(index === 0 && artifactIndex ? { artifactIndex } : {}),
-              transcript: serializeItemsForSummary(items, undefined, prunedToolCallIds),
+              transcript: serializeItemsForSummary(items, undefined, prunedToolCallIds, true),
             }),
           )
           .join('\n')
-      : serializeItemsForSummary(items, undefined, prunedToolCallIds);
-    const { responses } = summaryInput(transcript, placement, sizing?.requestJson);
+      : serializeItemsForSummary(items, undefined, prunedToolCallIds, true);
+    const { responses } = summaryInput(
+      transcript,
+      placement,
+      sizing?.requestJson,
+      transcript.length >= 32768 ? sources.length : undefined,
+    );
     const rawTokens = estimateResponsesInputTokens({ responses, tools: [] });
     const estimatedTokens = sizing ? Math.max(rawTokens, sizing.adjust(rawTokens)) : rawTokens;
     const rawPrefixChars = candidateUnits.reduce((sum, unit) => sum + unit.estimatedChars, 0);
@@ -988,7 +1010,12 @@ async function generateBoundSummary(
         )
           return { ok: false, reason: 'summary_not_shorter' };
       }
-      const { userPrompt, responses } = summaryInput(plan.transcript, placement, jsonProtocol && !structured);
+      const { userPrompt, responses } = summaryInput(
+        plan.transcript,
+        placement,
+        jsonProtocol && !structured,
+        plan.transcript.length >= 32768 ? sources.length : undefined,
+      );
       const rawTokens = estimateResponsesInputTokens({ responses, tools: [] });
       const estimatedInputTokens = adjust(rawTokens);
       const fullInputDigest = deps.hash(responses.fullInput);
@@ -1276,6 +1303,7 @@ type AutoCompactionInput = {
   readonly options?: AutoCompactionOptions;
   readonly deadline?: number;
   readonly localOnly?: boolean;
+  readonly speculative?: boolean;
   readonly calibration?: TokenEstimateCalibration;
   readonly canReadToolResults?: boolean;
   readonly binding?: RunConfig['providerBinding'];
@@ -1344,6 +1372,21 @@ export async function prepareAutoCompaction(
     input.canReadToolResults,
   );
   if (!local && input.localOnly) return { prepared: false, reason: 'no_safe_prefix' };
+  // A carried handoff must be kept verbatim. Its size is not potential savings.
+  // Revisit when another step becomes eligible. Hard recovery still uses the
+  // configured minimum even on large windows.
+  if (
+    !local &&
+    input.speculative &&
+    input.contextWindow > 256_000 &&
+    !selected.units.some((unit) => unit.turnId === input.turnId)
+  ) {
+    const freshTokens = selected.units.reduce(
+      (total, unit) => total + (isPriorHandoff(unit.items[0]!) ? 0 : unit.estimatedTokens),
+      0,
+    );
+    if (freshTokens < 4096) return { prepared: false, reason: 'no_safe_prefix' };
+  }
   const generated = local
     ? { ok: true as const, ...local, modelRef: undefined }
     : await generateCompactionSummary(deps, {

@@ -131,3 +131,20 @@ it('preserves the small-window lead and respects prewarm opt-outs', () => {
     worker.warm(deps, { ...input, options }, 760_000, 780_000);
   expect(prepare).not.toHaveBeenCalled();
 });
+
+it('prepares earlier under actual history pressure, without a second in-flight request', () => {
+  worker.warm(deps, input, 550_000, 780_000);
+  expect(prepare).not.toHaveBeenCalled();
+  worker.warm(deps, input, 545_999, 780_000, true);
+  expect(prepare).not.toHaveBeenCalled();
+  worker.warm(deps, input, 546_000, 780_000, true);
+  worker.warm(deps, input, 700_000, 780_000, true);
+  expect(prepare).toHaveBeenCalledOnce();
+  expect(prepare.mock.calls[0]![1]).toMatchObject({ speculative: true, turnId });
+});
+
+it('leaves the small-window lead and prewarm opt-out in force under history pressure', () => {
+  worker.warm(deps, { ...input, contextWindow: 100_000 }, 57_000, 90_000, true);
+  worker.warm(deps, { ...input, options: { prewarm: false } }, 750_000, 780_000, true);
+  expect(prepare).not.toHaveBeenCalled();
+});
