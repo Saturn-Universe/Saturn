@@ -24,6 +24,7 @@ import type {
 import {
   canonicalJson,
   compactToolSetVersion,
+  estimateResponsesInputTokens,
   slimModelRequest,
   slimResponsesPlan,
 } from '@saturn-universe/core';
@@ -739,6 +740,7 @@ it('blocks pending groups, preserves native ordering, freezes active prefix and 
       active: true,
       callBindings: [],
       selectedMessageIds: initial.selectedMessageIds,
+      usage: { inputTokens: 860238, outputTokens: 369, accuracy: 'reported' },
       requestPlan: slimResponsesPlan(initial.responses, initial.messages),
       state: {
         version: 1,
@@ -756,6 +758,29 @@ it('blocks pending groups, preserves native ordering, freezes active prefix and 
       },
     },
   ];
+  const measured = builder({
+    async estimate(value) {
+      expect(value.replay?.unchangedConfiguration).toBe(true);
+      return { inputTokens: estimateResponsesInputTokens(value), accuracy: 'conservative_estimate' };
+    },
+  });
+  const large = {
+    ...historyInput(s),
+    budget: {
+      contextWindow: 1_000_000,
+      maxInputTokens: 934400,
+      outputReserve: 64_000,
+      safetyMargin: 1600,
+    },
+  };
+  const fitted = await measured.build(large);
+  expect(fitted.status === 'ready' && fitted.estimate.inputTokens).toBe(877043);
+  await expect(
+    measured.build({
+      ...large,
+      budget: { ...large.budget, maxInputTokens: 877042 },
+    }),
+  ).rejects.toMatchObject({ code: 'CONTINUATION_BUDGET_EXCEEDED' });
   const next = await builder().build(historyInput(s));
   expect(next.status).toBe('ready');
   if (next.status !== 'ready') return;
@@ -1041,3 +1066,24 @@ it.each(['vision', 'text-only', 'legacy', 'capped', 'pruned', 'durable'] as cons
     }
   },
 );
+
+it('bounds only measured prefix drift and charges every new item', () => {
+  const cost = (inputTokens: number, unchanged: boolean, estimated = false, text = '') =>
+    estimateResponsesInputTokens({
+      tools: [],
+      responses: {
+        fullInput: text ? [{ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }] : [],
+      },
+      replay: {
+        inputCount: 0,
+        outputStart: 0,
+        ...(unchanged ? { unchangedConfiguration: true as const } : {}),
+        usage: { inputTokens, outputTokens: 1, accuracy: estimated ? 'estimated' : 'reported' },
+      },
+    });
+  expect(cost(50_000, true)).toBe(cost(50_000, false));
+  expect(cost(860_238, true, true)).toBe(cost(860_238, false));
+  expect(cost(860_238, false)).toBe(946_295);
+  expect(cost(860_238, true)).toBe(876_655);
+  expect(cost(860_238, true, false, 'extra output '.repeat(500))).toBeGreaterThan(cost(860_238, true));
+});

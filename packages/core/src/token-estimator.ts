@@ -176,9 +176,16 @@ export function estimateResponsesInputTokens({
     const replayedOutput = items.slice(replay.outputStart, replay.inputCount);
     const framing = replayedOutput.length * 10;
     const visibleOutput = replayedOutput.reduce((sum, item) => sum + itemTokens(item), 0);
-    // Previous reported input includes the unchanged instructions and tool schemas.
+    // On a verified append the provider already counted the entire prefix. Bound
+    // drift on that measurement, while still charging the full output and suffix.
+    const previous = replay.usage.inputTokens;
+    const padded = Math.ceil(previous * 1.1);
+    const prefix =
+      replay.unchangedConfiguration && replay.usage.accuracy === 'reported'
+        ? Math.min(padded, previous + 16_384)
+        : padded;
     return (
-      Math.ceil(replay.usage.inputTokens * 1.1) +
+      prefix +
       Math.max(replay.usage.outputTokens + framing, visibleOutput) +
       32 +
       items.slice(replay.inputCount).reduce((sum, item) => sum + itemTokens(item), 0)

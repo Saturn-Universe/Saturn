@@ -364,6 +364,11 @@ export function createHistoryBuilder(d: {
                 replay: {
                   inputCount: latestSource.inputStart + latestSource.inputCount,
                   outputStart: latestSource.inputStart,
+                  ...(chain &&
+                  latest?.responseEventId === latestSource.responseEventId &&
+                  latest.requestPlan.configurationDigest === responses.configurationDigest
+                    ? { unchangedConfiguration: true as const }
+                    : {}),
                   usage,
                 },
               }

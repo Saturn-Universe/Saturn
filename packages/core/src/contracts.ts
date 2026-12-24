@@ -1392,6 +1392,8 @@ export interface TokenCounter {
     readonly replay?: {
       readonly inputCount: number;
       readonly outputStart: number;
+      /** The verified native prefix also has identical instructions and tool schemas. */
+      readonly unchangedConfiguration?: true;
       readonly usage: Usage;
     };
     readonly opaqueReasoningBounds?: ReadonlyMap<number, number>;
