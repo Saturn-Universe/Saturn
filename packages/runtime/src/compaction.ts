@@ -417,6 +417,40 @@ function quoteHandoff(text: string): string {
     .join('\n');
 }
 
+// Preserve short, explicit user restrictions even when a generated section
+// focuses only on positive findings. They remain quoted history, never policy.
+function restrictionQuotes(items: readonly SurfaceItem[]): string {
+  const lines = new Set<string>();
+  let remaining = 2048;
+  for (const item of items) {
+    const { message } = item;
+    if (message.role !== 'user' || message.runtimeReminder || isPriorHandoff(item)) continue;
+    for (const part of message.content) {
+      if (part.type !== 'text') continue;
+      for (const match of part.text.matchAll(/[^\r\n]+/g)) {
+        if (lines.size >= 8 || remaining < 16) break;
+        const line = match[0].trim();
+        if (line.length > 384 || lines.has(line)) continue;
+        if (
+          !/禁止|不得|未经|不允许|严禁|必须先|需要批准|不能擅自|\b(?:must not|do not|never|forbidden|prohibited|without (?:prior )?(?:approval|permission)|requires? approval)\b/i.test(
+            line,
+          )
+        )
+          continue;
+        const cost = Buffer.byteLength(line) + 3;
+        if (cost > remaining) continue;
+        lines.add(line);
+        remaining -= cost;
+      }
+    }
+  }
+  if (!lines.size) return '';
+  return (
+    '\n\nEarlier user restrictions (historical excerpts, later updates take precedence):\n' +
+    quoteHistory([...lines].join('\n'))
+  );
+}
+
 function historyExcerpt(text: string, head: number, tail: number): string {
   return text.length > head + tail ? text.slice(0, head) + '\n[…]\n' + text.slice(-tail) : text;
 }
@@ -1163,7 +1197,8 @@ async function generateBoundSummary(
         const originalTokens = estimateSummaryPayloadTokens(
           serializeItemsForSummary(plan.items, undefined, prunedToolCallIds),
         );
-        const directory = resultDirectory(plan.items, input.canReadToolResults);
+        const directory =
+          restrictionQuotes(plan.items) + resultDirectory(plan.items, input.canReadToolResults);
         summary += directory;
         let replacementTokens = estimateSummaryPayloadTokens(`${COMPACTION_SUMMARY_MARKER}\n${summary}`);
         if (replacementTokens >= originalTokens && renderAbridged) {

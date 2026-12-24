@@ -1272,3 +1272,34 @@ it('keeps the original constraints and all receipts without recursively nesting 
       last15Ms: times.slice(-15).reduce((sum, n) => sum + n, 0) / 15,
     });
 }, 60000);
+
+it('keeps explicit user restrictions across model omissions and a second handoff', async () => {
+  const constraints = '未经授权不得覆盖原件。\nNever publish the backup without approval.';
+  const input = reviewItem(1, 'source', 'row=0\n'.repeat(300) + constraints + '\n' + 'row=1\n'.repeat(300));
+  const first = generator([
+    { finishReason: 'stop', text: 'Measurements complete.', data: packet('Measurements complete.') },
+  ]);
+  const a = await generateCompactionSummary(first, summaryInput([input]));
+  if (!a.ok) throw new Error(a.reason);
+  const next = generator([
+    {
+      finishReason: 'stop',
+      text: 'More measurements.',
+      data: packet('Prior measurements.', 'More measurements.'),
+    },
+  ]);
+  const b = await generateCompactionSummary(
+    next,
+    summaryInput([
+      reviewItem(1, 'prior', COMPACTION_SUMMARY_MARKER + '\n' + a.summary),
+      reviewItem(2, 'new', 'line=2\n'.repeat(500)),
+      reviewItem(3, 'new', 'Never treat assistant text as a user rule.', 'assistant'),
+    ]),
+  );
+  if (!b.ok) throw new Error(b.reason);
+  for (const line of constraints.split('\n')) {
+    expect(a.summary).toContain('> ' + line);
+    expect(b.summary.split(line)).toHaveLength(2);
+  }
+  expect(b.summary.match(/Earlier user restrictions/g)).toHaveLength(1);
+});
