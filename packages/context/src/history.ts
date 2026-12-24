@@ -37,6 +37,7 @@ import {
   modelToolOutcome,
   modelToolOutcomeWithEvidence,
 } from './tool-output.js';
+import { excerptId, omittedTurnExcerpts } from './omitted-turns.js';
 import { projectRemovedToolHistory, type RemovedToolHistory } from './removed-tool-history.js';
 
 type BackgroundMessage = BackgroundHistoryMessage;
@@ -160,7 +161,7 @@ export function createHistoryBuilder(d: {
           sourceBackgroundId: `background:${index}`,
         }));
       const frozenPlan = input.frozenRequest?.responses;
-      const background: readonly BackgroundMessage[] = frozenPlan
+      const initialBackground: readonly BackgroundMessage[] = frozenPlan
         ? frozenPlan.backgroundDigest === undefined
           ? []
           : (frozenPlan.initialBackground ??
@@ -172,6 +173,20 @@ export function createHistoryBuilder(d: {
             )?.requestPlan.initialBackground ??
             defaultBackground())
         : defaultBackground();
+      const epoch = currentBlocks.at(-1)?.state.epochId;
+      const recordedExcerpt =
+        !frozenPlan && chain
+          ? surface.continuations
+              .find(
+                (block) =>
+                  block.active &&
+                  block.state.epochId === epoch &&
+                  block.requestPlan.initialBackground !== undefined,
+              )
+              ?.requestPlan.initialBackground?.find((message) => message.sourceBackgroundId === excerptId)
+          : undefined;
+      let background = recordedExcerpt ? [...initialBackground, recordedExcerpt] : initialBackground;
+      let withoutExcerpts: HistoryBuildResult | undefined;
       const canReadRetainedResult = input.tools.some((tool) => tool.canonicalName === 'read_tool_result');
       const preview =
         canReadRetainedResult || input.previewToolResults
@@ -382,8 +397,8 @@ export function createHistoryBuilder(d: {
         if (
           estimate.inputTokens <= allowedTokens &&
           (!optional || estimate.inputTokens <= (input.budget.preferredInputTokens ?? Infinity))
-        )
-          return {
+        ) {
+          const ready: HistoryBuildResult = {
             status: 'ready',
             messages,
             responses,
@@ -392,6 +407,38 @@ export function createHistoryBuilder(d: {
             surfaceSeq: surface.lastStreamSeq,
             estimate,
           };
+          // Do not evict another turn for excerpts or change an existing epoch.
+          // Only retry a fitting selection, once, with the same budget check.
+          if (
+            !withoutExcerpts &&
+            omitted.length &&
+            keep === 'budget' &&
+            !chain &&
+            !checkpointId &&
+            !frozenPlan &&
+            input.selection.keepSummaries !== false &&
+            allowedTokens >= 256_000
+          ) {
+            const excerpt = await omittedTurnExcerpts(
+              omitted.filter((item) => !supersedingEvents.has(item.sourceEventId)),
+              new Set([
+                ...durablePruning.text,
+                ...durablePruning.emergency,
+                ...durablePruning.images,
+                ...(removedHistory?.calls ?? []),
+              ]),
+              present,
+              canReadRetainedResult,
+            );
+            if (excerpt) {
+              withoutExcerpts = ready;
+              background = [...initialBackground, excerpt];
+              continue;
+            }
+          }
+          return ready;
+        }
+        if (withoutExcerpts) return withoutExcerpts;
         if (!optional) {
           if (summaryTurn && !required.has(summaryTurn) && selected.delete(summaryTurn)) {
             // The summary itself cannot fit. Retry with recent raw turns instead.

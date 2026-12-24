@@ -1087,3 +1087,177 @@ it('bounds only measured prefix drift and charges every new item', () => {
   expect(cost(860_238, true)).toBe(876_655);
   expect(cost(860_238, true, false, 'extra output '.repeat(500))).toBeGreaterThan(cost(860_238, true));
 });
+
+it('quotes displaced turns within spare budget, persisting exactly one copy through native replay', async () => {
+  const s = surface();
+  const original = s.items[0]!;
+  if (original.message.role !== 'user') throw new Error('fixture');
+  s.lastCompactionSeq = 1;
+  const old = 'earlier' as TurnId;
+  const rows = Array.from({ length: 500 }, (_, i) => 'record=' + i + ' status=ok').join('\n');
+  const text = [rows, 'Revised target = staging-44', rows].join('\n');
+  const oldAssistant = {
+    ...original.message,
+    role: 'assistant' as const,
+    toolCalls: [],
+    turnId: old,
+    id: 'ended' as MessageId,
+  };
+  s.items = [
+    {
+      ...original,
+      message: {
+        ...original.message,
+        turnId: old,
+        id: 'paste' as MessageId,
+        content: [{ type: 'text', text }],
+      },
+    },
+    { ...original, orderSeq: 2, message: oldAssistant },
+    { ...original, orderSeq: 3 },
+  ];
+  const input = historyInput(s);
+  input.budget = { ...input.budget, contextWindow: 1_000_000, maxInputTokens: 934400 };
+  input.selection = { ...input.selection, keepRecentTurns: 'budget' };
+  const limited = (spare: number) =>
+    builder({
+      async estimate(value) {
+        const cost = await counter.estimate(value);
+        return { ...cost, inputTokens: cost.inputTokens + 934400 - spare };
+      },
+    });
+  const result = await limited(1000).build(input);
+  if (result.status !== 'ready') throw new Error('fixture');
+  expect(result.selectedMessageIds).toEqual(['user']);
+  expect(result.omittedMessageIds).toEqual(['paste', 'ended']);
+  const plan = slimResponsesPlan(result.responses, result.messages);
+  expect(JSON.stringify(plan.initialBackground)).toContain('staging-44');
+  expect(JSON.stringify(plan.initialBackground)).not.toContain('record=100');
+  const bare = await limited(65).build(input);
+  expect(bare.status === 'ready' && bare.responses.backgroundDigest).toBeUndefined();
+  const noHistory = await limited(1000).build({
+    ...input,
+    selection: { ...input.selection, keepRecentTurns: 0 },
+  });
+  expect(noHistory.status === 'ready' && noHistory.responses.backgroundDigest).toBeUndefined();
+
+  const { assistant, response } = modelPair(
+    { ...request, kind: 'agent_session' },
+    turnId,
+    result.responses,
+    false,
+  );
+  s.items = [...s.items, { ...original, orderSeq: 4, message: assistant }];
+  s.continuations = [
+    {
+      requestEventId: 'req' as EventId,
+      responseEventId: 'res' as EventId,
+      assistantMessageId: assistant.id,
+      requestPlan: plan,
+      selectedMessageIds: result.selectedMessageIds,
+      state: response.continuation,
+      active: true,
+      callBindings: [],
+    },
+  ];
+  const next = await limited(1000).build(input);
+  if (next.status !== 'ready') throw new Error('fixture');
+  expect(next.responses.decision.kind).toBe('append');
+  expect(JSON.stringify(next.responses.fullInput).match(/staging-44/g)).toHaveLength(1);
+  expect(next.responses.fullInput.slice(0, result.responses.fullInput.length)).toEqual(
+    result.responses.fullInput,
+  );
+});
+
+it('only quotes visible, unpruned evidence from completed turns with result access', async () => {
+  const s = surface();
+  const original = s.items[0]!;
+  if (original.message.role !== 'user') throw new Error('fixture');
+  const old = 'past' as TurnId;
+  const callId = 'verified-shell' as import('@saturn-universe/core').ToolCallId;
+  const id = 'call' as MessageId;
+  const turn = { ...original.message, turnId: old };
+  s.lastCompactionSeq = 1;
+  s.items = [
+    {
+      ...original,
+      message: {
+        ...turn,
+        id: 'old-input' as MessageId,
+        content: [{ type: 'text', text: 'z'.repeat(20000) }],
+      },
+    },
+    {
+      ...original,
+      orderSeq: 2,
+      message: {
+        ...turn,
+        id,
+        role: 'assistant',
+        toolCalls: [
+          {
+            id: callId,
+            assistantMessageId: id,
+            providerCallId: 'wire',
+            callIndex: 0,
+            toolName: 'shell',
+            toolVersion: '1',
+            arguments: { kind: 'json', value: { command: 'hidden argument' } },
+          },
+        ],
+      },
+    },
+    {
+      ...original,
+      orderSeq: 3,
+      message: {
+        ...turn,
+        id: 'result' as MessageId,
+        role: 'tool',
+        result: {
+          toolCallId: callId,
+          effect: 'none',
+          outcome: {
+            status: 'success',
+            content: [{ type: 'text', text: 'PASS receipt-101' }],
+            data: { secret: 'hidden metadata' },
+          },
+        },
+      },
+    },
+    {
+      ...original,
+      orderSeq: 4,
+      message: { ...turn, role: 'assistant', toolCalls: [], id: 'old-end' as MessageId },
+    },
+    { ...original, orderSeq: 5 },
+  ];
+  const input = historyInput(s);
+  input.budget = {
+    ...input.budget,
+    contextWindow: 1_000_000,
+    maxInputTokens: 934400,
+    preferredInputTokens: 2000,
+  };
+  input.selection = { ...input.selection, keepRecentTurns: 'budget' };
+  const view = async () => {
+    const built = await builder().build(input);
+    if (built.status !== 'ready') throw new Error('fixture');
+    return JSON.stringify(built.responses.fullInput);
+  };
+  expect(await view()).not.toContain('receipt-101');
+  input.tools = [
+    {
+      canonicalName: 'read_tool_result',
+      wireName: 'read_tool_result',
+      version: '1',
+      description: 'Read tool result',
+      inputSchema: { type: 'object' },
+    },
+  ];
+  const visible = await view();
+  expect(visible).toContain('receipt-101');
+  expect(visible).not.toContain('hidden');
+  s.prunedToolCallIds = [callId];
+  expect(await view()).not.toContain('receipt-101');
+});
