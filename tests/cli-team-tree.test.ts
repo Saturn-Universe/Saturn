@@ -57,7 +57,17 @@ async function setup(
           ...(options.toolSetVersion ? { tool_set_version: options.toolSetVersion } : {}),
         },
         ...(options.teamMaxConcurrency !== undefined
-          ? { modes: { 'default@1': { team: { max_concurrency: options.teamMaxConcurrency } } } }
+          ? {
+              modes: { 'default@1': { team: { max_concurrency: options.teamMaxConcurrency } } },
+              // Each worker holds a model request at the same barrier. Reserve a
+              // slot for every worker and the coordinator in this fixture only.
+              host: {
+                model_admission: {
+                  member_limit: options.teamMaxConcurrency + 1,
+                  group_limit: options.teamMaxConcurrency + 1,
+                },
+              },
+            }
           : {}),
         profiles: {
           fixture: {
