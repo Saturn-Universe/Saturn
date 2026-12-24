@@ -1231,6 +1231,23 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       const smaller = reduced(current.assembly);
       if (smaller) return safeAssembly(smaller);
       const deps = trace.deps(d, 'summary');
+      // Only a prediction: keep the prewarm running if the composer can fit
+      // the required chain and retain excerpts for any displaced history.
+      if (!overflow && current.assembly && background.slowPrewarm(deps, autoInput)) {
+        try {
+          const fitted = await safeAssembly(current.assembly);
+          if (
+            !predictedOverflow(fitted) &&
+            (fitted.omittedMessageIds.length === 0 ||
+              fitted.messages.some(
+                (m) => 'sourceBackgroundId' in m && m.sourceBackgroundId === 'history:omitted-turns',
+              ))
+          )
+            return fitted;
+        } catch (error) {
+          if (!isContextBudgetError(error)) throw error;
+        }
+      }
       const outcome = await background.compact(deps, autoInput, () => trace.stage('waiting'));
       trace.outcome(outcome);
       if (outcome.compacted) {

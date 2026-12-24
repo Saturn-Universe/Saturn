@@ -22,6 +22,8 @@ interface PrewarmTiming {
 }
 
 interface PendingSummary {
+  readonly startedAt: number;
+  expiredAtSettlement?: boolean;
   readonly runId: Input['route']['runId'];
   readonly turnId: TurnId;
   readonly sessionId: SessionId;
@@ -237,6 +239,7 @@ export class BackgroundCompaction {
       return undefined;
     });
     const pending: PendingSummary = {
+      startedAt: now,
       runId: input.route.runId,
       turnId: input.turnId,
       sessionId: input.route.sessionId,
@@ -250,6 +253,10 @@ export class BackgroundCompaction {
     this.pending.set(session, pending);
     void result.then((prepared) => {
       if (prepared) pending.settled = prepared;
+      // An early Retry-After that exceeds the prewarm budget is also reported as
+      // summary_timeout. Observing it later must not turn it into a fresh attempt.
+      pending.expiredAtSettlement =
+        input.deadline !== undefined && Math.ceil(performance.now()) >= input.deadline;
       if (observation && !signal.aborted && prepared?.prepared && prepared.candidate.summaryModelRef)
         observation.timing.summaryMs = performance.now() - now;
       void pending.trace?.finish(
@@ -299,25 +306,53 @@ export class BackgroundCompaction {
     }
   }
 
+  slowPrewarm(deps: Dependencies, input: Input): boolean {
+    if (input.contextWindow <= 256_000) return false;
+    const cached = this.cached(deps, input);
+    const current = this.pending.get(input.route.agentSessionId);
+    const work =
+      cached && 'work' in cached
+        ? cached.work
+        : current?.turnId === input.turnId &&
+            current.runId === input.route.runId &&
+            current.policy === this.policy(deps, input)
+          ? current
+          : undefined;
+    return !!work && !work.signal.aborted && !work.settled && performance.now() - work.startedAt >= 45_000;
+  }
+
   private async wait(pending: PendingSummary, input: Input, onWait?: () => void) {
     const remaining =
       input.deadline === undefined ? undefined : Math.floor(input.deadline - performance.now());
     if (remaining !== undefined && remaining <= 0) return { timedOut: true };
     if (!pending.settled) onWait?.();
-    const timeout = remaining === undefined ? undefined : AbortSignal.timeout(remaining);
-    const signal = AbortSignal.any([
-      input.signal,
-      pending.signal,
-      this.lifetime.signal,
-      ...(timeout ? [timeout] : []),
-    ]);
-    const prepared = await waitForOperation(signal, () => pending.result).catch((error) => {
-      if (!signal.aborted) throw error;
-      return undefined;
-    });
+    // Hard pressure still needs time to generate a fresh summary if speculative
+    // work stalls. Both calls share the original foreground deadline.
+    const reserve = input.contextWindow > 256_000 && remaining !== undefined && remaining >= 60_000;
+    const timeout = new AbortController();
+    const timer =
+      remaining === undefined ? undefined : setTimeout(() => timeout.abort(), reserve ? 30_000 : remaining);
+    const signal = AbortSignal.any([input.signal, pending.signal, this.lifetime.signal, timeout.signal]);
+    const prepared = await waitForOperation(signal, () => pending.result)
+      .catch((error) => {
+        if (!signal.aborted) throw error;
+        return undefined;
+      })
+      .finally(() => clearTimeout(timer));
     input.signal.throwIfAborted();
     this.lifetime.signal.throwIfAborted();
-    return { prepared, timedOut: timeout?.aborted };
+    const now = performance.now();
+    const timedOut = input.deadline !== undefined && now >= input.deadline;
+    if (prepared && !prepared.prepared && prepared.reason === 'summary_timeout') {
+      const recover =
+        pending.expiredAtSettlement && input.contextWindow > 256_000 && (input.deadline ?? 0) - now >= 30_000;
+      return { timedOut: !recover };
+    }
+    return {
+      prepared,
+      timedOut: timedOut || (timeout.signal.aborted && !reserve),
+      stoppedWaiting: timeout.signal.aborted,
+    };
   }
 
   async compact(
@@ -331,6 +366,7 @@ export class BackgroundCompaction {
       if ('work' in cached) {
         const result = await this.wait(cached.work, input, onWait);
         if (result.timedOut) return { compacted: false, reason: 'summary_timeout' };
+        if (result.stoppedWaiting && this.cache.get(session) === cached) this.cache.delete(session);
       }
       const adopted = await this.ready(deps, input);
       if (adopted && (adopted.compacted || adopted.reason !== 'stale_candidate')) return adopted;

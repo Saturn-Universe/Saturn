@@ -262,3 +262,89 @@ it.each([false, true])(
     }
   },
 );
+
+it.each([true, false])(
+  'reserves hard recovery time without leaking a speculative candidate (carried %s)',
+  async (carried) => {
+    vi.useFakeTimers();
+    const worker = new BackgroundCompaction();
+    try {
+      const traced = {
+        ...deps,
+        prewarmTrace: { operationId: () => 'op', carry: () => true, finish: async () => {} },
+      };
+      const initial = { ...warmInput, contextWindow: 900_000, deadline: performance.now() + 90_000 };
+      let resolve!: (value: { prepared: true; candidate: typeof candidate }) => void;
+      vi.mocked(prepareAutoCompaction).mockImplementation(
+        () =>
+          new Promise((r) => {
+            resolve = r;
+          }),
+      );
+      vi.mocked(autoCompactSurface).mockResolvedValue({ compacted: false, reason: 'no_safe_prefix' });
+      worker.warm(traced, initial, 780_000, 800_000);
+      const signal = vi.mocked(prepareAutoCompaction).mock.calls[0]![1].signal;
+      if (carried) worker.finish(route.agentSessionId, turnId, true);
+      const current = carried ? { ...initial, ...nextInput, contextWindow: 900_000 } : initial;
+      const result = worker.compact(traced, current);
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(autoCompactSurface).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await result).toMatchObject({ reason: 'no_safe_prefix' });
+      expect(signal.aborted).toBe(true);
+      expect(autoCompactSurface).toHaveBeenCalledExactlyOnceWith(traced, current);
+      resolve({ prepared: true, candidate });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await worker.ready(traced, current)).toBeUndefined();
+      expect(commitAutoCompaction).not.toHaveBeenCalled();
+    } finally {
+      worker.close();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each([1_000, 90_000])('distinguishes early backoff from an expired prewarm after %i ms', async (ms) => {
+  vi.useFakeTimers();
+  const worker = new BackgroundCompaction();
+  try {
+    const initial = { ...warmInput, contextWindow: 900_000, deadline: performance.now() + 90_000 };
+    vi.mocked(prepareAutoCompaction).mockImplementation(
+      () => new Promise((r) => setTimeout(() => r({ prepared: false, reason: 'summary_timeout' }), ms)),
+    );
+    vi.mocked(autoCompactSurface).mockResolvedValue({ compacted: false, reason: 'no_safe_prefix' });
+    worker.warm(deps, initial, 780_000, 800_000);
+    await vi.advanceTimersByTimeAsync(ms - 1);
+    expect(worker.slowPrewarm(deps, initial)).toBe(ms === 90_000);
+    expect(worker.slowPrewarm(deps, { ...initial, turnId: nextInput.turnId })).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(worker.slowPrewarm(deps, initial)).toBe(false);
+    await vi.advanceTimersByTimeAsync(90_000 - ms);
+    const current = { ...initial, deadline: performance.now() + 90_000 };
+    const result = await worker.compact(deps, current);
+    expect(result).toMatchObject({ reason: ms === 90_000 ? 'no_safe_prefix' : 'summary_timeout' });
+    expect(autoCompactSurface).toHaveBeenCalledTimes(ms === 90_000 ? 1 : 0);
+  } finally {
+    worker.close();
+    vi.useRealTimers();
+  }
+});
+
+it('honors foreground cancellation during a reserved wait', async () => {
+  const worker = new BackgroundCompaction();
+  const controller = new AbortController();
+  const pressure = {
+    ...input,
+    signal: controller.signal,
+    contextWindow: 900_000,
+    deadline: performance.now() + 90_000,
+  };
+  vi.mocked(prepareAutoCompaction).mockImplementation(() => new Promise(() => {}));
+  worker.warm(deps, pressure, 780_000, 800_000);
+  const result = worker.compact(deps, pressure);
+  controller.abort(new Error('cancelled during wait'));
+  await expect(result).rejects.toThrow('cancelled during wait');
+  expect(autoCompactSurface).not.toHaveBeenCalled();
+  expect(commitAutoCompaction).not.toHaveBeenCalled();
+  worker.close();
+});
