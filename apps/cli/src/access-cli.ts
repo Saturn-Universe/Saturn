@@ -1,3 +1,4 @@
+import { formatDetails, formatFields, writeSuccess } from './cli-display.js';
 import { createHash } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
@@ -104,7 +105,7 @@ export async function accessCli(args: string[], workspace: string) {
       }),
       0o600,
     );
-    process.stdout.write('设备已连接 ' + result.deviceId + '\n');
+    writeSuccess('设备已连接 ' + result.deviceId, '设备已连接 ' + result.deviceId);
     return;
   }
   const root = await workspaceRoot(workspace);
@@ -124,12 +125,34 @@ export async function accessCli(args: string[], workspace: string) {
       const invite = store.invite(values.name, values.role as Member['role'], Number(ttl[1]) * unit);
       process.stdout.write(invite + '\n');
     } else if (action === 'list' && rest.length === 0) {
-      process.stdout.write(JSON.stringify(store.list(), null, 2) + '\n');
+      const members = store.list();
+      process.stdout.write(
+        (process.stdout.isTTY
+          ? formatDetails(
+              '成员与设备',
+              members.map((row) => {
+                const r: Record<string, unknown> = row;
+                return {
+                  name: String(r.name),
+                  meta: [r.role, r.revoked ? '已撤销' : r.deviceId ? '已授权' : '待连接'].join(' · '),
+                  detail: [
+                    r.memberId,
+                    r.deviceId,
+                    scopeText(row.sessionIds ?? null, row.agentTargets ?? null),
+                  ]
+                    .filter(Boolean)
+                    .join(' · '),
+                };
+              }),
+              '暂无成员。',
+            )
+          : JSON.stringify(members, null, 2)) + '\n',
+      );
     } else if (action === 'revoke') {
       const { values } = parseArgs({ args: rest, options: { device: { type: 'string' } } });
       if (!values.device) throw new UsageError('用法：saturn access revoke --device 设备 ID');
       store.revoke(values.device);
-      process.stdout.write('设备已撤销。\n');
+      writeSuccess('设备已撤销', '设备已撤销。');
     } else if (action === 'grant' || action === 'revoke-scope') {
       const { values } = parseArgs({
         args: rest,
@@ -157,7 +180,14 @@ export async function accessCli(args: string[], workspace: string) {
         ...(allSessions || values.session ? { sessionIds: allSessions ? null : values.session! } : {}),
         ...(allAgents || values.agent ? { agentTargets: allAgents ? null : values.agent! } : {}),
       });
-      process.stdout.write(JSON.stringify(scope, null, 2) + '\n');
+      process.stdout.write(
+        (process.stdout.isTTY
+          ? formatFields('授权范围', [
+              ['成员', values.member],
+              ['权限', scopeText(scope.sessionIds, scope.agentTargets)],
+            ])
+          : JSON.stringify(scope, null, 2)) + '\n',
+      );
     } else if (action === 'audit') {
       const { values } = parseArgs({
         args: rest,
@@ -166,7 +196,20 @@ export async function accessCli(args: string[], workspace: string) {
       const limit = Number(values.limit ?? '100');
       if (!/^\d+$/.test(values.limit ?? '100') || !Number.isSafeInteger(limit) || limit < 1)
         throw new UsageError('--limit 必须是正整数。');
-      process.stdout.write(JSON.stringify(store.audit(limit, values.member), null, 2) + '\n');
+      const rows = store.audit(limit, values.member);
+      process.stdout.write(
+        (process.stdout.isTTY
+          ? formatDetails(
+              '访问审计',
+              rows.map((r) => ({
+                name: String(r.action),
+                meta: [r.member, r.result, r.occurredAt].filter(Boolean).join(' · '),
+                detail: [r.target, r.commandId, r.deviceId].filter(Boolean).join(' · '),
+              })),
+              '暂无记录。',
+            )
+          : JSON.stringify(rows, null, 2)) + '\n',
+      );
     } else throw new UsageError('用法：saturn access invite|login|list|revoke|grant|revoke-scope|audit');
   } finally {
     store.close();
@@ -250,4 +293,8 @@ export function parseGatewayBind(bind = '127.0.0.1') {
   if (!match || !(port >= 1 && port <= 65535)) throw new UsageError('--bind 需要主机名和有效端口。');
   const hostname = (match[1] ?? match[2])!;
   return { hostname, port, authority: `${match[1] ? `[${hostname}]` : hostname}:${port}` };
+}
+function scopeText(sessions: readonly string[] | null, agents: readonly string[] | null) {
+  const scope = (values: readonly string[] | null) => (values === null ? '全部' : values.join(', ') || '无');
+  return '会话 ' + scope(sessions) + ' · 代理 ' + scope(agents);
 }

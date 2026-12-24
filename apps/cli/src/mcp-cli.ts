@@ -1,4 +1,4 @@
-import { formatDetails } from './cli-display.js';
+import { formatDetails, formatFields, writeSuccess } from './cli-display.js';
 import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { parse } from 'smol-toml';
@@ -807,6 +807,16 @@ export async function runMcpCommand(
       );
       return;
     }
+    if (process.stdout.isTTY) {
+      process.stdout.write(
+        formatDetails(
+          'MCP · ' + raw.id + ' · ' + result.latencyMs + ' ms',
+          result.tools.map((t) => ({ name: t.name, meta: String(t.effects), detail: t.description ?? '' })),
+          '此服务没有可用工具。',
+        ) + '\n',
+      );
+      return;
+    }
     if (!result.tools.length) {
       process.stdout.write(`[${raw.scope}] ${raw.id} 未暴露任何工具 (${result.latencyMs}ms)。\n`);
       return;
@@ -855,7 +865,10 @@ export async function runMcpCommand(
     if (parsed.json) {
       process.stdout.write(JSON.stringify({ ok: true, server: saved }) + '\n');
     } else {
-      process.stdout.write(`Added MCP server "${saved.name}" (${saved.scope}) to ${saved.path}\n`);
+      writeSuccess(
+        '已添加 MCP 服务 ' + saved.name,
+        `Added MCP server "${saved.name}" (${saved.scope}) to ${saved.path}`,
+      );
       await noteHostReloadIfRunning(workdir);
     }
     return;
@@ -885,7 +898,10 @@ export async function runMcpCommand(
     if (parsed.values.json) {
       process.stdout.write(JSON.stringify({ ok: true, server: saved }) + '\n');
     } else {
-      process.stdout.write(`Added MCP server "${saved.name}" (${saved.scope}) to ${saved.path}\n`);
+      writeSuccess(
+        '已添加 MCP 服务 ' + saved.name,
+        `Added MCP server "${saved.name}" (${saved.scope}) to ${saved.path}`,
+      );
       await noteHostReloadIfRunning(workdir);
     }
     return;
@@ -991,6 +1007,24 @@ export async function runMcpCommand(
       process.stdout.write(JSON.stringify({ ok: true, server: found }) + '\n');
       return;
     }
+    if (process.stdout.isTTY) {
+      process.stdout.write(
+        formatFields(
+          'MCP',
+          [
+            ['范围', found.scope],
+            ['传输', found.config.transport],
+            ['状态', found.status],
+            ['来源', found.source],
+            ['工具', String(found.toolCount ?? '—')],
+            ['配置', JSON.stringify(found.config)],
+            ['错误', found.error ?? '—'],
+          ],
+          found.id,
+        ) + '\n',
+      );
+      return;
+    }
     process.stdout.write(
       [
         `${found.id} [${found.scope}] (${found.config.transport})`,
@@ -1026,7 +1060,10 @@ export async function runMcpCommand(
     if (parsed.values.json) {
       process.stdout.write(JSON.stringify({ ok: true, removed }) + '\n');
     } else {
-      process.stdout.write(`Removed MCP server "${removed.name}" (${removed.scope}) from ${removed.path}\n`);
+      writeSuccess(
+        '已移除 MCP 服务 ' + removed.name,
+        `Removed MCP server "${removed.name}" (${removed.scope}) from ${removed.path}`,
+      );
       await noteHostReloadIfRunning(workdir);
     }
     return;

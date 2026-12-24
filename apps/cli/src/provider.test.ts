@@ -1583,6 +1583,8 @@ describe('provider add TTY wizard', () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
+    // Exercise the fallback wizard independently of the test runner's terminal size.
+    vi.stubEnv('TERM', 'dumb');
     stdoutTty = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
     Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
     vi.spyOn(process, 'stdin', 'get').mockReturnValue(input as unknown as typeof process.stdin);
@@ -1602,6 +1604,7 @@ describe('provider add TTY wizard', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     if (stdoutTty) Object.defineProperty(process.stdout, 'isTTY', stdoutTty);
     else Reflect.deleteProperty(process.stdout, 'isTTY');
     vi.restoreAllMocks();
@@ -1613,7 +1616,7 @@ describe('provider add TTY wizard', () => {
       .mocked(clack.text)
       .mockResolvedValueOnce('https://relay.example/v1beta')
       .mockResolvedValueOnce('my-relay');
-    const autocomplete = vi.mocked(clack.autocomplete).mockResolvedValueOnce('demo');
+    const autocomplete = vi.mocked(clack.autocompleteMultiselect).mockResolvedValueOnce(['demo']);
     const probe = vi.fn<typeof probeProviderEndpoint>().mockResolvedValue({
       protocol: 'gemini',
       confidence: 'detected',
@@ -1623,7 +1626,7 @@ describe('provider add TTY wizard', () => {
     await runProviderCommand(['add'], { env, root, probe, prices: async (_, models) => models });
 
     expect(select.mock.calls[0]?.[0]).toMatchObject({
-      message: 'Select provider',
+      message: '选择服务商',
       options: [
         { label: 'OpenAI' },
         { label: 'Anthropic' },
@@ -1643,10 +1646,10 @@ describe('provider add TTY wizard', () => {
       ],
     });
     expect(select.mock.calls[1]?.[0]).toMatchObject({
-      message: 'Select protocol',
+      message: '选择协议',
       initialValue: 'openai-chat',
       options: [
-        { label: 'openai-chat', hint: 'recommended' },
+        { label: 'openai-chat', hint: '推荐' },
         { label: 'openai-responses' },
         { label: 'anthropic' },
         { label: 'gemini' },
@@ -1654,18 +1657,19 @@ describe('provider add TTY wizard', () => {
     });
     expect(text).toHaveBeenCalledWith(
       expect.objectContaining({
-        message: 'Enter endpoint URL',
+        message: '接口地址',
         placeholder: 'https://api.example.com/v1beta',
       }),
     );
-    expect(clack.password).toHaveBeenCalledWith(expect.objectContaining({ message: 'Enter API key' }));
+    expect(clack.password).toHaveBeenCalledWith(expect.objectContaining({ message: 'API 密钥' }));
     expect(probe).toHaveBeenCalledWith('https://relay.example/v1beta', secret, {
       preferredProtocol: 'gemini',
       signal: expect.any(AbortSignal),
     });
     expect(autocomplete).toHaveBeenCalledWith({
-      message: 'Select default model',
-      placeholder: 'Search models',
+      message: '选择模型',
+      required: true,
+      placeholder: '搜索模型',
       options: [
         { value: 'demo', label: 'demo', hint: 'gemini · 128k 上下文 · 视觉未知 · reasoning · 价格未知' },
       ],
@@ -1684,7 +1688,7 @@ describe('provider add TTY wizard', () => {
     expect(order).toEqual([...order].sort((a, b) => a - b));
     expect(clack.outro).toHaveBeenCalledWith(expect.stringContaining(configPath));
     expect(text).toHaveBeenCalledWith(
-      expect.objectContaining({ message: 'Enter provider name', defaultValue: 'relay-example' }),
+      expect.objectContaining({ message: '服务名称', defaultValue: 'relay-example' }),
     );
     expect(clack.outro).toHaveBeenCalledWith(expect.stringContaining('my-relay/demo'));
     expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
@@ -1713,7 +1717,7 @@ describe('provider add TTY wizard', () => {
       expect(probe.mock.calls[0]?.[2]?.signal?.aborted).toBe(true);
       expect(clack.settings.aliases.get('escape')).toBe('cancel');
       expect(clack.settings.aliases.get('\x03')).toBe('cancel');
-      expect(clack.cancel).toHaveBeenCalledWith('Provider setup cancelled.');
+      expect(clack.cancel).toHaveBeenCalledWith('已取消设置。');
       expect(clack.outro).not.toHaveBeenCalled();
       expect(await readFile(configPath, 'utf8')).toBe(legacy);
       expect(await readFile(credentialPath, 'utf8')).toBe(credentials);
@@ -1744,8 +1748,10 @@ describe('provider add TTY wizard', () => {
 
     await runProviderCommand(['add'], { env, root, probe });
 
-    expect(clack.text).toHaveBeenCalledWith(expect.objectContaining({ message: 'Enter model ID' }));
-    expect(clack.autocomplete).not.toHaveBeenCalled();
+    expect(clack.text).toHaveBeenCalledWith(
+      expect.objectContaining({ message: '模型 ID（多个用逗号分隔）' }),
+    );
+    expect(clack.autocompleteMultiselect).not.toHaveBeenCalled();
     expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
       default_profile: 'deepseek/manual-model',
     });
@@ -1758,7 +1764,7 @@ describe('provider add TTY wizard', () => {
     'selects a model from the %s catalog using its native route',
     async (id, catalog, endpoint, protocol) => {
       vi.mocked(clack.select).mockResolvedValueOnce(id).mockResolvedValueOnce(true);
-      vi.mocked(clack.autocomplete).mockResolvedValueOnce('fixture-model');
+      vi.mocked(clack.autocompleteMultiselect).mockResolvedValueOnce(['fixture-model']);
       const anthropic = protocol === 'anthropic';
       const api = anthropic ? 'messages' : 'generate-content';
       const baseUrl = `${endpoint}/${anthropic ? 'anthropic/v1' : 'google/v1beta'}`;
@@ -1785,7 +1791,7 @@ describe('provider add TTY wizard', () => {
         }),
       );
       expect(clack.password).not.toHaveBeenCalled();
-      expect(clack.autocomplete).toHaveBeenCalledWith(
+      expect(clack.autocompleteMultiselect).toHaveBeenCalledWith(
         expect.objectContaining({
           options: [
             {
@@ -1817,7 +1823,7 @@ describe('provider add TTY wizard', () => {
       else await writeFile(path.join(root, '.env'), `${variable}=${oldKey}\n`);
       await run('add', 'openai', '--credential-ref', `env:${variable}`, '--model', 'demo', '--no-probe');
       const select = vi.mocked(clack.select).mockResolvedValueOnce(true);
-      vi.mocked(clack.autocomplete).mockResolvedValueOnce('demo');
+      vi.mocked(clack.autocompleteMultiselect).mockResolvedValueOnce(['demo']);
       const probe = vi
         .fn<typeof probeProviderEndpoint>()
         .mockResolvedValueOnce({

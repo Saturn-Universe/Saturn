@@ -84,11 +84,11 @@ const topics: Readonly<Record<string, HelpTopic>> = {
     },
   },
   provider: {
-    summary: '配置 Provider 和默认模型',
+    summary: '管理 AI 服务和默认模型',
     actions: {
       add: [
         '[<provider>] [--name NAME] [--base-url URL] [--protocol openai-responses|openai-chat|anthropic|gemini] [--models ID[,ID...]] [--default ID | --model ID] [--api-key-stdin | --credential-ref env:NAME | --no-auth] [--no-probe] [--offline | --online] [--json]',
-        '连接 Provider 并选择默认模型。交互模式下可直接运行。GLM 国内套餐选 zhipu-coding，按量选 zhipu，海外选 zai-coding 或 zai。--no-auth 适用于本机回环端点。默认自动查询 models.dev（缓存 24 小时）。--offline 或 --no-probe 仅查本地，不请求网关。--no-probe --online 只刷新公开目录，不消耗模型 token。',
+        '空格勾选模型，Enter 保存。已有默认模型会保留，使用 --default 可指定新默认模型。GLM 国内套餐选 zhipu-coding，按量选 zhipu，海外选 zai-coding 或 zai。--no-auth 适用于本机回环端点。默认自动查询 models.dev（缓存 24 小时）。--offline 或 --no-probe 仅查本地，不请求网关。--no-probe --online 只刷新公开目录，不消耗模型 token。',
         'saturn provider add',
       ],
       list: ['[--json]', '列出已配置的 Provider 和模型。--json 包含上下文、输出、推理、图片能力及其来源。'],

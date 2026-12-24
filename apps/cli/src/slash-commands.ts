@@ -943,7 +943,7 @@ export function formatProviderWizardResult(result: ProviderWizardResult | undefi
   if (result?.saveError !== undefined) return `保存 Provider 配置失败。${result.saveError}`;
   if (!result?.saved || !result.defaultProfile) return;
   const status = {
-    active: '当前模型已切换。',
+    active: '配置已加载。',
     deferred: '任务结束后可重新加载配置。',
     failed: 'Host 重新加载失败。请检查当前工作区配置，修复后再试。',
     shadowed: '当前 Host 配置优先，请检查同名 Provider 或显式配置文件。',

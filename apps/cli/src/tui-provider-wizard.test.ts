@@ -61,6 +61,87 @@ const fixtureDiscovery = {
 } as const;
 
 describe('TUI provider wizard', () => {
+  it('preselects existing models including unlisted ones and confirms removal of the default', async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), 'saturn-existing-'));
+    try {
+      await writeFile(
+        path.join(home, 'config.toml'),
+        [
+          'version=1',
+          'default_profile="openrouter/existing"',
+          '[providers.openrouter]',
+          'base_url="https://openrouter.ai/api/v1"',
+          'protocol="openai-chat"',
+          'credential_ref="env:OPENROUTER_API_KEY"',
+          'models=["existing"]',
+        ].join('\n'),
+      );
+      const saveLogin = vi.fn().mockResolvedValue([]);
+      const controller = createProviderWizardSession(
+        {
+          workdir: home,
+          env: { SATURN_HOME: home },
+          inspectPresets: async () => makePresetStatuses().map((p) => ({ ...p, configured: true })),
+          discoverModels: async () => fixtureDiscovery,
+          saveLogin,
+        },
+        () => {},
+        () => {},
+      );
+      await reachDiscovery(controller);
+      await vi.waitFor(() => expect(controller.view().step).toBe('model-select'));
+      expect([...controller.view().checkedModels]).toEqual(['existing']);
+      controller.handleKey(' ', key('space'));
+      controller.handleKey(undefined, key('down'));
+      controller.handleKey(' ', key('space'));
+      controller.handleKey('\r', key('return'));
+      expect(controller.view().step).toBe('model-confirm');
+      controller.handleKey('\r', key('return'));
+      expect(saveLogin).not.toHaveBeenCalled();
+      controller.handleKey('\r', key('return'));
+      controller.handleKey(undefined, key('right'));
+      controller.handleKey('\r', key('return'));
+      await vi.waitFor(() =>
+        expect(saveLogin).toHaveBeenCalledWith(
+          expect.objectContaining({ models: ['test-model'], preserveDefault: true }),
+          expect.anything(),
+          home,
+        ),
+      );
+      controller.cancel();
+
+      saveLogin.mockClear();
+      const manual = createProviderWizardSession(
+        {
+          workdir: home,
+          env: { SATURN_HOME: home },
+          inspectPresets: async () => makePresetStatuses().map((p) => ({ ...p, configured: true })),
+          discoverModels: async () => {
+            throw new Error('offline');
+          },
+          saveLogin,
+        },
+        () => {},
+        () => {},
+      );
+      await reachDiscovery(manual);
+      await vi.waitFor(() => expect(manual.view().step).toBe('probe-fallback'));
+      manual.handleKey(undefined, key('down'));
+      manual.handleKey('\r', key('return'));
+      expect(manual.view().manualModel).toBe('existing');
+      manual.handleKey(undefined, key('u', { ctrl: true }));
+      manual.handlePaste('a，b');
+      manual.handleKey('\r', key('return'));
+      expect(manual.view().step).toBe('model-confirm');
+      manual.handleKey(undefined, key('escape'));
+      expect(manual.view().step).toBe('model-manual');
+      expect(saveLogin).not.toHaveBeenCalled();
+      manual.cancel();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
   it('filters GLM presets and adds the domestic Coding Plan first without a catalog', async () => {
     const saveLogin = vi.fn().mockResolvedValue([]);
     const request = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 404 }));
@@ -512,23 +593,24 @@ describe('TUI provider wizard', () => {
     const modelView = stripAnsi(
       renderProviderWizardOverlay(controller.view(), 80, 20, 0, painter).join('\n'),
     );
-    expect(modelView).toContain('space 勾选  enter 确认');
+    expect(modelView).toContain('Space 勾选  Enter 保存');
     expect(modelView).toContain('已选 2 个');
     expect(modelView).toContain('上游参考价 $3/$15 · models.dev/anthropic');
 
-    // Enter saves both models, default = currently highlighted checked model
+    // Focus on the second row must not change the first checked fallback.
     controller.handleKey('\r', key('return'));
     await flush();
     expect(saveLogin).toHaveBeenCalledTimes(1);
     expect(saveLogin.mock.calls[0]?.[0]).toMatchObject({
       providerId: 'openrouter',
       models: ['anthropic/claude-3.7-sonnet', 'anthropic/claude-sonnet-4'],
-      defaultModel: 'anthropic/claude-sonnet-4',
+      preserveDefault: true,
+      defaultModel: 'anthropic/claude-3.7-sonnet',
     });
     expect(onSavedReload).toHaveBeenCalledWith({
       provider: 'openrouter',
-      defaultModel: 'anthropic/claude-sonnet-4',
-      defaultProfile: 'openrouter/anthropic/claude-sonnet-4',
+      defaultModel: 'anthropic/claude-3.7-sonnet',
+      defaultProfile: 'openrouter/anthropic/claude-3.7-sonnet',
     });
 
     // Completion step defaults focus to [ 完成 ]
@@ -559,8 +641,8 @@ describe('TUI provider wizard', () => {
     expect(resolved).toMatchObject({
       saved: true,
       provider: 'openrouter',
-      defaultModel: 'anthropic/claude-sonnet-4',
-      defaultProfile: 'openrouter/anthropic/claude-sonnet-4',
+      defaultModel: 'anthropic/claude-3.7-sonnet',
+      defaultProfile: 'openrouter/anthropic/claude-3.7-sonnet',
     });
   });
 

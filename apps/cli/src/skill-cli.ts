@@ -1,4 +1,4 @@
-import { formatDetails } from './cli-display.js';
+import { formatDetails, formatFields, writeSuccess } from './cli-display.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
@@ -467,12 +467,10 @@ export async function runSkillCommand(
     if (process.stdout.isTTY) {
       process.stdout.write(
         formatDetails(
-          'Skills',
+          '技能',
           skills.map((s) => ({
             name: s.name,
-            meta: s.scope + (s.resources.length ? '  ·  ' + s.resources.length + ' resources' : ''),
-            detail: s.description,
-            path: s.rootDir,
+            meta: s.scope + (s.resources.length ? '  ·  ' + s.resources.length + ' 个资源' : ''),
           })),
           '尚未发现已安装的 Skill。',
         ) + '\n',
@@ -535,6 +533,26 @@ export async function runSkillCommand(
       );
       return;
     }
+    if (process.stdout.isTTY) {
+      process.stdout.write(
+        formatFields(
+          '技能',
+          [
+            ['范围', found.scope],
+            ['来源', found.source],
+            ['路径', found.rootDir],
+            ['说明', found.description],
+            ['许可', found.license ?? '—'],
+            ['兼容性', found.compatibility ?? '—'],
+            ['资源', found.resources.join(', ') || '—'],
+          ],
+          found.name,
+        ) +
+          '\n' +
+          (content ? '\n' + content.trimEnd() + '\n' : ''),
+      );
+      return;
+    }
     const lines = [
       `Skill: ${found.name} [${found.scope}]`,
       `  source:      ${found.source}`,
@@ -579,14 +597,26 @@ export async function runSkillCommand(
       process.stdout.write('未发现可检查的本地技能目录。\n');
       return;
     }
-    for (const entry of entries) {
-      const scopeTag = entry.scope ? `[${entry.scope}] ` : '';
-      if (entry.ok) {
-        process.stdout.write(`✓ ${scopeTag}${entry.name} (${entry.path})\n`);
-      } else {
-        process.stdout.write(`✗ ${scopeTag}${entry.path} — ${entry.error}\n`);
+    if (process.stdout.isTTY) {
+      process.stdout.write(
+        formatDetails(
+          '技能检查',
+          entries.map((entry) =>
+            entry.ok
+              ? { status: 'ok', name: entry.name ?? entry.path, meta: entry.scope ?? '', path: entry.path }
+              : { status: 'error', name: entry.path, detail: entry.error ?? '检查失败' },
+          ),
+        ) + '\n',
+      );
+    } else
+      for (const entry of entries) {
+        const scopeTag = entry.scope ? `[${entry.scope}] ` : '';
+        if (entry.ok) {
+          process.stdout.write(`✓ ${scopeTag}${entry.name} (${entry.path})\n`);
+        } else {
+          process.stdout.write(`✗ ${scopeTag}${entry.path} — ${entry.error}\n`);
+        }
       }
-    }
     if (failed.length > 0) {
       throw new CommandError('SKILL_INVALID', `${failed.length} 个 Skill 检查未通过。`);
     }
@@ -624,7 +654,10 @@ export async function runSkillCommand(
     if (parsed.values.json) {
       process.stdout.write(JSON.stringify({ ok: true, skill: result }) + '\n');
     } else {
-      process.stdout.write(`Installed skill "${result.name}" (${result.scope}) at ${result.path}\n`);
+      writeSuccess(
+        '已安装技能 ' + result.name + ' · ' + result.scope,
+        `Installed skill "${result.name}" (${result.scope}) at ${result.path}`,
+      );
     }
     return;
   }
@@ -656,7 +689,10 @@ export async function runSkillCommand(
     if (parsed.values.json) {
       process.stdout.write(JSON.stringify({ ok: true, removed: result }) + '\n');
     } else {
-      process.stdout.write(`Removed skill "${result.name}" (${result.scope}) from ${result.path}\n`);
+      writeSuccess(
+        '已移除技能 ' + result.name + ' · ' + result.scope,
+        `Removed skill "${result.name}" (${result.scope}) from ${result.path}`,
+      );
     }
     return;
   }

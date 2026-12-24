@@ -1,6 +1,13 @@
+import { homedir } from 'node:os';
 import { help, helpSections } from './cli-help.js';
 import { initialTheme, resolveColors } from './tui-theme.js';
-import { stringDisplayWidth, truncateDisplay, truncateDisplayPath } from './terminal-text.js';
+import {
+  stringDisplayWidth,
+  truncateDisplay,
+  truncateDisplayPath,
+  padEndDisplay,
+  wrapTextByWidth,
+} from './terminal-text.js';
 import { SATURN_CLI_VERSION } from './version.js';
 import type { HostStatusSnapshot } from '@saturn-universe/protocol';
 
@@ -22,7 +29,7 @@ export function cliDisplay(
   const color = tty && !('NO_COLOR' in env) && env.TERM !== 'dumb' && env.FORCE_COLOR !== '0';
   const rgb = color && (/^(truecolor|24bit)$/i.test(env.COLORTERM ?? '') || !!env.WT_SESSION);
   const colors = rgb ? resolveColors(initialTheme(env), 'truecolor') : undefined;
-  const width = tty ? Math.max(30, columns - 1) : 120;
+  const width = tty ? Math.max(12, columns - 1) : 120;
   function paint(role: Role, text: string) {
     if (!color) return text;
     const hex = colors?.[role];
@@ -35,10 +42,33 @@ export function cliDisplay(
   }
   const title = (topic: string, detail = '') =>
     paint('accent', '✦ Saturn') + '  ' + topic + (detail ? '  ' + paint('muted', detail) : '');
-  const key = (name: string, text: string) => '  ' + paint('muted', name.padEnd(12)) + cleanText(text);
-  const pathText = (root: string) =>
-    tty ? truncateDisplayPath(cleanText(root), width - 4) : cleanText(root);
-  return { width, paint, title, key, pathText };
+  const wrap = (value: string, indent = 0) => wrapTextByWidth(value, Math.max(1, width - indent));
+  const key = (name: string, text: string, tone?: Role) => {
+    const label = padEndDisplay(name, 12);
+    const prefix = '  ' + paint('muted', label);
+    const indent = 2 + stringDisplayWidth(label);
+    const value = cleanText(text);
+    const paintValue = (line: string) => (tone ? paint(tone, line) : line);
+    if (!tty || indent + stringDisplayWidth(value) <= width) return prefix + paintValue(value);
+    return (
+      prefix.trimEnd() +
+      '\n' +
+      wrap(value, 4)
+        .map((line) => '    ' + paintValue(line))
+        .join('\n')
+    );
+  };
+  const success = (message: string) => paint('status.success', '✓ ') + cleanText(message);
+  const hint = (name: string, command: string) => key(name, command, 'secondary');
+  const pathText = (root: string) => {
+    const safe = cleanText(root);
+    if (!tty) return safe;
+    const home = homedir();
+    const compact =
+      safe.startsWith(home + '/') || safe.startsWith(home + '\\') ? '~' + safe.slice(home.length) : safe;
+    return truncateDisplayPath(compact, width - 4);
+  };
+  return { width, paint, title, key, pathText, wrap, success, hint };
 }
 
 export function idleDescription(status: Pick<HostStatusSnapshot, 'idleBlocker' | 'idleTimeoutMs'>) {
@@ -58,17 +88,19 @@ export function formatStatus(status: HostStatusSnapshot, ui = cliDisplay()) {
   const profile = status.selectedProfile ?? status.defaultProfile;
   const version = typeof status.hostVersion === 'string' ? status.hostVersion : '—';
   return [
-    ui.title('Host', cleanText(version)),
+    ui.title('工作台', cleanText(version)),
     '',
-    ui.key('Mode', status.activeMode.ref),
-    ui.key('Profile', profile ?? '—'),
-    ...(status.modelId ? [ui.key('Model', status.modelId)] : []),
+    ui.hint('模式', status.activeMode.ref),
+    ui.hint('当前模型', profile ?? '—'),
+    ...(status.modelId && !profile?.endsWith('/' + status.modelId)
+      ? [ui.key('模型 ID', status.modelId)]
+      : []),
     ...(status.hostPid ? [ui.key('PID', String(status.hostPid))] : []),
     ...(status.lastActivityAt
-      ? [ui.key('Activity', status.lastActivityAt), ui.key('State', idleDescription(status))]
+      ? [ui.key('最近活动', status.lastActivityAt), ui.key('状态', idleDescription(status))]
       : []),
     ui.key('Epoch', String(status.epoch)),
-    ui.key('Cursor', status.cursor),
+    ui.key('游标', status.cursor),
     ...(version !== '—' && version !== SATURN_CLI_VERSION
       ? ['', ui.paint('muted', '  CLI ' + SATURN_CLI_VERSION + '  ·  saturn hosts')]
       : []),
@@ -80,7 +112,7 @@ export function formatActivityList(
   items: readonly { title: string; id: string | undefined; status: string | undefined }[],
   ui = cliDisplay(),
 ) {
-  const lines = [ui.title(group === 'session' ? 'Sessions' : 'Runs', String(items.length)), ''];
+  const lines = [ui.title(group === 'session' ? '会话' : '运行记录', String(items.length)), ''];
   if (!items.length) lines.push('  当前工作区还没有记录。');
   for (const item of items) {
     const status = cleanText(item.status ?? '—');
@@ -106,19 +138,36 @@ export function formatActivityList(
 export function formatHelp(text: string, ui = cliDisplay()) {
   if (text === help) return overview(ui);
   const lines = text.split('\n');
-  const heading = ui.title(lines[0] ?? '');
+  const [lead, ...notes] = (lines[0] ?? '').split(/(?<=。)/u).filter(Boolean);
+  const heading = ui
+    .wrap(lead ?? '', 10)
+    .map((line, i) => (i ? '          ' + line : ui.title(line)))
+    .join('\n');
   return [
     heading,
     ...lines.slice(1).map((line) => {
       if (!line.trim()) return '';
-      if (!line.startsWith(' ')) return '  ' + ui.paint('muted', line);
+      if (!line.startsWith(' '))
+        return ui
+          .wrap(line, 2)
+          .map((l) => '  ' + ui.paint('muted', l))
+          .join('\n');
       const [, name, spaces, rest] = /^  (.+?)( {2,})(.+)$/.exec(line) ?? [];
       if (name && spaces && rest) {
-        const desc = stringDisplayWidth(line) > ui.width ? '\n    ' : spaces;
-        return '  ' + ui.paint('secondary', name) + desc + rest;
+        const summary = rest.split(/(?<=。)/u)[0] ?? rest;
+        const desc = stringDisplayWidth('  ' + name + spaces + summary) > ui.width ? '\n    ' : spaces;
+        const command = ui
+          .wrap(name, 4)
+          .map((part) => ui.paint('secondary', part))
+          .join('\n    ');
+        return '  ' + command + desc + ui.wrap(summary, 4).join('\n    ');
       }
-      return ui.paint('secondary', line);
+      return ui
+        .wrap(line.trim(), 4)
+        .map((l, i) => (i ? '    ' : '  ') + ui.paint('secondary', l))
+        .join('\n');
     }),
+    ...(notes.length ? ['', ...ui.wrap(notes.join(''), 2).map((t) => '  ' + ui.paint('muted', t))] : []),
   ].join('\n');
 }
 
@@ -181,10 +230,32 @@ export function formatDetails(title: string, rows: readonly DetailRow[], empty =
             : '';
     const name = cleanText(item.name);
     const meta = cleanText(item.meta ?? '');
+    const label = ui
+      .wrap(name, 4)
+      .map((line, i) => (i ? '    ' : '  ' + indicator) + ui.paint('secondary', line))
+      .join('\n');
     const gap = stringDisplayWidth(name + meta) + 6 > ui.width ? '\n    ' : '  ';
-    lines.push('  ' + indicator + ui.paint('secondary', name) + (meta ? gap + ui.paint('muted', meta) : ''));
-    if (item.detail) lines.push('    ' + cleanText(item.detail));
+    const info = ui
+      .wrap(meta, 4)
+      .map((line) => ui.paint('muted', line))
+      .join('\n    ');
+    lines.push(label + (meta ? gap + info : ''));
+    if (item.detail) lines.push(...ui.wrap(cleanText(item.detail), 4).map((line) => '    ' + line));
     if (item.path) lines.push('    ' + ui.paint('muted', ui.pathText(item.path)));
   }
   return lines.join('\n');
+}
+export function formatFields(
+  title: string,
+  fields: readonly (readonly [string, string])[],
+  detail = '',
+  ui = cliDisplay(),
+) {
+  return [ui.title(title, cleanText(detail)), '', ...fields.map(([name, value]) => ui.key(name, value))].join(
+    '\n',
+  );
+}
+
+export function writeSuccess(message: string, plain: string) {
+  process.stdout.write((process.stdout.isTTY ? cliDisplay().success(message) : plain) + '\n');
 }

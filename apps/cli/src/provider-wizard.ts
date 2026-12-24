@@ -1,5 +1,5 @@
 import {
-  autocomplete,
+  autocompleteMultiselect,
   CANCEL_SYMBOL,
   cancel,
   intro,
@@ -12,7 +12,7 @@ import {
   text,
 } from '@clack/prompts';
 import { emitKeypressEvents, type Key } from 'node:readline';
-import { styleText } from 'node:util';
+import { cliDisplay } from './cli-display.js';
 import {
   normalizeProviderBaseUrl,
   type ProviderPreset,
@@ -27,22 +27,31 @@ async function answer<T>(prompt: Promise<T | typeof CANCEL_SYMBOL>): Promise<T> 
   return value;
 }
 
+export function supportsProviderMenu() {
+  return !!(
+    process.stdin.isTTY &&
+    process.stdout.isTTY &&
+    process.env.TERM !== 'dumb' &&
+    process.stdout.columns >= 24 &&
+    process.stdout.rows >= 6
+  );
+}
+
 export const providerWizard = {
   start() {
-    const brand = styleText(['bgYellow', 'black', 'bold'], ' SATURN ');
-    intro(`${brand} ${styleText('bold', 'Provider Setup')}`);
+    intro(cliDisplay().title('添加服务'));
   },
   finish(profile: string, configPath: string) {
-    outro(`Saved ${styleText('bold', profile)} to ${configPath}`);
+    outro(cliDisplay().success('已保存 ' + profile) + '  ' + cliDisplay().pathText(configPath));
   },
   cancel(error: unknown) {
     if (!isCancel(error)) throw error;
-    cancel('Provider setup cancelled.');
+    cancel('已取消设置。');
   },
   selectProvider(presets: readonly ProviderPreset[]) {
     return answer(
       select({
-        message: 'Select provider',
+        message: '选择服务商',
         options: presets.map((preset) => ({
           value: preset.id,
           label: preset.label,
@@ -54,12 +63,12 @@ export const providerWizard = {
   selectProtocol() {
     return answer(
       select<ProviderProtocol>({
-        message: 'Select protocol',
+        message: '选择协议',
         initialValue: 'openai-chat',
         options: customProtocols.map((value) => ({
           value,
           label: value,
-          ...(value === 'openai-chat' ? { hint: 'recommended' } : {}),
+          ...(value === 'openai-chat' ? { hint: '推荐' } : {}),
         })),
       }),
     );
@@ -67,17 +76,17 @@ export const providerWizard = {
   endpoint(protocol: ProviderProtocol | undefined) {
     return answer(
       text({
-        message: 'Enter endpoint URL',
+        message: '接口地址',
         placeholder: protocol === 'gemini' ? 'https://api.example.com/v1beta' : 'https://api.example.com/v1',
         validate: (value) =>
-          normalizeProviderBaseUrl(value ?? '') ? undefined : 'Enter a complete HTTP or HTTPS URL.',
+          normalizeProviderBaseUrl(value ?? '') ? undefined : '请输入完整的 HTTP 或 HTTPS 地址。',
       }),
     );
   },
   providerName(suggestion: string, validate: (value: string) => string | undefined) {
     return answer(
       text({
-        message: 'Enter provider name',
+        message: '服务名称',
         defaultValue: suggestion,
         placeholder: suggestion,
         validate: (value) => validate(value?.trim() || suggestion),
@@ -87,10 +96,10 @@ export const providerWizard = {
   overwriteProvider(name: string) {
     return answer(
       select({
-        message: `${name} already exists`,
+        message: `${name} 已存在`,
         options: [
-          { value: false, label: 'Enter a different name' },
-          { value: true, label: 'Update existing provider' },
+          { value: false, label: '使用其他名称' },
+          { value: true, label: '更新已有服务' },
         ],
       }),
     );
@@ -121,19 +130,30 @@ export const providerWizard = {
   apiKey(retry = false) {
     return answer(
       password({
-        message: retry ? '鉴权失败，请重新输入 API Key' : 'Enter API key',
-        validate: (value) => (value?.trim() ? undefined : 'Enter an API key.'),
+        message: retry ? '鉴权失败，请重新输入 API Key' : 'API 密钥',
+        validate: (value) => (value?.trim() ? undefined : '请输入 API 密钥。'),
       }),
     );
   },
-  selectModel(options: { value: string; label: string; hint: string }[]) {
-    return answer(autocomplete({ message: 'Select default model', options, placeholder: 'Search models' }));
+  async selectModels(options: { value: string; label: string; hint: string }[]) {
+    if (supportsProviderMenu()) {
+      const { pickModels, PreviousStep, ExitProviderMenu } = await import('./provider-terminal.js');
+      try {
+        return await pickModels(options);
+      } catch (error) {
+        if (error instanceof PreviousStep || error instanceof ExitProviderMenu) throw CANCEL_SYMBOL;
+        throw error;
+      }
+    }
+    return answer(
+      autocompleteMultiselect({ message: '选择模型', options, placeholder: '搜索模型', required: true }),
+    );
   },
   manualModel() {
     return answer(
       text({
-        message: 'Enter model ID',
-        validate: (value) => (value?.trim() ? undefined : 'Enter a model ID.'),
+        message: '模型 ID（多个用逗号分隔）',
+        validate: (value) => (value?.trim() ? undefined : '请输入模型 ID。'),
       }),
     );
   },
@@ -150,7 +170,7 @@ export const providerWizard = {
     const progress = spinner({
       onCancel: () => controller.abort(),
       signal: controller.signal,
-      cancelMessage: 'Model discovery cancelled.',
+      cancelMessage: '已取消读取模型。',
     });
     const onKey = (_: string, key?: Key) => {
       if (key?.name === 'escape' || (key?.ctrl && key.name === 'c')) controller.abort();
@@ -161,7 +181,7 @@ export const providerWizard = {
       input.setRawMode(true);
       input.on('keypress', onKey);
       input.resume();
-      progress.start('Fetching models...');
+      progress.start('正在读取模型…');
       const result = await load(controller.signal).catch(() => undefined);
       if (controller.signal.aborted) throw CANCEL_SYMBOL;
       progress.stop(result?.authFailed ? '鉴权失败' : result ? '已读取模型列表' : '无法读取模型列表');

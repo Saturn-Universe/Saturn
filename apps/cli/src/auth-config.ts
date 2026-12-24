@@ -45,6 +45,8 @@ interface LoginConfig {
   readonly defaultModel?: string;
   readonly discovered: readonly DiscoveredModel[];
   readonly expectedExisting?: boolean;
+  readonly renameFrom?: string;
+  readonly preserveDefault?: boolean;
 }
 
 interface ConfiguredProfile {
@@ -319,7 +321,11 @@ export async function saveProviderLogin(
   await withUserConfigLock({ env, timeoutError: authConfigBusy }, async () => {
     const lockedVersion = await readOptional(userConfigPath(env));
     const config = await readConfig(env);
-    const providers = table(config.providers);
+    let providers = table(config.providers);
+    if (input.renameFrom && input.renameFrom !== input.providerId) {
+      renameInConfig(config, providers, input.renameFrom, input.providerId);
+      providers = table(config.providers);
+    }
     if (
       input.expectedExisting !== undefined &&
       Object.hasOwn(providers, input.providerId) !== input.expectedExisting
@@ -356,7 +362,14 @@ export async function saveProviderLogin(
       }
     }
     const credentialRef = input.credentialRef ?? `env:${credentialKey}`;
-    if (credentialInUse(currentProfiles, input.providerId, credentialRef))
+    if (
+      !(
+        input.credentialRef &&
+        previous.credential_ref === input.credentialRef &&
+        previous.base_url === input.baseUrl
+      ) &&
+      credentialInUse(currentProfiles, input.providerId, credentialRef)
+    )
       throw new AuthError('The credential name is already used by another provider.');
 
     const discovered = new Map(input.discovered.map((model) => [model.id, model]));
@@ -496,14 +509,15 @@ export async function saveProviderLogin(
     const profiles = configuredProfiles(config);
     validateProfileBindings(config, profiles);
     if (
-      input.defaultModel ||
+      (input.defaultModel && !input.preserveDefault) ||
       (!profiles.some((p) => p.name === config.default_profile) &&
         !Object.keys(table(config.model_pools)).some((id) => 'pool/' + id === config.default_profile))
     ) {
       config.default_profile = `${input.providerId}/${input.defaultModel ?? models[0]}`;
     }
     await validateProviderUpdate(config);
-    await checkSnapshot(input.providerId, credentialKey);
+    if (input.renameFrom) await checkSnapshot();
+    else await checkSnapshot(input.providerId, credentialKey);
     if ((await readOptional(userConfigPath(env))) !== lockedVersion)
       throw new AuthError('设置期间配置已变更，请重试。');
     if (input.credentialRef) await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
@@ -519,6 +533,27 @@ export async function layeredProviderNames(
   return new Set(Object.keys(table((await readConfig(env, signal)).providers)));
 }
 
+function renameInConfig(config: TomlTable, providers: TomlTable, oldId: string, newId: string) {
+  if (!Object.hasOwn(providers, oldId)) throw new AuthError('找不到要重命名的服务。');
+  if (oldId === newId) return;
+  if (configuredProfiles(config).some(({ providerId }) => providerId === newId))
+    throw new AuthError('服务名称已存在。');
+  // Renaming must not move keyboard focus to the next service.
+  config.providers = Object.fromEntries(
+    Object.entries(providers).map(([id, provider]) => [id === oldId ? newId : id, provider]),
+  );
+  const prefix = `${oldId}/`;
+  const rename = (ref: TomlTable[string]) =>
+    typeof ref === 'string' && ref.trim().startsWith(prefix)
+      ? `${newId}/${ref.trim().slice(prefix.length)}`
+      : ref;
+  if (config.default_profile !== undefined) config.default_profile = rename(config.default_profile);
+  for (const member of poolMembers(config))
+    if (typeof member.profile === 'string') member.profile = rename(member.profile);
+  const tasks = table(config.task_profiles);
+  for (const [name, ref] of Object.entries(tasks)) tasks[name] = rename(ref);
+}
+
 export async function renameProviderLogin(
   oldId: string,
   newId: string,
@@ -528,23 +563,7 @@ export async function renameProviderLogin(
   await withUserConfigLock({ env, timeoutError: authConfigBusy }, async () => {
     const config = await readConfig(env);
     const providers = table(config.providers);
-    if (!Object.hasOwn(providers, oldId)) throw new AuthError('找不到要重命名的服务。');
-    if (oldId === newId) return;
-    if (configuredProfiles(config).some(({ providerId }) => providerId === newId))
-      throw new AuthError('服务名称已存在。');
-    const previous = providers[oldId]!;
-    delete providers[oldId];
-    config.providers = { ...providers, [newId]: previous };
-    const prefix = `${oldId}/`;
-    const rename = (ref: TomlTable[string]) =>
-      typeof ref === 'string' && ref.trim().startsWith(prefix)
-        ? `${newId}/${ref.trim().slice(prefix.length)}`
-        : ref;
-    if (config.default_profile !== undefined) config.default_profile = rename(config.default_profile);
-    for (const member of poolMembers(config))
-      if (typeof member.profile === 'string') member.profile = rename(member.profile);
-    const tasks = table(config.task_profiles);
-    for (const [name, ref] of Object.entries(tasks)) tasks[name] = rename(ref);
+    renameInConfig(config, providers, oldId, newId);
     validateProfileBindings(config, configuredProfiles(config));
     await validateProviderUpdate(config);
     await checkSnapshot?.();
@@ -558,6 +577,27 @@ function poolMembers(config: TomlTable) {
     if (!Array.isArray(members)) throw new AuthError('Invalid model pool.');
     return members.map(table);
   });
+}
+
+/** User-layer data only. Never print a credential reference or the raw profile names. */
+export async function providerImpact(id: string, env: NodeJS.ProcessEnv) {
+  const config = await readConfig(env);
+  const profiles = configuredProfiles(config);
+  const owned = profiles.filter((p) => p.layered && p.providerId === id);
+  const others = profiles.filter((p) => !owned.includes(p));
+  const current = owned.find((p) => p.name === config.default_profile);
+  const removed = new Set(owned.map((p) => p.name));
+  const refs = new Set(owned.flatMap((p) => p.credentialRefs).filter((r) => r !== NO_PROVIDER_CREDENTIAL));
+  return {
+    count: owned.length,
+    shared: others.some((p) => p.credentialRefs.some((ref) => refs.has(ref))),
+    current: current?.modelId,
+    replacement: others[0]?.name,
+    tasks: Object.values(table(config.task_profiles)).filter(
+      (p) => typeof p === 'string' && removed.has(p.trim()),
+    ).length,
+    blocked: poolMembers(config).some((m) => typeof m.profile === 'string' && removed.has(m.profile.trim())),
+  };
 }
 
 export async function removeProviderLogin(
@@ -640,7 +680,7 @@ function hasCredential(ref: string, values: ReadonlyMap<string, string>) {
 }
 
 /** Return user-layer settings only. No credential values or references leave this module. */
-export async function userProviderSettings(env: NodeJS.ProcessEnv, root: string) {
+export async function userProviderSettings(env: NodeJS.ProcessEnv, root: string, onlyId?: string) {
   const config = await readConfig(env);
   const profiles = configuredProfiles(config);
   const { values } = await resolveCredentialMap(root, env);
@@ -663,7 +703,7 @@ export async function userProviderSettings(env: NodeJS.ProcessEnv, root: string)
   };
   const providers = new Map<string, Entry>();
   for (const p of profiles) {
-    if (!p.layered) continue;
+    if (!p.layered || (onlyId !== undefined && p.providerId !== onlyId)) continue;
     const fields = [p.providerId, p.modelId, p.baseUrl, decodeURIComponent(p.baseUrl)];
     if ([...secrets].some((secret) => fields.some((s) => s.includes(secret))))
       throw new AuthError('Provider details cannot be displayed.');
@@ -680,6 +720,16 @@ export async function userProviderSettings(env: NodeJS.ProcessEnv, root: string)
   }
   return [...providers.values()];
 }
+export async function editableProvider(id: string, env: NodeJS.ProcessEnv, root: string) {
+  const [settings] = await userProviderSettings(env, root, id);
+  if (!settings) throw new AuthError('服务配置已变更，请重新选择。');
+  const provider = table(own(table((await readConfig(env)).providers), id));
+  if (provider.credential_refs !== undefined)
+    throw new AuthError('该服务使用多个密钥，请在 config.toml 中编辑。');
+  const ref = credentialRefSchema.parse(provider.credential_ref);
+  return { ...settings, ref };
+}
+
 export async function listProviderLogins(env: NodeJS.ProcessEnv, root: string, configFile?: string) {
   return (await providerLoginChoices(env, root, configFile)).map((choice) => choice.display);
 }

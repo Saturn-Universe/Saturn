@@ -313,7 +313,7 @@ async function runFlagFirst(args: string[], workspace?: string): Promise<void> {
   }
   if (group === 'permissions') {
     const { permissionsText } = await import('./permissions-cli.js');
-    process.stdout.write(permissionsText(await rootForGroup(), args.slice(1)) + '\n');
+    process.stdout.write(permissionsText(await rootForGroup(), args.slice(1), !!process.stdout.isTTY) + '\n');
     return;
   }
   if (group === 'artifacts') {
@@ -625,14 +625,16 @@ function output(value: CliOutput, destination: NodeJS.WritableStream = process.s
   function field(name: string, text: string, plain: string) {
     destination.write((ui ? ui.key(name, text) : plain) + '\n');
   }
-  if (value.commandId) field('Command', value.commandId, 'commandId=' + value.commandId);
+  if (ui && (result.runId || result.sessionId || result.workspaceId))
+    destination.write(ui.title(result.runId ? '运行' : result.sessionId ? '会话' : '工作区') + '\n\n');
+  if (value.commandId) field('命令', value.commandId, 'commandId=' + value.commandId);
   if (result.runId) {
     const run = result.runId + (result.status ? ' ' + result.status : '');
-    field('Run', run, 'Run ' + run);
+    field('运行', run, 'Run ' + run);
   }
-  if (result.sessionId) field('Session', result.sessionId, 'Session ' + result.sessionId);
-  if (result.workspaceId) field('Workspace', result.workspaceId, 'Workspace ' + result.workspaceId);
-  if (result.cursor !== undefined) field('Cursor', String(result.cursor), 'cursor=' + result.cursor);
+  if (result.sessionId) field('会话', result.sessionId, 'Session ' + result.sessionId);
+  if (result.workspaceId) field('工作区', result.workspaceId, 'Workspace ' + result.workspaceId);
+  if (result.cursor !== undefined) field('游标', String(result.cursor), 'cursor=' + result.cursor);
   if (result.compactionId)
     destination.write('Compaction ' + result.compactionId + ' replaced=' + result.replacedCount + '\n');
   if (result.compacted === false)

@@ -224,8 +224,41 @@ export async function runDoctorCommand(
     ? JSON.stringify({ ok, checks })
     : process.stdout.isTTY
       ? formatDetails(
-          'Doctor',
-          checks.map(({ status, label, message }) => ({ status, name: label, detail: message })),
+          '环境检查',
+          checks.map(({ id, status, label, message, details }) => {
+            const name =
+              {
+                config: '默认模型',
+                modes: '已安装模式',
+                sqlite: 'SQLite',
+                docker: 'Docker',
+                node: 'Node.js',
+              }[id] ?? label;
+            const meta = {
+              node: process.versions.node,
+              sqlite: '可用',
+              docker: '可用',
+              config: String(details?.profile ?? '未设置'),
+              modes: details?.total + ' 个',
+            }[id];
+            if (status === 'ok') return { name, status, meta };
+            if (id === 'config')
+              return {
+                name,
+                status,
+                meta:
+                  details?.config === 'missing' ? '未找到配置' : details?.profile ? '缺少密钥' : '需要检查',
+                detail: 'saturn config check',
+              };
+            if (id === 'docker')
+              return {
+                name,
+                status,
+                meta: details?.cliAvailable ? '服务未启动' : '未安装',
+                detail: '不依赖 Docker 的模式仍可使用。',
+              };
+            return { name, status, detail: id === 'modes' ? 'saturn mode check' : message };
+          }),
         )
       : checks
           .map(({ status, label, message }) => `[${status.toUpperCase()}] ${label} · ${message}`)

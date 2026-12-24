@@ -1,4 +1,4 @@
-import { formatDetails } from './cli-display.js';
+import { cliDisplay, formatDetails, formatFields } from './cli-display.js';
 import { execFile } from 'node:child_process';
 import {
   cp,
@@ -635,7 +635,9 @@ export async function runModeCommand(
     throw new CliError('USAGE');
   }
   const json = parsed.values.json === true;
-  const output = (line: string) => process.stdout.write(terminalLine(line) + '\n');
+  const ui = process.stdout.isTTY && !json ? cliDisplay() : undefined;
+  const output = (line: string) =>
+    process.stdout.write((ui ? ui.success(terminalLine(line)) : terminalLine(line)) + '\n');
   const diagnostic = (line: string) => process.stderr.write(terminalLine(line) + '\n');
   const report = (check: ModeCheck) => {
     if (!json) {
@@ -670,6 +672,17 @@ export async function runModeCommand(
               displayName: builtin.displayName,
               description: builtin.description,
             }) + '\n',
+          );
+        } else if (ui) {
+          process.stdout.write(
+            formatFields(
+              '内置模式',
+              [
+                ['名称', builtin.displayName],
+                ['说明', builtin.description],
+              ],
+              builtin.ref,
+            ) + '\n',
           );
         } else {
           output(`[builtin] ${builtin.ref} — ${builtin.displayName}`);
@@ -710,6 +723,28 @@ export async function runModeCommand(
         };
         if (json) {
           process.stdout.write(JSON.stringify({ ok: true, ...payload }) + '\n');
+        } else if (ui) {
+          process.stdout.write(
+            formatFields(
+              '模式包',
+              [
+                ['版本', payload.version ?? '—'],
+                ['路径', ui.pathText(bundle.directory)],
+                ['技能', skills.join(', ') || '—'],
+              ],
+              dirName,
+            ) +
+              '\n' +
+              formatDetails(
+                '模式',
+                modeDetails.map((m) => ({
+                  name: m.ref,
+                  meta: m.sandboxBackend,
+                  detail: m.plugins.join(', '),
+                })),
+              ) +
+              '\n',
+          );
         } else {
           output(`[bundle] ${dirName} · version: ${payload.version ?? '—'}`);
           output(`  path:   ${bundle.directory}`);
@@ -833,12 +868,12 @@ export async function runModeCommand(
       } else if (process.stdout.isTTY) {
         process.stdout.write(
           formatDetails(
-            'Modes',
+            '模式',
             [
-              ...builtins.map((name) => ({ name, meta: 'builtin' })),
+              ...builtins.map((name) => ({ name, meta: '内置' })),
               ...bundles.map((b) => ({
                 name: b.directory,
-                meta: 'bundle  ·  ' + (b.version ?? '—'),
+                meta: '已安装  ·  ' + (b.version ?? '—'),
                 detail:
                   b.modeRefs.join(', ') + (b.skills.length ? '  ·  Skills  ' + b.skills.join(', ') : ''),
               })),
@@ -873,7 +908,7 @@ export async function runModeCommand(
       argument ? path.resolve(workdir, argument) : undefined,
     )) {
       if (result.ok) {
-        if (json) {
+        if (json || ui) {
           checkResults.push({
             directory: result.directory,
             ok: true,
@@ -887,7 +922,7 @@ export async function runModeCommand(
         }
       } else {
         failed = true;
-        if (json) {
+        if (json || ui) {
           checkResults.push({
             directory: result.directory,
             ok: false,
@@ -898,6 +933,19 @@ export async function runModeCommand(
         }
       }
     }
+    if (ui)
+      process.stdout.write(
+        formatDetails(
+          '模式检查',
+          checkResults.map((r) => ({
+            name: r.directory,
+            status: !r.ok ? 'error' : r.warnings?.length ? 'warning' : 'ok',
+            detail: r.error ?? r.warnings?.join(' · ') ?? '',
+            meta: r.summary?.modeRefs.join(', ') ?? '',
+          })),
+          '没有已安装的模式包。',
+        ) + '\n',
+      );
     if (json) {
       process.stdout.write(JSON.stringify({ ok: !failed, results: checkResults }) + '\n');
     }

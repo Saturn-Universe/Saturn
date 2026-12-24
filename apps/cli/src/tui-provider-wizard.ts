@@ -7,7 +7,8 @@ import {
   redactExportValue,
   type ProviderProtocol,
 } from '@saturn-universe/protocol';
-import { configuredEndpoint, saveProviderLogin } from './auth-config.js';
+import { selectedModels, toggleModel } from './provider-selection.js';
+import { configuredEndpoint, saveProviderLogin, userProviderSettings } from './auth-config.js';
 import { CliError, formatDiagnosticReference } from './cli-diagnostics.js';
 import { prevCharOffset } from './composer.js';
 import { glmPlan, type DiscoveredModel } from './provider-discovery.js';
@@ -85,6 +86,7 @@ type WizardStep =
   | 'probing'
   | 'probe-fallback'
   | 'model-select'
+  | 'model-confirm'
   | 'model-manual'
   | 'saving'
   | 'done';
@@ -184,10 +186,10 @@ function plainBottomBorder(width: number, p: Painter): string {
 
 function modelSelectBottomBorder(width: number, p: Painter): string {
   const innerBudget = Math.max(0, width - 2);
-  const plainHint = '── space 勾选  enter 确认 ';
+  const plainHint = '── Space 勾选  Enter 保存 ';
   if (stringDisplayWidth(plainHint) > innerBudget) return plainBottomBorder(width, p);
   const styled =
-    p.cyan('── ') + p.whiteBold('space') + p.dim(' 勾选  ') + p.whiteBold('enter') + p.dim(' 确认 ');
+    p.cyan('── ') + p.whiteBold('Space') + p.dim(' 勾选  ') + p.whiteBold('Enter') + p.dim(' 保存 ');
   const fill = Math.max(0, innerBudget - stringDisplayWidth(plainHint));
   return `${p.cyan('╰')}${styled}${p.cyan(`${'─'.repeat(fill)}╯`)}`;
 }
@@ -223,23 +225,24 @@ function stepMeta(view: ProviderWizardView): { title: string; counter?: string }
   switch (view.step) {
     case 'loading-presets':
     case 'provider':
-      return { title: `─ 添加 Provider · 1/${total} ` };
+      return { title: `─ 添加服务 · 1/${total} ` };
     case 'custom-protocol':
     case 'custom-endpoint':
     case 'custom-name':
     case 'custom-overwrite':
-      return { title: `─ 添加 Provider · 2/${total} ` };
+      return { title: `─ 添加服务 · 2/${total} ` };
     case 'env-choice':
     case 'api-key':
     case 'probing':
     case 'probe-fallback':
-      return { title: `─ 添加 Provider · ${view.custom ? 3 : 2}/${total} ` };
+      return { title: `─ 添加服务 · ${view.custom ? 3 : 2}/${total} ` };
     case 'model-select':
     case 'model-manual':
+    case 'model-confirm':
     case 'saving':
-      return { title: `─ 添加 Provider · ${total}/${total} ` };
+      return { title: `─ 添加服务 · ${total}/${total} ` };
     case 'done':
-      return { title: '─ Provider 已保存 ' };
+      return { title: '─ 服务已保存 ' };
   }
 }
 
@@ -360,7 +363,7 @@ export function renderProviderWizardOverlay(
     }
 
     case 'custom-endpoint': {
-      body.push(p.whiteBold('Endpoint URL'));
+      body.push(p.whiteBold('接口地址'));
       const placeholder =
         view.protocol === 'gemini' ? 'https://api.example.com/v1beta' : 'https://api.example.com/v1';
       const inputText = view.baseUrl
@@ -372,7 +375,7 @@ export function renderProviderWizardOverlay(
     }
 
     case 'custom-name': {
-      body.push(p.whiteBold('Provider 名称'));
+      body.push(p.whiteBold('服务名称'));
       const inputText = view.providerName
         ? `${p.cyan('›')} ${truncateMiddle(view.providerName, Math.max(4, innerWidth - 3))}█`
         : `${p.cyan('›')} ${p.dim(truncateDisplay(view.nameSuggestion, Math.max(4, innerWidth - 2)))}`;
@@ -476,14 +479,14 @@ export function renderProviderWizardOverlay(
           const abs = start + i;
           const isSelected = abs === selected;
           const isChecked = view.checkedModels.has(item.id);
-          const mark = isChecked ? p.green('[x]') : p.dim('[ ]');
+          const mark = isChecked ? p.cyan('[×]') : p.dim('[ ]');
           const metaPlain = modelMetadata(item, Math.floor(innerWidth * 0.42));
           const meta = metaPlain ? p.dim(metaPlain) : '';
           const metaW = stringDisplayWidth(meta);
           const labelBudget = Math.max(8, innerWidth - 6 - (metaW ? metaW + 2 : 0));
           const label = truncateMiddle(formatDiscoveredModelLabel(item), labelBudget);
           const matched = paintMatch(label, view.modelQuery, p);
-          const left = `${isSelected ? p.brightCyan('▸') : ' '} ${mark} ${isSelected ? p.whiteBold(matched) : matched}`;
+          const left = `${isSelected ? p.gold('❯') : ' '} ${mark} ${isSelected ? p.gold(matched) : matched}`;
           body.push(meta ? fitCell(left, innerWidth - metaW) + meta : left);
         }
       }
@@ -491,8 +494,14 @@ export function renderProviderWizardOverlay(
       break;
     }
 
+    case 'model-confirm': {
+      body.push(p.yellow('当前默认模型已取消勾选，确认保存？'));
+      body.push(view.selectedIndex === 1 ? '  No    ' + p.gold('[ Yes ]') : p.gold('[ No ]') + '    Yes');
+      body.push(p.dim('← → 选择  Enter 确认  Esc 取消'));
+      break;
+    }
     case 'model-manual': {
-      body.push(p.whiteBold('Model ID'));
+      body.push(p.whiteBold('模型 ID'));
       const inputText = view.manualModel
         ? `${p.cyan('›')} ${truncateMiddle(view.manualModel, Math.max(4, innerWidth - 3))}█`
         : `${p.cyan('›')} ${p.dim('例如 gpt-5 或逗号分隔多个模型')}`;
@@ -521,7 +530,7 @@ export function renderProviderWizardOverlay(
         const state = {
           saved: '',
           reloading: `${spin} 正在重新加载配置`,
-          active: '当前模型已切换',
+          active: '配置已加载',
           deferred: 'Host 仍有任务或正在清理',
           shadowed: '当前 Host 配置优先，请检查同名 Provider 或显式配置文件',
           failed: '重新加载失败，可重试',
@@ -612,6 +621,9 @@ export function createProviderWizardSession(
   let candidates: readonly DiscoveredModel[] = [];
   let modelQuery = '';
   const checkedModels = new Set<string>();
+  let existing: Awaited<ReturnType<typeof userProviderSettings>>[number] | undefined;
+  let pendingModels: string[] = [];
+  let previousIndex = 0;
   let manualModel = '';
   let error: string | undefined;
   let savedSummary: ProviderWizardView['savedSummary'];
@@ -702,21 +714,31 @@ export function createProviderWizardSession(
     discovered = [];
     candidates = [];
     checkedModels.clear();
+    existing = undefined;
     modelQuery = '';
     selectedIndex = 0;
     notify();
 
-    void discover({
-      prices: deps.enrichModels ?? cachedEnrichment(env),
-      providerId: resolvedProviderId(),
-      baseUrl: resolvedBaseUrl(),
-      apiKey: key,
-      ...(explicitProtocol ? { explicitProtocol } : {}),
-      ...(selectedPreset ? { preset: selectedPreset.preset } : {}),
-      signal: controller.signal,
-    })
-      .then((result) => {
+    const load = async () => {
+      if (expectedExisting || (!custom && selectedPreset?.configured)) {
+        const previous = (await userProviderSettings(env, deps.workdir, resolvedProviderId()))[0];
+        controller.signal.throwIfAborted();
         if (closed || activeAbort !== controller) return;
+        existing = previous;
+      }
+      return discover({
+        prices: deps.enrichModels ?? cachedEnrichment(env),
+        providerId: resolvedProviderId(),
+        baseUrl: resolvedBaseUrl(),
+        apiKey: key,
+        ...(explicitProtocol ? { explicitProtocol } : {}),
+        ...(selectedPreset ? { preset: selectedPreset.preset } : {}),
+        signal: controller.signal,
+      });
+    };
+    void load()
+      .then((result) => {
+        if (!result || closed || activeAbort !== controller) return;
         activeAbort = undefined;
         discovered = result.discovered;
         candidates = result.candidates;
@@ -724,6 +746,14 @@ export function createProviderWizardSession(
         if (result.authFailed) {
           returnToApiKey('密钥无效或没有访问权限，请检查后重试。');
           return;
+        }
+        if (existing && candidates.length) {
+          const known = new Set(candidates.map((m) => m.id));
+          candidates = [
+            ...candidates,
+            ...existing.models.filter((id) => !known.has(id)).map((id) => ({ id })),
+          ];
+          for (const model of existing.models) checkedModels.add(model);
         }
         if (candidates.length > 0) {
           step = 'model-select';
@@ -740,6 +770,10 @@ export function createProviderWizardSession(
         if (closed || activeAbort !== controller) return;
         activeAbort = undefined;
         if (controller.signal.aborted) return;
+        if (!existing && (expectedExisting || (!custom && selectedPreset?.configured))) {
+          returnToApiKey(errorMessage(err));
+          return;
+        }
         step = 'probe-fallback';
         selectedIndex = 0;
         error = errorMessage(err);
@@ -795,7 +829,7 @@ export function createProviderWizardSession(
       });
   };
 
-  const commitModels = (models: readonly string[], defaultModel: string) => {
+  const commitModels = (models: string[], confirmed = false) => {
     const id = resolvedProviderId();
     const validationError = validateProviderModels(id, models, protocol, discovered, currentProbeKey());
     if (validationError) {
@@ -803,6 +837,15 @@ export function createProviderWizardSession(
       notify();
       return;
     }
+    if (!confirmed && existing?.defaultModel && !models.includes(existing.defaultModel)) {
+      pendingModels = models;
+      previousIndex = selectedIndex;
+      selectedIndex = 0;
+      step = 'model-confirm';
+      notify();
+      return;
+    }
+    const defaultModel = confirmed ? models[0]! : (existing?.defaultModel ?? models[0]!);
     step = 'saving';
     error = undefined;
     notify();
@@ -842,6 +885,7 @@ export function createProviderWizardSession(
           discovered: [...discovered, ...metadata],
           ...(expectedExisting === undefined ? {} : { expectedExisting }),
           defaultModel,
+          preserveDefault: true,
         },
         env,
         deps.workdir,
@@ -925,7 +969,7 @@ export function createProviderWizardSession(
       return;
     }
     if (step === 'model-manual') {
-      manualModel = appendSingleLine(manualModel, cleaned.trim(), 400);
+      manualModel = appendSingleLine(manualModel, cleaned.trim(), Math.max(8192, manualModel.length));
       error = undefined;
       notify();
       return;
@@ -1319,7 +1363,7 @@ export function createProviderWizardSession(
           if (option === 'retry') {
             startProbing(currentProbeKey(), credentialRef);
           } else if (option === 'manual') {
-            manualModel = '';
+            manualModel = existing?.models.join(',') ?? '';
             error = undefined;
             step = 'model-manual';
             notify();
@@ -1330,6 +1374,17 @@ export function createProviderWizardSession(
         return;
       }
 
+      case 'model-confirm': {
+        if (isEsc || (isEnter && selectedIndex === 0)) {
+          selectedIndex = previousIndex;
+          step = candidates.length ? 'model-select' : 'model-manual';
+        } else if (isEnter) {
+          commitModels(pendingModels, true);
+          return;
+        } else if (key.name === 'left' || key.name === 'right') selectedIndex = key.name === 'right' ? 1 : 0;
+        notify();
+        return;
+      }
       case 'model-select': {
         const items = filterModels(candidates, modelQuery);
         if (isEsc) {
@@ -1382,21 +1437,20 @@ export function createProviderWizardSession(
         if (str === ' ' && !key.ctrl && !key.meta) {
           const current = items[selectedIndex];
           if (!current) return;
-          if (checkedModels.has(current.id)) checkedModels.delete(current.id);
-          else checkedModels.add(current.id);
+          toggleModel(checkedModels, current.id);
           error = undefined;
           notify();
           return;
         }
         if (isEnter) {
           const current = items[selectedIndex];
-          if (checkedModels.size > 0) {
-            const models = [...checkedModels];
-            const defaultModel = current && checkedModels.has(current.id) ? current.id : models[0]!;
-            commitModels(models, defaultModel);
-          } else if (current) {
-            commitModels([current.id], current.id);
+          const models = selectedModels(checkedModels, current?.id, !!existing);
+          if (!models.length) {
+            error = '请至少勾选一个模型';
+            notify();
+            return;
           }
+          commitModels(models);
           return;
         }
         if (printable && str) {
@@ -1441,7 +1495,7 @@ export function createProviderWizardSession(
           const models = [
             ...new Set(
               manualModel
-                .split(',')
+                .split(/[,，]/)
                 .map((part) => part.trim())
                 .filter(Boolean),
             ),
@@ -1451,11 +1505,11 @@ export function createProviderWizardSession(
             notify();
             return;
           }
-          commitModels(models, models[0]!);
+          commitModels(models);
           return;
         }
         if (printable && str) {
-          manualModel = appendSingleLine(manualModel, str, 400);
+          manualModel = appendSingleLine(manualModel, str, Math.max(8192, manualModel.length));
           error = undefined;
           notify();
         }

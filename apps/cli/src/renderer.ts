@@ -1,3 +1,4 @@
+import { cliDisplay } from './cli-display.js';
 import type {
   HostStatusSnapshot,
   SessionHistoryMessage,
@@ -1555,47 +1556,61 @@ export function renderRunDetails(details: Partial<RunQueryResult>): string {
   return lines.join('\n');
 }
 
-export function renderConfigSummary(inspection: UserConfigInspection, status?: HostStatusSnapshot): string {
+export function renderConfigSummary(
+  inspection: UserConfigInspection,
+  status?: HostStatusSnapshot,
+  checking = false,
+  availableModes = status?.availableModes,
+  ui = cliDisplay(),
+) {
   const { workspaceConfig, userConfig } = inspection.files;
-  const active = workspaceConfig.exists ? workspaceConfig : userConfig.exists ? userConfig : undefined;
-  return [
-    cyan('[Config] 当前设置'),
-    '  工作区：' + inspection.workdir,
-    active ? '  使用的配置文件：' + active.path : '  未找到 config.toml。',
-    status ? '  工作台已连接。默认模型：' + (status.defaultProfile ?? '尚未选择') : '  工作台未连接。',
-  ].join('\n');
+  const file = workspaceConfig.exists ? workspaceConfig : userConfig.exists ? userConfig : undefined;
+  const ready = status?.profiles?.some((p) => p.name === status.defaultProfile && p.ready);
+  const title = checking ? '配置检查' : '当前设置';
+  const result = !file ? '! 未找到配置' : !status ? '✓ 本地配置有效' : ready ? '✓ 通过' : '! 默认模型未就绪';
+  const lines = [
+    (process.stdout.isTTY ? ui.title(title) : '[Config] ' + title) +
+      (checking ? '  ' + ui.paint(result.startsWith('✓') ? 'status.success' : 'accent', result) : ''),
+    '',
+    ui.key('工作区', ui.pathText(inspection.workdir)),
+    ui.key('配置文件', file ? ui.pathText(file.path) : '未找到 config.toml'),
+    ui.key('工作台', status ? '已连接' : '未连接', status ? 'status.success' : 'muted'),
+    ui.hint('默认模型', status ? (status.defaultProfile ?? '未设置') : '未获取'),
+  ];
+  if (checking) {
+    if (availableModes) lines.push(ui.key('可用模式', availableModes.length + ' 个'));
+    lines.push(
+      '',
+      !file
+        ? ui.hint('添加服务', 'saturn provider add')
+        : status && !ready
+          ? ui.hint('管理服务', 'saturn provider')
+          : ui.hint('查看模式', 'saturn mode list'),
+    );
+  }
+  return lines.join('\n');
 }
 
 export function renderConfigCheck(
   inspection: UserConfigInspection,
   status?: HostStatusSnapshot,
   availableModes = status?.availableModes,
-): string {
-  const lines = [renderConfigSummary(inspection, status)];
-  if (availableModes?.length) lines.push('  可用模式：' + availableModes.map(({ ref }) => ref).join('、'));
-  if (!inspection.files.workspaceConfig.exists && !inspection.files.userConfig.exists) {
-    lines.push('  运行 saturn provider add 连接第一个 AI 服务。');
-  } else if (!status) {
-    lines.push('  运行 saturn provider test 检查模型连接。');
-  } else {
-    const model = status.profiles?.find((profile) => profile.name === status.defaultProfile);
-    lines.push(
-      model?.ready
-        ? green('  默认模型已配置。')
-        : yellow('  默认模型尚未就绪。运行 saturn provider 管理服务与密钥。'),
-    );
-  }
-  return lines.join('\n');
+) {
+  return renderConfigSummary(inspection, status, true, availableModes);
 }
 
-export function renderConfigInit(result: InitUserConfigResult): string {
+export function renderConfigInit(result: InitUserConfigResult) {
+  const ui = cliDisplay();
   return [
-    cyan('[Config] 用户设置'),
-    '  配置文件：' + result.configPath + (result.configCreated ? '（已创建）' : '（已存在）'),
-    '  密钥文件：' + result.credentialsPath + (result.credentialsCreated ? '（已创建）' : '（已存在）'),
+    ui.title('用户设置'),
+    '',
+    ui.key('配置文件', ui.pathText(result.configPath) + (result.configCreated ? '（已创建）' : '（已存在）')),
+    ui.key(
+      '密钥文件',
+      ui.pathText(result.credentialsPath) + (result.credentialsCreated ? '（已创建）' : '（已存在）'),
+    ),
   ].join('\n');
 }
-
 export function renderUsageCard(usage: SessionUsageView): string {
   const inputLimit = usage.latest?.windowInputTokens;
   const estimatedInput = usage.latest?.estimatedInputTokens;

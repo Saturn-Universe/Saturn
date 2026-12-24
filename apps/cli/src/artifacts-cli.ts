@@ -1,3 +1,4 @@
+import { cliDisplay, formatDetails } from './cli-display.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readFile, mkdir, realpath, rm, writeFile, rename } from 'node:fs/promises';
 import path from 'node:path';
@@ -173,7 +174,11 @@ export async function runArtifacts(args: string[], root: string) {
   }
   const output = (result: unknown, lines: string[]) =>
     process.stdout.write(
-      v.json ? JSON.stringify({ ok: true, result }) + '\n' : lines.map(safe).join('\n') + '\n',
+      v.json
+        ? JSON.stringify({ ok: true, result }) + '\n'
+        : (process.stdout.isTTY ? cliDisplay().title('成果', safe(action)) + '\n\n' : '') +
+            lines.map(safe).join('\n') +
+            '\n',
     );
   if (
     extra.length ||
@@ -337,6 +342,20 @@ export async function runArtifacts(args: string[], root: string) {
   if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100)
     throw usage();
   const page = await deliveryPage(data, v.session, offset, limit);
+  if (process.stdout.isTTY && !v.json) {
+    const ui = cliDisplay();
+    const rows = page.items.map((r) => ({
+      name: r.id,
+      meta: [r.status, r.files + ' 个文件', size(r.bytes)].join(' · '),
+      detail: safe(r.memberId + ' · ' + r.runId),
+    }));
+    const lines = [formatDetails('已保存的成果', rows, '暂无已保存的成果。', ui)];
+    if (page.nextOffset) lines.push(ui.hint('下一页', 'saturn artifacts list --offset ' + page.nextOffset));
+    if (page.partial) lines.push(ui.paint('accent', '! 部分记录校验失败，列表可能不完整。'));
+    if (page.partial || !rows.length) lines.push(ui.hint('检查副本', 'saturn artifacts inventory'));
+    process.stdout.write(lines.join('\n') + '\n');
+    return;
+  }
   output(page, deliveryLines(page));
 }
 

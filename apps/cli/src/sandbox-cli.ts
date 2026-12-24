@@ -1,3 +1,4 @@
+import { cliDisplay, formatDetails, writeSuccess } from './cli-display.js';
 import {
   removeSandboxWorkDir,
   resolveSandboxWorkDir,
@@ -557,12 +558,21 @@ export async function runSandboxCommand(args: string[], root: string): Promise<v
     process.stdout.write(
       json
         ? JSON.stringify({ ok: result.available, result }) + '\n'
-        : [
-            '',
-            '  Native Sandbox   ' + result.provider + ' · ' + result.platform,
-            result.available ? '  ✓ Isolated workspace probe passed' : '  × ' + result.reason,
-            '',
-          ].join('\n') + '\n',
+        : process.stdout.isTTY
+          ? formatDetails('沙箱检查', [
+              {
+                name: result.provider,
+                meta: result.platform,
+                status: result.available ? 'ok' : 'error',
+                detail: result.available ? '隔离工作区检查通过' : (result.reason ?? '不可用'),
+              },
+            ]) + '\n'
+          : [
+              '',
+              '  Native Sandbox   ' + result.provider + ' · ' + result.platform,
+              result.available ? '  ✓ Isolated workspace probe passed' : '  × ' + result.reason,
+              '',
+            ].join('\n') + '\n',
     );
     if (!result.available) process.exitCode = 1;
     return;
@@ -586,6 +596,33 @@ export async function runSandboxCommand(args: string[], root: string): Promise<v
       return;
     }
     if (result.dockerStatus === 'unavailable') process.stderr.write('Docker 无法访问，容器状态未知。\n');
+    if (process.stdout.isTTY) {
+      const ui = cliDisplay();
+      process.stdout.write(
+        formatDetails(
+          '沙箱 · ' + formatBytes(result.totalSizeBytes),
+          result.sandboxes.map((item) => ({
+            name: item.runId,
+            meta: [item.status, item.backend, formatBytes(item.sizeBytes)].join(' · '),
+            detail: [
+              item.sessionId,
+              item.role,
+              item.memberId,
+              item.sandboxProfile,
+              item.containerId?.slice(0, 12),
+              item.containerState,
+              item.outputState === 'pending' ? '保存待确认' : '',
+            ]
+              .filter(Boolean)
+              .join(' · '),
+            path: item.workDir,
+          })),
+          '当前工作区没有沙箱。',
+          ui,
+        ) + '\n',
+      );
+      return;
+    }
     if (!result.sandboxes.length) {
       process.stdout.write(`No sandboxes found for ${result.workspaceRoot}.\n`);
       return;
@@ -638,12 +675,30 @@ export async function runSandboxCommand(args: string[], root: string): Promise<v
     process.stderr.write('Docker 无法访问，已保留状态未知的容器和工作目录。\n');
   if (result.planned) {
     const { sandboxes, containers, networks, bytes } = result.planned;
+    if (process.stdout.isTTY) {
+      process.stdout.write(
+        cliDisplay().key(
+          '计划清理',
+          sandboxes + ' 个沙箱 · ' + containers + ' 个容器 · ' + networks + ' 个网络 · ' + formatBytes(bytes),
+          'accent',
+        ) + '\n',
+      );
+      return;
+    }
     process.stdout.write(
       `Planned cleanup of ${sandboxes} sandbox(es), ${containers} container(s), ${networks} network(s), and ${formatBytes(bytes)}.\n`,
     );
     return;
   }
-  process.stdout.write(
-    `Cleaned ${result.removedSandboxes} sandbox(es), removed ${result.removedContainers} container(s) and ${result.removedNetworks} network(s), freed ${formatBytes(result.freedBytes)}.\n`,
+  writeSuccess(
+    '已清理 ' +
+      result.removedSandboxes +
+      ' 个沙箱 · ' +
+      result.removedContainers +
+      ' 个容器 · ' +
+      result.removedNetworks +
+      ' 个网络 · 释放 ' +
+      formatBytes(result.freedBytes),
+    `Cleaned ${result.removedSandboxes} sandbox(es), removed ${result.removedContainers} container(s) and ${result.removedNetworks} network(s), freed ${formatBytes(result.freedBytes)}.`,
   );
 }

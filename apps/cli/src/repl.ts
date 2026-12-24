@@ -2805,15 +2805,23 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         onSavedReload: async ({ defaultProfile }) => {
           if (followingRun && !state.host?.status.providerReload) return 'deferred';
           const { loadProviderConfiguration } = await import('@saturn-universe/runtime-host');
-          const { userProfileNames } = await loadProviderConfiguration(state.workdir, hostOptions.config);
+          const { userProfileNames, catalog, environmentProfile } = await loadProviderConfiguration(
+            state.workdir,
+            hostOptions.config,
+          );
           if (!userProfileNames.has(defaultProfile)) return 'shadowed';
+          const current = state.profile ?? state.host?.status.selectedProfile;
+          const selected =
+            current && catalog?.profiles.some((p) => p.name === current)
+              ? current
+              : (environmentProfile ?? catalog?.defaultProfile ?? defaultProfile);
           try {
-            if (state.host?.status.providerReload) await connection.reloadProvider(defaultProfile);
+            if (state.host?.status.providerReload) await connection.reloadProvider(selected);
             else
               await replaceConnection(
                 () => {
                   if (followingRun) throw new CliError('HOST_ACTIVE_RUNS');
-                  return connection.reloadProvider(defaultProfile);
+                  return connection.reloadProvider(selected);
                 },
                 '正在重新加载模型配置...',
                 true,
@@ -2822,7 +2830,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
             if (error instanceof CliError && error.code === 'HOST_ACTIVE_RUNS') return 'deferred';
             throw error;
           }
-          state.profile = defaultProfile;
+          if (current === selected) return;
+          state.profile = selected;
           state.taskProfile = undefined;
           state.reasoningEffort = undefined;
           state.profileDefaultReasoningEffort = undefined;

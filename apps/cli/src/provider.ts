@@ -3,9 +3,9 @@ export { validateProviderApiKey, validateProviderModels };
 import { askChoice, terminalPrompt, type AuthPrompt } from './menu.js';
 import { saturnUserAgent } from './version.js';
 import { text as readText } from 'node:stream/consumers';
-import { cachedEnrichment, enrichPrices, modelAlias } from './provider-pricing.js';
-import { chooseFromPages, chooseManyFromPages, type ChoiceItem } from './choice-menu.js';
-import { formatTokenCompact } from './usage.js';
+import { cachedEnrichment, enrichPrices } from './provider-pricing.js';
+import { chooseFromPages, chooseManyFromPages } from './choice-menu.js';
+import { modelChoice, wizardModelChoice, needsAnthropicCacheLookup } from './provider-catalog.js';
 import { parseArgs } from 'node:util';
 import { isIP } from 'node:net';
 import { randomUUID } from 'node:crypto';
@@ -50,7 +50,7 @@ import {
   supportsTextModel,
   type DiscoveredModel,
 } from './provider-discovery.js';
-import { customProtocols, providerWizard } from './provider-wizard.js';
+import { customProtocols, providerWizard, supportsProviderMenu } from './provider-wizard.js';
 import { createVisionProbe } from './provider-vision.js';
 
 export const addPresets = providerPresets;
@@ -99,85 +99,14 @@ export async function suggestCustomProviderName(
   return { suggestion, used };
 }
 
-export async function discoverProviderModels(options: {
-  readonly providerId: string;
-  readonly baseUrl: string;
-  readonly apiKey: string;
-  readonly explicitProtocol?: ProviderProtocol;
-  readonly preset?: ProviderPreset;
-  readonly signal?: AbortSignal;
-  readonly probe?: typeof probeProviderEndpoint;
-  readonly prices?: typeof enrichPrices;
-}): Promise<{
-  readonly protocol: ProviderProtocol;
-  readonly discovered: readonly DiscoveredModel[];
-  readonly candidates: readonly DiscoveredModel[];
-  readonly warning?: string;
-  readonly authFailed?: boolean;
-}> {
-  const { providerId: id, baseUrl, apiKey, explicitProtocol, preset, signal } = options;
-  const openCodeModelsUrl = baseUrl === preset?.defaultBaseUrl ? preset?.openCodeModelsUrl : undefined;
-  const preferredProtocol =
-    explicitProtocol ??
-    (preset?.id === 'custom'
-      ? 'openai-chat'
-      : baseUrl === preset?.defaultBaseUrl
-        ? preset?.defaultProtocol
-        : undefined) ??
-    inferProviderProtocol(baseUrl);
-  const probe = options.probe ?? probeProviderEndpoint;
-  const prices = options.prices ?? enrichPrices;
-  const result = await probe(baseUrl, apiKey, { preferredProtocol, ...(signal ? { signal } : {}) });
-  signal?.throwIfAborted();
-  const filtered = result.models.filter((model) => (id + '/' + model.id).length <= 200);
-  const protocol = explicitProtocol ?? result.protocol;
-  const discovered =
-    result.authFailed ||
-    glmPlan(baseUrl) === 'coding' ||
-    (openCodeModelsUrl && !needsAnthropicCacheLookup(filtered, protocol))
-      ? filtered
-      : await prices(baseUrl, filtered, undefined, signal, protocol);
-  const candidates = discovered.filter(supportsTextModel);
-  return {
-    protocol,
-    discovered,
-    candidates,
-    ...(result.warning ? { warning: result.warning } : {}),
-    ...(result.authFailed ? { authFailed: true } : {}),
-  };
-}
+export {
+  discoverProviderModels,
+  formatDiscoveredModelLabel,
+  formatDiscoveredModelCost,
+  formatDiscoveredModelCapabilities,
+} from './provider-catalog.js';
 
-function needsAnthropicCacheLookup(models: readonly DiscoveredModel[], protocol: ProviderProtocol): boolean {
-  return models.some((model) => (model.protocol ?? protocol) === 'anthropic' && !model.promptCacheAuto);
-}
-
-export function formatDiscoveredModelLabel(model: DiscoveredModel): string {
-  return modelChoice(model).label;
-}
-
-export function formatDiscoveredModelCost(model: DiscoveredModel): string | undefined {
-  return modelCost(model);
-}
-
-export function formatDiscoveredModelCapabilities(model: DiscoveredModel): string {
-  const context =
-    model.contextWindow === undefined
-      ? '上下文未知'
-      : `${formatTokenCompact(model.contextWindow)} 上下文${model.contextSource === 'builtin' ? '（内置参考）' : model.contextSource === 'models.dev' ? '（models.dev）' : model.contextSource ? '（网关）' : ''}`;
-  const vision =
-    model.images === undefined
-      ? '视觉未知'
-      : model.imagesSource === 'builtin'
-        ? model.images
-          ? '视觉（内置支持）'
-          : '视觉（内置不支持）'
-        : model.images
-          ? '视觉（网关支持）'
-          : '视觉（网关不支持）';
-  return `${context} · ${vision}`;
-}
-
-interface ProviderOptions {
+export interface ProviderOptions {
   readonly prices?: typeof enrichPrices;
   readonly testModel?: typeof testModel;
   readonly testVision?: typeof testModelVision;
@@ -270,14 +199,36 @@ export async function runProviderCommand(args: string[], options: ProviderOption
   const env = options.env ?? process.env;
   const root = options.root ?? process.cwd();
   const print = options.writeLine ?? ((value: string) => process.stdout.write(value + '\n'));
-  const result = (value: unknown, message: string) =>
-    print(json ? JSON.stringify({ ok: true, result: value }) : message);
+  const human = !!process.stdout.isTTY && !options.writeLine && !json;
+  const result = (value: unknown, message: string, success = true) =>
+    print(
+      json
+        ? JSON.stringify({ ok: true, result: value })
+        : human && success
+          ? cliDisplay().success(message)
+          : message,
+    );
   const progress = json ? () => {} : print;
   const tty = !json && process.stdin.isTTY && process.stdout.isTTY;
+  const interactive = !json && !options.prompt && supportsProviderMenu();
   const prompt = !json
     ? (options.prompt ?? (tty ? terminalPrompt(process.stdin, process.stdout) : undefined))
     : undefined;
   try {
+    if (
+      interactive &&
+      (!args.length ||
+        (args[0] === 'add' &&
+          (args.length === 1 || (args.length === 2 && addPresets.some((p) => p.id === args[1])))))
+    ) {
+      const { manageProviders } = await import('./provider-manager.js');
+      return await manageProviders(
+        { ...options, env, root },
+        (action, profile, writeLine) =>
+          runProviderCommand([action, profile], { ...options, env, root, writeLine }),
+        args.length ? (args[1] ?? '') : undefined,
+      );
+    }
     const profiles = () => listProviderLogins(env, root);
     const metadataNotice = (p: Awaited<ReturnType<typeof profiles>>[number]) => {
       const sources = p.metadataSources;
@@ -290,25 +241,59 @@ export async function runProviderCommand(args: string[], options: ProviderOption
       [p.profile, p.selected ? '当前默认' : '', p.configured ? '已配置' : '缺少密钥', metadataNotice(p)]
         .filter(Boolean)
         .join(' · ');
-    const renderProviders = (items: Awaited<ReturnType<typeof profiles>>) => {
+    const renderProviders = (
+      items: Awaited<ReturnType<typeof profiles>>,
+      choices?: Awaited<ReturnType<typeof providerLoginChoices>>,
+    ) => {
       if (!process.stdout.isTTY || options.writeLine || json) return items.map(describe).join('\n');
       const ui = cliDisplay();
-      return [
-        ui.title('Providers', String(items.length)),
-        '',
-        ...items.map(
-          (p) =>
+      const groups = new Map<string, typeof items>();
+      items.forEach((p, i) => {
+        const key = choices?.[i]?.providerId ?? p.id;
+        const group = groups.get(key) ?? [];
+        group.push(p);
+        groups.set(key, group);
+      });
+      const lines = [ui.title('AI 服务', groups.size + ' 个服务 · ' + items.length + ' 个模型')];
+      let warnings = 0;
+      for (const [id, group] of groups) {
+        const display = group[0]!.id;
+        const ready = group.every((p) => p.configured);
+        lines.push(
+          '',
+          '  ' +
+            ui.paint(
+              'secondary',
+              cleanText(display) + (id !== display ? ' #' + ([...groups.keys()].indexOf(id) + 1) : ''),
+            ) +
             '  ' +
-            ui.paint(p.selected ? 'accent' : 'secondary', (p.selected ? '● ' : '  ') + cleanText(p.profile)) +
-            '  ' +
-            ui.paint(p.configured ? 'muted' : 'status.error', p.configured ? '已配置' : '缺少密钥') +
-            (p.selected ? '  默认' : '') +
-            (metadataNotice(p) ? '  ' + ui.paint('muted', metadataNotice(p)) : ''),
-        ),
-        ...(!items.length
-          ? ['  运行 ' + ui.paint('secondary', 'saturn provider add') + ' 连接第一个 Provider。']
-          : []),
-      ].join('\n');
+            ui.paint(ready ? 'status.success' : 'status.error', ready ? '✓ 已配置' : '! 缺少密钥'),
+        );
+        for (const p of group) {
+          const warn = metadataNotice(p);
+          if (warn) warnings++;
+          const label = p.profile === p.id + '/' + p.model ? p.model : p.profile;
+          lines.push(
+            ...ui
+              .wrap(cleanText(label), 15)
+              .map(
+                (row, i) =>
+                  '    ' +
+                  row +
+                  (!i && p.selected ? ui.paint('accent', '  ★ 默认') : '') +
+                  (!i && warn ? ui.paint('accent', '  !') : ''),
+              ),
+          );
+        }
+      }
+      if (!items.length) lines.push('', ui.hint('添加服务', 'saturn provider add'));
+      if (warnings)
+        lines.push(
+          '',
+          ui.paint('accent', '  ! ' + warnings + ' 个模型使用默认参数'),
+          ui.hint('查看详情', 'saturn provider list --json'),
+        );
+      return lines.join('\n');
     };
     let maskedEdit: ((text: string) => string) | undefined;
     let checkSnapshot: (() => Promise<void>) | undefined;
@@ -366,10 +351,24 @@ export async function runProviderCommand(args: string[], options: ProviderOption
       checkSnapshot ??= await preflightProviderWrite(env, root);
     switch (command.action) {
       case 'help':
-        return result({ help: topicHelp('provider') }, topicHelp('provider'));
+        return result({ help: topicHelp('provider') }, topicHelp('provider'), false);
       case 'list': {
+        if (process.stdout.isTTY && !options.writeLine && !json) {
+          const choices = await providerLoginChoices(env, root);
+          print(
+            renderProviders(
+              choices.map((c) => c.display),
+              choices,
+            ),
+          );
+          return;
+        }
         const items = await profiles();
-        return result(items, renderProviders(items) || '还没有 AI 服务。运行 saturn provider add 开始设置。');
+        return result(
+          items,
+          renderProviders(items) || '还没有 AI 服务。运行 saturn provider add 开始设置。',
+          false,
+        );
       }
       case 'use':
       case 'test': {
@@ -426,7 +425,7 @@ export async function runProviderCommand(args: string[], options: ProviderOption
                   incorrect_answer: '模型未正确识别测试图。',
                 }[vision.reason]
               : '';
-          return result({ profile, tested: true, vision }, outcome + reason);
+          return result({ profile, tested: true, vision }, outcome + reason, vision.status === 'verified');
         }
         await (options.testModel ?? testModel)(
           entry.baseUrl,
@@ -439,6 +438,26 @@ export async function runProviderCommand(args: string[], options: ProviderOption
         return result({ profile, tested: true }, '模型连接测试通过。');
       }
       case 'remove':
+        if (
+          tty &&
+          !interactive &&
+          !options.prompt &&
+          (
+            await prompt!.question('确认移除 ' + (command.keep ? '密钥' : '服务') + '？输入 y 确认：')
+          ).toLowerCase() !== 'y'
+        )
+          return;
+        if (interactive) {
+          const { removeFromTerminal } = await import('./provider-manager.js');
+          const message = await removeFromTerminal(
+            { ...options, root, env },
+            providerId(command.id),
+            command.keep,
+            checkSnapshot!,
+          );
+          if (message) result({ provider: command.id }, message);
+          return;
+        }
         await removeProviderLogin(providerId(command.id), command.keep, env, false, false, checkSnapshot);
         return result({ provider: command.id }, command.keep ? '已移除密钥。' : '已删除服务。');
       case 'rename': {
@@ -482,9 +501,19 @@ export async function runProviderCommand(args: string[], options: ProviderOption
           const warnings = added.warnings ?? [];
           const messages = maskedEdit ? warnings.map(maskedEdit) : warnings;
           if (wizard && defaultModel) {
-            const profile = `${added.provider}/${defaultModel}`;
+            const profile =
+              added.models.length === 1
+                ? `${added.provider}/${defaultModel}`
+                : `${added.provider} · ${added.models.length} 个模型`;
             providerWizard.finish(maskedEdit ? maskedEdit(profile) : profile, userConfigPath(env));
-            for (const warning of messages) progress(warning);
+            if (messages.length)
+              progress(cliDisplay().paint('accent', '! 部分参数使用默认值 · saturn provider list --json'));
+            return;
+          }
+          if (human) {
+            result(added, '已保存 AI 服务 · ' + added.models.length + ' 个模型');
+            if (messages.length)
+              progress(cliDisplay().paint('accent', '! 部分参数使用默认值 · saturn provider list --json'));
             return;
           }
           return result(added, ['已保存 AI 服务。', ...messages].join('\n'));
@@ -1043,10 +1072,10 @@ async function login(
   if (flags.models !== undefined) models = selection(flags.models);
   else if (requestedDefault !== undefined) models = [requestedDefault];
   else if (wizard) {
-    chosen = candidates.length
-      ? await providerWizard.selectModel(candidates.map((model) => wizardModelChoice(model, protocol)))
-      : (await providerWizard.manualModel()).trim();
-    models = [chosen];
+    models = candidates.length
+      ? await providerWizard.selectModels(candidates.map((model) => wizardModelChoice(model, protocol)))
+      : selection(await providerWizard.manualModel());
+    chosen = models[0];
   } else if (prompt && candidates.length) {
     const selected = await chooseManyFromPages(prompt, line, modelPickerTitle, candidates.map(modelChoice));
     models = selected.map((index) => candidates[index]!.id);
@@ -1064,16 +1093,10 @@ async function login(
   if (modelError) throw new AuthError(modelError, 'USAGE');
 
   const selectable = models.filter((model) => supportsTextModel(knownModel.get(model) ?? { id: model }));
-  const choicesFor = (items: readonly string[]) =>
-    items.map((model) => modelChoice(knownModel.get(model) ?? { id: model }));
   const defaultSelection =
     (flags.models !== undefined ? defaultFlag : requestedDefault) ??
     chosen ??
-    (prompt && selectable.length > 1
-      ? selectable[await chooseFromPages(prompt, line, modelPickerTitle, choicesFor(selectable))]
-      : prompt || wizard
-        ? selectable[0]
-        : undefined);
+    (prompt || wizard ? selectable[0] : undefined);
   const defaultModel =
     defaultSelection === undefined || models.includes(defaultSelection)
       ? defaultSelection
@@ -1101,6 +1124,7 @@ async function login(
       models,
       discovered,
       ...(expectedExisting === undefined ? {} : { expectedExisting }),
+      preserveDefault: !!(prompt || wizard) && defaultFlag === undefined,
       ...(defaultModel === undefined ? {} : { defaultModel }),
     },
     env,
@@ -1109,41 +1133,4 @@ async function login(
   return { provider: id, models, tested: false, ...(warnings.length ? { warnings } : {}), defaultModel };
 }
 
-const modelPickerTitle = 'Model · 上下文 / USD/1M（入/出）';
-
-function modelChoice(model: DiscoveredModel): ChoiceItem {
-  const shortId = model.id.split('/').at(-1) ?? model.id;
-  const { displayName } = model;
-  const displayAlias = displayName && modelAlias(displayName);
-  const label =
-    displayAlias && displayAlias !== modelAlias(model.id) && displayAlias !== modelAlias(shortId)
-      ? `${model.id} · ${displayName}`
-      : model.id;
-  return {
-    label,
-    detail: `${formatDiscoveredModelCapabilities(model)} · ${modelCost(model) ?? '价格未知'}`,
-    ...(model.displayName ? { search: model.displayName } : {}),
-  };
-}
-
-function modelCost(model: DiscoveredModel): string | undefined {
-  const reference = model.referencePricing;
-  if (reference)
-    return `上游参考价 $${reference.pricing.inputPerMillion}/$${reference.pricing.outputPerMillion} · models.dev/${reference.source}`;
-  if (model.pricing) {
-    const cost = `$${model.pricing.inputPerMillion}/$${model.pricing.outputPerMillion}`;
-    if (model.priceSource === 'models.dev-estimate') return `上游参考价 ${cost} · models.dev`;
-    if (model.priceSource === undefined) return `内置参考价 ${cost}`;
-    return cost;
-  }
-}
-
-function wizardModelChoice(model: DiscoveredModel, protocol: ProviderProtocol) {
-  const metadata = [
-    model.protocol ?? protocol,
-    formatDiscoveredModelCapabilities(model),
-    (model.reasoningModel ?? !!model.reasoningEfforts?.length) && 'reasoning',
-    modelCost(model) ?? '价格未知',
-  ];
-  return { value: model.id, label: modelChoice(model).label, hint: metadata.filter(Boolean).join(' · ') };
-}
+const modelPickerTitle = '选择模型 · 上下文 / USD/1M（入/出）';
