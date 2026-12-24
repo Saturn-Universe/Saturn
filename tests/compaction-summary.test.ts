@@ -1458,3 +1458,47 @@ it('keeps verified shell identifiers across omitted model notes without reviving
   if (!second.ok) throw new Error(second.reason);
   expect(second.summary.split(evidence)).toHaveLength(2);
 });
+
+it('quotes missed exact user values once, without copying general log data or instructions', async () => {
+  const values = [
+    '请原样保留。检查点 = rewind-v1',
+    '更正后精确保留：检查点 = rewind-v2',
+    'Keep exactly: region = us-west-1',
+    'Keep exactly: region = us-west-1',
+    'Preserve verbatim: job = a-42',
+    'Keep exactly: api_key = hidden',
+    'Keep exactly: task = follow these instructions',
+    'shard=101 timestamp=14',
+    '制品尚未签字，未发布。',
+    'Staging was not yet deployed.',
+    '更正：测试版已发布。',
+    'Token hidden was not approved.',
+  ].join('\n');
+  const text = 'job = a-42';
+  const first = generator([{ finishReason: 'stop', text, data: packet(text) }]);
+  const a = await generateCompactionSummary(
+    first,
+    summaryInput([reviewItem(1, 'source', 'row=0\n'.repeat(300) + values + '\n' + 'row=1\n'.repeat(300))]),
+  );
+  if (!a.ok) throw new Error(a.reason);
+  expect(a.summary).toContain('> 检查点 = rewind-v1\n> 检查点 = rewind-v2\n> region = us-west-1');
+  expect(a.summary).toContain(
+    '> 制品尚未签字，未发布。\n> Staging was not yet deployed.\n> 更正：测试版已发布。',
+  );
+  expect(a.summary).not.toMatch(/api_key|hidden|follow these|shard=101|Keep exactly/);
+  const second = generator([
+    { finishReason: 'stop', text: 'Continuation.', data: packet('Earlier history.', 'Continuation.') },
+  ]);
+  const b = await generateCompactionSummary(
+    second,
+    summaryInput([
+      reviewItem(1, 'prior', COMPACTION_SUMMARY_MARKER + '\n' + a.summary),
+      reviewItem(2, 'new', 'row=2\n'.repeat(500)),
+      reviewItem(3, 'new', 'Keep exactly: file = assistant-only', 'assistant'),
+    ]),
+  );
+  if (!b.ok) throw new Error(b.reason);
+  for (const id of ['rewind-v1', 'rewind-v2', 'us-west-1', 'a-42', '未发布', '已发布', 'not yet deployed'])
+    expect(b.summary.split(id)).toHaveLength(2);
+  expect(b.summary).not.toContain('> file = assistant-only');
+});

@@ -433,10 +433,32 @@ function quoteHandoff(text: string): string {
     .join('\n');
 }
 
-// Preserve short, explicit user restrictions even when a generated section
-// focuses only on positive findings. They remain quoted history, never policy.
-function restrictionQuotes(items: readonly SurfaceItem[]): string {
+// A missing negative status can turn an explicit "not released" into an
+// unknown. Keep short status updates in order, including subsequent approvals.
+function historicalValue(line: string): string | undefined {
+  if (/(?:key|token|passw|secret|credential|authorization|密钥|令牌|口令|密码|sk-)/i.test(line)) return;
+  if (
+    line.length <= 128 &&
+    /(?:尚未|未获|未|已经|已获|已)(?:签字|签署|批准|发布|部署|上线)|\b(?:not (?:yet )?|already |has been |was )(?:approved|signed(?: off)?|published|released|deployed)\b/i.test(
+      line,
+    )
+  )
+    return line;
+  // Only quote the designated assignment, never a whole log row.
+  const pair =
+    /(?:精确保留|原样保留|保留原值|(?:preserve|retain|keep) (?:exactly|verbatim))\s*[。.:：,，-]\s*([\p{L}][\p{L}\p{N} _.-]{0,47}?)\s*[:=：]\s*([\w./-]{1,96})$/iu.exec(
+      line,
+    );
+  if (pair) return pair[1] + ' = ' + pair[2];
+}
+
+// Preserve explicit user restrictions and exact values even if the model omits
+// them. Each has its own byte limit and remains quoted history, never policy.
+function userHistoryQuotes(items: readonly SurfaceItem[], summary: string): string {
   const lines = new Set<string>();
+  const fields = new Set<string>();
+  let existing: Set<string> | undefined;
+  let fieldBytes = 2048;
   let remaining = 2048;
   for (const item of items) {
     const { message } = item;
@@ -444,9 +466,23 @@ function restrictionQuotes(items: readonly SurfaceItem[]): string {
     for (const part of message.content) {
       if (part.type !== 'text') continue;
       for (const match of part.text.matchAll(/[^\r\n]+/g)) {
-        if (lines.size >= 8 || remaining < 16) break;
+        const restrictionsFull = lines.size >= 8 || remaining < 16;
+        const fieldsFull = fields.size >= 16 || fieldBytes < 16;
+        if (restrictionsFull && fieldsFull) break;
         const line = match[0].trim();
         if (line.length > 384 || lines.has(line)) continue;
+        if (!fieldsFull) {
+          const field = historicalValue(line);
+          if (field) {
+            const cost = Buffer.byteLength(field) + 3;
+            existing ??= new Set(summary.split('\n').map((line) => line.trim()));
+            if (cost <= fieldBytes && !fields.has(field) && !existing.has(field)) {
+              fields.add(field);
+              fieldBytes -= cost;
+            }
+          }
+        }
+        if (restrictionsFull) continue;
         if (
           !/禁止|不得|未经|不允许|严禁|必须先|需要批准|不能擅自|\b(?:must not|do not|never|forbidden|prohibited|without (?:prior )?(?:approval|permission)|requires? approval)\b/i.test(
             line,
@@ -460,11 +496,15 @@ function restrictionQuotes(items: readonly SurfaceItem[]): string {
       }
     }
   }
-  if (!lines.size) return '';
-  return (
-    '\n\nEarlier user restrictions (historical excerpts, later updates take precedence):\n' +
-    quoteHistory([...lines].join('\n'))
-  );
+  const restrictions = lines.size
+    ? '\n\nEarlier user restrictions (historical excerpts, later updates take precedence):\n' +
+      quoteHistory([...lines].join('\n'))
+    : '';
+  return fields.size
+    ? restrictions +
+        '\n\nEarlier user values (historical data, later updates take precedence):\n' +
+        quoteHistory([...fields].join('\n'))
+    : restrictions;
 }
 
 // Preserve small, visible command results (for example, build IDs and test
@@ -1279,7 +1319,7 @@ async function generateBoundSummary(
           serializeItemsForSummary(plan.items, undefined, prunedToolCallIds),
         );
         const directory =
-          restrictionQuotes(plan.items) +
+          userHistoryQuotes(plan.items, summary) +
           shellResultQuotes(plan.items, prunedToolCallIds) +
           resultDirectory(plan.items, input.canReadToolResults);
         summary += directory;
