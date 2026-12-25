@@ -267,7 +267,17 @@ export function createModelGateway(
     validateRequest(request, binding, capabilities, logical.protocol);
     const queuedAt = Date.now();
     const routes = router(request.model, logical, binding);
-    let lease = await routes.schedule(request, { ...options, signal }, available, timeouts.expiresAt);
+    const scheduling = {
+      ...options,
+      signal,
+      ...(options.purpose === 'prewarm' && {
+        yieldPrewarm: () =>
+          timeouts.abort(
+            new GatewayError('cancelled', false, true, undefined, 'Yielded to foreground recovery'),
+          ),
+      }),
+    };
+    let lease = await routes.schedule(request, scheduling, available, timeouts.expiresAt);
     selected(lease);
     signal.throwIfAborted();
     let queueMs = Math.max(0, Date.now() - queuedAt);
@@ -303,13 +313,7 @@ export function createModelGateway(
         const since = Date.now();
         lease.withdraw();
         try {
-          lease = await routes.schedule(
-            request,
-            { ...options, signal },
-            available,
-            timeouts.expiresAt,
-            lease.member,
-          );
+          lease = await routes.schedule(request, scheduling, available, timeouts.expiresAt, lease.member);
         } catch (error) {
           timeouts.abort(error);
           throw error;

@@ -9,6 +9,8 @@ import type {
 } from '@saturn-universe/core';
 import { GatewayError } from './errors.js';
 
+type RouteOptions = ModelInvocationOptions & { yieldPrewarm?: () => void };
+
 interface Lease {
   member: number;
   route: ProviderPool['members'][number];
@@ -75,7 +77,7 @@ export class PoolRouter {
   }
   schedule(
     request: ModelRequest,
-    options: ModelInvocationOptions,
+    options: RouteOptions,
     hasKey: (ref: string) => boolean,
     expiresAt: number,
     boundMember?: number,
@@ -85,17 +87,17 @@ export class PoolRouter {
       this.acquire(request, options, hasKey, expiresAt, boundMember),
     );
   }
-  acquire(request: ModelRequest, options: ModelInvocationOptions, hasKey: (ref: string) => boolean): Lease;
+  acquire(request: ModelRequest, options: RouteOptions, hasKey: (ref: string) => boolean): Lease;
   acquire(
     request: ModelRequest,
-    options: ModelInvocationOptions,
+    options: RouteOptions,
     hasKey: (ref: string) => boolean,
     expiresAt: number,
     boundMember?: number,
   ): Lease | number;
   acquire(
     request: ModelRequest,
-    options: ModelInvocationOptions,
+    options: RouteOptions,
     hasKey: (ref: string) => boolean,
     expiresAt?: number,
     boundMember?: number,
@@ -137,6 +139,20 @@ export class PoolRouter {
     if (!ready.length) {
       const first = eligible.reduce((a, b) => (a.until <= b.until ? a : b));
       if (expiresAt !== undefined) {
+        // A 429 shrinks this credential to a single recovery probe. A prewarm
+        // dispatched before the throttle may still occupy that slot. Yield
+        // only when the cooldown has elapsed and no other route is ready.
+        if (options.purpose === 'main' || options.purpose === 'summary') {
+          const blocked = eligible.find(
+            ({ quota, until, endpoint }) =>
+              until <= now &&
+              quota.until > 0 &&
+              !endpoint.probing &&
+              quota.active > 0 &&
+              quota.active === quota.prewarms.size,
+          );
+          if (blocked) for (const yieldSlot of blocked.quota.prewarms) yieldSlot();
+        }
         const next = Math.min(...eligible.map((s) => (s.until > now ? s.until : Infinity)));
         if (first.until <= now || next < expiresAt || options.purpose === 'prewarm') return next;
       }
@@ -187,6 +203,8 @@ export class PoolRouter {
     if (probe) endpoint.probing = true;
     this.group.active++;
     quota.active++;
+    const yieldPrewarm = options.purpose === 'prewarm' ? options.yieldPrewarm : undefined;
+    if (yieldPrewarm) quota.prewarms.add(yieldPrewarm);
     chosen.inFlight++;
     chosen.requests++;
     if (options.failedPoolMember && options.failedPoolMember !== chosen.index + 1) this.failovers++;
@@ -196,6 +214,7 @@ export class PoolRouter {
       released = true;
       this.group.active--;
       quota.active--;
+      if (yieldPrewarm) quota.prewarms.delete(yieldPrewarm);
       if (probe) endpoint.probing = false;
       chosen.inFlight--;
       if (usage) chosen.tokens += usage.inputTokens + usage.outputTokens;

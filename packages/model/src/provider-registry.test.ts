@@ -1067,3 +1067,48 @@ it('rejects invalid model admission limits before scheduling', () => {
       }),
     ).toThrow(RangeError);
 });
+
+it.each(['prewarm', 'worker'] as const)(
+  'lets foreground probe after cooldown with a stuck %s',
+  async (purpose) => {
+    const f = await streamingFixture();
+    f.cancellation.abort();
+    await f.completion;
+    vi.useRealTimers();
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    f.fetch.mockClear();
+    f.fetch.mockImplementationOnce(async () => new Promise<Response>(() => {}));
+    f.fetch.mockImplementationOnce(async () =>
+      Response.json({ error: { message: 'busy' } }, { status: 429, headers: { 'retry-after': '5' } }),
+    );
+    f.fetch.mockImplementation(async () =>
+      Response.json({
+        id: 'resp_1',
+        model: 'fixed',
+        created_at: 1,
+        status: 'completed',
+        output: [answer],
+        usage: { input_tokens: 3, output_tokens: 4, total_tokens: 7 },
+      }),
+    );
+    const cancel = new AbortController();
+    const options = { signal: cancel.signal, timeoutMs: 90_000, requestTotalTimeoutMs: 110_000 };
+    const held = f.gateway.generate(f.request, { ...options, purpose }).catch((e) => e.error);
+    await vi.advanceTimersByTimeAsync(0);
+    const send = () => f.gateway.execute(f.request, { ...options, purpose: 'main' });
+    await expect(send()).rejects.toMatchObject({ error: { code: 'rate_limit', retryAfterMs: 5000 } });
+    const main = send();
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(f.fetch).toHaveBeenCalledTimes(2);
+    expect(f.fetch.mock.calls[0]![1]?.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.fetch).toHaveBeenCalledTimes(purpose === 'prewarm' ? 3 : 2);
+    if (purpose === 'worker') await vi.advanceTimersByTimeAsync(85_000);
+    await expect(held).resolves.toMatchObject({
+      code: purpose === 'prewarm' ? 'cancelled' : 'timeout',
+      outcomeUnknown: true,
+    });
+    await expect(main).resolves.toMatchObject({ finishReason: 'stop' });
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);

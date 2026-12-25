@@ -112,6 +112,7 @@ export class Admission {
 }
 
 export class Quota {
+  readonly prewarms = new Set<() => void>();
   active = 0;
   limit: number;
   constructor(readonly maximum: number) {
