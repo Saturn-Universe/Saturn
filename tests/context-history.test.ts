@@ -142,6 +142,7 @@ function composer(
   providers: readonly ContextProvider[] = createBuiltinProviders([]),
   snapshot = state(),
   tokenCounter = counter,
+  contextWindow: number = capabilities.contextWindow,
 ) {
   return createContextComposer({
     reader: {
@@ -151,7 +152,7 @@ function composer(
     },
     describe: {
       async describe() {
-        return { binding, capabilities };
+        return { binding, capabilities: { ...capabilities, contextWindow } };
       },
     },
     hash,
@@ -252,68 +253,106 @@ it('replays the exact background suffix on ordinary retry after workspace change
   expect((await c.assemble(input)).responses.fullInputDigest).not.toBe(first.responses.fullInputDigest);
 });
 
-it('retains twelve Turns by token budget and replays changing context as a suffix', async () => {
-  const s = surface();
-  const original = s.items[0]!;
-  s.items = [];
-  const snapshot = state(s);
-  const c = composer(createBuiltinProviders([]), snapshot);
-  let previous: Awaited<ReturnType<typeof c.assemble>> | undefined;
-  for (let index = 0; index < 12; index++) {
-    const id = `turn-${index}` as TurnId;
-    s.items = [
-      ...s.items,
-      {
-        ...original,
-        sourceEventId: `user-event-${index}` as EventId,
-        orderSeq: index * 2 + 1,
-        message: { ...original.message, id: `user-${index}` as MessageId, turnId: id },
-      },
-    ];
-    snapshot.planSummary = index === 4 ? 'Second plan' : 'First plan';
-    const current = { ...request, turnId: id, config: { ...config, toolSetVersion: compactToolSetVersion } };
-    const built = await c.assemble(current);
-    if (previous) {
-      expect(built.responses.decision.kind).toBe('append');
-      expect(built.responses.fullInput.slice(0, previous.responses.fullInput.length)).toEqual(
-        previous.responses.fullInput,
-      );
-    }
-    expect(built.selectedMessageIds).toHaveLength(index * 2 + 1);
-    expect(built.omittedMessageIds).toEqual([]);
-    expect(built.responses.appendedBackground?.length ?? 0).toBe([0, 4, 5].includes(index) ? 1 : 0);
-    const { assistant, response } = modelPair(
-      { ...current, kind: 'agent_session' },
-      id,
-      built.responses,
-      false,
-    );
-    const assistantMessageId = `assistant-${index}` as MessageId;
-    s.items = [
-      ...s.items,
-      {
-        ...original,
-        sourceEventId: `assistant-event-${index}` as EventId,
-        orderSeq: index * 2 + 2,
-        message: { ...assistant, id: assistantMessageId },
-      },
-    ];
-    s.continuations = [
-      ...s.continuations,
-      {
-        requestEventId: `request-${index}` as EventId,
-        responseEventId: `response-${index}` as EventId,
-        assistantMessageId,
-        requestPlan: slimResponsesPlan(built.responses, built.messages),
-        selectedMessageIds: built.selectedMessageIds,
-        state: response.continuation,
-        active: true,
-        callBindings: [],
-      },
-    ];
-    previous = built;
-  }
+it('keeps new context ahead of the task while honoring legacy and frozen background order', async () => {
+  const snapshot = state();
+  snapshot.planSummary = 'First plan';
+  const input = { ...request, config: { ...config, toolSetVersion: compactToolSetVersion } };
+  const legacy = await composer(createBuiltinProviders([]), snapshot).assemble(input);
+  const c = composer(createBuiltinProviders([]), snapshot, counter, 1_050_000);
+  const first = await c.assemble(input);
+  expect(first.responses.fullInput.at(-1)).toMatchObject({
+    role: 'user',
+    content: [{ text: 'current input' }],
+  });
+  expect(first.responses.fullInput.at(-2)).toMatchObject({
+    content: [{ text: expect.stringContaining('First plan') }],
+  });
+  expect(first.messages.at(-1)).toMatchObject({ sourceMessageId: 'user' });
+  expect(first.responses.appendedBackground?.[0]?.beforeMessageId).toBe('user');
+  snapshot.planSummary = 'Changed after restart';
+  const retry = await c.assemble(input, first.responses.appendedBackground);
+  expect(retry.responses.fullInput).toEqual(first.responses.fullInput);
+  const oldRetry = await c.assemble(input, legacy.responses.appendedBackground);
+  expect(oldRetry.responses.fullInput).toEqual(legacy.responses.fullInput);
+  expect(oldRetry.responses.fullInputDigest).toBe(legacy.responses.fullInputDigest);
 });
+
+it.each([false, true])(
+  'retains twelve Turns and replays any prior background order (large window %s)',
+  async (large) => {
+    const s = surface();
+    const original = s.items[0]!;
+    s.items = [];
+    const snapshot = state(s);
+    const c = composer(
+      createBuiltinProviders([]),
+      snapshot,
+      counter,
+      large ? 1_050_000 : capabilities.contextWindow,
+    );
+    let previous: Awaited<ReturnType<typeof c.assemble>> | undefined;
+    for (let index = 0; index < 12; index++) {
+      const id = `turn-${index}` as TurnId;
+      s.items = [
+        ...s.items,
+        {
+          ...original,
+          sourceEventId: `user-event-${index}` as EventId,
+          orderSeq: index * 2 + 1,
+          message: { ...original.message, id: `user-${index}` as MessageId, turnId: id },
+        },
+      ];
+      snapshot.planSummary = index === 4 ? 'Second plan' : 'First plan';
+      const current = {
+        ...request,
+        turnId: id,
+        config: { ...config, toolSetVersion: compactToolSetVersion },
+      };
+      const built = await c.assemble(current);
+      if (previous) {
+        expect(built.responses.decision.kind).toBe('append');
+        expect(built.responses.fullInput.slice(0, previous.responses.fullInput.length)).toEqual(
+          previous.responses.fullInput,
+        );
+      }
+      if (large)
+        expect(built.responses.fullInput.at(-1)).toMatchObject({ content: [{ text: 'current input' }] });
+      expect(built.selectedMessageIds).toHaveLength(index * 2 + 1);
+      expect(built.omittedMessageIds).toEqual([]);
+      expect(built.responses.appendedBackground?.length ?? 0).toBe([0, 4, 5].includes(index) ? 1 : 0);
+      const { assistant, response } = modelPair(
+        { ...current, kind: 'agent_session' },
+        id,
+        built.responses,
+        false,
+      );
+      const assistantMessageId = `assistant-${index}` as MessageId;
+      s.items = [
+        ...s.items,
+        {
+          ...original,
+          sourceEventId: `assistant-event-${index}` as EventId,
+          orderSeq: index * 2 + 2,
+          message: { ...assistant, id: assistantMessageId },
+        },
+      ];
+      s.continuations = [
+        ...s.continuations,
+        {
+          requestEventId: `request-${index}` as EventId,
+          responseEventId: `response-${index}` as EventId,
+          assistantMessageId,
+          requestPlan: slimResponsesPlan(built.responses, built.messages),
+          selectedMessageIds: built.selectedMessageIds,
+          state: response.continuation,
+          active: true,
+          callBindings: [],
+        },
+      ];
+      previous = built;
+    }
+  },
+);
 
 it('appends and deduplicates plugin background across Turns and within a frozen continuation', async () => {
   const s = surface();
@@ -682,6 +721,24 @@ it('selects complete Turns, resets public historical quotations safely and rejec
     expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining('背景数据') })]),
   );
   expect(JSON.stringify(result.responses.fullInput)).not.toContain('opaque-ciphertext');
+  const updated = await builder(count).build({
+    ...input,
+    budget: { ...input.budget, maxInputTokens: 6 },
+    appendedBackground: ['workspace', 'plan'].map((text) => ({
+      role: 'user' as const,
+      sourceBackgroundId: text + ':revision',
+      beforeMessageId: current.message.id,
+      content: [{ type: 'text' as const, text }],
+    })),
+  });
+  if (updated.status !== 'ready') throw new Error('fixture failed');
+  expect(updated.responses.decision).toMatchObject({ kind: 'reset', reason: 'history_trimmed' });
+  expect(updated.responses.fullInput.slice(-3)).toMatchObject([
+    { content: [{ text: 'workspace' }] },
+    { content: [{ text: 'plan' }] },
+    { content: [{ text: 'current input' }] },
+  ]);
+  expect(updated.messages.at(-1)).toMatchObject({ sourceMessageId: current.message.id });
   const foreign = surface();
   foreign.items = [
     {

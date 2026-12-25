@@ -348,3 +348,47 @@ it('honors foreground cancellation during a reserved wait', async () => {
   expect(commitAutoCompaction).not.toHaveBeenCalled();
   worker.close();
 });
+
+it.each(['before', 'during'] as const)('takes over when prewarm queues %s the hard wait', async (when) => {
+  let enterQueue: (() => void) | undefined;
+  const stop = vi.fn();
+  const worker = new BackgroundCompaction();
+  const pressure = { ...warmInput, contextWindow: 900_000, deadline: performance.now() + 90_000 };
+  const traced = {
+    ...deps,
+    prewarmTrace: {
+      operationId: () => 'op',
+      onQueued: (notify: () => void) => {
+        enterQueue = notify;
+        if (when === 'before') notify();
+        return stop;
+      },
+      finish: async () => {},
+    },
+  };
+  vi.mocked(prepareAutoCompaction).mockImplementation(() => new Promise(() => {}));
+  vi.mocked(autoCompactSurface).mockResolvedValue({ compacted: false, reason: 'no_safe_prefix' });
+  worker.warm(traced, pressure, 780_000, 800_000);
+  const signal = vi.mocked(prepareAutoCompaction).mock.calls[0]![1].signal;
+  const waiting = vi.fn();
+  const result = worker.compact(traced, pressure, waiting);
+  if (when === 'during') enterQueue?.();
+  await expect(result).resolves.toMatchObject({
+    reason: 'no_safe_prefix',
+  });
+  expect(stop).toHaveBeenCalledOnce();
+  expect(waiting).toHaveBeenCalledTimes(when === 'before' ? 0 : 1);
+  expect(signal.aborted).toBe(true);
+  expect(autoCompactSurface).toHaveBeenCalledExactlyOnceWith(traced, pressure);
+  worker.close();
+});
+
+it('keeps hard recovery available after speculative admission is cancelled', async () => {
+  const worker = new BackgroundCompaction();
+  vi.mocked(prepareAutoCompaction).mockResolvedValue({ prepared: false, reason: 'summary_cancelled' });
+  vi.mocked(autoCompactSurface).mockResolvedValue({ compacted: false, reason: 'no_safe_prefix' });
+  worker.warm(deps, input, 72_000, 80_000);
+  await expect(worker.compact(deps, input)).resolves.toMatchObject({ reason: 'no_safe_prefix' });
+  expect(autoCompactSurface).toHaveBeenCalledOnce();
+  worker.close();
+});

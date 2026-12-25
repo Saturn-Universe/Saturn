@@ -9,7 +9,7 @@ export class GatewayError extends Error {
     retryAfterMs?: number,
     message = `Model request failed: ${code}`,
     extra?: Pick<ModelError, 'details' | 'usage' | 'pool'> & ErrorOptions,
-    readonly poolFailure?: 'throttle' | 'quarantine',
+    readonly poolFailure?: 'throttle' | 'token_throttle' | 'quarantine',
   ) {
     super(message, extra?.cause === undefined ? undefined : { cause: extra.cause });
     this.name = 'ModelGatewayError';

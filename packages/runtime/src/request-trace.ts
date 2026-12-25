@@ -93,6 +93,7 @@ export class ContextTrace {
   private sourceOperationId: string | undefined;
   private background = false;
   private active?: InvocationTrace;
+  private queuedDuringWait?: () => void;
   private carried = false;
   private finished = false;
   private writes: Promise<void> = Promise.resolve();
@@ -183,6 +184,13 @@ export class ContextTrace {
         gateway: child.gateway(d, purpose),
         prewarmTrace: {
           operationId: () => child.ref?.operationId,
+          onQueued: (notify: () => void) => {
+            child.queuedDuringWait = notify;
+            if (child.active?.snapshot().dispatched === false) notify();
+            return () => {
+              delete child.queuedDuringWait;
+            };
+          },
           carry: () => {
             if (!child.active?.snapshot().dispatched) return false;
             child.carried = true;
@@ -223,6 +231,7 @@ export class ContextTrace {
               ...options,
               ...timing.callbacks((queued) => {
                 if (foreground) this.stage(queued ? 'queued' : 'summary');
+                else if (queued) this.queuedDuringWait?.();
               }),
             }),
           );

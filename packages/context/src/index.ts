@@ -490,6 +490,14 @@ export function createContextComposer(
       desiredOutputTokens,
       safetyMargin,
     });
+    // Keep the actual task last on large windows. Do not move context across
+    // an assistant/tool boundary or re-order an already persisted retry.
+    const tail =
+      capabilities.contextWindow > 256_000 && appendContext && retryBackground === undefined
+        ? [...surface.items].reverse().find((item) => item.active)?.message
+        : undefined;
+    const beforeMessageId =
+      tail?.role === 'user' && !tail.runtimeReminder && tail.turnId === input.turnId ? tail.id : undefined;
     while (true) {
       const { systemPrompt } = promptComposer.compose(prompt);
       const orderedBackground = [...background].sort(
@@ -521,6 +529,7 @@ export function createContextComposer(
                 ? {
                     appendedBackground: suffix.map(({ id, text }) => ({
                       role: 'user' as const,
+                      ...(beforeMessageId && { beforeMessageId }),
                       sourceBackgroundId: `${id === 'environment-context' ? id : `${input.runId}:${id}`}:${d.hash(text)}`,
                       content: [{ type: 'text' as const, text: `${BACKGROUND_CONTEXT_PREFIX}${text}` }],
                     })),

@@ -7,6 +7,7 @@ type Dependencies = Parameters<typeof autoCompactSurface>[0] & {
   prewarmTrace?: {
     operationId(): string | undefined;
     carry?(): boolean;
+    onQueued?(notify: () => void): () => void;
     finish(cancelled: boolean, prepared: boolean, reason?: string): Promise<void>;
   };
 };
@@ -325,20 +326,33 @@ export class BackgroundCompaction {
     const remaining =
       input.deadline === undefined ? undefined : Math.floor(input.deadline - performance.now());
     if (remaining !== undefined && remaining <= 0) return { timedOut: true };
-    if (!pending.settled) onWait?.();
+    // A queued prewarm can itself be waiting for foreground recovery.
+    // A retry can enter the queue after we start waiting for the first attempt.
+    const queued = new AbortController();
+    const unsubscribe = pending.settled ? undefined : pending.trace?.onQueued?.(() => queued.abort());
+    if (!pending.settled && !queued.signal.aborted) onWait?.();
     // Hard pressure still needs time to generate a fresh summary if speculative
     // work stalls. Both calls share the original foreground deadline.
     const reserve = input.contextWindow > 256_000 && remaining !== undefined && remaining >= 60_000;
     const timeout = new AbortController();
     const timer =
       remaining === undefined ? undefined : setTimeout(() => timeout.abort(), reserve ? 30_000 : remaining);
-    const signal = AbortSignal.any([input.signal, pending.signal, this.lifetime.signal, timeout.signal]);
+    const signal = AbortSignal.any([
+      input.signal,
+      pending.signal,
+      this.lifetime.signal,
+      timeout.signal,
+      queued.signal,
+    ]);
     const prepared = await waitForOperation(signal, () => pending.result)
       .catch((error) => {
         if (!signal.aborted) throw error;
         return undefined;
       })
-      .finally(() => clearTimeout(timer));
+      .finally(() => {
+        clearTimeout(timer);
+        unsubscribe?.();
+      });
     input.signal.throwIfAborted();
     this.lifetime.signal.throwIfAborted();
     const now = performance.now();
@@ -351,7 +365,7 @@ export class BackgroundCompaction {
     return {
       prepared,
       timedOut: timedOut || (timeout.signal.aborted && !reserve),
-      stoppedWaiting: timeout.signal.aborted,
+      stoppedWaiting: timeout.signal.aborted || queued.signal.aborted,
     };
   }
 
@@ -388,6 +402,7 @@ export class BackgroundCompaction {
           !prepared.prepared &&
           prepared.reason !== 'no_safe_prefix' &&
           prepared.reason !== 'preflight_window_insufficient' &&
+          prepared.reason !== 'summary_cancelled' &&
           prepared.reason !== 'summary_call_failed'
         )
           return { compacted: false, reason: prepared.reason };

@@ -321,10 +321,19 @@ export function createHistoryBuilder(d: {
                 : [{ ...item, message }];
             })
           : items;
+        const appended: BackgroundMessage[] = [];
+        if (responses.decision.kind === 'append') {
+          for (const block of blocks) {
+            if (block.state.epochId === responses.epochId)
+              appended.push(...(block.requestPlan.appendedBackground ?? []));
+          }
+        }
+        appended.push(...(responses.appendedBackground ?? []));
         const messages = historyMessages(
           history,
           input.systemPrompt,
           background,
+          appended,
           (result, providerCallId) => {
             const pruned = prunedOutcomes.get(result);
             if (pruned) return pruned;
@@ -335,13 +344,6 @@ export function createHistoryBuilder(d: {
             );
           },
         );
-        if (responses.decision.kind === 'append') {
-          for (const block of blocks) {
-            if (block.state.epochId === responses.epochId)
-              messages.push(...(block.requestPlan.appendedBackground ?? []));
-          }
-        }
-        messages.push(...(responses.appendedBackground ?? []));
         const opaqueReasoningBounds = new Map<number, number>();
         const blockByResponse = new Map(surface.continuations.map((block) => [block.responseEventId, block]));
         for (const source of responses.replaySources) {
@@ -566,7 +568,7 @@ async function plan(
     epochId = latest.state.epochId;
     const assistantIndex = items.findIndex((item) => item.message.id === latest.assistantMessageId);
     await appendItems(fullInput, items.slice(assistantIndex + 1), encode);
-    await appendBackground(fullInput, appendedBackground, encode);
+    await appendBackground(fullInput, appendedBackground, encode, items.at(-1));
   } else {
     const placement = input.capabilities.responses.instructionPlacement;
     if (input.systemPrompt && placement !== 'instructions')
@@ -597,7 +599,7 @@ async function plan(
         reason === 'compacted' || reason === 'history_trimmed',
       );
     } else await appendItems(fullInput, items, encode);
-    await appendBackground(fullInput, appendedBackground, encode);
+    await appendBackground(fullInput, appendedBackground, encode, items.at(-1));
     epochId = d.hash({
       agentSessionId: input.surface.agentSessionId,
       turnId: input.selection.requiredTurnId,
@@ -652,9 +654,26 @@ async function appendBackground(
   output: ResponsesInputItem[],
   background: readonly BackgroundMessage[] | undefined,
   encode: AttachmentEncoding,
+  last: SurfaceItem | undefined,
 ): Promise<void> {
-  for (const message of background ?? [])
-    output.push({ type: 'message', role: 'user', content: await encodeUserContent(message.content, encode) });
+  // Use the recorded position even when the current model window or workspace
+  // changed. Older journals always appended these sections after the user.
+  let at = output.length - 1;
+  for (const message of background ?? []) {
+    const entry = {
+      type: 'message' as const,
+      role: 'user' as const,
+      content: await encodeUserContent(message.content, encode),
+    };
+    if (
+      message.beforeMessageId &&
+      last?.message.role === 'user' &&
+      last.message.id === message.beforeMessageId &&
+      at >= 0
+    )
+      output.splice(at++, 0, entry);
+    else output.push(entry);
+  }
 }
 
 function withSpeaker(item: SurfaceItem): SurfaceItem {
@@ -818,7 +837,7 @@ async function reconstructPriorFullInput(
   } else {
     await appendItems(reconstructed, firstItems, encodeFirst);
   }
-  await appendBackground(reconstructed, first.requestPlan.appendedBackground, encode);
+  await appendBackground(reconstructed, first.requestPlan.appendedBackground, encode, firstItems.at(-1));
   for (let i = 0; i < epochBlocks.length - 1; i++) {
     const current = epochBlocks[i]!;
     const next = epochBlocks[i + 1]!;
@@ -831,7 +850,7 @@ async function reconstructPriorFullInput(
       throw new RuntimeError('CONTINUATION_MISMATCH', 'broken continuation item ordering');
     const part = items.slice(currentIdx + 1, nextIdx);
     await appendItems(reconstructed, part, encodingAt(next.requestPlan, part));
-    await appendBackground(reconstructed, next.requestPlan.appendedBackground, encode);
+    await appendBackground(reconstructed, next.requestPlan.appendedBackground, encode, part.at(-1));
   }
   if (encode.hash(reconstructed) !== latest.requestPlan.fullInputDigest)
     throw new RuntimeError('CONTINUATION_MISMATCH', 'reconstructed continuation input digest mismatch');
@@ -964,14 +983,26 @@ function historyMessages(
   items: readonly SurfaceItem[],
   prompt: string,
   background: readonly BackgroundMessage[],
+  appended: readonly BackgroundMessage[],
   outcome: (result: ToolResult, providerCallId: string) => ToolOutcome,
 ): HistoryMessage[] {
   const messages: HistoryMessage[] = prompt ? [{ role: 'system', content: prompt }] : [];
   messages.push(...background);
+  const before = new Map<string, BackgroundMessage[]>();
+  for (const change of appended) {
+    if (!change.beforeMessageId) continue;
+    const group = before.get(change.beforeMessageId) ?? [];
+    group.push(change);
+    before.set(change.beforeMessageId, group);
+  }
   for (const item of items) {
     const m = item.message;
     switch (m.role) {
       case 'user':
+        if (before.has(m.id)) {
+          messages.push(...before.get(m.id)!);
+          before.delete(m.id);
+        }
         messages.push({ role: 'user', content: m.content, sourceMessageId: m.id });
         break;
       case 'assistant':
@@ -998,6 +1029,9 @@ function historyMessages(
         break;
       }
     }
+  }
+  for (const change of appended) {
+    if (!change.beforeMessageId || before.has(change.beforeMessageId)) messages.push(change);
   }
   return messages;
 }

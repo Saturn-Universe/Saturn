@@ -180,11 +180,15 @@ export function providerFailure(
       reason,
     )
       ? 'quarantine'
-      : /\b(?:concurrency[_ ]limit(?:[_ ]exceeded)?|too[_ ]many[_ ]requests|rate[_ ]limit[_ ]exceeded)\b/i.test(
-            reason,
-          )
-        ? 'throttle'
-        : undefined;
+      : code === 'rate_limit' &&
+          diagnostic.code === 'rate_limit_exceeded' &&
+          /\btokens per min(?:ute)?\b|\bTPM\b/i.test(reason)
+        ? 'token_throttle'
+        : /\b(?:concurrency[_ ]limit(?:[_ ]exceeded)?|too[_ ]many[_ ]requests|rate[_ ]limit[_ ]exceeded)\b/i.test(
+              reason,
+            )
+          ? 'throttle'
+          : undefined;
   const is4xx = status !== undefined && status >= 400 && status < 500;
   let message: string | undefined;
   if (is4xx && (!diagnostic.plainText || code === 'context_overflow')) {

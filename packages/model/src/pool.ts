@@ -1,5 +1,5 @@
 import { NO_PROVIDER_CREDENTIAL } from '@saturn-universe/core';
-import { Admission, Endpoint, Quota } from './admission.js';
+import { Admission, Endpoint, Quota, waitForRecovery } from './admission.js';
 import type {
   ModelRequest,
   ModelInvocationOptions,
@@ -94,14 +94,14 @@ export class PoolRouter {
     hasKey: (ref: string) => boolean,
     expiresAt: number,
     boundMember?: number,
-  ): Lease | number;
+  ): Lease | number | typeof waitForRecovery;
   acquire(
     request: ModelRequest,
     options: RouteOptions,
     hasKey: (ref: string) => boolean,
     expiresAt?: number,
     boundMember?: number,
-  ): Lease | number {
+  ): Lease | number | typeof waitForRecovery {
     const now = Date.now();
     const session = request.agentSessionId;
     const pinned =
@@ -126,9 +126,17 @@ export class PoolRouter {
       ? memberLimit
       : Math.min(this.admission.groupLimit, this.states.length * memberLimit);
     const reserve = background && capacity > 1 ? 1 : 0;
+    // Large speculative summaries may wait for a foreground success within
+    // their original budget, but must never take the only post-429 probe.
+    const defer =
+      expiresAt !== undefined &&
+      options.purpose === 'prewarm' &&
+      request.budget.estimatedInputTokens >= 32_000 &&
+      memberLimit > 1;
     const available = eligible.filter(
       (s) =>
         s.until <= now &&
+        !(defer && s.quota.capacity === 1) &&
         (expiresAt === undefined ||
           (this.group.active < capacity - reserve &&
             s.quota.active < Math.min(memberLimit, s.quota.capacity) &&
@@ -139,6 +147,11 @@ export class PoolRouter {
     if (!ready.length) {
       const first = eligible.reduce((a, b) => (a.until <= b.until ? a : b));
       if (expiresAt !== undefined) {
+        if (
+          defer &&
+          eligible.some((s) => s.quota.capacity === 1 || (s.quota.limit < memberLimit && s.quota.active > 0))
+        )
+          return waitForRecovery;
         // A 429 shrinks this credential to a single recovery probe. A prewarm
         // dispatched before the throttle may still occupy that slot. Yield
         // only when the cooldown has elapsed and no other route is ready.
@@ -261,7 +274,7 @@ export class PoolRouter {
         } else if (!endpoint.until && (e.code === 'rate_limit' || e.code === 'provider_internal'))
           endpoint.failures = 0;
         if (this.admission.enabled && e.code === 'rate_limit' && error.poolFailure !== 'quarantine')
-          quota.throttle(time, e.retryAfterMs, memberLimit);
+          quota.throttle(time, e.retryAfterMs, memberLimit, error.poolFailure === 'token_throttle');
         if (duration && !this.single) {
           chosen.localUntil = Math.max(
             chosen.localUntil,

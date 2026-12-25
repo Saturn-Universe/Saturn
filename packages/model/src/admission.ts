@@ -9,6 +9,10 @@ export interface ModelAdmissionOptions {
   readonly groupLimit?: number;
 }
 
+// A throttled credential needs a successful foreground probe, not a timer
+// that wakes every speculative request at the end of Retry-After.
+export const waitForRecovery = Symbol('waitForRecovery');
+
 type Waiter = {
   priority: number;
   session: string;
@@ -44,7 +48,11 @@ export class Admission {
   readonly endpoints = new Map<string, Endpoint>();
   readonly groups = new Map<string, { active: number }>();
 
-  wait<T extends object>(session: string, options: ModelInvocationOptions, tryAcquire: () => T | number) {
+  wait<T extends object>(
+    session: string,
+    options: ModelInvocationOptions,
+    tryAcquire: () => T | number | typeof waitForRecovery,
+  ) {
     const { signal, purpose } = options;
     return new Promise<T>((resolve, reject) => {
       signal.throwIfAborted();
@@ -58,17 +66,20 @@ export class Admission {
         this.drain();
       };
       let notified = false;
+      const recoveryDeadline = Date.now() + Math.min(30_000, Math.floor(options.timeoutMs / 2));
       const waiter: Waiter = {
         priority: purpose === 'worker' ? 1 : purpose === 'prewarm' ? 2 : 0,
         session,
         run: () => {
           try {
+            if (notified && purpose === 'prewarm' && Date.now() >= recoveryDeadline)
+              throw new GatewayError('cancelled', false, false, undefined, 'Prewarm recovery wait expired');
             const result = tryAcquire();
-            if (typeof result === 'number') {
-              if (purpose !== 'prewarm') {
+            if (typeof result === 'number' || result === waitForRecovery) {
+              if (purpose !== 'prewarm' || result === waitForRecovery) {
                 if (!notified) options.onQueued?.();
                 notified = true;
-                return result;
+                return result === waitForRecovery ? recoveryDeadline : result;
               }
               throw new GatewayError('cancelled', false, false, undefined, 'No spare model capacity');
             }
@@ -126,9 +137,12 @@ export class Quota {
   failures = 0;
   successes = 0;
 
-  throttle(now: number, retryAfterMs?: number, ceiling = this.maximum) {
+  throttle(now: number, retryAfterMs?: number, ceiling = this.maximum, tokenLimited = false) {
     if (now >= this.until) {
-      this.limit = Math.max(1, Math.floor(Math.min(ceiling, this.limit) / 2));
+      // A token bucket is not a concurrency limit. Keep one extra slot after
+      // a successful probe, without raising a previously reduced limit.
+      const current = Math.min(ceiling, this.limit);
+      this.limit = Math.max(tokenLimited ? Math.min(2, current) : 1, Math.floor(current / 2));
       this.generation++;
       this.failures++;
       this.successes = 0;

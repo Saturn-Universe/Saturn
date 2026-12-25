@@ -1112,3 +1112,103 @@ it.each(['prewarm', 'worker'] as const)(
     expect(vi.getTimerCount()).toBe(0);
   },
 );
+
+it.each(['recover', 'reduced', 'expire', 'abort'] as const)(
+  'defers a large prewarm during credential recovery: %s',
+  async (mode) => {
+    const f = await streamingFixture(mode === 'reduced' ? { admission: { memberLimit: 2 } } : {});
+    f.cancellation.abort();
+    await f.completion;
+    vi.useRealTimers();
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    f.fetch.mockClear();
+    f.fetch.mockImplementationOnce(async () =>
+      Response.json({ error: { message: 'busy' } }, { status: 429, headers: { 'retry-after': '5' } }),
+    );
+    f.fetch.mockImplementation(async () => {
+      await new Promise((r) => setTimeout(r, 100));
+      return Response.json({
+        id: 'resp_1',
+        model: 'fixed',
+        created_at: 1,
+        status: 'completed',
+        output: [answer],
+        usage: { input_tokens: 3, output_tokens: 4, total_tokens: 7 },
+      });
+    });
+    const cancel = new AbortController();
+    const opts = { signal: cancel.signal, timeoutMs: 90000, requestTotalTimeoutMs: 110000 };
+    const main = () => f.gateway.execute(f.request, { ...opts, purpose: 'main' });
+    await expect(main()).rejects.toMatchObject({ error: { code: 'rate_limit' } });
+    const large = {
+      ...f.request,
+      budget: { ...f.request.budget, estimatedInputTokens: 85000, reservedTotalTokens: 85128 },
+    };
+    const onQueued = vi.fn(),
+      onDispatch = vi.fn();
+    const warm = f.gateway
+      .generate(large, { ...opts, purpose: 'prewarm', onQueued, onDispatch })
+      .catch((e) => e.error);
+    await vi.advanceTimersByTimeAsync(5001);
+    expect(f.fetch).toHaveBeenCalledTimes(1);
+    expect(onQueued).toHaveBeenCalledOnce();
+    if (mode === 'reduced') {
+      const probe = main();
+      await vi.advanceTimersByTimeAsync(100);
+      await expect(probe).resolves.toMatchObject({ finishReason: 'stop' });
+      expect(onDispatch).not.toHaveBeenCalled();
+      const next = main();
+      await vi.advanceTimersByTimeAsync(200);
+      await expect(next).resolves.toMatchObject({ finishReason: 'stop' });
+      expect(onDispatch).toHaveBeenCalledExactlyOnceWith({ queueMs: 5201 });
+      await expect(warm).resolves.toMatchObject({ finishReason: 'stop' });
+    } else if (mode === 'recover') {
+      const probe = main();
+      await vi.advanceTimersByTimeAsync(99);
+      expect(f.fetch).toHaveBeenCalledTimes(2);
+      expect(onDispatch).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(101);
+      expect(onDispatch).toHaveBeenCalledExactlyOnceWith({ queueMs: 5101 });
+      await expect(probe).resolves.toMatchObject({ finishReason: 'stop' });
+      await expect(warm).resolves.toMatchObject({ finishReason: 'stop' });
+    } else {
+      if (mode === 'abort') cancel.abort();
+      else await vi.advanceTimersByTimeAsync(24999);
+      await expect(warm).resolves.toMatchObject({ code: 'cancelled', outcomeUnknown: false });
+      expect(onDispatch).not.toHaveBeenCalled();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
+
+it.each([
+  ['tokens per min (TPM)', 2],
+  ['requests per minute', 1],
+  ['concurrency limit exceeded', 1],
+] as const)('keeps the probe exclusive after %s', async (unit, recovered) => {
+  const f = await streamingFixture();
+  f.cancellation.abort();
+  await f.completion;
+  vi.useRealTimers();
+  vi.useFakeTimers();
+  const router = new PoolRouter({ ...pool, members: [pool.members[0]!] });
+  const main = { signal: new AbortController().signal, timeoutMs: 30_000 };
+  const acquire = () => router.acquire(f.request, main, () => true, Date.now() + 30000);
+  const failure = providerFailure(
+    { error: { code: 'rate_limit_exceeded', message: 'Rate limit reached on ' + unit } },
+    { status: 429, retry: '5' },
+  );
+  router.acquire(f.request, main, () => true).fail(failure, false);
+  expect(acquire()).toBe(Date.now() + 5000);
+  vi.advanceTimersByTime(5001);
+  const probe = acquire();
+  if (typeof probe !== 'object') throw new Error('expected recovery probe');
+  expect(acquire()).toBe(Infinity);
+  probe.finish();
+  const first = acquire();
+  if (typeof first !== 'object') throw new Error('expected recovered route');
+  const second = acquire();
+  expect(typeof second === 'object' ? 2 : 1).toBe(recovered);
+  first.finish();
+  if (typeof second === 'object') second.finish();
+});

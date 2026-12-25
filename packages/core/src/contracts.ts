@@ -1309,6 +1309,8 @@ export interface BackgroundHistoryMessage {
   readonly role: 'user';
   readonly content: readonly ContentPart[];
   readonly sourceBackgroundId: string;
+  /** The new user message this context precedes. Absent on legacy suffixes. */
+  readonly beforeMessageId?: MessageId;
 }
 export type HistoryMessage =
   | { readonly role: 'system'; readonly content: string }
