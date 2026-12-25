@@ -1202,13 +1202,93 @@ it.each([
   expect(acquire()).toBe(Date.now() + 5000);
   vi.advanceTimersByTime(5001);
   const probe = acquire();
-  if (typeof probe !== 'object') throw new Error('expected recovery probe');
+  if (typeof probe !== 'object' || !('finish' in probe)) throw new Error('expected recovery probe');
   expect(acquire()).toBe(Infinity);
   probe.finish();
   const first = acquire();
-  if (typeof first !== 'object') throw new Error('expected recovered route');
+  if (typeof first !== 'object' || !('finish' in first)) throw new Error('expected recovered route');
   const second = acquire();
-  expect(typeof second === 'object' ? 2 : 1).toBe(recovered);
+  const admitted = typeof second === 'object' && 'finish' in second;
+  expect(admitted ? 2 : 1).toBe(recovered);
   first.finish();
-  if (typeof second === 'object') second.finish();
+  if (admitted) second.finish();
+});
+
+it('uses token response headers only for prewarms, recomputing after foreground dispatch', async () => {
+  const f = await streamingFixture();
+  f.cancellation.abort();
+  await f.completion;
+  vi.useRealTimers();
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  const reply = (left: number, reset: string) =>
+    Response.json(
+      {
+        id: 'resp_1',
+        model: 'fixed',
+        created_at: 1,
+        status: 'completed',
+        output: [answer],
+        usage: { input_tokens: 3, output_tokens: 4, total_tokens: 7 },
+      },
+      {
+        headers: {
+          'x-ratelimit-limit-tokens': '1000000',
+          'x-ratelimit-remaining-tokens': String(left),
+          'x-ratelimit-reset-tokens': reset,
+        },
+      },
+    );
+  f.fetch.mockClear();
+  f.fetch.mockImplementationOnce(async () => reply(100000, '54s'));
+  f.fetch.mockImplementation(async () => reply(0, '1m'));
+  const options = { signal: new AbortController().signal, timeoutMs: 90000 };
+  const main = () => f.gateway.execute(f.request, { ...options, purpose: 'main' });
+  await main();
+  const large = {
+    ...f.request,
+    budget: { ...f.request.budget, estimatedInputTokens: 100000, reservedTotalTokens: 100128 },
+  };
+  const onQueued = vi.fn(),
+    onDispatch = vi.fn();
+  const warm = f.gateway.generate(large, { ...options, purpose: 'prewarm', onQueued, onDispatch });
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(onQueued).toHaveBeenCalledOnce();
+  expect(f.fetch).toHaveBeenCalledTimes(1);
+  await main();
+  expect(f.fetch).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(11999);
+  expect(onDispatch).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(onDispatch).toHaveBeenCalledExactlyOnceWith({ queueMs: 13000 });
+  await expect(warm).resolves.toMatchObject({ finishReason: 'stop' });
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('can prewarm on an idle alternate without changing foreground affinity', async () => {
+  const f = await streamingFixture();
+  f.cancellation.abort();
+  await f.completion;
+  const router = new PoolRouter(pool);
+  const opts = { timeoutMs: 30000, signal: new AbortController().signal };
+  const main = () => router.schedule(f.request, { ...opts, purpose: 'main' }, () => true, Date.now() + 30000);
+  const first = await main();
+  expect(first.member).toBe(1);
+  first.observe(
+    new Headers({
+      'x-ratelimit-limit-tokens': '1000000',
+      'x-ratelimit-remaining-tokens': '0',
+      'x-ratelimit-reset-tokens': '1m',
+    }),
+  );
+  first.finish();
+  const large = {
+    ...f.request,
+    budget: { ...f.request.budget, estimatedInputTokens: 100000, reservedTotalTokens: 100128 },
+  };
+  const warm = await router.schedule(large, { ...opts, purpose: 'prewarm' }, () => true, Date.now() + 30000);
+  expect(warm.member).toBe(2);
+  warm.finish();
+  const next = await main();
+  expect(next.member).toBe(1);
+  next.finish();
 });

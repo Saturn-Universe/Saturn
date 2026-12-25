@@ -1,6 +1,7 @@
 import type { ModelInvocationOptions } from '@saturn-universe/core';
 import { defaultTeamConcurrency } from '@saturn-universe/core';
 import { GatewayError } from './errors.js';
+import { TokenBudget } from './token-budget.js';
 
 export interface ModelAdmissionOptions {
   /** Concurrent requests per credential. Defaults to two for pools, a team plus coordinator otherwise. */
@@ -11,7 +12,9 @@ export interface ModelAdmissionOptions {
 
 // A throttled credential needs a successful foreground probe, not a timer
 // that wakes every speculative request at the end of Retry-After.
-export const waitForRecovery = Symbol('waitForRecovery');
+export class PrewarmWait {
+  constructor(readonly until = Infinity) {}
+}
 
 type Waiter = {
   priority: number;
@@ -51,7 +54,7 @@ export class Admission {
   wait<T extends object>(
     session: string,
     options: ModelInvocationOptions,
-    tryAcquire: () => T | number | typeof waitForRecovery,
+    tryAcquire: () => T | number | PrewarmWait,
   ) {
     const { signal, purpose } = options;
     return new Promise<T>((resolve, reject) => {
@@ -75,11 +78,11 @@ export class Admission {
             if (notified && purpose === 'prewarm' && Date.now() >= recoveryDeadline)
               throw new GatewayError('cancelled', false, false, undefined, 'Prewarm recovery wait expired');
             const result = tryAcquire();
-            if (typeof result === 'number' || result === waitForRecovery) {
-              if (purpose !== 'prewarm' || result === waitForRecovery) {
+            if (typeof result === 'number' || result instanceof PrewarmWait) {
+              if (purpose !== 'prewarm' || result instanceof PrewarmWait) {
                 if (!notified) options.onQueued?.();
                 notified = true;
-                return result === waitForRecovery ? recoveryDeadline : result;
+                return result instanceof PrewarmWait ? Math.min(result.until, recoveryDeadline) : result;
               }
               throw new GatewayError('cancelled', false, false, undefined, 'No spare model capacity');
             }
@@ -123,6 +126,7 @@ export class Admission {
 }
 
 export class Quota {
+  readonly tokens = new TokenBudget();
   readonly prewarms = new Set<() => void>();
   active = 0;
   limit: number;

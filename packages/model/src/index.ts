@@ -326,7 +326,9 @@ export function createModelGateway(
       timeouts.checkDeadline();
       timeouts.onActivity('awaiting_headers');
       options.onDispatch?.({ queueMs, ...(!lease.single && { poolMember: lease.member }) });
-      return fetchProvider(input, { ...init, headers });
+      const response = await fetchProvider(input, { ...init, headers });
+      if (response.ok) lease.observe(response.headers);
+      return response;
     };
     const { apiKey, headers, secrets } = await withAbort(signal, resolveAuthentication(profile, credentials));
     if (profile.protocol !== 'openai-responses')

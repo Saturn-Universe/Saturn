@@ -650,6 +650,52 @@ describe('Module A: Two-stage auto-compaction', () => {
     }
   });
 
+  it('keeps per-row evidence when a different source requests it', () => {
+    const { surface } = makeSurfaceWithSteps(1, 0);
+    const user = surface.items[0]!;
+    if (user.message.role !== 'user') throw new Error('Expected a user message');
+    const text = Array.from(
+      { length: 1600 },
+      (_, i) => 'unit=worker index=' + i + ' elapsed_ms=20 bytes=10 status=OK',
+    ).join('\n');
+    const logs = { ...user, message: { ...user.message, content: [{ type: 'text' as const, text }] } };
+    const request = {
+      ...user,
+      orderSeq: 2,
+      message: {
+        ...user.message,
+        id: 'follow-up' as MessageId,
+        turnId: 'follow-up' as TurnId,
+        content: [{ type: 'text' as const, text: '逐行检查日志，保留所有记录。' }],
+      },
+    };
+    const compact = preparePreflightSummaryPlan(groupSurfaceUnits([logs]), 1000000);
+    expect(compact?.transcript).toContain('1600 successful records');
+    const full = preparePreflightSummaryPlan(groupSurfaceUnits([logs, request]), 1000000);
+    expect(full?.transcript).toContain('worker 700 20 10 OK');
+    expect(full?.transcript).not.toContain('successful records');
+    const recursive = (note: string) => {
+      const handoff = {
+        ...user,
+        message: {
+          ...request.message,
+          content: [
+            {
+              type: 'text' as const,
+              text:
+                COMPACTION_SUMMARY_MARKER +
+                '\nEarlier handoff (verbatim):\n> Earlier assistant reply (verbatim):\n> ' +
+                note,
+            },
+          ],
+        },
+      };
+      return preparePreflightSummaryPlan(groupSurfaceUnits([handoff, { ...logs, orderSeq: 2 }]), 1000000);
+    };
+    expect(recursive('Deployment pending.')?.transcript).toContain('1600 successful records');
+    expect(recursive('Check every row.')?.transcript).toContain('worker 700 20 10 OK');
+  });
+
   it('uses normal Host token accounting for Chinese and leaves an oversized user unit intact', async () => {
     const { surface } = makeSurfaceWithSteps(5, 0);
     const user = surface.items[0]!;

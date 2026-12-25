@@ -52,7 +52,7 @@ import type {
   TokenEstimateCalibration,
   TurnId,
 } from '@saturn-universe/core';
-import { packSummaryRecords } from './summary-records.js';
+import { packSummaryRecords, requiresAllRows } from './summary-records.js';
 import type { CommandDependencies } from './command-dependencies.js';
 
 const COMPACTION_SYSTEM_PROMPT = [
@@ -253,7 +253,7 @@ export function serializeItemsForSummary(
   items: readonly SurfaceItem[],
   maxToolChars = 4096,
   prunedToolCallIds?: ReadonlySet<ToolCallId>,
-  packRecords = false,
+  packRecords: boolean | 'telemetry' = false,
 ): string {
   const lines: string[] = [];
   for (const { message } of items) {
@@ -263,10 +263,14 @@ export function serializeItemsForSummary(
         .map((part) => (part.type === 'text' ? part.text : `[${part.type}]`))
         .join('\n')
         .trim();
-      if (text)
-        lines.push(
-          `[user]\n${text.startsWith(COMPACTION_SUMMARY_MARKER + '\n') ? priorNarrative(text) : packRecords ? packSummaryRecords(text) : text}`,
-        );
+      if (text) {
+        const history = text.startsWith(COMPACTION_SUMMARY_MARKER + '\n')
+          ? priorNarrative(text)
+          : packRecords
+            ? packSummaryRecords(text, packRecords === 'telemetry')
+            : text;
+        lines.push(`[user]\n${history}`);
+      }
       continue;
     }
     if (message.role === 'assistant') {
@@ -837,6 +841,26 @@ export function preparePreflightSummaryPlan(
     summaryContextWindow - outputReserve,
   );
 
+  // Row-level requirements can arrive in a separate turn. Check the whole
+  // source prefix before splitting it into sections or halving it to fit.
+  const records = units.some((unit) =>
+    unit.items.some(
+      ({ message }) =>
+        message.role === 'user' &&
+        !message.runtimeReminder &&
+        message.content.some((part) => {
+          if (part.type !== 'text') return false;
+          // The runtime labels quoted replies and earlier handoffs "verbatim".
+          // Ignore only these headings, retaining any real row-level requests.
+          const text = part.text.startsWith(COMPACTION_SUMMARY_MARKER + '\n')
+            ? part.text.replace(/^(?:> )*Earlier (?:handoff|assistant reply) \(verbatim\):$/gm, '')
+            : part.text;
+          return requiresAllRows(text);
+        }),
+    ),
+  )
+    ? true
+    : 'telemetry';
   let candidateUnits = [...units];
   let halvings = 0;
 
@@ -850,11 +874,11 @@ export function preparePreflightSummaryPlan(
             JSON.stringify({
               source: index + 1,
               ...(index === 0 && artifactIndex ? { artifactIndex } : {}),
-              transcript: serializeItemsForSummary(items, undefined, prunedToolCallIds, true),
+              transcript: serializeItemsForSummary(items, undefined, prunedToolCallIds, records),
             }),
           )
           .join('\n')
-      : serializeItemsForSummary(items, undefined, prunedToolCallIds, true);
+      : serializeItemsForSummary(items, undefined, prunedToolCallIds, records);
     const { responses } = summaryInput(
       transcript,
       placement,

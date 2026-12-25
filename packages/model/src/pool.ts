@@ -1,5 +1,5 @@
 import { NO_PROVIDER_CREDENTIAL } from '@saturn-universe/core';
-import { Admission, Endpoint, Quota, waitForRecovery } from './admission.js';
+import { Admission, Endpoint, Quota, PrewarmWait } from './admission.js';
 import type {
   ModelRequest,
   ModelInvocationOptions,
@@ -16,6 +16,7 @@ interface Lease {
   route: ProviderPool['members'][number];
   single: boolean;
   valid(): boolean;
+  observe(headers: Headers): void;
   withdraw(): void;
   finish(usage?: Usage): void;
   fail(error: GatewayError, partialOutput: boolean): GatewayError;
@@ -94,14 +95,14 @@ export class PoolRouter {
     hasKey: (ref: string) => boolean,
     expiresAt: number,
     boundMember?: number,
-  ): Lease | number | typeof waitForRecovery;
+  ): Lease | number | PrewarmWait;
   acquire(
     request: ModelRequest,
     options: RouteOptions,
     hasKey: (ref: string) => boolean,
     expiresAt?: number,
     boundMember?: number,
-  ): Lease | number | typeof waitForRecovery {
+  ): Lease | number | PrewarmWait {
     const now = Date.now();
     const session = request.agentSessionId;
     const pinned =
@@ -126,32 +127,44 @@ export class PoolRouter {
       ? memberLimit
       : Math.min(this.admission.groupLimit, this.states.length * memberLimit);
     const reserve = background && capacity > 1 ? 1 : 0;
-    // Large speculative summaries may wait for a foreground success within
-    // their original budget, but must never take the only post-429 probe.
+    // Small summaries also defer if this route exposed a live token budget.
+    // Do not take the only post-429 probe while waiting for capacity.
     const defer =
       expiresAt !== undefined &&
       options.purpose === 'prewarm' &&
-      request.budget.estimatedInputTokens >= 32_000 &&
-      memberLimit > 1;
-    const available = eligible.filter(
-      (s) =>
-        s.until <= now &&
-        !(defer && s.quota.capacity === 1) &&
-        (expiresAt === undefined ||
-          (this.group.active < capacity - reserve &&
-            s.quota.active < Math.min(memberLimit, s.quota.capacity) &&
-            !s.endpoint.probing)),
-    );
+      memberLimit > 1 &&
+      (request.budget.estimatedInputTokens >= 32_000 ||
+        eligible.some((s) => s.quota.tokens.hasHint(s.route.modelId, now)));
+    let budgetAt = Infinity;
+    const available = eligible.filter((s) => {
+      if (s.until > now || (defer && s.quota.capacity === 1)) return false;
+      if (expiresAt === undefined) return true;
+      if (
+        this.group.active >= capacity - reserve ||
+        s.quota.active >= Math.min(memberLimit, s.quota.capacity) ||
+        s.endpoint.probing
+      )
+        return false;
+      if (options.purpose === 'prewarm') {
+        const retryAt = s.quota.tokens.retryAt(s.route.modelId, request.budget.estimatedInputTokens, now);
+        if (retryAt !== undefined) {
+          budgetAt = Math.min(budgetAt, retryAt);
+          return false;
+        }
+      }
+      return true;
+    });
     const ready =
       available.length > 1 ? available.filter((s) => s.index + 1 !== options.failedPoolMember) : available;
     if (!ready.length) {
       const first = eligible.reduce((a, b) => (a.until <= b.until ? a : b));
       if (expiresAt !== undefined) {
+        if (Number.isFinite(budgetAt)) return new PrewarmWait(budgetAt);
         if (
           defer &&
           eligible.some((s) => s.quota.capacity === 1 || (s.quota.limit < memberLimit && s.quota.active > 0))
         )
-          return waitForRecovery;
+          return new PrewarmWait();
         // A 429 shrinks this credential to a single recovery probe. A prewarm
         // dispatched before the throttle may still occupy that slot. Yield
         // only when the cooldown has elapsed and no other route is ready.
@@ -205,13 +218,22 @@ export class PoolRouter {
         state.score -= total;
       }
     }
-    if (this.pool.stickyPerSession) {
+    // A speculative detour for token capacity must not move the session.
+    if (this.pool.stickyPerSession && options.purpose !== 'prewarm') {
       this.affinity.set(session, state.index);
       if (this.affinity.size > 4096) this.affinity.delete(this.affinity.keys().next().value!);
     }
     const chosen = state;
     const { quota, endpoint } = chosen;
     const generation = quota.generation;
+    const observe =
+      expiresAt === undefined
+        ? undefined
+        : quota.tokens.reserve(
+            chosen.route.modelId,
+            request.budget.estimatedInputTokens,
+            options.purpose === 'prewarm',
+          );
     const probe = endpoint.until > 0;
     if (probe) endpoint.probing = true;
     this.group.active++;
@@ -225,6 +247,7 @@ export class PoolRouter {
     let released = false;
     const release = (usage?: Usage) => {
       released = true;
+      observe?.();
       this.group.active--;
       quota.active--;
       if (yieldPrewarm) quota.prewarms.delete(yieldPrewarm);
@@ -234,6 +257,11 @@ export class PoolRouter {
     };
     return {
       member,
+      observe: (headers) => {
+        if (released || !observe) return;
+        observe(headers);
+        this.admission.drain();
+      },
       route: chosen.route,
       single: this.single,
       withdraw: () => {
