@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it } from 'vitest';
 import type { ModelRequest, SurfaceCompaction } from '@saturn-universe/core';
 import { autoCompactSurface } from '../packages/runtime/src/compaction.js';
-import { BackgroundCompaction } from '../packages/runtime/src/background-compaction.js';
+import { BackgroundCompaction, hasPayloadPressure } from '../packages/runtime/src/background-compaction.js';
 import { binding, capabilities, config, hash } from './fixtures/event-fixtures.js';
 
 const route = {
@@ -386,4 +386,91 @@ it.skipIf(process.env.SATURN_COMPACTION_BENCH !== '1')(
     }
   },
   20000,
+);
+
+const bulkHistory = Array.from(
+  { length: 12000 },
+  (_, i) => 'unit=reader index=' + i + ' elapsed_ms=' + i + ' bytes=750 status=OK',
+).join('\n');
+
+it('targets retransmitted history even on local append plans, unless individual rows are required', () => {
+  const user = (sourceMessageId: string, text: string) => ({
+    role: 'user',
+    sourceMessageId,
+    content: [{ type: 'text', text }],
+  });
+  const pressure = (old: string, task: string, kind = 'full') =>
+    hasPayloadPressure(
+      {
+        messages: [user('m0', old), user('m1', task)],
+        responses: { decision: { kind } },
+      } as never,
+      'm1' as never,
+    );
+  expect(pressure(bulkHistory, 'continue')).toBe(true);
+  expect(pressure(bulkHistory, 'continue', 'append')).toBe(true);
+  expect(pressure('small', bulkHistory)).toBe(false);
+  expect(pressure(bulkHistory, '逐行核对之前的日志')).toBe(false);
+  expect(pressure(bulkHistory, 'export all raw records')).toBe(false);
+});
+
+function payloadFixture(text = bulkHistory, turnId = 'next') {
+  const sample = fixture();
+  sample.surface.items[0]!.message.content![0]!.text = 'UTF-8 only\n' + text;
+  const worker = new BackgroundCompaction();
+  const input = { ...sample.input, binding, turnId, contextWindow: 1_000_000, canReadToolResults: false };
+  const deps = sample.deps as never;
+  worker.warm(deps, input as never, 480_000, 820_000, false, true);
+  return {
+    ...sample,
+    worker,
+    input,
+    source: () => worker.readyPayload(deps, input as never),
+    ready: () => worker.ready(deps, input as never),
+  };
+}
+
+it('reuses only finished, inexpensive payload reductions and checks the original prefix on commit', async () => {
+  const sample = payloadFixture();
+  expect(sample.source()).toBeUndefined();
+  await sample.prepared;
+  expect(sample.source()).toBe('m0');
+  expect(sample.result().calls).toBe(1);
+  sample.surface.items[0]!.sourceEventId = 'changed';
+  expect(await sample.ready()).toMatchObject({ compacted: false, reason: 'stale_candidate' });
+  expect(sample.result().text).toBeUndefined();
+  expect(sample.source()).toBeUndefined();
+});
+
+it('carries a payload reduction across turns without a second summary call', async () => {
+  const sample = payloadFixture();
+  await sample.prepared;
+  sample.worker.finish('a' as never, 'next' as never, true);
+  sample.input.turnId = 'followup';
+  sample.input.route = { ...route, runId: 'second' } as never;
+  expect(sample.source()).toBe('m0');
+  expect(await sample.ready()).toMatchObject({ compacted: true, replacedCount: 4 });
+  expect(sample.result().calls).toBe(1);
+  for (const fact of facts) expect(sample.result().text).toContain(fact);
+  expect(sample.source()).toBeUndefined();
+});
+
+it.each(['active', 'opaque', 'row constraint', 'small'])(
+  'does not dispatch extra summary work for %s input',
+  async (reason) => {
+    const text =
+      reason === 'opaque'
+        ? 'raw opaque text '.repeat(50000)
+        : reason === 'row constraint'
+          ? '逐行处理\n' + bulkHistory
+          : reason === 'small'
+            ? 'short'
+            : bulkHistory;
+    const sample = payloadFixture(text, reason === 'active' ? 'old' : 'next');
+    await sample.prepared;
+    expect(sample.source()).toBeUndefined();
+    expect(sample.result().calls).toBe(0);
+    expect(await sample.ready()).toBeUndefined();
+    sample.worker.close();
+  },
 );

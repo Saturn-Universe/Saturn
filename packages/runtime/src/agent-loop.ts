@@ -77,7 +77,7 @@ import {
   resolveAutoCompactionOptions,
   type AutoCompactionOptions,
 } from './compaction.js';
-import { BackgroundCompaction, CompactionCache } from './background-compaction.js';
+import { BackgroundCompaction, CompactionCache, hasPayloadPressure } from './background-compaction.js';
 import { ContextTrace, InvocationTrace } from './request-trace.js';
 import { assessToolProgress } from './tool-progress.js';
 import { workerStopReason } from './team-loop.js';
@@ -1115,13 +1115,51 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       return Math.max(calibrated(assembly), reportedInput - savings);
     };
 
+    const policy = config.compaction ?? d.autoCompaction;
+    const payloadThreshold =
+      typeof policy === 'object' &&
+      (policy.thresholdRatio !== undefined || policy.thresholdTokens !== undefined)
+        ? Infinity
+        : Math.max(256_000, Math.floor(threshold / 2));
+    const payloadPressure = (assembly: ContextAssembly, used: number) =>
+      used >= payloadThreshold && options.prewarm && hasPayloadPressure(assembly, input.inputMessageId);
     const warm = (assembly: ContextAssembly, used: number) => {
       if (!autoInput) return;
       const historyPressure = assembly.omittedMessageIds.length > 0 || lastResponded !== undefined;
-      background.warm(trace.deps(d, 'prewarm'), autoInput, used, threshold, historyPressure);
+      background.warm(
+        trace.deps(d, 'prewarm'),
+        autoInput,
+        used,
+        threshold,
+        historyPressure,
+        payloadPressure(assembly, used),
+      );
     };
     const initialUsed = estimatedInput(initialAssembly);
     if (!overflow && initialAssembly && initialUsed < threshold) {
+      // Avoid retransmitting an expensive prefix on every tool round. The
+      // normal threshold, protected tail and hard recovery policy stay intact.
+      const payload =
+        autoInput && initialUsed >= payloadThreshold ? background.readyPayload(d, autoInput) : undefined;
+      if (
+        autoInput &&
+        payload &&
+        initialAssembly.selectedMessageIds.includes(payload) &&
+        payloadPressure(initialAssembly, initialUsed)
+      ) {
+        trace.start('threshold', {
+          estimatedInputTokens: calibrated(initialAssembly),
+          thresholdTokens: payloadThreshold,
+        });
+        const ready = await background.ready(trace.deps(d, 'summary'), autoInput);
+        if (ready) trace.outcome(ready);
+        if (ready?.compacted) {
+          const next = await build();
+          if (!next.assembly) throw next.error;
+          warm(next.assembly, estimatedInput(next.assembly));
+          return safeAssembly(next.assembly);
+        }
+      }
       warm(initialAssembly, initialUsed);
       return initialAssembly;
     }

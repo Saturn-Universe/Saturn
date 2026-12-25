@@ -1,5 +1,6 @@
 import { waitForOperation } from '@saturn-universe/core';
-import type { AgentSessionId, SessionId, TurnId } from '@saturn-universe/core';
+import type { AgentSessionId, ContextAssembly, MessageId, SessionId, TurnId } from '@saturn-universe/core';
+import { requiresAllRows } from './summary-records.js';
 import type { AutoCompactionCandidate } from './compaction.js';
 import { autoCompactSurface, commitAutoCompaction, prepareAutoCompaction } from './compaction.js';
 
@@ -30,6 +31,7 @@ interface PendingSummary {
   readonly sessionId: SessionId;
   readonly signal: AbortSignal;
   readonly reusable: boolean;
+  readonly recoveredPayload: boolean;
   readonly policy: string;
   readonly controller: AbortController;
   readonly trace?: Dependencies['prewarmTrace'];
@@ -112,6 +114,29 @@ export class CompactionCache {
     for (const [id, entry] of this.entries)
       if (entry.owner === scope || entry.sessionId === scope) this.delete(id);
   }
+}
+
+// "append" reuses a local request plan. The provider still receives the
+// materialized history, so check the messages even on tool continuations.
+export function hasPayloadPressure(assembly: ContextAssembly, active: MessageId | undefined) {
+  if (!active) return false;
+  const largeHistory = assembly.messages.some(
+    (message) =>
+      message.role === 'user' &&
+      'sourceMessageId' in message &&
+      message.sourceMessageId !== active &&
+      message.content.some((part) => part.type === 'text' && part.text.length >= 256_000),
+  );
+  return (
+    largeHistory &&
+    assembly.messages.some(
+      (message) =>
+        message.role === 'user' &&
+        'sourceMessageId' in message &&
+        message.sourceMessageId === active &&
+        !message.content.some((part) => part.type === 'text' && requiresAllRows(part.text)),
+    )
+  );
 }
 
 /** Speculative work may prepare a summary, but only the foreground loop can install it. */
@@ -201,7 +226,14 @@ export class BackgroundCompaction {
     return { timing, projected: projected * steps };
   }
 
-  warm(deps: Dependencies, input: Input, used: number, threshold: number, historyPressure = false): void {
+  warm(
+    deps: Dependencies,
+    input: Input,
+    used: number,
+    threshold: number,
+    historyPressure = false,
+    payloadPressure = false,
+  ): void {
     if (
       this.lifetime.signal.aborted ||
       this.cached(deps, input) ||
@@ -223,19 +255,40 @@ export class BackgroundCompaction {
     // the threshold. A long tool chain can also keep growing in tiny steps
     // after a large jump. Let the next requests overlap useful preparation.
     const early = adaptive && historyPressure && used >= threshold * 0.7;
-    if (!early && used < threshold - lead) return;
+    let payloadOnly = !early && used < threshold - lead;
+    if (payloadOnly && !payloadPressure) return;
     const previous = this.pending.get(session);
+    let recoveredPayload = false;
     if (
       previous?.turnId === input.turnId &&
       previous.runId === input.route.runId &&
-      previous.policy === policy &&
-      (previous.settled?.prepared !== false || previous.settled.reason !== 'no_safe_prefix')
-    )
-      return;
+      previous.policy === policy
+    ) {
+      if (previous.settled?.prepared !== false) return;
+      // A 429 recovery probe may displace a prewarm. Transport retries
+      // replay the original request. Only the next planning step can
+      // re-admit one cheap attempt, never an aborted turn or a timeout.
+      recoveredPayload = previous.recoveredPayload;
+      if (
+        previous.settled.reason === 'summary_cancelled' &&
+        payloadPressure &&
+        historyPressure &&
+        !previous.signal.aborted &&
+        !recoveredPayload
+      ) {
+        recoveredPayload = true;
+        payloadOnly = true;
+      } else if (previous.settled.reason !== 'no_safe_prefix') return;
+    }
     if (previous) this.clear(session, previous.turnId);
     const controller = new AbortController();
     const signal = AbortSignal.any([input.signal, controller.signal]);
-    const result = prepareAutoCompaction(deps, { ...input, signal, speculative: true }).catch(() => {
+    const result = prepareAutoCompaction(deps, {
+      ...input,
+      signal,
+      speculative: true,
+      ...(payloadOnly && { payloadOnly: true }),
+    }).catch(() => {
       if (!signal.aborted) deps.logger?.info({ runId: input.route.runId }, 'Background compaction failed');
       return undefined;
     });
@@ -246,6 +299,7 @@ export class BackgroundCompaction {
       sessionId: input.route.sessionId,
       signal,
       reusable: !!(input.binding ?? input.config.providerBinding),
+      recoveredPayload,
       policy,
       controller,
       result,
@@ -266,6 +320,23 @@ export class BackgroundCompaction {
         prepared && !prepared.prepared ? prepared.reason : undefined,
       );
     });
+  }
+
+  // Only inspect finished work. Checking a soft budget must never wait on
+  // a provider, take an unfinished lease or consume an unrelated candidate.
+  readyPayload(deps: Dependencies, input: Input) {
+    const entry = this.cached(deps, input);
+    if (entry) return 'candidate' in entry ? entry.candidate.payloadSourceId : undefined;
+    const pending = this.pending.get(input.route.agentSessionId);
+    if (
+      pending?.settled?.prepared &&
+      !pending.signal.aborted &&
+      pending.turnId === input.turnId &&
+      pending.runId === input.route.runId &&
+      pending.policy === this.policy(deps, input)
+    )
+      return pending.settled.candidate.payloadSourceId;
+    return undefined;
   }
 
   async ready(deps: Dependencies, input: Input) {

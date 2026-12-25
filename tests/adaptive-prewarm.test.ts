@@ -148,3 +148,31 @@ it('leaves the small-window lead and prewarm opt-out in force under history pres
   worker.warm(deps, { ...input, options: { prewarm: false } }, 750_000, 780_000, true);
   expect(prepare).not.toHaveBeenCalled();
 });
+
+it('allows one cheap replacement after a cancelled prewarm on a large tool continuation', async () => {
+  prepare.mockResolvedValue({ prepared: false, reason: 'summary_cancelled' });
+  const warm = () => worker.warm(deps, input, 650_000, 819_000, true, true);
+  warm();
+  await vi.advanceTimersByTimeAsync(1);
+  worker.warm(deps, input, 650_000, 819_000, true, false);
+  expect(prepare).toHaveBeenCalledOnce();
+  warm();
+  expect(prepare.mock.calls[1]![1].payloadOnly).toBe(true);
+  await vi.advanceTimersByTimeAsync(1);
+  warm();
+  expect(prepare).toHaveBeenCalledTimes(2);
+});
+
+it.each(['summary_timeout', 'summary_cancelled'] as const)(
+  'never restarts a timed-out or aborted turn after %s',
+  async (reason) => {
+    const controller = new AbortController();
+    const current = { ...input, signal: controller.signal };
+    prepare.mockResolvedValue({ prepared: false, reason });
+    worker.warm(deps, current, 650_000, 819_000, true, true);
+    await vi.advanceTimersByTimeAsync(1);
+    if (reason === 'summary_cancelled') controller.abort();
+    worker.warm(deps, input, 650_000, 819_000, true, true);
+    expect(prepare).toHaveBeenCalledOnce();
+  },
+);

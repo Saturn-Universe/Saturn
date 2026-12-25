@@ -921,6 +921,8 @@ type SummaryDependencies = {
   readonly id: () => string;
   readonly logger?: LoggerPort;
 };
+const PAYLOAD_SUMMARY_LIMIT = 32_000;
+
 type SummaryInput = {
   readonly runId: AgentExecutionScope['runId'];
   readonly turnId: TurnId;
@@ -932,6 +934,7 @@ type SummaryInput = {
   readonly calibration?: TokenEstimateCalibration | undefined;
   readonly binding?: RunConfig['providerBinding'];
   readonly canReadToolResults?: boolean | undefined;
+  readonly payloadOnly?: boolean;
   readonly isTurnComplete?: (turnId: TurnId) => Promise<boolean>;
   readonly options?: Pick<AutoCompactionOptions, 'preflightWindowRatio' | 'maxHalvings' | 'summaryTimeoutMs'>;
 };
@@ -1030,7 +1033,8 @@ async function generateBoundSummary(
       firstOutput,
       Math.min(capabilities.maxOutputTokens, reasoningModel ? 16384 : 8192, Math.floor(contextWindow / 2)),
     );
-    const maxHalvings = input.options?.maxHalvings ?? DEFAULT_SUMMARY_MAX_HALVINGS;
+    // Extra payload work only pays off if it can cover the whole selected prefix.
+    const maxHalvings = input.payloadOnly ? 0 : (input.options?.maxHalvings ?? DEFAULT_SUMMARY_MAX_HALVINGS);
     const prunedToolCallIds = new Set(input.prunedToolCallIds);
     const requireSections = summarySources(input.units).length > 1;
     const structured = capabilities.structuredOutput;
@@ -1071,6 +1075,8 @@ async function generateBoundSummary(
       return undefined;
     };
     const firstPlan = preflight(input.units, firstOutput);
+    if (input.payloadOnly && (!firstPlan || firstPlan.estimatedTokens > PAYLOAD_SUMMARY_LIMIT))
+      return { ok: false, reason: 'no_safe_prefix' };
     if (!firstPlan || firstOutput < 1) return { ok: false, reason: 'preflight_window_insufficient' };
     let plan: PreflightSummaryPlan = firstPlan;
     const narrow = (current: PreflightSummaryPlan, output: number) => {
@@ -1424,6 +1430,7 @@ type AutoCompactionInput = {
   readonly deadline?: number;
   readonly localOnly?: boolean;
   readonly speculative?: boolean;
+  readonly payloadOnly?: boolean;
   readonly calibration?: TokenEstimateCalibration;
   readonly canReadToolResults?: boolean;
   readonly binding?: RunConfig['providerBinding'];
@@ -1433,6 +1440,7 @@ export interface AutoCompactionCandidate {
   readonly route: AgentExecutionScope;
   readonly turnId: TurnId;
   readonly preparedSurfaceSeq: number;
+  readonly payloadSourceId?: MessageId;
   readonly sourceIdentity: string;
   readonly replacedCount: number;
   readonly summary: string;
@@ -1475,6 +1483,20 @@ export async function prepareAutoCompaction(
   if (selected.items.some(({ message }) => message.agentSessionId !== surface.agentSessionId))
     return { prepared: false, reason: 'stale_candidate' };
 
+  // The extra prewarm opportunity is for an already submitted, large
+  // historical input. Never shorten the active task to meet a soft target.
+  const payloadSource =
+    input.speculative && !selected.units.some((unit) => unit.turnId === input.turnId)
+      ? selected.units.find(
+          (unit) =>
+            unit.kind === 'user' &&
+            unit.estimatedTokens >= 128_000 &&
+            !isPriorHandoff(unit.items[0]!) &&
+            unit.items[0]!.message.role === 'user' &&
+            unit.items[0]!.message.content.every((part) => part.type === 'text'),
+        )
+      : undefined;
+  if (input.payloadOnly && !payloadSource) return { prepared: false, reason: 'no_safe_prefix' };
   const prunedToolCallIds = [
     ...(surface.prunedToolCallIds ?? []),
     ...(surface.prunedEmergencyToolCallIds ?? []),
@@ -1517,6 +1539,7 @@ export async function prepareAutoCompaction(
         calibration: input.calibration,
         canReadToolResults: input.canReadToolResults,
         units: selected.units,
+        ...(input.payloadOnly && { payloadOnly: true }),
         prunedToolCallIds,
         signal: input.signal,
         options: opts,
@@ -1529,6 +1552,13 @@ export async function prepareAutoCompaction(
       route: input.route,
       turnId: input.turnId,
       preparedSurfaceSeq: surface.lastStreamSeq,
+      ...(payloadSource &&
+        generated.plan.estimatedTokens <= PAYLOAD_SUMMARY_LIMIT &&
+        !generated.plan.halvings &&
+        generated.plan.units.includes(payloadSource) &&
+        estimateSummaryPayloadTokens(generated.summary) <= payloadSource.estimatedTokens / 4 && {
+          payloadSourceId: payloadSource.items[0]!.message.id,
+        }),
       sourceIdentity: prefixIdentity(deps.hash, surface, generated.plan.items),
       replacedCount: generated.plan.items.length,
       summary: generated.summary,
