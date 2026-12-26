@@ -31,7 +31,7 @@ interface PendingSummary {
   readonly sessionId: SessionId;
   readonly signal: AbortSignal;
   readonly reusable: boolean;
-  readonly recoveredPayload: boolean;
+  recoveredPayload: boolean;
   readonly policy: string;
   readonly controller: AbortController;
   readonly trace?: Dependencies['prewarmTrace'];
@@ -118,7 +118,10 @@ export class CompactionCache {
 
 // "append" reuses a local request plan. The provider still receives the
 // materialized history, so check the messages even on tool continuations.
-export function hasPayloadPressure(assembly: ContextAssembly, active: MessageId | undefined) {
+export function hasPayloadPressure(
+  assembly: Pick<ContextAssembly, 'messages'>,
+  active: MessageId | undefined,
+) {
   if (!active) return false;
   const largeHistory = assembly.messages.some(
     (message) =>
@@ -255,7 +258,12 @@ export class BackgroundCompaction {
     // the threshold. A long tool chain can also keep growing in tiny steps
     // after a large jump. Let the next requests overlap useful preparation.
     const early = adaptive && historyPressure && used >= threshold * 0.7;
-    let payloadOnly = !early && used < threshold - lead;
+    // A jump can open the adaptive lead window while the large input is
+    // still protected. Before the first tool step, do not fill the cache
+    // with a prefix that misses it. Retry selection as the tail advances.
+    let payloadOnly =
+      (!early && used < threshold - lead) ||
+      (payloadPressure && !historyPressure && used < threshold - baseline);
     if (payloadOnly && !payloadPressure) return;
     const previous = this.pending.get(session);
     let recoveredPayload = false;
@@ -266,14 +274,15 @@ export class BackgroundCompaction {
     ) {
       if (previous.settled?.prepared !== false) return;
       // A 429 recovery probe may displace a prewarm. Transport retries
-      // replay the original request. Only the next planning step can
-      // re-admit one cheap attempt, never an aborted turn or a timeout.
+      // replay the original request. A new step or repeated explicit
+      // rejection may re-admit one cheap attempt.
       recoveredPayload = previous.recoveredPayload;
       if (
         previous.settled.reason === 'summary_cancelled' &&
         payloadPressure &&
         historyPressure &&
         !previous.signal.aborted &&
+        !previous.expiredAtSettlement &&
         !recoveredPayload
       ) {
         recoveredPayload = true;
@@ -337,6 +346,26 @@ export class BackgroundCompaction {
     )
       return pending.settled.candidate.payloadSourceId;
     return undefined;
+  }
+
+  // Share the existing single re-admission with normal request planning.
+  // Never replace a live, expired, or explicitly aborted operation.
+  claimDisplacedPayload(deps: Dependencies, input: Input) {
+    const pending = this.pending.get(input.route.agentSessionId);
+    if (
+      !pending ||
+      pending.recoveredPayload ||
+      pending.signal.aborted ||
+      pending.expiredAtSettlement ||
+      pending.turnId !== input.turnId ||
+      pending.runId !== input.route.runId ||
+      pending.policy !== this.policy(deps, input) ||
+      pending.settled?.prepared !== false ||
+      pending.settled.reason !== 'summary_cancelled'
+    )
+      return false;
+    pending.recoveredPayload = true;
+    return true;
   }
 
   async ready(deps: Dependencies, input: Input) {

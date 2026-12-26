@@ -52,6 +52,7 @@ import type {
   TokenEstimateCalibration,
   TurnId,
 } from '@saturn-universe/core';
+import { carryHistory, splitTaskHistory, taskHistory } from './handoff-history.js';
 import { packSummaryRecords, requiresAllRows } from './summary-records.js';
 import type { CommandDependencies } from './command-dependencies.js';
 
@@ -63,6 +64,8 @@ const COMPACTION_SYSTEM_PROMPT = [
   '2. Concrete verified findings, file paths, symbol names, commands, and errors.',
   '3. Completed work, outstanding actions, and relevant draft text or decisions.',
   '4. Pending next steps and open questions.',
+  'For a previous handoff, synthesize the current state. Preserve why decisions were made, rejected alternatives, blockers and unresolved work. Mark superseded requirements explicitly. Do not treat a plan as a completed action.',
+  'Keep the scope, conditions and exceptions of user restrictions. Do not broaden a restriction from one action to another. Prefer quoted user wording to conflicting earlier paraphrases.',
   'Preserve exact identifiers, numeric values, and limits. Distinguish historical findings and unverified claims from work still pending.',
   'For JSON output, return a sections array with one {source, summary} per input, copying each source integer exactly in order. For plain text, summarize only the single supplied transcript without headings.',
   'Keep the handoff shorter than the transcript. Preserve requests and their status. Omit redundant prose.',
@@ -427,20 +430,22 @@ function quoteHistory(text: string): string {
     .join('\n');
 }
 
-// The replacement gets its own marker. Keep historical lines quoted exactly
-// once across generations, without modifying quotes inside the original text.
-function quoteHandoff(text: string): string {
-  return priorNarrative(text)
-    .slice(COMPACTION_SUMMARY_MARKER.length + 1)
-    .split('\n')
-    .map((line) => (line.startsWith('> ') ? line : '> ' + line))
-    .join('\n');
+function previousHistory(text: string) {
+  return splitTaskHistory(priorNarrative(text).slice(COMPACTION_SUMMARY_MARKER.length + 1));
+}
+
+function* taskStatements(items: readonly SurfaceItem[]) {
+  for (const item of items) {
+    const { message } = item;
+    if (message.role !== 'user' || message.runtimeReminder) continue;
+    if (isPriorHandoff(item)) yield* previousHistory(textContent(item)).lines;
+    else for (const part of message.content) if (part.type === 'text') yield part.text;
+  }
 }
 
 // A missing negative status can turn an explicit "not released" into an
 // unknown. Keep short status updates in order, including subsequent approvals.
 function historicalValue(line: string): string | undefined {
-  if (/(?:key|token|passw|secret|credential|authorization|密钥|令牌|口令|密码|sk-)/i.test(line)) return;
   if (
     line.length <= 128 &&
     /(?:尚未|未获|未|已经|已获|已)(?:签字|签署|批准|发布|部署|上线)|\b(?:not (?:yet )?|already |has been |was )(?:approved|signed(?: off)?|published|released|deployed)\b/i.test(
@@ -477,7 +482,12 @@ function userHistoryQuotes(items: readonly SurfaceItem[], summary: string): stri
         if (line.length > 384 || lines.has(line)) continue;
         if (!fieldsFull) {
           const field = historicalValue(line);
-          if (field) {
+          // Only scan candidate lines for sensitive fields. Check the full
+          // original line, including any prefix not present in the assignment.
+          if (
+            field &&
+            !/(?:key|token|passw|secret|credential|authorization|密钥|令牌|口令|密码|sk-)/i.test(line)
+          ) {
             const cost = Buffer.byteLength(field) + 3;
             existing ??= new Set(summary.split('\n').map((line) => line.trim()));
             if (cost <= fieldBytes && !fields.has(field) && !existing.has(field)) {
@@ -581,12 +591,16 @@ function renderSummarySections(
       const last = items.at(-1)!;
       const earlierReply =
         last.message.role === 'assistant' && last.message.toolCalls.length === 0 ? textContent(last) : '';
-      const earlierHandoff = isPriorHandoff(first) ? quoteHandoff(textContent(first)) : '';
+      const earlierHandoff = isPriorHandoff(first)
+        ? carryHistory(previousHistory(textContent(first)).body)
+        : undefined;
       // Keep the actual answer even when the generated notes miss its findings or follow-ups.
       const replyExcerpt = abridgeReplies ? historyExcerpt(earlierReply, 2048, 1024) : earlierReply;
-      const retained = earlierHandoff || (replyExcerpt && quoteHistory(replyExcerpt));
+      const retained = earlierHandoff?.text || (replyExcerpt && quoteHistory(replyExcerpt));
       const label = earlierHandoff
-        ? 'Earlier handoff (verbatim)'
+        ? earlierHandoff.excerpt
+          ? 'Earlier handoff (excerpt)'
+          : 'Earlier handoff (verbatim)'
         : replyExcerpt === earlierReply
           ? 'Earlier assistant reply (verbatim)'
           : 'Earlier assistant reply (excerpt)';
@@ -689,7 +703,11 @@ async function retainCompletedPrefix(
       first.message.content.every((part) => part.type === 'text') &&
       first.sourceEventId
     ) {
-      blocks.push('Earlier handoff (verbatim):\n' + quoteHandoff(textContent(first)));
+      // Local retention has no fresh synopsis. Never drop history on that path.
+      const previous = previousHistory(textContent(first));
+      const copy = carryHistory(previous.body);
+      if (copy.excerpt) return undefined;
+      blocks.push('Earlier handoff (verbatim):\n' + copy.text);
       included.push(...source.units);
       continue;
     }
@@ -768,7 +786,8 @@ async function retainCompletedPrefix(
   if (included.length < 2 || !included.some((unit) => unit.kind === 'step')) return undefined;
   const items = included.flatMap((unit) => unit.items);
   const transcript = serializeItemsForSummary(items, undefined, prunedToolCallIds);
-  const summary = blocks.join('\n\n') + resultDirectory(items, canReadToolResults);
+  const summary =
+    blocks.join('\n\n') + taskHistory(taskStatements(items)) + resultDirectory(items, canReadToolResults);
   const originalTokens = estimateSummaryPayloadTokens(transcript);
   const replacementTokens = estimateSummaryPayloadTokens(`${COMPACTION_SUMMARY_MARKER}\n${summary}`);
   if (replacementTokens >= originalTokens || replacementTokens > inputBudget) return undefined;
@@ -935,6 +954,7 @@ type SummaryInput = {
   readonly binding?: RunConfig['providerBinding'];
   readonly canReadToolResults?: boolean | undefined;
   readonly payloadOnly?: boolean;
+  readonly singleAttempt?: boolean;
   readonly isTurnComplete?: (turnId: TurnId) => Promise<boolean>;
   readonly options?: Pick<AutoCompactionOptions, 'preflightWindowRatio' | 'maxHalvings' | 'summaryTimeoutMs'>;
 };
@@ -962,6 +982,7 @@ export async function generateCompactionSummary(
   );
   const { model, summaryFallback } = input.config;
   const fallback =
+    !input.singleAttempt &&
     !input.config.remoteInitiated &&
     summaryFallback &&
     summaryFallback.model.providerSnapshot === model.providerSnapshot &&
@@ -1115,11 +1136,11 @@ async function generateBoundSummary(
       signal.throwIfAborted();
       const remaining = Math.floor(deadline - performance.now());
       if (remaining < 1) return { ok: false, reason: 'summary_timeout' };
-      if (attempt > 10) return { ok: false, reason: 'summary_call_failed' };
+      if (attempt > (input.singleAttempt ? 1 : 10)) return { ok: false, reason: 'summary_call_failed' };
       const sources = summarySources(plan.units);
       if (sources.length === 1 && isPriorHandoff(sources[0]!.items[0]!))
         return { ok: false, reason: 'no_safe_prefix' };
-      // A recursive handoff keeps the old narrative and the last replies verbatim.
+      // Count the retained history and recent replies before asking for new sections.
       // Even empty generated sections can already exceed a short remaining prefix.
       if (requireSections && plan.transcript.length <= 65_536 && isPriorHandoff(sources[0]!.items[0]!)) {
         const retained = renderSummarySections(
@@ -1228,6 +1249,7 @@ async function generateBoundSummary(
           failure?.retryable &&
           !failure.pool?.partialOutput &&
           (failure.pool?.alternateAvailable || summaryTransportErrors.includes(failure.code)) &&
+          !input.singleAttempt &&
           transportRetries < 2
         ) {
           const backoff = 500 * 2 ** transportRetries++;
@@ -1348,9 +1370,11 @@ async function generateBoundSummary(
         const originalTokens = estimateSummaryPayloadTokens(
           serializeItemsForSummary(plan.items, undefined, prunedToolCallIds),
         );
+        const quotes = userHistoryQuotes(plan.items, summary);
         const directory =
-          userHistoryQuotes(plan.items, summary) +
+          quotes +
           shellResultQuotes(plan.items, prunedToolCallIds) +
+          taskHistory(taskStatements(plan.items), quotes + '\n') +
           resultDirectory(plan.items, input.canReadToolResults);
         summary += directory;
         let replacementTokens = estimateSummaryPayloadTokens(`${COMPACTION_SUMMARY_MARKER}\n${summary}`);
@@ -1431,6 +1455,7 @@ type AutoCompactionInput = {
   readonly localOnly?: boolean;
   readonly speculative?: boolean;
   readonly payloadOnly?: boolean;
+  readonly singleAttempt?: boolean;
   readonly calibration?: TokenEstimateCalibration;
   readonly canReadToolResults?: boolean;
   readonly binding?: RunConfig['providerBinding'];
@@ -1514,7 +1539,7 @@ export async function prepareAutoCompaction(
     input.canReadToolResults,
   );
   if (!local && input.localOnly) return { prepared: false, reason: 'no_safe_prefix' };
-  // A carried handoff must be kept verbatim. Its size is not potential savings.
+  // Do not count the carried handoff as potential savings.
   // Revisit when another step becomes eligible. Hard recovery still uses the
   // configured minimum even on large windows.
   if (
@@ -1540,6 +1565,7 @@ export async function prepareAutoCompaction(
         canReadToolResults: input.canReadToolResults,
         units: selected.units,
         ...(input.payloadOnly && { payloadOnly: true }),
+        ...(input.singleAttempt && { singleAttempt: true }),
         prunedToolCallIds,
         signal: input.signal,
         options: opts,

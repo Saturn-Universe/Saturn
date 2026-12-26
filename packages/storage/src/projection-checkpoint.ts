@@ -94,7 +94,7 @@ function coldMessages(source: CheckpointSource) {
   const hot = new Map<() => string, string>();
   const limit = 8 * 1024 * 1024;
   let units = 0;
-  const loader = (id: string, slot: number, hash: string) => {
+  const loader = (id: string, messageId: string, slot: number, hash: string) => {
     function readText(): string {
       const hit = hot.get(readText);
       if (hit !== undefined) {
@@ -102,8 +102,20 @@ function coldMessages(source: CheckpointSource) {
         hot.set(readText, hit);
         return hit;
       }
-      const stored = source.statement('SELECT payload_json FROM events_decoded WHERE event_id=?').get(id);
-      const text = stored && JSON.parse(String(stored.payload_json))?.message?.content?.[slot]?.text;
+      const stored = source
+        .statement('SELECT event_type,payload_json FROM events_decoded WHERE event_id=?')
+        .get(id);
+      const payload = stored && JSON.parse(String(stored.payload_json));
+      // A compacted handoff is projected as a user message, but its source
+      // is the replacement in the compaction event, not message.user.added.
+      const message =
+        stored?.event_type === 'surface.compacted'
+          ? payload?.compaction?.replacement
+          : stored?.event_type === 'message.user.added'
+            ? payload?.message
+            : undefined;
+      const part = message?.role === 'user' && message.id === messageId ? message.content?.[slot] : undefined;
+      const text = part?.type === 'text' ? part.text : undefined;
       if (typeof text !== 'string' || textDigest(text) !== hash)
         throw new RuntimeError('CORRUPT_DATABASE', 'Checkpoint message does not match source event');
       if (text.length <= limit) {
@@ -127,7 +139,7 @@ function coldMessages(source: CheckpointSource) {
     if (message.role !== 'user') return;
     message.content.forEach((part, i) => {
       if (part.type !== 'text' || part.text.length < 16384) return;
-      const readText = loader(sourceEventId, i, textDigest(part.text));
+      const readText = loader(sourceEventId, message.id, i, textDigest(part.text));
       release?.(part, readText);
       Object.defineProperty(part, 'text', { get: readText, enumerable: true, configurable: true });
     });

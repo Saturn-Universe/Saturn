@@ -1097,40 +1097,58 @@ describe('real worker SQLite commits', () => {
     }
   });
 
-  it('loads long user text by immutable event and preserves shared frame strings', async () => {
-    const root = await mkdtemp(path.resolve('.tmp/cold-surface-'));
-    const filename = path.join(root, 'runtime.sqlite');
-    const writer = await openSqliteStore({ filename, instanceId: 'seed', checkpointInterval: 1 });
-    await writer.commit(seedAgent(writer.epoch, root, 'main' as AgentId));
-    const { state, generation } = await writer.snapshot();
-    await writer.close();
-    const text = 'abc汉😀'.repeat(6000);
-    const message = { role: 'user', content: [{ type: 'text', text }] };
-    const surface = { items: [{ sourceEventId: 'test-event', message }] };
-    const input = { ...state, surfaces: { a: surface, b: surface } } as unknown as typeof state;
-    const { compressed } = encodeCheckpointFrames(input);
-    const digest = createHash('sha256').update(compressed).digest('hex');
-    const db = new Sqlite(filename);
-    try {
-      db.prepare('UPDATE checkpoints SET snapshot_json=?,snapshot_hash=?').run(compressed, digest);
-      db.prepare('UPDATE projection_generations SET digest=?').run(digest);
-      db.exec('CREATE TEMP TABLE source_messages(event_id TEXT,payload_json TEXT)');
-      db.prepare('INSERT INTO source_messages VALUES(?,?)').run('test-event', JSON.stringify({ message }));
-      const statement = vi.fn(() => db.prepare('SELECT payload_json FROM source_messages WHERE event_id=?'));
-      const value = readCheckpoint(db, generation, state.through, { filename, statement }).state;
-      expect(value).toEqual(input);
-      expect(statement).toHaveBeenCalled();
-      statement.mockClear();
-      expect(value).toEqual(input);
-      expect(statement).not.toHaveBeenCalled();
-      db.exec("UPDATE source_messages SET payload_json='{}'");
-      expect(() => readCheckpoint(db, generation, state.through, { filename, statement })).toThrow(
-        'invalid checkpoint encoding',
-      );
-    } finally {
-      db.close();
-    }
-  });
+  it.each(['message.user.added', 'surface.compacted'])(
+    'loads long user text by immutable event %s and preserves shared frame strings',
+    async (eventType) => {
+      const root = await mkdtemp(path.resolve('.tmp/cold-surface-'));
+      const filename = path.join(root, 'runtime.sqlite');
+      const writer = await openSqliteStore({ filename, instanceId: 'seed', checkpointInterval: 1 });
+      await writer.commit(seedAgent(writer.epoch, root, 'main' as AgentId));
+      const { state, generation } = await writer.snapshot();
+      await writer.close();
+      const text = 'abc汉😀'.repeat(6000);
+      const message = { id: 'expected', role: 'user', content: [{ type: 'text', text }] };
+      const encode = (value: typeof message) =>
+        JSON.stringify(
+          eventType === 'surface.compacted' ? { compaction: { replacement: value } } : { message: value },
+        );
+      const surface = { items: [{ sourceEventId: 'test-event', message }] };
+      const input = { ...state, surfaces: { a: surface, b: surface } } as unknown as typeof state;
+      const { compressed } = encodeCheckpointFrames(input);
+      const digest = createHash('sha256').update(compressed).digest('hex');
+      const db = new Sqlite(filename);
+      try {
+        db.prepare('UPDATE checkpoints SET snapshot_json=?,snapshot_hash=?').run(compressed, digest);
+        db.prepare('UPDATE projection_generations SET digest=?').run(digest);
+        db.exec('CREATE TEMP TABLE source_messages(event_id TEXT,event_type TEXT,payload_json TEXT)');
+        db.prepare('INSERT INTO source_messages VALUES(?,?,?)').run('test-event', eventType, encode(message));
+        const statement = vi.fn(() =>
+          db.prepare('SELECT event_type,payload_json FROM source_messages WHERE event_id=?'),
+        );
+        const value = readCheckpoint(db, generation, state.through, { filename, statement }).state;
+        expect(value).toEqual(input);
+        expect(statement).toHaveBeenCalled();
+        statement.mockClear();
+        expect(value).toEqual(input);
+        expect(statement).not.toHaveBeenCalled();
+        for (const invalid of [
+          { ...message, id: 'wrong' },
+          { ...message, content: [{ type: 'text', text: text + '!' }] },
+        ]) {
+          db.prepare('UPDATE source_messages SET payload_json=?').run(encode(invalid));
+          expect(() => readCheckpoint(db, generation, state.through, { filename, statement })).toThrow(
+            'invalid checkpoint encoding',
+          );
+        }
+        db.exec("UPDATE source_messages SET payload_json='{}'");
+        expect(() => readCheckpoint(db, generation, state.through, { filename, statement })).toThrow(
+          'invalid checkpoint encoding',
+        );
+      } finally {
+        db.close();
+      }
+    },
+  );
 
   it('keeps user markers literal and rejects malformed long checkpoint strings', () => {
     const text = 'x'.repeat(20000);

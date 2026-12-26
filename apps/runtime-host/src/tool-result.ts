@@ -185,30 +185,40 @@ export function createToolResultReader(
         let nextIndex: string | undefined;
         let matches = 0;
         if (selector && reader.resultIndex && call?.agentSessionId !== context.agentSessionId) {
-          const seq = Number(selector[1] ?? Number.MAX_SAFE_INTEGER);
-          const part = Number(selector[2] ?? Number.MAX_SAFE_INTEGER);
+          let seq = Number(selector[1] ?? Number.MAX_SAFE_INTEGER);
+          let part = Number(selector[2] ?? Number.MAX_SAFE_INTEGER);
           if (Number.isSafeInteger(seq) && Number.isSafeInteger(part)) {
-            const window = await reader.resultIndex(context.agentSessionId, seq, part);
-            context.signal.throwIfAborted();
             const needle = query?.replaceAll('\\', '/').toLowerCase();
             const lines: string[] = [];
             const hidden = [...secrets, ...secretValues(process.env)].filter(Boolean);
-            for (const { id, tool, path } of window.entries) {
-              const ref = retainedToolReference(id, tool, path);
-              if (!ref) continue;
-              const file =
-                'path' in ref &&
-                typeof ref.path === 'string' &&
-                !hidden.some((secret) => ref.path.includes(secret))
-                  ? ref.path
-                  : undefined;
-              if (needle && !tool.toLowerCase().includes(needle) && !file?.toLowerCase().includes(needle))
-                continue;
-              lines.push(JSON.stringify({ tool_call_id: id, tool, path: file }));
+            // Skip empty windows for targeted queries. Bound database work and
+            // keep byte/line pagination anchored to the first matching window.
+            for (let pageNumber = 0; pageNumber < 4; pageNumber++) {
+              const window = await reader.resultIndex(context.agentSessionId, seq, part);
+              context.signal.throwIfAborted();
+              for (const { id, tool, path } of window.entries) {
+                const ref = retainedToolReference(id, tool, path);
+                if (!ref) continue;
+                const file =
+                  'path' in ref &&
+                  typeof ref.path === 'string' &&
+                  !hidden.some((secret) => ref.path.includes(secret))
+                    ? ref.path
+                    : undefined;
+                if (needle && !tool.toLowerCase().includes(needle) && !file?.toLowerCase().includes(needle))
+                  continue;
+                lines.push(JSON.stringify({ tool_call_id: id, tool, path: file }));
+              }
+              matches = lines.length;
+              anchor = window.anchor;
+              nextIndex = window.next;
+              if (!needle || matches || !nextIndex) break;
+              const cursor = /^index:(\d{1,16}):(\d{1,16})$/.exec(nextIndex);
+              if (!cursor) break;
+              seq = Number(cursor[1]);
+              part = Number(cursor[2]);
+              if (!Number.isSafeInteger(seq) || !Number.isSafeInteger(part)) break;
             }
-            matches = lines.length;
-            anchor = window.anchor;
-            nextIndex = window.next;
             directory = { status: 'success', content: [{ type: 'text', text: lines.join('\n') }] };
           }
         }

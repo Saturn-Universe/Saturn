@@ -74,6 +74,8 @@ import type {
 } from '@saturn-universe/core';
 import {
   autoCompactSurface,
+  commitAutoCompaction,
+  prepareAutoCompaction,
   resolveAutoCompactionOptions,
   type AutoCompactionOptions,
 } from './compaction.js';
@@ -993,6 +995,14 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     );
   }
 
+  function softThreshold(config: RunConfig, threshold: number) {
+    const policy = config.compaction ?? d.autoCompaction;
+    return typeof policy === 'object' &&
+      (policy.thresholdRatio !== undefined || policy.thresholdTokens !== undefined)
+      ? Infinity
+      : Math.max(256_000, Math.floor(threshold / 2));
+  }
+
   async function buildRequestContext(
     input: AgentInput,
     config: RunConfig,
@@ -1115,12 +1125,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       return Math.max(calibrated(assembly), reportedInput - savings);
     };
 
-    const policy = config.compaction ?? d.autoCompaction;
-    const payloadThreshold =
-      typeof policy === 'object' &&
-      (policy.thresholdRatio !== undefined || policy.thresholdTokens !== undefined)
-        ? Infinity
-        : Math.max(256_000, Math.floor(threshold / 2));
+    const payloadThreshold = softThreshold(config, threshold);
     const payloadPressure = (assembly: ContextAssembly, used: number) =>
       used >= payloadThreshold && options.prewarm && hasPayloadPressure(assembly, input.inputMessageId);
     const warm = (assembly: ContextAssembly, used: number) => {
@@ -1356,6 +1361,77 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     }
   }
 
+  // A rejection can leave enough time for an already dispatched summary
+  // to finish. After repeated rejection, a displaced preparation can
+  // use its one re-admission on a small, validated historical prefix.
+  async function reduceRejectedPayload(
+    input: AgentInput,
+    config: RunConfig,
+    route: AgentExecutionScope,
+    signal: AbortSignal,
+    options: Required<AutoCompactionOptions>,
+    request: ModelRequest,
+    deadlineAt: string | undefined,
+  ) {
+    const budget = request.budget.windowInputTokens;
+    if (!options.enabled || !options.prewarm || !budget) return false;
+    // Use the input budget as an upper bound on the normal threshold.
+    const thresholdTokens = softThreshold(config, budget);
+    if (request.budget.estimatedInputTokens < thresholdTokens) return false;
+    const autoInput = {
+      route,
+      turnId: input.turnId,
+      config,
+      signal,
+      options,
+      contextWindow: budget,
+      binding: request.binding,
+      canReadToolResults: request.tools.some((tool) => tool.canonicalName === 'read_tool_result'),
+    };
+    if (!hasPayloadPressure(request, input.inputMessageId)) return false;
+    const source = background.readyPayload(d, autoInput);
+    const remaining = deadlineAt ? Date.parse(deadlineAt) - Date.parse(d.clock.now()) : Infinity;
+    if (
+      source
+        ? !request.context.selectedMessageIds.includes(source)
+        : request.attempt < 2 ||
+          remaining <= 0 ||
+          signal.aborted ||
+          !background.claimDisplacedPayload(d, autoInput)
+    )
+      return false;
+    const trace = new ContextTrace(d, input, route);
+    trace.start('threshold', { estimatedInputTokens: request.budget.estimatedInputTokens, thresholdTokens });
+    let completed = false;
+    try {
+      const deps = trace.deps(d, 'summary');
+      if (!source) {
+        const prepared = await prepareAutoCompaction(deps, {
+          ...autoInput,
+          calibration,
+          speculative: true,
+          payloadOnly: true,
+          singleAttempt: true,
+          deadline: performance.now() + Math.min(30_000, remaining),
+        });
+        const candidate = prepared.prepared ? prepared.candidate : undefined;
+        const result =
+          candidate?.payloadSourceId && request.context.selectedMessageIds.includes(candidate.payloadSourceId)
+            ? await commitAutoCompaction(deps, candidate, signal)
+            : { compacted: false as const, reason: prepared.prepared ? 'no_safe_prefix' : prepared.reason };
+        trace.outcome(result);
+        completed = true;
+        return result.compacted;
+      }
+      const ready = await background.ready(deps, autoInput);
+      if (ready) trace.outcome(ready);
+      completed = true;
+      return ready?.compacted === true;
+    } finally {
+      await trace.finish(signal.aborted, completed);
+    }
+  }
+
   async function planRequest(
     input: AgentInput,
     signal: AbortSignal,
@@ -1511,7 +1587,29 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         const surface = await d.surface.read(input.agentSessionId);
         const fullPrevious = previousWireRequest?.id === last.request.id ? previousWireRequest : undefined;
         const surfaceWasCompacted = (surface.lastCompactionSeq ?? 0) > last.request.context.surfaceSeq;
-        if (overflowPrevious || surfaceWasCompacted) {
+        const reducedAfterThrottle =
+          !surfaceWasCompacted &&
+          last.error.code === 'rate_limit' &&
+          !hooks?.beforeModelRequest &&
+          fullPrevious &&
+          attempts.every(
+            (attempt) =>
+              attempt.request.callGroupId !== last.request.callGroupId ||
+              (attempt.status === 'failed' &&
+                attempt.error.code === 'rate_limit' &&
+                !attempt.error.outcomeUnknown &&
+                !attempt.error.pool?.partialOutput),
+          ) &&
+          (await reduceRejectedPayload(
+            input,
+            config,
+            route,
+            signal,
+            autoCompactOpts,
+            fullPrevious,
+            deadlineAt,
+          ));
+        if (overflowPrevious || surfaceWasCompacted || reducedAfterThrottle) {
           const assembly = await contextForRequest(
             input,
             config,

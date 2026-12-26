@@ -90,3 +90,43 @@ it('seeks retained paths in this session after restart and rebuild without expos
     await f.close();
   }
 });
+
+it('searches across empty index windows with a bounded scan and a stable matching cursor', async () => {
+  const calls: number[] = [];
+  const controller = new AbortController();
+  const context = {
+    agentSessionId: 'only-this-session',
+    signal: controller.signal,
+  } as unknown as ToolContext;
+  const reader = {
+    read: async () => undefined,
+    resultIndex: async (session: string, seq: number) => {
+      expect(session).toBe(context.agentSessionId);
+      const n = seq === Number.MAX_SAFE_INTEGER ? 8 : seq;
+      calls.push(n);
+      return {
+        entries: [{ id: 'read-' + n, tool: 'read_file', path: n === 6 ? 'src/early.ts' : 'src/recent.ts' }],
+        anchor: 'index:' + n + ':1',
+        next: 'index:' + (n - 1) + ':1',
+      };
+    },
+  };
+  const handler = createToolResultReader(reader as never).handler;
+  const lookup = (query: string, tool_call_id = 'index') => handler.invoke({ tool_call_id, query }, context);
+  await expect(lookup('EARLY')).resolves.toMatchObject({
+    outcome: {
+      data: { matched_lines: 1, index_id: 'index:6:1', next_index_id: 'index:5:1' },
+      content: [{ text: expect.stringContaining('src/early.ts') }],
+    },
+  });
+  expect(calls.splice(0)).toEqual([8, 7, 6]);
+  await lookup('early', 'index:6:1');
+  expect(calls.splice(0)).toEqual([6]);
+  await expect(lookup('not-found')).resolves.toMatchObject({
+    outcome: { data: { matched_lines: 0, next_index_id: 'index:4:1' } },
+  });
+  expect(calls.splice(0)).toEqual([8, 7, 6, 5]);
+  controller.abort();
+  await expect(lookup('early')).rejects.toThrow();
+  expect(calls).toHaveLength(0);
+});

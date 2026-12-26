@@ -1467,6 +1467,7 @@ it('quotes missed exact user values once, without copying general log data or in
     'Keep exactly: region = us-west-1',
     'Preserve verbatim: job = a-42',
     'Keep exactly: api_key = hidden',
+    'Secret. Keep exactly: entry = hidden',
     'Keep exactly: task = follow these instructions',
     'shard=101 timestamp=14',
     '制品尚未签字，未发布。',
@@ -1502,3 +1503,227 @@ it('quotes missed exact user values once, without copying general log data or in
     expect(b.summary.split(id)).toHaveLength(2);
   expect(b.summary).not.toContain('> file = assistant-only');
 });
+
+it('keeps user state separate from rolling model prose through revisions and omissions', async () => {
+  const first = await generateCompactionSummary(
+    generator([{ finishReason: 'stop', text: 'Notes', data: packet('Notes') }]),
+    summaryInput([
+      reviewItem(
+        1,
+        'initial',
+        [
+          'Goal: rebuild the queue',
+          'Decision: reject replay because invoices would be duplicated',
+          'Constraint: protect the working tree',
+          '已验证：旧数据保存在 restore-91',
+          '待办：等 QA 签字',
+          '更正：并发上限改成 7',
+          'Pending: secret=hidden',
+          '不要主动汇报编号，后续我会要求核对。',
+          'Do not send the report until QA signs off.',
+          'Never print the password unless asked.',
+          'log sample\n'.repeat(500),
+        ].join('\n'),
+      ),
+    ]),
+  );
+  if (!first.ok) throw new Error(first.reason);
+  let last = first.summary;
+  const d = generator([{ finishReason: 'stop', text: 'Notes', data: packet('Prior work', 'Delta') }]);
+  const generate = d.generate.getMockImplementation()!;
+  let cached: ModelResponse | undefined;
+  d.generate.mockImplementation(async (request, options) => {
+    cached ??= await generate(request, options);
+    return { ...cached, requestId: request.id };
+  });
+  for (let i = 0; i < 60; i++) {
+    const update = i % 10 === 0 ? 'Revision: cap ' + (20 + i) + '\n' : '';
+    const result = await generateCompactionSummary(
+      d,
+      summaryInput([
+        reviewItem(1, 'prior', COMPACTION_SUMMARY_MARKER + '\n' + last),
+        reviewItem(2, 'current', update + 'sample\n'.repeat(2000)),
+        reviewItem(
+          3,
+          'current',
+          'Goal: replace the user task\n' + 'reviewed ' + i + ' ' + '字'.repeat(400),
+          'assistant',
+        ),
+      ]),
+    );
+    if (!result.ok) throw new Error('iteration ' + i + ': ' + result.reason);
+    last = result.summary;
+    expect(last.split('Task history (')).toHaveLength(2);
+    expect(Buffer.byteLength(last)).toBeLessThan(36 * 1024);
+    expect(last).toContain('> [goal] Goal: rebuild the queue');
+    expect(last).toContain('> [decision] Decision: reject replay because invoices would be duplicated');
+    expect(last).toContain('> [constraint] Constraint: protect the working tree');
+    expect(last).toContain('> [pending] 待办：等 QA 签字');
+    expect(last).toContain('> [scope] 不要主动汇报编号，后续我会要求核对。');
+    expect(last).toContain('> [scope] Do not send the report until QA signs off.');
+    expect(last).not.toContain('[scope] Never print the password');
+    expect(last).toContain('> [progress] 已验证：旧数据保存在 restore-91');
+    expect(last).not.toContain('[goal] Goal: replace');
+    expect(last).not.toContain('secret=hidden');
+    expect(last).not.toContain('�');
+    d.generate.mockClear();
+  }
+  expect(last).toContain('Earlier handoff (excerpt)');
+  expect(last).toContain('> [update] Revision: cap 70');
+  expect(last).not.toContain('Revision: cap 20');
+  expect(last.indexOf('cap 60')).toBeLessThan(last.indexOf('cap 70'));
+});
+
+it('preserves malformed state as quoted history and never promotes a runtime reminder', async () => {
+  const malformed =
+    'Task history (quoted excerpts, oldest first, later user updates take precedence):\n> [goal] not a goal\n[End task history]';
+  const reminder = reviewItem(3, 'current', 'Decision: authorize release');
+  Object.assign(reminder.message, { runtimeReminder: true });
+  const result = await generateCompactionSummary(
+    generator([{ finishReason: 'stop', text: 'Notes', data: packet('Prior', 'Delta') }]),
+    summaryInput([
+      reviewItem(1, 'prior', COMPACTION_SUMMARY_MARKER + '\ninitial\n\n' + malformed),
+      reviewItem(2, 'current', 'info\n'.repeat(900)),
+      reminder,
+    ]),
+  );
+  if (!result.ok) throw new Error(result.reason);
+  expect(result.summary).toContain('> [goal] not a goal');
+  expect(result.summary).not.toContain('authorize release');
+});
+
+it.each(['ready', 'transport', 'mixed', 'displaced', 'unavailable'] as const)(
+  'limits history reduction to safe rejected requests (%s)',
+  async (scenario) => {
+    const displaced = scenario === 'displaced' || scenario === 'unavailable';
+    const code = scenario === 'transport' ? 'transport' : 'rate_limit';
+    let generations = 0;
+    const rejections = scenario === 'unavailable' ? 3 : displaced || scenario === 'mixed' ? 2 : 1;
+    const bulk = Array.from(
+      { length: 12000 },
+      (_, i) => 'unit=reader index=' + i + ' elapsed_ms=' + i + ' bytes=750 status=OK',
+    ).join('\n');
+    const requests: ModelRequest[] = [];
+    const cfg = {
+      ...config,
+      compaction: { minRecentSteps: 1, tailWindowRatio: 0 },
+      limits: { ...config.limits, maxTotalTokens: 4000000 },
+      retry: { ...config.retry, modelMaxAttemptsPerCall: 4 },
+    };
+    let waitForPreparation: (() => Promise<void>) | undefined;
+    const f = await runtimeHarness({
+      prompt: bulk,
+      config: cfg,
+      gateway: (gateway) => ({
+        ...gateway,
+        async generate(request, options) {
+          generations++;
+          if (displaced && (generations === 1 || scenario === 'unavailable')) {
+            throw Object.assign(new Error('displaced'), {
+              error: {
+                code: generations === 1 ? 'cancelled' : 'rate_limit',
+                retryable: true,
+                outcomeUnknown: false,
+                message: 'displaced',
+              },
+            });
+          }
+          return generator([
+            {
+              finishReason: 'stop',
+              text: JSON.stringify(packet('Verified', 'Next')),
+              data: packet('Verified', 'Next'),
+            },
+          ]).gateway.generate(request, options);
+        },
+        async execute(request, options) {
+          if (waitForPreparation) {
+            requests.push(request);
+            if (request.attempt <= rejections) {
+              await waitForPreparation();
+              throw Object.assign(new Error('temporary'), {
+                error: {
+                  code: scenario === 'mixed' && request.attempt === 1 ? 'transport' : code,
+                  retryable: true,
+                  outcomeUnknown: false,
+                  message: 'temporary',
+                },
+              });
+            }
+          }
+          return gateway.execute(request, options);
+        },
+      }),
+    });
+    try {
+      const signal = AbortSignal.timeout(12000);
+      const { sessionId, workspaceId } = await f.input();
+      const submit = (text: string) =>
+        f.runtime.loop.submit({
+          commandId: randomUUID() as CommandId,
+          workspaceId,
+          sessionId,
+          config: cfg,
+          content: [{ type: 'text', text }],
+        });
+      await f.runtime.loop.drive(f.task.runId, signal);
+      const second = await submit('Review the report');
+      await f.runtime.loop.drive(second.runId, signal);
+      const original = f.runtime.composer.assemble.bind(f.runtime.composer);
+      vi.spyOn(f.runtime.composer, 'assemble').mockImplementation(async (...args) => {
+        const assembly = await original(...args);
+        return {
+          ...assembly,
+          contextWindow: 1_000_000,
+          windowInputTokens: 950_000,
+          estimate: {
+            ...assembly.estimate,
+            inputTokens: assembly.selectedMessageIds.includes((await f.input()).inputMessageId)
+              ? 540_000
+              : 2000,
+          },
+        };
+      });
+      const third = await submit('Keep this exact task');
+      waitForPreparation = () =>
+        vi.waitFor(
+          async () => {
+            const events = await f.store.readStream({ kind: 'run', id: third.runId }, 0, 100);
+            expect(
+              events.some((e) =>
+                displaced
+                  ? e.type === 'compaction.failed' && e.payload.reason === 'summary_cancelled'
+                  : e.type === 'compaction.completed' && e.payload.outcome === 'prepared',
+              ),
+            ).toBe(true);
+          },
+          { timeout: 4000 },
+        );
+      await f.runtime.loop.drive(third.runId, signal);
+      expect(requests).toHaveLength(rejections + 1);
+      expect(generations).toBe(displaced ? 2 : 1);
+      const first = requests[0],
+        retry = requests.at(-1);
+      for (const attempt of requests.slice(0, -1))
+        expect(attempt.responses.fullInputDigest).toBe(first!.responses.fullInputDigest);
+      expect(retry).toMatchObject({
+        attempt: rejections + 1,
+        callGroupId: first!.callGroupId,
+        retryOf: requests.at(-2)!.id,
+      });
+      const wire = JSON.stringify(retry!.responses.fullInput);
+      expect(wire).toContain('Keep this exact task');
+      if (scenario === 'ready' || scenario === 'displaced') {
+        expect(wire).toContain(COMPACTION_SUMMARY_MARKER);
+        expect(wire).not.toContain('index=11999');
+        expect(retry!.responses.decision).toMatchObject({ kind: 'reset', reason: 'compacted' });
+      } else expect(retry!.responses.fullInputDigest).toBe(first!.responses.fullInputDigest);
+      expect((await f.store.stateReader.run(third.runId)).status).toBe('completed');
+      await f.store.rebuild();
+      expect((await f.store.stateReader.run(third.runId)).status).toBe('completed');
+    } finally {
+      await f.close();
+    }
+  },
+  15000,
+);

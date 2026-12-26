@@ -392,3 +392,30 @@ it('keeps hard recovery available after speculative admission is cancelled', asy
   expect(autoCompactSurface).toHaveBeenCalledOnce();
   worker.close();
 });
+
+it('does not pin an unrelated prefix when a large input jumps into the adaptive lead window', async () => {
+  const worker = new BackgroundCompaction();
+  const large = { ...warmInput, contextWindow: 921_936 };
+  vi.mocked(prepareAutoCompaction)
+    .mockResolvedValueOnce({ prepared: false, reason: 'no_safe_prefix' })
+    .mockResolvedValueOnce({ prepared: true, candidate });
+  worker.warm(deps, large, 30_000, 830_000);
+  worker.warm(deps, large, 601_169, 830_000, false, true);
+  expect(prepareAutoCompaction).toHaveBeenCalledWith(deps, expect.objectContaining({ payloadOnly: true }));
+  await vi.waitFor(() => {
+    worker.warm(deps, large, 602_000, 830_000, true, true);
+    expect(prepareAutoCompaction).toHaveBeenCalledTimes(2);
+  });
+  expect(vi.mocked(prepareAutoCompaction).mock.calls[1]![1].payloadOnly).toBeUndefined();
+  worker.close();
+});
+
+it('keeps ordinary preparation available near the threshold even on a large jump', () => {
+  const worker = new BackgroundCompaction();
+  vi.mocked(prepareAutoCompaction).mockResolvedValue({ prepared: false, reason: 'no_safe_prefix' });
+  const large = { ...warmInput, contextWindow: 921_936 };
+  worker.warm(deps, large, 30_000, 830_000);
+  worker.warm(deps, large, 810_000, 830_000, false, true);
+  expect(vi.mocked(prepareAutoCompaction).mock.calls[0]![1].payloadOnly).toBeUndefined();
+  worker.close();
+});
